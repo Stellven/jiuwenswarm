@@ -1,0 +1,142 @@
+# Expanded reference workloads, distinct from the compact Muse acceptance sample.
+# IFBENCH_SERVER is a llama-server executable; MODEL and TOKENIZER are local paths.
+# External benchmark tools and their datasets must already be installed/cached.
+portable_paths = true
+sample_interval_s = 1.0
+tokenizer = "${IFBENCH_TOKENIZER}"
+
+[checkpoint]
+path = "${IFBENCH_MODEL}"
+hash = true
+
+[server]
+engine_name = "llama.cpp"
+version_command = '"${IFBENCH_SERVER}" --version 2>&1'
+command = ["${IFBENCH_SERVER}", "-m", "${IFBENCH_MODEL}", "--alias", "ifbench-reference", "--host", "127.0.0.1", "--port", "8089", "-c", "20480", "-b", "2048", "-ub", "2048", "-np", "1", "--cpu-moe", "--metrics", "--slots", "--jinja"]
+base_url = "http://127.0.0.1:8089"
+model = "ifbench-reference"
+pid_match = "llama-server"
+ready_timeout_s = 7200
+
+[generation]
+temperature = 0
+seed = 1234
+
+[probe]
+depth_words = [0, 3000, 12000]
+new_prompt_words = 1500
+gen_tokens = 128
+warmup_max = 6
+read_timeout_s = 7200
+filler_text = "{data_dir}/filler.txt"
+
+[token_probs]
+prompts_file = "{data_dir}/token_prob_prompts.txt"
+n_prompts = 20
+n_tokens = 64
+top_k = 5
+
+[benchmarks.llama_benchy]
+command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 4096 16384 --runs 3 --no-cache --concurrency 1 --extra-body reasoning_effort=low,temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
+timeout_min = 600
+
+[benchmarks.llama_benchy_short]
+command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 4096 16384 --runs 1 --no-cache --concurrency 1 --extra-body reasoning_effort=low,temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
+timeout_min = 360
+
+[benchmarks.llama_benchy_smoke]
+command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 --runs 1 --no-cache --concurrency 1 --extra-body reasoning_effort=low,temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
+timeout_min = 180
+
+[benchmarks.gsm8k]
+command = 'lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=7200,max_length=20480 --tasks gsm8k --num_fewshot 5 --limit 200 --gen_kwargs temperature=0,max_gen_toks=256 --seed 1234 --output_path . --log_samples'
+prompt_cache = "off"
+timeout_min = 600
+
+[benchmarks.gsm8k_short]
+command = 'lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=7200,max_length=20480 --tasks gsm8k --num_fewshot 5 --limit 50 --gen_kwargs temperature=0,max_gen_toks=256 --seed 1234 --output_path . --log_samples'
+prompt_cache = "off"
+timeout_min = 360
+
+[benchmarks.gsm8k_smoke]
+command = 'lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=7200,max_length=20480 --tasks gsm8k --num_fewshot 5 --limit 20 --gen_kwargs temperature=0,max_gen_toks=256 --seed 1234 --output_path . --log_samples'
+prompt_cache = "off"
+timeout_min = 180
+
+# lm-eval RULER creates 500 examples per context length, so the 16K index starts at 500.
+[benchmarks.ruler]
+command = '''lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=7200,max_length=20480 --tasks niah_single_2,ruler_qa_hotpot --samples '{{"niah_single_2":[0,1,2,3,4,5,6,7,8,9,500,501,502,503,504,505,506,507,508,509],"ruler_qa_hotpot":[0,1,2,3,4,5,6,7,8,9,500,501,502,503,504,505,506,507,508,509]}}' --metadata '{{"max_seq_lengths":[4096,16384]}}' --gen_kwargs temperature=0 --seed 1234 --output_path . --log_samples'''
+prompt_cache = "off"
+timeout_min = 600
+
+[benchmarks.ruler_short]
+command = '''lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=7200,max_length=20480 --tasks niah_single_2,ruler_qa_hotpot --samples '{{"niah_single_2":[0,1,2,3,4,5,6,7,8,9,500,501,502],"ruler_qa_hotpot":[0,1,2,3,4,5,6,7,8,9,500,501,502]}}' --metadata '{{"max_seq_lengths":[4096,16384]}}' --gen_kwargs temperature=0 --seed 1234 --output_path . --log_samples'''
+prompt_cache = "off"
+timeout_min = 360
+
+[benchmarks.ruler_smoke]
+command = '''lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=7200,max_length=8192 --tasks niah_single_2,ruler_qa_hotpot --samples '{{"niah_single_2":[0],"ruler_qa_hotpot":[0]}}' --metadata '{{"max_seq_lengths":[4096]}}' --gen_kwargs temperature=0 --seed 1234 --output_path . --log_samples'''
+prompt_cache = "off"
+timeout_min = 180
+
+[benchmarks.infer_check]
+command = '"{python}" "{package_dir}/infer_check_launcher.py" determinism --model "{model}" --backend openai-compat --base-url "{base_url}" --prompts determinism --temperature 0 --runs 5 --num-prompts 10 --max-tokens 128 --output .'
+prompt_cache = "off"
+timeout_min = 180
+
+[benchmarks.infer_check_short]
+command = '"{python}" "{package_dir}/infer_check_launcher.py" determinism --model "{model}" --backend openai-compat --base-url "{base_url}" --prompts determinism --temperature 0 --runs 3 --num-prompts 3 --max-tokens 64 --output .'
+prompt_cache = "off"
+timeout_min = 90
+
+[benchmarks.infer_check_smoke]
+command = '"{python}" "{package_dir}/infer_check_launcher.py" determinism --model "{model}" --backend openai-compat --base-url "{base_url}" --prompts determinism --temperature 0 --runs 3 --num-prompts 3 --max-tokens 64 --output .'
+prompt_cache = "off"
+timeout_min = 90
+
+[profile]
+trace = "cuda,nvtx"
+cuda_graph_trace = "node"
+kernel_categories = "{data_dir}/kernel_categories.json"
+finalize_timeout_s = 3600
+requests = [{label = "first", depth_words = 0, gen_tokens = 32}, {label = "repeat", depth_words = 0, gen_tokens = 32, same_prompt_as_first = true}, {label = "4K", depth_words = 3000, gen_tokens = 32}, {label = "16K", depth_words = 12000, gen_tokens = 32}]
+
+[sets.smoke]
+benchmarks = ["llama_benchy_smoke", "gsm8k_smoke", "ruler_smoke", "infer_check_smoke", "token_probs"]
+time_budget_min = 240
+[sets.smoke.budget]
+performance = {input_tokens = 4500, output_tokens = 300}
+gsm8k = {input_tokens = 18000, output_tokens = 5120}
+ruler = {input_tokens = 8192, output_tokens = 256}
+infer_check = {input_tokens = 450, output_tokens = 576}
+token_probs = {input_tokens = 4000, output_tokens = 1280}
+
+[sets.baseline]
+benchmarks = ["llama_benchy", "gsm8k", "ruler", "infer_check", "token_probs"]
+time_budget_min = 1440
+[sets.baseline.budget]
+performance = {input_tokens = 78000, output_tokens = 1200}
+gsm8k = {input_tokens = 180000, output_tokens = 51200}
+ruler = {input_tokens = 819200, output_tokens = 5120}
+infer_check = {input_tokens = 10000, output_tokens = 6400}
+token_probs = {input_tokens = 4000, output_tokens = 1280}
+
+[sets.baseline_short]
+benchmarks = ["llama_benchy_short", "gsm8k_short", "ruler_short", "infer_check_short", "token_probs"]
+time_budget_min = 720
+[sets.baseline_short.budget]
+performance = {input_tokens = 26600, output_tokens = 400}
+gsm8k = {input_tokens = 45000, output_tokens = 12800}
+ruler = {input_tokens = 180224, output_tokens = 3328}
+infer_check = {input_tokens = 450, output_tokens = 576}
+token_probs = {input_tokens = 4000, output_tokens = 1280}
+
+[sets.profile]
+benchmarks = []
+profile = true
+[sets.profile.budget]
+
+[sets.probe]
+benchmarks = []
+probe_only = true
+[sets.probe.budget]

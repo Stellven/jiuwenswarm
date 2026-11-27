@@ -1,0 +1,19 @@
+{
+  "schema": "ifbench.compact-ruler-inputs/1",
+  "source_bundle": "lab-agent-nvfp4-baseline, 2026-11-26",
+  "source_member": "preflight/compact-ruler-inputs.jsonl",
+  "source_sha256": "2d55c252be30ed64c2ff7acb430ad7d66df2d35d7eded401871a7ebffee3ae35",
+  "file": "compact-ruler-inputs.jsonl",
+  "sha256": "2d55c252be30ed64c2ff7acb430ad7d66df2d35d7eded401871a7ebffee3ae35",
+  "size": 37768,
+  "generator": "compact_ruler.py prepare: seed 1234, lm-eval NVIDIA RULER tasks, nearest intact actual input to 2048 tokens; tie by dataset row",
+  "tasks": [
+    "niah_single_2",
+    "ruler_qa_hotpot"
+  ],
+  "scoring_source": "preflight/compact-ruler-generator-source/common_utils.py in the same source bundle",
+  "scoring": "One prediction per task; trim and replace control characters with newline, then take the fraction of reference strings present as case-insensitive substrings. The archived string_match_all and string_match_part are identical for this single-prediction case.",
+  "scope": "Two frozen compact samples, not full-suite RULER accuracy. Prompt bytes and source_doc are unchanged; live engine input length must be 1800..2306.",
+  "scoring_source_sha256": "972cfcf2fc695c4bdfec1961e15d097885c10cf13ec1e7b2796642e32bffbe8f",
+  "upstream": "https://github.com/EleutherAI/lm-evaluation-harness/tree/main/lm_eval/tasks/ruler"
+}

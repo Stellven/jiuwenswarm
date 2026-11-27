@@ -1,0 +1,2 @@
+# SHA-pinned inputs must keep identical bytes on Windows and Linux checkouts.
+data/* text eol=lf
