@@ -376,7 +376,13 @@ def load_oci(view, tag=None):
     out, err = process.communicate(timeout=3600)
     if process.returncode:
         raise ValueError('docker load failed: ' + err.decode(errors='replace')[-400:])
-    return out.decode(errors='replace')
+    text = out.decode(errors='replace')
+    # A loaded image cannot carry labels: the cleanup registry names it (cleanup.py, target images).
+    from .cleanup import register
+    for line in text.splitlines():
+        if line.startswith(('Loaded image:', 'Loaded image ID:')):
+            register('images', image=line.split(':', 1)[1].strip(), source=str(view))
+    return text
 
 
 def admit(document, digest, store, *, profile=None, request_id=None, package_id=None, contract_sha256=None,

@@ -8,6 +8,7 @@ the same bytes twice::
     <root>/sha256/<hex>          verified, read-only, immutable
     <root>/partial/<hex>         an upload or download in progress (resumable)
     <root>/views/<name>/...      read-only directories of hard links (a pack with its file names)
+    <root>/pins/<name>.json      retention pins: blobs and views that cleanup never removes
 
 Bytes are hashed while they arrive. The hash state of each partial blob stays in memory
 while it grows, so a sequential transfer is verified without reading the file again; a
@@ -296,6 +297,111 @@ class BlobStore:
             os.chmod(directory, 0o755)
         shutil.rmtree(target)
         return True
+
+    # ---- retention (pins and LRU collection; see cleanup.py) -------------------------------------
+    def pin(self, name, digests=(), views=(), note=''):
+        """Keep ``digests`` and ``views`` (e.g. a pinned release or pack) out of every collection."""
+        import json
+        import time
+        if not PART.fullmatch(name or ''):
+            raise BlobError('Invalid pin name')
+        digests = sorted({check_digest(d) for d in digests})
+        views = sorted(set(views))
+        if any(not PART.fullmatch(v) for v in views):
+            raise BlobError('Invalid view name')
+        directory = self.root / 'pins'
+        directory.mkdir(parents=True, exist_ok=True)
+        temp = directory / f'.{name}.json.tmp'
+        temp.write_text(json.dumps(dict(name=name, blobs=digests, views=views, note=note, created=time.time()),
+                                   indent=2) + '\n')
+        os.replace(temp, directory / f'{name}.json')
+        return directory / f'{name}.json'
+
+    def unpin(self, name):
+        if not PART.fullmatch(name or ''):
+            raise BlobError('Invalid pin name')
+        path = self.root / 'pins' / f'{name}.json'
+        if path.is_file():
+            path.unlink()
+            return True
+        return False
+
+    def pins(self):
+        """Every pin record. An unreadable pin file raises: collection must not run on a partial pin set."""
+        import json
+        directory = self.root / 'pins'
+        if not directory.is_dir():
+            return []
+        return [json.loads(path.read_text()) for path in sorted(directory.glob('*.json'))]
+
+    def pinned(self):
+        """(pinned blob digests, pinned view names)."""
+        blobs, views = set(), set()
+        for record in self.pins():
+            blobs.update(record.get('blobs', []))
+            views.update(record.get('views', []))
+        return blobs, views
+
+    def blobs(self):
+        """Installed blobs as (sha256, size, last_used) with last_used = max(atime, mtime)."""
+        base = self.root / 'sha256'
+        if not base.is_dir():
+            return []
+        rows = []
+        for path in base.iterdir():
+            if SHA256.fullmatch(path.name) and path.is_file():
+                info = path.stat()
+                rows.append((path.name, info.st_size, max(info.st_atime, info.st_mtime)))
+        return rows
+
+    def collectable(self, keep_bytes=None, older_than=None, protect=(), now=None):
+        """The blobs an LRU collection removes, least recently used first, as (sha256, size, last_used).
+
+        Pinned blobs, blobs linked from a pinned view and ``protect`` are never chosen. With
+        ``older_than`` (seconds) only blobs unused for that long qualify; with ``keep_bytes`` the
+        collection stops once every remaining blob (kept ones included) fits in that many bytes.
+        """
+        import time
+        now = time.time() if now is None else now
+        pinned, views = self.pinned()
+        kept = set(protect) | pinned
+        for view in views:
+            kept |= self.view_digests(view)
+        rows = sorted(self.blobs(), key=lambda row: row[2])
+        total = sum(size for _, size, _ in rows)
+        chosen = []
+        for sha, size, used in rows:
+            if keep_bytes is not None and total <= keep_bytes:
+                break
+            if sha in kept or (older_than is not None and now - used < older_than):
+                continue
+            chosen.append((sha, size, used))
+            total -= size
+        return chosen
+
+    def view_digests(self, name):
+        """Digests of the blobs a view links (by inode), empty for a missing view."""
+        target = self.root / 'views' / name
+        if not PART.fullmatch(name) or not target.is_dir():
+            return set()
+        inodes = set()
+        for directory, _, files in os.walk(target):
+            for file in files:
+                try:
+                    info = os.stat(os.path.join(directory, file))
+                except OSError:
+                    continue
+                inodes.add((info.st_dev, info.st_ino))
+        return {sha for sha, _, _ in self.blobs()
+                if (lambda i: (i.st_dev, i.st_ino))(self.path(sha).stat()) in inodes}
+
+    def remove(self, sha256):
+        """Delete one installed blob (links from requests or views keep their own bytes alive)."""
+        path = self.path(sha256)
+        if path.is_file():
+            path.unlink()
+            return True
+        return False
 
 
 # ---- transfers ------------------------------------------------------------------------------
