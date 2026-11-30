@@ -6,17 +6,19 @@
 # Python dependencies come from uv.lock (exact versions and hashes) into /opt/venv; the frontend is built with npm ci.
 # Download caches live in BuildKit cache mounts, never in the image. No mirrors are baked in: pass
 #   --build-arg PYPI_INDEX_URL=<simple index> --build-arg NPM_REGISTRY=<registry>   (both empty by default).
-# openjiuwen is a git dependency on gitcode.com. Where that host refuses git clients, hand in a checkout of the
-# locked revision instead (the revision is read from uv.lock):
-#   --build-context openjiuwen=<agent-core checkout>
+# Git-sourced packages in uv.lock (openjiuwen and intelli-router, both on gitcode.com) carry no hash; their locked
+# commit pins them and they are installed without dependencies (those come hashed from the lock). Where the git host
+# refuses git clients, hand in checkouts of the locked commits, one directory per package name:
+#   --build-context gitdeps=<dir>   with <dir>/openjiuwen = agent-core, <dir>/intelli-router = agent-protocol/intelli_router
+# deploy/factory/studio_lock_git.py lists the packages, repositories, commits and subdirectories.
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG NODE_IMAGE=node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1
 
 FROM ${UV_IMAGE} AS uv
 FROM ${NODE_IMAGE} AS node
-# Empty unless --build-context openjiuwen=<dir> replaces it.
-FROM scratch AS openjiuwen
+# Empty unless --build-context gitdeps=<dir> replaces it.
+FROM scratch AS gitdeps
 
 # ---- frontend: npm ci on the lock file, then vite build. Only the files the build reads, so Python edits do not
 # rebuild it. vite reads ../../../extensions/*/frontend, factory/ccs/atlas-names.json and the agent templates.
@@ -40,7 +42,7 @@ RUN npm run build
 FROM ${PYTHON_IMAGE} AS runtime
 ARG UID=10001
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-    VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
+    VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
  && apt-get update \
@@ -55,23 +57,31 @@ ARG PYPI_INDEX_URL=""
 ARG STUDIO_EXTRAS="codex"
 ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never
 WORKDIR /opt/studio
+COPY deploy/factory/studio_lock_git.py /usr/local/bin/studio_lock_git.py
 COPY pyproject.toml uv.lock ./
 COPY packages/jiuwenswarm-tui/ ./packages/jiuwenswarm-tui/
 RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
     --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
-    --mount=type=bind,from=openjiuwen,target=/opt/openjiuwen-src,rw \
+    --mount=type=bind,from=gitdeps,target=/opt/gitdeps,rw \
     set -eu \
  && index=""; if [ -n "$PYPI_INDEX_URL" ]; then index="--default-index $PYPI_INDEX_URL"; fi \
  && extras=""; for e in $STUDIO_EXTRAS; do extras="$extras --extra $e"; done \
+ && export="uv export --frozen --no-dev --no-default-groups --no-emit-project $extras" \
+ && git_needed=$($export --no-hashes | sed -n 's/^\([A-Za-z0-9_.-]*\) @ git+.*/\1/p') \
+ && skip=""; for name in $(python /usr/local/bin/studio_lock_git.py uv.lock names); do skip="$skip --no-emit-package $name"; done \
+ && $export $skip -o /opt/studio/requirements.lock.txt \
  && uv venv /opt/venv --python /usr/local/bin/python \
- && uv export --frozen --no-dev --no-default-groups --no-emit-project --no-emit-package openjiuwen $extras \
-      -o /opt/studio/requirements.lock.txt \
  && uv pip install --python /opt/venv/bin/python --require-hashes $index -r /opt/studio/requirements.lock.txt \
- && rev=$(sed -n 's|^source = { git = "https://gitcode.com/openJiuwen/agent-core.git?rev=\([0-9a-f]*\)#.*|\1|p' uv.lock | head -n 1) \
- && if [ -f /opt/openjiuwen-src/pyproject.toml ]; then src=/opt/openjiuwen-src; \
-    else src="git+https://gitcode.com/openJiuwen/agent-core.git@$rev"; fi \
- && echo "openjiuwen from $src (locked revision $rev)" \
- && uv pip install --python /opt/venv/bin/python --no-deps $index "$src"
+ && specs=""; if [ -n "$git_needed" ]; then specs=$(python /usr/local/bin/studio_lock_git.py uv.lock specs /opt/gitdeps $git_needed); fi \
+ && echo "git packages: $specs" \
+ && if [ -n "$specs" ]; then uv pip install --python /opt/venv/bin/python --no-deps $index $specs; fi
+# The gateway serves the factory routes, which import jiuwenswarm.ccv2 (rfc8785). pyproject.toml does not list
+# rfc8785 yet, so the factory's own pinned requirements go on top (PyYAML and jsonschema match the lock).
+COPY deploy/factory/requirements.txt /opt/studio/requirements-factory.txt
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    index=""; if [ -n "$PYPI_INDEX_URL" ]; then index="--default-index $PYPI_INDEX_URL"; fi \
+ && uv pip install --python /opt/venv/bin/python $index -r /opt/studio/requirements-factory.txt
 
 # ---- the project as a wheel (with the built web bundle as package data).
 FROM deps AS wheel
@@ -100,13 +110,16 @@ RUN --mount=type=bind,from=wheel,source=/wheels,target=/wheels \
     uv pip install --python /opt/venv/bin/python --no-deps --no-cache --offline --compile-bytecode /wheels/*.whl \
  && mkdir -p /home/studio/.jiuwenswarm/subscription/codex-home /workspace \
  && chown -R studio:studio /home/studio/.jiuwenswarm /workspace
-# FRONTEND_PORT is the only port published; gateway, agent server and web socket stay inside the container.
-ENV FRONTEND_HOST=0.0.0.0 FRONTEND_PORT=5175 HOME=/home/studio
+COPY --chmod=0755 deploy/factory/studio-entrypoint.sh /usr/local/bin/studio-entrypoint
+# 5175 is the only port published; gateway, agent server and web socket stay inside the container.
+# JIUWENSWARM_FRONTEND_PORT moves the default instance's base port (start_services writes it into config/.env,
+# which the web server reads); FRONTEND_PORT covers a direct jiuwenswarm-web run.
+ENV FRONTEND_HOST=0.0.0.0 FRONTEND_PORT=5175 JIUWENSWARM_FRONTEND_PORT=5175 HOME=/home/studio
 USER studio
 WORKDIR /home/studio
 VOLUME ["/home/studio/.jiuwenswarm"]
 EXPOSE 5175
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/studio-entrypoint"]
 CMD ["jiuwenswarm-start"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD ["python", "-c", "import urllib.request as u;u.urlopen('http://127.0.0.1:5175/',timeout=4)"]
