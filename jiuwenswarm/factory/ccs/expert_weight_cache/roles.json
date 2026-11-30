@@ -1,6 +1,7 @@
 {
   "capabilities": {
-    "verify": "tool"
+    "verify": "tool",
+    "check_seeding_premise": "tool"
   },
   "format": "factory-roles/1",
   "materials": {
