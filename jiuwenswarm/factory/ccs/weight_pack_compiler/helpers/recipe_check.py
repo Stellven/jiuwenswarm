@@ -121,7 +121,7 @@ def verify_recipe(recipe, target, pack_manifest, disk_grant_bytes=None, gb10_typ
                        and t["target_type"] != source_type(t)})
     kept_off = sorted({t["target_type"] for t in tensors if t["target_type"] not in admitted
                        and t["target_type"] == source_type(t) and len(t["shape"]) >= 2})
-    add("gb10_kernel_types", not off_list, (f"no GB10 kernel for {off_list}" if off_list else
+    add("gb10_kernel_types", not off_list, (f"{off_list} outside the admitted GB10 types" if off_list else
         "every converted type has a stock CUDA kernel") + (f"; kept source types outside the list: {kept_off}"
                                                            if kept_off else ""))
     split = []

@@ -1,0 +1,20 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "from_version": "2.2.0",
+      "from_release": "9b48d3201a4e647f3492dc859a9f0ec785f6875fcca938acc8d58837d7febf21",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "2.2.1",
+      "to_release": "e0e25d7809f55a5268e66a8930dbee95adcfc7e0c3597bc05c34acf1ee5a3aef",
+      "changed_files": [
+        "cc.yaml",
+        "helpers/recipe_check.py",
+        "tests/test_wpc_capabilities.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "verify_recipe names a type outside the admitted GB10 list as such instead of claiming a missing kernel; rejection unchanged"
+    }
+  ]
+}
