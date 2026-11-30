@@ -7,6 +7,9 @@
 !packages/jiuwenswarm-tui/
 !jiuwenbox/
 !jiuwenswarm/
+!deploy/factory/studio_lock_git.py
+!deploy/factory/studio-entrypoint.sh
+!deploy/factory/requirements.txt
 # Rebuilt inside the image, or never packaged.
 **/node_modules/
 **/dist/

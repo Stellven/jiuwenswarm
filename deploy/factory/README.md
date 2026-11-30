@@ -1,6 +1,6 @@
 # Software factory container
 
-One image for the factory controller and core, for **linux/amd64 and linux/arm64**. It holds Python 3.12 (pinned by digest), the factory (`jiuwenswarm/factory`, `jiuwenswarm/ccv2`), its schemas, capsules, labkit and recipes, git, CMake, Ninja, ccache, a C/C++ toolchain, the Docker CLI with the buildx plugin (client only) and tini. It runs as the non-root user `factory` (uid 10001) under `tini`, with a health check that runs the factory CLI. Heavy ML extras are opt-in (`--build-arg EXTRAS="test ml"`); the default adds only pytest. Agents (scheduler, workers) need the Codex CLI: build the `codex` target for them (below); the factory core and the smoke tests do not.
+One image for the factory controller and core, for **linux/amd64 and linux/arm64**. It holds Python 3.12 (pinned by digest), the factory (`jiuwenswarm/factory`, `jiuwenswarm/ccv2`), its schemas, capsules, labkit and recipes, git, CMake, Ninja, ccache, a C/C++ toolchain, the Docker CLI with the buildx plugin (client only), tini, Node.js 22 with npm (JS checks, frontend builds), a headless Java 17 runtime and `tla2tools.jar` (TLA+ 1.7.4, pinned by SHA-256, at `$FACTORY_TLA2TOOLS`) for the planner's TLC checks. It runs as the non-root user `factory` (uid 10001) under `tini`, with a health check that runs the factory CLI. Heavy ML extras are opt-in (`--build-arg EXTRAS="test ml"`); the default adds only pytest. Agents (scheduler, workers) need the Codex CLI: build the `codex` target for them (below); the factory core and the smoke tests do not.
 
 | Path or variable | Use |
 |---|---|
@@ -11,6 +11,7 @@ One image for the factory controller and core, for **linux/amd64 and linux/arm64
 | `FACTORY_LAB_CACHE` | `/var/cache/factory/lab`: the factory's cache of files fetched from the lab manager |
 | `FACTORY_BLOB_PARALLEL` | Blobs uploaded at once (default 4) |
 | `DOCKER_HOST` | The Docker daemon or BuildKit builder the factory builds with; mount `/var/run/docker.sock` and add its group (`--group-add`) for a local one |
+| `FACTORY_TLA2TOOLS` | `/opt/tla/tla2tools.jar`, set in the image: `java -cp "$FACTORY_TLA2TOOLS" tlc2.TLC ...` |
 | `FACTORY_CROSS_TOOLCHAIN` | On x86-64: the CUDA 13 cross toolchain file for Spark builds (`labkit/cross`); the toolchain itself is mounted |
 
 ## Build
@@ -31,7 +32,8 @@ Build arguments and targets:
 | `REVISION`, `SOURCE` | OCI labels `org.opencontainers.image.revision` / `.source`, for example `--build-arg REVISION=$(git rev-parse HEAD)` |
 | `EXTRAS` | `test` (default), `test ml` adds numpy and safetensors |
 | `UID` | the `factory` user id (10001) |
-| `--target codex` | adds Node.js 22 and the Codex CLI (`CODEX_VERSION`, default 0.172.0) for agent runs; about 1.8 GB on disk instead of 0.9 GB |
+| `TLA2TOOLS_VERSION`, `TLA2TOOLS_SHA256` | the TLA+ release and the SHA-256 of its `tla2tools.jar` (1.7.4, `936a2620...0e88`); `ADD --checksum` refuses any other bytes. To bump: download the jar from two networks, compare `sha256sum`, change both |
+| `--target codex` | adds the Codex CLI (`CODEX_VERSION`, default 0.172.0; Node.js is in the base) for agent runs; 2.05 GB on disk instead of 1.42 GB |
 
 Every image carries `org.jiuwenswarm.factory=1`, the label `jiuwenswarm-factory cleanup` (`jiuwenswarm/factory/cleanup.py`) uses to find what the factory made.
 
@@ -53,11 +55,41 @@ sh deploy/factory/smoke.sh --image jiuwenswarm-factory:dev --only scheduler,deli
 sh deploy/factory/smoke.sh --keep          # leave containers, volumes, image and tokens for inspection
 ```
 
-Steps: `build` (skipped with `--image`), `scheduler` (`scripts/factory/smoke_scheduler.py`, five scenarios, fake model), `pytest` (a spot subset of `tests/factory`: scheduler smoke, lab release, lab HTTP, parallel DAG, typed finals, scheduler dispatch, container files), `delivery` (single-machine loopback through `compose.smoke.yaml`: a lab manager and the factory in separate containers with separate volumes, a synthetic 2 × 2 MiB pack; first send, re-send 0 bytes, one-shard change, corrupt blob refused by client and by server, lab-side verified admission). It prints a PASS/FAIL summary and exits non-zero on failure. Each step container runs non-root with a read-only root filesystem, capped by `SMOKE_CPUS` (2) and `SMOKE_MEMORY` (1g); `SMOKE_SHARD_MIB` sizes the shards, `SMOKE_BUILD_ARGS` adds build flags.
+Steps: `build` (skipped with `--image`), `toolchain` (`deploy/factory/smoke_toolchain.sh`: `java -version`, `$FACTORY_TLA2TOOLS` present, TLC model-checks a four-state spec, `node`/`npm`), `scheduler` (`scripts/factory/smoke_scheduler.py`, six scenarios, fake model), `pytest` (a spot subset of `tests/factory`: scheduler smoke, lab release, lab HTTP, parallel DAG, typed finals, scheduler dispatch, container files), `delivery` (single-machine loopback through `compose.smoke.yaml`: a lab manager and the factory in separate containers with separate volumes, a synthetic 2 x 2 MiB pack; first send, re-send 0 bytes, one-shard change, corrupt blob refused by client and by server, lab-side verified admission). It prints a PASS/FAIL summary and exits non-zero on failure. Each step container runs non-root with a read-only root filesystem, capped by `SMOKE_CPUS` (2) and `SMOKE_MEMORY` (1g); `SMOKE_SHARD_MIB` sizes the shards, `SMOKE_BUILD_ARGS` adds build flags.
 
 Cleanup: on exit, failure, Ctrl-C or SIGTERM it runs `docker compose down -v`, removes any container of its run, its token directory and its throwaway image tag (`jiuwenswarm-factory:smoke-<arch>-<pid>`); `--keep` skips all of that. Everything carries `org.jiuwenswarm.factory=1`, `org.jiuwenswarm.factory.smoke=1` and `org.jiuwenswarm.factory.task=container-smoke`, so a leftover from a killed run is found with `docker ps -a --filter label=org.jiuwenswarm.factory.smoke=1` (likewise `images`, `volume ls`, `network ls`). The BuildKit build cache is kept on purpose (warm rebuilds); `docker builder prune` clears it. The scripts inside clean up after themselves too: their scratch directories are `factory-scratch-*` (removed in `finally`, also on SIGTERM/SIGHUP; a SIGKILL leftover is swept by `cleanup`).
 
 On a shared machine run it niced (`nice -n 10 sh deploy/factory/smoke.sh`); the containers are capped, the build itself is not (BuildKit takes no CPU or memory cap per build), but it is light (pip installs three packages).
+
+## Studio: the JiuwenSwarm app in a container (port 5175)
+
+`Dockerfile.studio` (target `studio`, own allow-list `Dockerfile.studio.dockerignore`) is the full app: `jiuwenswarm-start` runs the agent server, the gateway and the web server; only the web server's port 5175 leaves the container. The gateway serves the Factory runs UI, so the factory's routes work in it.
+
+```bash
+# where gitcode.com answers git clients
+docker buildx build -f deploy/factory/Dockerfile.studio --target studio -t jiuwenswarm-studio:dev --load .
+# where it refuses them (the Spark gets HTTP 418): hand in checkouts of the locked commits
+docker buildx build -f deploy/factory/Dockerfile.studio --target studio -t jiuwenswarm-studio:dev --load \
+    --build-context gitdeps=<dir> .      # <dir>/openjiuwen (agent-core), <dir>/intelli-router (agent-protocol/intelli_router)
+docker compose -f deploy/factory/compose.yaml --profile studio up -d studio     # http://127.0.0.1:5175
+```
+
+`python deploy/factory/studio_lock_git.py uv.lock specs /nonexistent` prints the repositories, commits and subdirectories to check out. Stages, in build order:
+
+| Stage | What | Rebuilt when |
+|---|---|---|
+| `frontend` | `npm ci` on `package-lock.json` (npm cache mount), then `npm run build`; copies only the files vite reads (frontend, `extensions/`, `scripts/`, agent templates, `factory/ccs/atlas-names.json`) | the frontend or those files change |
+| `deps` | `/opt/venv` from `uv.lock`: `uv export --frozen` then `uv pip install --require-hashes` (uv cache mount); git packages from the lock at their locked commits, without dependencies; then `deploy/factory/requirements.txt` | `uv.lock`, `STUDIO_EXTRAS` or the factory requirements change |
+| `wheel` | the project wheel with the built web bundle as package data | any source change |
+| `studio` | the venv (one large stable layer), then the wheel installed on top (a 136 MB layer), the entrypoint | |
+
+Build arguments: `PYPI_INDEX_URL` and `NPM_REGISTRY` (empty: PyPI and npmjs; no mirror is baked in), `STUDIO_EXTRAS` (default `codex`: the pinned Codex App Server binary the web chat signs in with), `UID`, `REVISION`, `SOURCE`. The entrypoint runs a non-interactive `jiuwenswarm-init` once on an empty data volume (default language `zh`; switch in the UI), then `jiuwenswarm-start`. Data lives in the `studio-data` volume (`~/.jiuwenswarm`), the Codex sign-in in `studio-codex` (`~/.jiuwenswarm/subscription/codex-home`); compose passes no keys or tokens as environment values.
+
+Compared with `Dockerfile.claw` it drops: the Tsinghua/npmmirror mirrors, the CJK fonts (`fonts-noto-cjk`, `fonts-wqy-microhei`; the browser renders the UI, the server draws no text), NodeSource Node.js and `npm@latest` in the runtime (Node is only in the build stage), the frontend `node_modules` and the source tree in the final image, `cairosvg`/`svglib`/`reportlab` (not in `pyproject.toml`), `curl`/`net-tools`/`pkg-config`. Playwright browsers were never installed. It runs from the installed wheel (package mode), as `studio` (uid 10001), under tini, with a health check on port 5175.
+
+**What the app imports at startup** (2026-11-30, `PYTHONPROFILEIMPORTTIME=1` across all four processes, 60 s after start, no model configured): imported: `lark_oapi` (Feishu channel, the largest), `telegram`, `discord`, `slack_bolt`, `dingtalk_stream`, `google.genai`, `pandas`, `pymilvus`, `numpy`, `mcp`/`fastmcp`, `opentelemetry.sdk`, `a2ui`. Not imported: `chromadb`, `faiss`, `google.adk`, `playwright`, `transformers`, `torch`, `matplotlib`, `onnxruntime`, `sqlite_vec`, `tree_sitter`, `kubernetes`, `pyoxigraph`, `skillnet_ai`. Of those, jiuwenswarm itself imports `playwright` (share-image export, two skills), `sqlite_vec` (agent memory) and `skillnet_ai` (skill manager) lazily; `chromadb`, `faiss`, `google.adk` and `tree_sitter` are imported nowhere in `jiuwenswarm/` (some arrive through openjiuwen). Candidates for an optional extra, largest first: `playwright` (135 MB), `transformers` (98 MB, an openjiuwen dependency), `chromadb` (52 MB plus `onnxruntime` 48 MB), `faiss-cpu` (18 MB), `google-adk`. Moving them needs a `pyproject.toml`/`uv.lock` change and a check that every lazy import fails soft; this image keeps them. The biggest single item is the Codex binary (315 MB, `codex` extra).
+
+`pyproject.toml` does not list `rfc8785`, which the gateway imports at startup (`gateway/.../capsule_catalog.py` -> `jiuwenswarm.ccv2`): a plain `pip install .` crashes the gateway with `ModuleNotFoundError: No module named 'rfc8785'`. The studio image installs `deploy/factory/requirements.txt` on top of the lock until `pyproject.toml` lists it.
 
 ## Two machines: factory here, lab manager on the lab
 
@@ -111,6 +143,8 @@ docker compose -f deploy/factory/compose.yaml exec factory python -m jiuwenswarm
 | pytest spot subset (97 tests) | 27 s | 15 s |
 | Loopback delivery + admission | 13 s (transfers 0.6 s) | 7 s (0.44 s) |
 | Whole warm run | about 61 s | 33 s |
+| After Java + TLA+ + Node in the base (revision `7bda97e5d`+) | not measured | build 45 s without layer cache / 5 s warm; 1.42 GB on disk, 352 MB content; `codex` target 25 s, 2.05 GB / 534 MB; smoke toolchain 1 s, scheduler 6 s, pytest 15 s, delivery 7 s, all PASS |
+| Studio image (`Dockerfile.studio`) | not measured | 100 s without layer cache (uv and npm download caches warm), 5 s warm, 15 s after a Python edit; 2.87 GB on disk, 676 MB content (venv layer 1.8 GB, app wheel layer 136 MB); all four services up and port 5175 answering 3 s after start, about 0.9 GiB resident |
 | Objects left with the smoke label afterwards | 0 containers, 0 images, 0 volumes, 0 networks | same |
 
 Disk usage of the default image: the C/C++ toolchain (`/usr/lib/gcc` about 100 MB, `/usr/bin` about 110 MB), the Docker CLI and buildx (about 90 MB), Python packages 28 MB. The toolchain is there for CPU builds in the factory; a slimmer controller-only image would drop it.
