@@ -63,21 +63,24 @@ if (import.meta.env.VITE_ENGINE_FACTORY === '1') {
     );
   });
 } else {
+  document.documentElement.lang = 'en';
   // Install the desktop drop bridge before ChatPanel mounts.
   installDesktopLocalFilesBridge();
   injectStyles();
   flagA2UIIconFontAvailability();
   void document.fonts?.ready.then(flagA2UIIconFontAvailability);
-  root.render(
-    <A2UIProvider onAction={handleA2UIAction}>
-      {runnerJobId ? (
-        <ShareImageExportRunner jobId={runnerJobId} />
-      ) : (
-        <App
-          settingsPageDefinition={openSourceSettingsPageDefinition}
-          resolveSettingsRequest={resolveOpenSourceSettingsRequest}
-        />
-      )}
-    </A2UIProvider>,
-  );
+  void i18n.changeLanguage('en').then(() => {
+    root.render(
+      <A2UIProvider onAction={handleA2UIAction}>
+        {runnerJobId ? (
+          <ShareImageExportRunner jobId={runnerJobId} />
+        ) : (
+          <App
+            settingsPageDefinition={openSourceSettingsPageDefinition}
+            resolveSettingsRequest={resolveOpenSourceSettingsRequest}
+          />
+        )}
+      </A2UIProvider>,
+    );
+  });
 }

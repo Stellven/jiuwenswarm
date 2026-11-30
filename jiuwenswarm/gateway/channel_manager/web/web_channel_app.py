@@ -128,10 +128,18 @@ def register_http_routes(app: FastAPI, channel: WebChannel, *, factory_service=N
     # register auth http routes for huawei account login
     register_auth_routes(app)
     from jiuwenswarm.gateway.channel_manager.web.research_http import mount_research_routes
-    from jiuwenswarm.gateway.channel_manager.web.factory_http import attach_factory_routes
+    from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService, attach_factory_routes
+    from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import attach_intent_routes
+    from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import attach_planner_routes
+    from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import attach_scheduler_routes
 
     mount_research_routes(app, channel)
-    attach_factory_routes(app, channel, service=factory_service)
+    resolved_factory = factory_service or FactoryHttpService()
+    app.state.factory_service = resolved_factory
+    attach_factory_routes(app, channel, service=resolved_factory)
+    attach_intent_routes(app)
+    attach_planner_routes(app)
+    attach_scheduler_routes(app, factory_service=resolved_factory)
 
 
 async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) -> None:

@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Official Upstream Intent Contract Input (intent.contract/2)",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema",
+    "contract",
+    "objective",
+    "subject",
+    "obligations",
+    "measurement"
+  ],
+  "properties": {
+    "schema": {"const": "intent.contract/2"},
+    "contract": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "version": {"type": ["integer", "string"]},
+        "state": {"type": "string", "minLength": 1}
+      }
+    },
+    "basis": {"type": "object", "additionalProperties": true},
+    "objective": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["kind", "request"],
+      "properties": {
+        "kind": {"enum": ["characterize", "enable", "change", "improve", "deliver"]},
+        "request": {"type": "string", "minLength": 1},
+        "in_target_terms": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["part"],
+                "properties": {
+                  "part": {"type": "string", "minLength": 1},
+                  "form_added": {"type": "string"}
+                }
+              }
+            },
+            "optional": {"type": "boolean"}
+          }
+        }
+      }
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["engine", "model", "machine"],
+      "properties": {
+        "engine": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["name", "revision"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "repository": {"type": "string", "minLength": 1},
+            "source": {"type": "string", "minLength": 1},
+            "revision": {"type": "string", "minLength": 4}
+          }
+        },
+        "model": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "description": {"type": "string"},
+            "checkpoint": {"type": ["object", "string"]},
+            "profile": {"type": "object", "additionalProperties": true}
+          }
+        },
+        "machine": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "hardware": {"type": "string"},
+            "environment": {"type": "string"},
+            "platform": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "arch": {"type": "string", "minLength": 1},
+                "gpu": {"type": "string"},
+                "cuda": {"type": ["string", "number"]},
+                "sm": {"type": ["string", "number"]},
+                "unified_memory": {"type": "boolean"},
+                "allocatable_pools": {
+                  "type": "array",
+                  "items": {"type": "object", "additionalProperties": true}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "means": {"enum": ["none", "named", "open"]},
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["node_type", "role"],
+            "properties": {
+              "node_type": {"type": "string", "minLength": 1},
+              "role": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["field", "raw_value", "proposal", "rationale"],
+        "properties": {
+          "field": {"type": "string"},
+          "raw_value": {},
+          "proposal": {"type": "string"},
+          "rationale": {"type": "string"},
+          "ask_owner": {"type": "string"}
+        }
+      }
+    },
+    "obligations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["id", "form", "statement"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+          "form": {"enum": ["provide", "invariant", "bound", "report"]},
+          "statement": {"type": "string", "minLength": 1},
+          "from": {"type": "object", "additionalProperties": true},
+          "deliverable": {"type": "object", "additionalProperties": true},
+          "arms": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "judged_by": {"type": "string"},
+          "verdict": {"type": "object", "additionalProperties": true},
+          "depends_on": {"type": "array", "items": {"type": "string"}},
+          "verifiable_by": {"type": "string"}
+        }
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["arms", "observed"],
+      "properties": {
+        "arms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["id"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "is": {"type": "string"},
+              "role": {"type": "string"},
+              "settings": {"type": "string"}
+            }
+          }
+        },
+        "held_equal": {"type": "array", "items": {"type": "string"}},
+        "observed": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["quantity", "kind"],
+            "properties": {
+              "quantity": {"type": "string", "minLength": 1},
+              "kind": {"type": "string", "minLength": 1},
+              "polarity": {"enum": ["lower_is_better", "higher_is_better", "none"]},
+              "unit": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "execution_constraints": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "allowed_effects": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["workspace.read", "workspace.write", "process.exec"]}
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": {"type": ["integer", "number", "string"]},
+          "properties": {
+            "max_turns": {"type": "integer", "minimum": 1},
+            "wall_clock_s": {"type": "number", "minimum": 1}
+          }
+        },
+        "operational_notes": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "open": {"type": "object", "additionalProperties": true},
+    "hints": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "must_include": {"type": "array", "items": {"type": "string"}},
+        "excludes": {"type": "array", "items": {"type": "string"}},
+        "realizes": {"type": "object", "additionalProperties": {"type": "string"}},
+        "optional": {"type": "boolean"}
+      }
+    }
+  }
+}

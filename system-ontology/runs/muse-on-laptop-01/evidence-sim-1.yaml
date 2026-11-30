@@ -1,0 +1,108 @@
+# 模拟证据，不是实测
+kind: evidence
+id: evidence/muse-on-laptop-01/sim-1
+verifies:
+- spec/muse-spark-open-on-dgx-spark/auto-muse-on-laptop-01-1#c-decode
+engine_build_digest: simulation:ba0c8ab2d82864a6
+quality: simulated
+measured_under:
+  model: model/muse-spark-open
+  hardware: hw/local-laptop
+  environment: env/local-laptop
+  inputs:
+    expert_weights 总大小（4 位）: 387 GB（假设）
+    本规格下每参数位数: 4（resolved）
+    每个对象的大小: 24.4 MB（derived）
+    层数 × 每层对象数 × 每 token 每层选中数: 62 × 256 × 8（厂商声明）
+    每个 token 读取的权重: 21 GB（derived）
+    缓存预算（启动时推导）: 7.832 GB（derived）
+    能驻留的对象数: 321 / 15,872（2%）（derived）
+    ssd0-to-mem0 的读取带宽: 未知，按 1.5 / 3 / 6 GB/s 三档（假设）
+    使用频率的集中程度（Zipf 指数）: 未知，按 0（均匀）/ 0.8 / 1.2 三档（假设）
+baseline: 无；这是速度上限的估算，不是与某个引擎的对比
+results:
+  decode_rate_ceiling_tok_per_s:
+    min: 0.127
+    max: 0.785
+  rows:
+  - skew: 0.0
+    ssd: 1500000000.0
+    resident: 0.0202
+    hit: 0.0208
+    miss: 485.6833
+    read_gb: 11.8422
+    io: 0.1267
+    mem: null
+    ceiling: 0.1267
+  - skew: 0.0
+    ssd: 3000000000.0
+    resident: 0.0202
+    hit: 0.0208
+    miss: 485.6833
+    read_gb: 11.8422
+    io: 0.2533
+    mem: null
+    ceiling: 0.2533
+  - skew: 0.0
+    ssd: 6000000000.0
+    resident: 0.0202
+    hit: 0.0208
+    miss: 485.6833
+    read_gb: 11.8422
+    io: 0.5067
+    mem: null
+    ceiling: 0.5067
+  - skew: 0.8
+    ssd: 1500000000.0
+    resident: 0.0202
+    hit: 0.2071
+    miss: 393.2833
+    read_gb: 9.5893
+    io: 0.1564
+    mem: null
+    ceiling: 0.1564
+  - skew: 0.8
+    ssd: 3000000000.0
+    resident: 0.0202
+    hit: 0.2071
+    miss: 393.2833
+    read_gb: 9.5893
+    io: 0.3129
+    mem: null
+    ceiling: 0.3129
+  - skew: 0.8
+    ssd: 6000000000.0
+    resident: 0.0202
+    hit: 0.2071
+    miss: 393.2833
+    read_gb: 9.5893
+    io: 0.6257
+    mem: null
+    ceiling: 0.6257
+  - skew: 1.2
+    ssd: 1500000000.0
+    resident: 0.0202
+    hit: 0.3684
+    miss: 313.2833
+    read_gb: 7.6386
+    io: 0.1964
+    mem: null
+    ceiling: 0.1964
+  - skew: 1.2
+    ssd: 3000000000.0
+    resident: 0.0202
+    hit: 0.3684
+    miss: 313.2833
+    read_gb: 7.6386
+    io: 0.3927
+    mem: null
+    ceiling: 0.3927
+  - skew: 1.2
+    ssd: 6000000000.0
+    resident: 0.0202
+    hit: 0.3684
+    miss: 313.2833
+    read_gb: 7.6386
+    io: 0.7855
+    mem: null
+    ceiling: 0.7855
