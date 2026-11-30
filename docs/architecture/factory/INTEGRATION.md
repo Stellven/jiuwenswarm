@@ -35,7 +35,8 @@ flowchart LR
 | **Node checks (verifiers)** | **Ours** | `node_check.py`, `ccs/node_check/` | `node_check.start` / `status`, `node_check` observations | Keep. Choose the reviewer model with `FACTORY_REVIEW_*` |
 | Agent runtime | Runtime team | The Codex subscription runtime under `jiuwenswarm/server/runtime/codex_subscription/` | `configure_agent` in `controller.py` (MCP config, environment variables) | Point the controller at another runtime |
 | Lab manager | Ours, until a lab team takes it | `lab_manager.py`, `ccs/lab_manager/` | `factory.lab-task/1`, `factory.lab-package/1`, `factory.lab-message/1`, `factory.lab-report/1` (all under `schemas/`); [LAB-MANAGER.md](LAB-MANAGER.md) | Keep the four documents; replace the transport behind `open_mailbox` |
-| Lab mailbox transport | Ours | A directory, or HTTP (`lab-server`) | `lab_mailbox.py`, `lab_http.py` (`/v1/requests`, `.../messages`, `.../files/<sha256>`) | Any service that serves the same messages and files |
+| Lab mailbox transport | Ours | A directory, or HTTP (`lab-server`) | `lab_mailbox.py`, `lab_http.py` (`/v1/requests`, `.../messages`, `.../files/<sha256>`, `.../blobs/<sha256>`) | Any service that serves the same messages, files and blobs |
+| Release and delivery | Ours (manifest); lab team (intake policy) | `release.py`, `blobstore.py`, `factory.release/1`, `factory.admission/1` | [DELIVERY.md](DELIVERY.md): one digest-addressed release, negotiated blob transfer, admission before launch | Keep the release and receipt; fetch the blobs any way (registry, mirror, disk) |
 | **Lab agent** | Lab team | **Stand-ins:** operator, factory lab queue, lab command (`lab_agent.py`) | The mailbox protocol above; the command stand-in runs `RUNNER {package} {output} {payloads}` | Implement the mailbox side (`LabAgent` is a client you can reuse) |
 | Lab kit (queue, image builder, runner) | Lab team | Bundled copy in `factory/labkit/` | `FACTORY_LAB_ROOT`, `FACTORY_JOBQ_BIN`, and the others in [REPOS.md](REPOS.md) | Point the variables at yours |
 | System Ontology | Ontology team | Not merged; each builder's `ONTOLOGY.yaml` is the component map | `ontology.py`; slices can carry `node_types` (README "Component map") | Add `node_types` to slices; no factory change |
@@ -73,7 +74,7 @@ flowchart LR
 5. **Factory → lab manager.**
    - Only the `deliver` node may compose the lab package, and the package records that node's id.
    - The deliver node's output check confirms that the lab task covers the node's arms, checks and metrics.
-   - `send` posts the package to the lab mailbox.
+   - `send` posts the package to the lab manager (`$FACTORY_LAB_MANAGER_URL` in production; a local directory only in development). With a release it first uploads the blobs the lab manager lacks ([DELIVERY.md](DELIVERY.md)).
 6. **Lab manager → lab agent → back.** The lab agent:
    - fetches the package and the shipped engine (an image, or a source bundle that it builds);
    - runs the tests;

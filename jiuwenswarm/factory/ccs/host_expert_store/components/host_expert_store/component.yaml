@@ -1,0 +1,48 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - src/CMakeLists.txt
+    - src/llama-context.cpp
+    - src/llama-context.h
+    - src/llama-host-expert-store.cpp
+    - src/llama-host-expert-store.h
+    - src/llama-mmap.cpp
+    - src/llama-mmap.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: MoE checkpoints mapped with `-lm mmap` whose experts are read through the scheduler's selected-expert copy.
+  dtype: any
+configuration:
+  env:
+    LLAMA_HOST_EXPERT_STORE: '1'
+    LLAMA_HOST_EXPERT_STORE_MIB: '1024'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_HOST_EXPERT_STORE_MIB to request a budget; the effective budget is clamped to ledger admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: host_expert_store: active budget_mib=<n> policy=<n>'
+  - 'INFO on bypass or failure: host_expert_store: inactive (<reason>)'
+  - 'INFO at context teardown: host_expert_store: stats hits=<n> misses=<n> evictions=<n> advised_bytes=<n> peak_bytes=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_HOST_EXPERT_STORE unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the host_expert_store: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Keep resident bytes within the ledger-admitted budget and never evict a pinned expert.
+  - >-
+    Leave the stock copy, the selected expert IDs and the mixture weights unchanged; deliver identical greedy stdout.
+  - >-
+    Defer to a configured native moe cache and to unmapped loads with a logged inactive reason.
+  - >-
+    Advise only ranges the store admitted and release only ranges it advised.
+rollback:
+  source: Unset LLAMA_HOST_EXPERT_STORE. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: performance
+modifies_region: [M.host_expert_tier, M.admission_policy, M.memory_budget, L4.selected_expert]

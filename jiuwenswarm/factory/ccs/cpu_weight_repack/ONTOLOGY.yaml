@@ -1,0 +1,33 @@
+id: satay.cpu-weight-repack-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: CPU weight repack.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    B.cpu_expert_lane: cpu_expert_lane
+    W.weight_layout: weight_layout
+    M.memory_budget: memory_budget
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'cpu_weight_repack: active'
+  inactive: 'cpu_weight_repack: inactive ('
+  stats: 'cpu_weight_repack: stats'
+quantities:
+  repack.tensors: {unit: count, phase: run, source: {line: 'cpu_weight_repack: stats', field: tensors}, region: W.weight_layout, distinct_from: []}
+  repack.bytes_in: {unit: bytes, phase: run, source: {line: 'cpu_weight_repack: stats', field: bytes_in}, region: W.weight_layout, distinct_from: []}
+  repack.bytes_out: {unit: bytes, phase: run, source: {line: 'cpu_weight_repack: stats', field: bytes_out}, region: M.memory_budget, distinct_from: [repack.bytes_in]}
+  repack.fallback_tensors: {unit: count, phase: run, source: {line: 'cpu_weight_repack: stats', field: fallback_tensors}, region: M.memory_budget, distinct_from: [repack.tensors]}
+  repack.selfcheck_fail: {unit: count, phase: run, source: {line: 'cpu_weight_repack: stats', field: selfcheck_fail}, region: W.weight_layout, distinct_from: []}
+slices:
+  cpu_expert_repack:
+    purpose: Give IQ2_XXS CPU-lane expert tensors a four-row interleaved layout within an admitted byte cap.
+    regions: [B.cpu_expert_lane, W.weight_layout, M.memory_budget]
+    quantities: [repack.tensors, repack.bytes_in, repack.bytes_out, repack.fallback_tensors, repack.selfcheck_fail]

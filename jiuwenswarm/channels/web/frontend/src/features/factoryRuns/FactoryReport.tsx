@@ -3,7 +3,10 @@ import { useTranslation } from 'react-i18next';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { factoryApi, type EvidenceFile, type FileContent } from './api';
+import { HtmlArtifact } from './views/HtmlArtifact';
+import { resolveEvidenceLink } from './views/dataModel';
 import { FactoryStructuredReport } from './FactoryStructuredReport';
+import { staticBuild } from './staticData';
 import { evidenceIndex, externalReportLink, linkedEvidence, reportFiles, reportHeadings } from './reportModel';
 import './factoryReport.css';
 
@@ -172,7 +175,7 @@ function MarkdownReport({
     const indexed = evidenceIndex(files);
     const renderLink = (href: string | undefined) => {
       if (!href) return {};
-      const external = externalReportLink(href);
+      const external = staticBuild ? undefined : externalReportLink(href);
       if (external) return { href: external, external: true };
       const [path, fragment] = href.split('#');
       const evidence = path ? linkedEvidence(href, source, files) : undefined;
@@ -310,12 +313,16 @@ function ReportDocument({
   runId,
   selected,
   files,
+  title,
   expectedSha,
+  onOpenFile,
 }: {
   runId: string;
   selected: ReturnType<typeof reportFiles>[number];
   files: EvidenceFile[];
+  title?: string;
   expectedSha?: string;
+  onOpenFile?: (path: string) => void;
 }) {
   const { t } = useTranslation();
   const { file, loading, retry } = useRunFile(runId, selected.file);
@@ -331,7 +338,7 @@ function ReportDocument({
         <div className="factory-report-source-title">
           <span>{t('factoryRuns.reportView.source')}</span>
           <strong data-testid="factory-runs-report-source-path">{selected.label}</strong>
-          <span>{t(`factoryRuns.reportView.${selected.format}`)}</span>
+          <span>{selected.format === 'html' ? 'HTML' : t(`factoryRuns.reportView.${selected.format}`)}</span>
         </div>
         <ReportDigest source={displayed} />
       </div>
@@ -342,6 +349,10 @@ function ReportDocument({
         <p className="factory-report-status" data-testid="factory-runs-report-empty-file">
           {t('factoryRuns.reportView.emptyFile')}
         </p>
+      ) : selected.format === 'html' ? (
+        <HtmlArtifact title={title ?? selected.label} file={{ ...file, integrity: displayed.integrity }}
+          resolveLink={(href) => resolveEvidenceLink(files, selected.file, href)} onOpenFile={onOpenFile}
+          showMetadata={false} />
       ) : selected.format === 'markdown' ? (
         <MarkdownReport source={selected.file} files={files} content={file.content} onOpenEvidence={setEvidence} />
       ) : (
@@ -355,13 +366,17 @@ function ReportDocument({
 export function FactoryReport({
   runId,
   files,
+  title,
   initialPath,
   expectedSha,
+  onOpenFile,
 }: {
   runId: string;
   files: EvidenceFile[];
+  title?: string;
   initialPath?: string;
   expectedSha?: string;
+  onOpenFile?: (path: string) => void;
 }) {
   const { t } = useTranslation();
   const reports = useMemo(() => reportFiles(files), [files]);
@@ -376,7 +391,7 @@ export function FactoryReport({
   );
 
   return (
-    <section className="factory-report" aria-label={t('factoryRuns.report')} data-testid="factory-runs-report">
+    <section className="factory-report" aria-label={title ?? t('factoryRuns.report')} data-testid="factory-runs-report">
       {selected ? (
         <>
           {reports.length > 1 && (
@@ -410,7 +425,9 @@ export function FactoryReport({
             runId={runId}
             selected={selected}
             files={files}
+            title={title}
             expectedSha={selected.file.path === initialPath ? expectedSha : undefined}
+            onOpenFile={onOpenFile}
           />
         </>
       ) : (

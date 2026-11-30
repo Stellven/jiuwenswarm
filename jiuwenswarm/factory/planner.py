@@ -23,11 +23,14 @@ uncontracted node is added, and each node depends on at least its contract's
 predecessors (a planner may add ordering-only edges). The graph node takes its kind,
 title, capability and ``check`` (one verifier per output) from its node contract, so the
 planner chooses order, not obligations. The agent can still revise the graph afterwards,
-but a node's check never changes.
+but a node's check never changes: it is its contract's check, or, once the scheduler admitted
+a final for a preliminary contract, the check of that node's own final (a sibling's or an
+earlier final's checks never count; final_binding.py resolves the current final).
 """
 from __future__ import annotations
 
 import importlib
+import json
 import os
 
 FORMAT = 'factory.plan/1'
@@ -118,7 +121,7 @@ def graph_nodes(task, plan, node_contracts):
 def plan_for_task(task, plan=None):
     """(planner name, seed patch nodes) for a new task, or (None, None) to use the fixed suggestion."""
     from .node_contract import for_task
-    from .contract import load
+    from .contract import load_for_task
     if not task.get('contract_id'):
         if plan is not None:
             raise PlanError('A plan needs a task contract with node contracts')
@@ -135,14 +138,15 @@ def plan_for_task(task, plan=None):
         return None, None
     if plan is None:
         external = _external()
-        plan = external(task, load(task['contract_id']), node_contracts) if external else contract_plan(task, None, node_contracts)
+        plan = (external(task, load_for_task(task, task['contract_id']), node_contracts) if external
+                else contract_plan(task, None, node_contracts))
     found = check_plan(plan, node_contracts)
     if found:
         raise PlanError('The plan does not fit the node contracts: ' + '; '.join(found[:8]))
     return plan.get('planner', 'unnamed planner'), graph_nodes(task, plan, node_contracts)
 
 
-def contract_gate(host, task_id, after):
+def contract_gate(host, task_id, after, *, task=None):
     """Every revision of a planned graph keeps the contracted work: called on each plan patch.
 
     The agent may add its own nodes and reorder, retry or supersede work, but every node
@@ -151,7 +155,7 @@ def contract_gate(host, task_id, after):
     node may be a deliver node.
     """
     from .node_contract import check_spec, for_task
-    task = host.get_task(task_id)
+    task = task if task is not None else host.get_task(task_id)
     contracts = None
     if task.get('contract_id'):
         try:
@@ -163,6 +167,15 @@ def contract_gate(host, task_id, after):
             raise ValueError('node_contract needs a task contract with node contracts')
         return
     by_id = {c['node_id']: c for c in contracts['nodes']}
+    from .final_binding import FINAL_KIND
+    from .node_finalize import is_preliminary
+    # A finalized node carries the checks of ITS OWN admitted final (this graph node, the digest pinned on it);
+    # an unfinalized one carries its contract's checks. A sibling's or an earlier final's checks never count.
+    final_checks = {}
+    for (values,) in host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=?', (task_id, FINAL_KIND)):
+        record = json.loads(values)
+        if isinstance(record.get('final'), dict):
+            final_checks[(record.get('node_id'), record.get('digest'))] = check_spec(record['final'])
     active = [n for n in after.values() if n['state'] not in {'cancelled', 'superseded'}]
     covering = {}
     for node in active:
@@ -174,8 +187,12 @@ def contract_gate(host, task_id, after):
         if name not in by_id:
             raise ValueError(f'Node {node["node_id"]}: no node contract {name}')
         contract = by_id[name]
-        if node['kind'] != contract['kind'] or node.get('check') != check_spec(contract):
-            raise ValueError(f'Node {node["node_id"]} must keep the kind and checks of node contract {name}')
+        expected = check_spec(contract)
+        if node.get('final_contract') and is_preliminary(contract):
+            expected = final_checks.get((node['node_id'], node['final_contract']))
+        if node['kind'] != contract['kind'] or expected is None or node.get('check') != expected:
+            raise ValueError(f'Node {node["node_id"]} must keep the kind and checks of node contract {name}'
+                             + (' (as finalized for this node)' if node.get('final_contract') else ''))
         covering.setdefault(name, []).append(node)
     missing = [name for name in by_id if name not in covering]
     if missing:

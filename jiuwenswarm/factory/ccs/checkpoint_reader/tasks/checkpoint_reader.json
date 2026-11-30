@@ -1,0 +1,43 @@
+{
+  "objective": "Run the single-capsule pilot for weights.build_checkpoint_reader. Read its GUIDE, METHOD and component material. Use the task-owned branch and clean checkout at the pinned llama.cpp commit, provisioned from resources.source.copy_from. Create or modify the component in the owned checkout as the guide directs. Run the capsule verify capability on the complete diff against the pin and retain its verdict. Commit the scoped change locally after verification, then build the candidate with factory.builder. For the fixed candidate check, request only the capsule treatment (LLAMA_CHECKPOINT_INDEX=1), require the stderr engagement marker 'checkpoint_reader: active', and verify byte-identical stdout against the frozen bare reference. An inactive fallback leaves engagement unverified. Use fixed lab evaluation only. Label success as activation and greedy-parity smoke evidence. Do not claim speed or full capsule acceptance.",
+  "constraints": {
+    "owned_checkout_only": true,
+    "contract_immutable": true,
+    "local_commits_in_owned_checkout": true,
+    "push_or_publish": false,
+    "engine_slice": "checkpoint_range_index"
+  },
+  "allowed_effects": [
+    "process.exec",
+    "workspace.read",
+    "workspace.write",
+    "gpu.use"
+  ],
+  "target": "dgx-spark",
+  "budget": {
+    "max_turns": 12,
+    "wall_clock_s": 14400
+  },
+  "component_cc": "weights.build_checkpoint_reader",
+  "source": {
+    "subpath": "llama.cpp-checkpoint-reader",
+    "pre_integration_commit": "9048bad8d6e3a0f9f1726e238e451181c7e02613",
+    "branch": "cc10-checkpoint-reader"
+  },
+  "resources": {
+    "source": {
+      "checkout": "agent-workspace/llama.cpp-checkpoint-reader",
+      "copy_from": "${FACTORY_LLAMA_SOURCE}",
+      "base_commit": "9048bad8d6e3a0f9f1726e238e451181c7e02613",
+      "upstream": "https://github.com/ggml-org/llama.cpp"
+    },
+    "capsules": [
+      "weights.build_checkpoint_reader@1.0.0",
+      "factory.integration_skill",
+      "factory.builder",
+      "factory.engine_inspector",
+      "factory.lab_client",
+      "factory.evidence"
+    ]
+  }
+}

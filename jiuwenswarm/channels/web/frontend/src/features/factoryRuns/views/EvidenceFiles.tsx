@@ -1,12 +1,15 @@
 import { useDeferredValue, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import ReactMarkdown from 'react-markdown';
+import { staticBuild } from '../staticData';
 import remarkGfm from 'remark-gfm';
 import rehypeSlug from 'rehype-slug';
 import type { EvidenceFile, FileContent } from '../api';
 import { DataViewer } from './DataViewer';
 import { DiffViewer } from './DiffViewer';
+import { HtmlArtifact } from './HtmlArtifact';
 import { DigestBadge, EvidenceMetadata } from './EvidenceMetadata';
+import { ReplayLabel } from './NodeEvidence';
 import { RawDocument } from './RawDocument';
 import { TerminalViewer } from './TerminalViewer';
 import { documentFormat, evidenceKind, resolveEvidenceLink } from './dataModel';
@@ -24,6 +27,7 @@ type FileBrowserProps = {
   keyFiles?: { key: KeyFile; file: EvidenceFile }[];
   /** Every flagged key file in the run, by path. */
   keyFlags?: Map<string, KeyFile[]>;
+  replayByArtifact?: Map<string, unknown[]>;
 };
 
 export function KeyFileBadge({ flags }: { flags?: KeyFile[] }) {
@@ -51,6 +55,7 @@ export function EvidenceFileBrowser({
   onSelect,
   keyFiles = [],
   keyFlags,
+  replayByArtifact,
 }: FileBrowserProps) {
   const { label } = useViewerLabels();
   const { t } = useTranslation();
@@ -67,6 +72,7 @@ export function EvidenceFileBrowser({
     [files, search],
   );
   const visible = matches.slice(0, limit);
+  const fileReplay = (file: EvidenceFile) => file.artifact_ids?.flatMap((id) => replayByArtifact?.get(id) ?? []);
 
   return (
     <div className="factory-file-grid">
@@ -101,6 +107,7 @@ export function EvidenceFileBrowser({
                 <span>
                   <strong>{key.label}</strong>
                   {key.why && <small>{key.why}</small>}
+                  <ReplayLabel value={fileReplay(file)} />
                 </span>
                 <DigestBadge file={file} />
               </button>
@@ -123,6 +130,7 @@ export function EvidenceFileBrowser({
             >
               <span>{file.display_path || file.path}</span>
               <KeyFileBadge flags={keyFlags?.get(file.path)} />
+              <ReplayLabel value={fileReplay(file)} />
               <DigestBadge file={file} />
             </button>
           ))}
@@ -143,6 +151,7 @@ export function EvidenceFileBrowser({
         </div>
       </div>
       <div className="factory-file-content" data-testid="factory-runs-file-content">
+        {selectedFile && <ReplayLabel value={fileReplay(selectedFile)} />}
         {selectedFile ? (
           <EvidenceFilePreview
             key={selectedFile.path}
@@ -204,6 +213,7 @@ function ReportDocument({ file, name, resolveLink, onOpenFile }: { file: FileCon
               a: ({ href, children }) => {
                 if (!href) return <span>{children}</span>;
                 if (/^(https?:|mailto:)/i.test(href)) {
+                  if (staticBuild) return <span>{children}</span>;
                   return (
                     <a href={href} target="_blank" rel="noopener noreferrer">
                       {children}
@@ -270,7 +280,7 @@ export function EvidenceFilePreview({
   const title = file.display_path || file.path;
   const current = content?.path === file.path ? content : null;
   const metadata = current ?? file;
-  const kind = evidenceKind(metadata.path, metadata.display_path, current?.content);
+  const kind = evidenceKind(metadata.path, metadata.display_path, current?.content, metadata.media_type);
   const binary = current?.content.includes('\u0000');
   const status = file.integrity === 'missing' ? 'missing' : error ? 'error' : !current ? 'loading' : undefined;
   const titleAndTruncation = (
@@ -307,6 +317,9 @@ export function EvidenceFilePreview({
           </div>
         ) : kind === 'data' ? (
           <DataViewer name={fileName(current)} file={current} source={current.content} />
+        ) : kind === 'html' ? (
+          <HtmlArtifact title={title} file={file.integrity === 'mismatch' ? { ...current, integrity: 'mismatch' } : current}
+            resolveLink={resolveLink} onOpenFile={onOpenFile} />
         ) : kind === 'markdown' ? (
           <ReportDocument name={title} file={current} resolveLink={resolveLink} onOpenFile={onOpenFile} />
         ) : (

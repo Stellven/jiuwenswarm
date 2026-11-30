@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detectGraph, graphProgress } from '../src/features/factoryRuns/views/graphModel.ts';
+import { detectGraph, graphProgress, taskGraphTimeline } from '../src/features/factoryRuns/views/graphModel.ts';
 
 const taskId = 'spark-prefill';
 const contractId = 'spark-prefill-main';
@@ -160,4 +160,171 @@ test('replay highlights committed patches and attempt events while restoring pas
   const done = graphProgress(graph, { events, position: 5 });
   assert.equal(done.get('step:build').details.state, 'done');
   assert.deepEqual(done.get('step:build').details.attempt_ids, ['try-build']);
+});
+
+test('the task chain follows native completion order across curated steps', () => {
+  const packageNode = { node_id: 'package', depends_on: ['inspect'] };
+  const graph = detectGraph(
+    {
+      schema: 'factory.taskgraph/1',
+      task_id: taskId,
+      nodes: [inspect, build, packageNode].map((node) => ({ ...node, state: 'done' })),
+      history: [
+        { rev: 1, created: 10, patch: { add: [inspect, build, packageNode] } },
+        { rev: 2, created: 30, patch: { update: [{ node_id: 'inspect', state: 'done' }] } },
+        { rev: 3, created: 50, patch: { update: [{ node_id: 'package', state: 'done' }] } },
+        {
+          rev: 4,
+          created: 70.01,
+          origin: 'decision',
+          decision_rev: 7,
+          patch: { update: [{ node_id: 'build', state: 'done' }] },
+        },
+      ],
+    },
+    { contract, tasks: [{ task_id: taskId, contract_id: contractId }] },
+  );
+  const events = [
+    { id: taskId, created: 10, kind: 'task' },
+    { id: 'scheduling-summary', created: 63, kind: 'node_contract_final', graph_nodes: ['build', 'inspect'] },
+    { id: 'check-build', created: 45, kind: 'node_check', graph_nodes: ['build'] },
+    { id: 'read-package', created: 60, kind: 'observation' },
+    { id: `${taskId}:decision:7`, created: 70, kind: 'decision' },
+  ];
+  const at = (position) =>
+    taskGraphTimeline(graph, { events, position, curated: { steps: [] } }).map(({ planId, replayState }) => [
+      planId,
+      replayState,
+    ]);
+  assert.deepEqual(at(1), [['inspect', 'current'], ['package', 'not-reached'], ['build', 'not-reached']]);
+  assert.deepEqual(at(2), at(1));
+  assert.deepEqual(at(3), [['inspect', 'done'], ['package', 'current'], ['build', 'not-reached']]);
+  assert.deepEqual(at(4), [['inspect', 'done'], ['package', 'done'], ['build', 'current']]);
+  assert.deepEqual(at(5), [['inspect', 'done'], ['package', 'done'], ['build', 'done']]);
+});
+
+test('reopen resets downstream progress until the native terminal stop is reached', () => {
+  const release = { node_id: 'release', depends_on: ['build'] };
+  const graph = detectGraph({
+    schema: 'factory.taskgraph/1',
+    task_id: taskId,
+    nodes: [inspect, build, release],
+    history: [
+      { rev: 1, created: 10, patch: { add: [inspect, build, release] } },
+      { rev: 2, created: 20, patch: { update: [{ node_id: 'inspect', state: 'done' }] } },
+      { rev: 3, created: 30, patch: { update: [{ node_id: 'build', state: 'done' }] } },
+      { rev: 4, created: 35, patch: { reopen: [{ node_id: 'inspect', reason: 'Recheck inputs' }] } },
+      { rev: 5, created: 40, patch: { update: [{ node_id: 'inspect', state: 'done' }] } },
+    ],
+  });
+  const events = [
+    { id: `${taskId}:plan:3`, created: 30 },
+    { id: `${taskId}:plan:4`, created: 35 },
+    { id: `${taskId}:plan:5`, created: 40 },
+    { id: 'terminal-record', created: 45 },
+  ];
+  const runState = { state: 'stopped', since: 45, source: 'terminal-record' };
+  const at = (position) => taskGraphTimeline(graph, { events, position, runState }).map(({ replayState }) => replayState);
+  assert.deepEqual(at(1), ['done', 'done', 'current']);
+  assert.deepEqual(at(2), ['current', 'not-reached', 'not-reached']);
+  assert.deepEqual(at(3), ['done', 'current', 'not-reached']);
+  assert.deepEqual(at(4), ['done', 'stopped', 'stopped']);
+  assert.deepEqual(at(2), ['current', 'not-reached', 'not-reached']);
+});
+
+test('the chain gets capsule IDs from the exact admitted final node contract', () => {
+  const final = (node, digest, bound_ccs, task_id = taskId) => ({
+    task_id,
+    kind: 'node_contract_final',
+    values: { node_id: node, digest, final: { work: { bound_ccs } } },
+  });
+  const graph = detectGraph(
+    {
+      schema: 'factory.taskgraph/1',
+      task_id: taskId,
+      nodes: [inspect, { ...build, final_contract: 'bound' }],
+    },
+    {
+      observations: [
+        final('build', 'bound', ['factory.builder', 'engine.kv_reuse_lab']),
+        final('build', 'older', ['factory.source_workbench']),
+        final('inspect', 'bound', ['factory.capped_runner']),
+        final('build', 'bound', ['factory.node_check'], 'different-task'),
+      ],
+    },
+  );
+  assert.deepEqual(taskGraphTimeline(graph).map(({ boundCCs }) => boundCCs), [[], ['factory.builder', 'engine.kv_reuse_lab']]);
+});
+
+test('node and capsule verdicts come from the records visible at each replay position', () => {
+  const validator = 'engine.kv_reuse_lab';
+  const helper = 'factory.builder';
+  const sourcePath = 'records/observations.json';
+  const artifact = { name: 'artifact', kind: 'evidence', verifier: `${validator}.verify`, required: true };
+  const delivery = { name: 'delivery', kind: 'lab_request', required: true };
+  const check = { outputs: [artifact, delivery] };
+  const node = { ...build, depends_on: [], check, final_contract: 'binding' };
+  const rawCheck = (obs_id, created, entry, passed, verifier, state = 'finished') => ({
+    kind: 'node_check',
+    task_id: taskId,
+    obs_id,
+    created,
+    values: { node_id: 'build', output: entry.name, entry, state, passed, verifier },
+  });
+  const graph = detectGraph({
+    schema: 'factory.taskgraph/1',
+    task_id: taskId,
+    nodes: [node],
+    history: [
+      { rev: 1, created: 10, patch: { add: [node] } },
+      { rev: 2, created: 46, patch: { reopen: [{ node_id: 'build', reason: 'Recheck against new contracts' }] } },
+    ],
+  }, {
+    observations: [
+      {
+        kind: 'node_contract_final',
+        values: { node_id: 'build', digest: 'binding', final: { work: { bound_ccs: [validator, helper] } } },
+      },
+      rawCheck('blocked-check', 20, artifact, false, { cc: validator, state: 'blocked', passed: false }),
+      rawCheck('started-check', 25, artifact, false, undefined, 'running'),
+      rawCheck('host-refused-check', 30, artifact, false, { cc: validator, state: 'succeeded', passed: true }),
+      rawCheck('sealed-artifact-check', 35, artifact, true, { cc: validator, state: 'succeeded', passed: true }),
+      rawCheck('delivery-check', 40, delivery, true),
+      rawCheck('other-settings', 50, { ...artifact, criteria: ['Other inputs'] }, true, { cc: validator, passed: true }),
+    ],
+  });
+  const events = [
+    { id: 'task', kind: 'task', created: 11 },
+    { id: 'scheduler-overview', kind: 'node_contract_final', created: 45 },
+    { id: 'blocked-check', kind: 'node_check', created: 20 },
+    { id: 'started-check', kind: 'node_check', created: 25 },
+    { id: 'host-refused-check', kind: 'node_check', created: 30 },
+    { id: 'sealed-artifact-check', kind: 'node_check', created: 35 },
+    { id: 'delivery-check', kind: 'node_check', created: 40 },
+    { id: `${taskId}:plan:2`, kind: 'revise', created: 46 },
+    { id: 'other-settings', kind: 'node_check', created: 50 },
+  ];
+  const at = (position) => taskGraphTimeline(graph, {
+    events, position, curated: { steps: [] }, files: [{ path: sourcePath }],
+  })[0];
+  assert.deepEqual(at(2), at(1));
+  assert.deepEqual(at(3).nodeVerifier, {
+    status: 'fail', records: [{ id: 'blocked-check', output: 'artifact', path: sourcePath }],
+  });
+  const cc = (position, id) => at(position).capsuleFacts.find((fact) => fact.id === id);
+  assert.equal(cc(3, validator).verifier, 'fail');
+  assert.equal(at(4).nodeVerifier.status, 'fail');
+  assert.equal(cc(4, validator).verifier, 'fail');
+  assert.equal(at(5).nodeVerifier.status, 'fail');
+  assert.equal(cc(5, validator).verifier, 'pass');
+  assert.equal(at(6).nodeVerifier.status, 'pass');
+  assert.equal(cc(6, validator).verifier, 'pass');
+  assert.deepEqual(at(7).nodeVerifier.records.map(({ id }) => id), ['delivery-check', 'sealed-artifact-check']);
+  assert.equal(at(7).nodeVerifier.status, 'pass');
+  assert.equal(cc(7, helper).verifier, 'no-cc-verifier-record');
+  assert.deepEqual(at(8).nodeVerifier, { status: 'no-node-check', records: [] });
+  assert.deepEqual(at(9).nodeVerifier, {
+    status: 'pass', records: [{ id: 'other-settings', output: 'artifact', path: sourcePath }],
+  });
+  assert.equal(at(5).nodeVerifier.status, 'fail');
 });

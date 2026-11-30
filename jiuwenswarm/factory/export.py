@@ -196,9 +196,12 @@ def export_task(task_id, out, home=None, extra_files=()):
         for cid in sorted(contract_ids):
             if cid in historical:
                 continue
-            from .contract import load
+            from .contract import load, load_for_task
             try:
-                contract = load(cid)
+                # A task pinned to a checked-in contract revision exports that revision.
+                revised = cid == task.get('contract_id') and ((task.get('constraints') or {}) if isinstance(
+                    task.get('constraints'), dict) else {}).get('contract_revision')
+                contract = load_for_task(task, cid) if revised else load(cid)
             except FileNotFoundError:
                 omissions.append(dict(contract_id=cid, reason='operator_contract_unavailable'))
                 origins.append(dict(contract_id=cid, source='unavailable', path=None))

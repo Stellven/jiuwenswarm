@@ -1,0 +1,112 @@
+cc: '2'
+id: weights.build_expert_precision_bank
+version: 1.0.0
+materials:
+  guide:
+    path: GUIDE.md
+  method:
+    path: METHOD.md
+  ontology:
+    path: ONTOLOGY.yaml
+  source_map:
+    path: SOURCE-MAP.md
+  expert_precision_bank:
+    path: components/expert_precision_bank/component.yaml
+  gate_sample:
+    path: samples/gate.cpp
+  info_markers_sample:
+    path: samples/info_markers.cpp
+  remap_ids_sample:
+    path: samples/remap_ids.cpp
+  bank_matmul_sample:
+    path: samples/bank_matmul.cpp
+  helpers:
+    path: helpers/README.md
+  marker_checker:
+    path: helpers/check_markers.py
+  stats_checker:
+    path: helpers/check_stats.py
+  output_comparer:
+    path: helpers/compare_outputs.py
+  remap_replay:
+    path: helpers/remap_ids.py
+  task:
+    path: tasks/expert_precision_bank.json
+  verifier:
+    path: run.py
+  validation:
+    path: VALIDATION.md
+  gate_verifier:
+    path: helpers/verify_gate.py
+  churn_verifier:
+    path: helpers/verify_churn.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  verify:
+    does: Check a candidate expert precision bank diff for applicability, source scope, gate and log signatures,
+      and best-effort C++ syntax of new files.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      diff_path:
+        kind: text
+        optional: true
+        description: Patch against the supplied checkout; omit to check working changes against HEAD.
+      env_gate:
+        kind: text
+        optional: true
+        description: LLAMA_EXPERT_PRECISION_BANKS (the only accepted value).
+      markers:
+        kind: json
+        optional: true
+        description: Additional required INFO marker prefixes.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    gives:
+      done:
+        kind: json
+        description: Whether all mandatory static checks passed and no syntax error was observed.
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required:
+            - name
+            - status
+            - stage
+            - detail
+            properties:
+              name:
+                type: string
+              status:
+                enum:
+                - pass
+                - fail
+                - skipped
+                - inconclusive
+                - info
+              stage:
+                enum:
+                - native CC execution
+                - compile
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec

@@ -2,21 +2,26 @@ import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CapsuleChips } from '../cc/CapsuleChips';
 import type { Run } from '../api';
-import { groupRunEntries, runListEntries } from './runListModel';
+import { staticBuild } from '../staticData';
+import { contractDemoRuns, groupRunEntries, runListEntries } from './runListModel';
 import { useViewerLabels } from './viewerLabels';
 
 export function FactoryRunList({
   runs,
   selected,
   onSelect,
+  engineViewer = false,
 }: {
   runs: Run[];
   selected: string;
   onSelect: (id: string) => void;
+  engineViewer?: boolean;
 }) {
   const { t } = useTranslation();
   const { label, lang } = useViewerLabels();
   const entries = useMemo(() => runListEntries(runs), [runs]);
+  const demos = useMemo(() => runListEntries(contractDemoRuns(runs)), [runs]);
+  const [listView, setListView] = useState<'demo' | 'all'>('demo');
   const [showEverything, setShowEverything] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const groups = useMemo(() => groupRunEntries(entries, showEverything), [entries, showEverything]);
@@ -28,8 +33,13 @@ export function FactoryRunList({
         hour: '2-digit',
         minute: '2-digit',
         hourCycle: 'h23',
-        timeZone: 'UTC',
+        timeZone: 'America/New_York',
       }),
+    [lang],
+  );
+
+  const runDate = useMemo(
+    () => new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric', timeZone: 'America/New_York' }),
     [lang],
   );
 
@@ -37,7 +47,11 @@ export function FactoryRunList({
     <div className="factory-run-list" data-testid="factory-runs-list">
       {(() => {
         const render = (items: typeof entries): ReactNode => items.map(({ run, source, shortId }) => {
-        const updated = Number.isFinite(run.updated) && run.updated > 0 ? new Date(run.updated * 1000) : null;
+        const demoDate = listView === 'demo' && run.contract_demo;
+        const seconds = demoDate ? run.created : run.updated;
+        const timestamp = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
+          ? new Date(seconds * 1000)
+          : null;
         const status =
           run.status === 'replay'
             ? label('runReplay')
@@ -54,21 +68,21 @@ export function FactoryRunList({
             aria-pressed={run.id === selected}
             onClick={() => onSelect(run.id)}
           >
-            <strong title={run.name} data-testid="factory-runs-run-name">
-              {run.demo && <span className="factory-run-demo-badge" data-testid="factory-runs-run-demo">Demo</span>}
+            <strong className={run.demo ? 'factory-run-demo-name' : undefined} title={run.name} data-testid="factory-runs-run-name">
+              {run.demo && !run.contract_demo && <span className="factory-run-demo-badge" data-testid="factory-runs-run-demo">Demo</span>}
               {run.name}
             </strong>
             <span className="factory-run-meta">
               <span className="factory-run-kind" data-testid="factory-runs-run-kind" data-variant={run.kind}>
                 {label(run.kind === 'bundle' ? 'runExport' : 'runHome')}
               </span>
-              {updated && (
+              {timestamp && (
                 <time
-                  dateTime={updated.toISOString()}
-                  title={updated.toISOString()}
-                  data-testid="factory-runs-run-updated"
+                  dateTime={timestamp.toISOString()}
+                  title={date.format(timestamp) + ' ET'}
+                  data-testid={demoDate ? 'factory-runs-run-date' : 'factory-runs-run-updated'}
                 >
-                  {date.format(updated)} UTC
+                  {demoDate ? runDate.format(timestamp) : date.format(timestamp) + ' ET'}
                 </time>
               )}
               <span className="factory-run-status" data-testid="factory-runs-run-status">
@@ -85,18 +99,63 @@ export function FactoryRunList({
               </small>
             )}
           </button>
-          <CapsuleChips value={[run.task_id,run.objective]} />
+          {(!demos.length || listView === 'all') && <CapsuleChips value={[run.task_id, run.objective]} />}
           </Fragment>
         );
       });
-        if (!groups.demo.length) return render(entries);
+        if (demos.length) {
+          return (
+            <>
+              <nav className="factory-tabs" aria-label="Run lists" data-testid="factory-runs-list-tabs">
+                <button type="button" data-testid="factory-runs-list-demo" aria-pressed={listView === 'demo'} onClick={() => {
+                  setListView('demo');
+                  if (!demos.some(({ run }) => run.id === selected)) onSelect(demos[0].run.id);
+                }}>Demo</button>
+                {!staticBuild && (
+                  <button type="button" data-testid="factory-runs-list-all" aria-pressed={listView === 'all'} onClick={() => setListView('all')}>All runs</button>
+                )}
+              </nav>
+              <section
+                className="factory-run-group"
+                data-testid={listView === 'demo' ? 'factory-runs-demo-group' : 'factory-runs-all-group'}
+                aria-label={listView === 'demo' ? 'Demo contracts' : 'All runs'}
+              >
+                {render(listView === 'demo' ? demos : entries)}
+              </section>
+            </>
+          );
+        }
+        if (engineViewer) {
+          return (
+            <>
+              <section className="factory-run-group" data-testid="factory-runs-demo-group" aria-label="Demo">
+                <h2 className="factory-run-group-title">Demo</h2>
+                {render([...groups.demo, ...groups.featured])}
+              </section>
+            </>
+          );
+        }
+        if (!groups.featured.length && !groups.history.length && !groups.demo.length) return render(entries);
         const selectedInRest = groups.rest.some(({ run }) => run.id === selected);
         return (
           <>
-            <section className="factory-run-group" data-testid="factory-runs-demo-group" aria-label="Demo">
-              <h2 className="factory-run-group-title">Demo</h2>
-              {render(groups.demo)}
-            </section>
+            {groups.featured.length > 0 && (
+              <section className="factory-run-group" data-testid="factory-runs-featured-group" aria-label="Featured run">
+                {render(groups.featured)}
+              </section>
+            )}
+            {groups.history.length > 0 && (
+              <section className="factory-run-group" data-testid="factory-runs-history-group" aria-label="Run history">
+                <h2 className="factory-run-group-title">History</h2>
+                {render(groups.history)}
+              </section>
+            )}
+            {groups.demo.length > 0 && (
+              <section className="factory-run-group" data-testid="factory-runs-demo-group" aria-label="Demo">
+                <h2 className="factory-run-group-title">Demo</h2>
+                {render(groups.demo)}
+              </section>
+            )}
             {groups.rest.length + groups.hidden > 0 && !(showHidden || selectedInRest) && (
               <button
                 type="button"

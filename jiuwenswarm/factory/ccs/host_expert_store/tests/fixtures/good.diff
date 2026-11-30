@@ -1,0 +1,21 @@
+diff --git a/src/llama-host-expert-store.cpp b/src/llama-host-expert-store.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-host-expert-store.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void LLAMA_LOG_INFO(const char *);
++inline void fixture_report(bool admitted) {
++    static const char * gate = std::getenv("LLAMA_HOST_EXPERT_STORE");
++    static const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        LLAMA_LOG_INFO("host_expert_store: inactive (fixture)");
++        return;
++    }
++    LLAMA_LOG_INFO("host_expert_store: active budget_mib=%zu policy=%s");
++    LLAMA_LOG_INFO("host_expert_store: stats hits=%zu misses=%zu evictions=%zu advised_bytes=%zu peak_bytes=%zu");
++    (void) enabled;
++}

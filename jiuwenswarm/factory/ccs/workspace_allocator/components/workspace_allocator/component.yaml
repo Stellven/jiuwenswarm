@@ -1,0 +1,46 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - src/CMakeLists.txt
+    - src/llama-context.cpp
+    - src/llama-context.h
+    - src/llama-workspace-ledger.cpp
+    - src/llama-workspace-ledger.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: Any model decoded through `llama_context`; the target case is a MoE checkpoint on unified memory.
+  dtype: any
+configuration:
+  env:
+    LLAMA_WORKSPACE_BUDGET: '1'
+    LLAMA_WORKSPACE_BUDGET_MIB: '2048'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_WORKSPACE_BUDGET_MIB to request a budget when no ledger grant is supplied; the effective budget is clamped to admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: workspace_allocator: active budget_mib=<n> n_ubatch=<n>'
+  - 'INFO on bypass or failure: workspace_allocator: inactive (<reason>)'
+  - 'INFO at context teardown: workspace_allocator: stats reserved_bytes=<n> peak_bytes=<n> n_ubatch_requested=<n> n_ubatch_admitted=<n> reserves=<n> alloc_failures=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_WORKSPACE_BUDGET unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the workspace_allocator: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Measure candidate sizes with the scheduler's measure-only call and allocate only the admitted one.
+  - >-
+    Lower `n_ubatch` only to a divisor of `n_batch`, report the admitted value, and leave ineligible contexts unchanged.
+  - >-
+    Leave the graph allocator, the scheduler and the stock allocation-failure fallback unchanged.
+  - >-
+    Read the gate only after the early return of `sched_reserve` and compute nothing with the gate unset.
+rollback:
+  source: Unset LLAMA_WORKSPACE_BUDGET. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: prerequisite
+modifies_region: [M.compute_workspace, M.memory_budget, L5.micro_batch]

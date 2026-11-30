@@ -241,4 +241,8 @@ def dispatch(store, task_id, operation, inputs):
     locks.mkdir(exist_ok=True)
     with (locks / (hashlib.sha256(str(workbench.root).encode()).hexdigest() + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        from .extensions import task_hooks
+        task = workbench.store.get_task(task_id)
+        for hook, config in task_hooks('source_guard', task):
+            hook(workbench.store, task, config, operation, inputs)
         return {'result': getattr(workbench, operation)(inputs)}

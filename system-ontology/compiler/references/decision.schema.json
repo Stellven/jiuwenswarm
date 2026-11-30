@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "intent.decision/1 — compact semantic decision authored by the agent",
+  "description": "Everything the agent must reason about and decide. Deterministic ontology facts (hashes, misfits, target definitions, undecided texts, evidence screening, must-rule verbatim texts) are attached by assemble.py, never copied by the agent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "request_id", "objective", "scope", "arms", "obligations"],
+  "properties": {
+    "schema": {"const": "intent.decision/1"},
+    "request_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+    "written_by": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent"],
+      "properties": {
+        "agent": {"type": "string"},
+        "instructions": {"type": "string"}
+      }
+    },
+    "objective": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "in_target_terms"],
+      "properties": {
+        "kind": {"enum": ["characterize", "enable", "change", "improve", "deliver"]},
+        "in_target_terms": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "requirements": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "aims_at": {"type": "string"},
+            "relation": {"enum": ["at_most", "at_least", "below_ref", "above_ref"]},
+            "observed_by": {"type": "string"},
+            "changes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["part"],
+                "properties": {"part": {"type": "string"}, "form_added": {"type": "string"}}
+              }
+            },
+            "optional": {"type": "boolean"},
+            "capability": {"type": "string"},
+            "items": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "mechanism": {"type": "string"},
+        "because": {"type": "array", "items": {"type": "string", "pattern": "^M[0-9]+$"}},
+        "not_also": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "because"],
+          "properties": {"kind": {"type": "string"}, "because": {"type": "string"}}
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["parts"],
+      "properties": {
+        "means_bounded_by": {"$ref": "#/$defs/U"},
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node_type", "role"],
+            "properties": {
+              "node_type": {"type": "string"},
+              "role": {"enum": ["changed", "relied_on"]},
+              "why": {"type": "string"},
+              "change": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "form_added": {"type": "string"},
+                  "takes": {"type": "string"},
+                  "takes_from_need": {"$ref": "#/$defs/N"},
+                  "gives": {"type": "string"},
+                  "owns_state": {"type": "string"}
+                }
+              },
+              "stays": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "forms": {"type": "array", "items": {"type": "string"}},
+                  "choices": {"type": "array", "items": {"type": "string"}},
+                  "because_quote": {"type": "string"}
+                }
+              }
+            },
+            "if": {"properties": {"role": {"const": "relied_on"}}},
+            "then": {"not": {"anyOf": [{"required": ["change"]}, {"required": ["stays"]}]}}
+          }
+        }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "description": "Concrete proposals for undefined request fields (e.g., required_outputs, catalog, acceptance flags).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "raw_value", "proposal", "rationale"],
+        "properties": {
+          "field": {"type": "string"},
+          "raw_value": {},
+          "proposal": {"type": "string"},
+          "rationale": {"type": "string"},
+          "ask_owner": {"type": "string"}
+        }
+      }
+    },
+    "arms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["list"],
+      "properties": {
+        "list": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "settings"],
+            "properties": {
+              "id": {
+                "anyOf": [
+                  {"enum": ["reference", "changed", "off", "on", "delivered"]},
+                  {"type": "string", "pattern": "^on-[a-z0-9-]+$"}
+                ]
+              },
+              "settings": {"type": "string", "minLength": 3}
+            }
+          }
+        },
+        "held_equal": {"type": "array", "items": {"type": "string"}},
+        "recorded_settings": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "not_observed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requirement", "because"],
+        "properties": {"requirement": {"type": "string"}, "because": {"type": "string"}}
+      }
+    },
+    "obligations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/obligation"}
+    },
+    "extra_needs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "need", "says", "settled_by"],
+        "properties": {
+          "id": {"$ref": "#/$defs/N"},
+          "need": {"enum": ["evidence", "description", "input", "instrument"]},
+          "says": {"type": "string"},
+          "met": {"enum": [false, "unknown"]},
+          "owner": {"type": "string"},
+          "settled_by": {"type": "string"},
+          "for_requirement": {"type": "string"},
+          "produced_by_node_type": {"type": "string"}
+        }
+      }
+    },
+    "extra_undecided": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "in", "about", "says", "question", "owner"],
+        "properties": {
+          "id": {"$ref": "#/$defs/U"},
+          "in": {"enum": ["the request", "the contract"]},
+          "about": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+          "says": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+          "question": {"type": "string"},
+          "owner": {"type": "string"}
+        }
+      }
+    },
+    "extra_target_defects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["about", "quote", "says", "owner"],
+        "properties": {
+          "about": {"type": "string"},
+          "quote": {"type": "string"},
+          "says": {"type": "string"},
+          "owner": {"type": "string"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "U": {"type": "string", "pattern": "^U-[a-z0-9-]+$"},
+    "N": {"type": "string", "pattern": "^N-[a-z0-9-]+$"},
+    "O": {"type": "string", "pattern": "^O[0-9]+$"},
+    "dep": {"type": "string", "pattern": "^(N-[a-z0-9-]+|O[0-9]+)$"},
+    "verdict": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["rule", "instrument"],
+          "properties": {"rule": {"type": "string", "minLength": 8}, "instrument": {"type": "string", "minLength": 4}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["withheld", "until_then", "rule_once_decided"],
+          "properties": {
+            "withheld": {"anyOf": [{"$ref": "#/$defs/U"}, {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/U"}}]},
+            "until_then": {"enum": ["report", "not judged"]},
+            "rule_once_decided": {"type": "string", "minLength": 8},
+            "instrument": {"type": "string", "minLength": 4}
+          },
+          "if": {"properties": {"until_then": {"const": "report"}}},
+          "then": {"required": ["instrument"]}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["opinion", "reviewer"],
+          "properties": {
+            "opinion": {"type": "string", "minLength": 8},
+            "reviewer": {"type": "string", "minLength": 3},
+            "who_could_automate": {"type": "string"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["none", "who_could"],
+          "properties": {
+            "none": {"type": "string", "minLength": 8},
+            "who_could": {"type": "string", "minLength": 3},
+            "instrument": {"type": "string", "minLength": 4}
+          }
+        }
+      ]
+    },
+    "obligation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "form", "statement", "from", "judged_by", "verdict"],
+      "properties": {
+        "id": {"$ref": "#/$defs/O"},
+        "form": {"enum": ["provide", "bound", "invariant", "report"]},
+        "statement": {"type": "string", "minLength": 8},
+        "from": {
+          "type": "object", "additionalProperties": false, "required": ["origin"],
+          "properties": {
+            "origin": {"enum": ["request", "kind", "node_type_rule", "target_requirement", "output_level", "agent"]},
+            "item": {"type": "string"},
+            "quote": {"type": "string"},
+            "field": {"type": "string"},
+            "part": {"type": "string"},
+            "requirement": {"type": "string"},
+            "as": {"enum": ["aim", "guard", "report"]},
+            "because": {"type": "string"}
+          }
+        },
+        "deliverable": {
+          "type": "object", "additionalProperties": false, "required": ["kind"],
+          "properties": {
+            "kind": {"enum": ["source_change", "build", "evidence", "description", "report", "container", "prepared_model_files"]},
+            "named": {"type": "string"},
+            "proposal": {"type": "boolean"},
+            "part_of": {"$ref": "#/$defs/O"},
+            "verifies": {"type": "array", "items": {"type": "string"}},
+            "per_arm": {"type": "boolean"},
+            "also": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "bound": {
+          "type": "object", "additionalProperties": false, "required": ["relation", "basis"],
+          "properties": {
+            "relation": {"enum": ["at_most", "at_least", "no_worse_than_ref", "below_ref", "above_ref", "holds"]},
+            "basis": {"enum": ["absolute", "relative_to_ref"]},
+            "quantity": {"type": "string"},
+            "against": {"type": "string"}
+          }
+        },
+        "observe": {"type": "string", "minLength": 3},
+        "arms": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "level": {"enum": ["bit_exact", "distribution_exact", "numeric", "approximate", "within_ref_spread"]},
+        "judged_by": {"enum": ["inspection", "comparison", "measurement", "review"]},
+        "verdict": {"$ref": "#/$defs/verdict"},
+        "depends_on": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/dep"}}
+      },
+      "allOf": [
+        {"if": {"properties": {"form": {"const": "provide"}}}, "then": {"required": ["deliverable"]}},
+        {"if": {"properties": {"form": {"const": "bound"}}}, "then": {"required": ["observe", "bound"]}},
+        {"if": {"properties": {"form": {"enum": ["invariant", "report"]}}}, "then": {"required": ["observe"]}},
+        {"if": {"properties": {"form": {"const": "report"}}}, "then": {"properties": {"verdict": {"anyOf": [{"required": ["none"]}, {"required": ["opinion"]}]}}}},
+        {"if": {"properties": {"form": {"enum": ["bound", "invariant"]}}}, "then": {"properties": {"verdict": {"not": {"required": ["none"]}}}}}
+      ]
+    }
+  }
+}

@@ -4,8 +4,10 @@ import {
   collapseEvents,
   curatedStepFor,
   keyFilesFor,
+  keyFileRoles,
   keyFlags,
   presentEvent,
+  recordedCheckRoles,
 } from '../src/features/factoryRuns/views/storyModel.ts';
 import {
   collapsibleNodes,
@@ -51,6 +53,35 @@ const files = [
 test('a curated step shows its presentation title next to the original kind', () => {
   const shown = presentEvent(event(1, 'task', 'objective', { presentation_title: 'The task', step: 1 }));
   assert.deepEqual(shown, { title: 'The task', kind: 'task', curated: true });
+});
+
+test('step badges reflect cited checks and keep delivery acceptance distinct from method verification', () => {
+  const ref = (id) => ({ table: 'observations', id, source_home: 'home' });
+  const observations = [
+    { obs_id: 'final', kind: 'node_contract_final' },
+    { obs_id: 'check', kind: 'node_check', source_artifacts: ['sealed'],
+      values: { node_id: 'plan', output: 'plan', passed: true, verifier: { cc: 'plan.workbench', passed: true } } },
+    { obs_id: 'assessment', kind: 'node_check',
+      values: { node_id: 'measure', output: 'report', passed: true, refs: { evidence_ids: ['load'] } } },
+    { obs_id: 'receipt', kind: 'lab_report', values: { valid: true } },
+    { obs_id: 'future', kind: 'node_check', created: 100,
+      values: { node_id: 'measure', passed: true, verifier: { cc: 'later.workbench', passed: true } } },
+  ];
+  const selected = (kind, ...records) => ({ ...curated.steps[0], original_kind: kind, node_id: 'measure', records, created: 50 });
+  assert.deepEqual(recordedCheckRoles(selected('node_check', ref('check'), ref('final')), observations), [
+    'CC verifier', 'Node verifier',
+  ]);
+  assert.deepEqual(recordedCheckRoles(selected('node_contract_final', ref('final')), observations), ['Scheduler']);
+  assert.deepEqual(recordedCheckRoles(selected('capped_run', ref('load'), ref('future')), observations), ['Node verifier']);
+  assert.deepEqual(recordedCheckRoles(selected('lab_report', ref('receipt')), observations), ['Lab agent']);
+  const report = selected('lab-delivery', { table: 'file', id: 'evidence/lab/report.json', role: 'Lab agent' });
+  assert.deepEqual(recordedCheckRoles(report, observations), ['Lab agent']);
+  const unlabelled = selected('lab-delivery', { table: 'file', id: 'evidence/lab/report.json' });
+  assert.deepEqual(recordedCheckRoles(unlabelled, observations), []);
+  const unknownRole = selected('lab-delivery', { table: 'file', id: 'evidence/lab/report.json', role: 'Somebody' });
+  assert.deepEqual(recordedCheckRoles(unknownRole, observations), []);
+  assert.deepEqual(keyFileRoles({ artifact_ids: ['sealed'] }, selected('node_check'), observations), ['CC verifier', 'Node verifier']);
+  assert.deepEqual(recordedCheckRoles({ ...selected('attempt'), stages: ['runtime'] }, observations), []);
 });
 
 test('raw kinds get a readable title and keep the original kind', () => {

@@ -1,0 +1,148 @@
+cc: '2'
+id: factory.scheduler
+version: 1.2.0
+materials:
+  skill:
+    path: SKILL.md
+  verification:
+    path: VERIFICATION-UNITS.json
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  brief:
+    does: What the scheduler reads before it finalizes one node - the preliminary node contract with its
+      slots and bounds, a draft final contract, accepted upstream outputs, earlier failures, finals and
+      refused proposals, the capsules it may bind and the machine state. It carries the whole task contract
+      and every node contract, the plan with this node's neighbours, the planner's briefing for this node,
+      the admitted finals, accepted checks, cited evidence and capped runs of the done nodes, the operator
+      records, halts and refusals of the run, the job queue, and per capsule its cc.yaml, docs, verification
+      units, files and where this run bound it before. Large items are cut with a note naming the read.
+    takes:
+      node_id: text
+    gives:
+      brief: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  propose:
+    does: Propose the final node contract for one node. Control code admits it only if it is more concrete
+      or stricter than the preliminary contract, never weaker, and returns the recorded change or the
+      reasons for refusal.
+    takes:
+      node_id: text
+      final: json
+      rationale: text
+    gives:
+      result: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  capsule:
+    does: Read one capsule of the factory catalog - without path, the list of files in its folder; with path,
+      one text file from that folder (60000 characters from offset). Read-only; the path must stay inside the
+      capsule folder.
+    takes:
+      id: text
+      path:
+        kind: text
+        optional: true
+        description: A file path relative to the capsule folder, with / separators, as the file list gives it.
+      offset:
+        kind: json
+        optional: true
+        description: Character offset to read from (default 0); a cut file gives next_offset.
+        schema:
+          type: integer
+          minimum: 0
+    gives:
+      capsule: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  evidence:
+    does: Read one record of this task in full - an observation (node check, capped run, operator record,
+      final contract), an artifact's whole text, an attempt or a decision - 200000 characters from offset.
+      Read-only.
+    takes:
+      id: text
+      offset:
+        kind: json
+        optional: true
+        description: Character offset to read from (default 0); a cut record gives next_offset.
+        schema:
+          type: integer
+          minimum: 0
+    gives:
+      record: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  revise:
+    does: After a failed check of this node (a revise turn), propose revision n+1 of the node's final contract for
+      the next attempt - a more specific method, another or an added capsule, more guidance or criteria - with a
+      rationale and an optional brief for the worker (what failed, evidence ids, what to change, capsule method
+      sections to follow). Control code checks it against the preliminary contract exactly like a first final
+      (never weaker) and refuses a repeat of an earlier final; the node restarts under the new final. Bounded by the
+      node's attempt limit. It cannot pass a check, change a verifier or its inputs, or excuse a failure.
+    takes:
+      node_id: text
+      final: json
+      rationale: text
+      worker_brief:
+        kind: json
+        optional: true
+        description: '{"what_failed": text, "what_to_change": text, "evidence_ids": [record ids], "cc_sections": [{"cc", "path"?, "section"?}]}'
+    gives:
+      result: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  cc_request:
+    does: Ask for a capsule fix, a revised capsule or a new capsule when no capsule in the catalog can do what this
+      node needs. Recorded with its evidence and reason; the node is held awaiting the capsule and the request goes to
+      the CC factory (or to the operator when none is configured).
+    takes:
+      node_id: text
+      kind: text
+      target:
+        kind: json
+        optional: true
+        description: '{"cc": capsule id, "version"?: text} for kind fix or revise'
+      capability:
+        kind: text
+        optional: true
+        description: The capability a new capsule must provide (kind new).
+      evidence_ids: json
+      why: text
+    gives:
+      result: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  replan:
+    does: Stop the run and return to the planner when the plan itself is wrong (repeated failures a node-level change
+      cannot fix, a wrong decomposition, a missing node). Recorded with the reason and evidence; the run pauses and
+      the planner seam produces a new preliminary plan that keeps the done nodes whose contracts survive.
+    takes:
+      node_id: text
+      reason: text
+      evidence_ids: json
+    gives:
+      result: json
+    needs:
+    - python
+    changes:
+    - process.exec

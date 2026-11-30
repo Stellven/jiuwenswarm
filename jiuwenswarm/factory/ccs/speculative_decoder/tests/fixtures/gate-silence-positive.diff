@@ -1,0 +1,21 @@
+diff --git a/tools/server/server-spec-depth.cpp b/tools/server/server-spec-depth.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/server/server-spec-depth.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void LOG_INF(const char *);
++inline void fixture_report(bool admitted) {
++    static const char * gate = std::getenv("LLAMA_SPEC_DEPTH_CONTROL");
++    static const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        LOG_INF("speculative_decoder: inactive (fixture)");
++        return;
++    }
++    LOG_INF("speculative_decoder: active depth_max=%zu marginal_cost_pct=%zu");
++    LOG_INF("speculative_decoder: stats drafts=%zu tokens_drafted=%zu tokens_accepted=%zu depth_changes=%zu depth_last=%zu depth_max=%zu");
++    (void) enabled;
++}

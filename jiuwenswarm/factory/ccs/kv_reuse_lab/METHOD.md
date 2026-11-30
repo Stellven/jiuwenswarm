@@ -7,3 +7,49 @@
 `estimate(spec)` requires layout `mha` with layers,tokens,bits,kv_heads,head_dim, or layout `mla` with layers,tokens,bits,latent_dim,rope_dim; optional batch,group_size,scale_bytes. MHA/GQA stores K and V per KV head; compressed MLA here stores one latent plus positional key. Verify the actual backend layout: expanded MLA, DeepSeek v4 compressed/windowed/indexer state, padding and quantization layouts may differ and require another formula. Never substitute a generic two-KV-head MHA estimate for MLA. Quantized estimates include group scale bytes and are explicitly approximate; they grant no admission or exact quality claim.
 
 GB10 has unified memory: count its shared pool once. Use operator-supplied actual capacity (including a 64 GB target if configured), measured residency, OS/model/workspace allocations and reserve; do not add CPU RAM to GPU VRAM. ARM64, CUDA capability and model-specific DeepSeek v4.1 support remain unverified. Evaluate exact token equality separately from speed, hit rate and resident bytes. Compare cold/warm shared-prefix and no-prefix workloads, release/COW pressure, tenant isolation and changed revision invalidation. Retain actual runtime traces before a performance or engagement claim.
+
+## Factory-stage CPU fixture
+
+Use a public sliding-window GGUF under 1 GB on a caller-supplied CPU host. Use the
+same executable and model in both runs. Start one CPU-only server at a time
+after local admission. Disable device offload and run stock flags first, then
+add `--swa-full --ctx-checkpoints 32`. In each run enable `cache_prompt` and send
+the same two tokenized questions over a shared document of about 1.5 attention
+windows. Keep separate startup and request logs.
+
+`verify_cpu_fixture(evidence)` takes `model` with `bytes`, `sha256` and
+`window_tokens`, `executable_sha256`, two `request_tokens` lists and
+`configurations.stock` and `configurations.configured`. In both configurations
+include `model_sha256`, `executable_sha256`, `extra_args`, `cache_prompt`,
+`startup_log` and two `request_logs` slices. This CC verifier checks CPU
+placement, the effective SWA mode and the first cached-token count in each
+request. The target lab evaluates performance after delivery.
+
+In this run, a Spark wrapper around `cpu_fixture.py` (kept with the run records)
+used the delivered binary on a 253 MB Gemma 3 fixture. Both configurations
+reused all 769 shared tokens of the 788-token follow-up with `cache_prompt`
+enabled. Stock already reported a maximum of 32 context checkpoints. The
+configured log additionally confirmed full-size SWA. The fixture measured
+identical reuse with both flag sets.
+
+## Muse Run 2 prefix reuse image
+
+`verify_pins` reads the frozen AQB lab receipts, image check, prefill plan,
+packed-model manifest, and the retained Phase 0 and Phase 0b evidence. Pack
+verification uses the recorded manifest SHA-256, each shard's size and GGUF
+magic. It reads no tensor payloads. `plan` records the placement refusal,
+ties prefix reuse to the first cache count for the follow-up request, and
+records the Phase 0b quiet exclusions separately from engagement.
+
+The plan carries forward AQB's effective launch configuration and adds
+`--swa-full --ctx-checkpoints 32` and request `cache_prompt=true`. On GB10,
+the device budget counts the recorded model, KV, expert cache, compute and
+host compute allocations once. The capped runner separately enforces the
+96 GiB cgroup cap, zero swap, and live fit margin.
+
+Pass the plan's `build_request` to `factory.builder.submit` from the graph's
+`build_image` node. After the durable attempt succeeds, pass the exact Builder
+`build-record` artifact and prefix plan to `verify_factory_stage`. The checker
+verifies the unchanged root filesystem, executable and pack, and compares the
+sealed image launch configuration against the plan. Lab delivery requires this
+check. The target lab's acceptance determines release after delivery.

@@ -1,0 +1,34 @@
+id: satay.speculative-decoder-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: Speculative decoder.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    D.draft_depth: draft_depth
+    D.verify_batch: verify_batch
+    L6.accepted_tokens: accepted_tokens
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'speculative_decoder: active'
+  inactive: 'speculative_decoder: inactive ('
+  stats: 'speculative_decoder: stats'
+quantities:
+  spec.drafts: {unit: count, phase: run, source: {line: 'speculative_decoder: stats', field: drafts}, region: D.draft_depth, distinct_from: []}
+  spec.tokens_drafted: {unit: tokens, phase: run, source: {line: 'speculative_decoder: stats', field: tokens_drafted}, region: D.verify_batch, distinct_from: []}
+  spec.tokens_accepted: {unit: tokens, phase: run, source: {line: 'speculative_decoder: stats', field: tokens_accepted}, region: L6.accepted_tokens, distinct_from: [spec.tokens_drafted]}
+  spec.depth_changes: {unit: count, phase: run, source: {line: 'speculative_decoder: stats', field: depth_changes}, region: D.draft_depth, distinct_from: []}
+  spec.depth_last: {unit: tokens, phase: run, source: {line: 'speculative_decoder: stats', field: depth_last}, region: D.draft_depth, distinct_from: []}
+  spec.depth_max: {unit: tokens, phase: run, source: {line: 'speculative_decoder: stats', field: depth_max}, region: D.draft_depth, distinct_from: [spec.depth_last]}
+slices:
+  speculative_draft_depth:
+    purpose: Choose the draft depth per slot from observed acceptance and a verification cost model, under the configured ceiling.
+    regions: [D.draft_depth, D.verify_batch, L6.accepted_tokens]
+    quantities: [spec.drafts, spec.tokens_drafted, spec.tokens_accepted, spec.depth_changes, spec.depth_last, spec.depth_max]

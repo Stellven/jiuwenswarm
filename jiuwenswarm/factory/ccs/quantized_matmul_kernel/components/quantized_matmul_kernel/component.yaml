@@ -1,0 +1,47 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - ggml/src/ggml-cuda/ggml-cuda.cu
+    - ggml/src/ggml-cuda/mmq-config-blackwell.cuh
+    - ggml/src/ggml-cuda/mmq.cu
+    - ggml/src/ggml-cuda/mmvq.cu
+    - ggml/src/ggml-cuda/mmvq.cuh
+    - ggml/src/ggml-cuda/qmm-switch.cuh
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: Quantized MoE and dense checkpoints on an NVIDIA GPU, first IQ2_XXS on compute capability 12.1.
+  dtype: any
+configuration:
+  env:
+    LLAMA_QMM_SWITCH: '1'
+    LLAMA_QMM_SWITCH_TABLE: 'iq2_xxs:121:4'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_QMM_SWITCH_TABLE to the override rows from a sweep, for example iq2_xxs:121:4. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: quantized_matmul_kernel: active arch=<n> formats=<n>'
+  - 'INFO on bypass or failure: quantized_matmul_kernel: inactive (<reason>)'
+  - 'INFO at CUDA backend teardown: quantized_matmul_kernel: stats calls=<n> vector_path=<n> tile_path=<n> fallback_path=<n> switch_changed=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_QMM_SWITCH unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the quantized_matmul_kernel: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Change only which kernel path runs, never the arithmetic of a kernel or the dequantize fallback.
+  - >-
+    Keep every override at or below the kernel ceiling and make all decision sites consult one lookup.
+  - >-
+    Match the dequantize reference within the format's NMSE limit at block, tile, switch and expert-group boundaries.
+  - >-
+    Touch no counter, lock or table with the gate unset.
+rollback:
+  source: Unset LLAMA_QMM_SWITCH. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: performance
+modifies_region: [B.quantized_kernel, B.kernel_switch, L4.selected_expert]

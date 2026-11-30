@@ -1,0 +1,3 @@
+# Token files for compose secrets; never commit them.
+secrets/
+workspace/

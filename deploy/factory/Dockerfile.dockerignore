@@ -1,0 +1,16 @@
+# The factory image takes only what the factory runs and tests (allow-list).
+*
+!jiuwenswarm/__init__.py
+!jiuwenswarm/factory/
+!jiuwenswarm/ccv2/
+!deploy/spark/
+!deploy/factory/
+!tests/__init__.py
+!tests/conftest.py
+!tests/benchmark_case_assets.py
+!tests/factory/
+# Contract inputs named by repo_path.
+!ops/spark/prompts/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/

@@ -1,0 +1,90 @@
+# Verification method
+
+Run these checks in order and retain the diff, source pin, workload identity,
+commands and outputs with the task.
+
+| Order | Stage | Check |
+| --- | --- | --- |
+| 1 | fixture | Run the capsule's unittest suite. Exercise a good diff, a commented and a missing INFO marker, a stats line missing a field, a protected-path edit (the block dot-product header), an inapplicable diff, a gate that enables by default, a gate without the literal `1` and a plain (uncached) gate read, which fails here. Generate the sweep with `helpers/switch_sweep.py cases` for the format and threshold, run the candidate's decision functions over the sweep on the host and assert that the dense and expert decisions and the fusion checks agree and never exceed the ceiling. Compare reference and candidate outputs with `switch_sweep.py compare`. |
+| 2 | native CC execution | Call `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the gate is a `static` read before any counter, that all three decision sites share one lookup, that no override exceeds the ceiling and that `ggml-cuda.cu` changes are single calls. |
+| 3 | compile | Review the verifier's best-effort `g++ -fsyntax-only` result for new sources and headers. Then compile every changed translation unit under the configured engine build and link a runnable binary. `.cu` and `.cuh` files that contain device code cannot be syntax-checked by the verifier's host `g++`; only the host-only `qmm-switch.cuh` is. Compile the whole backend with `nvcc` for `sm_121`. |
+| 4 | runtime acceptance | Within each frozen configuration compare plain stock, patched gate unset and patched gate set on an IQ2_XXS MoE checkpoint with `-lv 4 -ngl 99`: byte-identical greedy stdout for gate unset against stock, and stdout within the stated tolerance (or byte-identical where the order of accumulation is unchanged) for gate set. Run `test-backend-ops` `MUL_MAT_ID` and `MUL_MAT` for IQ2_XXS over the sweep with the gate set. Require one active line, one stats line, positive `switch_changed` and `calls`, and `vector_path` plus `tile_path` plus `fallback_path` accounting for the calls. Run a workload whose batch widths never cross the override and require `switch_changed` of zero. |
+| 5 | hardware measurement | If authorized, measure decode and prefill throughput for stock against the engaged table under the same frozen workload and placement with the factory's paired method, across at least two batch widths. A threshold that helps decode and hurts prefill is a negative result for the prefill arm. Report null or negative outcomes as measured. |
+
+Use the [CC v2 Host command](VALIDATION.md) for a receipt. The equivalent native stdin packet is
+`{"capability":"verify","inputs":{"checkout":"/owned/llama.cpp","diff_path":"/owned/candidate.diff"}}`.
+Relative patch paths resolve from the native process working directory. Omitting
+`diff_path` checks staged, unstaged and nonignored untracked edits against HEAD.
+The verifier expects adjacent added C++ declarations equivalent to
+`const char * gate = std::getenv("LLAMA_QMM_SWITCH");` and
+`const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;`
+(either may carry `static`). Use `GGML_LOG_INFO` with each required literal prefix in added lines:
+`quantized_matmul_kernel: active`, `quantized_matmul_kernel: inactive (` and `quantized_matmul_kernel: stats`. The stats literal must name every field in
+`calls, vector_path, tile_path, fallback_path, switch_changed`. For an existing part include the final declarations and log calls in the
+candidate diff, rather than relying on strings outside the diff. The static gate and marker scans check source
+shape. Inspect control flow and use runtime acceptance to establish their behavior. The syntax probe checks an
+isolated overlay of the patched files.
+
+Any failed check makes verifier `done` false. A skipped syntax probe permits static completion and supplies no
+compile evidence. A fixture pass establishes fixture coverage. An apply pass establishes applicability. A
+configured compile establishes compilation and linking. Use runtime acceptance for parity, activation and
+observed fallback. Use hardware measurement for a speed claim. Do not infer runtime engagement, output parity,
+the component's own invariants or speed from a fixture, a native signature check or a compile.
+
+## Gate-unset silence check
+
+Inspect `verify` result `gate_unset_silence` and trace any inconclusive call through the local code and its
+callers. Review first use, fallback and teardown for an early stock return with no component work beyond one
+cached `getenv` check. Inspect `gate_read_cached`: `ggml_cuda_should_use_mmvq` and `get_mmvq_mmid_max_batch` run for every matmul and every fusion check, so the gate must be a `static` read evaluated once, and no counter may be touched before it. In the gate-unset arm at `-lv 4`,
+require the saved server log to pass:
+
+```sh
+python helpers/check_markers.py candidate-unset.server.log --name quantized_matmul_kernel --expect-silent
+python helpers/compare_outputs.py stock.stdout candidate-unset.stdout
+```
+
+Require all component marker lines to come from gate-set arms.
+
+## Real effect: what to compare against
+
+A component can be on and do nothing. Compare the candidate with stock under identical settings and report the
+difference, including a null or negative one:
+
+- Stock CUDA backend with the unmodified switch (`get_mmvq_mmid_max_batch` returning `MMVQ_MAX_BATCH_SIZE` on Blackwell), same `-ngl`, `-cmoe`, `-b`, `-ub` and flash-attention flags.
+- Stock with `GGML_CUDA_FORCE_MMQ` or `GGML_CUDA_FORCE_CUBLAS` builds are not matched comparators; they change more than the switch.
+- Same prompt, seed, context size and batch settings in every arm; only `LLAMA_QMM_SWITCH` (and its table) changes.
+- Serving flags such as `-ub` change the batch widths the switch sees; match them before attributing a difference to the override.
+
+Match model, prompt, seed, request length, placement, load mode and every flag above between arms. Change only
+`LLAMA_QMM_SWITCH`. Require the engagement counters in the stats line to be positive on a workload that should engage the
+component before reading any timing.
+
+## Resource admission
+
+This component allocates no device or host memory beyond a small host table, so it holds no ledger entry and `check_stats.py` has no admitted-bytes bound. Its admission is the kernel ceiling: an override above `MMVQ_MAX_BATCH_SIZE` is clamped and reported inactive, and where no quantized kernel applies the stock dequantize fallback runs and is counted.
+
+## Gates
+
+Plain-English pass and fail conditions for a node check and a release gate. Each is checkable from the diff, the
+logs or the counters.
+
+**Pass** when all of these hold:
+
+- `vector_path + tile_path + fallback_path` accounts for `calls` and `switch_changed` is positive when batch widths cross the override and zero when they do not.
+- At every sweep boundary (block edge, switch point, tile edge, empty and single-expert groups) the kernels match the dequantize reference within the NMSE limit.
+- The two decision functions and the fusion checks give identical answers over the sweep.
+- With `LLAMA_QMM_SWITCH` unset, the `quantized_matmul_kernel: ` prefix appears nowhere in a `-lv 4` server log, stdout is byte-identical to stock, and the diff shows only one cached `getenv` check on that path.
+- With `LLAMA_QMM_SWITCH=1`, the log carries one `quantized_matmul_kernel: active` or `quantized_matmul_kernel: inactive (<reason>)` line and one `quantized_matmul_kernel: stats` line whose fields satisfy the rules in `helpers/check_stats.py`.
+- `verify` returns `done: true` with no failed check, and every `inconclusive` or `skipped` result has a written explanation.
+
+**Fail** when any of these hold:
+
+- A counter, lock or table lookup executed with the gate unset, or a gate read that is not `static` in a decision function.
+- An override above the kernel ceiling, an override that was not measured by a sweep, or a decision site that does not use the shared lookup.
+- Any change to a device kernel, a dot-product helper or the dequantize fallback.
+- A throughput claim from one batch width, or without matching `-ub` and the other serving flags.
+- Any `quantized_matmul_kernel: ` line with the gate unset, any extra work on the unset path (a counter read, an allocation, a lock, a log call) or any change to stock output.
+- A claim of engagement from a log that has only `inactive (...)`, or counters that are all zero on a workload built to engage the component.
+- A budget taken from the requested size alone, without the admission and fallback described under Resource admission.
+- An edit outside the allowlist or inside a protected path, a diff that does not apply, or a syntax error in a new file.
+- A speed or benefit claim without a same-flag stock comparison on the target hardware.

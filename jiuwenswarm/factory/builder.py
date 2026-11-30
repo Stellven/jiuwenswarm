@@ -32,7 +32,8 @@ class Builder:
         if not isinstance(request, dict):
             raise ValueError('Build request must be an object')
         target = profile(request.get('target'))
-        if set(request) - {'target', 'source', 'patch', 'tag', 'deadline_s', 'env', 'dependency', 'build_target', 'delivery', 'native_cmake_cache'}:
+        if set(request) - {'target', 'source', 'patch', 'tag', 'deadline_s', 'env', 'dependency', 'build_target',
+                           'delivery', 'native_cmake_cache', 'verify_image'}:
             raise ValueError('Unknown build request fields')
         build_target = request.get('build_target', 'strata-dsv41')
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
@@ -40,6 +41,9 @@ class Builder:
         delivery = request.get('delivery', 'image')
         if delivery not in {'image', 'native'} or (delivery == 'native' and (target != 'spark-gb10' or build_target != 'llama-server')):
             raise ValueError('Native delivery requires the Spark llama-server target')
+        verify_image = request.get('verify_image', False)
+        if type(verify_image) is not bool or (verify_image and (target, build_target, delivery) != ('spark-gb10', 'llama-server', 'image')):
+            raise ValueError('verify_image must be boolean and requires Spark llama-server image delivery when enabled')
         source = request['source']
         path = Path(source['path']).expanduser().resolve()
         def git(*args):
@@ -80,6 +84,8 @@ class Builder:
             recipe_sha256=hashlib.sha256(recipe.read_bytes()).hexdigest())
         if target == 'spark-gb10':
             normalized['build_target'] = build_target
+            if verify_image:
+                normalized['verify_image'] = True
             if delivery == 'native':
                 normalized['delivery'] = delivery
                 cache = Path(request.get('native_cmake_cache', '')).resolve()
@@ -117,14 +123,24 @@ class Builder:
         if not isinstance(idem_key, str) or not idem_key.strip():
             raise ValueError('idem_key must be nonempty')
         constraints = task.get('constraints', {})
-        if isinstance(constraints, dict) and constraints.get('local_commits'):
+        from .extensions import task_hooks
+        for hook, config in task_hooks('build_request', task):
+            hook(self.store, task, config, request, node_id)
+        config_only = 'config_image' in request
+        if config_only:
+            if node_id != 'build_image':
+                raise ValueError('Config image builds require the graph build_image node')
+            from .image_config_build import normalize
+            request = normalize(request, constraints.get('config_image'))
+        elif isinstance(constraints, dict) and constraints.get('local_commits'):
             owned = (self.store.home / 'agent-workspace' / task['source']['subpath']).resolve()
             if Path(request['source']['path']).resolve() != owned:
                 raise ValueError('Build source is outside the task-owned checkout')
             pinned_dep = constraints.get('build_request', {}).get('dependency')
             if pinned_dep is not None and request.get('dependency') != pinned_dep:
                 raise ValueError('Build dependency differs from operator input')
-        request = self._request(request)
+        if not config_only:
+            request = self._request(request)
         binding = constraints.get('execution_binding')
         if binding:
             request['execution_binding_id'] = binding['binding_id']

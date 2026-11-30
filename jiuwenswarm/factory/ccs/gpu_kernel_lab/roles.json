@@ -1,7 +1,9 @@
 {
   "capabilities": {
     "benchmark": "tool",
-    "evaluate": "tool"
+    "evaluate": "tool",
+    "trace_dispatch": "tool",
+    "verify_candidate": "tool"
   },
   "format": "factory-roles/1",
   "materials": {

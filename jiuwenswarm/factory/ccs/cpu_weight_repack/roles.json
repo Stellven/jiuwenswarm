@@ -1,0 +1,27 @@
+{
+  "capabilities": {
+    "verify": "tool"
+  },
+  "format": "factory-roles/1",
+  "materials": {
+    "cap_check_sample": "reference",
+    "churn_verifier": "reference",
+    "cpu_weight_repack": "component",
+    "gate_sample": "reference",
+    "gate_verifier": "reference",
+    "guide": "skill",
+    "helpers": "reference",
+    "info_markers_sample": "reference",
+    "interleave_rows_sample": "reference",
+    "layout_reference": "reference",
+    "marker_checker": "reference",
+    "method": "method",
+    "ontology": "reference",
+    "output_comparer": "reference",
+    "source_map": "reference",
+    "stats_checker": "reference",
+    "task": "reference",
+    "validation": "reference",
+    "verifier": "reference"
+  }
+}

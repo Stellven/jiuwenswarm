@@ -360,6 +360,108 @@
       "old_release": "317e160fbe39fa1b4eb8173adcb074d92ffd958aaeaafe14c883cb9f0730393c",
       "new_release": "317e160fbe39fa1b4eb8173adcb074d92ffd958aaeaafe14c883cb9f0730393c",
       "initial_canonical_release": "317e160fbe39fa1b4eb8173adcb074d92ffd958aaeaafe14c883cb9f0730393c"
+    },
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "old_release": "b2180d443c78dd8fd1f2d95aa212e42863b57d9da04881c238737e835ce811e0",
+      "new_release": "b2180d443c78dd8fd1f2d95aa212e42863b57d9da04881c238737e835ce811e0",
+      "initial_canonical_release": "b2180d443c78dd8fd1f2d95aa212e42863b57d9da04881c238737e835ce811e0"
+    },
+    {
+      "path": "muse_nvfp4_reader/cc.yaml",
+      "old_release": "d8e8d138caf0301fbd5a176a95feb6281556c85748bad1b9fbe5a1ccec8b759e",
+      "new_release": "d8e8d138caf0301fbd5a176a95feb6281556c85748bad1b9fbe5a1ccec8b759e",
+      "initial_canonical_release": "d8e8d138caf0301fbd5a176a95feb6281556c85748bad1b9fbe5a1ccec8b759e"
+    },
+    {
+      "path": "expert_scale_wiring/cc.yaml",
+      "old_release": "c120191d31b41f92daf00a579a0b18454b822b0845dccc8339c736674dd8bdae",
+      "new_release": "c120191d31b41f92daf00a579a0b18454b822b0845dccc8339c736674dd8bdae",
+      "initial_canonical_release": "c120191d31b41f92daf00a579a0b18454b822b0845dccc8339c736674dd8bdae"
+    },
+    {
+      "path": "prefill_batch_sizing/cc.yaml",
+      "old_release": "487f1e48540df080b9b1b0a588f0cd6bfb461c55e667db25b7482874a9a22f48",
+      "new_release": "487f1e48540df080b9b1b0a588f0cd6bfb461c55e667db25b7482874a9a22f48",
+      "initial_canonical_release": "487f1e48540df080b9b1b0a588f0cd6bfb461c55e667db25b7482874a9a22f48"
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "old_release": "f703105049117a9449f73f7ce2d2e87e3dcacc866a04544ce1b15af46a35ad00",
+      "new_release": "f703105049117a9449f73f7ce2d2e87e3dcacc866a04544ce1b15af46a35ad00",
+      "initial_canonical_release": "f703105049117a9449f73f7ce2d2e87e3dcacc866a04544ce1b15af46a35ad00"
+    },
+    {
+      "path": "paired_accuracy/cc.yaml",
+      "old_release": "f0213809391a03757c5e40ac8c71c4ed6777aaf2d64605f0e01e0368c7362ab9",
+      "new_release": "f0213809391a03757c5e40ac8c71c4ed6777aaf2d64605f0e01e0368c7362ab9",
+      "initial_canonical_release": "f0213809391a03757c5e40ac8c71c4ed6777aaf2d64605f0e01e0368c7362ab9"
+    },
+    {
+      "path": "capped_runner/cc.yaml",
+      "old_release": "ba8e0067b2401cfe0f781df2161b62c0d623a0e1116e31add54322352955c1e9",
+      "new_release": "ba8e0067b2401cfe0f781df2161b62c0d623a0e1116e31add54322352955c1e9",
+      "initial_canonical_release": "ba8e0067b2401cfe0f781df2161b62c0d623a0e1116e31add54322352955c1e9"
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "old_release": "ef2babd3850fbf1b7e424a9f3bf19d54b99a6a704f0eea12da7c7d804d44c376",
+      "new_release": "ef2babd3850fbf1b7e424a9f3bf19d54b99a6a704f0eea12da7c7d804d44c376",
+      "initial_canonical_release": "ef2babd3850fbf1b7e424a9f3bf19d54b99a6a704f0eea12da7c7d804d44c376"
+    },
+    {
+      "path": "host_expert_store/cc.yaml",
+      "old_release": "669f23e061cc0ba9f97f9463a5c5d6959c259d85b293d7ca8603cb6f24e89815",
+      "new_release": "669f23e061cc0ba9f97f9463a5c5d6959c259d85b293d7ca8603cb6f24e89815",
+      "initial_canonical_release": "669f23e061cc0ba9f97f9463a5c5d6959c259d85b293d7ca8603cb6f24e89815"
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "old_release": "bb3f77f830016960eedc855ef0e94270430933bb69a513b68be0d20fd33ea30e",
+      "new_release": "bb3f77f830016960eedc855ef0e94270430933bb69a513b68be0d20fd33ea30e",
+      "initial_canonical_release": "bb3f77f830016960eedc855ef0e94270430933bb69a513b68be0d20fd33ea30e"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "old_release": "9dc04b6bc0f5358f7e094aabd4006aa4490fe9a6ebb815023f72829738b885fa",
+      "new_release": "9dc04b6bc0f5358f7e094aabd4006aa4490fe9a6ebb815023f72829738b885fa",
+      "initial_canonical_release": "9dc04b6bc0f5358f7e094aabd4006aa4490fe9a6ebb815023f72829738b885fa"
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "old_release": "37730190f22feb09470cef98972e1dcf008e807cda80895424684b96ae0db436",
+      "new_release": "37730190f22feb09470cef98972e1dcf008e807cda80895424684b96ae0db436",
+      "initial_canonical_release": "37730190f22feb09470cef98972e1dcf008e807cda80895424684b96ae0db436"
+    },
+    {
+      "path": "sequence_kv_cache/cc.yaml",
+      "old_release": "525f20f439f8e1b8e0479062a5506033f0b25157efb4953343942f21298e90f4",
+      "new_release": "525f20f439f8e1b8e0479062a5506033f0b25157efb4953343942f21298e90f4",
+      "initial_canonical_release": "525f20f439f8e1b8e0479062a5506033f0b25157efb4953343942f21298e90f4"
+    },
+    {
+      "path": "workspace_allocator/cc.yaml",
+      "old_release": "79bf155a4d801a2f76971595b24482c4c99e31a3f7c7e9645e31fc6113fffe08",
+      "new_release": "79bf155a4d801a2f76971595b24482c4c99e31a3f7c7e9645e31fc6113fffe08",
+      "initial_canonical_release": "79bf155a4d801a2f76971595b24482c4c99e31a3f7c7e9645e31fc6113fffe08"
+    },
+    {
+      "path": "speculative_decoder/cc.yaml",
+      "old_release": "9dcf7ece034a147c6e0befddb4531d0efccf565c57983199351b9cbd782ab1bd",
+      "new_release": "9dcf7ece034a147c6e0befddb4531d0efccf565c57983199351b9cbd782ab1bd",
+      "initial_canonical_release": "9dcf7ece034a147c6e0befddb4531d0efccf565c57983199351b9cbd782ab1bd"
+    },
+    {
+      "path": "expert_precision_pack/cc.yaml",
+      "old_release": "7fc8dde14d23f6586ee4e165b637c581ca55d09674a934ada73f4f8c3bb9d0a8",
+      "new_release": "7fc8dde14d23f6586ee4e165b637c581ca55d09674a934ada73f4f8c3bb9d0a8",
+      "initial_canonical_release": "7fc8dde14d23f6586ee4e165b637c581ca55d09674a934ada73f4f8c3bb9d0a8"
+    },
+    {
+      "path": "expert_precision_bank/cc.yaml",
+      "old_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38",
+      "new_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38",
+      "initial_canonical_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38"
     }
   ],
   "new_packages": [

@@ -1,0 +1,371 @@
+"""Final node contracts and dispatch bindings: what a preliminary-contracted node runs and is checked under.
+
+The planner seeds the graph with PRELIMINARY node contracts. Before such a node runs, the scheduler agent
+proposes a FINAL contract and control code admits it (``scheduler.finalize``): never weaker, recorded with its
+change from the preliminary one, and pinned on the graph node by digest. This module is the one host resolver
+every gate uses to ask "which final does this node run under, and is it still the current one?", and it freezes
+the identities the node was dispatched against so a later change upstream cannot slip under a passing check.
+
+Stable API (the scheduler, node checks and the task graph call these; keep the names and signatures):
+
+``current_final(store, task_id, node_id) -> dict | None``
+    The admitted final for this graph node, under the current preliminary contract (its digest matches) and the
+    current reopen generation (admitted after the node's latest restart). ``None`` when the node has no
+    preliminary contract (legacy) or no current admitted final. The dict carries ``node_id``, ``node_contract``,
+    ``digest`` (of the final), ``preliminary_digest``, ``final`` (the contract node), ``check`` (the graph check
+    it implies, ``node_contract.check_spec``), ``generation`` (graph revision of the admitting scheduler patch),
+    ``reopen`` (the node's ``checks_after`` marker or ``None``) and ``record_id``.
+
+``require_final(store, task_id, node_id, *, purpose: str) -> dict``
+    Raises ``ValueError`` naming ``purpose`` when a node with a preliminary contract lacks a current admitted
+    final, or when a contracted node's contract cannot be read (fail closed). Otherwise returns the
+    ``current_final`` dict, or a legacy marker ``{"legacy": True, "node_id", "node_contract", "final": <the
+    contract node or None>, "check": <node check or None>, "digest": None, "generation": None, "reopen"}`` for
+    uncontracted nodes and contracts without ``stage: preliminary`` (they run as written).
+
+``dispatch_binding(store, task_id, node_id, *, ccs_roots=None) -> dict``
+    The identities a dispatch is frozen against: the final digest and generation, each dependency graph node
+    with the accepted check id and output digest of every required output it cites, the contract inputs resolved
+    against those actual dependencies (exactly one producer per input; an unresolved required input raises), the
+    task source identity, the pinned contract digest, and the content digest of every selected capsule (bound
+    CCs and output verifiers), computed the way the capsule release pins are (``ccv2.release_manifest_bytes``).
+    ``binding["digest"]`` is the digest of the rest. Raises ``ValueError`` when the node cannot be bound (no
+    current final, a dependency not done or without its accepted outputs, an ambiguous or missing producer).
+
+``require_binding_current(store, task_id, node_id, binding: dict) -> None``
+    Raises ``ValueError`` listing every bound identity that changed: another final or generation, a reopened
+    dependency or a replaced accepted output, changed inputs or source, or capsule content drift (also when the
+    capsule version string stayed the same).
+
+Also: ``frozen_binding`` (the recorded binding of the current final, or None), ``freeze_binding`` (record it
+once; afterwards require it current) and ``binding_record`` (a recorded binding by digest). Bindings are host
+observations of kind ``node_dispatch_binding`` with a non-empty ``host_run``; agents cannot write those.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import time
+
+FINAL_KIND = 'node_contract_final'
+BINDING_KIND = 'node_dispatch_binding'
+BINDING_FORMAT = 'factory.dispatch-binding/1'
+
+
+def _sha(value):
+    data = value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, default=str).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _host(store):
+    return getattr(store, '_store', store)
+
+
+# ---- the admitted final ------------------------------------------------------------------------------------
+def _finals(host, task_id):
+    rows = host._db.execute('SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
+                            (task_id, FINAL_KIND))
+    return [dict(json.loads(values), record_id=obs_id) for obs_id, values in rows]
+
+
+def _graph(host, task_id):
+    from .taskgraph import plan_get
+    return plan_get(host, task_id)
+
+
+def _documents(task):
+    """The task's node-contracts document, None for a task without one. Raises ValueError when unreadable."""
+    from .node_contract import for_task
+    if not task.get('contract_id'):
+        return None
+    try:
+        return for_task(task)
+    except FileNotFoundError as exc:
+        raise ValueError(f'The task contract {task["contract_id"]} cannot be read: {exc}') from None
+    except OSError as exc:
+        raise ValueError(f'The task contract {task["contract_id"]} cannot be read: {exc}') from None
+
+
+def _finalized_rev(graph, node_id):
+    """Graph revision of the latest scheduler patch that finalized this node (0 when none)."""
+    found = 0
+    for event in graph.get('history', []):
+        if event.get('origin') == 'scheduler' and any(c.get('node_id') == node_id
+                                                    for c in (event.get('patch') or {}).get('finalize', [])):
+            found = event['rev']
+    return found
+
+
+def resolve(host, task, node, graph=None, document=None, *, current_preliminary=True):
+    """(legacy marker or current final or None, preliminary contract or None) for a graph node dict.
+
+    Raises ValueError (fail closed) when a contracted node's contract cannot be read or names no node contract.
+    ``current_preliminary=False`` (a node already done) accepts the final it closed under even when the
+    preliminary contract text changed since: a revision does not take back finished work.
+    """
+    from .node_contract import check_spec, node as contract_node_of
+    from .node_finalize import digest, is_preliminary
+    name = node.get('node_contract')
+    legacy = dict(legacy=True, node_id=node['node_id'], node_contract=name, final=None, check=node.get('check'),
+                  digest=None, generation=None, reopen=node.get('checks_after'))
+    if not name:
+        return legacy, None
+    if document is None:
+        document = _documents(task)
+    if document is None:
+        raise ValueError(f'Node {node["node_id"]} names node contract {name}, but the task contract has none')
+    prelim = contract_node_of(document, name)
+    if prelim is None:
+        raise ValueError(f'Node {node["node_id"]}: the task contract has no node contract {name}')
+    if not is_preliminary(prelim):
+        return dict(legacy, final=prelim), None
+    pinned = node.get('final_contract')
+    if not pinned:
+        return None, prelim
+    prelim_digest = digest(prelim)
+    matches = [r for r in _finals(host, task['task_id'])
+               if r.get('node_id') == node['node_id'] and r.get('digest') == pinned
+               and (r.get('preliminary_digest') == prelim_digest or not current_preliminary)
+               and isinstance(r.get('final'), dict)
+               and digest(r['final']) == pinned]
+    if not matches:
+        return None, prelim
+    record = matches[-1]
+    graph = graph if graph is not None else _graph(host, task['task_id'])
+    return dict(node_id=node['node_id'], node_contract=name, digest=pinned, preliminary_digest=record.get('preliminary_digest'),
+                final=record['final'], check=check_spec(record['final']), generation=_finalized_rev(graph, node['node_id']),
+                reopen=node.get('checks_after'), record_id=record['record_id']), prelim
+
+
+def _context(store, task_id, node_id):
+    host = _host(store)
+    task = host.get_task(task_id)
+    graph = _graph(host, task_id)
+    node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+    if node is None:
+        raise ValueError(f'No graph node {node_id}')
+    return host, task, graph, node
+
+
+def current_final(store, task_id, node_id):
+    """The current admitted final of a preliminary-contracted node, else None (see the module doc)."""
+    host, task, graph, node = _context(store, task_id, node_id)
+    try:
+        found, _ = resolve(host, task, node, graph)
+    except ValueError:
+        return None
+    return None if found is None or found.get('legacy') else found
+
+
+def require_final(store, task_id, node_id, *, purpose):
+    """The current final (or a legacy marker); ValueError when a preliminary node has none (see the module doc)."""
+    host, task, graph, node = _context(store, task_id, node_id)
+    return require_for_node(host, task, node, purpose=purpose, graph=graph)
+
+
+def require_for_node(host, task, node, *, purpose, graph=None, document=None):
+    found, _ = resolve(host, task, node, graph, document)
+    if found is None:
+        raise ValueError(f'Node {node["node_id"]} has a preliminary node contract and no current admitted final '
+                         f'contract; the scheduler finalizes it before {purpose}')
+    return found
+
+
+# ---- the dispatch binding ----------------------------------------------------------------------------------
+def release_digest(folder):
+    """Content digest of a capsule folder, as the capsule release pins compute it."""
+    from jiuwenswarm.ccv2.ccv2 import load, release_manifest_bytes, sha, tree_files
+    try:
+        return sha(release_manifest_bytes(load(Path(folder) / 'cc.yaml'), tree_files(folder)))
+    except Exception:  # noqa: BLE001 - a malformed declaration still has content; pin its bytes
+        rows = []
+        for path in sorted(Path(folder).rglob('*')):
+            if path.is_file() and '__pycache__' not in path.parts:
+                rows.append([path.relative_to(folder).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()])
+        return _sha(rows)
+
+
+def _capsules(final, check):
+    from .node_check import outputs_of
+    ccs = list(((final or {}).get('work') or {}).get('bound_ccs') or [])
+    for entry in outputs_of(check) if isinstance(check, dict) else []:
+        if entry.get('verifier'):
+            ccs.append(entry['verifier'].rpartition('.')[0])
+    return list(dict.fromkeys(c for c in ccs if isinstance(c, str) and c))
+
+
+def _releases(ccs, ccs_roots=None, folders=None):
+    from .node_check import CheckError, capsule_folder
+    out = {}
+    for cc in ccs:
+        folder = (folders or {}).get(cc)
+        if folder is None and folders is None:
+            try:
+                folder = str(capsule_folder(cc, ccs_roots))
+            except CheckError:
+                folder = None
+        if folder is None or not Path(folder).is_dir():
+            out[cc] = dict(folder=folder, release=None)
+            continue
+        try:
+            import yaml
+            version = str((yaml.safe_load((Path(folder) / 'cc.yaml').read_text(encoding='utf-8')) or {}).get('version', ''))
+        except Exception:  # noqa: BLE001
+            version = None
+        out[cc] = dict(folder=folder, release=release_digest(folder), version=version)
+    return out
+
+
+def output_digest(check):
+    """The identity of an accepted output: what its passing check pinned (diff, head, records, host findings)."""
+    verifier = check.get('verifier') or {}
+    return _sha({k: check.get(k) for k in ('kind', 'diff_sha256', 'head', 'found', 'refs', 'inputs_sha256')}
+                | dict(sealed=verifier.get('sealed_artifact'), release=verifier.get('release')))
+
+
+def _bind(store, task_id, node_id, *, ccs_roots=None, folders=None):
+    from .contract import load_for_task
+    from .node_check import CheckError, accepted_output, effective_spec, outputs_of
+    host, task, graph, node = _context(store, task_id, node_id)
+    found = require_for_node(host, task, node, purpose='dispatch', graph=graph)
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    dependencies = []
+    for dep in node['depends_on']:
+        other = nodes[dep]
+        if other['state'] != 'done':
+            raise ValueError(f'Node {node_id}: dependency {dep} is {other["state"]}; a dispatch binds accepted outputs only')
+        spec = effective_spec(task, other)
+        outputs = {}
+        for entry in outputs_of(spec) if spec else []:
+            try:
+                check = accepted_output(host, task_id, other, entry['name'])
+            except CheckError as exc:
+                if not entry.get('required', True):
+                    continue
+                raise ValueError(f'Node {node_id}: dependency {dep} has no accepted output {entry["name"]}: {exc}') from None
+            outputs[entry['name']] = dict(check=check['obs_id'], digest=output_digest(check))
+        dependencies.append(dict(node_id=dep, node_contract=other.get('node_contract'), outputs=outputs))
+    contract_node = found.get('final') or {}
+    inputs = {}
+    declared = None
+    for item in contract_node.get('inputs', []):
+        source = item['from']
+        if source.startswith('task:'):
+            inputs[item['name']] = dict(source=source, digest=_sha(task.get(source[5:])))
+        elif source.startswith('contract:'):
+            if declared is None:
+                try:
+                    declared = load_for_task(task, task['contract_id']).get('inputs') or {}
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f'Node {node_id}: contract inputs cannot be read: {exc}') from None
+            inputs[item['name']] = dict(source=source, digest=_sha(declared.get(source[9:])))
+        else:
+            producer, _, port = source.partition('.')
+            matches = [d for d in dependencies if d['node_contract'] == producer]
+            if len(matches) != 1:
+                raise ValueError(f'Node {node_id}: input {item["name"]} needs exactly one dependency implementing '
+                                 f'{producer}, found {len(matches)}')
+            accepted = matches[0]['outputs'].get(port)
+            if accepted is None:
+                raise ValueError(f'Node {node_id}: input {item["name"]} ({source}) is not resolved to an accepted output')
+            inputs[item['name']] = dict(source=source, node_id=matches[0]['node_id'], **accepted)
+    constraints = task.get('constraints') or {}
+    binding = dict(format=BINDING_FORMAT, task_id=task_id, node_id=node_id, node_contract=node.get('node_contract'),
+                   final_digest=found.get('digest'), preliminary_digest=found.get('preliminary_digest'),
+                   generation=found.get('generation'), reopen=node.get('checks_after'), dependencies=dependencies,
+                   inputs=inputs, source=dict(digest=_sha(task.get('source'))) if task.get('source') is not None else None,
+                   contract_sha256=constraints.get('contract_sha256'),
+                   releases=_releases(_capsules(found.get('final'), found.get('check') or node.get('check')),
+                                      ccs_roots, folders))
+    binding['digest'] = _sha(binding)
+    return binding
+
+
+def dispatch_binding(store, task_id, node_id, *, ccs_roots=None):
+    """The identities frozen at dispatch (see the module doc)."""
+    return _bind(store, task_id, node_id, ccs_roots=ccs_roots)
+
+
+def require_binding_current(store, task_id, node_id, binding):
+    """ValueError when any identity in ``binding`` changed since it was frozen (see the module doc)."""
+    if not isinstance(binding, dict) or binding.get('format') != BINDING_FORMAT or binding.get('node_id') != node_id:
+        raise ValueError(f'Node {node_id}: not a dispatch binding of this node')
+    folders = {cc: row.get('folder') for cc, row in (binding.get('releases') or {}).items()}
+    try:
+        now = _bind(store, task_id, node_id, folders=folders)
+    except ValueError as exc:
+        raise ValueError(f'Node {node_id}: the dispatch binding is no longer current: {exc}') from None
+    changed = []
+    for field in ('final_digest', 'preliminary_digest', 'generation', 'reopen', 'source', 'contract_sha256'):
+        if now.get(field) != binding.get(field):
+            changed.append(field)
+    before = {d['node_id']: d for d in binding.get('dependencies', [])}
+    after = {d['node_id']: d for d in now['dependencies']}
+    for dep in sorted(set(before) | set(after)):
+        if before.get(dep) != after.get(dep):
+            changed.append(f'dependency {dep}')
+    for name in sorted(set(binding.get('inputs') or {}) | set(now['inputs'])):
+        if (binding.get('inputs') or {}).get(name) != now['inputs'].get(name):
+            changed.append(f'input {name}')
+    for cc in sorted(set(binding.get('releases') or {}) | set(now['releases'])):
+        was, is_ = (binding.get('releases') or {}).get(cc) or {}, now['releases'].get(cc) or {}
+        if was.get('release') != is_.get('release'):
+            changed.append(f'capsule {cc} content')
+    if changed:
+        raise ValueError(f'Node {node_id}: the dispatch binding is no longer current; changed: ' + ', '.join(changed))
+
+
+# ---- recorded bindings -------------------------------------------------------------------------------------
+def _bindings(host, task_id, node_id):
+    rows = host._db.execute('SELECT "values", host_run FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
+                            (task_id, BINDING_KIND))
+    out = []
+    for values, host_run in rows:
+        values, host_run = json.loads(values), json.loads(host_run or '{}')
+        if host_run and values.get('node_id') == node_id:
+            out.append(values)
+    return out
+
+
+def binding_record(store, task_id, node_id, digest):
+    """The recorded host binding of this node with ``digest``, or None."""
+    return next((b for b in reversed(_bindings(_host(store), task_id, node_id)) if b.get('digest') == digest), None)
+
+
+def frozen_binding(store, task_id, node_id):
+    """The binding recorded for the node's current final, generation and reopen marker, or None."""
+    host, task, graph, node = _context(store, task_id, node_id)
+    found = require_for_node(host, task, node, purpose='dispatch', graph=graph)
+    for binding in reversed(_bindings(host, task_id, node_id)):
+        if (binding.get('final_digest'), binding.get('generation'), binding.get('reopen')) == \
+                (found.get('digest'), found.get('generation'), node.get('checks_after')):
+            return binding
+    return None
+
+
+def freeze_binding(store, task_id, node_id, *, ccs_roots=None, by='host'):
+    """Record the dispatch binding once per final generation; afterwards require it current and return it."""
+    frozen = frozen_binding(store, task_id, node_id)
+    if frozen is not None:
+        require_binding_current(store, task_id, node_id, frozen)
+        return frozen
+    binding = dispatch_binding(store, task_id, node_id, ccs_roots=ccs_roots)
+    host = _host(store)
+    now = time.time()
+    record = dict(obs_id=f'{task_id}:binding:{node_id}:{binding["digest"][:16]}', task_id=task_id, source_artifacts=[],
+                  kind=BINDING_KIND, values=binding, error={}, host_run=dict(by=by), confidence=None,
+                  limitations='Identities a node was dispatched against; it starts no work and accepts no output.',
+                  created=now)
+    if host._db.in_transaction:
+        exists = host._db.execute('SELECT 1 FROM observations WHERE task_id=? AND obs_id=?',
+                                  (task_id, record['obs_id'])).fetchone()
+        if not exists:
+            host._insert('observations', record)
+    else:
+        with host._transaction():
+            exists = host._db.execute('SELECT 1 FROM observations WHERE task_id=? AND obs_id=?',
+                                      (task_id, record['obs_id'])).fetchone()
+            if not exists:
+                host._insert('observations', record)
+    return binding

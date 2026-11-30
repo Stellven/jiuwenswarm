@@ -1,0 +1,603 @@
+"""Deterministic Contract IR assembler (`intent.decision/1` + ontology -> `intent.contract/2`).
+
+Works on any arbitrary request/decision/output path (zero hardcoded project directories).
+Auto-populates self-contained planner facts (model profile, platform/pools/bandwidth/storage,
+target boundary, node-type meanings, workload, operational metric definitions, verbatim
+execution_constraints, misfits, target defects, canonical U-*/N-* items, and verbatim must-rules)
+at zero LLM cost, and self-validates against contract.schema.json before writing.
+"""
+import json
+import pathlib
+import re
+
+import jsonschema
+import yaml
+
+import ground_core as ground
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+SKILL_ROOT = SCRIPT_DIR.parent
+REFS_DIR = SKILL_ROOT / 'references'
+CHECKS = yaml.safe_load((REFS_DIR / 'checks.yaml').read_text(encoding='utf-8'))
+
+
+def held_ids(verdict):
+    w = verdict.get('withheld', [])
+    return [w] if isinstance(w, str) else list(w)
+
+
+def extract_model_profile(model):
+    prof = {}
+    int_props = ('layers', 'hidden_dim', 'vocab_size', 'context_length', 'attention_window_tokens', 'attention_windowed_layers')
+    for st in model.get('statements') or []:
+        prop = st.get('property')
+        if prop in int_props and prop not in prof and st.get('value') is not None:
+            prof[prop] = int(st['value'])
+        elif prop == 'checkpoint_format' and prop not in prof and st.get('value') is not None:
+            prof[prop] = str(st['value'])
+        elif prop == 'attention_state_per_token' and prop not in prof and st.get('value') is not None:
+            prof[prop] = f'{st["value"]} {st.get("unit", "")}'.strip()
+    weights = {}
+    for d in model.get('data') or []:
+        if d.get('kind') == 'weight' and isinstance(d.get('size'), dict):
+            w = {k: d['size'][k] for k in ('value', 'unit', 'unit_basis', 'status') if k in d['size']}
+            if 'encoded_bits' in d:
+                w['encoded_bits'] = d['encoded_bits']
+            weights[d['id']] = w
+    if weights:
+        prof['weights'] = weights
+    return prof
+
+
+def extract_platform(hw, env):
+    env = env or {}
+    sw = env.get('software') or {}
+    cpu = next((u for u in hw.get('compute_units', []) if u.get('kind') == 'cpu'), None)
+    gpu = next((u for u in hw.get('compute_units', []) if u.get('kind') == 'gpu'), None)
+    pools_by_id = {p['id']: p for p in (hw.get('memory_pools') or [])}
+    plat = {}
+    arch = ((cpu or {}).get('properties') or {}).get('isa_family', {}).get('value') or (sw.get('machine') or {}).get('value')
+    if arch is not None:
+        plat['arch'] = str(arch)
+    cpu_cnt = (sw.get('cpu_count') or {}).get('value') or ((cpu or {}).get('properties') or {}).get('core_count', {}).get('value')
+    if cpu_cnt is not None:
+        plat['cpu_count'] = int(cpu_cnt)
+    gpu_name = (sw.get('gpu_name') or {}).get('value')
+    gpu_arch = ((gpu or {}).get('properties') or {}).get('architecture', {}).get('value')
+    if gpu_name and gpu_arch:
+        plat['gpu'] = f'{gpu_name} ({gpu_arch})'
+    elif gpu_name or gpu_arch:
+        plat['gpu'] = str(gpu_name or gpu_arch)
+    if (sw.get('cuda') or {}).get('value') is not None:
+        plat['cuda'] = str(sw['cuda']['value'])
+    if (sw.get('gpu_driver') or {}).get('value') is not None:
+        plat['gpu_driver'] = str(sw['gpu_driver']['value'])
+    if (sw.get('os') or {}).get('value') is not None:
+        plat['os'] = str(sw['os']['value'])
+    if any(p.get('kind') == 'unified_ram' for p in pools_by_id.values()):
+        plat['unified_memory'] = True
+    alloc_pools = []
+    for a in (env.get('allocatable') or []):
+        entry = {'pool': a['pool']}
+        if a['pool'] in pools_by_id and 'kind' in pools_by_id[a['pool']]:
+            entry['kind'] = pools_by_id[a['pool']]['kind']
+        for k in ('value', 'unit', 'unit_basis', 'status'):
+            if k in a:
+                entry[k] = a[k]
+        alloc_pools.append(entry)
+    if alloc_pools:
+        plat['allocatable_pools'] = alloc_pools
+    bw = {}
+    for p in pools_by_id.values():
+        pbw = (p.get('properties') or {}).get('bandwidth')
+        if isinstance(pbw, dict) and 'value' in pbw and 'unit' in pbw:
+            bw[f'{p["id"]}_nominal'] = f'{pbw["value"]} {pbw["unit"]}'
+    bw_best, storage = {}, {}
+    for st in (env.get('statements') or []):
+        prop, subj = str(st.get('property', '')), str(st.get('subject', ''))
+        if prop.endswith('bandwidth') and 'value' in st and 'unit' in st:
+            key, val = f'{subj}_{prop}', float(st['value'])
+            if key not in bw_best or val > bw_best[key][0]:
+                bw_best[key] = (val, f'{st["value"]} {st["unit"]}')
+        elif prop == 'capacity_reported_by_os' and subj in pools_by_id and pools_by_id[subj].get('kind') in ('nvme', 'ssd', 'disk'):
+            ub = f' ({st["unit_basis"]})' if 'unit_basis' in st else ''
+            storage[f'{subj}_reported'] = f'{st["value"]} {st["unit"]}{ub}'
+    for k, (_, v_str) in bw_best.items():
+        bw[k] = v_str
+    if bw:
+        plat['bandwidth'] = bw
+    if storage:
+        plat['storage'] = storage
+    return plat
+
+
+def extract_target_boundary(target):
+    b, ifc = target.get('boundary') or {}, target.get('interface') or {}
+    out = {}
+    for k in ('form', 'packaging'):
+        if isinstance(b.get(k), dict):
+            sub = {f: b[k][f] for f in ('value', 'status', 'resolution') if f in b[k]}
+            if sub:
+                out[k] = sub
+    if isinstance(ifc, dict):
+        i_out = {}
+        for k in ('input', 'output'):
+            if isinstance(ifc.get(k), dict) and 'modality' in ifc[k]:
+                i_out[k] = ifc[k]['modality']
+        if 'streaming' in ifc:
+            i_out['streaming'] = ifc['streaming']
+        if i_out:
+            out['interface'] = i_out
+    return out
+
+
+def extract_req_definition(r, workload_def):
+    defn = {}
+    for k in ('pool', 'unit', 'unit_basis', 'accounting_boundary', 'timing_start', 'timing_end', 'includes_first_token', 'baseline', 'taskset', 'comparison'):
+        if k in r and r[k] is not None:
+            defn[k] = r[k]
+    if 'unit_basis' not in defn and r.get('candidates'):
+        bases = {c.get('unit_basis') for c in r['candidates'] if c.get('unit_basis')}
+        if len(bases) == 1:
+            defn['unit_basis'] = next(iter(bases))
+    if 'unit' not in defn and 'its unit is gib' in str(r.get('note', '')).lower():
+        defn['reported_unit'] = 'GiB'
+    if 'workload' in r and r['workload'] and r['workload'] not in str(workload_def):
+        defn['workload'] = r['workload']
+    return defn
+
+
+def extract_execution_constraints(req):
+    exec_c = {}
+    req_c = req.get('constraints') or {}
+    if 'allowed_effects' in req_c:
+        exec_c['allowed_effects'] = list(req_c['allowed_effects'])
+    if 'budget' in req_c:
+        exec_c['budget'] = dict(req_c['budget'])
+    if req.get('notes'):
+        exec_c['operational_notes'] = list(req['notes'])
+    return exec_c or None
+
+
+def arm_is_text(arm_id):
+    if arm_id in CHECKS['arm_texts']:
+        return CHECKS['arm_texts'][arm_id]
+    if arm_id.startswith('on-'):
+        return f'the engine with the changes built in and only the {arm_id[3:]} feature switched on'
+    raise ValueError(f'unknown arm id: {arm_id}')
+
+
+def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path, review_path=None):
+    onto = pathlib.Path(onto_dir).resolve()
+    req_path = pathlib.Path(request_path).resolve()
+    dec_path = pathlib.Path(decision_path).resolve()
+    out_p = pathlib.Path(out_path).resolve()
+
+    req = json.loads(req_path.read_text(encoding='utf-8'))
+    dec = yaml.safe_load(dec_path.read_text(encoding='utf-8'))
+
+    dec_schema = json.loads((REFS_DIR / 'decision.schema.json').read_text(encoding='utf-8'))
+    errs = list(jsonschema.Draft202012Validator(dec_schema).iter_errors(dec))
+    if errs:
+        return False, [f'[DECISION-SHAPE] /{"/".join(map(str, e.absolute_path))}: {e.message}' for e in errs]
+
+    so_check = ground.load_so_check(onto)
+    ws = so_check.Workspace(onto)
+    target = ws.objects[target_id]
+    nt_doc = ground.load_node_types(onto)
+    TYPES = {t['id']: t for t in nt_doc['types']}
+    so_text = ground.run_so_check(onto, target_id)
+    concl, findings, mechs = ground.parse_so_check(so_text)
+    u_map = ground.canonical_u_map(findings)
+    auto_defects = ground.detect_target_defects(ws, target)
+    misfits = ground.compute_misfits(ws, target)
+
+    engine_name = req['source']['repository'].rstrip('/').split('/')[-1]
+    revision = req['source']['revision']
+    inv, mapping = ground.load_engine_inventory(onto, engine_name, revision)
+    inv_rev = str(inv['revision']).split()[0] if inv and inv.get('revision') else None
+    inv_fresh = bool(inv and mapping and ground.rev_matches(revision, inv_rev))
+
+    req_id = dec['request_id']
+    kind = dec['objective']['kind']
+    kind_cfg = CHECKS['kinds'][kind]
+
+    rev_p = pathlib.Path(review_path) if review_path else (out_p.parent / 'review.yaml')
+    if not rev_p.exists():
+        alt_rev = out_p.parent / f'{req_id}.review.yaml'
+        if alt_rev.exists():
+            rev_p = alt_rev
+    review_state = rev_p.name if rev_p.exists() else 'none run'
+
+    wb = dec.get('written_by') or {}
+    basis = {
+        'request': {
+            'sha256': ground.sha256_norm(req_path),
+            'origin': req.get('origin', 'team/planner request (no origin field in request JSON)'),
+        },
+        'target': {
+            'spec': target_id,
+            'sha256': ground.sha256_norm(ws.files[target_id]),
+            'checked': concl,
+        },
+        'node_types': {
+            'draft': nt_doc['draft_version'],
+            'sha256': ground.sha256_norm(onto / 'ontology/node-types.draft.yaml'),
+        },
+        'written_by': {
+            'agent': wb.get('agent', 'intent-compiler skill agent'),
+            'assembler': 'intent_compile.py (v5.2)',
+            'instructions': wb.get('instructions', 'SKILL.md'),
+            'review': review_state,
+        },
+    }
+
+    cp = target['delivery']['model_checkpoint']
+    model_obj = ws.objects[target['given']['model']]
+    hw = ws.objects[target['given']['hardware']]
+    env_obj = ws.objects.get(target['given'].get('environment'))
+    desc_status = (
+        f'described at pinned revision ({inv_rev[:8]})' if inv_fresh
+        else (f'stale (stored description is at {inv_rev[:8]}, pinned is {revision[:8]})' if inv_rev else 'no stored engine description')
+    )
+    model_prof = extract_model_profile(model_obj)
+    tb = extract_target_boundary(target)
+    subject = {
+        'engine': {
+            'name': engine_name,
+            'repository': req['source']['repository'],
+            'revision': revision,
+            'description_status': desc_status,
+        },
+        'model': {
+            'name': req['target']['model'],
+            'description': target['given']['model'],
+            'checkpoint': {k: cp[k] for k in ('value', 'resolution', 'status') if k in cp},
+            **({'profile': model_prof} if model_prof else {}),
+        },
+        'machine': {
+            'name': req['target']['hardware'],
+            'hardware': target['given']['hardware'],
+            'environment': target['given']['environment'],
+            'platform': extract_platform(hw, env_obj),
+        },
+        **({'target_boundary': tb} if tb else {}),
+    }
+
+    clean_misfits = [{k: v for k, v in m.items() if k != 'ratio'} for m in misfits]
+    chosen_because = dec['objective'].get('because')
+    if chosen_because is None and clean_misfits and kind != 'deliver':
+        chosen_because = [m['id'] for m in clean_misfits]
+    if chosen_because:
+        subject['misfit'] = [m for m in clean_misfits if m['id'] in chosen_because]
+
+    auto_needs = {}
+
+    objective = {
+        'kind': kind,
+        'request': req['description'],
+        'in_target_terms': dec['objective']['in_target_terms'],
+    }
+    if chosen_because:
+        objective['because'] = chosen_because
+    if 'not_also' in dec['objective']:
+        objective['not_also'] = dec['objective']['not_also']
+
+    mech_id = dec['objective'].get('mechanism')
+    if mech_id and mech_id in mechs:
+        verdict, rows = mechs[mech_id]
+        mech_doc = ws.objects[mech_id]
+        unk = []
+        for status, words, _, found in rows:
+            if status == 'unknown':
+                b = next(x for x in mech_doc['because'] if x['text'] == words)
+                prop = (b.get('args') or {}).get('property')
+                nid = f'N-mech-{prop.replace("_", "-")}' if prop else 'N-mech-unknown'
+                unk.append({'text': words, **({'property': prop} if prop else {}), 'need': nid})
+                auto_needs[nid] = {
+                    'id': nid, 'need': 'evidence',
+                    'says': f'Unknown precondition of {mech_id}: "{words}" ({found}).',
+                    'met': False,
+                    'precondition_of': mech_id,
+                    'settled_by': f'a characterize run producing a workload profile for {prop or "this precondition"}',
+                }
+        objective['rests_on'] = {'mechanism': mech_id, 'on_this_target': verdict, 'unknown_preconditions': unk}
+
+    scope_parts = []
+    for p in dec['scope']['parts']:
+        nt = TYPES.get(p['node_type'])
+        entry = {'node_type': p['node_type'], 'role': p['role']}
+        if nt and 'summary' in nt:
+            entry['meaning'] = nt['summary']
+        for k in ('why', 'change', 'stays'):
+            if k in p:
+                entry[k] = p[k]
+        scope_parts.append(entry)
+
+    scope = {'means': kind_cfg['means'], 'parts': scope_parts}
+    if kind_cfg['means'] == 'open':
+        scope['changed_parts'] = 'open'
+    if 'means_bounded_by' in dec['scope']:
+        scope['means_bounded_by'] = dec['scope']['means_bounded_by']
+
+    changed_types = [p['node_type'] for p in scope_parts if p['role'] == 'changed']
+    relied_types = [p['node_type'] for p in scope_parts if p['role'] == 'relied_on']
+    through = set()
+
+    if inv_fresh:
+        known = set(TYPES)
+        realises = {
+            part['id']: [t for t in [mapping.get('assignment', {}).get(part['id'])] + mapping.get('also', {}).get(part['id'], []) if t in known]
+            for part in inv.get('parts', [])
+        }
+        for sp in scope_parts:
+            sp['in_engine'] = [e for e, ts in realises.items() if sp['node_type'] in ts]
+        if kind_cfg['engine_changed'] and changed_types:
+            for tid in changed_types:
+                if not TYPES.get(tid, {}).get('indirect_effect'):
+                    continue
+                for ep, ts in realises.items():
+                    if tid not in ts:
+                        continue
+                    through.update(ts)
+                    inv_part = next(x for x in inv['parts'] if x['id'] == ep)
+                    for g in inv_part.get('gives', []):
+                        through.update(realises.get(g['to'], []))
+            for tid in sorted(through - set(changed_types) - set(relied_types)):
+                nt = TYPES.get(tid) or {}
+                scope_parts.append({
+                    'node_type': tid, 'role': 'acted_through',
+                    **({'meaning': nt['summary']} if 'summary' in nt else {}),
+                    'in_engine': [e for e, ts in realises.items() if tid in ts],
+                })
+            scope['acted_through_status'] = f'derived from engine description at pinned revision ({inv_rev[:8]})'
+    elif kind_cfg['engine_changed']:
+        auto_needs['N-desc'] = {
+            'id': 'N-desc', 'need': 'description',
+            'says': f'Engine parts description at pinned revision {revision[:8]} (stored inventory is at {inv_rev[:8] if inv_rev else "none"}).',
+            'met': False,
+            'settled_by': 'an inspect/description obligation or characterize task on the pinned revision',
+        }
+        if changed_types:
+            scope['acted_through_status'] = f'unknown until N-desc (stored description is at {inv_rev[:8] if inv_rev else "none"}, pinned is {revision[:8]})'
+
+    obligations = [dict(o) for o in dec['obligations']]
+    next_o = max((int(o['id'][1:]) for o in obligations), default=0) + 1
+
+    if kind_cfg['engine_changed']:
+        impl_obs = [o['id'] for o in obligations if o['from'].get('item') in ('SOURCE', 'IMPLEMENT')]
+        fallback_obs = [o['id'] for o in obligations if o['from'].get('item') in ('BUILD', 'DECLARE')]
+        review_dep = impl_obs[:1] or fallback_obs[:1]
+        existing_musts = {
+            (o['from'].get('part'), o['statement'])
+            for o in obligations if o['from'].get('origin') == 'node_type_rule'
+        }
+        for tid in changed_types + relied_types:
+            for r in TYPES.get(tid, {}).get('rules', []):
+                if r['strength'] != 'must' or (tid, r['rule']) in existing_musts:
+                    continue
+                ob = {
+                    'id': f'O{next_o}', 'form': 'report', 'statement': r['rule'],
+                    'from': {'origin': 'node_type_rule', 'part': tid},
+                    'observe': f'code review of the changed engine against this must-rule of {tid}',
+                    'judged_by': 'review',
+                    'verdict': {
+                        'opinion': 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.',
+                        'reviewer': 'engine code reviewer',
+                        'who_could_automate': 'adding a concurrency/runtime stress-test instrument covering this invariant',
+                    },
+                }
+                if review_dep:
+                    ob['depends_on'] = list(review_dep)
+                obligations.append(ob)
+                next_o += 1
+        if kind_cfg['means'] == 'open' and not any(o['from'].get('item') == 'MUST-DECLARED' for o in obligations):
+            ob = {
+                'id': f'O{next_o}', 'form': 'report',
+                'statement': 'Every `must` rule of every node type named by the change description holds in the changed engine.',
+                'from': {'origin': 'node_type_rule', 'item': 'MUST-DECLARED'},
+                'observe': 'code review of the implemented change against the `must` rules of every node type named in the change description',
+                'judged_by': 'review',
+                'verdict': {
+                    'opinion': 'Recorded as a reviewed opinion once the implementation and change description exist; not an automated pass/fail verdict.',
+                    'reviewer': 'engine code reviewer',
+                    'who_could_automate': 'adding automated tests per declared invariant',
+                },
+            }
+            if review_dep:
+                ob['depends_on'] = list(review_dep)
+            obligations.append(ob)
+            next_o += 1
+
+    for o in obligations:
+        if o['from'].get('origin') == 'output_level':
+            if kind_cfg['means'] == 'named':
+                if inv_fresh:
+                    levels_through = sorted(through - set(changed_types))
+                    lv_order = [x['id'] for x in nt_doc['effect_levels']]
+                    reach = [lv for lv in lv_order if any(lv in TYPES[t]['effect_on_output'] for t in changed_types + levels_through if t in TYPES)]
+                    o['levels'] = {'status': f'from pinned revision ({inv_rev[:8]})', 'can_reach': reach, 'through': levels_through}
+                else:
+                    o['levels'] = {'status': f'unbounded until N-desc (stored description is at {inv_rev[:8] if inv_rev else "none"}, not pinned {revision[:8]})'}
+            elif kind_cfg['means'] == 'open':
+                o['levels'] = {'status': 'open until change description names touched node types'}
+
+    REQS = {r['id']: r for r in target['contract']['requirements']}
+    workload_obj = target['contract']['workload']
+    workload_def = workload_obj.get('value', '')
+    used_reqs = set()
+    for o in obligations:
+        if o['from'].get('requirement') in REQS:
+            used_reqs.add(o['from']['requirement'])
+        watched = o.get('observe', '') + ' ' + str((o.get('bound') or {}).get('against', ''))
+        for rid in REQS:
+            if re.search(r'(?<![\w-])' + re.escape(rid) + r'(?![\w-])', watched):
+                used_reqs.add(rid)
+        for rid in (o.get('deliverable') or {}).get('verifies', []):
+            if rid in REQS:
+                used_reqs.add(rid)
+
+    observed = {}
+    for rid in [r['id'] for r in target['contract']['requirements'] if r['id'] in used_reqs]:
+        r = REQS[rid]
+        pol = ground.resolve_quantity_polarity(ws, r['quantity'])
+        entry = {
+            'quantity': r['quantity'],
+            'kind': r['kind'],
+            'polarity': 'lower_is_better' if pol['better'] == 'lower' else 'higher_is_better',
+        }
+        if 'status' in r:
+            entry['status'] = r['status']
+        defn = extract_req_definition(r, workload_def)
+        if defn:
+            entry['definition'] = defn
+        state = {}
+        if 'candidates' in r:
+            state['candidates'] = [
+                f'{x["value"]} {x["unit"]}' + (f' ({x["unit_basis"]})' if x.get('unit_basis') else '')
+                for x in r['candidates']
+            ]
+        if 'value' in r and r['kind'] == 'pass_fail':
+            state['value'] = r['value']
+            if 'unit' in r:
+                state['unit'] = r['unit']
+        uid = f'U-{rid}'
+        if uid in u_map and any(uid in held_ids(o['verdict']) for o in obligations):
+            state['undecided'] = uid
+        if state:
+            entry['state'] = state
+        observed[rid] = entry
+
+    arms = [{'id': a['id'], 'is': arm_is_text(a['id']), 'settings': a['settings']} for a in dec['arms']['list']]
+    ev_screen = ground.screen_evidence(ws, target, target_id, engine_name, revision, list(observed))
+    comparable_ids = [e['evidence'] for e in ev_screen if not e['fails']]
+    same_em = [e for e in ev_screen if 'engine' not in e['fails'] and 'machine' not in e['fails']]
+    fail_reasons = sorted({f for e in same_em for f in e['fails']})
+    seen_models = sorted({e['model'] for e in same_em})
+    screened_summary = (
+        f'{len(same_em)} stored run(s) on {engine_name}/{target["given"]["hardware"]}: 0 comparable '
+        f'(fail {", ".join(fail_reasons)}; stored models: {"; ".join(seen_models)})'
+        if same_em else '0 stored runs on this engine and machine'
+    )
+
+    measured_reqs = [rid for rid in observed if ws.quantities[REQS[rid]['quantity']]['role'] == 'measurement']
+    auto_needs['N-baseline'] = {
+        'id': 'N-baseline', 'need': 'evidence',
+        'says': f'Comparable baseline evidence for reference arm on {target["given"]["model"]} at {revision[:8]} with matching settings (including two-run repeatability spread).',
+        'met': bool(comparable_ids),
+        'comparable_evidence_for': measured_reqs,
+        'screened_summary': screened_summary,
+        'settled_by': 'a characterize contract on this subject with matching reference settings',
+    }
+    for d in auto_defects:
+        nid = d.get('implies_instrument_need')
+        if nid:
+            rid = d['about'].split('.')[2]
+            auto_needs[nid] = {
+                'id': nid, 'need': 'instrument',
+                'says': f'Measurement instrument computing {rid} as the target defines it (currently not computed).',
+                'met': False,
+                'for_requirement': rid,
+                'owner': d['owner'],
+                'settled_by': f'adding compliant {rid} accounting to the bench measurement tool',
+            }
+
+    measurement = {
+        'workload': {
+            'from': f'{target_id}#contract.workload',
+            'status': workload_obj.get('status', 'stated'),
+            'definition': workload_def,
+        },
+        'arms': arms,
+        **({'held_equal': dec['arms']['held_equal']} if dec['arms'].get('held_equal') else {}),
+        **({'recorded_settings': dec['arms']['recorded_settings']} if dec['arms'].get('recorded_settings') else {}),
+        'observed': observed,
+        **({'not_observed': dec['not_observed']} if dec.get('not_observed') else {}),
+        'reference_evidence': comparable_ids if comparable_ids else f'none comparable ({screened_summary})',
+    }
+
+    extra_u = {u['id']: u for u in dec.get('extra_undecided', [])}
+    extra_n = {
+        n['id']: {'id': n['id'], 'need': n['need'], 'says': n['says'], 'met': n.get('met', False),
+                  **{k: n[k] for k in ('for_requirement', 'produced_by_node_type', 'owner') if k in n},
+                  'settled_by': n['settled_by']}
+        for n in dec.get('extra_needs', [])
+    }
+
+    ref_u, ref_n = set(), set()
+    if 'means_bounded_by' in scope:
+        ref_u.add(scope['means_bounded_by'])
+    for a in arms:
+        ref_u.update(re.findall(r'\bU-[a-z0-9-]+\b', a['settings']))
+    for o in obligations:
+        ref_u.update(held_ids(o['verdict']))
+        for d in o.get('depends_on', []):
+            if d.startswith('N-'):
+                ref_n.add(d)
+    for p in scope_parts:
+        tn = (p.get('change') or {}).get('takes_from_need')
+        if tn:
+            ref_n.add(tn)
+    if 'rests_on' in objective:
+        for u in objective['rests_on']['unknown_preconditions']:
+            ref_n.add(u['need'])
+
+    unresolved, final_u = [], []
+    for uid in sorted(ref_u):
+        if uid in u_map:
+            final_u.append(u_map[uid])
+        elif uid in extra_u:
+            final_u.append(extra_u[uid])
+        else:
+            unresolved.append(f'undecided item {uid}')
+
+    all_needs = dict(auto_needs)
+    for nid, n_obj in extra_n.items():
+        merged = dict(all_needs.get(nid, {}))
+        merged.update(n_obj)
+        all_needs[nid] = merged
+    final_n = []
+    for nid in sorted(ref_n):
+        if nid in all_needs:
+            final_n.append(all_needs[nid])
+        else:
+            unresolved.append(f'need {nid}')
+
+    if unresolved:
+        return False, [f'[ASSEMBLE-ERROR] referenced {item} is not defined in canonical target/auto items or decision extra_*' for item in unresolved]
+
+    rel_defects = [
+        {k: v for k, v in d.items() if k != 'implies_instrument_need'}
+        for d in auto_defects
+        if any(f'contract.requirements.{rid}.' in d['about'] for rid in observed)
+    ] + dec.get('extra_target_defects', [])
+
+    open_sec = {'undecided': final_u, 'needs': final_n}
+    if rel_defects:
+        open_sec['target_defects'] = rel_defects
+
+    exec_c = extract_execution_constraints(req)
+    contract = {
+        'schema': 'intent.contract/2',
+        'contract': {'id': req_id, 'version': 1, 'state': 'draft'},
+        'basis': basis,
+        'objective': objective,
+        'subject': subject,
+        'scope': scope,
+        **({'proposals': dec['proposals']} if dec.get('proposals') else {}),
+        'obligations': obligations,
+        'measurement': measurement,
+        **({'execution_constraints': exec_c} if exec_c else {}),
+        'open': open_sec,
+    }
+
+    c_schema = json.loads((REFS_DIR / 'contract.schema.json').read_text(encoding='utf-8'))
+    c_errs = list(jsonschema.Draft202012Validator(c_schema).iter_errors(contract))
+    if c_errs:
+        return False, [f'[ASSEMBLE-SCHEMA] /{"/".join(map(str, e.absolute_path))}: {e.message}' for e in c_errs]
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    text = ground.dump_yaml(contract)
+    out_p.write_text(text, encoding='utf-8', newline='\n')
+    dec_lines = len(dec_path.read_text(encoding='utf-8').splitlines())
+    return True, f'assembled {out_p.name}: {len(text.splitlines())} lines (from {dec_path.name}: {dec_lines} lines)'

@@ -1,0 +1,112 @@
+cc: '2'
+id: backend.build_quantized_matmul_kernel
+version: 1.0.0
+materials:
+  guide:
+    path: GUIDE.md
+  method:
+    path: METHOD.md
+  ontology:
+    path: ONTOLOGY.yaml
+  source_map:
+    path: SOURCE-MAP.md
+  quantized_matmul_kernel:
+    path: components/quantized_matmul_kernel/component.yaml
+  gate_sample:
+    path: samples/gate.cpp
+  info_markers_sample:
+    path: samples/info_markers.cpp
+  switch_table_sample:
+    path: samples/switch_table.cpp
+  path_counters_sample:
+    path: samples/path_counters.cpp
+  helpers:
+    path: helpers/README.md
+  marker_checker:
+    path: helpers/check_markers.py
+  stats_checker:
+    path: helpers/check_stats.py
+  output_comparer:
+    path: helpers/compare_outputs.py
+  switch_sweep:
+    path: helpers/switch_sweep.py
+  task:
+    path: tasks/quantized_matmul_kernel.json
+  verifier:
+    path: run.py
+  validation:
+    path: VALIDATION.md
+  gate_verifier:
+    path: helpers/verify_gate.py
+  churn_verifier:
+    path: helpers/verify_churn.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  verify:
+    does: Check a candidate quantized matmul kernel diff for applicability, source scope, gate and log signatures,
+      and best-effort C++ syntax of new files.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      diff_path:
+        kind: text
+        optional: true
+        description: Patch against the supplied checkout; omit to check working changes against HEAD.
+      env_gate:
+        kind: text
+        optional: true
+        description: LLAMA_QMM_SWITCH (the only accepted value).
+      markers:
+        kind: json
+        optional: true
+        description: Additional required INFO marker prefixes.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    gives:
+      done:
+        kind: json
+        description: Whether all mandatory static checks passed and no syntax error was observed.
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required:
+            - name
+            - status
+            - stage
+            - detail
+            properties:
+              name:
+                type: string
+              status:
+                enum:
+                - pass
+                - fail
+                - skipped
+                - inconclusive
+                - info
+              stage:
+                enum:
+                - native CC execution
+                - compile
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec

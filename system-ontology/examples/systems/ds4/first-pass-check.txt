@@ -1,0 +1,145 @@
+  通过  environment  env/dgx-spark-strata-reported
+  通过  environment  env/local-laptop
+  通过  hardware     hw/dgx-spark
+  通过  hardware     hw/local-laptop
+  通过  hardware     hw/pc-12g-64g
+  通过  model        model/muse-spark-open
+  通过  model        model/qwen3.8-flash-125b-a6b
+  通过  mechanism    mech/draft-then-verify
+  通过  mechanism    mech/hot-expert-residency
+  通过  mechanism    mech/low-bit-expert-quantization
+  通过  mechanism    mech/route-tail-skip
+  通过  mechanism    mech/work-based-prefill-split
+  通过  engine_spec  spec/muse-spark-open-on-dgx-spark/ssd-streaming-candidate
+  通过  engine_spec  spec/muse-spark-open-on-dgx-spark/target
+  通过  engine_spec  spec/qwen-flash-on-dgx-spark/strata-like
+  通过  engine_spec  spec/qwen-flash-on-pc/strata-like
+  通过  engine_spec  spec/qwen-flash-on-pc/target
+  通过  component    comp/ds4/model-preparation
+  通过  component    comp/ds4/weight-mapping
+  通过  component    comp/ds4/memory-plan
+  通过  component    comp/ds4/api-server
+  通过  component    comp/ds4/prefix-reuse
+  通过  component    comp/ds4/prefill-driver
+  通过  component    comp/ds4/decode-loop
+  通过  component    comp/ds4/engram-row-reader
+  通过  component    comp/ds4/engram-prewarm
+  通过  component    comp/ds4/expert-subsystem
+  通过  component    comp/ds4/expert-split-dispatch
+  通过  component    comp/ds4/expert-cache
+  通过  component    comp/ds4/expert-eviction
+  通过  component    comp/ds4/expert-stream-reader
+  通过  component    comp/ds4/gpu-kernels
+  通过  component    comp/ds4/kv-state
+  通过  component    comp/ds4/speculation-subsystem
+  通过  component    comp/ds4/dspark-scheduler
+  通过  component    comp/ds4/dspark-drafter
+  通过  component    comp/ds4/draft-verify-commit
+  通过  component    comp/ds4/distributed-tp
+  通过  model        model/deepseek-v4.1-flash
+  通过  system       sys/ds4
+  通过  evidence     evidence/muse-on-laptop-01/sim-1
+  通过  evidence     evidence/muse-on-laptop-01/sim-2
+  通过  engine_spec  spec/muse-spark-open-on-dgx-spark/auto-muse-on-laptop-01-1
+  通过  engine_spec  spec/muse-spark-open-on-dgx-spark/auto-muse-on-laptop-01-2
+  通过  evidence     evidence/muse-on-spark-01/sim-1
+  通过  evidence     evidence/muse-on-spark-01/sim-2
+  通过  engine_spec  spec/muse-spark-open-on-dgx-spark/auto-muse-on-spark-01-1
+  通过  engine_spec  spec/muse-spark-open-on-dgx-spark/auto-muse-on-spark-01-2
+  通过  engine_spec  spec/qwen-flash-on-pc/auto-qwen-on-pc-01-1
+系统 sys/ds4：DwarfStar (ds4)
+组件节点 21 个
+
+- Offline GGUF conversion（model_preparer）  [只读了文档]
+- Model file mapping shared with the GPU（weight_loader）  [读了实现]
+- Expert cache budget at startup（memory_planner）  [读了实现]
+- Server（api_server）  [只读了文档]
+- Session prefix reuse and disk checkpoints（conversation_store）  [读了实现]
+- Layer by layer prefill（prompt_reader）  [只读了文件头说明]
+- Decode loop（host_loop）  [读了实现]
+- Engram table row reader（table_reader）  [读了实现]
+- Engram table prewarm（memory_governor）  [读了实现]
+- Expert streaming subsystem（subsystem）
+  - Resident and missing expert split（assigner）  [读了实现]
+  - Expert cache（cache）  [读了实现]
+  - Expert heat and victim choice（policy_runner）  [读了实现]
+  - Expert reads from SSD（data_mover）  [读了实现]
+- GPU kernels（kernel_set）  [读了实现]
+- Compressed attention state（state_manager）  [读了实现]
+- Draft then verify（subsystem）
+  - DSpark scheduler（speculation_controller）  [读了实现]
+  - DSpark draft module（drafter）  [读了实现]
+  - Draft check and prefix commit（draft_verifier）  [读了实现]
+- Two machines each holding half the experts（distributed_coordinator）  [只读了文件头说明]
+
+依据：19 个非子系统节点里，15 个读了实现，2 个只读了文件头说明，2 个只读了文档
+
+阻断的问题（11）
+   1. [术语对不上] sys/ds4
+      机制族 partial-residency-of-selected-weights 不存在  → 系统描述作者
+   2. [术语对不上] sys/ds4
+      机制族 draft-then-verify 不存在  → 系统描述作者
+   3. [术语对不上] comp/ds4/model-preparation
+      机制族 expert-only-quantization 不存在  → 系统描述作者
+   4. [术语对不上] comp/ds4/weight-mapping
+      机制族 whole-model-mapping-shared-with-gpu 不存在  → 系统描述作者
+   5. [术语对不上] comp/ds4/prefill-driver
+      机制族 latency-hiding-by-overlap 不存在  → 系统描述作者
+   6. [术语对不上] comp/ds4/engram-row-reader
+      机制族 table-on-disk-read-by-row 不存在  → 系统描述作者
+   7. [术语对不上] comp/ds4/expert-subsystem
+      机制族 partial-residency-of-selected-weights 不存在  → 系统描述作者
+   8. [术语对不上] comp/ds4/expert-split-dispatch
+      机制族 latency-hiding-by-overlap 不存在  → 系统描述作者
+   9. [术语对不上] comp/ds4/expert-cache
+      机制族 partial-residency-of-selected-weights 不存在  → 系统描述作者
+  10. [术语对不上] comp/ds4/speculation-subsystem
+      机制族 draft-then-verify 不存在  → 系统描述作者
+  11. [术语对不上] comp/ds4/draft-verify-commit
+      机制族 draft-then-verify 不存在  → 系统描述作者
+
+不阻断的问题（21）
+   1. [缺失] sys/ds4 · flows.prepared_model_file
+      流所载的是 weights，但没有用 ref 指明是哪一份  → 系统描述作者
+   2. [缺失] comp/ds4/model-preparation
+      没有写怎样单独验证它  → 系统描述作者
+   3. [缺失] comp/ds4/weight-mapping
+      没有写怎样单独验证它  → 系统描述作者
+   4. [缺失] comp/ds4/memory-plan
+      它不持有状态、不运行策略、不执行模型操作、不实现阶段，也不在引擎的对外边界上；按划分规则它不足以单独成为一个组件，请并入别处或说明理由  → 系统描述作者
+   5. [缺失] comp/ds4/memory-plan
+      没有写怎样单独验证它  → 系统描述作者
+   6. [缺失] comp/ds4/api-server
+      没有写怎样单独验证它  → 系统描述作者
+   7. [缺失] comp/ds4/prefix-reuse
+      没有写怎样单独验证它  → 系统描述作者
+   8. [缺失] comp/ds4/prefill-driver
+      没有写怎样单独验证它  → 系统描述作者
+   9. [缺失] comp/ds4/decode-loop
+      没有写怎样单独验证它  → 系统描述作者
+  10. [缺失] comp/ds4/engram-row-reader
+      没有写怎样单独验证它  → 系统描述作者
+  11. [缺失] comp/ds4/engram-prewarm
+      没有写怎样单独验证它  → 系统描述作者
+  12. [缺失] comp/ds4/expert-split-dispatch
+      它不持有状态、不运行策略、不执行模型操作、不实现阶段，也不在引擎的对外边界上；按划分规则它不足以单独成为一个组件，请并入别处或说明理由  → 系统描述作者
+  13. [缺失] comp/ds4/expert-eviction
+      没有写怎样单独验证它  → 系统描述作者
+  14. [缺失] comp/ds4/expert-stream-reader
+      没有写怎样单独验证它  → 系统描述作者
+  15. [缺失] comp/ds4/gpu-kernels
+      没有写怎样单独验证它  → 系统描述作者
+  16. [缺失] comp/ds4/kv-state
+      没有写怎样单独验证它  → 系统描述作者
+  17. [缺失] comp/ds4/dspark-scheduler
+      没有写怎样单独验证它  → 系统描述作者
+  18. [缺失] comp/ds4/dspark-drafter
+      没有写怎样单独验证它  → 系统描述作者
+  19. [缺失] comp/ds4/draft-verify-commit
+      没有写怎样单独验证它  → 系统描述作者
+  20. [缺失] comp/ds4/distributed-tp
+      它不持有状态、不运行策略、不执行模型操作、不实现阶段，也不在引擎的对外边界上；按划分规则它不足以单独成为一个组件，请并入别处或说明理由  → 系统描述作者
+  21. [缺失] comp/ds4/distributed-tp
+      没有写怎样单独验证它  → 系统描述作者
+
+结论：有阻断问题（阻断 11，不阻断 21）

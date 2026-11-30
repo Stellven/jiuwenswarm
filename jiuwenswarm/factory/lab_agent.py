@@ -16,6 +16,11 @@ Stand-ins, chosen with ``serve --adapter``:
   output directory, and must write ``report.json`` and ``files/``. Shipped subjects
   (``transfer: attach``) are fetched and checked first; ``{payloads}`` names a JSON file
   mapping each subject to its local file (and ``--load-images`` loads image archives).
+  A package with a release (``factory.release/1``) is admitted first (``admit``): missing
+  blobs are fetched into this lab's verified cache, every digest is checked and the pack is
+  exposed read-only under its file names. A refusal fails the request before the command
+  starts. ``{release}``, ``{admission}`` and ``{pack}`` name the release document, the
+  admission receipt and the pack directory; the receipt goes into the report.
 
 The mailbox is a directory or an HTTP address (``--mailbox http://host:8790`` with
 ``$FACTORY_LAB_TOKEN``), so the lab agent can run on another machine.
@@ -26,6 +31,7 @@ in its report. Other questions wait for the operator.
     python -m jiuwenswarm.factory.lab_agent inbox
     python -m jiuwenswarm.factory.lab_agent show <request>
     python -m jiuwenswarm.factory.lab_agent fetch <request> --load
+    python -m jiuwenswarm.factory.lab_agent admit <request> --profile spark-gb10
     python -m jiuwenswarm.factory.lab_agent accept <request> --note "..."
     python -m jiuwenswarm.factory.lab_agent report <request> report.json --file ttft=samples.json
     python -m jiuwenswarm.factory.lab_agent serve --adapter queue --once
@@ -70,8 +76,11 @@ def owned(agent, thread):
 
 
 class LabAgent:
-    def __init__(self, mailbox, name='operator', kind='operator', profile=None):
+    def __init__(self, mailbox, name='operator', kind='operator', profile=None, cache=None, state=None):
         self.mailbox, self.name, self.kind, self.profile = mailbox, name, kind, profile
+        # Verified blobs: the mailbox's own cache when the agent sits next to it, else a local one.
+        self.cache, self.state = cache, Path(state).expanduser() if state else None
+        self.admissions = {}
 
     @property
     def identity(self):
@@ -137,6 +146,49 @@ class LabAgent:
             fetched[name] = row
         return fetched
 
+    def blob_store(self):
+        from .blobstore import BlobStore
+        if self.cache:
+            return BlobStore(self.cache)
+        if hasattr(self.mailbox, 'blobs'):
+            return self.mailbox.blobs
+        return BlobStore(os.environ.get('FACTORY_LAB_BLOB_CACHE') or '~/.jiuwenswarm-factory/lab-blobs')
+
+    def admit(self, request_id, verify=False, docker=None, progress=None):
+        """Fetch what the release of a request needs, check it, and return the admission receipt.
+
+        Nothing is loaded. Blobs this lab already holds are not fetched again; the pack is exposed
+        read-only under its file names only after every member verified.
+        """
+        from .blobstore import pull
+        from .release import admit, blobs
+        package = self.mailbox.package(request_id)
+        release = package.get('release')
+        if not release:
+            raise MailboxError('This request carries no release')
+        store = self.blob_store()
+        import time as _time
+        started = _time.monotonic()
+        moved = pull(self.mailbox, request_id, blobs(release['document']), store, progress=progress)
+        moved['seconds'] = round(_time.monotonic() - started, 3)
+        receipt = admit(release['document'], release['digest'], store, profile=self.profile or lab_profile(package),
+                        request_id=request_id, package_id=package['package_id'],
+                        contract_sha256=package['contract']['sha256'], lab=self.identity, verify=verify, docker=docker)
+        receipt['transfer'] = moved
+        self.admissions[request_id] = receipt
+        if self.state:
+            target = self.state / 'admissions' / f'{request_id}.json'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(canonical(receipt))
+        return receipt
+
+    def admission(self, request_id):
+        if request_id in self.admissions:
+            return self.admissions[request_id]
+        if self.state and (self.state / 'admissions' / f'{request_id}.json').is_file():
+            return json.loads((self.state / 'admissions' / f'{request_id}.json').read_text())
+        return None
+
     def accept(self, request_id, note=None):
         return self.mailbox.post(request_id, 'lab', 'accepted', dict(lab=self.identity, **({'note': note} if note else {})))
 
@@ -172,6 +224,10 @@ class LabAgent:
                       lab_task_id=package['lab_task']['lab_task_id'],
                       contract=dict(id=package['contract']['id'], sha256=package['contract']['sha256']))
         filled.setdefault('lab', self.identity)
+        if package.get('release') and 'admission' not in filled:
+            receipt = self.admission(request_id)
+            if receipt:
+                filled['admission'] = {k: v for k, v in receipt.items() if k != 'transfer'}
         for key in ('results', 'checks', 'not_run', 'limits'):
             filled.setdefault(key, [])
         listed = {f['name']: f for f in filled.get('files', [])}
@@ -181,10 +237,11 @@ class LabAgent:
 
     def check_report(self, request_id, report, files=None):
         """Problems a report would have, without posting it."""
-        from .lab_manager import report_problems
+        from .lab_manager import admission_problems, report_problems
         package = self.mailbox.package(request_id)
         attached = [dict(name=name, sha256='0' * 64, size=0) for name in (files or {})]
-        return report_problems(self.complete_report(request_id, report, attached), package)
+        filled = self.complete_report(request_id, report, attached)
+        return report_problems(filled, package) or admission_problems(filled, package, request_id)
 
     def report(self, request_id, report, files=None):
         from .lab_manager import report_problems
@@ -422,9 +479,11 @@ class CommandAdapter:
     """
     kind = 'command'
 
-    def __init__(self, command, work_root, timeout_s=None, load_images=False, build_sources=False, build_cache=None):
+    def __init__(self, command, work_root, timeout_s=None, load_images=False, build_sources=False, build_cache=None,
+                 verify_blobs=False):
         self.command, self.work_root, self.timeout_s = command, Path(work_root), timeout_s
         self.load_images, self.build_sources, self.build_cache = load_images, build_sources, build_cache
+        self.verify_blobs = verify_blobs
 
     def step(self, agent, request_id, package, thread):
         status = thread['state']
@@ -450,14 +509,36 @@ class CommandAdapter:
             return agent.fail(request_id, f'could not fetch the shipped subjects: {str(exc)[:400]}')
         payloads_path = work / 'payloads.json'
         payloads_path.write_text(canonical(payloads))
+        release_path = admission_path = pack_dir = ''
+        extra_env = {}
+        if package.get('release'):
+            try:
+                receipt = agent.admit(request_id, verify=self.verify_blobs)
+            except (MailboxError, ValueError, OSError) as exc:
+                return agent.fail(request_id, f'could not stage the release: {str(exc)[:400]}')
+            admission_path = work / 'admission.json'
+            admission_path.write_text(canonical(receipt))
+            if receipt['decision'] != 'admitted':
+                return agent.fail(request_id, 'release refused before launch', receipt['problems'][:50])
+            release_path = work / 'release.json'
+            release_path.write_text(canonical(package['release']))
+            pack_dir = (receipt.get('pack') or {}).get('view', '')
+            from .release import materialize
+            materialize(package['release']['document'], agent.blob_store(), work / 'inputs')
+            extra_env = dict(FACTORY_LAB_RELEASE=str(release_path), FACTORY_LAB_ADMISSION=str(admission_path),
+                             FACTORY_LAB_PACK_DIR=str(pack_dir), FACTORY_LAB_INPUTS=str(work / 'inputs'))
+            agent.progress(request_id, 'release admitted', dict(admission_id=receipt['admission_id'],
+                                                                transfer=receipt.get('transfer')))
         argv = [part.replace('{package}', str(package_path)).replace('{output}', str(output))
-                .replace('{payloads}', str(payloads_path)) for part in shlex.split(self.command)]
+                .replace('{payloads}', str(payloads_path)).replace('{release}', str(release_path))
+                .replace('{admission}', str(admission_path)).replace('{pack}', str(pack_dir))
+                for part in shlex.split(self.command)]
         limit = self.timeout_s or package['lab_task'].get('constraints', {}).get('wall_clock_s') or 6 * 3600
         agent.progress(request_id, 'lab command started', dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
         try:
             process = subprocess.run(argv, capture_output=True, text=True, timeout=limit,
                                      env=dict(os.environ, FACTORY_LAB_PACKAGE=str(package_path), FACTORY_LAB_OUTPUT=str(output),
-                                              FACTORY_LAB_PAYLOADS=str(payloads_path)))
+                                              FACTORY_LAB_PAYLOADS=str(payloads_path), **extra_env))
         except subprocess.TimeoutExpired:
             return agent.fail(request_id, f'lab command exceeded {limit} s')
         (work / 'stdout.txt').write_text(process.stdout)
@@ -485,6 +566,8 @@ def serve(agent, adapter, once=False, interval_s=10.0, log=print):
                 if not agent.matches(package):
                     continue
                 thread = agent.mailbox.thread(request_id)
+                if package.get('release') and not any(m['type'] == 'request' for m in thread['messages']):
+                    continue  # the factory is still uploading the release; it posts the request when done
                 if adapter is not None and thread['state'] not in TERMINAL:
                     message = adapter.step(agent, request_id, package, thread)
                     if message:
@@ -516,6 +599,8 @@ def main(argv=None):
     parser.add_argument('--state', help='where this lab agent keeps its own state and work (default: <mailbox>/lab-state, or ~/.jiuwenswarm-factory/lab-agent for an HTTP mailbox)')
     parser.add_argument('--lab', default=os.environ.get('FACTORY_LAB_NAME', 'operator'), help='this lab agent\'s name')
     parser.add_argument('--profile', help='only take requests for this lab profile, for example spark-gb10')
+    parser.add_argument('--cache', help='verified blob cache (default: the mailbox cache for a directory mailbox, '
+                                        'else $FACTORY_LAB_BLOB_CACHE or ~/.jiuwenswarm-factory/lab-blobs)')
     sub = parser.add_subparsers(dest='command', required=True)
     inbox = sub.add_parser('inbox', help='list open requests and open questions')
     inbox.add_argument('--all', action='store_true')
@@ -523,6 +608,9 @@ def main(argv=None):
     fetch.add_argument('request_id')
     fetch.add_argument('--load', action='store_true', help='docker load image archives after checking them')
     fetch.add_argument('--build', action='store_true', help='assemble source bundles into images on this machine')
+    admit_cmd = sub.add_parser('admit', help='stage and check the release of a request; print the admission receipt')
+    admit_cmd.add_argument('request_id')
+    admit_cmd.add_argument('--verify', action='store_true', help='rehash every cached blob first')
     for name in ('show', 'accept', 'reject', 'progress', 'fail', 'cancelled'):
         command = sub.add_parser(name)
         command.add_argument('request_id')
@@ -546,6 +634,7 @@ def main(argv=None):
     run.add_argument('--home', help='for --adapter queue: the factory home (default $FACTORY_HOME)')
     run.add_argument('--load-images', action='store_true', help='for --adapter command: docker load shipped images first')
     run.add_argument('--build-sources', action='store_true', help='for --adapter command: assemble shipped source bundles first')
+    run.add_argument('--verify-blobs', action='store_true', help='for --adapter command: rehash cached release blobs before admission')
     run.add_argument('--once', action='store_true')
     run.add_argument('--interval', type=float, default=10.0)
     args = parser.parse_args(argv)
@@ -555,7 +644,7 @@ def main(argv=None):
     state = Path(args.state).expanduser() if args.state else (
         Path('~/.jiuwenswarm-factory/lab-agent').expanduser() if remote else Path(spec).expanduser())
     kind = args.adapter if args.command == 'serve' and args.adapter != 'operator' else 'operator'
-    agent = LabAgent(mailbox, args.lab, kind, args.profile)
+    agent = LabAgent(mailbox, args.lab, kind, args.profile, cache=args.cache, state=state / 'lab-agent-state' / args.lab)
     try:
         if args.command == 'inbox':
             result = agent.inbox(args.all)
@@ -563,6 +652,8 @@ def main(argv=None):
             result = agent.show(args.request_id)
         elif args.command == 'fetch':
             result = agent.fetch(args.request_id, args.load, args.build)
+        elif args.command == 'admit':
+            result = agent.admit(args.request_id, verify=args.verify)
         elif args.command == 'accept':
             result = agent.accept(args.request_id, args.note)
         elif args.command == 'reject':
@@ -593,7 +684,7 @@ def main(argv=None):
                 if not args.lab_command:
                     raise SystemExit('--adapter command needs --command')
                 adapter = CommandAdapter(args.lab_command, state / 'lab-work' / args.lab, load_images=args.load_images,
-                                         build_sources=args.build_sources)
+                                         build_sources=args.build_sources, verify_blobs=args.verify_blobs)
             serve(agent, adapter, args.once, args.interval)
             return 0
     except (MailboxError, ValueError) as exc:

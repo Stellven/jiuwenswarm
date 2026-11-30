@@ -70,6 +70,7 @@ def _route(store, task_id, capability, packet, inputs):
     node_link = {'node_id': inputs['node_id']} if 'node_id' in inputs else {}
     for prefix, module in (('evidence_digest.', 'evidence_digest'),
                            ('source_workbench.', 'source_workbench'),
+                           ('capped_runner.', 'capped_run'),
                            ('branch_workbench.', 'branch_workbench'),
                            ('lab_evidence.', 'lab_evidence'),
                            ('throughput_workbench.', 'throughput_workbench'),
@@ -124,6 +125,53 @@ def _route(store, task_id, capability, packet, inputs):
     if capability.startswith('expert_streaming.'):
         from .expert_streaming import dispatch as streaming_dispatch
         return streaming_dispatch(store, task_id, capability.removeprefix('expert_streaming.'), inputs)
+    if capability in {'scheduler.revise', 'scheduler.cc_request', 'scheduler.replan'}:
+        # After a failed check (a revise turn): control code checks each action (scheduler_actions.py).
+        if os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
+            raise ScopeDenied('Only the scheduler agent revises finals, requests capsules or asks for a replan')
+        turn = os.environ.get('FACTORY_SCHEDULER_TURN', '').strip()
+        if not turn:
+            raise ScopeDenied('A scheduler action needs the host-issued turn token (FACTORY_SCHEDULER_TURN)')
+        from . import scheduler_actions as actions
+        if capability == 'scheduler.revise':
+            fields(inputs, {'node_id', 'final', 'rationale', 'worker_brief'}, {'node_id', 'final', 'rationale'})
+            return {'result': actions.revise_final(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'],
+                                                   inputs.get('worker_brief'), turn=turn)}
+        if capability == 'scheduler.cc_request':
+            fields(inputs, {'node_id', 'kind', 'target', 'capability', 'evidence_ids', 'why'},
+                   {'node_id', 'kind', 'evidence_ids', 'why'})
+            request = {k: v for k, v in inputs.items() if k != 'node_id'}
+            return {'result': actions.request_cc(store, task_id, inputs['node_id'], request, turn=turn)}
+        fields(inputs, {'node_id', 'reason', 'evidence_ids'}, {'node_id', 'reason', 'evidence_ids'})
+        return {'result': actions.request_replan(store, task_id, inputs['node_id'], inputs['reason'],
+                                                 inputs['evidence_ids'], turn=turn)}
+    if capability in {'scheduler.brief', 'scheduler.propose', 'scheduler.capsule', 'scheduler.evidence'}:
+        from .scheduler import finalize, finalize_brief
+        from .scheduler_brief import capsule_read, evidence_read
+        if capability == 'scheduler.capsule':  # read-only: a catalog capsule's files, or one of them
+            fields(inputs, {'id', 'path', 'offset'}, {'id'})
+            if hasattr(store, '_check'):
+                store._check(task_id)
+            return {'capsule': capsule_read(inputs['id'], inputs.get('path'), inputs.get('offset', 0))}
+        if capability == 'scheduler.evidence':  # read-only: one record of this task in full
+            fields(inputs, {'id', 'offset'}, {'id'})
+            return {'record': evidence_read(store, task_id, inputs['id'], inputs.get('offset', 0))}
+        if capability == 'scheduler.brief':
+            fields(inputs, {'node_id'}, {'node_id'})
+            return {'brief': finalize_brief(store, task_id, inputs['node_id'])}
+        if os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
+            raise ScopeDenied('Only the scheduler agent proposes final node contracts')
+        fields(inputs, {'node_id', 'final', 'rationale'}, {'node_id', 'final', 'rationale'})
+        if os.environ.get('FACTORY_SCHEDULER_PREVIEW') == '1':
+            from .scheduler import preview_proposal
+            return {'result': preview_proposal(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'])}
+        # The controller issues one token per scheduler turn (scheduler.issue_turn); admission rechecks it, so a
+        # proposal is bound to its task, node, brief revision and deadline. No token, no proposal.
+        turn = os.environ.get('FACTORY_SCHEDULER_TURN', '').strip()
+        if not turn:
+            raise ScopeDenied('A scheduler proposal needs the host-issued turn token (FACTORY_SCHEDULER_TURN)')
+        return {'result': finalize(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'],
+                                   by='scheduler-agent', turn=turn)}
     if capability == 'evidence.plan_next':
         fields(inputs, set())
         from .scheduler import next_work
@@ -257,6 +305,14 @@ def _route(store, task_id, capability, packet, inputs):
         if 'expected_rev' in record and 'expected_rev' in inputs and record['expected_rev'] != inputs['expected_rev']:
             raise ValueError('Conflicting expected_rev values')
         expected_rev = record.pop('expected_rev', inputs.get('expected_rev'))
+        checkpoint = (store.get_task(task_id).get('constraints') or {}).get('dispatch_checkpoint')
+        if checkpoint:
+            from .dispatch_gate import validate_terminal
+            validate_terminal(store, task_id, checkpoint, record)
+        from .extensions import task_hooks
+        task = store.get_task(task_id)
+        for hook, config in task_hooks('decision', task):
+            hook(getattr(store, '_store', store), task, config, record)
         if record.get('action', {}).get('type') == 'accept':
             from .acceptance import validate as validate_acceptance
             accepted = validate_acceptance(store, task_id)

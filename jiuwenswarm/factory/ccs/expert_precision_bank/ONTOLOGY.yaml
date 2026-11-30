@@ -1,0 +1,36 @@
+id: satay.expert-precision-bank-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: Expert precision bank builder.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    W.pack_layout: pack_layout
+    W.expert_precision: expert_precision
+    R.expert_dispatch: expert_dispatch
+    M.memory_budget: memory_budget
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'expert_precision_bank: active'
+  inactive: 'expert_precision_bank: inactive ('
+  stats: 'expert_precision_bank: stats'
+quantities:
+  banks.layers: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: layers}, region: W.pack_layout, distinct_from: [banks.banked_layers]}
+  banks.banked_layers: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: banked_layers}, region: W.pack_layout, distinct_from: [banks.layers]}
+  banks.experts: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: experts}, region: W.expert_precision, distinct_from: [banks.hot_experts, banks.cold_experts]}
+  banks.hot_experts: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: hot_experts}, region: W.expert_precision, distinct_from: [banks.cold_experts]}
+  banks.cold_experts: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: cold_experts}, region: W.expert_precision, distinct_from: [banks.hot_experts]}
+  banks.hot_nodes: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: hot_nodes}, region: R.expert_dispatch, distinct_from: [banks.cold_nodes]}
+  banks.cold_nodes: {unit: count, phase: run, source: {line: 'expert_precision_bank: stats', field: cold_nodes}, region: R.expert_dispatch, distinct_from: [banks.hot_nodes]}
+slices:
+  per_expert_precision_banks:
+    purpose: Run a pack whose experts are split into a hot and a cold bank by remapping router ids per layer and combining the two matmul-by-id results.
+    regions: [W.pack_layout, W.expert_precision, R.expert_dispatch, M.memory_budget]
+    quantities: [banks.layers, banks.banked_layers, banks.experts, banks.hot_experts, banks.cold_experts, banks.hot_nodes, banks.cold_nodes]

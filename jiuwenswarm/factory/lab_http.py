@@ -18,6 +18,13 @@ upload files. Files are content addressed: an upload is installed only when the 
 content hashes to the digest it was sent under, uploads and downloads resume after a
 broken connection, and a client checks every download against its digest.
 
+Every file and release blob lives once in the server's blob cache (``blobstore``), shared by
+all requests: asking first (``HEAD`` or ``POST .../blobs``) tells a sender which digests the
+lab already holds, so a repeated delivery moves no payload bytes, and a changed pack moves only
+its changed shards. Blobs of a release (``factory.release/1``) are authorized per request: a
+digest the request's release does not name is refused. The protocol is written up in
+``docs/architecture/factory/DELIVERY.md``.
+
 Routes (JSON unless noted)::
 
     GET  /v1/health
@@ -27,10 +34,16 @@ Routes (JSON unless noted)::
     HEAD /v1/requests/<id>/files/<sha256>   size, or 404 with X-Partial-Size
     GET  /v1/requests/<id>/files/<sha256>   bytes; honours Range
     PUT  /v1/requests/<id>/files/<sha256>?size=N&offset=K   one chunk of an upload
+    POST /v1/requests/<id>/blobs            {"blobs": [{sha256, size}]} -> {"missing": [{sha256, size, partial}]}
+    HEAD /v1/requests/<id>/blobs/<sha256>   size, or 404 with X-Partial-Size
+    GET  /v1/requests/<id>/blobs/<sha256>   bytes; honours Range
+    PUT  /v1/requests/<id>/blobs/<sha256>?size=N&offset=K   (factory) one chunk of a release blob
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,7 +63,7 @@ from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxErr
 CHUNK = 64 << 20            # upload chunk: one broken connection loses at most this much
 MAX_JSON = 32 << 20         # package or message body
 MAX_FILE = 256 << 30        # one attachment; an engine image is a few GiB
-ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files)(?:/(?P<sha>[^/]+))?)?$')
+ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs)(?:/(?P<sha>[^/]+))?)?$')
 
 
 def read_token(value=None, path=None, env='FACTORY_LAB_TOKEN'):
@@ -67,6 +80,9 @@ def read_token(value=None, path=None, env='FACTORY_LAB_TOKEN'):
 class _Handler(BaseHTTPRequestHandler):
     server_version = 'factory-lab-mailbox/1'
     protocol_version = 'HTTP/1.1'
+    # A sender that vanished (a killed container behind NAT leaves no FIN) must not hold its blob's
+    # writer lock forever: a stalled read ends the request, and the sender resumes from the staged bytes.
+    timeout = float(os.environ.get('FACTORY_LAB_HTTP_TIMEOUT', '120'))
 
     # plumbing
     def log_message(self, fmt, *args):
@@ -116,7 +132,7 @@ class _Handler(BaseHTTPRequestHandler):
         query = dict(urllib.parse.parse_qsl(parsed.query))
         if match:
             request_id, what, sha = match.group('id'), match.group('what'), match.group('sha')
-            if not REQUEST_ID.fullmatch(request_id) or (sha is not None and (what != 'files' or not SHA256.fullmatch(sha))):
+            if not REQUEST_ID.fullmatch(request_id) or (sha is not None and (what not in {'files', 'blobs'} or not SHA256.fullmatch(sha))):
                 raise MailboxError('Invalid request id or file digest')
             return parsed.path, request_id, what, sha, query
         return parsed.path, None, None, None, query
@@ -160,6 +176,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._send(201, message)
             if what == 'files' and sha is not None:
                 if method in {'GET', 'HEAD'}:
+                    if role == 'factory' and mailbox.file_size(request_id, sha) is None:
+                        mailbox.adopt(request_id, sha)  # already cached for another request: no bytes move
                     return self._file(mailbox, request_id, sha, method)
                 if method == 'PUT':
                     length = int(self.headers.get('Content-Length') or -1)
@@ -172,12 +190,17 @@ class _Handler(BaseHTTPRequestHandler):
                         self._drain()
                         return self._error(400, 'size and offset query parameters are required')
                     try:
-                        with self.server.file_lock(request_id, sha):
+                        with self.server.writer(sha):
                             have = mailbox.receive(request_id, sha, size, offset, self.rfile, length, self.server.max_file)
+                    except Busy:
+                        self.close_connection = True
+                        return self._error(503, 'Another transfer of this file is in progress; retry')
                     except MailboxError:
                         self.close_connection = True
                         raise
                     return self._send(200, dict(received=have, complete=have == size))
+            if what == 'blobs':
+                return self._blobs(mailbox, role, request_id, sha, method, query)
             if method in {'PUT', 'POST'}:
                 self._drain()
             return self._error(405, 'Method not allowed here')
@@ -187,11 +210,59 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError) as exc:
             return self._error(400, str(exc)[:500])
 
+    def _blobs(self, mailbox, role, request_id, sha, method, query):
+        if sha is None:
+            if method != 'POST':
+                return self._error(405, 'POST the digests to ask which are missing')
+            body = self._json_body()
+            wanted = body.get('blobs')
+            if not isinstance(wanted, list) or len(wanted) > 100000:
+                return self._error(400, 'blobs is a list of {sha256, size}')
+            return self._send(200, dict(missing=mailbox.blobs_missing(request_id, wanted)))
+        if method in {'GET', 'HEAD'}:
+            size = mailbox.blob_size(request_id, sha)
+            if size is None:
+                partial = mailbox.blobs.partial_size(sha)
+                return self._send(404, dict(error='No such blob', partial=partial), {'X-Partial-Size': partial})
+            return self._bytes(mailbox.blobs.path(sha), size, method)
+        if method == 'PUT':
+            if role != 'factory':
+                self._drain()
+                return self._error(403, 'Only the factory uploads release blobs')
+            length = int(self.headers.get('Content-Length') or -1)
+            if length < 0 or length > CHUNK * 4:
+                self.close_connection = True
+                return self._error(411, 'Send each chunk with a Content-Length up to 256 MiB')
+            try:
+                size, offset = int(query['size']), int(query.get('offset', 0))
+            except (KeyError, ValueError):
+                self._drain()
+                return self._error(400, 'size and offset query parameters are required')
+            if size > self.server.max_file:
+                self._drain()
+                return self._error(413, 'Blob over the size limit')
+            try:
+                with self.server.writer(sha):
+                    have = mailbox.blob_receive(request_id, sha, size, offset, self.rfile, length)
+            except Busy:
+                self.close_connection = True
+                return self._error(503, 'Another transfer of this blob is in progress; retry')
+            except MailboxError:
+                self.close_connection = True
+                raise
+            return self._send(200, dict(received=have, complete=have == size))
+        if method == 'POST':
+            self._drain()
+        return self._error(405, 'Method not allowed here')
+
     def _file(self, mailbox, request_id, sha, method):
         size = mailbox.file_size(request_id, sha)
         if size is None:
             return self._send(404, dict(error='No such file', partial=mailbox.partial_size(request_id, sha)),
                               {'X-Partial-Size': mailbox.partial_size(request_id, sha)})
+        return self._bytes(mailbox.root / 'requests' / request_id / 'files' / sha, size, method)
+
+    def _bytes(self, path, size, method):
         start, end = 0, size - 1
         ranged = self.headers.get('Range', '')
         match = re.fullmatch(r'bytes=(\d+)-(\d*)', ranged)
@@ -210,7 +281,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if method == 'HEAD':
             return None
-        with (mailbox.root / 'requests' / request_id / 'files' / sha).open('rb') as stream:
+        with Path(path).open('rb') as stream:
             stream.seek(start)
             left = length
             while left:
@@ -245,9 +316,24 @@ class MailboxServer(ThreadingHTTPServer):
         self._locks, self._locks_guard = {}, threading.Lock()
         super().__init__(address, _Handler)
 
-    def file_lock(self, request_id, sha):
+    def file_lock(self, sha):
+        # One writer per digest: the blob cache is shared by every request.
         with self._locks_guard:
-            return self._locks.setdefault((request_id, sha), threading.Lock())
+            return self._locks.setdefault(sha, threading.Lock())
+
+    @contextmanager
+    def writer(self, sha, wait_s=30.0):
+        lock = self.file_lock(sha)
+        if not lock.acquire(timeout=wait_s):
+            raise Busy(sha)
+        try:
+            yield
+        finally:
+            lock.release()
+
+
+class Busy(Exception):
+    pass
 
 
 def serve(root, host='127.0.0.1', port=8790, factory_token=None, lab_token=None, log=print):
@@ -352,42 +438,81 @@ class RemoteMailbox:
         return self._call('POST', f'/v1/requests/{request_id}/messages',
                           dict(sender=sender, type=kind, body=body or {}, files=files))
 
-    def _head(self, request_id, sha):
+    def file_size(self, request_id, sha256):
+        return self._head(request_id, sha256)[0]
+
+    def attach(self, request_id, source, name, media_type='application/octet-stream', progress=None, sha256=None):
+        """Upload a file (resuming a partial upload) and return its file reference.
+
+        With ``sha256`` (a digest the caller already holds, for example from a sealed package)
+        the server is asked first and nothing is read when it already has the bytes; otherwise
+        the file is hashed once. Bytes sent are hashed as they go: a file that changed under the
+        sender is refused at the end.
+        """
+        reference = dict(name=name, media_type=media_type)
+        if sha256 is None:
+            sha256, size = sha256_file(source)
+        else:
+            size = Path(source).stat().st_size
+        reference.update(sha256=sha256, size=size)
+        check_reference(reference)
+        self._upload('files', request_id, sha256, size, source, name, progress)
+        return reference
+
+    # ---- release blobs ------------------------------------------------------------------
+    def blobs_missing(self, request_id, wanted):
+        rows = [dict(sha256=w['sha256'], size=w['size']) for w in wanted]
+        return self._call('POST', f'/v1/requests/{request_id}/blobs', dict(blobs=rows))['missing']
+
+    def blob_size(self, request_id, sha256):
+        return self._head(request_id, sha256, 'blobs')[0]
+
+    def blob_upload(self, request_id, descriptor, source, progress=None):
+        """Upload one release blob the server lacks (resuming). Returns the bytes sent."""
+        return self._upload('blobs', request_id, descriptor['sha256'], descriptor['size'], source,
+                            descriptor.get('name') or descriptor['sha256'][:16], progress)
+
+    def blob_download(self, request_id, descriptor, store, progress=None):
+        """Fetch one release blob into a ``BlobStore`` (resuming, hashed while received). Returns bytes received."""
+        return self._download('blobs', request_id, descriptor, store, progress)
+
+    # ---- transfer plumbing --------------------------------------------------------------
+    def _head(self, request_id, sha, kind='files'):
         connection = self._connection()
         try:
-            connection.request('HEAD', f'{self.base}/v1/requests/{request_id}/files/{sha}', headers=self._headers())
+            connection.request('HEAD', f'{self.base}/v1/requests/{request_id}/{kind}/{sha}', headers=self._headers())
             response = connection.getresponse()
             response.read()
             if response.status == 200:
                 return int(response.getheader('Content-Length')), 0
             if response.status == 404:
                 return None, int(response.getheader('X-Partial-Size') or 0)
-            raise RemoteError(f'HEAD file: {response.status}')
+            raise RemoteError(f'HEAD {kind}: {response.status}')
         finally:
             connection.close()
 
-    def file_size(self, request_id, sha256):
-        return self._head(request_id, sha256)[0]
-
-    def attach(self, request_id, source, name, media_type='application/octet-stream', progress=None):
-        """Upload a file (resuming a partial upload) and return its file reference."""
-        reference = dict(name=name, media_type=media_type)
-        sha, size = sha256_file(source)
-        reference.update(sha256=sha, size=size)
-        check_reference(reference)
-        failures = 0
+    def _upload(self, kind, request_id, sha, size, source, name, progress=None):
+        failures, sent = 0, 0
         while True:
             try:
-                complete, offset = self._head(request_id, sha)
+                complete, offset = self._head(request_id, sha, kind)
                 if complete is not None:
-                    return reference
+                    return sent
+                hasher = hashlib.sha256()
                 with Path(source).open('rb') as stream:
-                    stream.seek(offset)
+                    # Hash the prefix the server already holds so the whole file is checked once.
+                    left = offset
+                    while left:
+                        block = stream.read(min(BLOCK, left))
+                        if not block:
+                            raise RemoteError('The file is shorter than the bytes already uploaded')
+                        hasher.update(block)
+                        left -= len(block)
                     while offset < size or size == 0:
                         length = min(CHUNK, size - offset)
                         connection = self._connection()
                         try:
-                            connection.putrequest('PUT', f'{self.base}/v1/requests/{request_id}/files/{sha}?size={size}&offset={offset}')
+                            connection.putrequest('PUT', f'{self.base}/v1/requests/{request_id}/{kind}/{sha}?size={size}&offset={offset}')
                             for key, item in self._headers({'Content-Type': 'application/octet-stream',
                                                             'Content-Length': str(length)}).items():
                                 connection.putheader(key, item)
@@ -397,77 +522,95 @@ class RemoteMailbox:
                                 block = stream.read(min(BLOCK, left))
                                 if not block:
                                     raise RemoteError('The file changed while uploading')
+                                hasher.update(block)
                                 connection.send(block)
                                 left -= len(block)
+                            if offset + length == size and hasher.hexdigest() != sha:
+                                raise RemoteError(f'{name}: the local file no longer hashes to {sha[:16]}; not sent')
                             response = connection.getresponse()
                             body = json.loads(response.read() or b'{}')
                         finally:
                             connection.close()
                         if response.status != 200:
                             raise RemoteError(f'upload {name}: {response.status} {body.get("error")}')
+                        sent += body['received'] - offset
                         offset = body['received']
                         if progress:
                             progress(name, offset, size)
                         if body.get('complete'):
-                            return reference
+                            return sent
                         stream.seek(offset)
             except (OSError, http.client.HTTPException, RemoteError) as exc:
                 failures += 1
-                if failures >= self.retries or (isinstance(exc, RemoteError) and ': 409 ' in str(exc)):
+                # A stale partial from an earlier sender with other bytes is discarded by the server on a
+                # digest mismatch: start once more from zero before giving up.
+                restart = isinstance(exc, RemoteError) and 'discarded' in str(exc) and failures == 1
+                fatal = not restart and isinstance(exc, RemoteError) and (': 409 ' in str(exc) or ': 403 ' in str(exc) or 'no longer hashes' in str(exc))
+                if failures >= self.retries or fatal:
                     raise RemoteError(f'upload {name}: {exc}') from None
                 time.sleep(min(30, 2 ** failures))
 
-    def file_path(self, request_id, reference, progress=None):
-        """Download an attachment into the local cache (resuming) and check its digest."""
-        check_reference(reference)
+    def _download(self, kind, request_id, reference, store, progress=None):
+        from .blobstore import BlobError
         sha, size = reference['sha256'], reference['size']
-        target = self.cache / request_id / sha
-        if target.is_file() and target.stat().st_size == size:
-            if _stamp(target) in self._verified or sha256_file(target)[0] == sha:
-                self._verified.add(_stamp(target))
-                return target
-        target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(f'.partial-{sha}')
-        failures = 0
+        name = reference.get('name') or sha[:16]
+        if store.has(sha, size):
+            return 0
+        failures, received = 0, 0
         while True:
-            have = partial.stat().st_size if partial.is_file() else 0
+            have = store.partial_size(sha)
             if have > size:
-                partial.unlink()
+                (store.root / 'partial' / sha).unlink(missing_ok=True)
                 have = 0
             try:
-                if have < size:
-                    connection = self._connection()
-                    try:
-                        connection.request('GET', f'{self.base}/v1/requests/{request_id}/files/{sha}',
-                                           headers=self._headers({'Range': f'bytes={have}-'} if have else {}))
-                        response = connection.getresponse()
-                        if response.status == 404:
-                            response.read()
-                            raise MailboxError(f'Attachment {reference["name"]!r} is missing')
-                        if response.status not in (200, 206):
-                            raise RemoteError(f'download {reference["name"]}: {response.status}')
-                        mode = 'ab' if response.status == 206 else 'wb'
-                        with partial.open(mode) as output:
-                            for block in iter(lambda: response.read(BLOCK), b''):
-                                output.write(block)
-                                if progress:
-                                    progress(reference['name'], output.tell(), size)
-                    finally:
-                        connection.close()
-                elif not partial.exists():
-                    partial.write_bytes(b'')
-                digest, got = sha256_file(partial)
-                if got != size or digest != sha:
-                    partial.unlink(missing_ok=True)
-                    raise MailboxError(f'Attachment {reference["name"]!r} differs from its digest')
-                os.replace(partial, target)
-                self._verified.add(_stamp(target))
-                return target
+                connection = self._connection()
+                try:
+                    connection.request('GET', f'{self.base}/v1/requests/{request_id}/{kind}/{sha}',
+                                       headers=self._headers({'Range': f'bytes={have}-'} if have else {}))
+                    response = connection.getresponse()
+                    if response.status == 404:
+                        response.read()
+                        raise MailboxError(f'Attachment {name!r} is missing')
+                    if response.status not in (200, 206):
+                        response.read()
+                        raise RemoteError(f'download {name}: {response.status}')
+                    if response.status == 200 and have:
+                        (store.root / 'partial' / sha).unlink(missing_ok=True)
+                        have = 0
+                    length = size - have
+                    while True:
+                        step = min(CHUNK, length)
+                        before = have
+                        try:
+                            have = store.receive(sha, size, have, response, step)
+                        except BlobError as exc:
+                            if 'early' in str(exc):
+                                raise OSError(str(exc)) from None
+                            raise MailboxError(f'Attachment {name!r} differs from its digest') from None
+                        received += have - before
+                        length -= step
+                        if progress:
+                            progress(name, have, size)
+                        if have >= size or length <= 0:
+                            break
+                finally:
+                    connection.close()
+                if store.has(sha, size):
+                    return received
+                raise MailboxError(f'Attachment {name!r} differs from its digest')
             except (OSError, http.client.HTTPException, RemoteError) as exc:
                 failures += 1
                 if failures >= self.retries:
-                    raise RemoteError(f'download {reference["name"]}: {exc}') from None
+                    raise RemoteError(f'download {name}: {exc}') from None
                 time.sleep(min(30, 2 ** failures))
+
+    def file_path(self, request_id, reference, progress=None):
+        """Download an attachment into the local blob cache (resuming, verified) and return its path."""
+        from .blobstore import BlobStore
+        check_reference(reference)
+        store = BlobStore(self.cache / 'blobs')
+        self._download('files', request_id, reference, store, progress)
+        return store.path(reference['sha256'])
 
 
 # ---- command line ----------------------------------------------------------------------

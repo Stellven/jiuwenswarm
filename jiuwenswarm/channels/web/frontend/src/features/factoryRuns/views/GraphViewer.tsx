@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   Handle,
@@ -6,18 +6,26 @@ import {
   Panel,
   Position,
   ReactFlow,
+  getViewportForBounds,
+  useStore,
   useReactFlow,
   type Edge,
   type Node,
   type NodeProps,
+  type Rect,
 } from '@xyflow/react';
 import dagre from '@dagrejs/dagre';
 import { Box, ChevronsDownUp, ChevronsUpDown, ClipboardList, FileText, GitBranch, Layers3, Maximize, Minus, Plus, Workflow, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { GraphLink, GraphModel, GraphNode, GraphReplay } from './graphModel';
 import { collapsibleNodes, graphChildren, graphProgress, hiddenUnder, visibleGraphNodes } from './graphModel';
-import type { KeyFile } from './storyModel.ts';
+import { replayEvidenceText, type KeyFile } from './storyModel.ts';
 import { MembershipEdge } from './MembershipEdge';
+import { checkBadge, nodeHold, primaryCapsule, type CheckBadge } from './checkModel';
+import { NodeChecks } from './NodeChecks';
+import { ReplayLabel } from './NodeEvidence';
+import { replayLabel } from './nodeEvidenceModel';
+import { atlasTitle } from '../cc/atlasNames';
 import { layoutOntologyGroups, type GraphPlacement } from './ontologyLayout';
 import '@xyflow/react/dist/style.css';
 import './graphViewer.css';
@@ -140,7 +148,7 @@ const icons = {
   group: Layers3,
 };
 const nodeWidth = 216;
-const nodeHeight = 70;
+const nodeHeight = 82;
 const fitOptions = { padding: 0.18, maxZoom: 1, minZoom: 0.1 };
 type Phase = 'current' | 'seen' | 'upcoming';
 type FlowNode = Node<
@@ -152,6 +160,10 @@ type FlowNode = Node<
     member?: boolean;
     childCount: number;
     hiddenCount: number;
+    check?: CheckBadge;
+    cc?: string;
+    held?: boolean;
+    replayOrigin?: string;
     collapsed: boolean;
     select: (id: string) => void;
     toggle: (id: string) => void;
@@ -172,7 +184,7 @@ function linkText(link: GraphLink, text: ReturnType<typeof useLabels>) {
 
 function GraphCard({ data, selected }: NodeProps<FlowNode>) {
   const text = useLabels();
-  const { node, state, phase, grouped, member, select, toggle, childCount, hiddenCount, collapsed } = data;
+  const { node, state, phase, grouped, member, select, toggle, childCount, hiddenCount, collapsed, check, cc, held } = data;
   const Icon = icons[node.kind];
   const status = statusText(state, phase, text);
   return (
@@ -186,6 +198,8 @@ function GraphCard({ data, selected }: NodeProps<FlowNode>) {
         data-kind={node.kind}
         data-phase={phase}
         data-node-state={state}
+        data-held={held || undefined}
+        data-check={check?.tone}
         aria-pressed={selected}
         aria-expanded={childCount ? !collapsed : undefined}
         onClick={() => {
@@ -198,12 +212,27 @@ function GraphCard({ data, selected }: NodeProps<FlowNode>) {
         <span className="factory-graph-node-copy">
           <span className="factory-graph-node-kind">
             {typeof node.details.label_kind === 'string' ? node.details.label_kind : text.kind[node.kind]}
+            {cc && (
+              <span className="factory-graph-node-cc" data-testid="factory-runs-graph-node-cc" title={cc}>
+                {atlasTitle(cc) ?? cc.split('.').pop()}
+              </span>
+            )}
+            {data.replayOrigin && (
+              <small className="factory-graph-node-replay" title={data.replayOrigin} data-testid="factory-runs-graph-node-replay">
+                Replayed
+              </small>
+            )}
           </span>
           <strong>{node.label}</strong>
         </span>
-        {status && (
+        {(status || check) && (
           <span className="factory-graph-node-state" data-testid="factory-runs-graph-node-status">
             {status}
+            {check && (
+              <span className="factory-graph-check-badge" data-tone={check.tone} data-testid="factory-runs-graph-check-badge">
+                {check.text}
+              </span>
+            )}
           </span>
         )}
         {childCount > 0 && (
@@ -230,9 +259,9 @@ function GraphCard({ data, selected }: NodeProps<FlowNode>) {
 const nodeTypes = { factoryNode: GraphCard };
 const edgeTypes = { membership: MembershipEdge };
 
-function layout(graph: GraphModel): { placement: GraphPlacement[]; links: GraphLink[] } {
+function layout(graph: GraphModel, recorded: boolean): { placement: GraphPlacement[]; links: GraphLink[] } {
   const positions = new dagre.graphlib.Graph()
-    .setGraph({ rankdir: 'LR', nodesep: 22, ranksep: 112, acyclicer: 'greedy' })
+    .setGraph({ rankdir: 'LR', nodesep: 34, ranksep: recorded ? 74 : 120, acyclicer: 'greedy' })
     .setDefaultEdgeLabel(() => ({}));
   for (const node of graph.nodes) positions.setNode(node.id, { width: nodeWidth, height: nodeHeight });
   for (const link of graph.links) positions.setEdge(link.source, link.target);
@@ -315,16 +344,15 @@ function ZoomControls({
   );
 }
 
-/** Zoom to the current replay step so its nodes are readable, not the whole graph at fit. */
-function FocusCurrent({ ids }: { ids: string }) {
-  const { fitView } = useReactFlow();
-  useEffect(() => {
-    if (!ids) return;
-    const timer = window.setTimeout(() => {
-      void fitView({ nodes: ids.split('|').map((id) => ({ id })), padding: 0.5, maxZoom: 1, duration: 300 });
-    }, 50);
-    return () => window.clearTimeout(timer);
-  }, [fitView, ids]);
+/** Fit the replay's graph coordinates directly, independent of when cards are measured. */
+function FocusCurrent({ bounds }: { bounds: Rect }) {
+  const { setViewport, viewportInitialized } = useReactFlow();
+  const width = useStore((state) => state.width);
+  const height = useStore((state) => state.height);
+  useLayoutEffect(() => {
+    if (!viewportInitialized || width <= 0 || height <= 0) return;
+    void setViewport(getViewportForBounds(bounds, width, height, fitOptions.minZoom, 1, 0.25));
+  }, [bounds, height, setViewport, viewportInitialized, width]);
   return null;
 }
 
@@ -350,6 +378,8 @@ function NodeDetails({
   const steps = (replay?.curated?.steps ?? []).filter((step) =>
     (step.graph_nodes ?? []).some((id) => id === node.id || id === node.planId),
   );
+  const evidenceNode = steps.find((step) => step.node_id)?.node_id ?? node.planId;
+  const presentation = node.planId ? replay?.curated?.node_presentation?.[node.planId] : undefined;
   const stepRecordIds = steps.flatMap((step) => (step.records ?? []).map((row) => row.id));
   const recordIds = [...linked, ...stepRecordIds];
   const files = (replay?.files ?? []).filter((file) =>
@@ -380,18 +410,40 @@ function NodeDetails({
           <section className="factory-graph-summary-fields" data-testid="factory-runs-graph-node-summary">
             {purpose.length > 0 && (
               <p data-testid="factory-runs-graph-purpose">
-                <small>{text.purpose}</small> {purpose.join(' · ')}
+                <small>{text.purpose}</small> {presentation ? presentation.method : purpose.join(' · ')}
+              </p>
+            )}
+            {presentation && typeof details.title === 'string' && (
+              <p data-testid="factory-runs-graph-node-evidence-summary">
+                <small>In this run</small> {replayEvidenceText(details.title)}
               </p>
             )}
             <p data-testid="factory-runs-graph-status">
               <small>{text.status}</small> {statusText(state, phase, text) || '—'}
             </p>
+            <ReplayLabel value={evidenceNode ? replay?.replayByNode?.get(evidenceNode) : undefined} />
+            {evidenceNode && replay?.onOpenNode && (
+              <button type="button" className="factory-node-evidence-button" data-testid="factory-runs-graph-open-node-evidence"
+                onClick={() => replay.onOpenNode?.(evidenceNode)}>
+                View node evidence
+              </button>
+            )}
             {steps.length > 0 && (
               <p data-testid="factory-runs-graph-steps">
                 <small>{text.steps}</small> {steps.map((step) => `${step.step}. ${step.presentation_title}`).join(' · ')}
               </p>
             )}
           </section>
+          {node.kind === 'step' && node.planId && (replay?.checks || replay?.operator) && (
+            <NodeChecks
+              view={replay?.checks?.[node.planId]}
+              node={node.details}
+              files={replay?.files}
+              onOpenFile={replay?.onOpenFile}
+              operator={replay?.operator}
+              presentation={presentation}
+            />
+          )}
           {keys.length > 0 && (
             <section data-testid="factory-runs-graph-key-files">
               <h5>★ {text.keyFiles}</h5>
@@ -543,7 +595,8 @@ export function GraphViewer({ graph: fullGraph, replay }: { graph: GraphModel; r
     return () => observer.disconnect();
   }, [graph]);
   const grouped = useMemo(() => layoutOntologyGroups(graph, width), [graph, width]);
-  const geometry = useMemo(() => grouped ?? layout(graph), [graph, grouped]);
+  const recorded = replay?.curated?.graph_mode === 'recorded';
+  const geometry = useMemo(() => grouped ?? layout(graph, recorded), [graph, grouped, recorded]);
   const nodeLabels = useMemo(() => new Map(fullGraph.nodes.map((node) => [node.id, node.label])), [fullGraph.nodes]);
   const progress = useMemo(() => (replay ? graphProgress(fullGraph, replay) : undefined), [fullGraph, replay]);
   const nodes = useMemo<FlowNode[]>(
@@ -552,6 +605,8 @@ export function GraphViewer({ graph: fullGraph, replay }: { graph: GraphModel; r
         const mark = progress?.get(node.id);
         const state =
           mark?.phase === 'upcoming' ? undefined : String(mark?.details?.state ?? node.state ?? '') || undefined;
+        const checks = node.planId ? replay?.checks?.[node.planId] : undefined;
+        const shown = node.kind === 'step' && mark?.phase !== 'upcoming';
         return {
           id: node.id,
           type: 'factoryNode',
@@ -571,10 +626,14 @@ export function GraphViewer({ graph: fullGraph, replay }: { graph: GraphModel; r
             childCount: collapsible ? (children.get(node.id)?.length ?? 0) : 0,
             hiddenCount: collapsed.has(node.id) ? hiddenUnder(fullGraph, node.id, visibleIds) : 0,
             collapsed: collapsed.has(node.id),
+            check: shown ? checkBadge(checks, node.details) : undefined,
+            cc: shown ? primaryCapsule(checks, node.details.capability) : undefined,
+            held: shown && Boolean(nodeHold(node.details)),
+            replayOrigin: node.planId ? replayLabel(replay?.replayByNode?.get(node.planId)) : undefined,
           },
         };
       }),
-    [geometry, progress, selectedId, toggle, collapsible, children, collapsed, fullGraph, visibleIds],
+    [geometry, progress, selectedId, toggle, collapsible, children, collapsed, fullGraph, visibleIds, replay?.checks, replay?.replayByNode],
   );
   const visibleLinks = useMemo(
     () =>
@@ -621,6 +680,21 @@ export function GraphViewer({ graph: fullGraph, replay }: { graph: GraphModel; r
   const selected = fullGraph.nodes.find((node) => node.id === selectedId);
   const selectedProgress = selected ? progress?.get(selected.id) : undefined;
   const showReplayLegend = Boolean(replay && graph.kind !== 'ontology');
+  const currentIds = graph.nodes.filter((node) => progress?.get(node.id)?.phase === 'current')
+    .map((node) => node.id).join('|');
+  const currentBounds = useMemo(() => {
+    if (!currentIds || grouped) return undefined;
+    const active = new Set(currentIds.split('|'));
+    const cards = geometry.placement.filter(({ node }) => active.has(node.id));
+    const x = Math.min(...cards.map(({ position }) => position.x));
+    const y = Math.min(...cards.map(({ position }) => position.y));
+    return {
+      x,
+      y,
+      width: Math.max(...cards.map(({ position, width }) => position.x + width)) - x,
+      height: Math.max(...cards.map(({ position, height }) => position.y + height)) - y,
+    };
+  }, [currentIds, geometry, grouped]);
   if (!nodes.length)
     return (
       <p className="factory-graph-empty" data-testid="factory-runs-graph-empty">
@@ -672,7 +746,7 @@ export function GraphViewer({ graph: fullGraph, replay }: { graph: GraphModel; r
           defaultMarkerColor="var(--color-text-secondary)"
           zoomOnScroll={!grouped}
           preventScrolling={!grouped}
-          fitView={!grouped}
+          fitView={!grouped && !currentBounds}
           fitViewOptions={fitOptions}
           onPaneClick={() => setSelectedId('')}
           onKeyDown={(event) => {
@@ -683,14 +757,7 @@ export function GraphViewer({ graph: fullGraph, replay }: { graph: GraphModel; r
           data-testid="factory-runs-graph-canvas"
         >
           <Background gap={19} size={1.2} color="var(--color-border-default)" />
-          {replay && !grouped && (
-            <FocusCurrent
-              ids={graph.nodes
-                .filter((node) => progress?.get(node.id)?.phase === 'current')
-                .map((node) => node.id)
-                .join('|')}
-            />
-          )}
+          {currentBounds && <FocusCurrent bounds={currentBounds} />}
           <ZoomControls
             grouped={Boolean(grouped)}
             onExpandAll={collapsible ? () => setCollapsed(new Set()) : undefined}

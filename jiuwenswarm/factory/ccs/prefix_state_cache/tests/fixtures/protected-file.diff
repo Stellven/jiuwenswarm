@@ -1,0 +1,27 @@
+diff --git a/tools/server/server-prefix-ledger.cpp b/tools/server/server-prefix-ledger.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/server/server-prefix-ledger.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void LOG_INF(const char *);
++inline void fixture_report(bool admitted) {
++    static const char * gate = std::getenv("LLAMA_PREFIX_STATE_CACHE");
++    static const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        LOG_INF("prefix_state_cache: inactive (fixture)");
++        return;
++    }
++    LOG_INF("prefix_state_cache: active cap_mib=%zu policy=%s");
++    LOG_INF("prefix_state_cache: stats saves=%zu hits=%zu misses=%zu evictions=%zu tokens_reused=%zu peak_bytes=%zu");
++    (void) enabled;
++}
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1 +1 @@
+-int stock_protected;
++int changed_protected;

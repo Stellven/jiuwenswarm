@@ -1,4 +1,12 @@
-"""Native CUDA 13/SM121 Strata builder; no development image or model access."""
+"""CUDA 13/SM121 Strata and llama-server builder; no development image or model access.
+
+The builder and the target are separate: the build runs natively on an arm64 host, or on an
+x86-64 host with the CUDA 13 cross toolchain (``$FACTORY_CROSS_TOOLCHAIN``, the CMake toolchain
+file in ``labkit/cross``). Target GPU checks (other compute on the GPU, free memory) run only when
+the builder is the target itself (an arm64 host with ``nvidia-smi``); a build server never
+needs a GPU. The image uses the one runtime layout of ``lab_build`` (``layers/toolkit``,
+``layers/ggml``, ``layers/engine``, ``layers/bin``), so an unchanged library is an unchanged layer.
+"""
 import argparse
 import hashlib
 import json
@@ -21,11 +29,85 @@ LLAMA_FLAGS = ['-DCMAKE_BUILD_TYPE=Release', '-DGGML_CUDA=ON',
     '-DCMAKE_CUDA_ARCHITECTURES=121-real;121-virtual', '-DGGML_NATIVE=OFF',
     '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16+i8mm', '-DGGML_OPENMP=OFF',
     '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_TOOLS=ON',
-    '-DLLAMA_BUILD_SERVER=ON', '-DLLAMA_OPENSSL=OFF']
+    '-DLLAMA_BUILD_SERVER=ON', '-DLLAMA_OPENSSL=OFF',
+    '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_USE_PREBUILT_UI=OFF']
 
 
 def build_flags(target, dependency):
     return list(LLAMA_FLAGS) if target == 'llama-server' else [*FLAGS, '-DSTRATA_GGML_DIR='+str(dependency)]
+
+
+def image_build_flags(run, source, commit):
+    # A Git archive has no repository metadata for llama.cpp's CMake detection.
+    build_number = run('git-build-number', ['git', '-C', source, 'rev-list', '--count', commit])
+    if not re.fullmatch(r'[0-9a-f]{40}', commit) or not re.fullmatch(r'[1-9][0-9]*', build_number):
+        raise ValueError('Invalid llama-server build identity')
+    return [f'-DLLAMA_BUILD_NUMBER={build_number}', f'-DLLAMA_BUILD_COMMIT={commit}'], int(build_number)
+
+
+def verify_delivery_image(run, out, record, build_number):
+    from jiuwenswarm.factory.lab_lifecycle import OwnedContainerGuard
+    from jiuwenswarm.factory.targets import validate_image
+
+    image = record['image']
+    image_id = image['Id']
+    commit = record['source']['commit']
+    validate_image('spark-gb10', image)
+    if (image['Config']['Labels'].get('factory.source') != commit
+            or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id)):
+        raise ValueError('Packaged image does not match the pinned build identity')
+
+    # The CUDA backend links libcuda.so.1 with VMM enabled. Give the dynamic
+    # loader the driver library without passing a device or using a GPU runtime.
+    libraries = run('image-driver', ['ldconfig', '-p'])
+    driver = None
+    for line in libraries.splitlines():
+        identity, separator, path = line.partition('=>')
+        if separator and identity.split()[:1] == ['libcuda.so.1']:
+            driver = Path(path.strip()).resolve(strict=True)
+            break
+    if driver is None or not driver.is_file() or ',' in str(driver):
+        raise ValueError('Host CUDA driver shared library is unavailable for the GPU-free image check')
+
+    executable = '/opt/llamacpp/llama-server'
+    driver_dir = '/run/factory-driver'
+    owner_dir = out / 'image-check-owner'
+    with OwnedContainerGuard(owner_dir, image_id, timeout_s=30) as guard:
+        argv = ['docker', 'run', '--pull=never', '--runtime=runc', '--network=none', '--read-only',
+                '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64',
+                '--env', 'NVIDIA_VISIBLE_DEVICES=void', '--env', 'CUDA_VISIBLE_DEVICES=',
+                '--env', f'LD_LIBRARY_PATH={driver_dir}:/opt/llamacpp:/usr/local/cuda/lib64',
+                '--mount', f'type=bind,src={driver},dst={driver_dir}/libcuda.so.1,readonly',
+                '--name', guard.name]
+        for key, value in sorted(guard.labels.items()):
+            argv.extend(['--label', f'{key}={value}'])
+        argv.extend(['--entrypoint', '/bin/sh', image_id, '-ec',
+                     '/usr/bin/sha256sum "$1"; exec "$1" --version', 'image-check', executable])
+        output = run('image-check', argv, timeout=30)
+
+    inspection = json.loads((owner_dir / 'inspect-final.json').read_text())
+    cleanup = json.loads((owner_dir / 'report.json').read_text())
+    host_config = inspection['HostConfig']
+    mounts = [(mount['Type'], mount['Source'], mount['Destination'], mount['RW']) for mount in inspection['Mounts']]
+    if (not cleanup['container_removed'] or inspection['Image'] != image_id or host_config['Runtime'] != 'runc'
+            or host_config['NetworkMode'] != 'none' or not host_config['ReadonlyRootfs']
+            or any(host_config.get(key) for key in ('Privileged', 'Devices', 'DeviceRequests'))
+            or mounts != [('bind', str(driver), f'{driver_dir}/libcuda.so.1', False)]):
+        raise ValueError('Image-check container isolation or cleanup is unverified')
+
+    hashes = re.findall(r'^([0-9a-f]{64})  ' + re.escape(executable) + r'$', output, re.M)
+    versions = re.findall(r'^version: ([^\r\n]+) \(build ([0-9]+), commit ([0-9a-f]{40})\)$', output, re.M)
+    if hashes != [record['executable_sha256']]:
+        raise ValueError('Packaged llama-server SHA-256 differs from the built executable')
+    if len(versions) != 1 or int(versions[0][1]) != build_number or versions[0][2] != commit:
+        raise ValueError('Packaged llama-server version does not name the pinned build commit and number')
+    with driver.open('rb') as stream:
+        driver_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return dict(format='factory.image-check/1', status='passed', image_id=image_id,
+                source_commit=commit, build_number=build_number, version=versions[0][0],
+                executable=executable, executable_sha256=hashes[0], argv=[executable, '--version'],
+                container_argv=argv, network='none', gpu_devices=[], model_mounts=[],
+                driver_sha256=driver_digest, output=output)
 
 
 def native_recipe(cache):
@@ -108,6 +190,60 @@ def native_compile_argv(image, source, dependency, build, out, flags, *, name=No
     return [*argv, '--entrypoint', '/usr/bin/python3', image, '-c', NATIVE_COMPILE,
             str(source), str(build), str(out/'image/app'), str(out/'native-compile.json'), json.dumps(flags), build_target]
 
+def needed_libraries(executable, search_dirs, readelf=None):
+    """Shared libraries an ELF needs (DT_NEEDED, transitively) found in ``search_dirs``.
+
+    Uses ``readelf``, so it works for a cross-built arm64 binary on an x86-64 builder, where
+    ``ldd`` cannot run the target loader.
+    """
+    readelf = readelf or os.environ.get('FACTORY_READELF') or shutil.which('readelf') or 'readelf'
+    found, queue, seen = [], [Path(executable)], set()
+    while queue:
+        current = queue.pop()
+        dynamic = subprocess.run([readelf, '-d', str(current)], capture_output=True, text=True).stdout
+        for name in re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', dynamic):
+            if name in seen:
+                continue
+            seen.add(name)
+            for directory in search_dirs:
+                candidate = Path(directory) / name
+                if candidate.is_file():
+                    found.append(candidate)
+                    queue.append(candidate.resolve())
+                    break
+    return found
+
+
+def builder_route(machine=None):
+    """``native`` on arm64, ``cross`` on x86-64 with a configured cross toolchain, else refused."""
+    machine = machine or platform.machine()
+    if machine in ('aarch64', 'arm64'):
+        return 'native', None
+    toolchain = os.environ.get('FACTORY_CROSS_TOOLCHAIN')
+    if machine in ('x86_64', 'amd64') and toolchain:
+        if not Path(toolchain).is_file():
+            raise ValueError('FACTORY_CROSS_TOOLCHAIN does not name a CMake toolchain file')
+        return 'cross', toolchain
+    raise ValueError('Spark builds need a native ARM64 host or a cross toolchain ($FACTORY_CROSS_TOOLCHAIN); '
+                     'emulation is not admitted')
+
+
+def builder_is_target():
+    """The build runs on the target machine (an arm64 host with an NVIDIA GPU): apply its GPU admission."""
+    if os.environ.get('FACTORY_BUILD_ON_TARGET') in {'0', '1'}:
+        return os.environ['FACTORY_BUILD_ON_TARGET'] == '1'
+    return platform.machine() in ('aarch64', 'arm64') and shutil.which('nvidia-smi') is not None
+
+
+def stage_image(out, app, executable_name):
+    """Split the staged app into the runtime layers (``lab_build.stage_runtime``); return them."""
+    from jiuwenswarm.factory.lab_build import stage_runtime
+    context = out / 'image'
+    layers = stage_runtime(context, sorted(p for p in app.iterdir() if p.is_file()), {executable_name})
+    (context / '.dockerignore').write_text('app/\n')
+    return layers
+
+
 def owner_native_overlap(a, gpu, available):
     role = os.getenv('SPARK_OWNER_BUILD')
     allowed = {
@@ -148,6 +284,7 @@ def main():
         p.add_argument('--'+name, required=True)
     p.add_argument('--build-target', default='strata-dsv41')
     p.add_argument('--delivery', choices=['image', 'native'], default='image')
+    p.add_argument('--verify-image', action='store_true')
     p.add_argument('--native-cmake-cache')
     p.add_argument('--native-cmake-cache-sha256')
     p.add_argument('--native-ui-archive-sha256')
@@ -156,6 +293,8 @@ def main():
         raise ValueError('Invalid build target')
     if a.delivery == 'native' and a.build_target != 'llama-server':
         raise ValueError('Native delivery is limited to llama-server')
+    if a.verify_image and (a.build_target, a.delivery) != ('llama-server', 'image'):
+        raise ValueError('Image verification requires llama-server image delivery')
     if a.target != 'spark-gb10':
         raise ValueError('Spark worker target mismatch')
     source, out = Path(a.source), Path(a.out)
@@ -163,12 +302,12 @@ def main():
     record = dict(status='failed', target=a.target, source={'commit': a.commit}, flags=FLAGS, build_target=a.build_target,
                   host_architecture=platform.machine(), phase_seconds={})
     start = time.monotonic()
-    def run(name, argv):
+    def run(name, argv, *, timeout=5400):
         phase_started = time.monotonic()
         try:
             from jiuwenswarm.factory.experiment_jobs import bounded_run
             streams=out/(name+'-streams');streams.mkdir()
-            result=bounded_run(list(map(str,argv)),streams,5400,16*1024*1024)
+            result=bounded_run(list(map(str,argv)),streams,timeout,16*1024*1024)
             (out/(name+'.log')).write_bytes((streams/'stdout').read_bytes()+(streams/'stderr').read_bytes())
             if result['stop_reason']:
                 raise ValueError('Build phase stopped: '+result['stop_reason'])
@@ -178,8 +317,10 @@ def main():
             record['phase_seconds'][name] = time.monotonic() - phase_started
         return (out/(name+'.log')).read_text().strip()
     try:
-        if platform.machine() not in ('aarch64', 'arm64'):
-            raise ValueError('Spark builds require a native ARM64 host; emulation is not admitted')
+        route, toolchain = builder_route()
+        record['builder'] = dict(route=route, host_architecture=platform.machine(), target_platform='linux/arm64')
+        if route == 'cross' and (a.verify_image or a.delivery == 'native'):
+            raise ValueError('The image check and native delivery run on the target; build them there')
         if run('head',['git','-C',source,'rev-parse','HEAD']) != a.commit or run('clean',['git','-C',source,'status','--porcelain','--untracked-files=all']):
             raise ValueError('Source changed')
         dependency = Path(a.dependency)
@@ -197,6 +338,8 @@ def main():
         record['flags'] = flags
         record['dependency'] = dict(path=str(dependency), commit=a.dependency_commit)
         record['source']['tree'] = run('tree',['git','-C',source,'rev-parse','HEAD^{tree}'])
+        if a.verify_image:
+            metadata_flags, build_number = image_build_flags(run, source, a.commit)
         # Compile immutable committed trees, never the editable worktrees.
         import tarfile
         def snapshot(repository, revision, name):
@@ -225,6 +368,10 @@ def main():
             record['native_ui_archive'] = dict(path=str(archive), sha256=a.native_ui_archive_sha256)
         if a.delivery != 'native':
             flags = build_flags(a.build_target, dependency)
+        if a.verify_image:
+            flags.extend(metadata_flags)
+        if route == 'cross':
+            flags = [*flags, '-DCMAKE_TOOLCHAIN_FILE=' + toolchain, '-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON']
         record['flags'] = flags
         builder_image = os.environ.get('FACTORY_NATIVE_BUILDER_IMAGE')
         if a.delivery == 'native' and builder_image:
@@ -238,15 +385,19 @@ def main():
             record['toolchain'] = {t:run(t,[t,'--version']) for t in ('nvcc','gcc','cmake', 'make' if generator == 'Unix Makefiles' else 'ninja')}
             if 'release 13.' not in record['toolchain']['nvcc']:
                 raise ValueError('CUDA 13 compiler required')
-        # Host compute admission supplements shared queue exclusivity.
-        gpu = run('gpu-admission',['nvidia-smi','--query-compute-apps=pid,process_name','--format=csv,noheader'])
-        available = int(next(l.split()[1] for l in Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))
-        record['admission'] = dict(gpu_processes=gpu, available_kib=available)
-        overlap = owner_native_overlap(a, gpu, available)
-        if overlap:
-            record['admission']['owner_overlap'] = overlap
-        elif gpu or available < 16*1024**2:
-            raise ValueError('Unrelated compute or insufficient available memory')
+        # Host compute admission supplements shared queue exclusivity, when the builder is the target.
+        overlap = None
+        if builder_is_target():
+            gpu = run('gpu-admission',['nvidia-smi','--query-compute-apps=pid,process_name','--format=csv,noheader'])
+            available = int(next(l.split()[1] for l in Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))
+            record['admission'] = dict(gpu_processes=gpu, available_kib=available)
+            overlap = owner_native_overlap(a, gpu, available)
+            if overlap:
+                record['admission']['owner_overlap'] = overlap
+            elif gpu or available < 16*1024**2:
+                raise ValueError('Unrelated compute or insufficient available memory')
+        else:
+            record['admission'] = dict(skipped='the builder is not the target; target GPU checks run at target execution')
         identity = dict(build_target=a.build_target, source=record['source'], toolchain=record['toolchain'], flags=flags, dependency=record['dependency'],
                         environment={k:os.environ.get(k) for k in ('PATH','CC','CXX','CUDAHOSTCXX','CUDACXX','CFLAGS','CXXFLAGS','LDFLAGS','LD_LIBRARY_PATH')},
                         recipe_sha256=hashlib.sha256((Path(__file__).resolve().parents[2]/'deploy/spark/Runtime.Dockerfile').read_bytes()).hexdigest(),
@@ -277,13 +428,20 @@ def main():
             executable = build/('bin/'+a.build_target if a.build_target=='llama-server' else a.build_target)
             shutil.copy2(executable,app/executable.name)
             # Include non-system shared dependencies resolved by the actual executable.
-            ldd = run('ldd',['ldd',executable])
-            record['linked_libraries'] = ldd
-            for line in ldd.splitlines():
-                if '=>' in line:
-                    path = Path(line.split('=>',1)[1].strip().split()[0])
-                    if path.is_file() and (str(path).startswith('/usr/local/cuda') or path.is_relative_to(build)):
-                        shutil.copy2(path,app/path.name)
+            if route == 'cross':
+                cuda = Path(os.environ.get('CUDA_TOOLKIT_ROOT', '/usr/local/cuda'))
+                libraries = needed_libraries(executable, [build / 'bin', cuda / 'targets/sbsa-linux/lib'])
+                record['linked_libraries'] = '\n'.join(str(p) for p in libraries)
+                for path in libraries:
+                    shutil.copy2(path, app / path.name)
+            else:
+                ldd = run('ldd',['ldd',executable])
+                record['linked_libraries'] = ldd
+                for line in ldd.splitlines():
+                    if '=>' in line:
+                        path = Path(line.split('=>',1)[1].strip().split()[0])
+                        if path.is_file() and (str(path).startswith('/usr/local/cuda') or path.is_relative_to(build)):
+                            shutil.copy2(path,app/path.name)
             record['executable_sha256'] = hashlib.sha256(executable.read_bytes()).hexdigest()
         if a.delivery == 'native':
             executable = app / 'llama-server'
@@ -296,13 +454,18 @@ def main():
         if a.build_target == 'llama-server':
             recipe_text = recipe_text.replace('/opt/strata','/opt/llamacpp').replace('strata-dsv41','llama-server')
         (out/'image/Dockerfile').write_text(recipe_text)
-        argv = ['docker','build','--network=none','--pull=false','-t',a.tag]
+        record['layers'] = stage_image(out, app, 'llama-server' if a.build_target == 'llama-server' else a.build_target)
+        argv = ['docker','build','--platform','linux/arm64','--network=none','--pull=false','-t',a.tag]
         from jiuwenswarm.factory.targets import labels
         for k,v in labels(a.target).items():
             argv += ['--label',k+'='+v]
         argv += ['--label','factory.source='+a.commit,'--label','factory.owner=cc-dgx-spark',out/'image']
         run('package',argv)
         record['image'] = json.loads(run('image',['docker','image','inspect',a.tag]))[0]
+        if a.verify_image:
+            record['failure_stage'] = 'image_check'
+            record['image_check'] = verify_delivery_image(run, out, record, build_number)
+            record.pop('failure_stage')
         immutable_tag=('factory/llamacpp:artifact-' if a.build_target=='llama-server' else 'factory/strata:artifact-')+record['image']['Id'].split(':',1)[1]
         run('retain-image',['docker','tag',record['image']['Id'],immutable_tag])
         record['retention_tag']=immutable_tag

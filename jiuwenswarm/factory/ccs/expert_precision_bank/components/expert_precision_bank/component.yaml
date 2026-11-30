@@ -1,0 +1,54 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - src/CMakeLists.txt
+    - src/llama-expert-banks.cpp
+    - src/llama-expert-banks.h
+    - src/llama-graph.cpp
+    - src/llama-graph.h
+    - src/llama-model-loader.cpp
+    - src/llama-model-loader.h
+    - src/llama-model.cpp
+    - src/llama-model.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: MoE checkpoints with stacked `_exps` tensors whose pack carries `expert_precision.version` (DeepSeek V4.1 Flash, Muse Spark Open).
+  dtype: any type the CUDA mul_mat_id path accepts for the cold and hot banks
+configuration:
+  env:
+    LLAMA_EXPERT_PRECISION_BANKS: '1'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    The pack comes from the tool capsule tool.expert_precision_pack. Placement of the banks uses the stock tensor
+    buffer override on the `_exps_hot` and `_exps_cold` names. The component schema fixes the supported host field; the DGX Spark (GB10, sm_121) target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: expert_precision_bank: active banked_layers=<n> hot_experts=<n>'
+  - 'INFO on bypass or failure: expert_precision_bank: inactive (<reason>)'
+  - 'INFO at teardown: expert_precision_bank: stats layers=<n> banked_layers=<n> experts=<n> hot_experts=<n> cold_experts=<n> hot_nodes=<n> cold_nodes=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_EXPERT_PRECISION_BANKS unset, take the stock path and do no component work beyond one cached getenv
+    check. Emit zero log lines with the expert_precision_bank: prefix. Active, inactive (<reason>) and stats markers
+    require a set gate.
+  - >-
+    With the gate set and a stock pack (no expert_precision.version key), run the stock graph and loader paths and
+    report inactive (stock pack). Output is byte-identical to stock.
+  - >-
+    Remap router expert ids per layer to bank slots from the pack's map. A slot whose expert is in the other bank reads
+    a distinct zero slot of this bank. Never pass -1 to a CUDA mul_mat_id.
+  - >-
+    Combine the two bank results by an exact add of values that are exactly zero in the other bank, so a pack whose
+    hot and cold types are equal gives the same logits as the unbanked pack.
+  - >-
+    Change no kernel, encoder, router, mixture weight or sampler.
+rollback:
+  source: Unset LLAMA_EXPERT_PRECISION_BANKS and load the stock pack. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: performance
+modifies_region: [W.pack_layout, W.expert_precision, R.expert_dispatch, M.memory_budget]

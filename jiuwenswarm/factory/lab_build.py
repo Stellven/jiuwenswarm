@@ -17,6 +17,15 @@ which recompiles only what the diff touches. Ninja and ccache are used when pres
     python -m jiuwenswarm.factory.lab_build bundle CHECKOUT --base <commit> --recipe llama-server-cuda-sm121 -o src.tar
     # lab side: assemble a bundle into an image
     python -m jiuwenswarm.factory.lab_build assemble src.tar --cache ~/.jiuwenswarm-factory/lab-build
+
+Runtime images use **one layout** for every Spark builder (this module and ``spark_engine``,
+``deploy/spark/Runtime.Dockerfile``): the pinned runtime base, then one layer per change rate,
+``layers/toolkit`` (CUDA/OS libraries the base lacks), ``layers/ggml`` (ggml libraries),
+``layers/engine`` (the engine's own libraries) and ``layers/bin`` (executables), then the image
+config. Staged files carry a timestamp derived from their content, so an unchanged library makes a
+byte-identical layer and a changed one is always seen as changed:
+a one-line change to the server moves only the ``bin`` layer. ``--oci DIR`` also exports the
+image as an OCI layout (platform manifest, config and layer digests) for ``release``.
 """
 from __future__ import annotations
 
@@ -60,7 +69,99 @@ RECIPES = {
         flags=['-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=OFF', '-DLLAMA_BUILD_TESTS=OFF',
                '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_SERVER=ON', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_USE_PREBUILT_UI=OFF'],
         env={}, library_roots=[], runtime=None),
+    'llama-cpu-smoke': dict(
+        does='llama.cpp CPU smoke build (llama-simple only) for any Linux worker, x86-64 or arm64; no GPU.',
+        machine=None, targets=['llama-simple'], executable='bin/llama-simple',
+        flags=['-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_BUILD_TESTS=OFF',
+               '-DLLAMA_BUILD_EXAMPLES=ON', '-DLLAMA_BUILD_TOOLS=OFF', '-DLLAMA_BUILD_SERVER=OFF', '-DLLAMA_OPENSSL=OFF',
+               '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_USE_PREBUILT_UI=OFF'],
+        env={}, library_roots=[], runtime=None),
 }
+LAYERS = ('toolkit', 'ggml', 'engine', 'bin')
+STAGED_MTIME = 315532800  # 1980-01-01
+PACKAGING = 'runtime-layers/2'  # bump when staging or image packaging changes: old build receipts are not reused
+
+
+def staged_mtime(sha256):
+    """A timestamp derived from the content: equal bytes get equal timestamps (byte-identical layers on any
+    builder), and changed bytes get another one, so BuildKit's context sync, which compares size and
+    timestamp, never mistakes a changed file of the same size for an unchanged one."""
+    return STAGED_MTIME + int(sha256[:8], 16) % (1 << 30)
+
+
+def layer_of(name, executable_names=()):
+    """Which runtime layer a staged file belongs to (``LAYERS``)."""
+    if name in executable_names or not name.startswith('lib'):
+        return 'bin'
+    if name.startswith('libggml'):
+        return 'ggml'
+    if re.match(r'^lib(cuda|cudart|cublas|cublasLt|nv|nccl|cufft|curand|cusparse|cusolver|gomp|stdc\+\+|gcc_s)', name):
+        return 'toolkit'
+    return 'engine'
+
+
+def stage_runtime(context, files, executable_names=(), provided=()):
+    """Stage ``files`` (paths) into ``context/layers/<layer>/`` with a content-derived timestamp (``staged_mtime``).
+
+    Unchanged files are left in place (same bytes, same timestamp); files no longer wanted are
+    removed. ``provided`` names libraries the runtime base already holds (by file name); they are
+    left out. Returns ``{layer: [names]}``.
+    """
+    context = Path(context)
+    wanted = {}
+    for path in files:
+        path = Path(path)
+        if path.name in provided:
+            continue
+        wanted.setdefault(layer_of(path.name, executable_names), {})[path.name] = path
+    placed = {}
+    for layer in LAYERS:
+        directory = context / 'layers' / layer
+        directory.mkdir(parents=True, exist_ok=True)
+        names = wanted.get(layer, {})
+        for stale in directory.iterdir():
+            if stale.name not in names:
+                stale.unlink()
+        for name, origin in names.items():
+            target = directory / name
+            origin = origin.resolve()
+            digest = sha256_file(origin)
+            if not (target.is_file() and target.stat().st_size == origin.stat().st_size and sha256_file(target) == digest):
+                shutil.copy2(origin, target)
+            stamp = staged_mtime(digest)
+            os.utime(target, (stamp, stamp))
+        placed[layer] = sorted(names)
+    return placed
+
+
+def runtime_dockerfile(base, install, executable):
+    """The one runtime layout (``deploy/spark/Runtime.Dockerfile`` has the same layers in the same order)."""
+    copies = ''.join(f'COPY layers/{layer}/ {install}/\n' for layer in LAYERS)
+    return (f'FROM {base}\nUSER root\n{copies}'
+            f'ENV LD_LIBRARY_PATH={install}:/usr/local/nvidia/lib:/usr/local/nvidia/lib64\n'
+            f'WORKDIR {install}\nENTRYPOINT ["{install}/{executable}"]\n')
+
+
+def export_oci(tag, directory, platform_name='linux/arm64', timeout=1800):
+    """Export a local image as an OCI image layout directory; return its engine identity.
+
+    The layout is reused across exports, so blobs already in it (the base, unchanged layers) are
+    kept. Returns manifest, config and layer digests with compressed sizes, and the platform.
+    """
+    from .lab_payload import _docker
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
+        context = Path(scratch)
+        (context / 'Dockerfile').write_text(f'FROM {tag}\n')
+        done = _docker(['docker', 'buildx', 'build', '--platform', platform_name, '--provenance=false', '--sbom=false',
+                        '--output', f'type=oci,dest={directory},tar=false', str(context)], timeout)
+    if done.returncode:
+        raise BuildError(f'OCI export failed: {(done.stderr or done.stdout).strip()[-600:]}')
+    from .release import engine_section
+    section, _ = engine_section(directory, platform_name)
+    return section
+
 
 
 class BuildError(ValueError):
@@ -117,7 +218,8 @@ def _source_spec(checkout, base, staging, prefix, repository=None, include_base=
         ref = f'refs/factory-lab/base-{base[:12]}'
         _git(checkout, 'update-ref', ref, base)
         try:
-            _git(checkout, 'bundle', 'create', str(staging / f'{prefix}base.bundle'), ref)
+            # One pack thread: the same base gives the same bundle bytes, so it is sent once.
+            _git(checkout, '-c', 'pack.threads=1', 'bundle', 'create', str(staging / f'{prefix}base.bundle'), ref)
         finally:
             _git(checkout, 'update-ref', '-d', ref)
         path = staging / f'{prefix}base.bundle'
@@ -255,7 +357,7 @@ def _tool_versions(env):
     return versions
 
 
-def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None):
+def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None, oci=None):
     """Build a source bundle on this machine; return a ``factory.lab-build/1`` record."""
     cache = Path(cache).expanduser()
     recipes = load_recipes() if recipes is None else recipes
@@ -294,6 +396,32 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
         record.update(recipe=document['recipe'], repository=source.get('repository'), base_commit=source['base_commit'],
                       head_tree=source['head_tree'], flags=flags, generator=generator, ccache=bool(launcher), slot=slot_key,
                       deps=[dict(name=d['name'], head_tree=d['head_tree']) for d in document['deps']])
+        # Content-addressed result: the same tree, recipe, flags, toolchain and target never compile twice.
+        from . import build_cache
+        from .release import recipe_digest
+        toolchain = _tool_versions(env)
+        build_key = build_cache.key_for(source['head_tree'], recipe_digest(recipe), flags, toolchain,
+                                        (recipe.get('runtime') or {}).get('platform') or f'linux/{platform.machine()}',
+                                        record['deps'], packaging=PACKAGING)
+        record['build_key'] = build_key
+        receipts = cache / 'receipts'
+
+        def still_there(entry):
+            image_id = entry['receipt'].get('image_id')
+            if bool(image and recipe.get('runtime')) != bool(entry['receipt'].get('image_built')):
+                return False
+            if image_id:
+                from .lab_payload import _docker
+                return _docker(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_id], 60).returncode == 0
+            return True
+
+        hit = build_cache.lookup(receipts, build_key, by=os.environ.get('FACTORY_BUILD_REQUESTER'), check=still_there)
+        if hit:
+            hit.setdefault('seconds', {})
+            hit['seconds'] = dict(hit['seconds'], reused_total=round(time.monotonic() - started, 3))
+            if log:
+                log(json.dumps(dict(head_tree=hit['head_tree'][:12], reused=True, build_key=build_key[:16])))
+            return hit
         with _locked(slot / 'lock'):
             mirror = _mirror(cache, source, files, seconds)
             _checkout(mirror, source, files, slot / 'src', seconds)
@@ -323,18 +451,14 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
             record['toolchain'] = _tool_versions(env)
             # Package what the executable needs from the build and the named toolkits.
             began = time.monotonic()
-            # The image context stays in the slot: toolkit libraries (large, unchanged between
-            # builds) and the engine's own files are separate layers, so Docker reuses the first.
+            # The image context stays in the slot, split into the runtime layers (``stage_runtime``):
+            # large libraries that do not change between builds keep byte-identical layers.
             context = slot / 'image'
-            app, toolkit = context / 'app', context / 'toolkit'
-            shutil.rmtree(app, ignore_errors=True)
-            app.mkdir(parents=True)
-            toolkit.mkdir(parents=True, exist_ok=True)
-            executable = build / recipe['executable']
-            shutil.copy2(executable, app / executable.name)
+            executables = [build / name for name in recipe.get('executables', [recipe['executable']])]
+            executable = executables[0]
+            needed = [*executables]
             ldd = subprocess.run(['ldd', str(executable)], capture_output=True, text=True,
                                  env=dict(env, LD_LIBRARY_PATH=str(build / 'bin'))).stdout
-            wanted = set()
             for line in ldd.splitlines():
                 if '=>' not in line:
                     continue
@@ -342,30 +466,24 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
                 if not path.is_file():
                     continue
                 if path.resolve().is_relative_to(build.resolve()):
-                    shutil.copy2(path.resolve(), app / path.name)
+                    needed.append(path)
                 elif any(str(path).startswith(root) for root in recipe.get('library_roots', [])):
-                    wanted.add(path.name)
-                    target, origin = toolkit / path.name, path.resolve()
-                    if (not target.is_file() or target.stat().st_size != origin.stat().st_size
-                            or target.stat().st_mtime_ns != origin.stat().st_mtime_ns):
-                        shutil.copy2(origin, target)  # copy2 keeps the mtime, so an unchanged library is skipped next time
-            for stale in toolkit.iterdir():
-                if stale.name not in wanted:
-                    stale.unlink()
-            for library in (build / 'bin').glob('*.so*'):
-                if not (app / library.name).exists():
-                    shutil.copy2(library, app / library.name)
-            record['executable_sha256'] = sha256_file(app / executable.name)
-            record['files'] = sorted(p.name for p in [*app.iterdir(), *toolkit.iterdir()])
+                    needed.append(path)
+            for library in sorted((build / 'bin').glob('*.so*')):
+                # Each library once, under the name the loader asks for (its soname from ldd).
+                if library.resolve() not in {p.resolve() for p in needed}:
+                    needed.append(library)
+            layers = stage_runtime(context, needed, {e.name for e in executables})
+            staged = {name: layer for layer, names in layers.items() for name in names}
+            record['executable_sha256'] = sha256_file(context / 'layers' / staged[executable.name] / executable.name)
+            record['files'] = sorted(staged)
+            record['layers'] = layers
             seconds['package'] = round(time.monotonic() - began, 3)
             runtime = recipe.get('runtime')
             if image and runtime:
                 began = time.monotonic()
                 install = runtime['install']
-                (context / 'Dockerfile').write_text(
-                    f'FROM {runtime["base"]}\nUSER root\nCOPY toolkit/ {install}/\nCOPY app/ {install}/\n'
-                    f'ENV LD_LIBRARY_PATH={install}:/usr/local/nvidia/lib:/usr/local/nvidia/lib64\n'
-                    f'WORKDIR {install}\nENTRYPOINT ["{install}/{executable.name}"]\n')
+                (context / 'Dockerfile').write_text(runtime_dockerfile(runtime['base'], install, executable.name))
                 tag = tag or f'factory/lab-build:{source["head_tree"][:16]}'
                 from .lab_payload import _docker
                 done = _docker(['docker', 'build', '--network=none', '--pull=false', '-t', tag,
@@ -377,13 +495,26 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
                 inspected = _docker(['docker', 'image', 'inspect', '--format', '{{.Id}}', tag], 60)
                 record.update(image_id=inspected.stdout.strip(), tag=tag)
                 seconds['image'] = round(time.monotonic() - began, 3)
+                if oci:
+                    began = time.monotonic()
+                    record['oci'] = export_oci(tag, oci, runtime.get('platform', 'linux/arm64'))
+                    seconds['oci'] = round(time.monotonic() - began, 3)
             else:
-                kept = slot / 'last-app'
+                # One directory per build key, so a reused receipt still points at its own files.
+                kept = cache / 'apps' / build_key[:32]
                 shutil.rmtree(kept, ignore_errors=True)
-                shutil.copytree(app, kept)
+                kept.mkdir(parents=True)
+                for layer, names in layers.items():
+                    for name in names:
+                        shutil.copy2(context / 'layers' / layer / name, kept / name)
                 record['app'] = str(kept)
     record['status'] = 'succeeded'
     record['seconds']['total'] = round(time.monotonic() - started, 3)
+    record['image_built'] = bool(image and recipe.get('runtime'))
+    artifacts = {}
+    if record.get('app'):
+        artifacts = {p.name: p for p in sorted(Path(record['app']).iterdir()) if p.is_file()}
+    build_cache.record(cache / 'receipts', build_key, record, artifacts)
     if log:
         log(json.dumps(dict(head_tree=record['head_tree'][:12], warm=record['warm'], seconds=record['seconds'])))
     return record
@@ -414,6 +545,7 @@ def main(argv=None):
     build.add_argument('--jobs', type=int)
     build.add_argument('--tag')
     build.add_argument('--no-image', action='store_true')
+    build.add_argument('--oci', help='also export the image as an OCI layout into this directory (reused across builds)')
     sub.add_parser('recipes', help='list the recipes this lab knows')
     args = parser.parse_args(argv)
     try:
@@ -430,7 +562,7 @@ def main(argv=None):
                                  args.include_base, not args.committed, deps, args.flag)
         else:
             result = assemble(args.bundle, args.cache, jobs=args.jobs, tag=args.tag, image=not args.no_image,
-                              log=lambda line: print(line, file=sys.stderr))
+                              log=lambda line: print(line, file=sys.stderr), oci=args.oci)
     except (BuildError, OSError) as exc:
         print(json.dumps(dict(error=str(exc))), file=sys.stderr)
         return 2

@@ -81,7 +81,7 @@ def test_the_spark_contract_carries_valid_node_contracts():
     (lambda d: d['nodes'][2].update(kind='build'), 'exactly one leaf, the deliver node'),
     (lambda d: d['nodes'][2]['requirement_ids'].append('Z9'), 'no arm, check or metric Z9'),
     (lambda d: d['nodes'][1]['verifiers'][0].update(review=True), 'checked by the host'),
-    (lambda d: d['nodes'][1]['verifiers'][0].update(verifier='a.b.verify'), 'capsule verifiers check diff outputs'),
+    (lambda d: d['nodes'][1]['verifiers'][0].update(verifier='a.b.verify'), 'capsule verifiers check diff and evidence outputs'),
     (lambda d: d['nodes'][1].update(hands_to='integrate'), 'must be a node that lists build'),
 ])
 def test_node_contract_problems(change, message):
@@ -270,6 +270,26 @@ def test_node_limits_are_charged(pipeline):
     scheduler.charge(store, 'lt', 'build', 'lab')  # other kinds have no limit here
 
 
+def test_operator_excused_host_fault_frees_the_node_limit(pipeline):
+    store, ccs, root, base = pipeline
+    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    (root / 'main.c').write_text('int main(void){return 0;}\n')
+    mark_done(store, 'integrate', [checks.start('lt', 'integrate', checkout=root, background=False)['obs_id']])
+    attempt = store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
+    with pytest.raises(ValueError, match='still'):
+        scheduler.excuse(store, 'lt', attempt['attempt_id'], 'bus missing')
+    store.transition_attempt('lt', attempt['attempt_id'], 'running')
+    store.transition_attempt('lt', attempt['attempt_id'], 'failed')
+    with pytest.raises(ValueError, match='host fault'):
+        scheduler.excuse(store, 'lt', attempt['attempt_id'], ' ')
+    with pytest.raises(ValueError, match='used its build_attempts'):
+        scheduler.charge(store, 'lt', 'build', 'build')
+    assert scheduler.excuse(store, 'lt', attempt['attempt_id'], 'systemd user bus missing')['excused']
+    assert scheduler.excuse(store, 'lt', attempt['attempt_id'], 'again')['already']
+    scheduler.charge(store, 'lt', 'build', 'build')  # the limit is free again; the attempt record stays
+    assert store.read('lt', attempt['attempt_id'])['state'] == 'failed'
+
+
 # ---- review findings: the done rule and the hand-off cannot be bypassed --------------------------
 def test_agents_cannot_drop_or_fake_contracted_work(pipeline):
     store, ccs, root, base = pipeline
@@ -331,9 +351,23 @@ def test_a_diff_needs_a_real_check():
     from jiuwenswarm.factory.node_check import validate_spec
     document = tiny_nodes()
     document['nodes'][0]['verifiers'] = [{'output': 'change'}]
-    assert any('needs a capsule verifier, a review or both' in p for p in node_contract.problems(document))
+    assert any('needs a capsule verifier, a blocking review or both' in p for p in node_contract.problems(document))
     with pytest.raises(ValueError, match='needs a capsule verifier'):
         validate_spec({'outputs': [{'name': 'change', 'kind': 'diff'}]})
+    # An advisory review decides nothing, so it cannot be a diff's only check.
+    document['nodes'][0]['verifiers'] = [{'output': 'change', 'review': 'advisory'}]
+    assert any('an advisory review decides nothing' in p for p in node_contract.problems(document))
+    with pytest.raises(ValueError, match='advisory review decides nothing'):
+        validate_spec({'review': 'advisory'})
+
+
+def test_advisory_reviews_are_valid_contract_values():
+    document = tiny_nodes()
+    document['nodes'][0]['verifiers'][0]['review'] = 'advisory'
+    assert node_contract.problems(document) == []
+    assert node_contract.check_spec(document['nodes'][0])['outputs'][0]['review'] == 'advisory'
+    document['nodes'][0]['verifiers'][0]['review'] = 'sometimes'
+    assert any('review' in p for p in node_contract.problems(document))
 
 
 def test_authority_ceiling_and_idempotent_limits(pipeline):
@@ -367,3 +401,12 @@ def test_renamed_plan_nodes_still_receive_their_inputs(pipeline):
     plan_patch(store, 'rn', {'update': [dict(node_id='p_integrate', state='done', evidence_ids=[passed['obs_id']])]}, 1, 1)
     build = scheduler.next_work(store, 'rn')['runnable'][0]
     assert build['node_id'] == 'p_build' and build['inputs']['change']['value']['check'] == passed['obs_id']
+
+
+def test_blocked_verifier_reason_carries_the_diagnostics():
+    from jiuwenswarm.factory.node_check import assess
+    receipt = dict(state='blocked', reason='INVALID_INPUT',
+                   diagnostics=[dict(code='INVALID_INPUT', message="Missing input ports: ['pack', 'source_pack']")])
+    passed, _, reason = assess(receipt, 'native CC execution')
+    assert not passed and reason == "verifier call blocked: INVALID_INPUT (Missing input ports: ['pack', 'source_pack'])"
+    assert assess(dict(state='failed', reason='X'), 'fixture')[2] == 'verifier call failed: X'
