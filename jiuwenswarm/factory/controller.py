@@ -950,7 +950,8 @@ class Controller:
         graph = operator_patch(self.store, task_id, op, node_id, reason)
         from .operator_notes import publish
         publish(self.home, task_id, f'Operator {op} on plan node {node_id}: {reason}. Graph revision {graph["rev"]}.'
-                + (' Earlier attempts and checks of the reopened nodes no longer count; start fresh ones.' if op == 'reopen' else ''))
+                + (' Earlier attempts and checks of the reopened nodes no longer count; start fresh ones.' if op == 'reopen' else ''),
+                node_id=node_id)
         return graph
 
     def revise(self, task_id, reason, dry_run=False, contract_revision=None):
@@ -1007,12 +1008,18 @@ class Controller:
         self._save(task_id, state)
         return info
 
-    def add_note(self, task_id, text):
-        """Operator instruction delivered with the agent's next turn (reopens inconclusive/partial tasks on resume)."""
+    def add_note(self, task_id, text, node_id=None):
+        """Operator instruction delivered with the agent's next turn (reopens inconclusive/partial tasks on resume).
+        With node_id (parallel execution) only that node's worker gets it, or the task-level turn when the node
+        does not run again."""
         self._state_path(task_id)
         self.store.get_task(task_id)
+        if node_id is not None:
+            from .taskgraph import plan_get
+            if node_id not in {n['node_id'] for n in plan_get(self.store, task_id)['nodes']}:
+                raise ValueError('Unknown plan node: ' + str(node_id))
         from .operator_notes import publish
-        return publish(self.home, task_id, text)
+        return publish(self.home, task_id, text, node_id=node_id)
 
     async def resume(self, task_id):
         return await self.run(task_id)

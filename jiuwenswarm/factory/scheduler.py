@@ -755,9 +755,9 @@ def hmac_equal(a, b):
 
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
-    from .scheduler_actions import CC_REQUEST_KIND, REPLAN_KIND, REVISION_KIND
+    from .scheduler_actions import CC_REQUEST_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
-    kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND)
+    kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND)
     rows = host._db.execute('SELECT kind, "values" FROM observations WHERE task_id=? AND rowid>? AND kind IN '
                             f'({", ".join("?" * len(kinds))}) ORDER BY rowid', (task_id, rowid, *kinds)).fetchall()
     mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
@@ -767,6 +767,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     for kind, v in mine:  # an action admitted in this turn decides it (a revise turn's final is its revision)
         if kind == REVISION_KIND:
             return 'revised', dict(detail, proposal_digest=v.get('digest'), revision=v.get('revision'))
+        if kind == MERGE_REOPEN_KIND:  # a join's merge conflict: a predecessor reopened with a brief
+            return 'revised', dict(detail, reopened=v.get('predecessor'))
         if kind == FINAL_KIND and not revise:
             return 'admitted', dict(detail, proposal_digest=v.get('digest'))
         if kind == CC_REQUEST_KIND:

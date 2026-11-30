@@ -127,7 +127,7 @@ def _route(store, task_id, capability, packet, inputs):
     if capability.startswith('expert_streaming.'):
         from .expert_streaming import dispatch as streaming_dispatch
         return streaming_dispatch(store, task_id, capability.removeprefix('expert_streaming.'), inputs)
-    if capability in {'scheduler.revise', 'scheduler.cc_request', 'scheduler.replan'}:
+    if capability in {'scheduler.revise', 'scheduler.cc_request', 'scheduler.replan', 'scheduler.reopen'}:
         # After a failed check (a revise turn): control code checks each action (scheduler_actions.py).
         if os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
             raise ScopeDenied('Only the scheduler agent revises finals, requests capsules or asks for a replan')
@@ -139,6 +139,11 @@ def _route(store, task_id, capability, packet, inputs):
             fields(inputs, {'node_id', 'final', 'rationale', 'worker_brief'}, {'node_id', 'final', 'rationale'})
             return {'result': actions.revise_final(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'],
                                                    inputs.get('worker_brief'), turn=turn)}
+        if capability == 'scheduler.reopen':  # a join's merge conflict: reopen one predecessor with a brief
+            fields(inputs, {'node_id', 'predecessor', 'rationale', 'worker_brief'},
+                   {'node_id', 'predecessor', 'rationale', 'worker_brief'})
+            return {'result': actions.reopen_for_merge(store, task_id, inputs['node_id'], inputs['predecessor'],
+                                                       inputs['rationale'], inputs['worker_brief'], turn=turn)}
         if capability == 'scheduler.cc_request':
             fields(inputs, {'node_id', 'kind', 'target', 'capability', 'evidence_ids', 'why'},
                    {'node_id', 'kind', 'evidence_ids', 'why'})

@@ -156,6 +156,21 @@ how many final contracts the node has used and its limit. Read it, then do **one
    itself is wrong: repeated failures that no node-level change can fix, a wrong decomposition, a
    missing node. The run pauses and goes back to the planner.
 
+**Merge conflicts at a join** (parallel execution with `constraints.parallel.worktrees`). When the
+accepted diffs of a join's predecessors do not combine, the host records a `node_merge` conflict
+(`base`, the diffs `applied`, the one that `failed` and why, the ones `remaining`) and the join does
+not dispatch. You are called for the join in `revise` mode with the conflict record as the failed
+check; `failure.merge_conflict` in the brief holds it and the reopens made so far. Besides revise,
+cc_request and replan you may then:
+
+4. **Reopen a predecessor** (`factory.scheduler.reopen`, `{"node_id": join, "predecessor", "rationale",
+   "worker_brief"}`): one done predecessor named in the conflict goes back to proposed (with its
+   descendants); it is finalized again as usual and `worker_brief` reaches its worker (also in its
+   finalize brief as `merge_reopen`). Once its new diff is accepted the join merges again. A revise of
+   the join's final instead runs the join with the diffs that apply and hands it the conflicting ones
+   (`unmerged_diffs`) to combine by hand. The join's revisions plus its reopens count against
+   `max_node_attempts`.
+
 You can never pass a check, change a verifier, its inputs or the gate, or excuse a failure. Weakening
 anything the preliminary contract requires goes to the planner (replan), never into a revision.
 

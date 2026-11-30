@@ -28,10 +28,15 @@ def _event(c, task_id, **values):
         out.write(json.dumps(dict(t=c.clock(), **values)) + '\n')
 
 
-def node_message(c, task, state, item, checkout, first):
+def node_notes(c, task_id, state, node_id):
+    """The operator notes a node turn delivers: those for this node and those for no node in particular."""
+    from .operator_notes import pending
+    return [n for n in pending(c.home, task_id, state) if n.get('node_id') in (None, node_id)]
+
+
+def node_message(c, task, state, item, checkout, first, notes=()):
     """The worker brief of one node turn: this node only."""
     from pathlib import Path
-    from .operator_notes import pending
     task_id = task['task_id']
     current = c.store.get_task(task_id)
     from .taskgraph import plan_get
@@ -46,7 +51,18 @@ def node_message(c, task, state, item, checkout, first):
         message['checkout'] = str(checkout)
         message['parallel'] += (' Your checkout is ' + str(checkout) + ': it holds the source base with the accepted '
                                 'changes of every done predecessor committed; check your change there.')
-    notes = pending(c.home, task_id, state)
+    if 'worker_brief' not in item:  # a reopen for a merge conflict reaches nodes without a node contract too
+        from .scheduler_actions import worker_brief_for
+        from .taskgraph import plan_get as graph
+        node = next((n for n in graph(c.store, task_id)['nodes'] if n['node_id'] == item['node_id']), None)
+        said = worker_brief_for(c.store, task_id, node) if node else None
+        if said:
+            message['worker_brief'] = said
+    unmerged = Path(str(checkout) + '.unmerged') if checkout else None
+    if unmerged is not None and unmerged.is_dir():
+        message['unmerged_diffs'] = sorted(str(p) for p in unmerged.iterdir())
+        message['parallel'] += (' The scheduler revised this node after the diffs of its predecessors conflicted: the diffs '
+                                'listed in unmerged_diffs did not apply; combine them into your change by hand.')
     if notes:
         message['operator_notes'] = [n['text'] for n in notes]
     if first:
@@ -81,7 +97,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     from . import scheduler_actions as actions
     from .controller import ACTIVE, STALL_TURNS, SESSION_ERRORS, SCHEDULER_TRIES, SCHEDULER_MIN_TURN_S, _call_runner
     from .operator_notes import pending
-    from .parallel import node_signature, node_attempts_active, node_worktree
+    from .parallel import integrate, node_signature, node_attempts_active, node_worktree, remove_node_worktrees
     from .run_pause import current
     host = c.store
     nodes = state.setdefault('nodes', {})
@@ -169,10 +185,12 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         info['turns'] += 1
         state['turns'] += 1
         turn = state['turns']
-        notes = [n['note_id'] for n in pending(c.home, task_id, state)]
+        notes = node_notes(c, task_id, state, key)  # claimed now so a sibling turn does not get them too
+        state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', []))
+                                                   | {n['note_id'] for n in notes})
         c._save(task_id, state)
         before = node_signature(host, task_id, key)
-        query = node_message(c, task, state, item, checkout, first)
+        query = node_message(c, task, state, item, checkout, first, notes)
         _event(c, task_id, event='node.start', node=key, turn=turn)
         try:
             error = await asyncio.wait_for(_worker_turn(c, task_id, key, query, turn, f'{task_id}-{key}-g{info["gen"]}',
@@ -183,7 +201,6 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         if error in SESSION_ERRORS:
             info['gen'] += 1
             info['needs_context'] = True
-        state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', [])) | set(notes))
         progressed = node_signature(host, task_id, key) != before or node_attempts_active(host, task_id, key, ACTIVE)
         info['idle'] = 0 if progressed else info['idle'] + 1
         c._save(task_id, state)
@@ -222,6 +239,32 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 del inflight[key]
                 running.result()  # a controller bug surfaces, as in the serial loop
 
+    managed = set()
+
+    def manage_nodes(reasons):
+        """One run-manager turn per stuck or blocked node as soon as it stops (siblings keep running)."""
+        fresh = [dict(checkpoint=f'{kind}:{n}:{c._last_turn(task_id, n)}', kind='reject', node_id=n, reason=why)
+                 for n, (kind, why) in reasons.items()]
+        fresh = [cp for cp in fresh if cp['checkpoint'] not in managed]
+        if fresh:
+            managed.update(cp['checkpoint'] for cp in fresh)
+            c._manage(task_id, state, fresh)
+
+    def finish(outcome):
+        """End the run: integrate the done nodes' accepted diffs and remove the task's node worktrees (a paused run
+        keeps the worktrees of nodes that may run again)."""
+        if worktrees and task.get('source'):
+            try:
+                if outcome != 'paused':
+                    source = task['source']
+                    state['integration'] = (integrate(host, task_id, c.home / 'agent-workspace' / source['subpath'],
+                                                      source['pre_integration_commit']) or {}).get('obs_id')
+                removed = remove_node_worktrees(host, task_id, all_idle=outcome != 'paused')
+                _event(c, task_id, event='worktrees.removed', paths=removed)
+            except Exception as exc:  # noqa: BLE001 - cleanup never changes the run's outcome
+                _event(c, task_id, event='worktrees.cleanup_failed', error=f'{type(exc).__name__}: {exc}'[:500])
+        return c._finish(task_id, state, outcome)
+
     async def cancel_all():
         for running in inflight.values():
             running.cancel()
@@ -234,7 +277,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             remaining = c._remaining(task, state)
             if remaining['wall_clock_s'] <= 0:
                 await cancel_all()
-                return c._finish(task_id, state, 'partial')
+                return finish('partial')
             c._reconcile(task_id)
             stop = None
             if c._paused(task_id, state):
@@ -250,11 +293,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 if inflight:
                     await drain(min(15, remaining['wall_clock_s']))
                     continue
-                return c._finish(task_id, state, stop)
+                return finish(stop)
             if not inflight and c._terminal_ready(task_id) and not (state.get('operator_notes') or pending(c.home, task_id, state)):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
-                return c._finish(task_id, state, latest['action']['type'])
+                return finish(latest['action']['type'])
             sched.reconcile_turns(host, task_id)
             work = sched.next_work(host, task_id)
             busy = {node for _, node in inflight}
@@ -296,6 +339,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     remaining['turns'] -= 1
                     inflight[('node', key)] = asyncio.create_task(node_turn(item, remaining['wall_clock_s']))
                     busy.add(key)
+            if stuck or blocked:
+                manage_nodes({**{k: ('blocked', v) for k, v in blocked.items()},
+                              **{k: ('stuck', v) for k, v in stuck.items()}})
             if inflight:
                 await drain(min(15, remaining['wall_clock_s']))
                 continue
@@ -304,25 +350,23 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 state['stop_reason'] = ('paused: the scheduler could not finalize the node contract of '
                                         + ', '.join(f'{n} ({why})' for n, why in stuck.items())
                                         + ' (see the scheduler_turn_outcome and node_contract_refusal records)')
-                c._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{c._last_turn(task_id, n)}', kind='reject',
-                                                node_id=n) for n in stuck])
-                return c._finish(task_id, state, 'paused')
+                return finish('paused')
             if any(a['state'] in ACTIVE for a in c._snapshot(task_id)['attempts']):
                 await c.sleep(min(15, remaining['wall_clock_s']))
                 c._save(task_id, state)
                 continue
             if blocked and not work['delivered']:
                 state['stop_reason'] = 'no node can run: ' + '; '.join(f'{k} ({v})' for k, v in blocked.items())
-                return c._finish(task_id, state, 'partial')
+                return finish('partial')
             paused = c._paused_at(task_id)
             if paused:
                 state['stop_reason'] = 'paused at ' + '; '.join(f'{k} ({v})' for k, v in paused.items())
-                return c._finish(task_id, state, 'paused')
+                return finish('paused')
             if remaining['turns'] <= 0:
-                return c._finish(task_id, state, 'partial')
+                return finish('partial')
             if state.get('idle_turns', 0) >= STALL_TURNS:
                 state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without a decision or job'
-                return c._finish(task_id, state, 'partial')
+                return finish('partial')
             inflight[('task', TASK_SESSION)] = asyncio.create_task(task_turn(remaining['wall_clock_s']))
             await drain(None)
     finally:

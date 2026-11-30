@@ -316,6 +316,13 @@ def test_join_conflict_stops_the_join_without_a_turn(home, tmp_path):
     async def facade(request):
         pytest.fail('the join must not get a worker turn on a conflicting merge')
         yield {}
-    controller.facade = facade
+    turns = []
+
+    def runner(home, task_id, node_id, attempt=1, turn=None, mode='finalize', check_id=None):
+        turns.append((node_id, mode, check_id))  # the scheduler sees the conflict and does nothing about it
+        return 0
+    controller.facade, controller.scheduler = facade, runner
     result = asyncio.run(controller.run('p'))
     assert result['outcome'] == 'partial' and 'merge conflict' in result['stop_reason']
+    conflict = parallel.merge_failures(controller.store, 'p', 'join')[0]['obs_id']
+    assert turns and set(turns) == {('join', 'revise', conflict)}

@@ -11,7 +11,14 @@ once, each in its own worker session (``{task}-{node}-g{gen}``) bound to that no
 * with ``constraints.parallel.worktrees`` each node works in its own git worktree of the owned checkout
   (``node_worktree``): the source base plus the accepted diffs of every done ancestor, applied by digest in
   topological order and committed. A predecessor diff that does not apply is a structured merge failure
-  (``merge_failure`` record) and the node does not dispatch.
+  (``merge_failure`` record, ``node_merge`` outcome conflict) and the node does not dispatch; the conflict reaches
+  the scheduler as a revise candidate (``scheduler_actions.failures``), which may reopen a predecessor with a brief
+  (``reopen_for_merge``), revise the join's final (the join then resolves the conflicting diffs itself), request a
+  capsule or a replan;
+* worktrees live under ``<home>/node-worktrees/<task>/<node>-<stamp>`` and are registered in
+  ``<home>/cleanup/registry.jsonl``; ``remove_node_worktrees`` removes those of finished nodes (never a running
+  one's), at task end the controller integrates every done node's accepted diff (``integrate``: one commit, ref
+  ``refs/factory/<task>/integrated``, one diff archived by digest) and removes the task's worktrees.
 
 GPU and model-load work still goes through the jobq queue, which runs jobs one at a time; parallel nodes only
 overlap their coding turns and CPU checks.
@@ -25,6 +32,7 @@ from pathlib import Path
 import subprocess
 
 MERGE_KIND = 'node_merge'
+INTEGRATION_KIND, ARCHIVE_KIND = 'node_integration', 'node_diff_archive'
 TERMINAL_ACTIONS = {'reject', 'accept', 'report_inconclusive', 'stop_missing_prerequisite'}
 NODE_SCOPED = ('node_check.', 'builder.submit', 'lab.submit', 'lab.ab_submit', 'lab_manager.compose',
                'capped_runner.start')
@@ -195,10 +203,19 @@ def ancestors(nodes, node_id):
     return [key for key in order if by_id[key]['state'] == 'done']
 
 
-def accepted_diffs(host, task_id, node):
-    """(check obs_id, output, digest, bytes) of every accepted diff output the done node cites."""
+def _archived(host, task_id, node_id):
+    """{(check obs_id, digest): artifact_id} of working diffs archived before a node worktree was removed."""
+    from .scheduler import _host_records
+    return {(v.get('check'), v.get('diff_sha256')): v.get('artifact_id')
+            for _, v, _ in _host_records(host, task_id, ARCHIVE_KIND) if v.get('node_id') == node_id}
+
+
+def accepted_diffs(host, task_id, node, read=True):
+    """(check obs_id, output, digest, bytes) of every accepted diff output the done node cites (bytes None when
+    ``read`` is false or the diff cannot be read)."""
     from .node_check import checks_for
     cited = set(node.get('evidence_ids') or [])
+    archived = _archived(host, task_id, node['node_id']) if read else {}
     out = []
     for check in checks_for(host, task_id, node['node_id']):
         if (check.get('kind') != 'diff' or not check.get('passed') or check.get('state') != 'finished'
@@ -206,13 +223,16 @@ def accepted_diffs(host, task_id, node):
             continue
         digest = check.get('diff_sha256')
         data = None
-        for artifact_id in check.get('source_artifacts') or []:
+        artifacts = list(check.get('source_artifacts') or [])
+        if (check['obs_id'], digest) in archived:
+            artifacts.append(archived[(check['obs_id'], digest)])
+        for artifact_id in artifacts if read else ():
             row = host._db.execute('SELECT sha256, location FROM artifacts WHERE task_id=? AND artifact_id=?',
                                    (task_id, artifact_id)).fetchone()
             if row and row[0] == digest:
                 data = (host.home / row[1]).read_bytes()
                 break
-        if data is None and check.get('checkout'):  # an unarchived working diff: read the checked checkout
+        if read and data is None and check.get('checkout'):  # an unarchived working diff: read the checked checkout
             from .node_check import working_diff
             try:
                 data = working_diff(check['checkout'])
@@ -222,6 +242,22 @@ def accepted_diffs(host, task_id, node):
     return out
 
 
+def _stamp(base, plan):
+    return hashlib.sha256(json.dumps([base] + [[p['node_id'], p['diff_sha256']] for p in plan]).encode()).hexdigest()[:12]
+
+
+def merge_plan(host, task_id, node_id, base, read=True, nodes=None):
+    """(plan, stamp): the accepted diffs of the node's done ancestors in topological order and their identity."""
+    from .taskgraph import plan_get
+    nodes = nodes if nodes is not None else plan_get(host, task_id)['nodes']
+    by_id = {n['node_id']: n for n in nodes}
+    plan = []
+    for key in ancestors(nodes, node_id):
+        for obs_id, output, digest, data in accepted_diffs(host, task_id, by_id[key], read=read):
+            plan.append(dict(node_id=key, check=obs_id, output=output, diff_sha256=digest, data=data))
+    return plan, _stamp(base, plan)
+
+
 def merge_failure(host, task_id, node_id, values):
     from .scheduler import host_record
     return host_record(host, task_id, MERGE_KIND, dict(values, node_id=node_id, outcome='conflict'),
@@ -229,24 +265,90 @@ def merge_failure(host, task_id, node_id, values):
                        limitations='Host record: the accepted predecessor diffs did not combine; the node did not dispatch.')
 
 
-def node_worktree(host, task_id, node_id, checkout, base, root):
-    """The node's own git worktree: ``base`` plus every done ancestor's accepted diff, by digest, in topological
-    order, committed so the node's own work is its working diff. Returns (path, None) or (None, failure record)."""
+def merge_records(host, task_id, node_id=None):
+    from .scheduler import _host_records
+    return [dict(values, obs_id=obs_id) for obs_id, values, _ in _host_records(host, task_id, MERGE_KIND)
+            if node_id is None or values.get('node_id') == node_id]
+
+
+def merge_failures(host, task_id, node_id=None):
+    return [r for r in merge_records(host, task_id, node_id) if r.get('outcome') == 'conflict']
+
+
+def open_conflict(host, task_id, node_id, node=None):
+    """The node's merge conflict record while it still decides the node, else None: the node's latest node_merge
+    record is a conflict, the node is not done, running, held or retired, and its done ancestors' accepted diffs are
+    still the ones that conflicted (a reopened or changed predecessor, or a revised final, ends it)."""
     from .taskgraph import plan_get
     nodes = plan_get(host, task_id)['nodes']
-    by_id = {n['node_id']: n for n in nodes}
-    plan = []
-    for key in ancestors(nodes, node_id):
-        for obs_id, output, digest, data in accepted_diffs(host, task_id, by_id[key]):
-            plan.append(dict(node_id=key, check=obs_id, output=output, diff_sha256=digest, data=data))
-    stamp = hashlib.sha256(json.dumps([base] + [[p['node_id'], p['diff_sha256']] for p in plan]).encode()).hexdigest()[:12]
-    path = Path(root) / task_id / f'{node_id}-{stamp}'
+    node = node or next((n for n in nodes if n['node_id'] == node_id), None)
+    if node is None or node['state'] in {'done', 'cancelled', 'superseded', 'running'} or node.get('hold'):
+        return None
+    mine = merge_records(host, task_id, node_id)
+    if not mine or mine[-1].get('outcome') != 'conflict':
+        return None
+    last = mine[-1]
+    if merge_plan(host, task_id, node_id, last.get('base'), read=False, nodes=nodes)[1] != last.get('stamp'):
+        return None
+    if resolving(host, task_id, node_id, last.get('stamp'), node=node):
+        return None
+    return last
+
+
+def resolving(host, task_id, node_id, stamp, node=None):
+    """The merge conflict (same stamp) the node's current final was revised after, if any: the join then runs with
+    the diffs that apply and the conflicting ones handed to its worker to resolve."""
+    from .scheduler_actions import revisions
+    conflicts = {r['obs_id'] for r in merge_failures(host, task_id, node_id) if r.get('stamp') == stamp}
+    if not conflicts:
+        return None
+    if node is None:
+        from .taskgraph import plan_get
+        node = next(n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == node_id)
+    for item in reversed(revisions(host, task_id, node_id)):
+        if item.get('failed_check') in conflicts and item.get('digest') == node.get('final_contract'):
+            return item['failed_check']
+    return None
+
+
+REGISTRY = ('cleanup', 'registry.jsonl')
+
+
+def _register(home, path, task_id, node_id):
+    """One line in <home>/cleanup/registry.jsonl so the cleanup tool can find the worktree."""
+    import time
+    folder = Path(home) / REGISTRY[0]
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / REGISTRY[1]).open('a', encoding='utf-8') as out:
+        out.write(json.dumps(dict(kind='worktree', path=str(path), task_id=task_id, node_id=node_id,
+                                  created=time.time())) + '\n')
+
+
+def worktree_root(home):
+    return Path(home) / 'node-worktrees'
+
+
+def node_worktree(host, task_id, node_id, checkout, base, root=None):
+    """The node's own git worktree ``<root>/<task>/<node>-<stamp>`` (root: <home>/node-worktrees), registered in
+    <home>/cleanup/registry.jsonl: ``base`` plus every done ancestor's accepted diff, by digest, in topological
+    order, committed so the node's own work is its working diff. Returns (path, None) or (None, failure record).
+
+    A join whose final was revised after its merge conflict gets the diffs that apply; the conflicting ones are left
+    in ``<path>.unmerged/`` for its worker to resolve. A join (two or more predecessors) records its merged commit
+    (node_merge, outcome merged; ref refs/factory/<task>/<node> in the owned checkout)."""
+    from .taskgraph import plan_get
+    root = Path(root) if root is not None else worktree_root(host.home)
+    nodes = plan_get(host, task_id)['nodes']
+    plan, stamp = merge_plan(host, task_id, node_id, base, nodes=nodes)
+    resolve = resolving(host, task_id, node_id, stamp)
+    path = root / task_id / (f'{node_id}-{stamp}' + ('-resolve' if resolve else ''))
     if (path / '.git').exists():
         return path, None
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(checkout, 'worktree', 'add', '--detach', str(path), base)
-    applied = []
-    for item in plan:
+    _register(host.home, path, task_id, node_id)
+    applied, unmerged = [], []
+    for index, item in enumerate(plan):
         record = {k: item[k] for k in ('node_id', 'check', 'output', 'diff_sha256')}
         problem = None
         if item['data'] is None:
@@ -258,18 +360,148 @@ def node_worktree(host, task_id, node_id, checkout, base, root):
                                   capture_output=True)
             if done.returncode:
                 problem = 'does not apply: ' + done.stderr.decode(errors='replace').strip()[:600]
+        if problem and resolve and problem.startswith('does not apply'):
+            keep = Path(str(path) + '.unmerged')
+            keep.mkdir(exist_ok=True)
+            (keep / f'{item["node_id"]}-{item["diff_sha256"][:12]}.diff').write_bytes(item['data'])
+            unmerged.append(dict(record, problem=problem))
+            continue
         if problem:
             _git(checkout, 'worktree', 'remove', '--force', str(path), check=False)
             return None, merge_failure(host, task_id, node_id, dict(
-                base=base, applied=applied, failed=dict(record, problem=problem),
-                remaining=[{k: p[k] for k in ('node_id', 'check', 'diff_sha256')} for p in plan[len(applied) + 1:]]))
+                base=base, stamp=stamp, applied=applied, failed=dict(record, problem=problem),
+                remaining=[{k: p[k] for k in ('node_id', 'check', 'diff_sha256')} for p in plan[index + 1:]]))
         _git(path, 'commit', '-q', '--allow-empty', '-m', f'factory merge: {item["node_id"]} {item["output"]} '
              f'{item["diff_sha256"][:12]}')
         applied.append(record)
+    node = next(n for n in nodes if n['node_id'] == node_id)
+    if len(node.get('depends_on') or []) > 1 or unmerged:
+        from .scheduler import host_record
+        commit = _git(path, 'rev-parse', 'HEAD').stdout.strip()
+        _git(checkout, 'update-ref', f'refs/factory/{task_id}/{node_id}', commit, check=False)
+        host_record(host, task_id, MERGE_KIND, dict(
+            node_id=node_id, outcome='merged', base=base, stamp=stamp, commit=commit, applied=applied,
+            unmerged=unmerged, resolving=resolve, path=str(path)), by='controller', module='jiuwenswarm.factory.parallel',
+            limitations='Host record: the accepted predecessor diffs combined into this commit for the node.')
     return path, None
 
 
-def merge_failures(host, task_id, node_id=None):
+# -- the task's integrated result and worktree removal ------------------------------------------------
+
+def integrate(host, task_id, checkout, base, root=None):
+    """The task's integrated result: ``base`` plus the accepted diffs of every done node in topological order, as
+    one commit (``refs/factory/<task>/integrated`` in the owned checkout) and one diff archived by digest, recorded
+    as ``node_integration``. Build and delivery take the task's change from there. None when no node has an
+    accepted diff; the same set of diffs is integrated once."""
+    from .scheduler import _host_records, host_record
+    from .taskgraph import plan_get
+    sink = '@integrated'
+    nodes = plan_get(host, task_id)['nodes']
+    graph = nodes + [dict(node_id=sink, depends_on=[n['node_id'] for n in nodes], state='proposed')]
+    plan, stamp = merge_plan(host, task_id, sink, base, nodes=graph)
+    if not plan:
+        return None
+    for obs_id, values, _ in _host_records(host, task_id, INTEGRATION_KIND):
+        if values.get('stamp') == stamp:
+            return dict(values, obs_id=obs_id)
+    root = Path(root) if root is not None else worktree_root(host.home)
+    path = root / task_id / f'{sink}-{stamp}'
+    if not (path / '.git').exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _git(checkout, 'worktree', 'add', '--detach', str(path), base)
+        _register(host.home, path, task_id, None)
+    _git(path, 'reset', '-q', '--hard', base)
+    applied, failed = [], None
+    for item in plan:
+        record = {k: item[k] for k in ('node_id', 'check', 'output', 'diff_sha256')}
+        ok = item['data'] is not None and hashlib.sha256(item['data']).hexdigest() == item['diff_sha256'] and \
+            not subprocess.run(['git', '-C', str(path), 'apply', '--index', '--binary', '-'], input=item['data'],
+                               capture_output=True).returncode
+        if not ok:
+            failed = record
+            break
+        _git(path, 'commit', '-q', '--allow-empty', '-m', f'factory integrate: {item["node_id"]} {item["output"]}')
+        applied.append(record)
+    values = dict(base=base, stamp=stamp, applied=applied, failed=failed)
+    if failed is None:
+        commit = _git(path, 'rev-parse', 'HEAD').stdout.strip()
+        data = subprocess.run(['git', '-C', str(path), 'diff', '--binary', '--full-index', base, commit],
+                              capture_output=True, check=True).stdout
+        digest = hashlib.sha256(data).hexdigest()
+        artifact = host.put_artifact(task_id, f'integrated-{digest[:16]}', data, 'text/x-diff', None)
+        _git(checkout, 'update-ref', f'refs/factory/{task_id}/integrated', commit, check=False)
+        values.update(commit=commit, ref=f'refs/factory/{task_id}/integrated', diff_sha256=digest,
+                      artifact_id=artifact['artifact_id'])
+    _git(checkout, 'worktree', 'remove', '--force', str(path), check=False)
+    return host_record(host, task_id, INTEGRATION_KIND, values, by='controller', module='jiuwenswarm.factory.parallel',
+                       limitations='Host record: the done nodes\' accepted diffs combined on the source base.')
+
+
+def integration(host, task_id):
+    """The latest integrated result of the task (see integrate) with a commit, or None."""
     from .scheduler import _host_records
-    return [dict(values, obs_id=obs_id) for obs_id, values, _ in _host_records(host, task_id, MERGE_KIND)
-            if node_id is None or values.get('node_id') == node_id]
+    found = [dict(v, obs_id=o) for o, v, _ in _host_records(getattr(host, '_store', host), task_id, INTEGRATION_KIND)
+             if v.get('commit')]
+    return found[-1] if found else None
+
+
+def remove_node_worktrees(store, task_id, node_ids=None, *, all_idle=False):
+    """Remove the per-node worktrees of ``task_id`` (only those of ``node_ids`` when given) whose node is done,
+    cancelled or superseded; with ``all_idle`` (a finished task) also those of other nodes. Never the worktree of a
+    running node or of one with a queued or running job. A done node's accepted diff that is only readable from its
+    worktree is archived by digest first. ``git worktree remove --force`` then ``git worktree prune``; a worktree
+    already gone is fine. Returns the removed paths."""
+    import shutil
+    from .taskgraph import plan_get
+    host = getattr(store, '_store', store)
+    folder = worktree_root(host.home) / task_id
+    if not folder.is_dir():
+        return []
+    source = host.get_task(task_id).get('source') or {}
+    owned = host.home / 'agent-workspace' / source['subpath'] if source.get('subpath') else None
+    nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
+    removed = []
+    for path in sorted(folder.iterdir()):
+        if not path.is_dir() or path.name.endswith('.unmerged'):
+            continue
+        key = path.name.removesuffix('-resolve').rsplit('-', 1)[0]
+        node = nodes.get(key)
+        if node_ids is not None and key not in node_ids:
+            continue
+        if node is not None:
+            if node['state'] == 'running' or node_attempts_active(host, task_id, key, {'queued', 'running'}):
+                continue
+            if node['state'] not in {'done', 'cancelled', 'superseded'} and not all_idle:
+                continue
+            if node['state'] == 'done':
+                _archive(host, task_id, node)
+        elif not all_idle and not key.startswith('@'):
+            continue  # not a node of the plan now: left for a finished task (all_idle) or the cleanup tool
+        repo = owned if owned is not None and owned.exists() else path
+        _git(repo, 'worktree', 'remove', '--force', str(path), check=False)
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+        shutil.rmtree(Path(str(path) + '.unmerged'), ignore_errors=True)
+        removed.append(str(path))
+    if owned is not None and owned.exists():
+        _git(owned, 'worktree', 'prune', check=False)
+    return removed
+
+
+def _archive(host, task_id, node):
+    """Archive by digest the accepted diffs of a done node that are only readable from its checkout."""
+    from .scheduler import host_record
+    from .node_check import checks_for
+    archived = _archived(host, task_id, node['node_id'])
+    sources = {c['obs_id']: c.get('source_artifacts') or [] for c in checks_for(host, task_id, node['node_id'])}
+    for obs_id, output, digest, data in accepted_diffs(host, task_id, node):
+        if data is None or (obs_id, digest) in archived or hashlib.sha256(data).hexdigest() != digest:
+            continue
+        if any((host._db.execute('SELECT sha256 FROM artifacts WHERE task_id=? AND artifact_id=?', (task_id, a))
+                .fetchone() or [None])[0] == digest for a in sources.get(obs_id, [])):
+            continue
+        artifact = host.put_artifact(task_id, f'nodediff-{node["node_id"]}-{digest[:16]}', data, 'text/x-diff', None)
+        host_record(host, task_id, ARCHIVE_KIND, dict(node_id=node['node_id'], check=obs_id, output=output,
+                                                      diff_sha256=digest, artifact_id=artifact['artifact_id']),
+                    by='controller', module='jiuwenswarm.factory.parallel',
+                    limitations='Host record: an accepted working diff archived before its worktree was removed.')
