@@ -21,7 +21,7 @@ export function FactoryAudience() {
     window.addEventListener('hashchange', sync);
     return () => window.removeEventListener('hashchange', sync);
   }, []);
-  const activeNav = entry?.view ?? 'factoryRuns';
+  const activeNav = 'softwareFactory';
   return (
     <AppShell
       sidebar={{
@@ -29,10 +29,10 @@ export function FactoryAudience() {
         showNewSession: false,
         hideUnavailableNavItems: staticBuild,
         hiddenNavItems: ['personalContext'],
-        availableNavItems: ['factoryRuns', 'capabilityCapsules'],
+        availableNavItems: ['softwareFactory'],
         onNavigate(nav) {
-          if (nav === 'factoryRuns' || nav === 'capabilityCapsules') {
-            window.location.hash = nav === 'factoryRuns' ? runHref() : capsuleHref();
+          if (nav === 'softwareFactory') {
+            window.location.hash = entry?.view === 'capabilityCapsules' ? runHref() : capsuleHref();
           }
         },
       }}
@@ -49,7 +49,7 @@ export function FactoryAudience() {
           </div>
         ) : (
           <div className="app-section min-h-0" data-testid="app-factory-runs">
-            <FactoryRunsPage entry={entry} engineViewer />
+            <FactoryRunsPage entry={entry?.view === 'factoryRuns' ? entry : undefined} engineViewer />
           </div>
         )}
       </main>

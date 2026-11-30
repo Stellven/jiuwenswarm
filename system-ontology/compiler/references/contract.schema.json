@@ -1,0 +1,498 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "intent.contract/2 — self-contained, planner-ready Contract IR (v5.2 design, 2026-11-26)",
+  "description": "Deterministically assembled from a pinned System Ontology, request, and an agent's compact intent.decision/1. Self-contained for downstream planner/verifier consumption (platform facts, node-type meanings, workload and metric definitions) without requiring the planner to read external ontology files or the LLM agent to copy deterministic fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "contract", "basis", "objective", "subject", "scope", "obligations", "measurement", "open"],
+  "properties": {
+    "schema": {"const": "intent.contract/2"},
+    "contract": {
+      "type": "object", "additionalProperties": false, "required": ["id", "version", "state"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+        "version": {"type": "integer", "minimum": 1},
+        "state": {"enum": ["draft", "accepted"]}
+      }
+    },
+    "basis": {
+      "type": "object", "additionalProperties": false, "required": ["request", "target", "node_types", "written_by"],
+      "properties": {
+        "request": {"type": "object", "additionalProperties": false, "required": ["sha256", "origin"], "properties": {"sha256": {"$ref": "#/$defs/sha256"}, "origin": {"type": "string"}}},
+        "target": {"type": "object", "additionalProperties": false, "required": ["spec", "sha256", "checked"], "properties": {"spec": {"type": "string"}, "sha256": {"$ref": "#/$defs/sha256"}, "checked": {"type": "string"}}},
+        "node_types": {"type": "object", "additionalProperties": false, "required": ["draft", "sha256"], "properties": {"draft": {"type": "string"}, "sha256": {"$ref": "#/$defs/sha256"}}},
+        "written_by": {
+          "type": "object", "additionalProperties": false, "required": ["agent", "assembler", "instructions", "review"],
+          "properties": {
+            "agent": {"type": "string"},
+            "assembler": {"type": "string"},
+            "instructions": {"type": "string"},
+            "review": {"type": "string"}
+          }
+        }
+      }
+    },
+    "objective": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "request", "in_target_terms"],
+      "properties": {
+        "kind": {"enum": ["characterize", "enable", "change", "improve", "deliver"]},
+        "request": {"type": "string"},
+        "in_target_terms": {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "requirements": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "aims_at": {"type": "string"},
+            "relation": {"enum": ["at_most", "at_least", "below_ref", "above_ref"]},
+            "observed_by": {"type": "string"},
+            "changes": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["part"], "properties": {"part": {"type": "string"}, "form_added": {"type": "string"}}}},
+            "optional": {"type": "boolean"},
+            "capability": {"type": "string"},
+            "items": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "rests_on": {
+          "type": "object", "additionalProperties": false, "required": ["mechanism", "on_this_target", "unknown_preconditions"],
+          "properties": {
+            "mechanism": {"type": "string"},
+            "on_this_target": {"type": "string"},
+            "unknown_preconditions": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["text", "need"],
+                "properties": {"text": {"type": "string"}, "property": {"type": "string"}, "need": {"$ref": "#/$defs/N"}}
+              }
+            }
+          }
+        },
+        "because": {"type": "array", "items": {"$ref": "#/$defs/M"}},
+        "not_also": {"type": "object", "additionalProperties": false, "required": ["kind", "because"], "properties": {"kind": {"type": "string"}, "because": {"type": "string"}}}
+      }
+    },
+    "subject": {
+      "type": "object", "additionalProperties": false, "required": ["engine", "model", "machine"],
+      "properties": {
+        "engine": {
+          "type": "object", "additionalProperties": false, "required": ["name", "repository", "revision", "description_status"],
+          "properties": {
+            "name": {"type": "string"},
+            "repository": {"type": "string"},
+            "revision": {"type": "string"},
+            "description_status": {"type": "string"}
+          }
+        },
+        "model": {
+          "type": "object", "additionalProperties": false, "required": ["name", "description", "checkpoint"],
+          "properties": {
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+            "checkpoint": {"type": "object", "additionalProperties": false, "required": ["value"], "properties": {"value": {"type": "string"}, "resolution": {"type": "string"}, "status": {"type": "string"}}},
+            "profile": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "layers": {"type": "integer"},
+                "hidden_dim": {"type": "integer"},
+                "vocab_size": {"type": "integer"},
+                "context_length": {"type": "integer"},
+                "checkpoint_format": {"type": "string"},
+                "attention_state_per_token": {"type": "string"},
+                "attention_window_tokens": {"type": "integer"},
+                "attention_windowed_layers": {"type": "integer"},
+                "weights": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object", "additionalProperties": false, "required": ["value", "unit", "status"],
+                    "properties": {
+                      "value": {"type": "number"},
+                      "unit": {"type": "string"},
+                      "unit_basis": {"type": "string"},
+                      "status": {"type": "string"},
+                      "encoded_bits": {"type": "number"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "machine": {
+          "type": "object", "additionalProperties": false, "required": ["name", "hardware", "environment", "platform"],
+          "properties": {
+            "name": {"type": "string"},
+            "hardware": {"type": "string"},
+            "environment": {"type": "string"},
+            "platform": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "arch": {"type": "string"},
+                "cpu_count": {"type": "integer", "minimum": 1},
+                "gpu": {"type": "string"},
+                "cuda": {"type": "string"},
+                "gpu_driver": {"type": "string"},
+                "os": {"type": "string"},
+                "unified_memory": {"type": "boolean"},
+                "allocatable_pools": {
+                  "type": "array", "minItems": 1,
+                  "items": {
+                    "type": "object", "additionalProperties": false, "required": ["pool", "value", "unit", "status"],
+                    "properties": {
+                      "pool": {"type": "string"},
+                      "kind": {"type": "string"},
+                      "value": {"type": "number"},
+                      "unit": {"type": "string"},
+                      "unit_basis": {"type": "string"},
+                      "status": {"type": "string"}
+                    }
+                  }
+                },
+                "bandwidth": {
+                  "type": "object",
+                  "additionalProperties": {"type": "string"}
+                },
+                "storage": {
+                  "type": "object",
+                  "additionalProperties": {"type": "string"}
+                }
+              }
+            }
+          }
+        },
+        "target_boundary": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "form": {"type": "object", "additionalProperties": false, "properties": {"value": {"type": "string"}, "status": {"type": "string"}, "resolution": {"type": "string"}}},
+            "packaging": {"type": "object", "additionalProperties": false, "properties": {"value": {"type": "string"}, "status": {"type": "string"}, "resolution": {"type": "string"}}},
+            "interface": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "input": {"type": "string"},
+                "output": {"type": "string"},
+                "streaming": {}
+              }
+            }
+          }
+        },
+        "misfit": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "what", "does_not_fit"],
+            "properties": {
+              "id": {"$ref": "#/$defs/M"},
+              "what": {"type": "object", "additionalProperties": false, "required": ["data", "size"], "properties": {"data": {"type": "string"}, "size": {"$ref": "#/$defs/amount"}, "selected": {"type": "object", "additionalProperties": false, "properties": {"pick": {"type": "integer"}, "out_of": {"type": "integer"}, "per": {"type": "string"}}}}},
+              "does_not_fit": {"type": "object", "additionalProperties": false, "required": ["pool", "allocatable"], "properties": {"pool": {"type": "string"}, "kind": {"type": "string"}, "used_directly_by": {"type": "array", "items": {"type": "string"}}, "allocatable": {"$ref": "#/$defs/amount"}}}
+            }
+          }
+        }
+      }
+    },
+    "scope": {
+      "type": "object", "additionalProperties": false, "required": ["means", "parts"],
+      "properties": {
+        "means": {"enum": ["none", "named", "open"]},
+        "changed_parts": {"const": "open"},
+        "means_bounded_by": {"$ref": "#/$defs/U"},
+        "acted_through_status": {"type": "string"},
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["node_type", "role", "meaning"],
+            "properties": {
+              "node_type": {"type": "string"},
+              "role": {"enum": ["changed", "relied_on", "acted_through"]},
+              "meaning": {"type": "string", "minLength": 8},
+              "why": {"type": "string"},
+              "in_engine": {"type": "array", "items": {"type": "string"}},
+              "change": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "form_added": {"type": "string"},
+                  "takes": {"type": "string"},
+                  "takes_from_need": {"$ref": "#/$defs/N"},
+                  "gives": {"type": "string"},
+                  "owns_state": {"type": "string"}
+                }
+              },
+              "stays": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "forms": {"type": "array", "items": {"type": "string"}},
+                  "choices": {"type": "array", "items": {"type": "string"}},
+                  "because_quote": {"type": "string"}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["field", "raw_value", "proposal", "rationale"],
+        "properties": {
+          "field": {"type": "string"},
+          "raw_value": {},
+          "proposal": {"type": "string"},
+          "rationale": {"type": "string"},
+          "ask_owner": {"type": "string"}
+        }
+      }
+    },
+    "obligations": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/obligation"}},
+    "measurement": {
+      "type": "object", "additionalProperties": false, "required": ["workload", "arms", "observed", "reference_evidence"],
+      "properties": {
+        "workload": {
+          "type": "object", "additionalProperties": false, "required": ["from", "status", "definition"],
+          "properties": {
+            "from": {"type": "string"},
+            "status": {"type": "string"},
+            "definition": {"type": "string", "minLength": 4}
+          }
+        },
+        "arms": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "is", "settings"],
+            "properties": {
+              "id": {
+                "anyOf": [
+                  {"enum": ["reference", "changed", "off", "on", "delivered"]},
+                  {"type": "string", "pattern": "^on-[a-z0-9-]+$"}
+                ]
+              },
+              "is": {"type": "string"},
+              "settings": {"type": "string"}
+            }
+          }
+        },
+        "held_equal": {"type": "array", "items": {"type": "string"}},
+        "recorded_settings": {"type": "array", "items": {"type": "string"}},
+        "observed": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["quantity", "kind", "polarity"],
+            "properties": {
+              "quantity": {"type": "string"},
+              "kind": {"type": "string"},
+              "status": {"type": "string"},
+              "polarity": {"enum": ["lower_is_better", "higher_is_better"]},
+              "definition": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "pool": {"type": "string"},
+                  "unit": {"type": "string"},
+                  "unit_basis": {"type": "string"},
+                  "reported_unit": {"type": "string"},
+                  "accounting_boundary": {"type": "string"},
+                  "timing_start": {"type": "string"},
+                  "timing_end": {"type": "string"},
+                  "includes_first_token": {"type": "boolean"},
+                  "baseline": {"type": "string"},
+                  "taskset": {"type": "string"},
+                  "comparison": {"type": "string"},
+                  "workload": {"type": "string"}
+                }
+              },
+              "state": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "value": {},
+                  "unit": {"type": "string"},
+                  "candidates": {"type": "array", "items": {"type": "string"}},
+                  "undecided": {"$ref": "#/$defs/U"}
+                }
+              }
+            }
+          }
+        },
+        "not_observed": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["requirement", "because"],
+            "properties": {"requirement": {"type": "string"}, "because": {"type": "string"}}
+          }
+        },
+        "reference_evidence": {
+          "anyOf": [
+            {"type": "string"},
+            {"type": "array", "minItems": 1, "items": {"type": "string"}}
+          ]
+        }
+      }
+    },
+    "execution_constraints": {
+      "type": "object", "additionalProperties": false,
+      "description": "Factory operational constraints passed through verbatim from the request JSON (permissions, run budgets, execution boundaries), kept strictly separate from engine obligations.",
+      "properties": {
+        "allowed_effects": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "budget": {
+          "type": "object",
+          "additionalProperties": {"type": ["integer", "number", "string"]}
+        },
+        "operational_notes": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+      }
+    },
+    "open": {
+      "type": "object", "additionalProperties": false, "required": ["undecided", "needs"],
+      "properties": {
+        "undecided": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "in", "about", "says", "owner"],
+            "properties": {
+              "id": {"$ref": "#/$defs/U"},
+              "in": {"enum": ["the target", "the request", "the contract"]},
+              "about": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+              "says": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+              "question": {"type": "string"},
+              "owner": {"type": "string"}
+            }
+          }
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "need", "says", "met", "settled_by"],
+            "properties": {
+              "id": {"$ref": "#/$defs/N"},
+              "need": {"enum": ["evidence", "description", "input", "instrument"]},
+              "says": {"type": "string"},
+              "met": {"enum": [true, false, "unknown"]},
+              "comparable_evidence_for": {"type": "array", "items": {"type": "string"}},
+              "screened_summary": {"type": "string"},
+              "precondition_of": {"type": "string"},
+              "for_requirement": {"type": "string"},
+              "produced_by_node_type": {"type": "string"},
+              "owner": {"type": "string"},
+              "settled_by": {"type": "string"}
+            }
+          }
+        },
+        "target_defects": {
+          "type": "array",
+          "description": "Defects noticed in the pinned target; reported for the target's owner without mutating the target layer.",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["about", "quote", "says", "owner"],
+            "properties": {
+              "about": {"type": "string"},
+              "quote": {"type": "string"},
+              "says": {"type": "string"},
+              "owner": {"type": "string"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "U": {"type": "string", "pattern": "^U-[a-z0-9-]+$"},
+    "N": {"type": "string", "pattern": "^N-[a-z0-9-]+$"},
+    "M": {"type": "string", "pattern": "^M[0-9]+$"},
+    "O": {"type": "string", "pattern": "^O[0-9]+$"},
+    "dep": {"type": "string", "pattern": "^(N-[a-z0-9-]+|O[0-9]+)$"},
+    "amount": {
+      "type": "object", "additionalProperties": false, "required": ["value", "unit", "status"],
+      "properties": {"value": {"type": "number"}, "unit": {"type": "string"}, "unit_basis": {"type": "string"}, "status": {"type": "string"}, "at_bits_per_weight": {"type": "number"}}
+    },
+    "verdict": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["rule", "instrument"],
+          "properties": {"rule": {"type": "string", "minLength": 8}, "instrument": {"type": "string", "minLength": 4}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["withheld", "until_then", "rule_once_decided"],
+          "properties": {
+            "withheld": {"anyOf": [{"$ref": "#/$defs/U"}, {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/U"}}]},
+            "until_then": {"enum": ["report", "not judged"]},
+            "rule_once_decided": {"type": "string", "minLength": 8},
+            "instrument": {"type": "string", "minLength": 4}
+          },
+          "if": {"properties": {"until_then": {"const": "report"}}},
+          "then": {"required": ["instrument"]}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["opinion", "reviewer"],
+          "properties": {
+            "opinion": {"type": "string", "minLength": 8},
+            "reviewer": {"type": "string", "minLength": 3},
+            "who_could_automate": {"type": "string"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["none", "who_could"],
+          "properties": {
+            "none": {"type": "string", "minLength": 8},
+            "who_could": {"type": "string", "minLength": 3},
+            "instrument": {"type": "string", "minLength": 4}
+          }
+        }
+      ]
+    },
+    "obligation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "form", "statement", "from", "judged_by", "verdict"],
+      "properties": {
+        "id": {"$ref": "#/$defs/O"},
+        "form": {"enum": ["provide", "bound", "invariant", "report"]},
+        "statement": {"type": "string", "minLength": 8},
+        "from": {
+          "type": "object", "additionalProperties": false, "required": ["origin"],
+          "properties": {
+            "origin": {"enum": ["request", "kind", "node_type_rule", "target_requirement", "output_level", "agent"]},
+            "item": {"type": "string"},
+            "quote": {"type": "string"},
+            "field": {"type": "string"},
+            "part": {"type": "string"},
+            "requirement": {"type": "string"},
+            "as": {"enum": ["aim", "guard", "report"]},
+            "because": {"type": "string"}
+          }
+        },
+        "deliverable": {
+          "type": "object", "additionalProperties": false, "required": ["kind"],
+          "properties": {
+            "kind": {"enum": ["source_change", "build", "evidence", "description", "report", "container", "prepared_model_files"]},
+            "named": {"type": "string"},
+            "proposal": {"type": "boolean"},
+            "part_of": {"$ref": "#/$defs/O"},
+            "verifies": {"type": "array", "items": {"type": "string"}},
+            "per_arm": {"type": "boolean"},
+            "also": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "bound": {
+          "type": "object", "additionalProperties": false, "required": ["relation", "basis"],
+          "properties": {
+            "relation": {"enum": ["at_most", "at_least", "no_worse_than_ref", "below_ref", "above_ref", "holds"]},
+            "basis": {"enum": ["absolute", "relative_to_ref"]},
+            "quantity": {"type": "string"},
+            "against": {"type": "string"}
+          }
+        },
+        "observe": {"type": "string", "minLength": 3},
+        "arms": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "level": {"enum": ["bit_exact", "distribution_exact", "numeric", "approximate", "within_ref_spread"]},
+        "levels": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "status": {"type": "string"},
+            "can_reach": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
+            "through": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "judged_by": {"enum": ["inspection", "comparison", "measurement", "review"]},
+        "verdict": {"$ref": "#/$defs/verdict"},
+        "depends_on": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/dep"}}
+      },
+      "allOf": [
+        {"if": {"properties": {"form": {"const": "provide"}}}, "then": {"required": ["deliverable"]}},
+        {"if": {"properties": {"form": {"const": "bound"}}}, "then": {"required": ["observe", "bound"]}},
+        {"if": {"properties": {"form": {"enum": ["invariant", "report"]}}}, "then": {"required": ["observe"]}},
+        {"if": {"properties": {"form": {"const": "report"}}}, "then": {"properties": {"verdict": {"anyOf": [{"required": ["none"]}, {"required": ["opinion"]}]}}}},
+        {"if": {"properties": {"form": {"enum": ["bound", "invariant"]}}}, "then": {"properties": {"verdict": {"not": {"required": ["none"]}}}}}
+      ]
+    }
+  }
+}

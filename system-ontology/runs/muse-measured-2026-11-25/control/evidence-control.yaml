@@ -1,0 +1,163 @@
+# Measured evidence written by spark_kit/measure.py. The content is JSON, which is also valid YAML.
+{
+  "kind": "evidence",
+  "id": "evidence/control-9048bad8-20261125",
+  "verifies": [],
+  "engine_build_digest": "llama.cpp at 9048bad8d6e3a0f9f1726e238e451181c7e02613 (version: 1.0.0-dev (build 1, commit 9048bad)) + Muse-Spark-Open-816B-A42B UD-IQ2_XXS (six files in ~/ifbench, read only); extra arguments: ",
+  "quality": "median_of_n",
+  "workload": "4 prompts, 1 runs each, max_tokens=128, temperature=0, one request at a time in order; 2 warm-up requests not counted; added to the request body: {\"cache_prompt\": false, \"seed\": 1234}",
+  "measured_under": {
+    "hardware": "hw/dgx-spark",
+    "environment": "env/dgx-spark-measured-20261119",
+    "endpoint": "http://127.0.0.1:8189/v1",
+    "model_name": "muse-own",
+    "time": "2026-11-25T11:18:13-05:00",
+    "definitions": {
+      "ttft": "starts before the client sends the request; ends when the client receives the first non-empty content delta",
+      "decode_rate": "(completed tokens - 1) / (time of the last delta - time of the first delta); the first token is not counted",
+      "peak_memory": "whole machine: the largest drop in the system's MemAvailable during the measurement; not the engine process's own use",
+      "token_count_from": [
+        "usage"
+      ]
+    }
+  },
+  "baseline": "none; this is itself the baseline measurement of an off-the-shelf runtime",
+  "results": {
+    "ttft_s_median": 319.0456,
+    "decode_tok_per_s_median": 1.1499,
+    "prompt_tokens_median": 2328.0,
+    "engine_prompt_tok_per_s_median": 7.4764,
+    "engine_prompt_ms_median": 312102.784,
+    "engine_decode_tok_per_s_median": 1.0921,
+    "system_memory_drop_gb": 1.36,
+    "samples": [
+      {
+        "ttft_s": 239.5873092970578,
+        "decode_tok_per_s": 1.100778440957572,
+        "completion_tokens": 128,
+        "token_count_from": "usage",
+        "total_s": 354.9602083970094,
+        "prompt_tokens": 2042,
+        "engine_timings": {
+          "cache_n": 0,
+          "prompt_n": 2042,
+          "prompt_ms": 234213.632,
+          "prompt_per_token_ms": 114.69815475024487,
+          "prompt_per_second": 8.718536075645673,
+          "predicted_n": 128,
+          "predicted_ms": 119381.817,
+          "predicted_per_token_ms": 940.0143070866142,
+          "predicted_per_second": 1.0638135956667507
+        },
+        "prompt": 0,
+        "run": 0
+      },
+      {
+        "ttft_s": 354.6382988659898,
+        "decode_tok_per_s": 1.1394654632595644,
+        "completion_tokens": 128,
+        "token_count_from": "usage",
+        "total_s": 466.0940683429362,
+        "prompt_tokens": 2398,
+        "engine_timings": {
+          "cache_n": 0,
+          "prompt_n": 2398,
+          "prompt_ms": 348812.775,
+          "prompt_per_token_ms": 145.45987281067556,
+          "prompt_per_second": 6.874748208404924,
+          "predicted_n": 128,
+          "predicted_ms": 116307.138,
+          "predicted_per_token_ms": 915.8042362204725,
+          "predicted_per_second": 1.0919364209615405
+        },
+        "prompt": 1,
+        "run": 0
+      },
+      {
+        "ttft_s": 306.5492467220174,
+        "decode_tok_per_s": 1.188718012775856,
+        "completion_tokens": 128,
+        "token_count_from": "usage",
+        "total_s": 413.3870321640279,
+        "prompt_tokens": 2385,
+        "engine_timings": {
+          "cache_n": 0,
+          "prompt_n": 2385,
+          "prompt_ms": 300402.973,
+          "prompt_per_token_ms": 125.9551249475891,
+          "prompt_per_second": 7.9393355404641754,
+          "predicted_n": 128,
+          "predicted_ms": 112101.212,
+          "predicted_per_token_ms": 882.6867086614174,
+          "predicted_per_second": 1.1329047896466988
+        },
+        "prompt": 2,
+        "run": 0
+      },
+      {
+        "ttft_s": 331.54193429194856,
+        "decode_tok_per_s": 1.1602899879468338,
+        "completion_tokens": 128,
+        "token_count_from": "usage",
+        "total_s": 440.99733020097483,
+        "prompt_tokens": 2271,
+        "engine_timings": {
+          "cache_n": 0,
+          "prompt_n": 2271,
+          "prompt_ms": 323802.595,
+          "prompt_per_token_ms": 142.58150374284455,
+          "prompt_per_second": 7.0135324270640895,
+          "predicted_n": 128,
+          "predicted_ms": 116275.208,
+          "predicted_per_token_ms": 915.5528188976377,
+          "predicted_per_second": 1.0922362744773588
+        },
+        "prompt": 3,
+        "run": 0
+      }
+    ],
+    "warmups": [
+      {
+        "ttft_s": 206.79605322598945,
+        "decode_tok_per_s": 1.1839214371406728,
+        "completion_tokens": 128,
+        "token_count_from": "usage",
+        "total_s": 314.0666845499072,
+        "prompt_tokens": 1842,
+        "engine_timings": {
+          "cache_n": 0,
+          "prompt_n": 1842,
+          "prompt_ms": 201583.431,
+          "prompt_per_token_ms": 109.43725895765473,
+          "prompt_per_second": 9.137655762987782,
+          "predicted_n": 128,
+          "predicted_ms": 112006.04,
+          "predicted_per_token_ms": 881.9373228346457,
+          "predicted_per_second": 1.1338674235782285
+        }
+      },
+      {
+        "ttft_s": 347.6279788829852,
+        "decode_tok_per_s": 1.053452397832254,
+        "completion_tokens": 128,
+        "token_count_from": "usage",
+        "total_s": 468.18397197895683,
+        "prompt_tokens": 2318,
+        "engine_timings": {
+          "cache_n": 0,
+          "prompt_n": 2318,
+          "prompt_ms": 342788.715,
+          "prompt_per_token_ms": 147.88124029335634,
+          "prompt_per_second": 6.7621829382568786,
+          "predicted_n": 128,
+          "predicted_ms": 124779.161,
+          "predicted_per_token_ms": 982.5130787401574,
+          "predicted_per_second": 1.017798156216165
+        }
+      }
+    ],
+    "errors": [],
+    "requests_ok": 4,
+    "requests_failed": 0
+  }
+}

@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import {
+  capsuleHref,
+  factoryHref,
+  plannerHref,
+  readFactoryEntry,
+  runHref,
+} from '../src/features/factoryRuns/cc/navigation.ts';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const en = JSON.parse(readFileSync(path.join(ROOT, 'src', 'i18n', 'locales', 'en.json'), 'utf8'));
+const zh = JSON.parse(readFileSync(path.join(ROOT, 'src', 'i18n', 'locales', 'zh.json'), 'utf8'));
+
+function flatten(obj, prefix = '', out = new Set()) {
+  for (const [k, v] of Object.entries(obj)) {
+    const key = prefix ? `${prefix}.${k}` : k;
+    out.add(key);
+    if (v && typeof v === 'object' && !Array.isArray(v)) flatten(v, key, out);
+  }
+  return out;
+}
+
+test('Software Factory and factoryPlanner translation keys match symmetrically between en and zh', () => {
+  assert.equal(en.nav.softwareFactory, 'Software Factory');
+  assert.equal(zh.nav.softwareFactory, '软件工厂');
+
+  const enPlannerKeys = [...flatten(en.factoryPlanner, 'factoryPlanner')].sort();
+  const zhPlannerKeys = [...flatten(zh.factoryPlanner, 'factoryPlanner')].sort();
+  assert.deepEqual(zhPlannerKeys, enPlannerKeys);
+
+  const enSfKeys = [...flatten(en.softwareFactory, 'softwareFactory')].sort();
+  const zhSfKeys = [...flatten(zh.softwareFactory, 'softwareFactory')].sort();
+  assert.deepEqual(zhSfKeys, enSfKeys);
+});
+
+test('SessionSidebar exposes a single unified Software Factory entry with no Workflow icon or fragmented factory items', () => {
+  const sidebar = readFileSync(path.join(ROOT, 'src', 'components', 'SessionSidebar', 'index.tsx'), 'utf8');
+  const mainNavBlock = sidebar.slice(sidebar.indexOf('const mainNavItems'), sidebar.indexOf('export function SessionSidebar'));
+  assert.match(mainNavBlock, /key:\s*'softwareFactory',\s*labelKey:\s*'nav\.softwareFactory'/);
+  assert.doesNotMatch(sidebar, /\bWorkflow\b/);
+  assert.doesNotMatch(mainNavBlock, /key:\s*'(factoryRuns|capabilityCapsules|planner)'/);
+});
+
+test('Unified Software Factory navigation round-trips Stage 1, Stage 2, Stage 3, CC Library, and Run Inspector hashes', () => {
+  assert.deepEqual(readFactoryEntry(factoryHref()), { view: 'softwareFactory', stage: 'intent' });
+  assert.deepEqual(readFactoryEntry(factoryHref('intent', 'intent-20261130-abc')), {
+    view: 'softwareFactory',
+    stage: 'intent',
+    intentId: 'intent-20261130-abc',
+  });
+  assert.deepEqual(readFactoryEntry(plannerHref('plan-20261130-xyz')), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    planId: 'plan-20261130-xyz',
+  });
+  assert.deepEqual(readFactoryEntry(plannerHref('plan-20261130-xyz', 'ablation')), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    planId: 'plan-20261130-xyz',
+    tab: 'ablation',
+  });
+  assert.deepEqual(readFactoryEntry('#planner/legacy-plan-01'), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    planId: 'legacy-plan-01',
+  });
+  assert.deepEqual(readFactoryEntry(factoryHref('scheduler', '8a1b2c3d4e5f')), {
+    view: 'softwareFactory',
+    stage: 'scheduler',
+    runId: '8a1b2c3d4e5f',
+  });
+  assert.deepEqual(readFactoryEntry(capsuleHref('expert_weight_cache')), {
+    view: 'capabilityCapsules',
+    capsule: 'expert_weight_cache',
+  });
+  assert.deepEqual(readFactoryEntry(runHref('run-123')), {
+    view: 'factoryRuns',
+    run: 'run-123',
+    file: undefined,
+  });
+});
+
+test('AblationTab and locale copy never expose B0 or T1 codenames', () => {
+  const ablationTsx = readFileSync(
+    path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'AblationTab.tsx'),
+    'utf8',
+  );
+  for (const src of [ablationTsx, JSON.stringify(en.factoryPlanner.ablationTab), JSON.stringify(zh.factoryPlanner.ablationTab)]) {
+    assert.doesNotMatch(src, /\b(B0|T1)\b/);
+  }
+});
+
+test('WorkflowLibraryTab is removed and SoftwareFactoryPage wires Intent -> Planner -> Scheduler with zero workflow templates', () => {
+  const wfPath = path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'WorkflowLibraryTab.tsx');
+  assert.equal(existsSync(wfPath), false);
+  const plannerPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'PlannerPage.tsx'), 'utf8');
+  const plannerApi = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'plannerApi.ts'), 'utf8');
+  const sfPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'SoftwareFactoryPage.tsx'), 'utf8');
+  assert.doesNotMatch(plannerPage, /WorkflowLibraryTab|custom_workflow|slot_bindings|factory\.task-input\/1|MUSE_SPARK_816B_PRESET/);
+  assert.doesNotMatch(plannerApi, /WorkflowChoice|distillWorkflow|workflowDetail|startCustom\b/);
+  assert.match(plannerPage, /factoryPlanner\.decisions\.steps/);
+  assert.match(plannerPage, /startCustomYaml/);
+  assert.match(plannerPage, /factory-planner-send-to-scheduler/);
+  assert.match(plannerApi, /export type PlanStep/);
+  assert.match(plannerApi, /startFromIntent/);
+  assert.match(sfPage, /IntentCompilerStage/);
+  assert.match(sfPage, /SchedulerStage/);
+  assert.equal('workflows' in en.factoryPlanner.tabs, false);
+  assert.equal('workflowTab' in en.factoryPlanner, false);
+});
+
+test('AblationTab and locales render 3-way Old M1 vs M2 Static vs TLC-Verified comparison', () => {
+  const ablationTsx = readFileSync(
+    path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'AblationTab.tsx'),
+    'utf8',
+  );
+  assert.match(en.factoryPlanner.ablationTab.title, /Old M1.*M2 Static.*TLC-Verified Planner/);
+  assert.match(zh.factoryPlanner.ablationTab.title, /Old M1.*M2 Static.*TLC-Verified Planner/);
+  assert.match(ablationTsx, /m1_legacy/);
+  assert.match(ablationTsx, /m1_limitations/);
+  assert.match(ablationTsx, /ablationReportUrl/);
+  assert.match(en.factoryPlanner.handoff.title, /Sole Verified Output Ready: graph\.json/);
+  assert.match(zh.factoryPlanner.handoff.title, /唯一可信输出已就绪：graph\.json/);
+  assert.equal(en.factoryPlanner.downloadGraphJson, 'Download graph.json');
+  assert.equal(zh.factoryPlanner.downloadGraphJson, '下载 graph.json');
+});

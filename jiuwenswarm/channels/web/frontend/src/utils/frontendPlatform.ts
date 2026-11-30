@@ -11,6 +11,7 @@ export type SidebarNavKey =
   | 'settings'
   | 'updatepanel'
   | 'experiments'
+  | 'softwareFactory'
   | 'factoryRuns'
   | 'capabilityCapsules';
 

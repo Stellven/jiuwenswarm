@@ -1,0 +1,172 @@
+schema: intent.contract/2
+contract:
+  id: star-deepseek-v2
+  version: 1
+  state: draft
+basis:
+  request:
+    origin: DeepSeek V4.1 Flash TTFT composition task on DGX Spark over stock llama.cpp 9048bad8.
+objective:
+  kind: change
+  request: >-
+    Optimize DeepSeek V4.1 Flash TTFT on DGX Spark over stock llama.cpp 9048bad
+    by selecting and integrating the compatible performance and observability
+    capsules (runtime event recorder, weight placement planner, expert weight
+    cache, expert demand predictor, batch layout mapper) into a single combined
+    candidate build, with every gate off by default and byte-identical output
+    when unset.
+  in_target_terms:
+    changes:
+    - part: telemetry
+      form_added: runtime event recorder
+    - part: placement
+      form_added: weight placement planner
+    - part: residency-policy
+      form_added: expert weight cache
+    - part: expert-fetch
+      form_added: expert demand predictor
+    - part: batch-layout
+      form_added: batch layout mapper
+    optional: true
+subject:
+  engine:
+    name: llama.cpp
+    repository: https://github.com/ggml-org/llama.cpp
+    revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  model:
+    name: DeepSeek V4.1 Flash, IQ2_XXS six-shard GGUF conversion
+    checkpoint:
+      value: DeepSeek-V4.1-Flash-IQ2_XXS
+      resolution: required
+    profile:
+      checkpoint_format: gguf
+  machine:
+    name: DGX Spark
+    hardware: hw/dgx-spark
+    platform:
+      arch: arm64
+      gpu: NVIDIA GB10 (Blackwell)
+      cuda: '13.0'
+      sm: '121'
+      unified_memory: true
+      allocatable_pools:
+      - pool: mem0
+        kind: unified_ram
+        value: 128
+        unit: GB
+scope:
+  means: named
+  parts:
+  - node_type: telemetry
+    role: changed
+    why: Adds runtime event recorder behind an off-by-default switch.
+  - node_type: placement
+    role: changed
+    why: Adds weight placement planner behind an off-by-default switch.
+  - node_type: residency-policy
+    role: changed
+    why: Adds expert weight cache behind an off-by-default switch.
+  - node_type: expert-fetch
+    role: changed
+    why: Adds expert demand predictor behind an off-by-default switch.
+  - node_type: batch-layout
+    role: changed
+    why: Adds batch layout mapper behind an off-by-default switch.
+obligations:
+- id: O1
+  form: provide
+  statement: Inspect llama.cpp at the pinned revision and record source anchors for all five target parts.
+  from: {origin: agent}
+  deliverable: {kind: description}
+  judged_by: inspection
+- id: O2
+  form: provide
+  statement: Combined source change against the pinned revision integrating all compatible performance and observability capsules behind independent off-by-default gates.
+  from: {origin: kind, item: SOURCE}
+  deliverable: {kind: source_change}
+  judged_by: inspection
+- id: O3
+  form: provide
+  statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O2.
+  from: {origin: kind, item: BUILD}
+  deliverable: {kind: build}
+  judged_by: inspection
+- id: O4
+  form: provide
+  statement: Per-arm ontology evidence verifying token count and performance metrics across reference, off, and on arms.
+  from: {origin: kind, item: EVIDENCE}
+  deliverable:
+    kind: evidence
+    per_arm: true
+    verifies: [c-ttft, c-decode, c-peak, c-load]
+  arms: [reference, 'off', 'on']
+  judged_by: inspection
+- id: gate_unset_parity
+  form: invariant
+  statement: With every capsule gate unset, greedy output matches stock llama.cpp byte for byte.
+  from: {origin: kind, item: OPT-OFF}
+  arms: ['off', reference]
+  judged_by: comparison
+- id: gate_set_activation
+  form: bound
+  statement: With each gate set, the engine prints its capsule activation marker.
+  from: {origin: kind, item: OPT-ON}
+  bound: {relation: holds, basis: absolute}
+  arms: ['on', 'off']
+  judged_by: comparison
+- id: server_token_count
+  form: bound
+  statement: Server prompt token count equals the rendered prompt token count (512 / 2048).
+  from: {origin: request}
+  bound: {relation: holds, basis: absolute}
+  arms: ['on', reference]
+  judged_by: comparison
+- id: O-ttft
+  form: report
+  statement: Client time to first token (ms, lower is better) at 512 and 2048 prompt tokens.
+  from: {origin: target_requirement, requirement: c-ttft, as: report}
+  observe: c-ttft
+  arms: [reference, 'off', 'on']
+  judged_by: measurement
+- id: O-decode
+  form: report
+  statement: Decode rate (tokens/s, higher is better).
+  from: {origin: target_requirement, requirement: c-decode, as: report}
+  observe: c-decode
+  arms: [reference, 'off', 'on']
+  judged_by: measurement
+- id: O-peak
+  form: report
+  statement: Highest sampled resident memory under the cap (bytes, lower is better).
+  from: {origin: target_requirement, requirement: c-peak, as: report}
+  observe: c-peak
+  arms: [reference, 'off', 'on']
+  judged_by: measurement
+- id: O-load
+  form: report
+  statement: Cold load time from start to ready (s, lower is better).
+  from: {origin: target_requirement, requirement: c-load, as: report}
+  observe: c-load
+  arms: [reference, 'off', 'on']
+  judged_by: measurement
+measurement:
+  arms:
+  - {id: reference, is: the engine at the pinned revision unchanged}
+  - {id: 'off', is: combined build with every capsule switch off by default}
+  - {id: 'on', is: combined build with capsule switches enabled}
+  held_equal:
+  - DeepSeek V4.1 Flash IQ2_XXS GGUF checkpoint on DGX Spark GB10
+  observed:
+    c-ttft: {quantity: client_ttft_ms, kind: report, polarity: lower_is_better, unit: ms}
+    c-decode: {quantity: decode_tokens_per_second, kind: report, polarity: higher_is_better, unit: tok/s}
+    c-peak: {quantity: sampled_peak_memory_bytes, kind: pass_fail, polarity: lower_is_better, unit: bytes}
+    c-load: {quantity: load_seconds, kind: report, polarity: lower_is_better, unit: s}
+execution_constraints:
+  allowed_effects: [workspace.read, workspace.write, process.exec]
+  budget:
+    max_turns: 300
+    wall_clock_s: 21600
+  operational_notes:
+  - Each component stays off by default behind its own switch; any one can be enabled alone.
+  - 'The factory never starts a model: the lab agent runs every engine and every measurement.'
+  - Work only in the task-owned checkout; no remotes or pushes.
