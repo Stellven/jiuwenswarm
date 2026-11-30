@@ -62,6 +62,8 @@ def _dispatch(store, task_id, capability, packet):
     inputs = packet.get('inputs', {})
     # Jobs that name a node: precondition, authority ceiling and node limits, held under a node lock.
     from .scheduler import admitted
+    from .parallel import refuse_cross_node
+    refuse_cross_node(capability, inputs, inputs.get('record') if isinstance(inputs, dict) else None)
     with admitted(store, task_id, capability, inputs):
         return _route(store, task_id, capability, packet, inputs)
 
@@ -179,13 +181,14 @@ def _route(store, task_id, capability, packet, inputs):
             store._check(task_id)
         return {'next': next_work(getattr(store, '_store', store), task_id)}
     if capability in {'evidence.plan_get', 'evidence.plan_patch'}:
-        from .taskgraph import plan_get, plan_patch
+        from .taskgraph import plan_get
         if capability == 'evidence.plan_get':
             fields(inputs, {'rev'})
             return {'plan': plan_get(store, task_id, **inputs)}
         fields(inputs, {'patch', 'expected_graph_rev', 'decision_rev'},
                {'patch', 'expected_graph_rev', 'decision_rev'})
-        return {'plan': plan_patch(store, task_id, **inputs)}
+        from .parallel import publish_patch
+        return {'plan': publish_patch(store, task_id, **inputs)}
     if capability.startswith('lifecycle.'):
         fields(inputs, {'attempt_id'}, {'attempt_id'})
         operation = capability.removeprefix('lifecycle.')
@@ -326,7 +329,8 @@ def _route(store, task_id, capability, packet, inputs):
             if record['action']['type'] == 'keep_component':
                 from .controller import validate_keep_evidence
                 validate_keep_evidence(store, task_id, record)
-        return store.advance_decision(task_id, expected_rev, record)
+        from .parallel import publish_decision
+        return publish_decision(store, task_id, expected_rev, record)
     if inputs['type'] == 'artifact':
         if 'expected_rev' in inputs:
             raise ValueError('expected_rev applies only to decisions')

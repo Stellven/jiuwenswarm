@@ -65,6 +65,15 @@ flowchart LR
    - what is left of the node's limits.
 
    A job that names a node is refused once the node's `node_limits` are used up.
+
+   **Parallel nodes.** With `constraints.parallel.max_nodes` above 1 the controller works up to that many runnable
+   nodes at once, each in its own worker session bound to its node (`FACTORY_NODE_ID`; a call for another node is
+   refused), with the scheduler finalizing and revising nodes concurrently. With `constraints.parallel.worktrees`
+   each node gets its own git worktree of the owned checkout: the source base plus every done ancestor's accepted
+   diff, applied by digest in topological order. At a join (the node that combines predecessors, typically
+   integrate or deliver) the diffs that do not combine are a `node_merge` conflict record and the join does not
+   run; its verifier checks the merged checkout otherwise. Default 1: one worker, as before. See SCHEDULER.md,
+   "Parallel execution".
 4. **Node → node check → done.** Each output is checked by `node_check.start`:
    - **A change (`diff`)** is checked by the capsule's verifier, then by an independent reviewer that never sees the agent's context.
    - **Evidence** gets its records checked; the reviewer reads them when the output asks for review.

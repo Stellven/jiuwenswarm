@@ -201,3 +201,33 @@ cite a record of the checkpoint or of its node) and a question for the human (`F
 Everything else is refused and recorded: passing a check, changing a verifier or its inputs, excusing
 an attempt, releasing or holding a node, lifting a pause, approving a model load. The node stays held and
 the run paused until an authorized operator action resolves it.
+
+**Parallel execution (`parallel.py`, `parallel_run.py`).** A task sets `constraints.parallel`:
+`{"max_nodes": n, "node_max_turns"?: m, "worktrees"?: true}`. With `max_nodes` 1 (the default) the controller runs
+its serial loop unchanged. With more:
+
+- Every runnable node in `next_work` gets its own worker session `{task}-{node}-g{gen}`, up to `max_nodes` at
+  once. A live worker turn runs in its own process (`node_worker.py`) with the node's own MCP config
+  (`agent-mcp-nodes/{task}-{node}.toml`, carrying `FACTORY_NODE_ID`) and Codex profile. Every capability call of
+  that worker is bound to the node: a submission, node check, decision patch or plan patch naming another node is
+  refused, and node-scoped work capabilities must name it.
+- Your turns run per node and concurrently with the worker turns of other nodes; the rules above (turn tokens,
+  never-weaker finals, admitted final before dispatch, the frozen dispatch binding, tries per node and per failed
+  check) are unchanged. A failed node gets its revise turn while its siblings keep working.
+- Decisions and plan patches still carry `expected_rev` / `expected_graph_rev`. A node worker's write that lost a
+  race to a sibling is rebased onto the current revisions and retried by the host, unless a later revision changed
+  that node (any graph patch naming it: an operator hold or reopen, your finalize or revise, its own earlier patch)
+  or published a terminal decision; then it is refused as stale and the worker reads the plan again.
+- Turns count against `budget.max_turns`; each node also has `node_max_turns` (default: none) and stops getting
+  turns after three consecutive turns that changed nothing on it (graph node, its attempts, records naming it).
+- A node with a queued or running job of its own waits for it; a job that names no node holds all dispatch. GPU
+  and model-load jobs go through the same jobq queue as before, which runs them one at a time.
+- An operator pause, a halt or a step checkpoint stops new dispatch (worker and scheduler turns); turns already in
+  flight finish, then the run stops. Operator revise is refused while the controller runs, as before.
+- With `worktrees`, each node works in `node-worktrees/{task}/{node}-{stamp}`: `source.pre_integration_commit` plus
+  the accepted `diff` outputs of every done ancestor, by digest, in topological order, each committed, so the
+  node's own diff is its working diff. A predecessor diff that is missing, does not match its digest or does not
+  apply is a `node_merge` record (`outcome: conflict`, the diffs applied, the one that failed and why, the ones not
+  tried); that node gets no turn while the graph revision stays the same.
+- When no node can run and the run is not finished, one task-level turn (the serial message) lets the agent publish
+  the task decision.
