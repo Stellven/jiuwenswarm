@@ -1,0 +1,12 @@
+{
+  "origin": "direct natural-language request",
+  "description": "Add optional startup preloading of top-frequency MoE experts from an offline ranking table into the GPU expert cache for Muse Spark Open NVFP4 on DGX Spark to reduce cold-start and steady-state TTFT while keeping off-mode parity and non-regression on memory, context, and quality.",
+  "target": {
+    "model": "Meta Muse Spark Open",
+    "hardware": "NVIDIA DGX Spark"
+  },
+  "source": {
+    "repository": "https://github.com/ggml-org/llama.cpp",
+    "revision": "9048bad8d6e3a0f9f1726e238e451181c7e02613"
+  }
+}

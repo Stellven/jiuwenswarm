@@ -1,0 +1,91 @@
+engine: llama.cpp
+revision: "9048bad8d6e3a0f9f1726e238e451181c7e02613"
+basis: "Pinned-revision node-type mapping for validation/engines/llama-cpp-9048bad8.yaml against frozen ontology/node-types.draft.yaml (draft 0.9, 44 node types). All 47 parts from 92192d3 persist with unchanged node-type assignments; no new runtime engine part was added between 92192d3 and 9048bad8 (src/llama-model-saver.cpp already existed at 92192d3 as an offline export API). The 3 output_effect inaccuracies noted at 92192d3 (drafter, draft-verifier, kv-cache) are corrected in llama-cpp-9048bad8.yaml."
+assignment:
+  checkpoint-converter: model-conversion
+  importance-calibrator: calibration
+  weight-quantizer: model-conversion
+  backend-registry: configuration
+  model-file-reader: model-loading
+  memory-fit-planner: memory-planning
+  weight-placer: model-loading
+  lazy-table-reader: row-source
+  moe-expert-cache: expert-cache
+  host-expert-streamer: expert-fetch
+  tensor-split-device: model-partitioning
+  remote-device-rpc: device-communication
+  compute-memory-planner: memory-planning
+  adapter-overlay: model-edit
+  tokenizer: prompt-preparation
+  chat-template-renderer: prompt-preparation
+  output-message-parser: output-interpretation
+  multimodal-encoder: modality-encoding
+  speech-output-generator: none
+  batch-splitter: step-execution
+  kv-cache: positional-state-store
+  sparse-attention-cache: positional-state-store
+  recurrent-state-store: recurrent-state-store
+  memory-composer: none
+  decode-driver: step-execution
+  graph-builder: layer-compute
+  backend-scheduler: device-backend
+  op-kernels: device-backend
+  hidden-state-bridge: none
+  sampler-chain: sampling
+  backend-sampler: sampling
+  grammar-constraint: output-constraint
+  reasoning-budget: output-constraint
+  drafter: draft-proposal
+  draft-verifier: draft-verification
+  draft-rollback: draft-verification
+  http-front: request-front
+  task-queue: engine-supervision
+  slot-scheduler: sequence-lifecycle
+  request-slot: sequence-lifecycle
+  continuous-batcher: step-scheduler
+  prompt-cache: prefix-reuse
+  state-persistence: session-persistence
+  stream-replay-buffer: request-front
+  model-router: replica-routing
+  decision-scorer: scoring
+  telemetry: telemetry
+also:
+  weight-placer:
+  - model-partitioning
+  moe-expert-cache:
+  - residency-policy
+  - expert-dispatch
+  tensor-split-device:
+  - device-communication
+  remote-device-rpc:
+  - device-backend
+  tokenizer:
+  - output-interpretation
+  chat-template-renderer:
+  - output-constraint
+  multimodal-encoder:
+  - media-preparation
+  kv-cache:
+  - state-pool
+  decode-driver:
+  - graph-capture
+  backend-scheduler:
+  - secondary-compute
+  - model-partitioning
+  op-kernels:
+  - layer-compute
+  - graph-capture
+  reasoning-budget:
+  - output-interpretation
+  task-queue:
+  - sequence-lifecycle
+  slot-scheduler:
+  - prefix-reuse
+  request-slot:
+  - output-interpretation
+  continuous-batcher:
+  - prefix-reuse
+  prompt-cache:
+  - state-tiering
+  model-router:
+  - engine-supervision

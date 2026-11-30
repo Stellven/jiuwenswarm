@@ -1,0 +1,163 @@
+# Closed vocabularies and checking tables for intent.contract/2 (v5.2, 2026-11-26).
+# Shared reference for the agent, assembler, and independent checker.
+# Nothing here names a specific request, model, machine, engine, or node type.
+format: intent.checks/2
+
+kinds:
+  characterize:
+    asks: measure or find out something about the unchanged engine
+    engine_changed: false
+    means: none
+    arms: [reference]
+    owes:
+      - {item: CHAR-COMPLETES, form: report, says: "whether the unchanged engine loads the model and completes the workload (and partial completion boundary)"}
+      - {item: CHAR-REPORT, form: report, per: aimed_requirement, says: "each requirement the request measures is reported as defined (or waiting on an instrument need)"}
+      - {item: CHAR-REPEAT, form: report, says: "spread across repeated runs of the reference arm and whether outputs repeat bit-for-bit"}
+      - {item: EVIDENCE, form: provide, deliverable: evidence, says: "comparable evidence file(s) of the ontology's form (or load-failure evidence if unchanged engine cannot run)"}
+  enable:
+    asks: make the engine run or support something it currently cannot
+    engine_changed: true
+    means: open
+    arms: [changed]
+    owes:
+      - {item: DECLARE, form: provide, deliverable: description, says: "what was changed, in the node types' terms"}
+      - {item: IMPLEMENT, form: provide, deliverable: source_change, says: "the enabling source change (or empty patch + declared conversion/config artifact) against the pinned revision"}
+      - {item: BUILD, form: provide, deliverable: build, says: "the changed engine built for the machine"}
+      - {item: ENABLE-RUN, form: bound, says: "the engine loads the checkpoint and completes the target workload on the machine"}
+      - {item: EVIDENCE, form: provide, deliverable: evidence, says: "evidence recording completion and all observed target requirements"}
+  change:
+    asks: a named change to named engine parts
+    engine_changed: true
+    means: named
+    arms: [reference, changed]
+    arms_when_optional: [reference, "off", "on"]
+    allow_solo_on_arms_when_multi_change: true
+    owes:
+      - {item: SOURCE, form: provide, deliverable: source_change, says: "the source change against the pinned revision"}
+      - {item: BUILD, form: provide, deliverable: build, says: "the changed engine built for the machine"}
+      - {item: EVIDENCE, form: provide, deliverable: evidence, says: "per-arm evidence files covering every observed requirement"}
+      - {item: OPT-OFF, when: optional, form: invariant, arms: ["off", reference], says: "with the feature off, output matches the reference arm (bit_exact if reference is deterministic, else within reference spread)"}
+      - {item: OPT-ON, when: optional, form: bound, arms: ["on", "off"], quotes_request: true, says: "with the feature on, an observable behavioral sign that the requested change actually occurs and separates arm on from arm off"}
+      - {item: ACTS, when: not_optional, form: bound, arms: [changed, reference], quotes_request: true, says: "an observable behavioral sign that the requested change occurs"}
+  improve:
+    asks: move a target quantity in a stated direction; means are open
+    engine_changed: true
+    means: open
+    arms: [reference, changed]
+    owes:
+      - {item: DECLARE, form: provide, deliverable: description, says: "what was changed, in the node types' terms"}
+      - {item: IMPLEMENT, form: provide, deliverable: source_change, says: "the source change against the pinned revision (or empty patch + declared settings/conversion artifact if non-code means)"}
+      - {item: BUILD, form: provide, deliverable: build, says: "the resulting engine built for the machine"}
+      - {item: EVIDENCE, form: provide, deliverable: evidence, says: "per-arm evidence files comparing changed against reference across all observed requirements"}
+      - {item: AIM, form: bound, per: aimed_requirement, says: "the aimed requirement stands in the stated relation"}
+  deliver:
+    asks: package and hand over the engine per target delivery requirements
+    engine_changed: false
+    means: none
+    arms: [delivered]
+    owes:
+      - {item: ITEM, form: provide, per: delivery_item, says: "each deliverable listed in the target's delivery section"}
+      - {item: EVIDENCE, form: provide, deliverable: evidence, says: "final benchmark/verification evidence covering all observed requirements for the delivered engine"}
+
+arm_texts:
+  reference: the engine at the pinned revision, unchanged
+  changed: the engine with the change in effect
+  "off": the engine with the change built in and the feature switched off
+  "on": the engine with the change built in and the feature switched on
+  delivered: the engine packaged as handed over
+
+forms: [provide, bound, invariant, report]
+
+relations:
+  at_most:           {says: "is at most", direction: lower_is_better, basis: absolute}
+  at_least:          {says: "is at least", direction: higher_is_better, basis: absolute}
+  no_worse_than_ref: {says: "is no worse than reference arm (within repeatability spread)", direction: per_quantity, basis: relative_to_ref}
+  below_ref:         {says: "is lower than reference arm beyond repeatability spread", direction: lower_is_better, basis: relative_to_ref}
+  above_ref:         {says: "is higher than reference arm beyond repeatability spread", direction: higher_is_better, basis: relative_to_ref}
+  holds:             {says: "observable behavioral/completion condition holds", direction: boolean, basis: absolute}
+
+# Polarity & accounting linkage of registered ontology quantities
+# (proposal: move `better` and `measured_by_quantity` into system-ontology/ontology/quantities.yaml).
+quantity_polarity:
+  memory_budget:  {better: lower,  absolute_relation: at_most,  relative_guard: no_worse_than_ref, measured_by_quantity: peak_memory}
+  peak_memory:    {better: lower,  absolute_relation: at_most,  relative_guard: no_worse_than_ref}
+  ttft:           {better: lower,  absolute_relation: at_most,  relative_guard: no_worse_than_ref}
+  decode_rate:    {better: higher, absolute_relation: at_least, relative_guard: no_worse_than_ref}
+  quality_score:  {better: higher, absolute_relation: at_least, relative_guard: no_worse_than_ref}
+  context_length: {better: higher, absolute_relation: at_least, relative_guard: no_worse_than_ref}
+
+# Primary candidate node types for open-means improvement aims (should not be pre-locked as relied_on).
+open_means_primary_candidates:
+  memory_budget: [memory-planning]
+
+roles: [changed, relied_on, acted_through]
+origins: [request, kind, node_type_rule, target_requirement, output_level, agent]
+methods:
+  inspection:  check a deliverable or artifact against explicit, concrete criteria
+  comparison:  compare an observation across named arms using a stated instrument
+  measurement: compare a measured quantity against a limit or reference using a stated instrument
+  review:      human/agent code review against a rule; produces a reviewed opinion, not an automated verdict
+
+need_kinds: [evidence, description, input, instrument]
+
+deliverables:
+  source_change:
+    is: patch or commit set against the pinned engine revision (or empty patch when open means uses settings/conversion only)
+    properties:
+      - applies cleanly to the pinned revision with git apply / git merge-tree
+      - compiles without error for the target machine build configuration
+      - leaves the engine's existing unit tests passing on the target machine
+  build:
+    is: runnable engine artifact compiled for the target machine
+    properties:
+      - built strictly from the pinned revision plus this contract's source_change (if any)
+      - starts on the target machine and reports its revision and build flags
+      - records an immutable build digest that evidence files reference
+  evidence:
+    is: one ontology evidence file per (build, arm_settings) run
+    properties:
+      - passes the ontology validator under the ontology evidence schema
+      - names model description, hardware, environment, build digest, arm_id, and resolved_settings
+      - lists in `verifies` every target requirement measured as defined
+      - records the workload executed and any deviation from the target workload
+  description:
+    is: ontology description or update at the pinned revision
+    properties:
+      - passes the ontology validator (schema and cross-reference checks)
+      - records the engine parts and node-type mapping at the pinned revision (and with this contract's change, if any)
+  prepared_model_files:
+    is: offline-prepared model files derived from the target checkpoint
+    properties:
+      - derived from the target's required model_checkpoint using unmodified pinned tools (unless an enable contract allows converter changes)
+      - includes a conversion record stating exact precision per tensor group and tool revision
+  report:
+    is: human-readable verification report
+    properties:
+      - lists every obligation id with observed value, instrument used, and verdict (or reason withheld/none)
+  container:
+    is: reproducible container image packaging the build
+    properties:
+      - contains the build and runtime dependencies; only model files are mounted from outside
+      - rebuilds cleanly from pinned inputs
+
+comparable:
+  - {id: engine,      holds_when: "evidence build names this contract's engine"}
+  - {id: revision,    holds_when: "evidence build is at this contract's pinned revision"}
+  - {id: model,       holds_when: "measured_under.model matches the target's given.model"}
+  - {id: machine,     holds_when: "measured_under.hardware and environment match the target"}
+  - {id: requirement, holds_when: "verifies names a requirement this contract observes"}
+  - {id: settings,    holds_when: "evidence records resolved_settings matching this contract's reference arm settings / held_equal"}
+
+# Phrases that indicate tautological/ungrounded arm settings unless paired with a declared U-* item.
+tautological_settings_patterns:
+  - '\bfinal packaged\b'
+  - '\bas recorded\b'
+  - '\bto be determined\b'
+  - '\bTBD\b'
+
+forbidden_in_a_contract:
+  - {id: option,      what: a command-line option,      pattern: '(?:^|[\s("''`])--[a-z][a-z0-9]*(?:-[a-z0-9]+)*\b|(?:^|[\s("''`])-[a-z]{1,4}\s+\d'}
+  - {id: source_file, what: a source/script/model file, pattern: '\b[\w/-]+\.(?:c|cc|cpp|cu|h|hpp|py|sh|cmake|gguf|safetensors)(?![\w-])'}
+  - {id: host_path,   what: a host path,                pattern: '(?:~|/home|/mnt|/usr|/tmp|[A-Za-z]:\\)[/\\][\w.-]+'}
+  - {id: link,        what: a non-repo URL,             pattern: 'https?://\S+'}
+  - {id: source_line, what: a source line reference,    pattern: '\b\w+\.\w{1,4}:\d+'}
