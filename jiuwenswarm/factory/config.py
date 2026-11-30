@@ -70,6 +70,13 @@ SOURCE_DEFAULTS = {
     'FACTORY_MODELS': '~/models',
     'FACTORY_STRATA_PACK': '~/strata-baseline/Strata-data/packs/deepseek-v4.1-flash-ist-das-2.00bpw',
     'FACTORY_ONE_SHOT': '~/predemo/one_shot.sh',
+    # Muse example inputs: the run's input directory, the spike checkouts' parent and the capsule test
+    # fixtures. Placeholders under the default factory home; set the variables to the operator's real copies.
+    'FACTORY_MUSE_DEMO': '~/.jiuwenswarm-factory/inputs/muse',
+    'FACTORY_MUSE_SPIKES': '~/.jiuwenswarm-factory/inputs/spikes',
+    'FACTORY_MUSE_CAPS': '~/.jiuwenswarm-factory/inputs/muse-caps',
+    'FACTORY_HOME': '~/.jiuwenswarm-factory',
+    'FACTORY_REPO': str(Path(__file__).resolve().parents[2]),
 }
 
 

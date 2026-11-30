@@ -1,7 +1,10 @@
 """Versioned greedy-continuation contracts. Freezing is an operator action."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: read-only viewers (story, monitor, demo board) only; writers need POSIX
+    fcntl = None
 import json
 import os
 from pathlib import Path
@@ -28,7 +31,10 @@ def load(contract_id):
         if not re.fullmatch(r'[A-Za-z0-9_-]+', str(contract_id)):
             raise ValueError('Invalid contract identifier')
         path = CONTRACTS / (str(contract_id) + '.json')
-    result = Contract(json.loads(path.read_text()))
+        if not path.exists():  # contracts that ship with an extension package (extensions.register_contract_dir)
+            from .extensions import contract_dirs
+            path = next((Path(d) / path.name for d in contract_dirs() if (Path(d) / path.name).exists()), path)
+    result = Contract(json.loads(path.read_text(encoding='utf-8')))
     result.path = path.resolve()
     if result.get('schema') == 'factory.contract/2':
         from .contract_v2 import validate as validate_v2
@@ -66,9 +72,16 @@ def load(contract_id):
 def load_for_task(task, requested_id):
     """Resolve the approved file and its internal identifier to the same contract."""
     approved = task.get('contract_id')
-    result = load(approved or requested_id)
+    constraints = task.get('constraints')
+    constraints = constraints if isinstance(constraints, dict) else {}
+    revision = constraints.get('contract_revision')
+    result = load(revision or approved or requested_id)
     if approved and requested_id not in {approved, result['contract_id']}:
         raise ValueError('Lab contract must match the task')
+    if revision:
+        from .contract_v2 import file_sha256
+        if result['contract_id'] != approved or file_sha256(result.path) != constraints.get('contract_sha256'):
+            raise ValueError('The pinned contract revision changed')
     return result
 
 

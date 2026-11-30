@@ -22,24 +22,98 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import os
+import time
 
-LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab',)}
+LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
 # API capabilities that may name a node: (capsule, capsule capability, attempt kind charged).
 NODE_CAPABILITIES = {'builder.submit': ('builder', 'submit', 'build'),
                      'lab.submit': ('lab_client', 'submit', 'lab'),
                      'lab.ab_submit': ('lab_client', 'ab_submit', 'lab'),
-                     'lab_manager.compose': ('lab_manager', 'compose', None)}
+                     'lab_manager.compose': ('lab_manager', 'compose', None),
+                     # charged per recipe inside capped_run.dispatch (build_attempts or gpu_launches)
+                     'capped_runner.start': ('capped_runner', 'start', None)}
 WORKSPACE_EFFECTS = {'none': set(), 'read': {'workspace.read'}, 'write': {'workspace.read', 'workspace.write'}}
 
 
+FINAL_KIND, REFUSAL_KIND = 'node_contract_final', 'node_contract_refusal'
+# Host records of the scheduler (written with host_run; an agent cannot write host_run, so readers require it):
+TURN_KIND, TURN_END_KIND = 'scheduler_turn', 'scheduler_turn_outcome'
+# One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
+TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'refused', 'malformed',
+                 'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted')
+TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
+# Work submissions: on a task with node contracts each names its graph node (node_id).
+WORK_CAPABILITIES = frozenset(NODE_CAPABILITIES)
+
+
+class ContractUnavailable(ValueError):
+    """A task with node contracts whose contracts cannot be read or are invalid: nothing dispatches."""
+
+
+def _names_contracts(host, task_id):
+    try:
+        return any(n.get('node_contract') for n in _graph(host, task_id)['nodes'])
+    except Exception:  # noqa: BLE001 - no plan: nothing names a node contract
+        return False
+
+
 def _contracts(host, task):
+    """The task's node contracts; None only for a task that genuinely has none.
+
+    A task with no contract, or whose contract carries no node contracts, is uncontracted. A task whose contract
+    cannot be read or whose node contracts are invalid is contracted (its graph names node contracts, or it pins
+    approved capped recipes) and fails closed with ContractUnavailable."""
     from .node_contract import for_task
     if not task.get('contract_id'):
         return None
     try:
         return for_task(task)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if (task.get('constraints') or {}).get('approved_capped_recipes') is not None \
+                or _names_contracts(host, task['task_id']):
+            raise ContractUnavailable(f'The node contracts of task {task["task_id"]} cannot be read or are invalid; '
+                                      f'no node work dispatches until they are: {exc}'[:600]) from exc
         return None
+
+
+def _host_records(host, task_id, kind):
+    """(obs_id, values, rowid) of host-written records of one kind, oldest first."""
+    rows = host._db.execute('SELECT obs_id, "values", host_run, rowid FROM observations WHERE task_id=? AND kind=? '
+                            'ORDER BY rowid', (task_id, kind))
+    out = []
+    for obs_id, values, host_run, rowid in rows:
+        try:
+            if json.loads(host_run or '{}'):
+                out.append((obs_id, json.loads(values), rowid))
+        except ValueError:
+            continue
+    return out
+
+
+def host_record(host, task_id, kind, values, *, by, module, limitations):
+    """Append a host record (non-empty host_run), also from inside an open store transaction."""
+    import uuid
+    record = dict(obs_id=uuid.uuid4().hex, task_id=task_id, source_artifacts=[], kind=kind, values=values, error={},
+                  host_run=dict(by=by, module=module), confidence=None, limitations=limitations, created=time.time())
+    if host._db.in_transaction:
+        host._insert('observations', record)
+        return dict(values, obs_id=record['obs_id'])
+    row = host.append_observation(task_id, {k: v for k, v in record.items() if k != 'task_id'})
+    return dict(row['values'], obs_id=row['obs_id'])
+
+
+def _last_rowid(host, task_id):
+    return host._db.execute('SELECT COALESCE(MAX(rowid), 0) FROM observations WHERE task_id=?', (task_id,)).fetchone()[0]
+
+
+def _final_binding():
+    """The host resolver for admitted finals and dispatch bindings (final_binding.py)."""
+    try:
+        from . import final_binding
+    except ImportError as exc:  # fail closed: a preliminary node never dispatches without the resolver
+        raise ValueError('The final-contract binding resolver (final_binding.py) is not installed; '
+                         'preliminary nodes do not dispatch') from exc
+    return final_binding
 
 
 def _graph(host, task_id):
@@ -47,39 +121,125 @@ def _graph(host, task_id):
     return plan_get(host, task_id)
 
 
+def excused(host, task_id):
+    """Attempts an operator recorded as host faults (kind attempt_excused): they do not use the node's limits."""
+    rows = host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=?', (task_id, 'attempt_excused'))
+    return {json.loads(values).get('attempt_id') for (values,) in rows}
+
+
 def _attempts(host, task_id, node_id):
-    rows = host._db.execute('SELECT kind, request FROM attempts WHERE task_id=?', (task_id,))
-    return [kind for kind, request in rows if json.loads(request or '{}').get('node_id') == node_id]
+    skip = excused(host, task_id)
+    rows = host._db.execute('SELECT attempt_id, kind, request FROM attempts WHERE task_id=?', (task_id,))
+    return [kind for attempt_id, kind, request in rows
+            if json.loads(request or '{}').get('node_id') == node_id and attempt_id not in skip]
 
 
-def _passed_output(host, task_id, node_id, output):
+def excuse(host, task_id, attempt_id, reason):
+    """Operator: record that an attempt failed for a host reason (the machine, the recipe, the environment), so it
+    does not count against its node's build_attempts or gpu_launches. The attempt and its evidence stay."""
+    row = host._db.execute('SELECT kind, state, request FROM attempts WHERE task_id=? AND attempt_id=?',
+                           (task_id, attempt_id)).fetchone()
+    if not row:
+        raise ValueError(f'No attempt {attempt_id} in task {task_id}')
+    kind, state, request = row
+    if state in {'queued', 'running'}:
+        raise ValueError(f'Attempt {attempt_id} is still {state}')
+    if not reason.strip():
+        raise ValueError('Say why the attempt is a host fault')
+    if attempt_id in excused(host, task_id):
+        return dict(attempt_id=attempt_id, excused=True, already=True)
+    node_id = json.loads(request or '{}').get('node_id')
+    host.append_observation(task_id, dict(
+        kind='attempt_excused', values=dict(attempt_id=attempt_id, node_id=node_id, kind=kind, state=state, reason=reason),
+        host_run=dict(by='operator', module='jiuwenswarm.factory.scheduler'),
+        limitations='Operator record: the attempt does not count against the node limits; its evidence is unchanged.'))
+    return dict(attempt_id=attempt_id, node_id=node_id, excused=True)
+
+
+def operator_inputs(host, task_id, text_chars=600):
+    """The run's operator_input records: key, path, sha256, how it was made and its stated results."""
+    out = {}
+    for (values,) in host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
+                                      (task_id, 'operator_input')):
+        v = json.loads(values)
+        out[v.get('key', '?')] = {k: (str(v[k])[:text_chars] if k in {'how', 'results'} else v[k])
+                                  for k in ('path', 'sha256', 'bytes', 'how', 'results', 'artifact_id') if k in v}
+    return out
+
+
+def accepted_checks(host, task_id, node_id, limit=40, detail_chars=300):
+    """What the accepted node checks of a finished node measured: per output, the latest passing check's verifier
+    checks (name, status, a short detail). Only checks the node cites (its evidence_ids) count: a passing check the
+    node does not cite was not accepted. A scheduler finalizing a downstream node reads its slots' facts here
+    (for example the census of an accepted pack) instead of guessing; bounded so a brief stays small."""
     from .node_check import checks_for
-    checks = checks_for(host, task_id, node_id, output)
-    if checks and checks[-1].get('state') == 'finished' and checks[-1].get('passed'):
-        latest = checks[-1]
-        return dict(node_id=node_id, check=latest['obs_id'], artifacts=latest['source_artifacts'],
-                    **{k: latest[k] for k in ('found', 'diff_sha256', 'head') if latest.get(k)})
-    return None
+    node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), None)
+    cited = set((node or {}).get('evidence_ids') or [])
+    latest = {}
+    for c in checks_for(host, task_id, node_id):
+        if c.get('state') == 'finished' and c.get('passed') and c['obs_id'] in cited:
+            latest[c.get('output', 'change')] = c
+    out = {}
+    for output, c in sorted(latest.items()):
+        verifier = c.get('verifier') or {}
+        out[output] = dict(check=c['obs_id'], verifier=f"{verifier.get('cc')}.{verifier.get('capability')}" if verifier.get('cc') else None,
+                           stage_reached=verifier.get('stage_reached'),
+                           checks=[dict(name=k.get('name'), status=k.get('status'), detail=str(k.get('detail'))[:detail_chars])
+                                   for k in (verifier.get('checks') or [])[:limit]])
+    return out
 
 
-def _resolve(host, task, contract_node, graph_nodes):
-    """Inputs of a node, with producers named by node contract mapped to the planner's graph nodes."""
-    by_contract = {}
-    for node in graph_nodes:
-        if node.get('node_contract') and node['state'] not in {'cancelled', 'superseded'}:
-            by_contract.setdefault(node['node_contract'], []).append(node)
+def _accepted(host, task_id, producer, output):
+    """(the producer's accepted output as the done node cites it, or None; why not)."""
+    from .node_check import accepted_output
+    if producer['state'] != 'done':
+        return None, f'{producer["node_id"]} is {producer["state"]}'
+    try:
+        check = accepted_output(host, task_id, producer, output)
+    except ValueError as exc:
+        return None, str(exc)[:300]
+    return dict(node_id=producer['node_id'], check=check['obs_id'], artifacts=check.get('source_artifacts', []),
+                **{k: check[k] for k in ('found', 'diff_sha256', 'head') if check.get(k)}), None
+
+
+def _contract_input(task, name):
+    from .contract import load_for_task
+    try:
+        declared = (load_for_task(task, task['contract_id']).get('inputs') or {}).get(name)
+    except (OSError, ValueError):
+        declared = None
+    label = f'input {name} of contract {task["contract_id"]}'
+    return dict(declared, input=label) if isinstance(declared, dict) else label
+
+
+def _resolve(host, task, contract_node, graph_nodes, graph_node=None):
+    """Inputs of a graph node. A producer named by node contract resolves to the one graph dependency of this node
+    that implements it, and to the accepted output that done node cites (node_check.accepted_output); a sibling
+    implementing the same contract, or an uncited later pass, never counts. Unresolved: value None and ``pending``."""
+    live = [n for n in graph_nodes if n['state'] not in {'cancelled', 'superseded'}]
+    if graph_node is None:  # callers without the graph node: the one live node implementing this contract
+        mine = [n for n in live if n.get('node_contract') == contract_node.get('node_id')]
+        graph_node = mine[0] if len(mine) == 1 else None
+    depends = set((graph_node or {}).get('depends_on') or [])
     resolved = {}
     for item in contract_node.get('inputs', []):
         source = item['from']
         if source.startswith('task:'):
             resolved[item['name']] = {'from': source, 'value': task.get(source[5:])}
         elif source.startswith('contract:'):
-            resolved[item['name']] = {'from': source, 'value': f'input {source[9:]} of contract {task["contract_id"]}'}
+            # The pinned declaration itself (digest, size, path), not just its name.
+            resolved[item['name']] = {'from': source, 'value': _contract_input(task, source[9:])}
         else:
             producer, _, output = source.partition('.')
-            producers = sorted(by_contract.get(producer, []), key=lambda n: n['state'] != 'done')
-            value = next((v for v in (_passed_output(host, task['task_id'], n['node_id'], output) for n in producers) if v), None)
-            resolved[item['name']] = {'from': source, 'value': value}
+            matches = [n for n in live if n['node_id'] in depends and n.get('node_contract') == producer]
+            if graph_node is None:
+                value, why = None, f'no single graph node implements {contract_node.get("node_id")}'
+            elif len(matches) != 1:
+                value, why = None, (f'{graph_node["node_id"]} depends on {len(matches)} graph nodes implementing '
+                                    f'{producer}; exactly one is needed')
+            else:
+                value, why = _accepted(host, task['task_id'], matches[0], output)
+            resolved[item['name']] = {'from': source, 'value': value, **({'pending': why} if value is None else {})}
     return resolved
 
 
@@ -103,12 +263,11 @@ def charge(host, task_id, node_id, kind, idem_key=None):
     """Refuse a new job for a node that has used up its contract limit for that kind of job."""
     if _existing_attempt(host, task_id, idem_key):
         return  # an idempotent retry of a job already admitted
-    from .node_contract import node as contract_node_of
     task = host.get_task(task_id)
     graph_node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), None)
     if not graph_node or not graph_node.get('node_contract'):
         return
-    contract_node = contract_node_of(_contracts(host, task), graph_node['node_contract']) or {}
+    contract_node = effective_contract(host, task_id, graph_node, _contracts(host, task))[0] or {}
     limits = contract_node.get('node_limits', {})
     for limit, used_by in LIMIT_KINDS.items():
         if kind in used_by and limit in limits and remaining_limits(host, task_id, node_id, limits)[limit] <= 0:
@@ -156,41 +315,146 @@ def admitted(store, task_id, capability, inputs):
     if capability not in NODE_CAPABILITIES:
         yield
         return
-    from .node_contract import node as contract_node_of
     from .taskgraph import dispatch_precondition
     host = getattr(store, '_store', store)
     task = host.get_task(task_id)
     contracts = _contracts(host, task)
     capsule, cap, kind = NODE_CAPABILITIES[capability]
     node_id = inputs.get('node_id')
+    constraints = task.get('constraints') or {}
+    if constraints.get('runtime_check_revision') and capability in {'capped_runner.start', 'lab.submit', 'lab.ab_submit'}:
+        raise ValueError('Post-load checker revision permits scoring the recorded attempt only')
+    approved = constraints.get('approved_model_packs')
+    recipes = constraints.get('approved_capped_recipes')
+    if recipes is not None:
+        if capability in {'lab.submit', 'lab.ab_submit'}:
+            raise ValueError('The task admits model loads only through its approved capped recipe')
+        if capability == 'capped_runner.start' and (not node_id or inputs.get('recipe') not in recipes.get(node_id, [])):
+            raise ValueError('The task admits this capped recipe only for its approved graph node')
+    checkpoint = constraints.get('dispatch_checkpoint')
+    if checkpoint and capability == 'builder.submit' and node_id != checkpoint['build_node']:
+        raise ValueError('The dispatch checkpoint only admits candidate builds on its contracted build node')
+    build_nodes = constraints.get('approved_build_nodes')
+    if build_nodes is not None and capability == 'builder.submit':
+        if node_id not in build_nodes or (inputs.get('request') or {}).get('config_image') != constraints.get('config_image'):
+            raise ValueError('The task admits only its pinned config image build on the approved graph node')
+    if approved is not None and capability == 'capped_runner.start':
+        if not node_id:
+            raise ValueError('The model-load ledger requires a node on every capped run')
+        recipe = inputs.get('recipe')
+        args = inputs.get('args') or {}
+        if recipe in {'convert', 'quantize'} and not args.get('replay'):
+            raise ValueError('The model-load ledger requires a receipt replay for production')
+        if recipe == 'accuracy':
+            raise ValueError('Accuracy loads are outside the model-load ledger')
+        if recipe == 'serve':
+            from pathlib import Path
+            expected = approved.get(node_id)
+            actual = Path(os.path.expandvars(str(args.get('model', '')))).expanduser().resolve()
+            if not expected or actual != (host.home / 'packs' / expected).resolve():
+                raise ValueError('This server load does not match the node and pack in the model-load ledger')
     if contracts is not None and capability == 'lab_manager.compose' and not node_id:
         raise ValueError('This task has node contracts: compose the lab package from its deliver node (node_id)')
+    if contracts is not None and capability in WORK_CAPABILITIES and not node_id:
+        # Without its node a submission would escape the node's final contract, hold, authority and limits.
+        raise ValueError(f'This task has node contracts: {capability} names the graph node it works for (node_id)')
     if not node_id:
-        yield
+        yield  # an uncontracted task, or a task-level operation
         return
     with _node_lock(host.home, task_id, node_id):
-        graph_node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), {})
-        contract_node = contract_node_of(contracts, graph_node.get('node_contract')) if contracts else None
+        graph = _graph(host, task_id)
+        graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
+        if contracts is not None:
+            if not graph_node:
+                raise ValueError('Dispatch node does not exist: ' + str(node_id))
+            if not graph_node.get('node_contract'):
+                raise ValueError(f'Node {node_id} carries no node contract; on this task work runs on contracted nodes')
+            if contract_node_named(contracts, graph_node['node_contract']) is None:
+                raise ValueError(f'Node {node_id}: node contract {graph_node["node_contract"]} is not in the task '
+                                 'contract; revise the graph before work starts')
+        contract_node, needs_final = effective_contract(host, task_id, graph_node, contracts)
+        if needs_final:
+            raise ValueError(f'Node {node_id} has a preliminary node contract; the scheduler finalizes it before work starts')
         if contracts is not None and capability == 'lab_manager.compose' and (
                 not contract_node or contract_node['kind'] != 'deliver' or graph_node.get('kind') != 'deliver'):
             raise ValueError(f'Node {node_id} is not the contracted deliver node; only it hands the engine to the lab manager')
         dispatch_precondition(store, task_id, node_id)
+        if recipes is not None and capability == 'capped_runner.start' and \
+                node_id in (constraints.get('halt_policy') or {}).get('step_nodes', []):
+            reopened = graph_node.get('checks_after')
+            released = False
+            for event in graph['history']:
+                if reopened == f'{task_id}:plan:{event["rev"]}':
+                    released = False
+                if event['origin'] == 'operator' and any(
+                        item['node_id'] == node_id for item in event['patch'].get('release', [])):
+                    released = True
+            if not released:
+                raise ValueError(f'Node {node_id} needs its recorded operator step release before measurement')
+        staged = (contracts or {}).get('staged_release')
+        if staged and capability == 'capped_runner.start' and contract_node and \
+                contract_node['node_id'] == staged['runtime_stage'].split('.')[0]:
+            from .node_check import accepted_delivery
+            delivery = accepted_delivery(host, task_id, graph_node)
+            if (inputs.get('args') or {}).get('request_id') != delivery['found']['request_id']:
+                raise ValueError('The staged runtime must measure its accepted delivery request')
         if contract_node:
             check_ceiling(contract_node, capsule, cap)
         if kind:
             charge(host, task_id, node_id, kind, inputs.get('idem_key'))
+        if is_finalized(contracts, graph_node):
+            bind_dispatch(host, task_id, graph_node)
         yield
+
+
+def contract_node_named(contracts, name):
+    from .node_contract import node as contract_node_of
+    return contract_node_of(contracts, name) if contracts and name else None
+
+
+def is_finalized(contracts, graph_node):
+    """True when the graph node runs under a final the scheduler admitted for its preliminary contract."""
+    from .node_finalize import is_preliminary
+    return bool(graph_node and graph_node.get('final_contract')
+                and is_preliminary(contract_node_named(contracts, graph_node.get('node_contract'))))
+
+
+def bind_dispatch(host, task_id, graph_node):
+    """Dispatch of a finalized node: require its admitted final (final_binding.require_final). The first submission
+    records what it is dispatched on (final_binding.dispatch_binding: dependencies, their cited accepted outputs,
+    the inputs, source, contract pin, capsule and verifier releases); every later submission requires that binding
+    to be current (final_binding.require_binding_current). Raises ValueError: nothing is submitted."""
+    resolver = _final_binding()
+    node_id = graph_node['node_id']
+    resolver.require_final(host, task_id, node_id, purpose='dispatch')
+    frozen = resolver.frozen_binding(host, task_id, node_id)
+    if frozen is not None:
+        resolver.require_binding_current(host, task_id, node_id, frozen)
+        return frozen
+    return resolver.freeze_binding(host, task_id, node_id, by='scheduler dispatch')
 
 
 def next_work(host, task_id):
     """The nodes that can run now and why the others cannot. Pure read."""
     from .node_check import effective_spec, outputs_of, pending
-    from .node_contract import node as contract_node_of
     task = host.get_task(task_id)
     graph = _graph(host, task_id)
-    contracts = _contracts(host, task)
     nodes = {n['node_id']: n for n in graph['nodes']}
-    runnable, waiting, done = [], {}, []
+    try:
+        contracts = _contracts(host, task)
+    except ContractUnavailable as exc:  # fail closed: nothing runs or finalizes until the contract is readable
+        return dict(schema='factory.next-work/1', task_id=task_id, graph_rev=graph['rev'],
+                    planner=next((h.get('planner') for h in graph['history'] if h.get('origin') == 'seed'), None),
+                    runnable=[], waiting={k: str(exc) for k, n in nodes.items()
+                                          if n['state'] not in {'done', 'cancelled', 'superseded'}},
+                    done=[k for k, n in nodes.items() if n['state'] == 'done'], delivered=False, to_finalize=[],
+                    held=[k for k, n in nodes.items() if n.get('hold')], contract_problem=str(exc))
+    constraints = task.get('constraints') or {}
+    checkpoint = constraints.get('dispatch_checkpoint')
+    from .extensions import task_hooks
+    guards = task_hooks('node_guard', task)
+    finalize_ahead = constraints.get('finalize_ahead_of_dependencies')
+    runnable, waiting, done, to_finalize = [], {}, [], []
     for node in graph['nodes']:  # planner order
         key = node['node_id']
         if node['state'] == 'done':
@@ -198,11 +462,45 @@ def next_work(host, task_id):
             continue
         if node['state'] in {'cancelled', 'superseded'}:
             continue
+        if node.get('hold'):
+            waiting[key] = 'held by operator: ' + node['hold']
+            continue
         unfinished = [d for d in node['depends_on'] if nodes[d]['state'] != 'done']
+        contract_node, needs_final = effective_contract(host, task_id, node, contracts)
+        if contracts is not None and node.get('node_contract') and contract_node is None:
+            waiting[key] = f'node contract {node["node_contract"]} is not in the task contract; revise the graph'
+            continue
+        if needs_final and node['state'] != 'failed' and (not unfinished or finalize_ahead):
+            waiting[key] = 'waiting for the scheduler to finalize its node contract'
+            to_finalize.append(dict(node_id=key, node_contract=node['node_contract'], objective=contract_node['objective'],
+                                    slots=[s['id'] for s in contract_node.get('slots', [])]))
+            continue
         if unfinished:
             waiting[key] = 'waiting for ' + ', '.join(unfinished)
             continue
-        contract_node = contract_node_of(contracts, node.get('node_contract')) if node.get('node_contract') else None
+        if checkpoint and key in checkpoint['protected_nodes']:
+            from .dispatch_gate import require_eligible
+            try:
+                require_eligible(host, task_id, checkpoint, nodes)
+            except ValueError as exc:
+                waiting[key] = str(exc)
+                continue
+        try:  # extension guards (extensions.py); taskgraph.dispatch_precondition applies the same ones
+            for guard, config in guards:
+                guard(host, task_id, config, nodes, key)
+        except ValueError as exc:
+            waiting[key] = str(exc)
+            continue
+        if is_finalized(contracts, node) and node['state'] != 'failed':
+            try:  # the admitted final, and the binding it was dispatched on, must still hold (pure read)
+                resolver = _final_binding()
+                resolver.require_final(host, task_id, key, purpose='dispatch')
+                frozen = resolver.frozen_binding(host, task_id, key)
+                if frozen is not None:
+                    resolver.require_binding_current(host, task_id, key, frozen)
+            except ValueError as exc:
+                waiting[key] = 'final contract not dispatchable: ' + str(exc)[:500]
+                continue
         spec = effective_spec(task, node)
         item = dict(node_id=key, kind=node['kind'], state=node['state'], title=node['title'],
                     objective=(contract_node or {}).get('objective', node['title']),
@@ -214,10 +512,18 @@ def next_work(host, task_id):
             item.update(node_contract=node['node_contract'],
                         requirement_ids=contract_node.get('requirement_ids', []),
                         helpful_ccs=(contract_node.get('work') or {}).get('helpful_ccs', []),
-                        inputs=_resolve(host, task, contract_node, graph['nodes']),
+                        **({'bound_ccs': contract_node['work']['bound_ccs'], 'final_contract': node['final_contract']}
+                           if (contract_node.get('work') or {}).get('bound_ccs') else {}),
+                        inputs=_resolve(host, task, contract_node, graph['nodes'], node),
                         limits_left=remaining_limits(host, task_id, key, contract_node.get('node_limits', {})),
                         authority_ceiling=contract_node.get('authority_ceiling', {}),
-                        hands_to=contract_node['hands_to'])
+                        hands_to=contract_node['hands_to'],
+                        **({'briefing': contract_node['briefing']} if contract_node.get('briefing') else {}))
+            if is_finalized(contracts, node):
+                from .scheduler_actions import worker_brief_for
+                said = worker_brief_for(host, task_id, node)
+                if said:  # the scheduler's brief for this attempt: what failed, what to change, which method
+                    item['worker_brief'] = said
         if node['state'] == 'failed':
             waiting[key] = 'failed: ' + (node['reason'] or 'revise or supersede it')
             continue
@@ -229,12 +535,418 @@ def next_work(host, task_id):
         delivered = bool(nodes) and all(n['state'] in {'done', 'cancelled', 'superseded'} for n in nodes.values())
     return dict(schema='factory.next-work/1', task_id=task_id, graph_rev=graph['rev'],
                 planner=next((h.get('planner') for h in graph['history'] if h.get('origin') == 'seed'), None),
-                runnable=runnable, waiting=waiting, done=done, delivered=delivered)
+                runnable=runnable, waiting=waiting, done=done, delivered=delivered, to_finalize=to_finalize,
+                held=[n['node_id'] for n in graph['nodes'] if n.get('hold')])
 
 
 def brief(work):
     """A compact form for the agent's turn message."""
     return dict(graph_rev=work['graph_rev'], done=work['done'], waiting=work['waiting'],
-                runnable=[{k: item[k] for k in ('node_id', 'kind', 'objective', 'outputs', 'done_blocked_by', 'helpful_ccs',
-                                                 'inputs', 'limits_left', 'hands_to') if k in item}
-                          for item in work['runnable']])
+                runnable=[{k: item[k] for k in ('node_id', 'kind', 'objective', 'outputs', 'done_blocked_by', 'bound_ccs',
+                                                 'helpful_ccs', 'inputs', 'limits_left', 'hands_to', 'briefing',
+                                                 'worker_brief') if k in item}
+                          for item in work['runnable']],
+                **({'to_finalize': [i['node_id'] for i in work['to_finalize']]} if work.get('to_finalize') else {}))
+
+
+# -- preliminary -> final node contracts ------------------------------------------------------------
+
+def recorded_finals(host, task_id):
+    """Every admitted final node contract of the task, oldest first."""
+    rows = host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
+                            (task_id, FINAL_KIND))
+    return [json.loads(r[0]) for r in rows]
+
+
+def effective_contract(host, task_id, graph_node, contracts):
+    """(the node contract work runs under, whether it still needs finalizing).
+
+    A contract without ``stage: preliminary`` runs as written. A preliminary one runs under the final
+    contract the scheduler admitted for this graph node, and until then nothing runs.
+    """
+    from .node_contract import node as contract_node_of
+    from .node_finalize import is_preliminary
+    name = (graph_node or {}).get('node_contract')
+    contract = contract_node_of(contracts, name) if contracts and name else None
+    if not is_preliminary(contract):
+        return contract, False
+    digest = graph_node.get('final_contract')
+    if digest:
+        for record in recorded_finals(host, task_id):
+            if record['digest'] == digest and record['node_id'] == graph_node['node_id']:
+                return record['final'], False
+    return contract, True
+
+
+def catalog():
+    """Capsule id -> version, folder, purpose and capabilities, from the factory capsule folders.
+
+    CC v2 declarations carry no top-level purpose; it then comes from the capsule's own doc (the
+    description in its front matter, or its first paragraph)."""
+    import yaml
+    from .scheduler_brief import ccs_root, doc_purpose
+    found = {}
+    for path in sorted(ccs_root().glob('*/cc.yaml')):
+        try:
+            declaration = yaml.safe_load(path.read_text(encoding='utf-8'))
+        except (OSError, yaml.YAMLError):
+            continue
+        if isinstance(declaration, dict) and declaration.get('id'):
+            purpose = declaration.get('purpose') or declaration.get('does') or declaration.get('summary') \
+                or doc_purpose(path.parent, declaration)
+            found[declaration['id']] = dict(version=str(declaration.get('version', '')), folder=path.parent.name,
+                                            purpose=str(purpose)[:300],
+                                            capabilities=sorted((declaration.get('capabilities') or {}).keys()))
+    return found
+
+
+def _failures(host, task_id, graph, name):
+    """What went wrong before for this node contract: failed or reopened nodes, and earlier finals."""
+    finals = [r for r in recorded_finals(host, task_id) if r['node_contract'] == name]
+    history = []
+    for node in graph['nodes']:
+        if node.get('node_contract') != name:
+            continue
+        if node['state'] in {'failed', 'superseded', 'cancelled'} or node.get('retry_from'):
+            history.append(dict(node_id=node['node_id'], state=node['state'], reason=node.get('reason', ''),
+                                attempts=len(node['attempt_ids']), outcome=node.get('outcome')))
+    return history, [dict(node_id=r['node_id'], digest=r['digest'], diff=r['diff'], rationale=r['rationale'])
+                     for r in finals]
+
+
+def finalize_brief(store, task_id, node_id):
+    """What the scheduler agent reads before it finalizes one node. Pure read (see scheduler_brief.py)."""
+    from .scheduler_brief import finalize_brief as build
+    return build(store, task_id, node_id)
+
+
+def proposal_problems(contract, document, prelim, final, known, task=None):
+    """Why a proposal cannot be admitted: its shape first (node_finalize.shape_problems inside check_final), then
+    never-weaker against the preliminary contract, then the whole node-contract document with the final in place."""
+    from .node_contract import problems
+    from .node_finalize import check_final
+    found = check_final(prelim, final, known_ccs=set(known))
+    if found:
+        return found
+    replaced = [final if n['node_id'] == prelim['node_id'] else n for n in document['nodes']]
+    try:
+        found = problems(dict(document, nodes=replaced), contract)
+        if not found:  # every must-keep criterion and obligation has a mandatory judge, else it fails at closure
+            found = obligation_problems(task, final)
+        return found
+    except Exception as exc:  # noqa: BLE001 - a validation error is a refusal, never an escape
+        return [f'the contract with this final could not be validated: {type(exc).__name__}: {exc}'[:300]]
+
+
+def obligation_problems(task, final):
+    """node_contract.obligation_problems at admission. Evidence outputs count as host-checked when an extension
+    host_check hook applies to the task or its contract (the hook decides them at closure)."""
+    from .extensions import hooks, task_hooks
+    from .node_contract import obligation_problems as uncovered
+    hooked = bool(task_hooks('host_check', task or {})) if task else False
+    if task and not hooked:
+        try:
+            from .contract import load_for_task
+            hooked = bool(hooks('host_check', load_for_task(task, task['contract_id']).get('extensions') or {}, task))
+        except (OSError, ValueError, KeyError):
+            hooked = False
+    host_checked = {o['name'] for o in final.get('outputs', []) if o.get('kind') == 'evidence'} if hooked else set()
+    return [f'no mandatory judge: {p} (fix: give that output a mandatory judge, e.g. its verifier review: true for '
+            'a blocking independent review, or a capsule verifier; adding one is stricter, so it is allowed)'
+            for p in uncovered(final, host_checked)]
+
+
+def preview_proposal(store, task_id, node_id, final, rationale):
+    """Validate a rehearsal proposal without admitting work or changing graph state."""
+    from .contract import load_for_task
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = getattr(store, '_store', store)
+    task = host.get_task(task_id)
+    document = _contracts(host, task)
+    graph_node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), None)
+    if not graph_node:
+        raise ValueError(f'Unknown plan node: {node_id}')
+    prelim = contract_node_named(document, graph_node['node_contract'])
+    found = proposal_problems(load_for_task(task, task['contract_id']), document, prelim, final, catalog(), task)
+    if not isinstance(rationale, str) or not rationale.strip():
+        found.append('A final node contract needs a rationale')
+    result = dict(node_id=node_id, validated=not found, admitted=False, problems=found,
+                  final=final, rationale=rationale)
+    host.append_observation(task_id, dict(kind='scheduler_dry_run_proposal', values=result,
+        limitations='Planning rehearsal only. Predecessor evidence may still be pending.'))
+    return {k: result[k] for k in ('node_id', 'validated', 'admitted', 'problems')}
+
+
+# -- scheduler turns ---------------------------------------------------------------------------------------
+
+def _turns(host, task_id):
+    """turn_id -> (issued values, rowid, outcome values or None)."""
+    found = {v['turn_id']: (v, rowid, None) for _, v, rowid in _host_records(host, task_id, TURN_KIND)}
+    for obs_id, v, _ in _host_records(host, task_id, TURN_END_KIND):
+        if v.get('turn_id') in found:
+            issued, rowid, _ = found[v['turn_id']]
+            found[v['turn_id']] = (issued, rowid, dict(v, obs_id=obs_id))
+    return found
+
+
+def issue_turn(store, task_id, node_id, attempt, *, deadline_s, mode='finalize', check_id=None):
+    """Host: open one scheduler turn for one node. Returns the turn record and its token. ``mode`` revise: a turn
+    after the failed check ``check_id`` (the scheduler may revise the final, request a capsule or replan).
+
+    The token binds a proposal to this task and node, to the graph revision, preliminary digest and attempt
+    generation the brief showed, and to a deadline. Admission (finalize) rechecks all of them; a closed turn's
+    token admits nothing."""
+    import hashlib
+    import secrets
+    from .node_finalize import digest
+    host = getattr(store, '_store', store)
+    graph = _graph(host, task_id)
+    node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+    if node is None:
+        raise ValueError('Unknown plan node: ' + str(node_id))
+    if mode not in TURN_MODES:
+        raise ValueError('mode is one of ' + ', '.join(TURN_MODES))
+    prelim = contract_node_named(_contracts(host, host.get_task(task_id)), node.get('node_contract'))
+    secret = secrets.token_hex(16)
+    now = time.time()
+    values = dict(turn_id=f'{node_id}-{attempt}-{secret[:8]}', node_id=node_id, attempt=attempt, graph_rev=graph['rev'],
+                  mode=mode, check_id=check_id,
+                  preliminary_digest=digest(prelim) if prelim else None, generation=node.get('checks_after'),
+                  token_sha256=hashlib.sha256(secret.encode()).hexdigest(), issued=now,
+                  deadline=now + max(0, float(deadline_s)))
+    host.append_observation(task_id, dict(kind=TURN_KIND, values=values,
+                                          host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler'),
+                                          limitations='A scheduler turn was opened; its outcome record closes it.'))
+    return dict(values, token=values['turn_id'] + '.' + secret)
+
+
+def turn_problems(host, task_id, token, node, prelim_digest, graph_rev):
+    """Why a proposal's turn token does not admit it now; empty when the turn is open and current."""
+    import hashlib
+    if not isinstance(token, str) or token.count('.') != 1:
+        return ['the proposal carries no valid scheduler turn token']
+    turn_id, secret = token.split('.')
+    entry = _turns(host, task_id).get(turn_id)
+    if entry is None or not hmac_equal(hashlib.sha256(secret.encode()).hexdigest(), entry[0]['token_sha256']):
+        return [f'no scheduler turn {turn_id} was issued for this task']
+    issued, _, ended = entry
+    found = []
+    if ended is not None:
+        found.append(f'scheduler turn {turn_id} has ended ({ended["outcome"]}); a late proposal is not admitted')
+    if issued['node_id'] != node['node_id']:
+        found.append(f'scheduler turn {turn_id} was issued for node {issued["node_id"]}')
+    if time.time() > issued['deadline']:
+        found.append(f'scheduler turn {turn_id} passed its deadline')
+    if issued['graph_rev'] != graph_rev:
+        found.append(f'the plan changed (revision {issued["graph_rev"]} to {graph_rev}) since this turn\'s brief; '
+                     'the next turn reads it again')
+    if issued['preliminary_digest'] != prelim_digest:
+        found.append('the preliminary node contract changed since this turn\'s brief')
+    if issued['generation'] != node.get('checks_after'):
+        found.append('the node was reopened since this turn\'s brief')
+    return found
+
+
+def hmac_equal(a, b):
+    import hmac
+    return hmac.compare_digest(str(a), str(b))
+
+
+def _turn_outcome(host, task_id, issued, rowid, returncode):
+    """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
+    from .scheduler_actions import CC_REQUEST_KIND, REPLAN_KIND, REVISION_KIND
+    node_id = issued['node_id']
+    kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND)
+    rows = host._db.execute('SELECT kind, "values" FROM observations WHERE task_id=? AND rowid>? AND kind IN '
+                            f'({", ".join("?" * len(kinds))}) ORDER BY rowid', (task_id, rowid, *kinds)).fetchall()
+    mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
+    refusals = [v for kind, v in mine if kind == REFUSAL_KIND]
+    detail = dict(proposals=len(mine), refusals=len(refusals))
+    revise = issued.get('mode') == 'revise'
+    for kind, v in mine:  # an action admitted in this turn decides it (a revise turn's final is its revision)
+        if kind == REVISION_KIND:
+            return 'revised', dict(detail, proposal_digest=v.get('digest'), revision=v.get('revision'))
+        if kind == FINAL_KIND and not revise:
+            return 'admitted', dict(detail, proposal_digest=v.get('digest'))
+        if kind == CC_REQUEST_KIND:
+            return 'cc_requested', detail
+        if kind == REPLAN_KIND:
+            return 'replan_requested', detail
+    graph_node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), {})
+    if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
+        return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
+    if refusals:
+        last = refusals[-1]
+        outcome = last.get('outcome') if last.get('outcome') in TURN_OUTCOMES else 'refused'
+        return outcome, dict(detail, proposal_digest=last.get('proposal_digest'),
+                             problems=[str(p)[:300] for p in (last.get('problems') or [])[:5]])
+    if returncode == 124:
+        return 'timeout', detail
+    if returncode not in (None, 0):
+        return 'transport_error', detail
+    return 'no_proposal', detail
+
+
+def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None):
+    """Host: record the one bounded outcome of a scheduler turn. Idempotent: a closed turn returns its record."""
+    host = getattr(store, '_store', store)
+    entry = _turns(host, task_id).get(turn_id)
+    if entry is None:
+        raise ValueError(f'No scheduler turn {turn_id} in task {task_id}')
+    issued, rowid, ended = entry
+    if ended is not None:
+        return ended
+    found, detail = _turn_outcome(host, task_id, issued, rowid, returncode)
+    if outcome is not None and found == 'no_proposal':
+        found = outcome
+    row = host.append_observation(task_id, dict(
+        kind=TURN_END_KIND, values=dict(turn_id=turn_id, node_id=issued['node_id'], attempt=issued['attempt'],
+                                        outcome=found, returncode=returncode, at=time.time(), **detail),
+        host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler'),
+        limitations='The outcome of one scheduler turn; the proposal records hold the detail.'))
+    return dict(row['values'], obs_id=row['obs_id'])
+
+
+def reconcile_turns(store, task_id):
+    """Close the turns a stopped controller left open (outcome from the records, else interrupted)."""
+    host = getattr(store, '_store', store)
+    return [close_turn(host, task_id, turn_id, None, outcome='interrupted')
+            for turn_id, (_, _, ended) in _turns(host, task_id).items() if ended is None]
+
+
+def turn_outcomes(store, task_id, node_id=None):
+    host = getattr(store, '_store', store)
+    return [dict(v, obs_id=o) for o, v, _ in _host_records(host, task_id, TURN_END_KIND)
+            if node_id is None or v.get('node_id') == node_id]
+
+
+# -- admission ---------------------------------------------------------------------------------------------
+
+def _owner_problems(host, task, task_id, node):
+    """Run-state reasons only the operator or the contract owner can resolve, rechecked inside admission."""
+    from .run_pause import current as paused
+    found = []
+    if node.get('hold'):
+        found.append(f'Node {node["node_id"]} is held by the operator: {node["hold"]}')
+    pause = paused(host, task_id)
+    if pause:
+        found.append(f'the run is paused by {pause.get("by")}: {pause.get("reason")}')
+    pin = (task.get('constraints') or {}).get('contract_sha256')
+    if pin:
+        from .contract import load_for_task
+        from .contract_v2 import file_sha256
+        try:
+            actual = file_sha256(load_for_task(task, task['contract_id']).path)
+        except (OSError, ValueError, AttributeError):
+            actual = None
+        if actual != pin:
+            found.append('the task contract no longer matches the sha256 the owner pinned; the owner re-pins or revises')
+    return found
+
+
+def _refuse(host, task_id, node, values, now):
+    refusals = host._db.execute('SELECT COUNT(*) FROM observations WHERE task_id=? AND kind=?',
+                                (task_id, REFUSAL_KIND)).fetchone()[0]
+    host._insert('observations', dict(
+        obs_id=f'{task_id}:final-refused:{node["node_id"]}:{refusals + 1}', task_id=task_id, source_artifacts=[],
+        kind=REFUSAL_KIND, values=dict(values, node_id=node['node_id'], node_contract=node['node_contract'], created=now),
+        error={}, host_run={}, confidence=None,
+        limitations='A refused final node contract proposal; nothing ran.', created=now))
+
+
+def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *, turn=None):
+    """Admit or refuse a proposed final node contract. Control code: it never edits the proposal.
+
+    Inside one transaction it rechecks the run state (operator hold, run pause, the owner's contract pin), the
+    scheduler turn when one is given (``turn``: the host-issued token), then the proposal's shape, never-weaker
+    against the preliminary contract, and the whole contract document.
+
+    Admitted: the final contract is recorded (digest, readable ``diff`` and lossless ``edits`` from the preliminary
+    one) and the graph node is marked finalized with the checks it implies. Admitted ahead of its dependencies
+    (``finalize_ahead_of_dependencies``): admitted with ``ahead_of`` naming the unfinished dependencies and its inputs
+    pending; it is a preview of the node's work and dispatches nothing until those dependencies are done, when the
+    dispatch binding (final_binding) freezes their actual accepted outputs. Reopening a dependency unfinalizes it.
+    Refused: the reasons and the outcome class (malformed, refused, stale, owner_decision_needed) are recorded and
+    returned; nothing else changes. ``final=None`` with a rationale reports a spec gap: the preliminary contract cannot
+    be met as written, so the planner or the contract owner decides. An exact repeat of an earlier final for the same
+    node contract (same contract, inputs and capsule versions) is refused: something must change.
+    """
+    from .node_contract import check_spec
+    from .node_finalize import EDITS_FORMAT, diff, digest, edits, is_preliminary, shape_problems
+    from .taskgraph import _apply_patch
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = getattr(store, '_store', store)
+    with host._transaction():
+        task = host.get_task(task_id)
+        graph = _graph(host, task_id)
+        nodes = {n['node_id']: n for n in graph['nodes']}
+        node = nodes.get(node_id)
+        if node is None:
+            raise ValueError('Unknown plan node: ' + str(node_id))
+        contracts = _contracts(host, task)
+        prelim = contract_node_named(contracts, node.get('node_contract'))
+        if not is_preliminary(prelim):
+            raise ValueError(f'Node {node_id} has no preliminary node contract')
+        if node.get('final_contract'):
+            raise ValueError(f'Node {node_id} already has a final node contract')
+        if node['state'] not in {'proposed', 'ready'}:
+            raise ValueError(f'Node {node_id} is {node["state"]}; only a node about to run is finalized')
+        unfinished = [d for d in node['depends_on'] if nodes[d]['state'] != 'done']
+        if unfinished and not (task.get('constraints') or {}).get('finalize_ahead_of_dependencies'):
+            raise ValueError('Finalize a node when it can run; waiting for ' + ', '.join(unfinished))
+        final_digest = digest(final) if isinstance(final, dict) else None
+        prelim_digest = digest(prelim)
+        turn_id = turn.split('.')[0] if isinstance(turn, str) else None
+        owner = _owner_problems(host, task, task_id, node)
+        stale = turn_problems(host, task_id, turn, node, prelim_digest, graph['rev']) if turn is not None else []
+        inputs, versions, bound = {}, {}, []
+        if owner:
+            found, outcome = owner + stale, 'owner_decision_needed'
+        elif stale:
+            found, outcome = stale, 'stale'
+        elif final is None and isinstance(rationale, str) and rationale.strip():
+            found, outcome = ['spec gap reported by the scheduler: the preliminary contract cannot be met as written; '
+                              'the planner or the contract owner decides'], 'owner_decision_needed'
+        else:
+            found = shape_problems(final)
+            if not isinstance(rationale, str) or not rationale.strip():
+                found.append('A final node contract needs a rationale')
+            outcome = 'malformed' if found else 'refused'
+            if not found:
+                from .contract import load_for_task
+                known = catalog()
+                found = proposal_problems(load_for_task(task, task['contract_id']), contracts, prelim, final, known, task)
+                inputs = _resolve(host, task, prelim, graph['nodes'], node)
+                bound = (final.get('work') or {}).get('bound_ccs') or []
+                versions = {cc: known.get(cc, {}).get('version') for cc in bound if isinstance(cc, str)}
+        repeat_key = digest(dict(final=final_digest, inputs=inputs, ccs=versions, source=task.get('source')))
+        if not found and not unfinished:
+            earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == node['node_contract']]
+            if any(r['repeat_key'] == repeat_key for r in earlier):
+                found = ['an identical final contract (same contract, inputs and capsule versions) already ran for '
+                         f'{node["node_contract"]} without completing; something must change']
+        now = time.time()
+        if found:
+            _refuse(host, task_id, node, dict(by=by, problems=found, outcome=outcome, proposal_digest=final_digest,
+                                              rationale=rationale if isinstance(rationale, str) else None,
+                                              turn_id=turn_id, spec_gap=final is None), now)
+            return dict(admitted=False, node_id=node_id, problems=found, outcome=outcome)
+        changes = diff(prelim, final)
+        record = dict(node_id=node_id, node_contract=node['node_contract'], digest=final_digest,
+                      preliminary_digest=prelim_digest, final=final, diff=changes,
+                      edits=dict(format=EDITS_FORMAT, ops=edits(prelim, final)), rationale=rationale, by=by,
+                      inputs=inputs, cc_versions=versions, repeat_key=repeat_key, turn_id=turn_id,
+                      generation=node.get('checks_after'), created=now,
+                      **({'ahead_of': unfinished} if unfinished else {}))
+        earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == node['node_contract']]
+        host._insert('observations', dict(
+            obs_id=f'{task_id}:final:{node_id}:{len(earlier) + 1}:{final_digest[:12]}', task_id=task_id,
+            source_artifacts=[], kind=FINAL_KIND, values=record, error={}, host_run={}, confidence=None,
+            limitations='Admitted final node contract; it starts no work and accepts no output.', created=now))
+        view = _apply_patch(host, task_id, {'finalize': [dict(node_id=node_id, digest=final_digest,
+                                                                check=check_spec(final))]},
+                            graph['rev'], 0, scheduler=True)
+    return dict(admitted=True, outcome='admitted', node_id=node_id, digest=final_digest, diff=changes,
+                graph_rev=view['rev'], bound_ccs=bound)
