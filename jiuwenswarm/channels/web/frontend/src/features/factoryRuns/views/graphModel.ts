@@ -1,6 +1,11 @@
-import type { EvidenceFile, StoryEvent } from '../api';
-import type { CuratedReplay } from './storyModel.ts';
+import type { EvidenceFile, NodeCapsuleActivity, RunState, StoryEvent } from '../api';
+import type { CuratedReplay, ReplayNodePresentation } from './storyModel.ts';
 import { atlasTitle } from '../cc/atlasNames.ts';
+import type { NodeCheckIndex, NodeOperator } from './checkModel.ts';
+import { indexTaskGraphChecks, legacyTimelineActivity } from './taskGraphVerifierModel.ts';
+import { capsuleFactsAt, nodeVerifierAt, reopenBoundary, type NodeExecutionFacts } from './ccActivityModel.ts';
+
+export type { TimelineVerifierResult } from './ccActivityModel.ts';
 
 type Fields = Record<string, unknown>;
 type NodeKind = 'contract' | 'task' | 'step' | 'capsule' | 'entity' | 'group';
@@ -13,6 +18,7 @@ export type GraphNode = {
   details: Fields;
   state?: string;
   planId?: string;
+  boundCCs?: string[];
 };
 export type GraphLink = {
   source: string;
@@ -26,16 +32,36 @@ export type GraphModel = {
   links: GraphLink[];
   history: Fields[];
   taskId?: string;
+  taskChecks?: ReturnType<typeof indexTaskGraphChecks>;
+  defaultChecks?: Fields;
 };
-type GraphContext = { contract?: unknown; tasks?: readonly unknown[] };
+type GraphContext = {
+  contract?: unknown;
+  tasks?: readonly unknown[];
+  observations?: readonly unknown[];
+  nodePresentation?: Record<string, ReplayNodePresentation>;
+};
 export type GraphReplay = {
   events: readonly StoryEvent[];
   position: number;
   files?: readonly EvidenceFile[];
   curated?: CuratedReplay | null;
+  runState?: RunState;
+  liveDemo?: boolean;
   onOpenFile?: (path: string) => void;
+  onOpenNode?: (nodeId: string) => void;
+  replayByNode?: Map<string, unknown[]>;
+  /** Live and exported runs: per plan node checking records (GET /runs/{id} node_checks). */
+  checks?: NodeCheckIndex;
+  ccActivity?: Readonly<Record<string, NodeCapsuleActivity>>;
+  /** Live homes only: hold, release and reopen. */
+  operator?: NodeOperator;
 };
 type NodeProgress = { phase: 'upcoming' | 'seen' | 'current'; details?: Fields };
+export type TaskGraphTimelineNode = GraphNode & NodeExecutionFacts & {
+  replayState: 'done' | 'current' | 'not-reached' | 'stopped';
+  boundCCs: string[];
+};
 
 function record(value: unknown): Fields | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : undefined;
@@ -63,10 +89,10 @@ function builder(kind: GraphModel['kind']) {
   const nodes = new Map<string, GraphNode>();
   const links = new Map<string, GraphLink>();
   return {
-    node(type: NodeKind, key: string, details: Fields, title = key, planId?: string) {
+    node(type: NodeKind, key: string, details: Fields, title = key, planId?: string, boundCCs?: string[]) {
       const id = idOf(type, key);
       if (!nodes.has(id))
-        nodes.set(id, { id, label: title, kind: type, details, state: string(details.state), planId });
+        nodes.set(id, { id, label: title, kind: type, details, state: string(details.state), planId, boundCCs });
       return id;
     },
     link(source: string, target: string, kind: LinkKind, label?: string) {
@@ -139,10 +165,21 @@ function taskGraph(value: Fields, context: GraphContext): GraphModel | null {
   const tasks = rows(context.tasks).filter((task) => string(task.task_id));
   const taskId = string(value.task_id);
   const declarations = addRunContext(graph, record(context.contract), tasks, taskId);
+  const bindings = new Map<string, string[]>();
+  for (const observation of rows(context.observations)) {
+    if (observation.kind !== 'node_contract_final' || (observation.task_id && observation.task_id !== taskId)) continue;
+    const final = record(observation.values);
+    const id = string(final?.node_id);
+    const digest = string(final?.digest);
+    if (!id || !digest) continue;
+    const capsules = list(record(record(final?.final)?.work)?.bound_ccs).map(string);
+    bindings.set(JSON.stringify([id, digest]), [...new Set(capsules.filter((item) => item !== undefined))]);
+  }
   for (const node of rawNodes) {
     const id = string(node.node_id);
     if (!id) continue;
-    graph.node('step', id, node, string(node.title) ?? id, id);
+    const boundCCs = bindings.get(JSON.stringify([id, node.final_contract]));
+    graph.node('step', id, node, context.nodePresentation?.[id]?.title ?? string(node.title) ?? id, id, boundCCs);
   }
   for (const node of rawNodes) {
     const id = string(node.node_id);
@@ -157,7 +194,12 @@ function taskGraph(value: Fields, context: GraphContext): GraphModel | null {
     if (replacement) graph.link(target, idOf('step', replacement), 'superseded');
     addCapsules(graph, target, [node.capability], declarations);
   }
-  return graph.model(rows(value.history), taskId);
+  const task = tasks.find((item) => item.task_id === taskId);
+  return {
+    ...graph.model(rows(value.history), taskId),
+    taskChecks: indexTaskGraphChecks(context.observations ?? [], taskId),
+    defaultChecks: record(record(task?.constraints)?.node_checks),
+  };
 }
 
 function ontologyGraph(value: Fields): GraphModel | null {
@@ -249,7 +291,13 @@ function nodeEvent(node: Fields, event: StoryEvent) {
   );
 }
 
-function applyHistory(snapshots: Map<string, Fields>, patch: Fields, decisionRev: unknown, touched?: Set<string>) {
+function applyHistory(
+  snapshots: Map<string, Fields>,
+  patch: Fields,
+  decisionRev: unknown,
+  touched?: Set<string>,
+  onRestart?: (id: string) => void,
+) {
   for (const operation of ['add', 'update', 'cancel', 'supersede']) {
     for (const change of rows(patch[operation])) {
       const id = string(change.node_id);
@@ -281,6 +329,64 @@ function applyHistory(snapshots: Map<string, Fields>, patch: Fields, decisionRev
       }
     }
   }
+  for (const change of rows(patch.revise)) {
+    const id = string(change.node_id);
+    if (!id) continue;
+    const node = snapshots.get(id);
+    touched?.add(id);
+    if (change.action === 'add' && record(change.node)) {
+      snapshots.set(id, { state: 'proposed', depends_on: [], ...record(change.node) });
+    } else if (node && change.action === 'cancel') {
+      const { hold: _hold, ...fields } = node;
+      snapshots.set(id, { ...fields, state: 'cancelled', reason: change.reason });
+    } else if (node && change.action === 'update') {
+      const changed = Object.fromEntries(
+        ['title', 'kind', 'capability', 'check', 'resources', 'state', 'depends_on']
+          .filter((field) => field in change)
+          .map((field) => [field, change[field]]),
+      );
+      const next = { ...node, ...changed };
+      if (change.unfinalize) delete next.final_contract;
+      snapshots.set(id, next);
+    }
+  }
+  for (const change of rows(patch.finalize)) {
+    const id = string(change.node_id);
+    if (!id) continue;
+    const node = snapshots.get(id);
+    if (node) snapshots.set(id, { ...node, final_contract: change.digest, check: change.check });
+  }
+  for (const change of rows(patch.retire)) {
+    const id = string(change.node_id);
+    if (!id) continue;
+    const node = snapshots.get(id);
+    if (!node) continue;
+    touched?.add(id);
+    snapshots.set(id, { ...node, state: 'cancelled' });
+    for (const [otherId, other] of snapshots) {
+      if (list(other.depends_on).includes(id)) {
+        snapshots.set(otherId, { ...other, depends_on: list(other.depends_on).filter((dependency) => dependency !== id) });
+      }
+    }
+  }
+  for (const change of rows(patch.reopen)) {
+    const id = string(change.node_id);
+    if (!id || !snapshots.has(id)) continue;
+    const pending = new Set([id]);
+    for (const reopened of pending) {
+      const node = snapshots.get(reopened);
+      if (!node) continue;
+      if (reopened === id || !['cancelled', 'superseded', 'proposed'].includes(String(node.state))) {
+        const { final_contract: _final, hold: _hold, ...fields } = node;
+        touched?.add(reopened);
+        onRestart?.(reopened);
+        snapshots.set(reopened, { ...fields, state: 'proposed', evidence_ids: [], reason: change.reason });
+      }
+      for (const [otherId, other] of snapshots) {
+        if (list(other.depends_on).includes(reopened)) pending.add(otherId);
+      }
+    }
+  }
 }
 
 function graphNodesOf(event: StoryEvent | undefined) {
@@ -309,7 +415,9 @@ function curatedProgress(graph: GraphModel, replay: GraphReplay) {
 }
 
 export function graphProgress(graph: GraphModel, replay: GraphReplay): Map<string, NodeProgress> {
-  if (replay.events.some((event) => graphNodesOf(event).length)) return curatedProgress(graph, replay);
+  if (replay.curated || replay.events.some((event) => typeof event.step === 'number' && graphNodesOf(event).length)) {
+    return curatedProgress(graph, replay);
+  }
   const visible = replay.events.slice(0, Math.max(0, replay.position));
   const current = visible[visible.length - 1];
   const snapshots = new Map<string, Fields>();
@@ -326,7 +434,7 @@ export function graphProgress(graph: GraphModel, replay: GraphReplay): Map<strin
   const activeStep = (node: GraphNode) => {
     if (!node.planId || !current) return false;
     const details = graph.history.length ? snapshots.get(node.planId) : node.details;
-    return touched.has(node.planId) || Boolean(details && nodeEvent(details, current));
+    return touched.has(node.planId) || nodeMatches(node, graphNodesOf(current)) || Boolean(details && nodeEvent(details, current));
   };
   const hasActiveStep = graph.nodes.some(activeStep);
   const result = new Map<string, NodeProgress>();
@@ -350,6 +458,81 @@ export function graphProgress(graph: GraphModel, replay: GraphReplay): Map<strin
     }
   }
   return result;
+}
+
+/** Replay the committed task graph up to this story position. */
+export function taskGraphTimeline(graph: GraphModel, replay?: GraphReplay): TaskGraphTimelineNode[] {
+  if (graph.kind !== 'taskgraph') return [];
+  const nodes = graph.nodes.filter((node) => node.planId !== undefined);
+  const visible = replay?.events.slice(0, replay.position) ?? [];
+  const isLatest = !replay || replay.position >= replay.events.length;
+  // A curated scheduler overview can cite contracts from across the run.
+  // Its date does not advance the execution cursor.
+  const executionEvents = visible.filter(
+    (event) => !replay?.curated || !['node_contract_final', 'node_contract_refusal'].includes(event.kind),
+  );
+  const last = executionEvents[executionEvents.length - 1];
+  const cutoff = last?.created ?? -Infinity;
+  const eventIds = new Set(executionEvents.map((event) => event.id));
+  const history = [...graph.history].sort((a, b) => Number(a.rev) - Number(b.rev));
+  const completionOrder = new Map<string, number>();
+  let revision = 0;
+  for (const [index, entry] of history.entries()) {
+    const patch = record(entry.patch);
+    if (!patch) continue;
+    // A decision and the graph patch it committed have separate timestamps.
+    const matchingRecord =
+      eventIds.has(`${graph.taskId}:plan:${entry.rev}`) ||
+      (entry.origin === 'decision' && eventIds.has(`${graph.taskId}:decision:${entry.decision_rev}`));
+    if (matchingRecord || (typeof entry.created === 'number' && entry.created < cutoff)) revision = index + 1;
+    for (const node of [...rows(patch.add), ...rows(patch.update)]) {
+      const id = string(node.node_id);
+      if (!id) continue;
+      if (node.state === 'done' && !completionOrder.has(id)) completionOrder.set(id, index);
+    }
+  }
+  const orderOf = (node: GraphNode) => completionOrder.get(node.planId ?? '') ?? history.length;
+  if (!replay?.liveDemo) nodes.sort((a, b) => orderOf(a) - orderOf(b));
+  const states = new Map<string, Fields>();
+  const reopenedAt = new Map<string, number>();
+  for (const entry of replay ? history.slice(0, revision) : history) {
+    const patch = record(entry.patch);
+    if (!patch) continue;
+    const created = entry.created;
+    applyHistory(states, patch, entry.decision_rev, undefined, (id) => {
+      if (typeof created === 'number') reopenedAt.set(id, created);
+    });
+  }
+
+  const detailsOf = (node: GraphNode) =>
+    !replay || (isLatest && (!history.length || replay.liveDemo)) ? node.details : states.get(node.planId ?? '');
+  const stateOf = (node: GraphNode) => detailsOf(node)?.state;
+  const unresolved = (node: GraphNode) => !['done', 'cancelled', 'superseded'].includes(String(stateOf(node)));
+  const runState = replay?.runState;
+  const since = typeof runState?.since === 'string' ? Date.parse(runState.since) / 1000 : runState?.since;
+  const terminalReached =
+    (replay?.liveDemo && isLatest) || (runState?.source && eventIds.has(runState.source)) ||
+    (typeof since === 'number' && Number.isFinite(since) ? cutoff >= since : isLatest);
+  const stopped = runState?.state === 'stopped' && terminalReached;
+  const finished = runState?.state === 'finished' && terminalReached;
+  const active = replay?.liveDemo && isLatest ? nodes.find((node) => node.planId === runState?.node_id && unresolved(node)) : undefined;
+  const current = stopped || finished ? undefined : active ?? nodes.find(unresolved);
+  const recordsPath = replay?.files?.find((file) => file.path === 'records/observations.json')?.path;
+  const activityCutoff = replay && !(replay.liveDemo && isLatest) ? cutoff : Infinity;
+  return nodes.map((node) => {
+    let replayState: TaskGraphTimelineNode['replayState'] = 'not-reached';
+    if (stateOf(node) === 'done') replayState = 'done';
+    else if (node === current) replayState = 'current';
+    else if (stopped && unresolved(node)) replayState = 'stopped';
+    const planId = node.planId ?? '';
+    const activity = replay?.ccActivity?.[planId] ??
+      legacyTimelineActivity(graph.taskChecks?.get(planId) ?? [], node.boundCCs ?? [], recordsPath);
+    const boundary = reopenBoundary(activity, activityCutoff, reopenedAt.get(planId));
+    const capsuleFacts = capsuleFactsAt(activity, activityCutoff, boundary);
+    const boundCCs = capsuleFacts.map(({ id }) => id);
+    const nodeVerifier = nodeVerifierAt(activity, activityCutoff, boundary, replayState === 'done');
+    return { ...node, replayState, boundCCs, capsuleFacts, nodeVerifier };
+  });
 }
 
 /** Direct children: targets of a node's outgoing links. */

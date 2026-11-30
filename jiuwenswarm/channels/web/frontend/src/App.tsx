@@ -13,7 +13,8 @@ import { AssetPublishHost } from './components/AssetPublishDrawer';
 import { useState, useCallback, useEffect, useRef, Component, ReactNode, useMemo, lazy, Suspense, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChatPanel } from './components/ChatPanel';
 import { DesktopTextEditContextMenu } from './components/DesktopTextEditContextMenu';
-import { SessionSidebar } from './components/SessionSidebar';
+import { AppShell } from './components/AppShell';
+import { FactoryAudience } from './features/factoryRuns/FactoryAudience';
 import { SkillPanel } from './components/SkillPanel';
 import { AgentManagementPanel } from './components/AgentManagementPanel';
 import { FactoryRunsPage } from './features/factoryRuns/FactoryRunsPage';
@@ -3666,21 +3667,17 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
   }, [clearChatPanelResize, showWorkspaceDivider]);
 
   return (
-    <div
-      className={`shell shell--icon-rail ${activeNav === 'agents' ? 'shell--agent-management' : ''}`}
-      data-testid="app-shell"
-      data-session-id={sessionId}
+    <AppShell
+      sessionId={sessionId}
+      sidebar={{
+        activeNav,
+        onNavigate: handleNavigate,
+        onNewSession: handleNewSession,
+        showNewSession: false,
+        hiddenNavItems,
+        applicationPlugins: visibleApplicationPlugins,
+      }}
     >
-      {/* Navigation Sidebar */}
-      <SessionSidebar
-        activeNav={activeNav}
-        onNavigate={handleNavigate}
-        onNewSession={handleNewSession}
-        showNewSession={false}
-        hiddenNavItems={hiddenNavItems}
-        applicationPlugins={visibleApplicationPlugins}
-      />
-
       {modelSetupGuideStep !== null ? (
         <ModelSetupGuide
           step={modelSetupGuideStep}
@@ -4199,17 +4196,26 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
 
       {/* 登录弹窗：默认不显示，由 requestLogin() 等事件唤起 */}
       <LoginDialog />
-    </div>
+    </AppShell>
   );
 }
 
 function App({
   settingsPageDefinition,
   resolveSettingsRequest,
+  audience = false,
 }: {
   settingsPageDefinition: SettingsPageDefinition;
   resolveSettingsRequest: (openSourceRequest: SettingsRequest) => SettingsRequest;
+  audience?: boolean;
 }) {
+  if (audience) {
+    return (
+      <ErrorBoundary>
+        <FactoryAudience />
+      </ErrorBoundary>
+    );
+  }
   return (
     <ErrorBoundary>
       <DesktopTextEditContextMenu />

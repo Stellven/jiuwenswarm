@@ -40,9 +40,11 @@ def _benchmark_row(row):
 
 class MeasurementEvidence:
     def __init__(self, root):
-        self.root = Path(root).expanduser().resolve()
+        self.root = Path(root).expanduser().resolve() if root else None
 
     def _rows(self):
+        if self.root is None:
+            return {}  # No measurement root configured.
         path = self.root / 'LEDGER.jsonl'
         if path.is_symlink():
             raise ValueError('Ledger symlinks are not measurement evidence')

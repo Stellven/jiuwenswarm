@@ -32,6 +32,28 @@ def client(service):
     return TestClient(app)
 
 
+def test_demo_run_date_uses_recorded_task_creation(bundle):
+    task_file = bundle / 'records/tasks.json'
+    tasks = json.loads(task_file.read_text())
+    created = 1795713964.8986309
+    tasks[0]['created'] = created
+    task_file.write_text(json.dumps(tasks))
+    replay = bundle / 'replay.json'
+    replay.write_text(json.dumps(dict(
+        schema='factory.curated-replay/1', title='Demo contract', steps=[],
+        presentation_header=dict(objective='Read evidence', outcome='Done'),
+    )))
+    manifest = {p.relative_to(bundle).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in (task_file, replay, bundle / 'report.md')}
+    (bundle / 'MANIFEST.json').write_text(json.dumps(manifest))
+
+    service = FactoryHttpService(roots=[bundle])
+    row, = client(service).get('/api/factory/runs').json()['runs']
+    assert row['contract_demo']
+    assert row['created'] == created
+    assert row['updated'] == bundle.stat().st_mtime
+
+
 def test_manifest_mismatch_is_visible_and_missing_file_preserved(bundle):
     service = FactoryHttpService(roots=[bundle])
     rid = service.listing()['runs'][0]['id']
@@ -90,6 +112,26 @@ def test_sanitized_artifact_keeps_original_digest(bundle):
     assert 'a password' not in result['content']
     assert result['integrity'] == 'verified'
     assert result['sha256'] == manifest[target.name]
+
+
+@pytest.mark.parametrize(('source', 'expected'), [
+    (b'{ "version" : 8, "label": "\\u00e9" }\r\n', b'{ "version" : 8, "label": "\\u00e9" }\r\n'),
+    (b'{"nested":{"password":"overwritten value","password":"<redacted>"}}\n',
+     b'{\n  "nested": {\n    "password": "<redacted>"\n  }\n}'),
+])
+def test_json_file_keeps_original_format_when_safe(bundle, source, expected):
+    target = bundle / 'contract.json'
+    target.write_bytes(source)
+    manifest_path = bundle / 'MANIFEST.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest[target.name] = hashlib.sha256(source).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    service = FactoryHttpService(roots=[bundle])
+    rid = service.listing()['runs'][0]['id']
+    result = client(service).get(f'/api/factory/runs/{rid}/file', params={'path': target.name})
+    assert result.status_code == 200
+    assert result.json()['content'].encode() == expected
+    assert result.json()['sha256'] == manifest[target.name]
 
 
 def test_launch_rejects_cross_origin_unconfigured_and_arbitrary_payload(bundle):
@@ -208,3 +250,33 @@ def test_reviewed_template_metadata_lists_contract_and_capsules(tmp_path):
         dict(id='reviewed', name='Reviewed session', contract_id='example-contract',
              objective='A reviewed objective', capsules=['example.builder']),
     ]
+
+
+def test_completed_contracted_live_home_keeps_native_story_on_detail_and_poll(tmp_path):
+    home = tmp_path / 'native-home'
+    task_id = 'example-engine-build'
+    with Store(home) as store:
+        store.create_task(dict(task_id=task_id, contract_id=task_id, objective='Build an inference engine',
+                               budget={}, source={}))
+        store.append_observation(task_id, dict(obs_id='verified-output', kind='output_verified', values={}))
+        store.append_observation(task_id, dict(obs_id='completed-plan', kind='taskgraph_patch', values={
+            'rev': 1, 'parent_rev': 0, 'decision_rev': 0,
+            'patch': {'add': [
+                {'node_id': 'deliver', 'title': 'Deliver engine', 'kind': 'deliver', 'state': 'done',
+                 'evidence_ids': ['verified-output']},
+            ]},
+        }))
+
+    api = client(FactoryHttpService(roots=[home]))
+    runs = api.get('/api/factory/runs').json()['runs']
+    url = f"/api/factory/runs/{runs[0]['id']}"
+    response = api.get(url)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail['graph']['nodes'][0]['state'] == 'done'
+    assert detail['curated'] is None
+    assert any(event['id'] == 'completed-plan' for event in detail['events'])
+    response = api.get(url + '/story', params={'since': 1})
+    assert response.status_code == 200, response.text
+    assert response.json() == dict(events=detail['events'], cursor=len(detail['events']),
+                                   total=len(detail['events']), reset=True)

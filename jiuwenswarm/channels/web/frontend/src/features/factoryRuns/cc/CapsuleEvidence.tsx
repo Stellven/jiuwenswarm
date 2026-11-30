@@ -1,10 +1,44 @@
 import { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import type { CapsuleAnalysis, CapsuleDetail, CapsuleMeasurement } from './capsuleApi';
+import { capsuleFactsAt } from '../views/ccActivityModel';
+import { CapsuleFactStatus, transcriptActivity } from './BoundCapsules';
 import { AnalysisData } from './AnalysisData';
 import { Integrity, StructuredData } from './CapsuleMaterial';
 import { isRecord, numericColumns, readableName, tableData } from './capsuleModel';
 import { type CopyKey, useCapsuleCopy } from './copy';
-import { runHref } from './navigation';
+import { nodeHref, recordHref, runHref } from './navigation';
+
+export function CapsuleNodeActivity({ capsule }: { capsule: CapsuleDetail }) {
+  const { t } = useTranslation();
+  const activities = (capsule.evidence?.node_activity ?? []).flatMap((row) => {
+    const [fact] = capsuleFactsAt({ capsules: [row.capsule], closures: [], node_checks: [], reached: row.reached });
+    return fact ? [{ row, fact }] : [];
+  });
+  if (!activities.length) return null;
+  return (
+    <section className="cc-section" data-testid="factory-runs-capsule-node-activity">
+      <h2>{t('factoryRuns.ccActivity.inThisRun')}</h2>
+      <ul className="cc-artifact-list">
+        {activities.map(({ row, fact }) => (
+          <li key={row.run_id + '/' + row.node_id} data-testid="factory-runs-capsule-node-activity-row" data-variant={row.node_id}>
+            <div className="cc-artifact-name">
+              <small>{row.run_name}</small>
+              <a href={nodeHref(row.run_id, row.node_id, 'graph')} data-testid="factory-runs-capsule-node-activity-link">
+                {row.node_id}
+              </a>
+            </div>
+            <CapsuleFactStatus fact={fact} onOpenSource={(record) => {
+              const run = record.source_run_id ?? row.run_id;
+              window.location.hash = transcriptActivity(record) && record.path
+                ? runHref(run, record.path) : recordHref(run, record.id);
+            }} />
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 function number(value: number | null | undefined, unit = '', digits = 2): string {
   if (value == null || !Number.isFinite(value)) return '—';
@@ -173,7 +207,7 @@ export function CapsuleEvidenceView({
         </section>
       )}
       <section className="cc-section" data-testid="factory-runs-capsule-results-section">
-        <h2>{copy('results')}</h2>
+        <h2>Runtime stage · {copy('results')}</h2>
         {evidence.measurements.length ? (
           <MeasurementRows rows={evidence.measurements} />
         ) : (
@@ -388,7 +422,7 @@ export function BuilderRunEvidence({
       {run && (
         <dl className="cc-builder-grid">
           <div>
-            <dt>{copy('buildDigest')}</dt>
+            <dt>Factory stage · {copy('buildDigest')}</dt>
             <dd data-testid="factory-runs-capsule-binary-digest">
               {digest ? <code title={digest}>{digest}</code> : <span className="cc-muted">{copy('notRecorded')}</span>}
               {build?.artifact && <Integrity state={build.artifact.integrity} />}
@@ -396,21 +430,21 @@ export function BuilderRunEvidence({
             </dd>
           </div>
           <div>
-            <dt>{copy('parity')}</dt>
+            <dt>Runtime stage · {copy('parity')}</dt>
             <dd data-testid="factory-runs-capsule-parity" data-verdict={lab?.parity ?? undefined}>
               {copy(verdict(lab?.parity, 'parityMatch', 'parityMismatch'))}
               {lab?.parity != null && origin(lab)}
             </dd>
           </div>
           <div>
-            <dt>{copy('activation')}</dt>
+            <dt>Runtime stage · {copy('activation')}</dt>
             <dd data-testid="factory-runs-capsule-activation" data-verdict={lab?.activation ?? undefined}>
               {copy(verdict(lab?.activation, 'active', 'inactive'))}
               {lab?.activation != null && origin(lab)}
             </dd>
           </div>
           <div>
-            <dt>{copy('labNumbers')}</dt>
+            <dt>Runtime stage · {copy('labNumbers')}</dt>
             <dd data-testid="factory-runs-capsule-latest-lab">
               {!hasLabNumbers && <span className="cc-muted">{copy('notRecorded')}</span>}
               {measurements.length > 0 && (
