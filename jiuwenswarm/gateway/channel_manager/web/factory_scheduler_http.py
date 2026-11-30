@@ -22,7 +22,27 @@ from fastapi import FastAPI, HTTPException, Request
 from jiuwenswarm.factory import ai_planner, node_contract, run_pause, scheduler, scheduler_handoff, taskgraph
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.redact import sanitize
-from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import read_json_body
+
+LOOPBACK = {'127.0.0.1', '::1', 'localhost'}
+
+
+def check_origin(request: Request) -> None:
+    """Run-changing scheduler routes (init, finalize, start, operator) take a same-origin browser request, or a
+    request from this machine. X-Forwarded-Host is not trusted: any client can set it."""
+    from urllib.parse import urlsplit
+    origin = request.headers.get('origin')
+    host = request.headers.get('host') or ''
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.netloc and parsed.netloc == host:
+            return
+        if (parsed.hostname or '').lower() in LOOPBACK and host.rsplit(':', 1)[0].strip('[]').lower() in LOOPBACK:
+            return  # the local dev proxy (5175) forwarding to a loopback backend
+        raise HTTPException(403, 'Scheduler actions need a same-origin request')
+    client = request.client.host if request.client else ''
+    if client not in LOOPBACK:
+        raise HTTPException(403, 'Scheduler actions without an Origin are accepted only from this machine')
 
 PREFIX = '/api/factory/scheduler'
 
@@ -64,6 +84,8 @@ class FactorySchedulerService:
         self.active_controllers: dict[str, asyncio.Task] = {}
         if factory_service is not None:
             self.bind_factory_service(factory_service)
+
+    scheduler_runner = None  # one scheduler agent turn; tests inject a stand-in
 
     def bind_factory_service(self, factory_service) -> None:
         self.factory_service = factory_service
@@ -296,6 +318,7 @@ class FactorySchedulerService:
                 final=final if isinstance(final, dict) else None,
                 rationale=str(rationale) if rationale is not None else None,
                 preview_only=preview_only,
+                runner=self.scheduler_runner,  # None: the scheduler agent (scheduler_agent.run_subprocess)
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
