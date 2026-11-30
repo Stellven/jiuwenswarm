@@ -48,6 +48,15 @@ services:
       lab-manager:
         condition: service_healthy
 
+  # In-image checks without the loopback (smoke.sh runs the same commands as its toolchain and scheduler steps):
+  #   docker compose -p <project> -f compose.smoke.yaml run --rm checks     (FACTORY_IMAGE and SMOKE_SECRETS set as above)
+  checks:
+    <<: *smoke
+    profiles: ["checks"]
+    read_only: true
+    tmpfs: ["/tmp:rw,exec,size=512m", "/home/factory:rw,size=16m"]
+    command: ["sh", "-c", "sh deploy/factory/smoke_toolchain.sh && python scripts/factory/smoke_scheduler.py"]
+
 networks:
   default:
     labels:
