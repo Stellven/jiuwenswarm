@@ -68,6 +68,36 @@ Bearer tokens: the factory token opens requests, posts factory messages and uplo
 
 **Authorization stays per request.** A blob route accepts only a digest that the request's release names; any other digest is refused (`409 Blob not named by the release of this request`). The cache is shared, so a digest someone already sent is not sent again, but reading it needs a request that names it.
 
+## Quantized packs: who does what
+
+A quantized pack is hundreds of GB of GGUF shards. It is sent once. After that only what changed moves, and a
+dropped connection costs only the bytes that were in flight.
+
+| Step | Owner | What it does | Code |
+|---|---|---|---|
+| Plan the recipe | Factory (pack compiler CC, scheduler, node verifier) | `plan_recipe` with `keep_split`: output shards follow the source shards, so a recipe that changes some layers rewrites only the shards holding them. `verify_recipe` checks the recipe against the contract-pinned target before anything converts. | `ccs/weight_pack_compiler` |
+| Quantize | Factory (capped runner job) | Runs the recipe; writes the shards and a `factory.pack-manifest/1` (name, bytes, sha256 per shard). `verify_pack` checks the result. | `capped_run.py` |
+| Seal | Factory | `LabManager.release(..., shard_parts=True)`: each GGUF shard is named by its whole sha256 and by two parts, the **header** (metadata and tensor table, KB to MB) and the **data** (the tensor bytes). Paths stay in the factory. | `release.py`, `pack_parts.py` |
+| Negotiate | Factory asks, lab manager answers | One `POST .../blobs`: which whole shards the lab lacks. A shard the lab holds whole moves nothing. For the rest the factory asks again about their parts. | `lab_manager._push_release` |
+| Send | Factory | Only the missing parts, in 64 MiB ranged chunks, hashed while sent. A shard whose tensor data did not change moves only its header part. `llama-quantize --keep-split` writes the metadata into every shard, so this matters after a change of file type or imatrix metadata. | `blobstore.push`, `lab_http` |
+| Survive a drop | Both | Each part is an ordinary blob. The lab keeps the staged bytes (`blobs/partial/`); the next send continues from that offset after a broken link or a restart of either side. A part whose bytes do not hash to its name is discarded, never installed. | `blobstore.receive` |
+| Reassemble | Lab manager | When every part of a shard is present it concatenates them, checks the whole sha256, and only then installs the shard (`blobs/sha256/<whole>`). A mismatch installs nothing. It also reassembles before answering a negotiation, so parts that arrived earlier are never asked for again. | `lab_mailbox.assemble_shards`, `pack_parts.assemble` |
+| Keep | Lab manager | Keeps whole shards and parts across requests, pins what an admitted release uses, and collects the rest by LRU within a byte budget (`jiuwenswarm-factory cleanup`). | `blobstore`, `cleanup.py` |
+| Admit and run | Lab agent (another team's adapter is fine) | `admit` sees whole shards only, verifies them and exposes the pack as a read-only directory view. It never deals with parts. | `release.admit`, `lab_agent.py` |
+| Report | Lab agent → lab manager → factory | `factory.lab-report/1` with the admission receipt; the factory accepts it only for the release it sealed. | `lab_manager.report` |
+
+**Before sending**, either side can see the cost with `pack_parts.plan(members, have, old_headers, new_headers)`.
+It lists each shard as `have` (no bytes), `header` (header part only), `data` or `new`, with the bytes to send, and
+reads from the headers why a shard changed: which tensors were retyped or reshaped and which metadata keys differ.
+
+**Not the factory's job:** where the lab keeps its disks, how much cache it holds, when it evicts, which GPU runs the
+pack. **Not the lab manager's job:** choosing the quantization or judging the recipe; the node verifier and the
+scheduler settle that before a release exists.
+
+Measured on synthetic two-shard packs (`tests/factory/test_pack_parts.py`, over HTTP): a re-send moves 0 bytes; a
+metadata-only requant moves only the two header parts (under 5% of the pack); a part upload cut after 8 KiB resumes
+and moves exactly the rest; the reassembled shards admit with `--verify`.
+
 ## Admission (lab side)
 
 `LabAgent.admit(request_id)` (CLI: `lab-agent admit <request>`; the command stand-in does it before every run):
@@ -160,7 +190,7 @@ Inside the factory container on the x86-64 workstation (2 vCPU, -j4, Ninja, ccac
 | Build | 46 s first, 8 s warm | 33 s first, 5 s warm |
 | Scheduler smoke (5 scenarios) | 13 s, PASS | 6 s, PASS |
 | pytest spot subset (7 files, 97 tests) | 27 s, PASS | 15 s, PASS |
-| Loopback delivery + lab admission (2 � 2 MiB) | 13 s, PASS (loopback itself 0.6 s) | 7 s, PASS (0.44 s) |
+| Loopback delivery + lab admission (2 × 2 MiB) | 13 s, PASS (loopback itself 0.6 s) | 7 s, PASS (0.44 s) |
 | Whole run, warm | about 61 s | 33 s |
 | Left behind (containers, images, volumes, networks by the smoke label; token dirs) | none | none |
 

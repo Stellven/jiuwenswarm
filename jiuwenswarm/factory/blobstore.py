@@ -197,7 +197,10 @@ class BlobStore:
         ``link`` hard-links instead of copying (no extra bytes on disk). Use it only for a file
         the caller will never change again: the blob shares its inode and becomes read-only.
         """
-        source = Path(source)
+        from .pack_parts import Slice  # a byte range of a file (a shard part) is installed like a file
+        sliced = isinstance(source, Slice)
+        if not sliced:
+            source = Path(source)
         if sha256 and self.has(sha256, source.stat().st_size):
             return sha256, source.stat().st_size
         staging = self.root / 'partial'
@@ -205,7 +208,7 @@ class BlobStore:
         fd, temporary = tempfile.mkstemp(dir=staging, prefix='.put-')
         temporary = Path(temporary)
         try:
-            if link:
+            if link and not sliced:
                 os.close(fd)
                 temporary.unlink()
                 os.link(source, temporary)
@@ -422,7 +425,9 @@ def push(remote, request_id, items, parallel=None, progress=None):
     Asks the peer first (one round trip), then uploads only what is missing, resuming from the
     bytes it already staged. Returns ``dict(sent_bytes, skipped, sent)``.
     """
-    items = [(dict(sha256=d['sha256'], size=d['size'], name=d.get('name') or d['sha256'][:16]), Path(p)) for d, p in items]
+    from .pack_parts import Slice
+    items = [(dict(sha256=d['sha256'], size=d['size'], name=d.get('name') or d['sha256'][:16]),
+              p if isinstance(p, Slice) else Path(p)) for d, p in items]
     by_sha = {d['sha256']: (d, p) for d, p in items}
     missing = remote.blobs_missing(request_id, [d for d, _ in by_sha.values()])
     sent = []
