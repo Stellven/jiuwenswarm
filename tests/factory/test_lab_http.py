@@ -132,6 +132,7 @@ def test_uploads_resume_and_downloads_are_checked(server, tmp_path, monkeypatch)
     with pytest.raises(MailboxError):
         local.receive(request, 'b' * 64, 3, 0, io.BytesIO(b'abc'), 3)
     stored = root / 'requests' / request / 'files' / sha
+    stored.chmod(0o644)  # blobs are installed read-only; a tamperer has to change that first
     stored.write_bytes(b'x' + stored.read_bytes()[1:])
     cached = tmp_path / 'cache-lab2'
     with pytest.raises(MailboxError, match='differs from its digest'):

@@ -16,11 +16,22 @@ source dependencies, which the lab assembles into an image on its own hardware
 (``lab_build``, made with ``source_bundle``). The mailbox may
 be a directory or an HTTP address (``lab_http``), so the lab can be another machine.
 
-Routing (``$FACTORY_LAB_ROUTE``): ``queue`` lets the factory's own lab queue, the system
-behind ``factory.lab_client``, work every request it can run, in process, whenever the
-lab manager is asked for the status or the report. ``mailbox`` leaves every request to an
-external lab agent. ``auto`` (the default) is ``queue`` for a local mailbox and
-``mailbox`` for an HTTP one. A request the queue cannot run stays open for a lab agent.
+A **release** (``factory.release/1``, ``release``) names everything one delivery needs by
+digest: the source change, the engine image, the weight pack, the launch of every arm and the
+workload assets. ``release`` seals one from factory files; ``compose(..., release=digest)``
+puts it in the package; ``send`` first asks the lab manager which blobs it lacks and uploads
+only those (resumable, verified on both ends, bounded parallel), then posts the request. The
+lab admits the release (``release.admit``) before it loads anything, and its report carries
+that admission receipt, which ``report`` checks against the package.
+
+Routing (``$FACTORY_LAB_ROUTE``): ``mailbox`` leaves every request to the lab manager
+and its lab agents. Production names the lab manager with ``$FACTORY_LAB_MANAGER_URL``
+(an ``http(s)://`` endpoint); then the route is always ``mailbox`` and ``queue`` is refused.
+``queue`` is a development mode: the factory's own lab queue, the system behind
+``factory.lab_client``, works every request it can run, in process, whenever the lab
+manager is asked for the status or the report. ``auto`` (the default) is ``mailbox`` for an
+HTTP endpoint and ``queue`` (development) only for a local mailbox directory with no lab
+manager endpoint configured. A request the queue cannot run stays open for a lab agent.
 """
 from __future__ import annotations
 
@@ -32,7 +43,7 @@ import tempfile
 
 import yaml
 
-from .lab_mailbox import MailboxError, TERMINAL, canonical, open_mailbox, sha256_file
+from .lab_mailbox import MailboxError, TERMINAL, canonical, manager_url, open_mailbox, sha256_file
 from .store import NotFound, ScopeDenied
 
 PACKAGE = 'factory.lab-package/1'
@@ -210,6 +221,49 @@ def report_problems(report, package):
     return found
 
 
+def verdict_of(report):
+    """One word for a valid report: fail (a check failed), pass (completed, every check passed), or incomplete."""
+    verdicts = [row['verdict'] for row in report.get('checks', [])]
+    if 'fail' in verdicts or report.get('outcome') == 'failed':
+        return 'fail'
+    if report.get('outcome') == 'completed' and all(v == 'pass' for v in verdicts):
+        return 'pass'
+    return 'incomplete'
+
+
+def admission_problems(report, package, request_id=None):
+    """A package with a release needs a report that names the admission of that release."""
+    release = package.get('release')
+    admission = report.get('admission')
+    if not release:
+        return []
+    if not isinstance(admission, dict):
+        return ['admission: the package carries a release; the report must carry its admission receipt']
+    found = []
+    expected = dict(release_digest=release['digest'], package_id=package['package_id'],
+                    contract_sha256=package['contract']['sha256'])
+    if request_id:
+        expected['request_id'] = request_id
+    for key, value in expected.items():
+        if admission.get(key) != value:
+            found.append(f'admission/{key}: {admission.get(key)!r} is not {value!r}')
+    if admission.get('decision') != 'admitted':
+        found.append('admission/decision: the release was not admitted; nothing may have run')
+    launch = (release['document'].get('launch') or {}).get('digest')
+    if launch and admission.get('launch_digest') != launch:
+        found.append('admission/launch_digest: differs from the sealed launch')
+    engine = release['document'].get('engine') or {}
+    image = admission.get('image') or {}
+    for key, digest in (('manifest_digest', (engine.get('manifest') or {}).get('digest')),
+                        ('config_digest', (engine.get('config') or {}).get('digest'))):
+        if digest and image.get(key) != digest:
+            found.append(f'admission/image/{key}: differs from the sealed engine')
+    executable = (engine.get('executable') or {}).get('sha256')
+    if executable and admission.get('executable_sha256') != executable:
+        found.append('admission/executable_sha256: differs from the sealed engine executable')
+    return found
+
+
 # ---- the factory side ------------------------------------------------------------------
 class LabManager:
     def __init__(self, store, mailbox=None, route=None):
@@ -218,8 +272,11 @@ class LabManager:
         route = route or os.environ.get('FACTORY_LAB_ROUTE', 'auto')
         if route not in {'auto', 'queue', 'mailbox'}:
             raise ValueError('FACTORY_LAB_ROUTE is auto, queue or mailbox')
+        remote = str(getattr(self.mailbox, 'root', '')).startswith(('http://', 'https://'))
+        if route == 'queue' and (remote or manager_url()):
+            raise ValueError('The in-process lab queue is a development mode; a lab manager endpoint is configured')
         if route == 'auto':
-            route = 'mailbox' if str(getattr(self.mailbox, 'root', '')).startswith(('http://', 'https://')) else 'queue'
+            route = 'mailbox' if remote or manager_url() else 'queue'
         self.route = route
 
     def _advance(self, request_id, package):
@@ -389,7 +446,90 @@ class LabManager:
             draft = hook(task, config, contract, draft)
         return dict(lab_task=draft, problems=task_problems(draft, contract, digest))
 
-    def compose(self, task_id, lab_task, contract_id=None, node_id=None):
+    # ---- releases ---------------------------------------------------------------------
+    def release(self, task_id, source_artifact=None, pack_manifest=None, pack_files=(), pack_root=None,
+                engine=None, launch=None, workload=(), regenerate=None, contract_id=None):
+        """Seal a ``factory.release/1`` from factory results; return its digest and size.
+
+        ``source_artifact`` is a stored source bundle (``source_bundle``). The pack comes from a
+        ``factory.pack-manifest/1`` file or from ``pack_files`` in order. ``engine`` holds either
+        ``oci_layout`` (an OCI image layout directory: its blobs travel) or the image digests
+        (``manifest_digest``/``config_digest``) of an image the lab pulls or builds, plus
+        ``platform``, ``profile``, ``executable`` {path, sha256} and ``repository``.
+        ``launch`` maps arms to {argv, env, mounts, limits}. Local paths stay in the factory:
+        the release names content only, and the paths are kept in a private source map.
+        """
+        from . import release as rel
+        task = self.store.get_task(task_id)
+        contract, digest = self._contract(task, contract_id)
+        sections, sources = {}, {}
+        if source_artifact:
+            record = self.store.read_artifact(task_id, source_artifact)
+            path = self.store.home / record['location']
+            sections['source'] = rel.source_section(path)
+            sources[record['sha256']] = dict(artifact_id=source_artifact)
+        if pack_manifest or pack_files:
+            sections['pack'], found = rel.pack_section(pack_files, pack_manifest, pack_root)
+            sources.update({sha: dict(path=str(p)) for sha, p in found.items()})
+        if engine:
+            engine = dict(engine)
+            from .targets import PROFILES
+            profile = engine.get('profile') or contract_view(contract)['target']
+            requires = None
+            if isinstance(profile, str) and profile in PROFILES:
+                requires = dict(profile=profile, cuda=PROFILES[profile]['cuda'], sm=PROFILES[profile]['sm'])
+            sections['engine'], found = rel.engine_section(
+                engine.get('oci_layout'), engine.get('platform', 'linux/arm64'), requires, engine.get('executable'),
+                engine.get('entrypoint'), engine.get('repository'), engine.get('manifest_digest'),
+                engine.get('config_digest'), engine.get('index_digest'))
+            sources.update({sha: dict(path=str(p)) for sha, p in found.items()})
+        if launch:
+            sections['launch'] = rel.launch_section(launch)
+        if workload:
+            sections['workload'], found = rel.workload_section(workload)
+            sources.update({sha: dict(path=str(p)) for sha, p in found.items()})
+        if regenerate:
+            sections['regenerate'] = dict(regenerate)
+        sections['contract'] = dict(id=contract['contract_id'], sha256=digest)
+        document, release_digest = rel.make(**sections)
+        self._record(task_id, 'release:' + release_digest, (canonical(document) + '\n').encode(), 'application/vnd.factory.release+json')
+        # Where this factory keeps the bytes: never sent, only used by send.
+        self._record(task_id, 'release-sources:' + release_digest, (canonical(sources) + '\n').encode())
+        listed = rel.blobs(document)
+        return dict(release_digest=release_digest, blobs=len(listed), bytes=sum(b['size'] for b in listed),
+                    launch_digest=(sections.get('launch') or {}).get('digest'), document=document)
+
+    def _release(self, task_id, release_digest):
+        try:
+            document = json.loads(self.store.artifact_bytes(task_id, 'release:' + release_digest))
+        except NotFound:
+            raise ValueError('Unknown release; seal it with release first') from None
+        return document
+
+    def _push_release(self, task_id, request_id, package):
+        """Upload the release blobs the lab manager lacks; return what moved."""
+        from .blobstore import push
+        release_digest = package['release']['digest']
+        sources = json.loads(self.store.artifact_bytes(task_id, 'release-sources:' + release_digest))
+        from .release import blobs
+        items = []
+        for row in blobs(package['release']['document']):
+            where = sources.get(row['sha256'])
+            if where is None:
+                raise ValueError(f'release blob {row["sha256"][:16]}: this factory does not hold its bytes')
+            if where.get('artifact_id'):
+                record = self.store._get('artifacts', task_id, where['artifact_id'])
+                path = self.store.home / record['location']
+            else:
+                path = Path(where['path'])
+            items.append((row, path))
+        import time as _time
+        started = _time.monotonic()
+        moved = push(self.mailbox, request_id, items)
+        moved['seconds'] = round(_time.monotonic() - started, 3)
+        return moved
+
+    def compose(self, task_id, lab_task, contract_id=None, node_id=None, release=None):
         task = self.store.get_task(task_id)
         lab_task = parse_lab_task(lab_task)
         contract, digest = self._contract(task, contract_id or (lab_task.get('contract') or {}).get('id'))
@@ -414,10 +554,17 @@ class LabManager:
                        lab_task=lab_task, subjects=subjects,
                        contract=dict(id=contract['contract_id'], sha256=digest,
                                      format=contract_view(contract)['format'], document=dict(contract)))
+        if release:
+            document = self._release(task_id, release)
+            pinned = (document.get('contract') or {}).get('sha256')
+            if pinned and pinned != digest:
+                raise ValueError('The release was sealed under another contract digest than the lab task')
+            package['release'] = dict(digest=release, document=document, fetch=dict(blobs='lab-manager'))
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
                     contract_sha256=digest, tests=[t['id'] for t in lab_task['tests']],
+                    **({'release_digest': release} if release else {}),
                     subjects={name: s['verification'] for name, s in subjects.items()},
                     payloads={name: {k: s['payload'][k] for k in ('name', 'sha256', 'size', 'format')}
                               for name, s in subjects.items() if 'payload' in s})
@@ -456,26 +603,38 @@ class LabManager:
         request_id = 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
         self.mailbox.open_request(request_id, package)
         thread = self.mailbox.thread(request_id)
+        transfer = None
         if not any(m['type'] == 'request' for m in thread['messages']):
+            if package.get('release'):
+                transfer = self._push_release(task_id, request_id, package)
             files = []
             for name, subject in package['subjects'].items():
                 payload = subject.get('payload')
                 if payload:
+                    # The sealed digest is known: the lab manager is asked first, and holds it already
+                    # when any request sent the same bytes.
                     files.append(self.mailbox.attach(request_id, self._payload_path(task_id, payload),
-                                                     payload['name'], payload['media_type']))
+                                                     payload['name'], payload['media_type'], sha256=payload['sha256']))
                     if files[-1]['sha256'] != payload['sha256']:
                         raise ValueError(f'Payload of {name} changed after the package was sealed')
             lab_task = package['lab_task']
-            self.mailbox.post(request_id, 'factory', 'request', dict(
-                package_id=package_id, lab_task_id=lab_task['lab_task_id'], purpose=lab_task['purpose'],
-                lab_profile=lab_task.get('constraints', {}).get('lab_profile') or contract_view(package['contract']['document'])['target']),
-                files)
+            body = dict(package_id=package_id, lab_task_id=lab_task['lab_task_id'], purpose=lab_task['purpose'],
+                        lab_profile=lab_task.get('constraints', {}).get('lab_profile') or contract_view(package['contract']['document'])['target'])
+            if package.get('release'):
+                body['release_digest'] = package['release']['digest']
+            self.mailbox.post(request_id, 'factory', 'request', body, files)
+        values = dict(request_id=request_id, package_id=package_id, idem_key=idem_key,
+                      lab_task_id=package['lab_task']['lab_task_id'], contract=package['contract']['id'])
+        if package.get('release'):
+            values['release_digest'] = package['release']['digest']
         self._observation(task_id, request_id + ':request', dict(
-            kind='lab_request', values=dict(request_id=request_id, package_id=package_id, idem_key=idem_key,
-                                            lab_task_id=package['lab_task']['lab_task_id'], contract=package['contract']['id']),
+            kind='lab_request', values=values,
             source_artifacts=['lab-package:' + package_id],
             limitations='A request records what was asked of a lab, not that it was done.'))
-        return self.status(task_id, request_id)
+        status = self.status(task_id, request_id)
+        if transfer is not None:
+            status['transfer'] = transfer
+        return status
 
     def status(self, task_id, request_id):
         package = self._package_for(task_id, request_id)
@@ -559,11 +718,20 @@ class LabManager:
                 files = self._ingest_files(task_id, request_id, message['files'])
             except MailboxError as exc:
                 found.append(str(exc))
+        found += admission_problems(body, package, request_id) if not found else []
         record = self._record(task_id, f'{request_id}:report.json',(canonical(message) + '\n').encode())
         valid = not found
+        admission = body.get('admission') if valid else None
         values = dict(request_id=request_id, package_id=package['package_id'], valid=valid, problems=found,
                       lab_task_id=package['lab_task']['lab_task_id'], contract=package['contract']['id'],
-                      contract_sha256=package['contract']['sha256'])
+                      contract_sha256=package['contract']['sha256'],
+                      release_digest=(package.get('release') or {}).get('digest'),
+                      admission_id=(admission or {}).get('admission_id'),
+                      admitted_image=(admission or {}).get('image'),
+                      admitted_executable_sha256=(admission or {}).get('executable_sha256'),
+                      admitted_pack_sha256=((admission or {}).get('pack') or {}).get('sha256'),
+                      admitted_launch_digest=(admission or {}).get('launch_digest'),
+                      verdict=verdict_of(body) if valid else 'invalid')
         if valid:
             values.update(outcome=body['outcome'], lab=body['lab'], summary=body['summary'], setup=body.get('setup', {}),
                           results=body['results'], checks=body['checks'], not_run=body['not_run'], files=files)
@@ -597,8 +765,22 @@ def dispatch(store, task_id, operation, inputs):
         fields(inputs, {'arm_subjects', 'subjects', 'contract_id', 'lab_task_id', 'purpose'}, {'arm_subjects', 'subjects'})
         return manager.draft_task(task_id, **inputs)
     if operation == 'compose':
-        fields(inputs, {'lab_task', 'contract_id', 'node_id'}, {'lab_task'})
+        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release'}, {'lab_task'})
         return manager.compose(task_id, **inputs)
+    if operation == 'release':
+        fields(inputs, {'source_artifact', 'pack_manifest', 'pack_files', 'pack_root', 'engine', 'launch', 'workload',
+                        'regenerate', 'contract_id'}, set())
+        if host is not store:  # an agent: every file it names must be in its workspace
+            import os
+            roots = [Path(v).expanduser().resolve() for v in (os.environ.get('FACTORY_WORKSPACE'),) if v]
+            named = [inputs.get('pack_manifest'), inputs.get('pack_root'), *(inputs.get('pack_files') or []),
+                     *(inputs.get('workload') or []), (inputs.get('engine') or {}).get('oci_layout')]
+            for path in [p for p in named if p]:
+                if not roots or not any(Path(path).expanduser().resolve().is_relative_to(root) for root in roots):
+                    raise ScopeDenied('A release input must be inside the agent workspace')
+        result = manager.release(task_id, **inputs)
+        result.pop('document', None)
+        return result
     if operation == 'send':
         fields(inputs, {'package_id', 'idem_key'}, {'package_id', 'idem_key'})
         return manager.send(task_id, **inputs)

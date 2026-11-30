@@ -173,3 +173,18 @@ def test_base_fetched_shallow_from_the_repository(repo, tmp_path, monkeypatch):
     assert record['head_tree'] == made['head_tree'] and run_app(record) == 'stock 8'
     mirror = next((tmp_path / 'cache' / 'git').iterdir())
     assert (mirror / 'shallow').is_file()
+
+
+def test_same_build_key_returns_the_existing_receipt_without_compiling(repo, tmp_path):
+    from jiuwenswarm.factory import build_cache
+    root, base = repo
+    (root / 'util.c').write_text('int util(void){return 3;}\n')
+    make_bundle(root, base, tmp_path / 'a.tar', 'hello', include_base=True)
+    first = assemble(tmp_path / 'a.tar', tmp_path / 'cache')
+    again = assemble(tmp_path / 'a.tar', tmp_path / 'cache')
+    assert again['reused'] and again['build_key'] == first['build_key'] and run_app(again) == 'stock 3'
+    assert 'compile' not in again['seconds'] or again['seconds'] == first['seconds'] | {'reused_total': again['seconds']['reused_total']}
+    assert len(build_cache.reuses(tmp_path / 'cache' / 'receipts', first['build_key'])) == 1
+    # Another key (a changed flag set) builds, warm.
+    key = build_cache.key_for(first['head_tree'], 'r' * 64, ['-DX=1'], {'cmake': '3'}, 'linux/arm64')
+    assert key != first['build_key'] and build_cache.lookup(tmp_path / 'cache' / 'receipts', key) is None

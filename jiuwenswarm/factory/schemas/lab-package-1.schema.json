@@ -89,6 +89,46 @@
       "type": "string",
       "description": "Identity derived from the canonical sealed package.",
       "pattern": "^labpkg-[0-9a-f]{32}$"
+    },
+    "release": {
+      "type": "object",
+      "description": "Optional release (factory.release/1) the lab admits before it loads anything. Additive: packages without it are unchanged.",
+      "additionalProperties": false,
+      "required": [
+        "digest",
+        "document"
+      ],
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/sha256",
+          "description": "SHA-256 of the canonical release document."
+        },
+        "document": {
+          "type": "object",
+          "description": "The release document; validate it with release-1.schema.json."
+        },
+        "fetch": {
+          "type": "object",
+          "description": "Where the bytes come from; not part of the release identity.",
+          "properties": {
+            "blobs": {
+              "enum": [
+                "lab-manager",
+                "none"
+              ],
+              "description": "lab-manager: the factory uploads missing blobs to the lab manager cache before the request."
+            },
+            "registry": {
+              "type": "string",
+              "description": "Registry the lab may pull the engine from by digest."
+            },
+            "regenerate": {
+              "type": "boolean",
+              "description": "The lab manager may rebuild the pack from the release regenerate recipe instead of fetching it."
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {

@@ -335,30 +335,34 @@ class Store:
         installed = None
         temp = None
         try:
+            # Stage, hash and fsync the bytes before taking the SQLite writer lock: a large input
+            # (an engine archive, a pack shard) no longer blocks every other writer while it streams.
+            self.get_task(task_id)
+            root = self.home / 'artifacts'
+            root.mkdir(exist_ok=True)
+            self._fsync_dir(self.home)
+            fd, name = tempfile.mkstemp(prefix='.pending-', dir=root)
+            temp = Path(name)
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(fd, 'wb') as output:
+                if isinstance(data, bytes):
+                    output.write(data)
+                    digest.update(data)
+                    size = len(data)
+                else:
+                    with Path(data).open('rb') as source:
+                        for block in iter(lambda: source.read(1024 * 1024), b''):
+                            output.write(block)
+                            digest.update(block)
+                            size += len(block)
+                output.flush()
+                os.fsync(output.fileno())
+            self._fault('artifact_temp_fsynced')
+            sha256 = digest.hexdigest()
+            # Short registration: install by rename and insert, under BEGIN IMMEDIATE so a
+            # concurrent cleanup of an unreferenced blob cannot interleave.
             with self._transaction():
-                self.get_task(task_id)
-                root = self.home / 'artifacts'
-                root.mkdir(exist_ok=True)
-                self._fsync_dir(self.home)
-                fd, name = tempfile.mkstemp(prefix='.pending-', dir=root)
-                temp = Path(name)
-                digest = hashlib.sha256()
-                size = 0
-                with os.fdopen(fd, 'wb') as output:
-                    if isinstance(data, bytes):
-                        output.write(data)
-                        digest.update(data)
-                        size = len(data)
-                    else:
-                        with Path(data).open('rb') as source:
-                            for block in iter(lambda: source.read(1024 * 1024), b''):
-                                output.write(block)
-                                digest.update(block)
-                                size += len(block)
-                    output.flush()
-                    os.fsync(output.fileno())
-                self._fault('artifact_temp_fsynced')
-                sha256 = digest.hexdigest()
                 try:
                     existing = self._get('artifacts', task_id, artifact_id)
                 except NotFound:
@@ -374,7 +378,10 @@ class Store:
                     destination.parent.mkdir(exist_ok=True)
                     self._fsync_dir(root)
                     if destination.exists():
-                        self._verify_blob(destination, sha256, size)
+                        if destination.stat().st_size != size:
+                            raise PersistenceFailed('Artifact integrity check failed')
+                        if not self._db.execute('SELECT 1 FROM artifacts WHERE sha256=? LIMIT 1', (sha256,)).fetchone():
+                            self._verify_blob(destination, sha256, size)  # an orphan from a crash: check it once
                     else:
                         os.replace(temp, destination)
                         temp = None
@@ -384,7 +391,7 @@ class Store:
                     self._fault('artifact_dir_fsynced')
                     result = self._insert('artifacts', dict(artifact_id=artifact_id, task_id=task_id, sha256=sha256, size=size, media_type=media_type, producer_attempt=producer_attempt, location=location.as_posix(), complete=True, created=time.time()))
             return result
-        except Exception:
+        except Exception as exc:
             # BEGIN IMMEDIATE prevents another writer from adopting an uncommitted blob.
             # Do not remove a blob if a later writer has already referenced it.
             if installed is not None:
@@ -392,6 +399,8 @@ class Store:
                     if not self._db.execute('SELECT 1 FROM artifacts WHERE sha256=?', (installed.name,)).fetchone():
                         installed.unlink(missing_ok=True)
                         self._fsync_dir(installed.parent)
+            if isinstance(exc, OSError):
+                raise PersistenceFailed('Store persistence failed') from exc
             raise
         finally:
             if temp is not None:

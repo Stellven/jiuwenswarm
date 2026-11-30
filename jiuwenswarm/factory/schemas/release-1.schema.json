@@ -1,0 +1,523 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory.release/1",
+  "title": "Release, format 1",
+  "description": "Everything a lab needs for one delivery, named by content. The release digest is the SHA-256 of the canonical document. Fetch locations are not part of it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "factory.release/1",
+      "description": "Release format."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Source change and build provenance.",
+      "required": [
+        "bundle",
+        "base_commit",
+        "head_tree",
+        "patch",
+        "recipe"
+      ],
+      "properties": {
+        "bundle": {
+          "$ref": "#/$defs/blob"
+        },
+        "repository": {
+          "type": "string",
+          "description": "Public repository or fork holding the base commit."
+        },
+        "base_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Full git object id."
+        },
+        "head_tree": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Full git object id."
+        },
+        "patch": {
+          "type": "object",
+          "required": [
+            "sha256",
+            "size"
+          ],
+          "additionalProperties": false,
+          "description": "Binary git diff from the base commit.",
+          "properties": {
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Bytes."
+            }
+          }
+        },
+        "deps": {
+          "type": "array",
+          "description": "Source dependencies, each a base commit plus a diff.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "base_commit",
+              "head_tree",
+              "patch"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Dependency name."
+              },
+              "base_commit": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "Full git object id."
+              },
+              "head_tree": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "Full git object id."
+              },
+              "patch": {
+                "type": "object",
+                "required": [
+                  "sha256",
+                  "size"
+                ],
+                "additionalProperties": false,
+                "description": "Binary git diff from the base commit.",
+                "properties": {
+                  "sha256": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Bytes."
+                  }
+                }
+              },
+              "cmake_var": {
+                "type": "string",
+                "description": "CMake variable that receives its directory."
+              }
+            }
+          }
+        },
+        "recipe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name"
+          ],
+          "description": "Build recipe by name and definition digest.",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "Recipe name."
+            },
+            "sha256": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Digest of the canonical recipe definition."
+            }
+          }
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra CMake flags."
+        },
+        "toolchain": {
+          "type": "string",
+          "description": "Toolchain or builder image identity."
+        },
+        "target_platform": {
+          "type": "string",
+          "description": "os/arch the build targets."
+        }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Engine image by digest.",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Optional registry repository."
+        },
+        "index_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "manifest": {
+          "$ref": "#/$defs/descriptor"
+        },
+        "config": {
+          "$ref": "#/$defs/descriptor"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/descriptor"
+          },
+          "description": "Layers, when the image ships as blobs."
+        },
+        "platform": {
+          "type": "object",
+          "description": "Image platform.",
+          "required": [
+            "os",
+            "architecture"
+          ],
+          "properties": {
+            "os": {
+              "type": "string",
+              "description": "OS."
+            },
+            "architecture": {
+              "type": "string",
+              "description": "CPU architecture."
+            },
+            "variant": {
+              "type": "string",
+              "description": "Variant."
+            }
+          }
+        },
+        "requires": {
+          "type": "object",
+          "description": "Target requirements.",
+          "properties": {
+            "profile": {
+              "type": "string",
+              "description": "Target profile."
+            },
+            "cuda": {
+              "type": "string",
+              "description": "CUDA major."
+            },
+            "sm": {
+              "type": "string",
+              "description": "SM."
+            }
+          }
+        },
+        "entrypoint": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Image entrypoint."
+        },
+        "executable": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "sha256"
+          ],
+          "description": "Executable inside the image.",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Path inside the image."
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "manifest"
+          ]
+        },
+        {
+          "required": [
+            "config"
+          ]
+        }
+      ]
+    },
+    "pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "first",
+        "members",
+        "bytes",
+        "format"
+      ],
+      "description": "Weight pack.",
+      "properties": {
+        "manifest": {
+          "$ref": "#/$defs/blob"
+        },
+        "first": {
+          "type": "string",
+          "description": "File the engine opens."
+        },
+        "format": {
+          "enum": [
+            "gguf-split",
+            "files"
+          ],
+          "description": "Pack layout."
+        },
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/blob"
+          },
+          "description": "Ordered members."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total bytes."
+        }
+      }
+    },
+    "launch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arms",
+        "digest"
+      ],
+      "description": "Effective launch per arm.",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "arms": {
+          "type": "object",
+          "description": "Arms by id.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "argv": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Arguments after the entrypoint; {pack}, {workload}, {output} name logical mounts."
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Environment."
+              },
+              "mounts": {
+                "type": "array",
+                "description": "Logical mounts; the lab maps roles to its own paths.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "role",
+                    "target"
+                  ],
+                  "properties": {
+                    "role": {
+                      "enum": [
+                        "pack",
+                        "workload",
+                        "output",
+                        "scratch"
+                      ],
+                      "description": "Logical role."
+                    },
+                    "target": {
+                      "type": "string",
+                      "description": "Path inside the container."
+                    },
+                    "readonly": {
+                      "type": "boolean",
+                      "description": "Read-only mount."
+                    }
+                  }
+                }
+              },
+              "limits": {
+                "type": "object",
+                "description": "Requested resource limits.",
+                "properties": {
+                  "memory_bytes": {
+                    "type": "integer",
+                    "description": "Memory cap."
+                  },
+                  "swap_bytes": {
+                    "type": "integer",
+                    "description": "Swap cap."
+                  },
+                  "gpus": {
+                    "type": "integer",
+                    "description": "GPUs."
+                  },
+                  "cpus": {
+                    "type": "number",
+                    "description": "CPUs."
+                  },
+                  "device_budget_mib": {
+                    "type": "integer",
+                    "description": "Device memory budget."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assets"
+      ],
+      "description": "Prompts, profiles and other workload inputs.",
+      "properties": {
+        "assets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/blob"
+          },
+          "description": "Assets."
+        }
+      }
+    },
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "sha256"
+      ],
+      "description": "Pinned contract.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Contract id."
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "regenerate": {
+      "type": "object",
+      "description": "Optional recipe to regenerate a pack instead of moving it: checkpoint digest, recipe digest, tool version. The lab manager chooses.",
+      "properties": {
+        "checkpoint_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "recipe_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "tool": {
+          "type": "string",
+          "description": "Tool and version."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 (64 hex) of the exact bytes."
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "OCI digest."
+    },
+    "blob": {
+      "type": "object",
+      "description": "A blob named by content.",
+      "required": [
+        "name",
+        "sha256",
+        "size"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Relative file name (no root, no ..).",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+/-]{0,511}$"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Bytes."
+        },
+        "media_type": {
+          "type": "string",
+          "description": "Media type."
+        },
+        "role": {
+          "enum": [
+            "shard",
+            "sidecar",
+            "tokenizer",
+            "workload",
+            "source"
+          ],
+          "description": "What the blob is for."
+        }
+      }
+    },
+    "descriptor": {
+      "type": "object",
+      "required": [
+        "digest"
+      ],
+      "additionalProperties": false,
+      "description": "OCI descriptor.",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Bytes."
+        },
+        "media_type": {
+          "type": "string",
+          "description": "Media type."
+        }
+      }
+    }
+  }
+}

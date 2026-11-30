@@ -1,4 +1,12 @@
-"""Native CUDA 13/SM121 Strata builder; no development image or model access."""
+"""CUDA 13/SM121 Strata and llama-server builder; no development image or model access.
+
+The builder and the target are separate: the build runs natively on an arm64 host, or on an
+x86-64 host with the CUDA 13 cross toolchain (``$FACTORY_CROSS_TOOLCHAIN``, the CMake toolchain
+file in ``labkit/cross``). Target GPU checks (other compute on the GPU, free memory) run only when
+the builder is the target itself (an arm64 host with ``nvidia-smi``); a build server never
+needs a GPU. The image uses the one runtime layout of ``lab_build`` (``layers/toolkit``,
+``layers/ggml``, ``layers/engine``, ``layers/bin``), so an unchanged library is an unchanged layer.
+"""
 import argparse
 import hashlib
 import json
@@ -182,6 +190,60 @@ def native_compile_argv(image, source, dependency, build, out, flags, *, name=No
     return [*argv, '--entrypoint', '/usr/bin/python3', image, '-c', NATIVE_COMPILE,
             str(source), str(build), str(out/'image/app'), str(out/'native-compile.json'), json.dumps(flags), build_target]
 
+def needed_libraries(executable, search_dirs, readelf=None):
+    """Shared libraries an ELF needs (DT_NEEDED, transitively) found in ``search_dirs``.
+
+    Uses ``readelf``, so it works for a cross-built arm64 binary on an x86-64 builder, where
+    ``ldd`` cannot run the target loader.
+    """
+    readelf = readelf or os.environ.get('FACTORY_READELF') or shutil.which('readelf') or 'readelf'
+    found, queue, seen = [], [Path(executable)], set()
+    while queue:
+        current = queue.pop()
+        dynamic = subprocess.run([readelf, '-d', str(current)], capture_output=True, text=True).stdout
+        for name in re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', dynamic):
+            if name in seen:
+                continue
+            seen.add(name)
+            for directory in search_dirs:
+                candidate = Path(directory) / name
+                if candidate.is_file():
+                    found.append(candidate)
+                    queue.append(candidate.resolve())
+                    break
+    return found
+
+
+def builder_route(machine=None):
+    """``native`` on arm64, ``cross`` on x86-64 with a configured cross toolchain, else refused."""
+    machine = machine or platform.machine()
+    if machine in ('aarch64', 'arm64'):
+        return 'native', None
+    toolchain = os.environ.get('FACTORY_CROSS_TOOLCHAIN')
+    if machine in ('x86_64', 'amd64') and toolchain:
+        if not Path(toolchain).is_file():
+            raise ValueError('FACTORY_CROSS_TOOLCHAIN does not name a CMake toolchain file')
+        return 'cross', toolchain
+    raise ValueError('Spark builds need a native ARM64 host or a cross toolchain ($FACTORY_CROSS_TOOLCHAIN); '
+                     'emulation is not admitted')
+
+
+def builder_is_target():
+    """The build runs on the target machine (an arm64 host with an NVIDIA GPU): apply its GPU admission."""
+    if os.environ.get('FACTORY_BUILD_ON_TARGET') in {'0', '1'}:
+        return os.environ['FACTORY_BUILD_ON_TARGET'] == '1'
+    return platform.machine() in ('aarch64', 'arm64') and shutil.which('nvidia-smi') is not None
+
+
+def stage_image(out, app, executable_name):
+    """Split the staged app into the runtime layers (``lab_build.stage_runtime``); return them."""
+    from jiuwenswarm.factory.lab_build import stage_runtime
+    context = out / 'image'
+    layers = stage_runtime(context, sorted(p for p in app.iterdir() if p.is_file()), {executable_name})
+    (context / '.dockerignore').write_text('app/\n')
+    return layers
+
+
 def owner_native_overlap(a, gpu, available):
     role = os.getenv('SPARK_OWNER_BUILD')
     allowed = {
@@ -255,8 +317,10 @@ def main():
             record['phase_seconds'][name] = time.monotonic() - phase_started
         return (out/(name+'.log')).read_text().strip()
     try:
-        if platform.machine() not in ('aarch64', 'arm64'):
-            raise ValueError('Spark builds require a native ARM64 host; emulation is not admitted')
+        route, toolchain = builder_route()
+        record['builder'] = dict(route=route, host_architecture=platform.machine(), target_platform='linux/arm64')
+        if route == 'cross' and (a.verify_image or a.delivery == 'native'):
+            raise ValueError('The image check and native delivery run on the target; build them there')
         if run('head',['git','-C',source,'rev-parse','HEAD']) != a.commit or run('clean',['git','-C',source,'status','--porcelain','--untracked-files=all']):
             raise ValueError('Source changed')
         dependency = Path(a.dependency)
@@ -306,6 +370,8 @@ def main():
             flags = build_flags(a.build_target, dependency)
         if a.verify_image:
             flags.extend(metadata_flags)
+        if route == 'cross':
+            flags = [*flags, '-DCMAKE_TOOLCHAIN_FILE=' + toolchain, '-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON']
         record['flags'] = flags
         builder_image = os.environ.get('FACTORY_NATIVE_BUILDER_IMAGE')
         if a.delivery == 'native' and builder_image:
@@ -319,15 +385,19 @@ def main():
             record['toolchain'] = {t:run(t,[t,'--version']) for t in ('nvcc','gcc','cmake', 'make' if generator == 'Unix Makefiles' else 'ninja')}
             if 'release 13.' not in record['toolchain']['nvcc']:
                 raise ValueError('CUDA 13 compiler required')
-        # Host compute admission supplements shared queue exclusivity.
-        gpu = run('gpu-admission',['nvidia-smi','--query-compute-apps=pid,process_name','--format=csv,noheader'])
-        available = int(next(l.split()[1] for l in Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))
-        record['admission'] = dict(gpu_processes=gpu, available_kib=available)
-        overlap = owner_native_overlap(a, gpu, available)
-        if overlap:
-            record['admission']['owner_overlap'] = overlap
-        elif gpu or available < 16*1024**2:
-            raise ValueError('Unrelated compute or insufficient available memory')
+        # Host compute admission supplements shared queue exclusivity, when the builder is the target.
+        overlap = None
+        if builder_is_target():
+            gpu = run('gpu-admission',['nvidia-smi','--query-compute-apps=pid,process_name','--format=csv,noheader'])
+            available = int(next(l.split()[1] for l in Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))
+            record['admission'] = dict(gpu_processes=gpu, available_kib=available)
+            overlap = owner_native_overlap(a, gpu, available)
+            if overlap:
+                record['admission']['owner_overlap'] = overlap
+            elif gpu or available < 16*1024**2:
+                raise ValueError('Unrelated compute or insufficient available memory')
+        else:
+            record['admission'] = dict(skipped='the builder is not the target; target GPU checks run at target execution')
         identity = dict(build_target=a.build_target, source=record['source'], toolchain=record['toolchain'], flags=flags, dependency=record['dependency'],
                         environment={k:os.environ.get(k) for k in ('PATH','CC','CXX','CUDAHOSTCXX','CUDACXX','CFLAGS','CXXFLAGS','LDFLAGS','LD_LIBRARY_PATH')},
                         recipe_sha256=hashlib.sha256((Path(__file__).resolve().parents[2]/'deploy/spark/Runtime.Dockerfile').read_bytes()).hexdigest(),
@@ -358,13 +428,20 @@ def main():
             executable = build/('bin/'+a.build_target if a.build_target=='llama-server' else a.build_target)
             shutil.copy2(executable,app/executable.name)
             # Include non-system shared dependencies resolved by the actual executable.
-            ldd = run('ldd',['ldd',executable])
-            record['linked_libraries'] = ldd
-            for line in ldd.splitlines():
-                if '=>' in line:
-                    path = Path(line.split('=>',1)[1].strip().split()[0])
-                    if path.is_file() and (str(path).startswith('/usr/local/cuda') or path.is_relative_to(build)):
-                        shutil.copy2(path,app/path.name)
+            if route == 'cross':
+                cuda = Path(os.environ.get('CUDA_TOOLKIT_ROOT', '/usr/local/cuda'))
+                libraries = needed_libraries(executable, [build / 'bin', cuda / 'targets/sbsa-linux/lib'])
+                record['linked_libraries'] = '\n'.join(str(p) for p in libraries)
+                for path in libraries:
+                    shutil.copy2(path, app / path.name)
+            else:
+                ldd = run('ldd',['ldd',executable])
+                record['linked_libraries'] = ldd
+                for line in ldd.splitlines():
+                    if '=>' in line:
+                        path = Path(line.split('=>',1)[1].strip().split()[0])
+                        if path.is_file() and (str(path).startswith('/usr/local/cuda') or path.is_relative_to(build)):
+                            shutil.copy2(path,app/path.name)
             record['executable_sha256'] = hashlib.sha256(executable.read_bytes()).hexdigest()
         if a.delivery == 'native':
             executable = app / 'llama-server'
@@ -377,7 +454,8 @@ def main():
         if a.build_target == 'llama-server':
             recipe_text = recipe_text.replace('/opt/strata','/opt/llamacpp').replace('strata-dsv41','llama-server')
         (out/'image/Dockerfile').write_text(recipe_text)
-        argv = ['docker','build','--network=none','--pull=false','-t',a.tag]
+        record['layers'] = stage_image(out, app, 'llama-server' if a.build_target == 'llama-server' else a.build_target)
+        argv = ['docker','build','--platform','linux/arm64','--network=none','--pull=false','-t',a.tag]
         from jiuwenswarm.factory.targets import labels
         for k,v in labels(a.target).items():
             argv += ['--label',k+'='+v]

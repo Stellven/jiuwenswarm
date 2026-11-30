@@ -5,6 +5,7 @@ One directory per lab request::
     <root>/requests/<request_id>/package.json         the sealed lab package (written once)
     <root>/requests/<request_id>/messages/<from>-<seq>.json
     <root>/requests/<request_id>/files/<sha256>        content-addressed attachments
+    <root>/blobs/sha256/<sha256>                       manager-wide verified blob cache
 
 Each side only ever creates its own message files (``factory-000001.json``,
 ``lab-000001.json``) and never rewrites one, so the directory can be copied or synced
@@ -21,6 +22,13 @@ The state of a request is folded from the lab's messages in order, plus whether 
 factory asked to cancel. Questions and answers never change the state, and can be sent
 at any time, including after the report.
 
+Attachments live once in a blob cache shared by every request (``blobstore``): a request's
+``files/<sha256>`` is a hard link to the cached blob, so the same bytes sent under another
+request, or sent again, are never stored or moved twice. A request whose package carries a
+release (``factory.release/1``) may also read and write the release's blobs by digest
+(``blobs_missing``, ``blob_upload``, ``blob_download``); a digest the package does not name is
+refused, so the cache is shared but every read is authorized by a request.
+
 The same mailbox can be reached over HTTP (``lab_http``): ``open_mailbox`` returns a local
 ``Mailbox`` for a directory and a ``RemoteMailbox`` for an ``http(s)://`` address, and both
 offer the same methods.
@@ -34,6 +42,8 @@ import os
 from pathlib import Path
 import re
 import tempfile
+
+from .blobstore import BlobError, BlobStore
 
 FORMAT = 'factory.lab-mailbox/1'
 MESSAGE = 'factory.lab-message/1'
@@ -72,9 +82,30 @@ def default_root(home=None):
     return home_path(home) / 'lab-mailbox'
 
 
+def manager_url():
+    """The configured lab manager endpoint (``$FACTORY_LAB_MANAGER_URL``), or None.
+
+    A factory that has one never falls back to a local directory: a different
+    ``$FACTORY_LAB_MAILBOX`` alongside it is a configuration error, not a choice.
+    """
+    url = (os.environ.get('FACTORY_LAB_MANAGER_URL') or '').strip().rstrip('/')
+    if not url:
+        return None
+    if not url.startswith(('http://', 'https://')):
+        raise ValueError('FACTORY_LAB_MANAGER_URL must be an http(s):// address')
+    other = (os.environ.get('FACTORY_LAB_MAILBOX') or '').strip().rstrip('/')
+    if other and other != url:
+        raise ValueError('FACTORY_LAB_MANAGER_URL and FACTORY_LAB_MAILBOX name different lab endpoints; set one')
+    return url
+
+
 def open_mailbox(spec=None, home=None, token=None):
-    """A mailbox for a directory or an ``http(s)://`` address (``$FACTORY_LAB_MAILBOX`` by default)."""
-    spec = str(spec or os.environ.get('FACTORY_LAB_MAILBOX') or default_root(home))
+    """A mailbox for a directory or an ``http(s)://`` address.
+
+    Default: the lab manager endpoint (``$FACTORY_LAB_MANAGER_URL``), else
+    ``$FACTORY_LAB_MAILBOX``, else a directory in the factory home (development).
+    """
+    spec = str(spec or manager_url() or os.environ.get('FACTORY_LAB_MAILBOX') or default_root(home))
     if spec.startswith(('http://', 'https://')):
         from .lab_http import RemoteMailbox
         return RemoteMailbox(spec, token)
@@ -179,6 +210,8 @@ class Mailbox:
     def __init__(self, root):
         self.root = Path(root).expanduser().resolve()
         self._verified = set()
+        self.blobs = BlobStore(self.root / 'blobs')
+        self._release_blobs = {}
 
     # ---- layout -----------------------------------------------------------------------
     def _dir(self, request_id):
@@ -216,29 +249,42 @@ class Mailbox:
             raise MailboxError('Unknown lab request')
         return json.loads(path.read_text(encoding='utf-8'))
 
-    def attach(self, request_id, source, name, media_type='application/octet-stream'):
-        """Copy a file into the request's content store in one pass; return its file reference."""
+    def attach(self, request_id, source, name, media_type='application/octet-stream', sha256=None):
+        """Store a file once in the blob cache (one pass), link it to the request; return its reference."""
         if not FILE_NAME.fullmatch(name or ''):
             raise MailboxError('Invalid attachment name')
+        self._dir(request_id)
+        try:
+            sha, size = self.blobs.put_file(source, sha256)
+        except BlobError as exc:
+            raise MailboxError(str(exc)) from None
+        self._link(request_id, sha)
+        return dict(name=name, sha256=sha, size=size, media_type=media_type)
+
+    def _link(self, request_id, sha256):
         files = self._dir(request_id) / 'files'
         files.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(dir=files, prefix='.pending-')
-        digest, size = hashlib.sha256(), 0
-        try:
-            with os.fdopen(fd, 'wb') as output, Path(source).open('rb') as stream:
-                for block in iter(lambda: stream.read(BLOCK), b''):
-                    digest.update(block)
-                    size += len(block)
-                    output.write(block)
-            sha = digest.hexdigest()
+        target = files / sha256
+        if not target.exists():
             try:
-                os.link(temporary, files / sha)
+                os.link(self.blobs.path(sha256), target)
             except FileExistsError:
                 pass
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-        self._verified.add(_stamp(files / sha))
-        return dict(name=name, sha256=sha, size=size, media_type=media_type)
+            except OSError:
+                import shutil
+                shutil.copyfile(self.blobs.path(sha256), target)
+        self._verified.add(_stamp(target))
+        return target
+
+    def adopt(self, request_id, sha256):
+        """Link an already cached blob to this request (no bytes move). Returns its size or None."""
+        if not SHA256.fullmatch(sha256 or ''):
+            raise MailboxError('Invalid file digest')
+        size = self.blobs.size(sha256)
+        if size is None:
+            return None
+        self._link(request_id, sha256)
+        return size
 
     def file_size(self, request_id, sha256):
         """Size of a stored attachment, or None. A partial upload is not stored."""
@@ -250,49 +296,91 @@ class Mailbox:
     def partial_size(self, request_id, sha256):
         if not SHA256.fullmatch(sha256 or ''):
             raise MailboxError('Invalid file digest')
-        path = self._dir(request_id) / 'files' / f'.partial-{sha256}'
-        return path.stat().st_size if path.is_file() else 0
+        self._dir(request_id)
+        return self.blobs.partial_size(sha256)
 
     def receive(self, request_id, sha256, size, offset, stream, length, limit=None):
         """Append ``length`` bytes at ``offset`` of an upload; install it once complete.
 
-        Uploads resume: a client asks for ``partial_size`` and sends the rest. The file is
-        installed under its digest only after the whole content hashes to ``sha256``.
-        Returns the bytes received so far.
+        Uploads resume: a client asks for ``partial_size`` and sends the rest. The bytes are
+        hashed as they arrive and installed in the blob cache only when the whole content hashes
+        to ``sha256``; then the request links to it. Returns the bytes received so far.
         """
         if self.file_size(request_id, sha256) is not None:
             return size
         if not isinstance(size, int) or size < 0 or (limit is not None and size > limit):
             raise MailboxError('File size is missing or over the limit')
-        files = self._dir(request_id) / 'files'
-        files.mkdir(parents=True, exist_ok=True)
-        partial = files / f'.partial-{sha256}'
-        have = partial.stat().st_size if partial.is_file() else 0
-        if offset != have or length < 0 or offset + length > size:
-            raise MailboxError(f'Upload offset {offset} does not continue the {have} bytes received')
-        with partial.open('ab') as output:
-            left = length
-            while left:
-                block = stream.read(min(BLOCK, left))
-                if not block:
-                    raise MailboxError('Upload ended early')
-                output.write(block)
-                left -= len(block)
-            output.flush()
-            os.fsync(output.fileno())
-        have += length
+        try:
+            have = self.blobs.receive(sha256, size, offset, stream, length)
+        except BlobError as exc:
+            raise MailboxError(str(exc)) from None
         if have == size:
-            digest, _ = sha256_file(partial)
-            if digest != sha256:
-                partial.unlink(missing_ok=True)
-                raise MailboxError('Uploaded content does not match its digest')
-            try:
-                os.link(partial, files / sha256)
-            except FileExistsError:
-                pass
-            partial.unlink(missing_ok=True)
-            self._verified.add(_stamp(files / sha256))
+            self._link(request_id, sha256)
         return have
+
+    # ---- release blobs (authorized per request) ----------------------------------------------
+    def release_blobs(self, request_id):
+        """Descriptors of the blobs the request's release names, by digest (empty without a release)."""
+        if request_id not in self._release_blobs:
+            package = self.package(request_id)
+            found = {}
+            if isinstance(package.get('release'), dict):
+                from .release import blobs
+                found = {row['sha256']: row for row in blobs(package['release']['document'])}
+            self._release_blobs[request_id] = found
+        return self._release_blobs[request_id]
+
+    def _authorized(self, request_id, sha256):
+        if not SHA256.fullmatch(sha256 or ''):
+            raise MailboxError('Invalid blob digest')
+        row = self.release_blobs(request_id).get(sha256)
+        if row is None:
+            raise MailboxError('Blob not named by the release of this request')
+        return row
+
+    def blobs_missing(self, request_id, wanted):
+        """The named blobs the cache lacks (with bytes already staged), so a sender moves only those."""
+        rows = [self._authorized(request_id, item['sha256']) for item in wanted]
+        return self.blobs.missing(rows)
+
+    def blob_size(self, request_id, sha256):
+        self._authorized(request_id, sha256)
+        return self.blobs.size(sha256)
+
+    def blob_receive(self, request_id, sha256, size, offset, stream, length):
+        row = self._authorized(request_id, sha256)
+        if size != row['size']:
+            raise MailboxError('Blob size differs from the release')
+        try:
+            return self.blobs.receive(sha256, size, offset, stream, length)
+        except BlobError as exc:
+            raise MailboxError(str(exc)) from None
+
+    def blob_upload(self, request_id, descriptor, source, progress=None):
+        """Local counterpart of the HTTP upload: copy a file into the cache. Returns bytes moved."""
+        self._authorized(request_id, descriptor['sha256'])
+        if self.blobs.has(descriptor['sha256'], descriptor['size']):
+            return 0
+        try:
+            self.blobs.put_file(source, descriptor['sha256'])
+        except BlobError as exc:
+            raise MailboxError(str(exc)) from None
+        return descriptor['size']
+
+    def blob_download(self, request_id, descriptor, store, progress=None):
+        """Local counterpart of the HTTP download: the bytes are already here, or copied once."""
+        path = self.blob_path(request_id, descriptor['sha256'])
+        if Path(store.root).resolve() == self.blobs.root.resolve() or store.has(descriptor['sha256'], descriptor['size']):
+            return 0
+        store.put_file(path, descriptor['sha256'])
+        return descriptor['size']
+
+    def blob_path(self, request_id, sha256):
+        self._authorized(request_id, sha256)
+        path = self.blobs.path(sha256)
+        if not path.is_file():
+            raise MailboxError(f'Blob {sha256[:16]} is not in the cache')
+        return path
 
     def file_path(self, request_id, reference):
         """Path of an attachment after checking its size and digest (once per process)."""

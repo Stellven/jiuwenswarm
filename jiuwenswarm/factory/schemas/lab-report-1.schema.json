@@ -308,6 +308,81 @@
           }
         }
       }
+    },
+    "admission": {
+      "type": "object",
+      "description": "Admission receipt (factory.admission/1) when the package carries a release: binds the release, image, executable, pack and launch digest admitted before anything ran.",
+      "required": [
+        "schema",
+        "decision",
+        "release_digest"
+      ],
+      "properties": {
+        "schema": {
+          "const": "factory.admission/1",
+          "description": "Receipt format."
+        },
+        "admission_id": {
+          "type": "string",
+          "description": "Content-derived receipt id."
+        },
+        "decision": {
+          "enum": [
+            "admitted",
+            "refused"
+          ],
+          "description": "Lab decision before launch."
+        },
+        "release_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Admitted release."
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Lab request."
+        },
+        "package_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Lab package."
+        },
+        "contract_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Contract digest of the package."
+        },
+        "image": {
+          "type": "object",
+          "description": "Admitted image identity (manifest/config digests, platform, local id)."
+        },
+        "executable_sha256": {
+          "type": "string",
+          "description": "Executable admitted."
+        },
+        "pack": {
+          "type": "object",
+          "description": "Admitted pack (members digest, bytes, view)."
+        },
+        "launch_digest": {
+          "type": "string",
+          "description": "Admitted launch digest."
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Reasons for a refusal."
+        }
+      }
     }
   },
   "$defs": {

@@ -59,6 +59,10 @@ Each built image ran `llama-server --version` on the Spark, and the x86 factory 
 
 **Or cross-compile on the factory.** `labkit/cross/` holds a CMake toolchain and a build script that build the same arm64 CUDA llama-server on x86_64 (see its README for setup and timings). The result runs on the Spark and finds the GB10; ship its `app/` directory as a stored artifact (`transfer: attach`). On the workstation tested (WSL limited to 2 CPUs) a clean cross build took 28 minutes against 164 s on the Spark, so letting the arm64 lab build is the default; cross-compiling pays on a large x86 build server or to compile-check a diff before it takes a lab slot. With ccache installed in the lab (a static aarch64 binary needs no root), a new slot rebuilds in about 6 s instead of 164 s.
 
+## Shipping a release: one delivery, named by content
+
+For a remote lab (another machine, another team) the factory seals one **release** (`factory.release/1`, capability `release`): the source change, the engine image (by OCI digests, optionally with its layers), the weight pack (every shard by name, size and SHA-256), the launch of every arm (argv, env, logical mounts, limits and their digest), workload assets and the contract digest. `compose(..., release=<digest>)` puts it in the package; `send` asks the lab manager which blobs it lacks and uploads only those; the lab agent admits the release before it loads anything, and the report carries the admission receipt, which `report` checks. The protocol, the admission receipt and measured transfers are in [DELIVERY.md](DELIVERY.md).
+
 ## The mailbox
 
 The mailbox (`lab_mailbox.py`) is a directory, by default `$FACTORY_HOME/lab-mailbox`, or `$FACTORY_LAB_MAILBOX`. Each request gets `requests/<request_id>/` with `package.json`, `messages/` and content-addressed `files/`. A message may only name files already in the request's `files/`.
@@ -86,15 +90,15 @@ Everything else stays the same: the lab manager and `lab-agent` accept a directo
 - **Large files resume.** Uploads go in 64 MiB chunks and continue from the bytes the server already has; downloads continue with HTTP ranges. A file is installed only when its whole content matches its digest, and every download is checked again.
 - **No TLS of its own.** Run it on a private network such as Tailscale (WireGuard-encrypted) and bind it to that address, not to all interfaces.
 
-## Routing: the lab CC system until a lab agent exists
+## Routing: production names the lab manager
 
-`$FACTORY_LAB_ROUTE` decides who works a request:
+Production sets `$FACTORY_LAB_MANAGER_URL` to the lab manager's `http(s)://` endpoint. The factory then talks only to it: the route is `mailbox`, the in-process queue is refused, and a different `$FACTORY_LAB_MAILBOX` beside it is a configuration error. Without an endpoint, `$FACTORY_LAB_ROUTE` decides who works a request:
 
 | Route | What happens |
 |---|---|
-| `queue` | The factory's own lab queue, the system behind `factory.lab_client`, works every request it can run, in process, each time the lab manager is asked for `status` or `report`. No separate lab agent runs |
+| `queue` | Development only. The factory's own lab queue, the system behind `factory.lab_client`, works every request it can run, in process, each time the lab manager is asked for `status` or `report`. No separate lab agent runs. Refused when a lab manager endpoint is configured |
 | `mailbox` | Requests wait for a lab agent reading the mailbox |
-| `auto` (default) | `queue` for a local mailbox, `mailbox` for an HTTP one |
+| `auto` (default) | `mailbox` for an HTTP endpoint (or `$FACTORY_LAB_MANAGER_URL`); `queue` only for a local mailbox directory with no endpoint configured |
 
 A request the queue cannot run (a format-2 contract, a subject that is not a factory-built image) is left open for a lab agent, and `status` says why. Planning is unchanged: the task graph's measure steps still call `factory.lab_client`, so testing runs on the lab CC system as before.
 

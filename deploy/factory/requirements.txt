@@ -1,0 +1,4 @@
+# Factory controller + core (jiuwenswarm.factory, jiuwenswarm.ccv2): schemas, task YAML, canonical JSON (RFC 8785).
+PyYAML==6.0.3
+jsonschema==4.26.0
+rfc8785==0.1.4

@@ -214,7 +214,9 @@ def test_report_with_tampered_attachment_is_recorded_invalid(setup, tmp_path):
     samples = tmp_path / 'samples.json'
     samples.write_text('[1]')
     message = agent.report(request, good_report(), {'samples': samples})
-    (manager.mailbox.root / 'requests' / request / 'files' / message['files'][0]['sha256']).write_text('[2]')
+    tampered = manager.mailbox.root / 'requests' / request / 'files' / message['files'][0]['sha256']
+    tampered.chmod(0o644)  # blobs are installed read-only
+    tampered.write_text('[2]')
     recorded = manager.report('lt', request)
     assert not recorded['valid'] and 'differs from its digest' in ' '.join(recorded['problems'])
     assert manager.store.read('lt', recorded['evidence_id'])['values']['valid'] is False

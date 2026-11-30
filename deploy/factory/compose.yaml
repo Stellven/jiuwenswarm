@@ -1,0 +1,77 @@
+# Software factory, and (profile "lab") a local lab manager for development.
+#
+#   docker compose -f deploy/factory/compose.yaml up -d factory                  # factory only
+#   docker compose -f deploy/factory/compose.yaml --profile lab up -d            # + local lab manager and agent
+#
+# Production: run only "factory" and point FACTORY_LAB_MANAGER_URL at the lab manager on the lab machine.
+# Secrets are files (never environment values): create them first, for example
+#   python -c "import secrets;print(secrets.token_hex(24))" > deploy/factory/secrets/factory_lab_token
+name: factory
+
+x-image: &image
+  image: ${FACTORY_IMAGE:-jiuwenswarm-factory:dev}
+  build:
+    context: ../..
+    dockerfile: deploy/factory/Dockerfile
+    args:
+      EXTRAS: ${FACTORY_EXTRAS:-test}
+
+services:
+  factory:
+    <<: *image
+    init: false            # tini is the entrypoint already
+    command: ["sleep", "infinity"]   # an operator shell: docker compose exec factory python -m jiuwenswarm.factory.cli ...
+    environment:
+      FACTORY_LAB_MANAGER_URL: ${FACTORY_LAB_MANAGER_URL:-http://lab-manager:8790}
+      FACTORY_LAB_TOKEN_FILE: /run/secrets/factory_lab_token
+      FACTORY_WORKSPACE: /workspace
+      DOCKER_HOST: ${FACTORY_DOCKER_HOST:-}
+    volumes:
+      - factory-home:/var/lib/factory
+      - factory-cache:/var/cache/factory
+      - ${FACTORY_WORKSPACE_DIR:-./workspace}:/workspace
+    secrets:
+      - factory_lab_token
+    healthcheck:
+      test: ["CMD", "python", "-m", "jiuwenswarm.factory.cli", "--help"]
+      interval: 60s
+      timeout: 20s
+
+  # Development stand-ins for the lab side. On a real lab these run on the lab machine
+  # (deploy/factory/README.md, "Two machines"), with the lab's own Docker and disks.
+  lab-manager:
+    <<: *image
+    profiles: ["lab"]
+    command: ["python", "-m", "jiuwenswarm.factory.lab_http", "--mailbox", "/var/lib/lab/mailbox",
+              "--host", "0.0.0.0", "--port", "8790",
+              "--factory-token-file", "/run/secrets/factory_lab_token", "--lab-token-file", "/run/secrets/lab_token"]
+    volumes:
+      - lab-state:/var/lib/lab
+    secrets:
+      - factory_lab_token
+      - lab_token
+    ports:
+      - "127.0.0.1:${LAB_MANAGER_PORT:-8790}:8790"
+
+  lab-agent:
+    <<: *image
+    profiles: ["lab"]
+    # A command lab: admits each release, then runs LAB_COMMAND with {package} {output} {release} {admission} {pack}.
+    # It must write {output}/report.json (see docs/architecture/factory/LAB-MANAGER.md).
+    command: ["sh", "-c", "exec python -m jiuwenswarm.factory.lab_agent --mailbox /var/lib/lab/mailbox --lab dev-lab --state /var/lib/lab/agent serve --adapter command --command \"$$LAB_COMMAND\" --interval 5"]
+    environment:
+      LAB_COMMAND: ${LAB_COMMAND:-}   # required with the lab profile, for example the ifbench adapter command
+    volumes:
+      - lab-state:/var/lib/lab
+    depends_on: [lab-manager]
+
+volumes:
+  factory-home:
+  factory-cache:
+  lab-state:
+
+secrets:
+  factory_lab_token:
+    file: ./secrets/factory_lab_token
+  lab_token:
+    file: ./secrets/lab_token
