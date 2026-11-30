@@ -1,10 +1,11 @@
 #!/bin/sh
 # One-command container smoke for the software factory image (POSIX sh).
 #
-#   deploy/factory/smoke.sh [--arch amd64|arm64] [--image REF] [--keep] [--only build,scheduler,pytest,delivery]
+#   deploy/factory/smoke.sh [--arch amd64|arm64] [--image REF] [--keep] [--only build,toolchain,scheduler,pytest,delivery]
 #
 # Builds the factory image for the host architecture (or --arch; another architecture needs binfmt/QEMU),
 # or reuses --image REF, and runs inside it:
+#   toolchain  deploy/factory/smoke_toolchain.sh: java -version, $FACTORY_TLA2TOOLS present, TLC checks a tiny spec, node/npm
 #   scheduler  scripts/factory/smoke_scheduler.py (five scheduler scenarios, fake model)
 #   pytest     a fast spot subset of tests/factory (core, delivery, parallel)
 #   delivery   a single-machine loopback: a lab manager and the factory in separate containers with separate
@@ -25,7 +26,7 @@ COMPOSE_FILE="$ROOT/deploy/factory/compose.smoke.yaml"
 ARCH=""
 IMAGE=""
 KEEP=0
-ONLY="build,scheduler,pytest,delivery"
+ONLY="build,toolchain,scheduler,pytest,delivery"
 while [ $# -gt 0 ]; do
   case "$1" in
     --arch) ARCH=$2; shift 2 ;;
@@ -35,7 +36,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1; shift ;;
     --only) ONLY=$2; shift 2 ;;
     --only=*) ONLY=${1#*=}; shift ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "smoke.sh: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -130,6 +131,10 @@ step() {  # step <name> <command...>
   echo "---- $step_name"
   if "$@"; then record PASS "$step_name" $(( $(now) - step_t0 )); else record FAIL "$step_name" $(( $(now) - step_t0 )); fi
 }
+
+if wants toolchain; then
+  step toolchain in_image sh deploy/factory/smoke_toolchain.sh
+fi
 
 if wants scheduler; then
   step scheduler in_image python scripts/factory/smoke_scheduler.py
