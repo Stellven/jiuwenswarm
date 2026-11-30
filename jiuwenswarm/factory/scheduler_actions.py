@@ -28,6 +28,15 @@ notes so far. The agent may then, each action checked by control code here and r
   revision; done nodes whose contracts survive are kept). Without a replanner the request is written to
   FACTORY_HOME/REPLAN.md. The run stays paused until the operator resumes it.
 
+* ``reopen`` (``reopen_for_merge``, parallel execution with worktrees): the accepted diffs of a join's predecessors
+  did not combine (a ``node_merge`` conflict record, parallel.py). The open conflict is a revise candidate of the
+  join (``failures``, kind merge). The scheduler may reopen one predecessor named in the conflict with a structured
+  ``worker_brief`` (what conflicts, what to change): the predecessor and its descendants go back to proposed, the
+  predecessor is finalized again as usual and the brief reaches its worker; once its new diff is accepted the join
+  merges again. It may instead ``revise`` the join's final (the join then runs with the diffs that apply and the
+  conflicting ones handed to its worker), request a capsule or a replan. Bounded like a revision: the join's
+  revisions plus its merge reopens count against ``max_node_attempts``.
+
 The scheduler never passes a check, changes a verifier, its inputs or the gate, or excuses a failure: none of these
 actions touches a node check, a verifier's pinned inputs (beyond what never-weaker admits) or an attempt record.
 """
@@ -44,6 +53,7 @@ MODULE = 'jiuwenswarm.factory.scheduler_actions'
 REVISION_KIND = 'node_final_revision'
 CC_REQUEST_KIND, CC_RESOLVED_KIND = 'cc_request', 'cc_request_resolved'
 REPLAN_KIND, REPLAN_DONE_KIND = 'replan_request', 'replan_result'
+MERGE_REOPEN_KIND = 'merge_reopen'
 DEFAULT_MAX_ATTEMPTS = 3
 CC_KINDS = ('fix', 'revise', 'new')
 AWAITING_CC = 'awaiting CC: '
@@ -97,14 +107,31 @@ def _active(host, task_id, node_id):
     return any(json.loads(r or '{}').get('node_id') == node_id for (r,) in rows)
 
 
+def merge_reopens(host, task_id, node_id):
+    """Predecessor reopens the scheduler made for this join's merge conflicts, oldest first."""
+    return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, MERGE_REOPEN_KIND) if v.get('node_id') == node_id]
+
+
+def _used(host, task_id, node_id):
+    """A node's attempt chain: its finals (first plus revisions) and the predecessor reopens made for it."""
+    return attempts_used(host, task_id, node_id) + len(merge_reopens(host, task_id, node_id))
+
+
 def failures(store, task_id):
-    """Finalized live nodes whose latest current check failed, with no job running for them: revise candidates."""
+    """Revise candidates: finalized live nodes whose latest current check failed, with no job running for them, and
+    nodes whose predecessor diffs conflict at the merge (kind merge; check_id is the node_merge record)."""
+    from .parallel import open_conflict
     from .scheduler import _contracts, _graph, is_finalized
     host = _host(store)
     task = host.get_task(task_id)
     contracts = _contracts(host, task)
     out = []
     for node in _graph(host, task_id)['nodes']:
+        conflict = open_conflict(host, task_id, node['node_id'], node)
+        if conflict is not None and not _active(host, task_id, node['node_id']):
+            out.append(dict(node_id=node['node_id'], check_id=conflict['obs_id'], output='merge', kind='merge',
+                            attempts=_used(host, task_id, node['node_id']), max_attempts=max_attempts(task)))
+            continue
         if node['state'] in {'done', 'cancelled', 'superseded', 'running'} or node.get('hold') \
                 or not is_finalized(contracts, node):
             continue
@@ -117,7 +144,12 @@ def failures(store, task_id):
 
 
 def worker_brief_for(host, task_id, node):
-    """The scheduler's brief for the worker on this node's current final (from its latest revision), or None."""
+    """The scheduler's brief for the worker on this node's current final (from its latest revision) or on its current
+    generation (a reopen for a merge conflict at a join after it), or None."""
+    for obs_id, values, _ in reversed(_records(host, task_id, MERGE_REOPEN_KIND)):
+        if values.get('predecessor') == node['node_id'] and node.get('checks_after') \
+                and values.get('generation') == node.get('checks_after'):
+            return dict(values['worker_brief'], merge_conflict=values['conflict'], join=values['node_id'], record=obs_id)
     for item in reversed(revisions(host, task_id, node['node_id'])):
         if item.get('digest') == node.get('final_contract'):
             return dict(item.get('worker_brief') or {}, revision=item.get('revision'), failed_check=item.get('failed_check'),
@@ -199,17 +231,21 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
             raise ValueError(f'Node {node_id} has no final contract to revise; propose its first final')
         failed = latest_failure(host, task_id, node)
         if failed is None:
-            raise ValueError(f'Node {node_id} has no failed check to revise after')
+            from .parallel import open_conflict
+            failed = open_conflict(host, task_id, node_id, node)  # a join whose predecessor diffs conflict
+        if failed is None:
+            raise ValueError(f'Node {node_id} has no failed check or merge conflict to revise after')
         if node['state'] in {'done', 'cancelled', 'superseded', 'running'} or _active(host, task_id, node_id):
             raise ValueError(f'Node {node_id} is {node["state"]} or has a job running; a revision follows a finished attempt')
         owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
         used, cap = attempts_used(host, task_id, node_id), max_attempts(task)
         final_digest = digest(final) if isinstance(final, dict) else None
         inputs, versions = {}, {}
-        if owner or used >= cap:
+        if owner or _used(host, task_id, node_id) >= cap:
             found, outcome = owner + stale + ([f'node {node_id} has used its {cap} attempts '
                                                '(constraints.scheduler.max_node_attempts); the operator or the '
-                                               'planner decides'] if used >= cap else []), 'owner_decision_needed'
+                                               'planner decides'] if _used(host, task_id, node_id) >= cap else []), \
+                'owner_decision_needed'
         elif stale:
             found, outcome = stale, 'stale'
         else:
@@ -266,6 +302,71 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
             limitations='A revision of the node final after a failed check; the failed check and attempts stay.')
     return dict(admitted=True, outcome='revised', node_id=node_id, revision=revision, digest=final_digest,
                 previous_digest=node['final_contract'], graph_rev=view['rev'])
+
+
+# -- merge conflicts at a join -------------------------------------------------------------------------------
+
+def reopen_for_merge(store, task_id, node_id, predecessor, rationale, worker_brief, by='scheduler-agent', *, turn=None):
+    """Reopen ``predecessor`` of the join ``node_id`` whose merge conflicts, with a brief for its worker (see the
+    module doc). Refused unless the join has an open merge conflict naming the predecessor's diff, the predecessor
+    is done, not held and has no job running, the turn is current for the join and the join has attempts left."""
+    from .parallel import open_conflict
+    from .scheduler import _refuse
+    from .taskgraph import _apply_patch
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = _host(store)
+    with host._transaction():
+        task, graph, node, contracts, prelim = _context(host, task_id, node_id)
+        owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
+        conflict = open_conflict(host, task_id, node_id, node)
+        used, cap = _used(host, task_id, node_id), max_attempts(task)
+        found, outcome = [], 'malformed'
+        if owner or used >= cap:
+            found, outcome = owner + stale + ([f'node {node_id} has used its {cap} attempts '
+                                               '(constraints.scheduler.max_node_attempts); the operator or the '
+                                               'planner decides'] if used >= cap else []), 'owner_decision_needed'
+        elif stale:
+            found, outcome = stale, 'stale'
+        else:
+            if conflict is None:
+                found.append(f'node {node_id} has no open merge conflict')
+                named = set()
+            else:
+                named = {item.get('node_id') for item in [*(conflict.get('applied') or []), conflict.get('failed') or {},
+                                                          *(conflict.get('remaining') or [])]}
+            pred = next((n for n in graph['nodes'] if n['node_id'] == predecessor), None)
+            if pred is None or (conflict is not None and predecessor not in named):
+                found.append(f'{predecessor} is not a predecessor whose diff the merge of {node_id} combined')
+            elif pred['state'] != 'done' or pred.get('hold') or _active(host, task_id, predecessor):
+                found.append(f'{predecessor} is {pred["state"]}, held or has a job running; only a done predecessor '
+                             'is reopened')
+            if not _text(rationale):
+                found.append('A reopen needs a rationale')
+            if worker_brief is None:
+                found.append("A reopen carries a worker_brief for the predecessor's worker")
+            found += worker_brief_problems(host, task_id, worker_brief)
+        now = time.time()
+        turn_id = turn.split('.')[0] if isinstance(turn, str) else None
+        if found:
+            _refuse(host, task_id, dict(node, node_contract=node.get('node_contract')), dict(
+                by=by, problems=found, outcome=outcome, mode='reopen',
+                                              rationale=rationale if isinstance(rationale, str) else None,
+                                              turn_id=turn_id, failed_check=(conflict or {}).get('obs_id')), now)
+            return dict(admitted=False, node_id=node_id, problems=found, outcome=outcome)
+        reason = (f'scheduler reopen for the merge conflict {conflict["obs_id"]} at {node_id} (by {by}): '
+                  f'{rationale.strip()[:300]}')
+        view = _apply_patch(host, task_id, {'reopen': [dict(node_id=predecessor, reason=reason,
+                                                            since=f'{task_id}:plan:{graph["rev"] + 1}')]},
+                            graph['rev'], 0, operator=True)
+        after = next(n for n in view['nodes'] if n['node_id'] == predecessor)
+        row = host_record(host, task_id, MERGE_REOPEN_KIND, dict(
+            node_id=node_id, predecessor=predecessor, conflict=conflict['obs_id'], reason=rationale,
+            worker_brief=worker_brief, by=by, turn_id=turn_id, generation=after.get('checks_after'),
+            attempt=used + 1, at=now), by=by, module=MODULE,
+            limitations='A predecessor reopened after a merge conflict at a join; its earlier accepted diff stays recorded.')
+    return dict(admitted=True, outcome='revised', node_id=node_id, predecessor=predecessor, record=row['obs_id'],
+                graph_rev=view['rev'])
 
 
 # -- capsule requests ----------------------------------------------------------------------------------------

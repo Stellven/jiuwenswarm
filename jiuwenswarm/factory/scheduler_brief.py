@@ -488,6 +488,7 @@ def _failure_view(host, task_id, node, contracts):
     from .scheduler_actions import attempts_used, latest_failure, max_attempts, revisions
     current, _ = effective_contract(host, task_id, node, contracts)
     failed = latest_failure(host, task_id, node)
+    conflict = merge_conflict_view(host, task_id, node) if failed is None else None
     node_id = node['node_id']
     rows = host._db.execute('SELECT attempt_id, kind, state, request, started, ended, result_refs FROM attempts '
                             'WHERE task_id=?', (task_id,))
@@ -506,8 +507,28 @@ def _failure_view(host, task_id, node, contracts):
         fix_notes=[{k: a.get(k) for k in ('type', 'text', 'evidence_ids', 'checkpoint', 'obs_id')}
                    for a in manager_actions(host, task_id) if a.get('node_id') == node_id],
         actions=('scheduler.revise: revision n+1 of the final with a worker_brief; scheduler.cc_request: a capsule '
-                 'fix, revision or new capsule; scheduler.replan: the plan is wrong. Never weaker than the preliminary '
-                 'contract; a check is never passed, a verifier or its inputs never changed, a failure never excused.')))
+                 'fix, revision or new capsule; scheduler.replan: the plan is wrong'
+                 + ('; scheduler.reopen {node_id, predecessor, rationale, worker_brief}: reopen one done predecessor '
+                    'named in the merge conflict with a brief for its worker (a revised final of this join instead '
+                    'runs it with the diffs that apply and hands it the conflicting ones)' if conflict else '')
+                 + '. Never weaker than the preliminary contract; a check is never passed, a verifier or its inputs '
+                 'never changed, a failure never excused.'),
+        **({'merge_conflict': conflict} if conflict else {})))
+
+
+def merge_conflict_view(host, task_id, node):
+    """The node's open merge conflict (parallel execution with worktrees): which predecessor diffs applied, which
+    one failed and why, which were not tried, and the reopens made for it so far; None without one."""
+    from .parallel import open_conflict
+    from .scheduler_actions import merge_reopens
+    conflict = open_conflict(host, task_id, node['node_id'], node)
+    if conflict is None:
+        return None
+    return dict(record=conflict['obs_id'], base=conflict.get('base'), applied=conflict.get('applied'),
+                failed=_bounded(conflict.get('failed'), RECORD_CHARS, _evidence_how(conflict['obs_id'])),
+                remaining=conflict.get('remaining'),
+                reopens=[{k: r.get(k) for k in ('predecessor', 'reason', 'worker_brief', 'attempt', 'obs_id')}
+                         for r in merge_reopens(host, task_id, node['node_id'])])
 
 
 def finalize_brief(store, task_id, node_id):
@@ -540,6 +561,10 @@ def finalize_brief(store, task_id, node_id):
                  inputs=_resolve(host, task, prelim, graph['nodes'], node))
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
+    from .scheduler_actions import worker_brief_for
+    reopened = worker_brief_for(host, task_id, node)
+    if reopened and reopened.get('merge_conflict'):  # reopened for a merge conflict at a join: what to change
+        fixed['merge_reopen'] = reopened
     if (contracts or {}).get('staged_release'):
         from .node_check import VERIFIER_GRANTS
         fixed['host_verifier'] = dict(
