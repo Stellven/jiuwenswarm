@@ -102,6 +102,8 @@ The builder and the target are separate. `spark_engine` builds natively on arm64
 
 `deploy/factory/` holds a multi-arch factory image (linux/amd64 and linux/arm64), a compose file with an optional local lab manager for development, and the setup for two machines ([README](../../../deploy/factory/README.md)).
 
+`deploy/factory/smoke.sh` is the one-command container smoke for any branch, on either architecture: it builds the image for the host (or `--arch`), then runs the scheduler smoke, a pytest spot subset, and a **single-machine loopback delivery** (`compose.smoke.yaml`): a lab manager container and the factory container with separate volumes, talking only HTTP on a private compose network. The loopback seals a synthetic two-shard pack (2 MiB per shard by default, no model, no engine) and checks: the first send moves every blob, a re-send moves 0 bytes, one changed shard moves exactly that shard, the factory client will not send bytes that miss their digest, and the lab manager answers wrong bytes put straight on the wire with HTTP 409 and keeps the blob missing; then the lab side admits every delivered release after verifying each blob. It prints PASS/FAIL per step, exits non-zero on failure, and removes everything it created (containers, compose network and volumes, token files, its throwaway image tag; all labelled `org.jiuwenswarm.factory=1`, `org.jiuwenswarm.factory.smoke=1`) unless `--keep`. The two-machine smoke below remains the test of a real link.
+
 ## Measured
 
 Smoke runs on 2026-11-30. Factory: a Windows x86-64 workstation (Docker Desktop, 2 vCPU, 16 GB), factory container `linux/amd64`. Lab: a DGX Spark GB10 (aarch64, CUDA 13), reached only through a Tailscale DERP relay. The lab manager (`lab-server`) was bound to the Spark's tailnet address on a free port with two token files, the lab agent (command stand-in, `--profile spark-gb10`) read the same directory, both under `systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 nice -n 10`, and both were stopped afterwards. Payload: a llama.cpp source bundle (one-line diff against `9048bad8d`, 10,240 bytes), the engine image by digest (the existing r8 llama-server image), and a tiny Muse GGUF split into two shards with `llama-gguf-split` (219,979,040 + 220,667,872 bytes). No model was loaded on the Spark; the lab command reported `partial` with both tests not run, and the factory recorded each report as valid (`verdict: incomplete`).
@@ -151,6 +153,17 @@ Inside the factory container on the x86-64 workstation (2 vCPU, -j4, Ninja, ccac
 | Same build key again | 0.07 s (receipt reused, logged) |
 | `llama-simple` on the two-shard tiny GGUF | 18 s, 8 tokens, prints the diff's line |
 
+### Container smoke (`deploy/factory/smoke.sh`, 2026-11-30, revision `867c37178e21` + this lane's files)
+
+| | linux/amd64 (workstation, Docker Desktop, docker 29.9.3, 16 GB) | linux/arm64 (Spark, docker 29, `nice -n 10`) |
+|---|---|---|
+| Build | 46 s first, 8 s warm | 33 s first, 5 s warm |
+| Scheduler smoke (5 scenarios) | 13 s, PASS | 6 s, PASS |
+| pytest spot subset (7 files, 97 tests) | 27 s, PASS | 15 s, PASS |
+| Loopback delivery + lab admission (2 × 2 MiB) | 13 s, PASS (loopback itself 0.6 s) | 7 s, PASS (0.44 s) |
+| Whole run, warm | about 61 s | 33 s |
+| Left behind (containers, images, volumes, networks by the smoke label; token dirs) | none | none |
+
 ### Factory image
 
 | | linux/amd64 (workstation) | linux/arm64 (Spark, native, CPUs 12â€“19) |
@@ -187,6 +200,8 @@ docker run --rm -v <home>:/var/lib/factory -v <checkout with a small diff>:/src 
 ```
 
 A tiny pack: split any small GGUF with `llama-gguf-split --split --split-max-size 200M`; copy the directory and flip one byte of the last shard for the changed pack.
+
+Use a throwaway `FACTORY_HOME` for this smoke; `smoke_delivery.py done` removes it afterwards (it refuses a home without the smoke's `smoke-source.json`). On the lab, stop the lab manager and agent and remove the smoke mailbox directory, or run `jiuwenswarm-factory cleanup --mailbox <dir> ...` (see `cleanup --help`).
 
 ## Open items
 

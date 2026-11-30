@@ -41,6 +41,7 @@ flowchart LR
 | Lab kit (queue, image builder, runner) | Lab team | Bundled copy in `factory/labkit/` | `FACTORY_LAB_ROOT`, `FACTORY_JOBQ_BIN`, and the others in [REPOS.md](REPOS.md) | Point the variables at yours |
 | System Ontology | Ontology team | Not merged; each builder's `ONTOLOGY.yaml` is the component map | `ontology.py`; slices can carry `node_types` (README "Component map") | Add `node_types` to slices; no factory change |
 | Web UI | Ours | Factory runs page, `factory_http.py` | `/api/factory/*` ([FACTORY-RUNS-HTTP.md](FACTORY-RUNS-HTTP.md)) | Optional |
+| Cleanup | Ours | `cleanup.py`, `jiuwenswarm-factory cleanup` (dry run unless `--apply`) | `org.jiuwenswarm.factory*` Docker labels, `<home>/cleanup/registry.jsonl`, blob cache `pins/`; [CLEANUP.md](CLEANUP.md) | Label your own Docker objects the same way and they are cleaned with the factory's |
 
 ## The hand-offs, in order
 

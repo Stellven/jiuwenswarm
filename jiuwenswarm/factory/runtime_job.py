@@ -63,6 +63,8 @@ def package(request, out):
     tag='factory/llamacpp:cc-dgx-spark-stable'
     argv=['docker','build','--network=none','--pull=false','-f',str(dockerfile),'-t',tag]
     for key,value in labels('spark-gb10').items():argv+=['--label',key+'='+value]
+    from .cleanup import label_argv
+    argv+=label_argv(created=False)
     argv+=['--label','factory.owner=cc-dgx-spark','--label','factory.source='+record['source_commit'],str(out)]
     log=command(argv,timeout=120);(out/'package.log').write_text(log)
     final=json.loads(command(['docker','image','inspect',tag]))[0]

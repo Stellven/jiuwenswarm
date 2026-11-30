@@ -523,7 +523,7 @@ def _git(checkout, *args, env=None, binary=False):
 
 def working_diff(checkout):
     """Staged, unstaged and untracked changes against HEAD, without touching the index."""
-    with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
         _git(checkout, 'read-tree', 'HEAD', env=env)
         _git(checkout, 'add', '-A', env=env)
