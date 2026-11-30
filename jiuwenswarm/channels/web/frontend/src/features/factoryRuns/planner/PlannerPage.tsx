@@ -119,10 +119,17 @@ export function PlannerPage({
   onPlanStarted?: (planId: string) => void;
   onPlanSucceeded?: (planId: string, detail: PlanDetail) => void;
 }) {
-  const { t } = useTranslation();
+  const { i18n } = useTranslation();
+  const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [activeTab, setActiveTab] = useState<PlannerTab>(initialTab ?? 'live');
   const [environment, setEnvironment] = useState<PlannerEnvironment | null>(null);
   const [codexAuth, setCodexAuth] = useState<CodexAuthStatus>({ state: 'checking' });
+
+  useEffect(() => {
+    if (i18n.resolvedLanguage !== 'en') {
+      void i18n.changeLanguage('en');
+    }
+  }, [i18n]);
 
   const refreshCodexStatus = useCallback(async () => {
     try {
@@ -447,7 +454,8 @@ function LivePlannerView({
   onPlanStarted?: (planId: string) => void;
   onPlanSucceeded?: (planId: string, detail: PlanDetail) => void;
 }) {
-  const { t } = useTranslation();
+  const { i18n } = useTranslation();
+  const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [requirements, setRequirements] = useState<RequirementsEntry[]>([]);
   const [environment, setEnvironment] = useState<PlannerEnvironment | null>(null);
   const [chosen, setChosen] = useState('');
@@ -960,7 +968,8 @@ function PlanView({
   capsuleNameById: Map<string, string>;
   onSendToScheduler?: (planId: string, detail: PlanDetail) => void;
 }) {
-  const { t } = useTranslation();
+  const { i18n } = useTranslation();
+  const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const { status } = detail;
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingGraph, setDownloadingGraph] = useState(false);

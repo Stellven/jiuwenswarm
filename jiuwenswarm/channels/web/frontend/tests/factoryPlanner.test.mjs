@@ -128,3 +128,19 @@ test('AblationTab and locales render 3-way Old M1 vs M2 Static vs TLC-Verified c
   assert.equal(en.factoryPlanner.downloadGraphJson, 'Download graph.json');
   assert.equal(zh.factoryPlanner.downloadGraphJson, '下载 graph.json');
 });
+
+test('Frontend i18n and Software Factory UI enforce 100% English rendering with zero CJK characters', () => {
+  const i18nTs = readFileSync(path.join(ROOT, 'src', 'i18n', 'index.ts'), 'utf8');
+  const sfPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'SoftwareFactoryPage.tsx'), 'utf8');
+  const plannerPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'PlannerPage.tsx'), 'utf8');
+  assert.match(i18nTs, /lng:\s*'en'/);
+  assert.match(i18nTs, /fallbackLng:\s*'en'/);
+  assert.match(sfPage, /getFixedT\('en'\)/);
+  assert.match(sfPage, /changeLanguage\('en'\)/);
+  assert.match(plannerPage, /getFixedT\('en'\)/);
+  assert.doesNotMatch(sfPage, /[\u4e00-\u9fff]/);
+  assert.doesNotMatch(plannerPage, /[\u4e00-\u9fff]/);
+  assert.doesNotMatch(JSON.stringify(en.softwareFactory), /[\u4e00-\u9fff]/);
+  assert.doesNotMatch(JSON.stringify(en.factoryPlanner), /[\u4e00-\u9fff]/);
+});
+

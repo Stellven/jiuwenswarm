@@ -48,9 +48,16 @@ import './softwareFactory.css';
 const LIVE_INTENT = new Set(['pending', 'running']);
 
 export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
-  const { t } = useTranslation();
+  const { i18n } = useTranslation();
+  const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [autoChain, setAutoChain] = useState(false);
   const [capsulesCount, setCapsulesCount] = useState<number>(70);
+
+  useEffect(() => {
+    if (i18n.resolvedLanguage !== 'en') {
+      void i18n.changeLanguage('en');
+    }
+  }, [i18n]);
 
   // Handoff memory across Stage 1 -> Stage 2 -> Stage 3
   const [handoffIntentId, setHandoffIntentId] = useState<string | undefined>(
@@ -287,7 +294,8 @@ function IntentCompilerStage({
   autoChain: boolean;
   onContinueToPlanner: (intentId: string, contractYaml?: string | null) => Promise<void>;
 }) {
-  const { t } = useTranslation();
+  const { i18n } = useTranslation();
+  const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [env, setEnv] = useState<IntentEnvironment | null>(null);
   const [presets, setPresets] = useState<IntentPreset[]>([]);
   const [mode, setMode] = useState<'preset' | 'custom'>('preset');
@@ -693,7 +701,8 @@ function SchedulerStage({
   incomingPlanId?: string;
   incomingIntentId?: string;
 }) {
-  const { t } = useTranslation();
+  const { i18n } = useTranslation();
+  const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [verifiedPlans, setVerifiedPlans] = useState<PlanSummary[]>([]);
   const [chosenPlanId, setChosenPlanId] = useState(incomingPlanId ?? '');
   const [customGraphText, setCustomGraphText] = useState('');
