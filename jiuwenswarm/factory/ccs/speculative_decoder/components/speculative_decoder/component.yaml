@@ -1,0 +1,45 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - tools/server/CMakeLists.txt
+    - tools/server/server-context.cpp
+    - tools/server/server-spec-depth.cpp
+    - tools/server/server-spec-depth.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: Models served by `llama-server` with a speculative drafter configured; the target case is a MoE checkpoint whose verify pass streams experts.
+  dtype: any
+configuration:
+  env:
+    LLAMA_SPEC_DEPTH_CONTROL: '1'
+    LLAMA_SPEC_DEPTH_COST_PCT: '25'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_SPEC_DEPTH_COST_PCT to the measured marginal cost of one more drafted row, as a percentage of a decode step. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: speculative_decoder: active depth_max=<n> marginal_cost_pct=<n>'
+  - 'INFO on bypass or failure: speculative_decoder: inactive (<reason>)'
+  - 'INFO at server shutdown: speculative_decoder: stats drafts=<n> tokens_drafted=<n> tokens_accepted=<n> depth_changes=<n> depth_last=<n> depth_max=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_SPEC_DEPTH_CONTROL unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the speculative_decoder: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Lower the per-slot draft depth only, never above the configured maximum or `get_n_draft_max`.
+  - >-
+    Leave drafters, verification, acceptance bookkeeping and sampling unchanged so the target model's output equals stock where output is byte-stable.
+  - >-
+    Report the marginal cost value in force and whether it came from the contract or the default.
+  - >-
+    Read and write no controller state with the gate unset.
+rollback:
+  source: Unset LLAMA_SPEC_DEPTH_CONTROL. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: performance
+modifies_region: [D.draft_depth, D.verify_batch, L6.accepted_tokens]

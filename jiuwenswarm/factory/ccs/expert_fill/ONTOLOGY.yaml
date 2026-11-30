@@ -1,0 +1,42 @@
+id: satay.expert-fill-ontology
+version: '0.2'
+status: provisional
+entities:
+  component: Expert fill (atlas engine.expert_streaming, subcomponent expert_fill) - engine code that, after the router of a layer selects its experts, skips the experts the GPU MoE cache holds and reads the remaining experts' non-resident mmap byte ranges with a pool of parallel buffered reads, within a byte budget per ubatch, before the expert matmuls or the cache uploads touch them.
+  parts:
+    router_hook: The point where the selected expert ids are known and their host bytes are not yet used (stock 9048bad8 - the scheduler eval callback on node ffn_moe_topk-<il> for layers without a MoE cache lookup; the MoE cache slot map copy callback, before the upload plan, for cached layers).
+    cache_query: llama_moe_cache::is_cached(il, e), a read-only const query of the host slot map (slot below n_slots = cached on the GPU).
+    read_pool: Worker threads issuing pread of page-aligned chunks of the non-resident ranges (queue depth = threads).
+    residency_probe: mincore over the selected ranges; resident pages are skipped.
+    byte_budget: LLAMA_EXPERT_FILL_MAX_MIB per ubatch; ranges past it fault in as in stock.
+    gate: LLAMA_EXPERT_FILL (default 0) and its knobs (SKIP_RESIDENT, SKIP_CACHED, MAX_TOKENS, MAX_MIB, THREADS, CHUNK_KIB); unset means the stock path.
+    fill_stats: The teardown line expert_fill stats with the tier counters calls, selected, gpu_cached, unmapped, host_resident_bytes, bytes_read, budget_skipped_bytes, reads, read_errors, fill_us.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  tiny_pack: A tiny MoE GGUF whose expert tensors stay mmap-backed (tiny-q2exps.gguf from the Muse tiny fixtures; tiny-deqref-q2exps.gguf for the GPU stage).
+  observation_point: Field of a capability result.
+  quantity: Value with a unit, phase and region.
+  regions:
+    L4.expert_matmul: expert_matmul
+    L4.expert_selection: expert_selection
+    M.expert_residency: expert_residency
+    M.expert_tier_share: expert_tier_share
+relations:
+  modifies_region: component -> engine region
+  reads: component -> router_hook
+  queries: component -> cache_query
+  measures: observation_point -> quantity
+observation_points:
+  verify_checks: 'verify.checks'
+quantities:
+  fill.calls: {unit: count, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: M.expert_residency, distinct_from: [fill.bytes_read]}
+  fill.selected: {unit: count, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: L4.expert_selection, note: selected expert-tensor ranges}
+  fill.gpu_cached: {unit: count, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: M.expert_tier_share, note: 'GPU tier share = gpu_cached / selected'}
+  fill.host_resident_bytes: {unit: bytes, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: M.expert_tier_share, note: page-cache tier of the probed bytes}
+  fill.bytes_read: {unit: bytes, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: M.expert_tier_share, distinct_from: [fill.calls], note: storage tier with budget_skipped_bytes}
+  fill.budget_skipped_bytes: {unit: bytes, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: M.expert_residency}
+  fill.wall_us: {unit: us, phase: decode, source: {line: 'verify.checks', field: fill_stats}, region: M.expert_residency}
+slices:
+  demand_fill:
+    purpose: Turn the serial page faults of the selected experts that are resident nowhere into parallel reads issued between routing and their first use, without changing what is computed and without re-reading GPU-cache hits.
+    regions: [M.expert_residency, M.expert_tier_share, L4.expert_selection, L4.expert_matmul]
+    quantities: [fill.calls, fill.selected, fill.gpu_cached, fill.host_resident_bytes, fill.bytes_read, fill.budget_skipped_bytes, fill.wall_us]

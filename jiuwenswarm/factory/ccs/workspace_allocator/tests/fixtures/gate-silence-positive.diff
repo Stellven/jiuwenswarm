@@ -1,0 +1,21 @@
+diff --git a/src/llama-workspace-ledger.cpp b/src/llama-workspace-ledger.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-workspace-ledger.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void LLAMA_LOG_INFO(const char *);
++inline void fixture_report(bool admitted) {
++    const char * gate = std::getenv("LLAMA_WORKSPACE_BUDGET");
++    const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        LLAMA_LOG_INFO("workspace_allocator: inactive (fixture)");
++        return;
++    }
++    LLAMA_LOG_INFO("workspace_allocator: active budget_mib=%zu n_ubatch=%zu");
++    LLAMA_LOG_INFO("workspace_allocator: stats reserved_bytes=%zu peak_bytes=%zu n_ubatch_requested=%zu n_ubatch_admitted=%zu reserves=%zu alloc_failures=%zu");
++    (void) enabled;
++}

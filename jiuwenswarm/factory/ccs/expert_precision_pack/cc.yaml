@@ -1,0 +1,214 @@
+cc: '2'
+id: tool.expert_precision_pack
+version: 1.0.0
+materials:
+  guide:
+    path: GUIDE.md
+  method:
+    path: METHOD.md
+  ontology:
+    path: ONTOLOGY.yaml
+  source_map:
+    path: SOURCE-MAP.md
+  validation:
+    path: VALIDATION.md
+  helpers:
+    path: helpers/README.md
+  header_reader:
+    path: helpers/gguf_header.py
+  pack_planner:
+    path: helpers/pack_plan.py
+  pack_writer:
+    path: helpers/pack_writer.py
+  pack_verifier:
+    path: helpers/pack_verify.py
+  verifier:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  plan:
+    does: Choose the hot experts of each MoE layer from a routing profile inside an extra-byte budget. Reads GGUF headers only.
+    takes:
+      source:
+        kind: text
+        description: Path to the stock GGUF, or to any shard of a split GGUF.
+      profile:
+        kind: text
+        description: Routing counts, JSON {"layers":[{"layer":n,"counts":[...]}]} or raw little-endian uint32 rows.
+      budget_extra_bytes:
+        kind: json
+        schema:
+          type: integer
+          minimum: 0
+      hot_type:
+        kind: text
+        optional: true
+        description: Type of the hot bank (iq4_xs, q4_k, q5_k, q6_k, q8_0, mxfp4, nvfp4); default iq4_xs.
+      zero_slots:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 0
+      min_hot_per_layer:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 1
+      max_hot_per_layer:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 1
+      layer_weights:
+        kind: json
+        optional: true
+        description: Per-layer score multipliers, for example a measured sensitivity, keyed by layer index.
+        schema:
+          type: object
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+      plan:
+        kind: json
+    needs:
+    - python
+    changes:
+    - workspace.read
+  pack:
+    does: Write the banked pack (hot bank, cold bank, per-layer expert map) from a stock GGUF and verify it. Writes the stock pack unchanged when disabled or when the budget funds no hot expert.
+    takes:
+      source:
+        kind: text
+        description: Path to the stock GGUF, or to any shard of a split GGUF.
+      profile:
+        kind: text
+      budget_extra_bytes:
+        kind: json
+        schema:
+          type: integer
+          minimum: 0
+      out_dir:
+        kind: text
+        description: Directory for the pack; created if absent.
+      hot_type:
+        kind: text
+        optional: true
+      hot_donor:
+        kind: text
+        optional: true
+        description: A second GGUF of the same model whose expert tensors already have the hot type; hot slabs are copied from it.
+      hot_source:
+        kind: text
+        optional: true
+        description: A high-precision GGUF of the same model, quantized with the stock llama-quantize when no donor is given.
+      llama_quantize:
+        kind: text
+        optional: true
+        description: Path to the stock llama-quantize, needed with hot_source.
+      enabled:
+        kind: json
+        optional: true
+        schema:
+          type: boolean
+      zero_slots:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 0
+      min_hot_per_layer:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 1
+      max_hot_per_layer:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 1
+      layer_weights:
+        kind: json
+        optional: true
+        schema:
+          type: object
+      max_shard_bytes:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 0
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+      plan:
+        kind: json
+      artifact:
+        kind: json
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - workspace.write
+    - process.exec
+  verify:
+    does: Check a banked pack against its stock source. Reads headers and streams bytes, never loads a model.
+    takes:
+      source:
+        kind: text
+      pack:
+        kind: text
+        description: Path to the pack, or to any shard of it.
+      budget_extra_bytes:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 0
+      expect_disabled:
+        kind: json
+        optional: true
+        schema:
+          type: boolean
+      hot_donor:
+        kind: text
+        optional: true
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+      artifact:
+        kind: json
+    needs:
+    - python
+    changes:
+    - workspace.read

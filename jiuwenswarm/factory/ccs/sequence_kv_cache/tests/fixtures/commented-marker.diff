@@ -1,0 +1,21 @@
+diff --git a/src/llama-kv-ledger.cpp b/src/llama-kv-ledger.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-kv-ledger.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void LLAMA_LOG_INFO(const char *);
++inline void fixture_report(bool admitted) {
++    static const char * gate = std::getenv("LLAMA_KV_ADMISSION");
++    static const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++    // LLAMA_LOG_INFO("sequence_kv_cache: inactive (fixture)");
++        return;
++    }
++    LLAMA_LOG_INFO("sequence_kv_cache: active budget_mib=%zu n_ctx=%zu");
++    LLAMA_LOG_INFO("sequence_kv_cache: stats kv_bytes=%zu n_ctx_requested=%zu n_ctx_admitted=%zu pos_peak=%zu seq_releases=%zu slot_failures=%zu");
++    (void) enabled;
++}

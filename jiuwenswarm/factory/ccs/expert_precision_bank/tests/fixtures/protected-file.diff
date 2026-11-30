@@ -1,0 +1,27 @@
+diff --git a/src/llama-expert-banks.cpp b/src/llama-expert-banks.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-expert-banks.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void LLAMA_LOG_INFO(const char *);
++inline void fixture_report(bool admitted) {
++    const char * gate = std::getenv("LLAMA_EXPERT_PRECISION_BANKS");
++    const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        LLAMA_LOG_INFO("expert_precision_bank: inactive (fixture)");
++        return;
++    }
++    LLAMA_LOG_INFO("expert_precision_bank: active banked_layers=%zu hot_experts=%zu");
++    LLAMA_LOG_INFO("expert_precision_bank: stats layers=%zu banked_layers=%zu experts=%zu hot_experts=%zu cold_experts=%zu hot_nodes=%zu cold_nodes=%zu");
++    (void) enabled;
++}
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -1 +1 @@
+-int stock_protected;
++int changed_protected;

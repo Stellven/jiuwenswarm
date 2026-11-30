@@ -1,0 +1,112 @@
+cc: '2'
+id: decode.build_speculative_decoder
+version: 1.0.0
+materials:
+  guide:
+    path: GUIDE.md
+  method:
+    path: METHOD.md
+  ontology:
+    path: ONTOLOGY.yaml
+  source_map:
+    path: SOURCE-MAP.md
+  speculative_decoder:
+    path: components/speculative_decoder/component.yaml
+  gate_sample:
+    path: samples/gate.cpp
+  info_markers_sample:
+    path: samples/info_markers.cpp
+  depth_choice_sample:
+    path: samples/depth_choice.cpp
+  apply_depth_sample:
+    path: samples/apply_depth.cpp
+  helpers:
+    path: helpers/README.md
+  marker_checker:
+    path: helpers/check_markers.py
+  stats_checker:
+    path: helpers/check_stats.py
+  output_comparer:
+    path: helpers/compare_outputs.py
+  depth_controller:
+    path: helpers/depth_controller.py
+  task:
+    path: tasks/speculative_decoder.json
+  verifier:
+    path: run.py
+  validation:
+    path: VALIDATION.md
+  gate_verifier:
+    path: helpers/verify_gate.py
+  churn_verifier:
+    path: helpers/verify_churn.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  verify:
+    does: Check a candidate speculative decoder diff for applicability, source scope, gate and log signatures,
+      and best-effort C++ syntax of new files.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      diff_path:
+        kind: text
+        optional: true
+        description: Patch against the supplied checkout; omit to check working changes against HEAD.
+      env_gate:
+        kind: text
+        optional: true
+        description: LLAMA_SPEC_DEPTH_CONTROL (the only accepted value).
+      markers:
+        kind: json
+        optional: true
+        description: Additional required INFO marker prefixes.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    gives:
+      done:
+        kind: json
+        description: Whether all mandatory static checks passed and no syntax error was observed.
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required:
+            - name
+            - status
+            - stage
+            - detail
+            properties:
+              name:
+                type: string
+              status:
+                enum:
+                - pass
+                - fail
+                - skipped
+                - inconclusive
+                - info
+              stage:
+                enum:
+                - native CC execution
+                - compile
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec

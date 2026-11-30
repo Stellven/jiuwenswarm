@@ -1,0 +1,33 @@
+id: satay.checkpoint-reader-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: Checkpoint reader.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    M.checkpoint_range: checkpoint_range
+    M.shard_directory: shard_directory
+    M.range_validation: range_validation
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'checkpoint_reader: active'
+  inactive: 'checkpoint_reader: inactive ('
+  stats: 'checkpoint_reader: stats'
+quantities:
+  index.tensors: {unit: count, phase: run, source: {line: 'checkpoint_reader: stats', field: tensors}, region: M.shard_directory, distinct_from: []}
+  index.shards: {unit: count, phase: run, source: {line: 'checkpoint_reader: stats', field: shards}, region: M.shard_directory, distinct_from: [index.tensors]}
+  index.bytes_indexed: {unit: bytes, phase: run, source: {line: 'checkpoint_reader: stats', field: bytes_indexed}, region: M.checkpoint_range, distinct_from: []}
+  index.expert_tensors: {unit: count, phase: run, source: {line: 'checkpoint_reader: stats', field: expert_tensors}, region: M.checkpoint_range, distinct_from: [index.tensors]}
+  index.rejected: {unit: count, phase: run, source: {line: 'checkpoint_reader: stats', field: rejected}, region: M.range_validation, distinct_from: []}
+slices:
+  checkpoint_range_index:
+    purpose: Publish validated source byte ranges for lazy reads and expert copies without reading tensor data.
+    regions: [M.checkpoint_range, M.shard_directory, M.range_validation]
+    quantities: [index.tensors, index.shards, index.bytes_indexed, index.expert_tensors, index.rejected]

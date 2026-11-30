@@ -102,3 +102,17 @@ docs/architecture/source-archive/** -text whitespace=-trailing-space,-blank-at-e
 
 # Published RSI evidence retains exact source and measurement bytes.
 benchmarks/ccbench/rsi/evidence/** -text
+# Prompt bytes are pinned by digest in factory contracts.
+ops/spark/prompts/** -text
+# The ten cc10 builder capsules are sealed from LF bytes (digests are computed on Linux).
+jiuwenswarm/factory/ccs/checkpoint_reader/** text eol=lf
+jiuwenswarm/factory/ccs/host_expert_store/** text eol=lf
+jiuwenswarm/factory/ccs/cpu_weight_repack/** text eol=lf
+jiuwenswarm/factory/ccs/quantized_matmul_kernel/** text eol=lf
+jiuwenswarm/factory/ccs/prefix_state_cache/** text eol=lf
+jiuwenswarm/factory/ccs/sequence_kv_cache/** text eol=lf
+jiuwenswarm/factory/ccs/workspace_allocator/** text eol=lf
+jiuwenswarm/factory/ccs/speculative_decoder/** text eol=lf
+jiuwenswarm/factory/ccs/weight_pack_compiler/** text eol=lf
+jiuwenswarm/factory/ccs/expert_precision_pack/** text eol=lf
+jiuwenswarm/factory/ccs/expert_precision_bank/** text eol=lf

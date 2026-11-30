@@ -1,0 +1,34 @@
+id: satay.sequence-kv-cache-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: Sequence KV manager.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    M.sequence_kv: sequence_kv
+    M.memory_budget: memory_budget
+    M.kv_occupancy: kv_occupancy
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'sequence_kv_cache: active'
+  inactive: 'sequence_kv_cache: inactive ('
+  stats: 'sequence_kv_cache: stats'
+quantities:
+  kv.kv_bytes: {unit: bytes, phase: run, source: {line: 'sequence_kv_cache: stats', field: kv_bytes}, region: M.sequence_kv, distinct_from: []}
+  kv.n_ctx_requested: {unit: tokens, phase: run, source: {line: 'sequence_kv_cache: stats', field: n_ctx_requested}, region: M.memory_budget, distinct_from: []}
+  kv.n_ctx_admitted: {unit: tokens, phase: run, source: {line: 'sequence_kv_cache: stats', field: n_ctx_admitted}, region: M.memory_budget, distinct_from: [kv.n_ctx_requested]}
+  kv.pos_peak: {unit: tokens, phase: run, source: {line: 'sequence_kv_cache: stats', field: pos_peak}, region: M.kv_occupancy, distinct_from: []}
+  kv.seq_releases: {unit: count, phase: run, source: {line: 'sequence_kv_cache: stats', field: seq_releases}, region: M.kv_occupancy, distinct_from: []}
+  kv.slot_failures: {unit: count, phase: run, source: {line: 'sequence_kv_cache: stats', field: slot_failures}, region: M.kv_occupancy, distinct_from: [kv.seq_releases]}
+slices:
+  sequence_kv_admission:
+    purpose: Admit the KV cache to an explicit byte budget and record its occupancy, releases and placement failures.
+    regions: [M.sequence_kv, M.memory_budget, M.kv_occupancy]
+    quantities: [kv.kv_bytes, kv.n_ctx_requested, kv.n_ctx_admitted, kv.pos_peak, kv.seq_releases, kv.slot_failures]

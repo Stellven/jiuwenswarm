@@ -24,6 +24,19 @@ ATLAS_MAP = {
     'request_fault_io_analysis': ('analysis.request_fault_io', 'Request fault and I/O analysis', 'analysis'),
     'quant_kernel_profile': ('analysis.quant_kernel_profile', 'Quantized kernel profile analysis', 'analysis'),
     'spark_gap_analysis': ('analysis.engine_gap', 'Engine gap analysis', 'analysis'),
+    'weight_pack_compiler': ('weights.pack_compiler.builder', 'Pack compiler', 'tool'),
+    'muse_nvfp4_reader': ('weights.checkpoint_reader.builder', 'Muse NVFP4 reader builder', 'builder'),
+    'expert_scale_wiring': ('weights.format_toolkit.builder', 'Expert scale wiring builder', 'builder'),
+    # Muse Run 2 owner decision 002.
+    'kv_reuse_lab': ('state.prefix_store', 'Prefix reuse analysis', 'analysis'),
+    'checkpoint_reader': ('weights.build_checkpoint_reader', 'Checkpoint reader builder', 'builder'),
+    'cpu_weight_repack': ('backend.build_cpu_weight_repack', 'CPU weight repack builder', 'builder'),
+    'host_expert_store': ('engine.build_host_expert_store', 'Host expert store builder', 'builder'),
+    'prefix_state_cache': ('memory.build_prefix_state_cache', 'Prefix state cache builder', 'builder'),
+    'quantized_matmul_kernel': ('backend.build_quantized_matmul_kernel', 'Quantized matmul kernel builder', 'builder'),
+    'sequence_kv_cache': ('memory.build_sequence_kv_cache', 'Sequence KV manager builder', 'builder'),
+    'speculative_decoder': ('decode.build_speculative_decoder', 'Speculative decoder builder', 'builder'),
+    'workspace_allocator': ('memory.build_workspace_allocator', 'Workspace allocator builder', 'builder'),
 }
 
 

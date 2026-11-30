@@ -1,0 +1,46 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - src/CMakeLists.txt
+    - src/llama-context.cpp
+    - src/llama-context.h
+    - src/llama-kv-ledger.cpp
+    - src/llama-kv-ledger.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: Any model whose KV cache is created through `llama_model::create_memory`, including the DeepSeek and Muse variants.
+  dtype: any
+configuration:
+  env:
+    LLAMA_KV_ADMISSION: '1'
+    LLAMA_KV_ADMISSION_MIB: '4096'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_KV_ADMISSION_MIB to request a budget when no ledger grant is supplied; the effective budget is clamped to admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: sequence_kv_cache: active budget_mib=<n> n_ctx=<n>'
+  - 'INFO on bypass or failure: sequence_kv_cache: inactive (<reason>)'
+  - 'INFO at context teardown: sequence_kv_cache: stats kv_bytes=<n> n_ctx_requested=<n> n_ctx_admitted=<n> pos_peak=<n> seq_releases=<n> slot_failures=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_KV_ADMISSION unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the sequence_kv_cache: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Clamp the context only downward, in the padding steps stock uses, and report the admitted value.
+  - >-
+    Verify the estimate against the real `memory_breakdown()` bytes and fall back to the stock request on a mismatch.
+  - >-
+    Read the cache only through the `llama_memory_i` interface and leave cell placement, shifting and every variant unchanged.
+  - >-
+    Compute no estimate, occupancy call or counter with the gate unset.
+rollback:
+  source: Unset LLAMA_KV_ADMISSION. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: prerequisite
+modifies_region: [M.sequence_kv, M.memory_budget, M.kv_occupancy]

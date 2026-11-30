@@ -1,0 +1,47 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - tools/server/CMakeLists.txt
+    - tools/server/server-context.cpp
+    - tools/server/server-prefix-ledger.cpp
+    - tools/server/server-prefix-ledger.h
+    - tools/server/server-slot-sched.cpp
+    - tools/server/server-slot-sched.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: Any model served by `llama-server` with prompt caching enabled; the target case is a MoE checkpoint larger than unified memory.
+  dtype: any
+configuration:
+  env:
+    LLAMA_PREFIX_STATE_CACHE: '1'
+    LLAMA_PREFIX_STATE_CACHE_MIB: '2048'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_PREFIX_STATE_CACHE_MIB to request a cap when --cache-ram is not given; the effective cap is clamped to ledger admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: prefix_state_cache: active cap_mib=<n> policy=<n>'
+  - 'INFO on bypass or failure: prefix_state_cache: inactive (<reason>)'
+  - 'INFO at server shutdown: prefix_state_cache: stats saves=<n> hits=<n> misses=<n> evictions=<n> tokens_reused=<n> peak_bytes=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_PREFIX_STATE_CACHE unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the prefix_state_cache: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Keep cached state bytes within the ledger-admitted cap and never leave the cache unbounded under the gate.
+  - >-
+    Evict the least recently reused entry, never the entry being saved, and never resume state across identities.
+  - >-
+    Leave state serialization, restore and slot logic unchanged so a resumed prefix reproduces fresh prefill output.
+  - >-
+    Compute no identity, counter or lock with the gate unset.
+rollback:
+  source: Unset LLAMA_PREFIX_STATE_CACHE. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: performance
+modifies_region: [M.prefix_state, M.sequence_kv, M.memory_budget]

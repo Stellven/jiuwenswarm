@@ -1,5 +1,16 @@
 # Expert weight cache
 
+## Status: RSI candidate (seeding upgrade)
+
+The calibration seeding upgrade in this version (capability `check_seeding_premise`, `helpers/seeding_premise.py`,
+METHOD.md "AQBC seeding premise") is included as an **unfinished** upgrade to be improved later by recursive
+self-improvement (RSI); see `../RSI-CANDIDATES.md`. The premise check replays demand fill and seeding offline and
+loads no model. The build step that would implement seeding in the engine stopped at its code review with
+2 reviewer blockers (Spark run, records not included); no seeding engine change ships here. Fix direction: resolve
+the blockers, then build only when the premise reports positive net held-out savings (`may_build: true`). It
+pulls the same lever as the explicit expert cache of the independent baseline report (Benchmark-M2, 2026-11-27,
+P0 "Block M").
+
 Build bounded reuse of staged expert weight slices in the owned llama.cpp checkout at
 `9048bad8d6e3a0f9f1726e238e451181c7e02613`. The existing scheduler supplies the
 selected experts and the stock copy establishes the byte ranges. The cache delivers

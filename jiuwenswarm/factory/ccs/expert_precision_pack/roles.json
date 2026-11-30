@@ -1,0 +1,21 @@
+{
+  "capabilities": {
+    "pack": "tool",
+    "plan": "tool",
+    "verify": "tool"
+  },
+  "format": "factory-roles/1",
+  "materials": {
+    "guide": "skill",
+    "header_reader": "reference",
+    "helpers": "reference",
+    "method": "method",
+    "ontology": "reference",
+    "pack_planner": "reference",
+    "pack_verifier": "reference",
+    "pack_writer": "reference",
+    "source_map": "reference",
+    "validation": "reference",
+    "verifier": "reference"
+  }
+}

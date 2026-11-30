@@ -1,0 +1,34 @@
+id: satay.workspace-allocator-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: Workspace allocator.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    M.compute_workspace: compute_workspace
+    M.memory_budget: memory_budget
+    L5.micro_batch: micro_batch
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'workspace_allocator: active'
+  inactive: 'workspace_allocator: inactive ('
+  stats: 'workspace_allocator: stats'
+quantities:
+  workspace.reserved_bytes: {unit: bytes, phase: run, source: {line: 'workspace_allocator: stats', field: reserved_bytes}, region: M.compute_workspace, distinct_from: []}
+  workspace.peak_bytes: {unit: bytes, phase: run, source: {line: 'workspace_allocator: stats', field: peak_bytes}, region: M.memory_budget, distinct_from: [workspace.reserved_bytes]}
+  workspace.n_ubatch_requested: {unit: tokens, phase: run, source: {line: 'workspace_allocator: stats', field: n_ubatch_requested}, region: L5.micro_batch, distinct_from: []}
+  workspace.n_ubatch_admitted: {unit: tokens, phase: run, source: {line: 'workspace_allocator: stats', field: n_ubatch_admitted}, region: L5.micro_batch, distinct_from: [workspace.n_ubatch_requested]}
+  workspace.reserves: {unit: count, phase: run, source: {line: 'workspace_allocator: stats', field: reserves}, region: M.compute_workspace, distinct_from: []}
+  workspace.alloc_failures: {unit: count, phase: run, source: {line: 'workspace_allocator: stats', field: alloc_failures}, region: M.compute_workspace, distinct_from: [workspace.reserves]}
+slices:
+  compute_workspace_budget:
+    purpose: Admit the worst-case compute buffers to an explicit byte budget by choosing the micro-batch size, and record reserved and peak bytes.
+    regions: [M.compute_workspace, M.memory_budget, L5.micro_batch]
+    quantities: [workspace.reserved_bytes, workspace.peak_bytes, workspace.n_ubatch_requested, workspace.n_ubatch_admitted, workspace.reserves, workspace.alloc_failures]

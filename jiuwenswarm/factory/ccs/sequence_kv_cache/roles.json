@@ -1,0 +1,27 @@
+{
+  "capabilities": {
+    "verify": "tool"
+  },
+  "format": "factory-roles/1",
+  "materials": {
+    "churn_verifier": "reference",
+    "gate_sample": "reference",
+    "gate_verifier": "reference",
+    "guide": "skill",
+    "helpers": "reference",
+    "info_markers_sample": "reference",
+    "kv_arithmetic": "reference",
+    "kv_estimate_sample": "reference",
+    "marker_checker": "reference",
+    "method": "method",
+    "occupancy_sample": "reference",
+    "ontology": "reference",
+    "output_comparer": "reference",
+    "sequence_kv_cache": "component",
+    "source_map": "reference",
+    "stats_checker": "reference",
+    "task": "reference",
+    "validation": "reference",
+    "verifier": "reference"
+  }
+}

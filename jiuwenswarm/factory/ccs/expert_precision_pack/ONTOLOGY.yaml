@@ -1,0 +1,29 @@
+id: satay.expert-precision-pack-ontology
+version: '0.1'
+status: provisional
+entities:
+  tool: Expert precision pack tool.
+  source_pack: Stock GGUF the pack is cut from.
+  contract: Routing profile, extra-byte budget and hot type.
+  observation_point: Field of the receipt the tool returns.
+  quantity: Value with a unit, phase and region.
+  regions:
+    W.pack_layout: pack_layout
+    W.expert_precision: expert_precision
+    M.memory_budget: memory_budget
+relations:
+  modifies_region: tool -> engine region
+  measures: observation_point -> quantity
+observation_points:
+  plan: 'receipt.plan'
+  stats: 'receipt.artifact.stats'
+quantities:
+  expert_pack.banked_layers: {unit: count, phase: run, source: {line: 'receipt.artifact.stats', field: banked_layers}, region: W.pack_layout, distinct_from: []}
+  expert_pack.hot_experts: {unit: count, phase: run, source: {line: 'receipt.artifact.stats', field: hot_experts}, region: W.expert_precision, distinct_from: [expert_pack.cold_experts]}
+  expert_pack.cold_experts: {unit: count, phase: run, source: {line: 'receipt.artifact.stats', field: cold_experts}, region: W.expert_precision, distinct_from: [expert_pack.hot_experts]}
+  expert_pack.extra_bytes: {unit: bytes, phase: run, source: {line: 'receipt.artifact.stats', field: extra_bytes}, region: M.memory_budget, distinct_from: []}
+slices:
+  per_expert_pack:
+    purpose: Choose and write the stored precision of each expert from a routing profile inside an extra-byte budget.
+    regions: [W.pack_layout, W.expert_precision, M.memory_budget]
+    quantities: [expert_pack.banked_layers, expert_pack.hot_experts, expert_pack.cold_experts, expert_pack.extra_bytes]

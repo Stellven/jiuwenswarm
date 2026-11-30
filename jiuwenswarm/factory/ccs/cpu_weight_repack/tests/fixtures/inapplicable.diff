@@ -1,0 +1,27 @@
+diff --git a/ggml/src/ggml-cpu/repack-iq2-xxs.cpp b/ggml/src/ggml-cpu/repack-iq2-xxs.cpp
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cpu/repack-iq2-xxs.cpp
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void GGML_LOG_INFO(const char *);
++inline void fixture_report(bool admitted) {
++    static const char * gate = std::getenv("LLAMA_CPU_REPACK_IQ2_XXS");
++    static const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        GGML_LOG_INFO("cpu_weight_repack: inactive (fixture)");
++        return;
++    }
++    GGML_LOG_INFO("cpu_weight_repack: active formats=%s interleave=%zu cap_mib=%zu");
++    GGML_LOG_INFO("cpu_weight_repack: stats tensors=%zu bytes_in=%zu bytes_out=%zu fallback_tensors=%zu selfcheck_fail=%zu");
++    (void) enabled;
++}
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -1 +1 @@
+-int nonexistent_anchor;
++int changed_existing;

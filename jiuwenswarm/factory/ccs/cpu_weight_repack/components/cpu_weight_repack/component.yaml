@@ -1,0 +1,47 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - ggml/src/ggml-cpu/CMakeLists.txt
+    - ggml/src/ggml-cpu/arch/arm/repack.cpp
+    - ggml/src/ggml-cpu/repack-iq2-xxs.cpp
+    - ggml/src/ggml-cpu/repack-iq2-xxs.h
+    - ggml/src/ggml-cpu/repack.cpp
+    - ggml/src/ggml-cpu/repack.h
+  kind: observability
+supported:
+  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  models: IQ2_XXS MoE checkpoints whose expert tensors run on the CPU lane.
+  dtype: any
+configuration:
+  env:
+    LLAMA_CPU_REPACK_IQ2_XXS: '1'
+    LLAMA_CPU_REPACK_IQ2_XXS_MIB: '4096'
+  source: >-
+    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Set LLAMA_CPU_REPACK_IQ2_XXS_MIB to request a cap; the effective cap is clamped to ledger admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+engagement_checks:
+  - 'INFO on first eligible use: cpu_weight_repack: active formats=<n> interleave=<n> cap_mib=<n>'
+  - 'INFO on bypass or failure: cpu_weight_repack: inactive (<reason>)'
+  - 'INFO at release of the last repack buffer: cpu_weight_repack: stats tensors=<n> bytes_in=<n> bytes_out=<n> fallback_tensors=<n> selfcheck_fail=<n>'
+correctness_obligations:
+  - >-
+    With LLAMA_CPU_REPACK_IQ2_XXS unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
+    log lines with the cpu_weight_repack: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+  - >-
+    Make the repacked layout a pure permutation of the plain blocks and keep `bytes_out` equal to `bytes_in`.
+  - >-
+    Return exactly the plain `ggml_vec_dot_iq2_xxs_q8_K` result from the repacked kernels, at block, row-group and expert-group boundaries.
+  - >-
+    Charge each repacked tensor to the ledger before converting it and fall back to the plain layout beyond the cap.
+  - >-
+    Keep the plain IQ2_XXS path, other formats and the loader unchanged.
+rollback:
+  source: Unset LLAMA_CPU_REPACK_IQ2_XXS. If removing the code, revert only this component's change in the owned checkout.
+  image: Restore the previously admitted baseline binary or image and its environment.
+acceptance:
+  type: performance
+modifies_region: [B.cpu_expert_lane, W.weight_layout, M.memory_budget]

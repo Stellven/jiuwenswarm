@@ -1,0 +1,27 @@
+diff --git a/ggml/src/ggml-cuda/qmm-switch.cuh b/ggml/src/ggml-cuda/qmm-switch.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qmm-switch.cuh
+@@ -0,0 +1,16 @@
++// Synthetic signature fixture.
++#include <cstdlib>
++#include <cstring>
++void GGML_LOG_INFO(const char *);
++inline void fixture_report(bool admitted) {
++    static const char * gate = std::getenv("LLAMA_QMM_SWITCH");
++    static const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;
++    if (!gate) return;
++    if (!enabled || !admitted) {
++        GGML_LOG_INFO("quantized_matmul_kernel: inactive (fixture)");
++        return;
++    }
++    GGML_LOG_INFO("quantized_matmul_kernel: active arch=%s formats=%s");
++    GGML_LOG_INFO("quantized_matmul_kernel: stats calls=%zu vector_path=%zu tile_path=%zu fallback_path=%zu switch_changed=%zu");
++    (void) enabled;
++}
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1 +1 @@
+-int nonexistent_anchor;
++int changed_existing;

@@ -1,0 +1,33 @@
+id: satay.quantized-matmul-kernel-ontology
+version: '0.1'
+status: provisional
+entities:
+  component: Quantized matmul kernel.
+  engine_revision: Pinned llama.cpp revision and candidate patch identity.
+  source_tree: Owned checkout for the engine revision.
+  contract: Fixed workload, correctness and memory budget requirements.
+  observation_point: INFO line and named field emitted by the component.
+  quantity: Value with a unit, phase and region.
+  regions:
+    B.quantized_kernel: quantized_kernel
+    B.kernel_switch: kernel_switch
+    L4.selected_expert: selected_expert
+relations:
+  modifies_region: component -> engine region
+  measures: observation_point -> quantity
+  evaluates_under: observation -> contract and workload
+observation_points:
+  active: 'quantized_matmul_kernel: active'
+  inactive: 'quantized_matmul_kernel: inactive ('
+  stats: 'quantized_matmul_kernel: stats'
+quantities:
+  qmm.calls: {unit: count, phase: run, source: {line: 'quantized_matmul_kernel: stats', field: calls}, region: B.quantized_kernel, distinct_from: []}
+  qmm.vector_path: {unit: count, phase: run, source: {line: 'quantized_matmul_kernel: stats', field: vector_path}, region: B.kernel_switch, distinct_from: [qmm.tile_path]}
+  qmm.tile_path: {unit: count, phase: run, source: {line: 'quantized_matmul_kernel: stats', field: tile_path}, region: B.kernel_switch, distinct_from: [qmm.vector_path]}
+  qmm.fallback_path: {unit: count, phase: run, source: {line: 'quantized_matmul_kernel: stats', field: fallback_path}, region: B.kernel_switch, distinct_from: []}
+  qmm.switch_changed: {unit: count, phase: run, source: {line: 'quantized_matmul_kernel: stats', field: switch_changed}, region: B.kernel_switch, distinct_from: [qmm.calls]}
+slices:
+  quantized_kernel_switch:
+    purpose: Choose the matrix-vector or tiled quantized kernel per format, architecture and batch width from a measured table.
+    regions: [B.quantized_kernel, B.kernel_switch, L4.selected_expert]
+    quantities: [qmm.calls, qmm.vector_path, qmm.tile_path, qmm.fallback_path, qmm.switch_changed]
