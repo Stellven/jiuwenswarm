@@ -531,7 +531,15 @@ def main(argv=None):
     keep = '--keep' in argv
     RESULTS.clear()
     started = time.monotonic()
-    folder = tempfile.mkdtemp(prefix='smoke-scheduler-')
+    # SIGTERM/SIGHUP (docker stop, a closed terminal) unwind like Ctrl-C, so the scratch removal below runs.
+    import signal
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt(f'signal {signum}')
+    for sig in (signal.SIGTERM, getattr(signal, 'SIGHUP', None)):
+        if sig is not None:
+            signal.signal(sig, stop)
+    folder = tempfile.mkdtemp(prefix='factory-scratch-scheduler-')  # cleanup.py sweeps factory-scratch-* after a SIGKILL
     scratch = Path(folder).resolve()
     print(f'scheduler smoke: scratch FACTORY_HOME {scratch / "factory"} (fake runners, no model calls)')
     try:
