@@ -246,3 +246,25 @@ its serial loop unchanged. With more:
   tried); that node gets no turn while the graph revision stays the same.
 - When no node can run and the run is not finished, one task-level turn (the serial message) lets the agent publish
   the task decision.
+
+## Smoke tests
+
+`python scripts/factory/smoke_scheduler.py` (from the repo root; `--keep` keeps the scratch folder) runs the
+scheduler end to end in a scratch `FACTORY_HOME` with fake scheduler runners, a scripted worker, a fake capsule
+verifier and a fake reviewer: no model calls, no model, no GPU, no network, a few seconds. It prints a step log and
+exits 0 only when every scenario behaves as expected:
+
+1. finalize -> dispatch -> pass: a preliminary node waits; `builder.submit` and a node check before the final are
+   refused; in one scheduler turn a weaker proposal is refused (never weaker) and the stricter final is admitted;
+   the node then dispatches, its check passes under that final and the node closes.
+2. verifier fail -> revise -> pass: the check fails; the controller's revise turn refuses a weaker revision, admits
+   revision 2 with a worker brief (shown in `next_work`); the rerun passes and the node closes. The revision chain
+   is printed.
+3. seams: a `cc_request` holds the node and, with no `FACTORY_CC_FACTORY`, is recorded in `CC_REQUESTS.md`; a
+   `replan_request` pauses the run and, with no `FACTORY_REPLANNER`, is surfaced once in `REPLAN.md`.
+4. parallel: with `constraints.parallel.max_nodes = 2` two independent nodes overlap (from
+   `sessions/<task>.parallel.jsonl`), the join starts after both, and a worker bound to one node cannot submit
+   work for another.
+5. the real example `muse-2bit-demo-r8` initializes and `finalize_brief` briefs its first node.
+
+`tests/factory/test_smoke_scheduler.py` runs the same script in process under pytest.

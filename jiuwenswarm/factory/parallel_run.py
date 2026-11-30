@@ -298,7 +298,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
-            sched.reconcile_turns(host, task_id)
+            sched.reconcile_turns(host, task_id, running={node for kind, node in inflight if kind in {'finalize', 'revise'}})
             work = sched.next_work(host, task_id)
             busy = {node for _, node in inflight}
             for item in work.get('to_finalize', []):

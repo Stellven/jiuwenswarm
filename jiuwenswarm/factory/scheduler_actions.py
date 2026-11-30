@@ -196,7 +196,7 @@ def _turn_state(host, task, task_id, node, graph, prelim, turn):
     from .node_finalize import digest
     from .scheduler import _owner_problems, turn_problems
     owner = _owner_problems(host, task, task_id, node)
-    stale = turn_problems(host, task_id, turn, node, digest(prelim) if prelim else None, graph['rev']) \
+    stale = turn_problems(host, task_id, turn, node, digest(prelim) if prelim else None, graph) \
         if turn is not None else []
     return owner, stale
 
