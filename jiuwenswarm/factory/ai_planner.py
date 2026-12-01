@@ -50,7 +50,7 @@ Reply with one JSON object (a factory.plan-ir/1) and nothing else."""
 
 RULES = """How to decide (Task-Driven Decoupled Planning):
 1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead).
-2. Capability gap escalation: if any changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: When selection.missing_capabilities is empty and every changed part is already resolved in selection.cc_resolution.part_to_capsule, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notes—handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
+2. Capability gap escalation: if any changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: When selection.missing_capabilities is empty and every changed part is already resolved in selection.cc_resolution.part_to_capsule, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notesâ€”handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
 3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every resolved part/unit whose bound capsule has a hardware risk in selection.risks. When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
 4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units are active (never pick an option absent from selection.merge_options); omit when 0 or 1. Declare a single combine step (id="combine", kind="merge") depending on the integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
 5. priority (optional): [[part_or_unit_a, part_or_unit_b], ...] to order one integration before another.
@@ -143,7 +143,12 @@ def graph_preview(task_id, target_path, plan, node_contracts):
     """Preview the checked planning document using the factory's normal graph seed representation."""
     from .planner import PlanError, check_plan, graph_nodes
     from .taskgraph import _node, _view
-    task_stub = dict(task_id=task_id, contract_id=str(target_path))
+    raw = str(target_path)
+    p = Path(raw)
+    if ('/' in raw or '\\' in raw or raw.endswith('.json')) and p.is_file():
+        task_stub = dict(task_id=task_id, contract_id=p.name, _base_dir=str(p.parent.resolve()))
+    else:
+        task_stub = dict(task_id=task_id, contract_id=raw)
     if found := check_plan(plan, node_contracts):
         raise PlanError('The plan does not fit the node contracts: ' + '; '.join(found[:8]))
     nodes = graph_nodes(task_stub, plan, node_contracts)
@@ -1061,7 +1066,7 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         allowed_effects=list(ec['allowed_effects']),
         target=target['profile'],
         budget=dict(ec['budget']),
-        contract_id=str(contract_path.resolve()),
+        contract_id=contract_path.name,
         plan=plan_path.name,
         initial_run_config=dict(env={}),
         component_cc=comp_cc,
@@ -1190,6 +1195,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
         warnings=effective_warnings,
         derivation=compiled['derivation'],
         cc_resolution=compiled.get('cc_resolution'),
+        intent_seam=(contract.get('extensions') or {}).get('factory.intent-seam'),
         execution_model=graph['execution_model'],
         graph_tla_sha256=graph_tla_sha,
         outputs=outputs,

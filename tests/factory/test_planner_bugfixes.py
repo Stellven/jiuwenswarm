@@ -15,14 +15,18 @@ import pytest
 from jiuwenswarm.factory import (
     ai_planner,
     cc_request,
+    contract_v2,
     m1_verifier_bridge,
     node_contract,
     plan_catalog,
+    plan_checks,
     plan_compile,
     plan_ir,
     plan_select,
     planner,
     requirements as req,
+    scheduler_handoff,
+    taskgraph,
     tla_check,
     tla_graph,
 )
@@ -389,3 +393,505 @@ def test_planner_http_start_with_intent_provenance_resume_preserves_status_and_h
     finally:
         ai_planner.synthesize = orig_synth  # type: ignore[assignment]
         ai_planner.resume = orig_resume  # type: ignore[assignment]
+
+
+def _muse_nvfp_21_contract() -> dict:
+    """Build a 21-obligation muse_nvfp-style single-feature residency-policy contract with metrics & open.needs."""
+    preload_path = (
+        Path(__file__).resolve().parents[2]
+        / 'system-ontology'
+        / 'compiler'
+        / 'examples'
+        / 'muse-nvfp4-preload'
+        / 'contract.yaml'
+    )
+    base = req.load(preload_path)
+    doc = copy.deepcopy(base)
+    doc['contract'] = {'id': 'muse-nvfp-21obs-test', 'version': 1, 'state': 'draft'}
+    obs = []
+    forms = ['provide', 'invariant', 'bound', 'report']
+    for idx in range(1, 22):
+        form = forms[(idx - 1) % len(forms)]
+        deliv_kind = 'source_change' if form in {'provide', 'invariant'} else 'evidence'
+        obs.append({
+            'id': f'O{idx}',
+            'form': form,
+            'statement': (
+                f'Obligation O{idx} ({form}): verify residency preloader gate, slot share cap, '
+                f'active lease safety, or TTFT/decode evidence item #{idx} on DGX Spark.'
+            ),
+            'from': {'origin': 'request', 'part': 'residency-policy'},
+            'deliverable': {'kind': deliv_kind},
+            'arms': ['off', 'on'] if form != 'provide' else ['on'],
+            'judged_by': 'review' if form == 'invariant' else 'verdict',
+            'verdict': {'rule': f'Check O{idx} passes deterministically', 'instrument': 'bench'},
+        })
+    doc['obligations'] = obs
+    doc['measurement']['observed'] = {
+        'c-ttft': {'quantity': 'Cold and warm client TTFT', 'kind': 'bound', 'polarity': 'lower_is_better', 'unit': 'ms'},
+        'c-decode': {'quantity': 'Steady-state decode rate', 'kind': 'bound', 'polarity': 'higher_is_better', 'unit': 'tok/s'},
+        'c-mem': {'quantity': 'Resident host/GPU pool footprint', 'kind': 'bound', 'polarity': 'lower_is_better', 'unit': 'GiB'},
+        'c-quality': {'quantity': 'Greedy token continuation parity', 'kind': 'invariant', 'polarity': 'none', 'unit': 'exact'},
+    }
+    doc['open'] = {
+        'undecided': [
+            {
+                'id': 'U-slot-cap',
+                'in': 'the request',
+                'about': ['max_preload_share'],
+                'says': ['Select max preload share between 0.25 and 0.50 of bounded cache slots.'],
+                'question': 'What max_preload_share avoids starving runtime demand fills?',
+                'owner': 'the requester',
+            }
+        ],
+        'needs': [
+            {'id': 'N-ranking', 'need': 'input', 'says': 'Offline expert activation frequency ranking JSON.', 'met': False, 'settled_by': 'calibration'},
+            {'id': 'N-ref-trace', 'need': 'evidence', 'says': 'Reference stock TTFT baseline trace on Spark.', 'met': False, 'settled_by': 'lab'},
+            {'id': 'N-lease-audit', 'need': 'instrument', 'says': 'Slot lease-counter assertion hook.', 'met': 'unknown', 'settled_by': 'inspector'},
+        ],
+        'target_defects': [
+            {'about': 'c-mem.unit', 'quote': 'GiB vs GB', 'says': 'Normalize binary GiB vs decimal GB before comparing.', 'owner': 'bench'},
+        ],
+    }
+    return doc
+
+
+def test_bug1_zero_loss_criteria_packing_and_distinct_multi_eval_nodes():
+    """Bug 1: 6-compose (28 obs + 6 metrics + 8 needs) & 21-ob muse_nvfp preserve 100% IDs under <=12/<=600, and multi-eval nodes never copy-paste."""
+    cat = plan_catalog.load()
+
+    # 1A. 6-compose-ttft-features: 28 obligations + 6 observed + 8 open.needs
+    compose = req.load(SHIPPED / '6-compose-ttft-features.contract.yaml')
+    sel_c = plan_select.context(compose, cat)
+    compose_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [
+            {'part': 'expert-fetch', 'add': True, 'why': 'predictor sm_87 vs sm_121'},
+            {'part': 'telemetry', 'add': True, 'why': 'recorder sm_87 vs sm_121'},
+        ],
+        'merge': {'option': 'M1', 'why': 'Combine three orthogonal switches'},
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned llama.cpp.', 'depends_on': []},
+            {'id': 'preflight_portability', 'kind': 'investigate', 'parts': ['expert-fetch', 'telemetry'],
+             'objective': 'Check sm_121 portability.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+             'objective': 'Integrate residency preloader.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'],
+             'objective': 'Integrate demand predictor.', 'depends_on': ['preflight_portability']},
+            {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'],
+             'objective': 'Integrate event recorder.', 'depends_on': ['preflight_portability']},
+            {'id': 'combine', 'kind': 'merge', 'objective': 'Merge three features.',
+             'depends_on': ['integrate_residency', 'integrate_fetch', 'integrate_telemetry']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.', 'depends_on': ['combine']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified bundle.',
+             'criteria': ['STEP_PRIORITY_DELIVER_CHECK: verify manifest sha256 before handoff.'],
+             'depends_on': ['build_candidate']},
+        ],
+    }
+    c_doc, c_plan, _ = plan_compile.compile_plan(compose_ir, sel_c, compose, catalog=cat)
+    c_contract = req.contract_of(compose)
+    assert node_contract.problems(c_doc, c_contract) == []
+    probs, _ = plan_checks.run(c_doc, c_plan, compose, cat)
+    assert probs == []
+
+    deliver_c = next(n for n in c_doc['nodes'] if n['node_id'] == 'deliver')
+    crit_c = deliver_c['outputs'][0]['criteria']
+    assert len(crit_c) <= 12
+    assert all(len(item) <= 600 for item in crit_c)
+    assert crit_c[0].startswith('STEP_PRIORITY_DELIVER_CHECK:'), crit_c[0]
+    joined_c = ' \n '.join(crit_c)
+    for oid in [o['id'] for o in req.obligations_list(compose)]:
+        assert f'[{oid}]' in joined_c, f'Missing obligation {oid} in 6-compose deliver criteria'
+    for mid in req.measurement_info(compose)['observed']:
+        assert f'[{mid}]' in joined_c, f'Missing metric {mid} in 6-compose deliver criteria'
+    for need in req.open_info(compose)['needs']:
+        assert f"[{need['id']}]" in joined_c, f"Missing open.need {need['id']} in 6-compose deliver criteria"
+
+    # 1B. 21-obligation muse_nvfp contract with 5 distinct post/eval steps
+    nvfp = _muse_nvfp_21_contract()
+    assert req.problems(nvfp) == []
+    sel_n = plan_select.context(nvfp, cat)
+    nvfp_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock MoE cache anchors.', 'depends_on': []},
+            {'id': 'integrate_preloader', 'kind': 'integrate', 'parts': ['residency-policy'],
+             'objective': 'Integrate offline-ranked preloader.', 'depends_on': ['inspect_engine']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Compile candidate llama.cpp bundle.',
+             'depends_on': ['integrate_preloader']},
+            {'id': 'verify_smoke', 'kind': 'measure',
+             'objective': 'Run arm off smoke check for c-quality byte-identical parity.',
+             'criteria': ['Confirm zero preload log lines on arm off.'],
+             'depends_on': ['build_candidate']},
+            {'id': 'measure_abba', 'kind': 'measure',
+             'objective': 'Measure cold/warm c-ttft and c-decode across ABBA repeats on arm on.',
+             'depends_on': ['verify_smoke']},
+            {'id': 'decide_arbitration', 'kind': 'decide',
+             'objective': 'Decide U-slot-cap preload share cap from c-mem headroom.',
+             'depends_on': ['measure_abba']},
+            {'id': 'accept_gates', 'kind': 'accept',
+             'objective': 'Verify invariant and bound pass/fail obligations O2, O3, O6, O7.',
+             'depends_on': ['decide_arbitration']},
+            {'id': 'compile_report', 'kind': 'report',
+             'objective': 'Compile structured ablation report for O4, O8, O12, O16, O20.',
+             'depends_on': ['accept_gates']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver candidate and evaluation bundle.',
+             'depends_on': ['build_candidate', 'compile_report']},
+        ],
+    }
+    n_doc, n_plan, _ = plan_compile.compile_plan(nvfp_ir, sel_n, nvfp, catalog=cat)
+    n_contract = req.contract_of(nvfp)
+    assert node_contract.problems(n_doc, n_contract) == []
+    probs_n, _ = plan_checks.run(n_doc, n_plan, nvfp, cat)
+    assert probs_n == []
+
+    by_id = {n['node_id']: n for n in n_doc['nodes']}
+    deliver_n_joined = ' \n '.join(by_id['deliver']['outputs'][0]['criteria'])
+    for idx in range(1, 22):
+        assert f'[O{idx}]' in deliver_n_joined, f'Missing O{idx} on 21-ob muse_nvfp deliver'
+    for mid in ('c-ttft', 'c-decode', 'c-mem', 'c-quality'):
+        assert f'[{mid}]' in deliver_n_joined
+    for nid in ('N-ranking', 'N-ref-trace', 'N-lease-audit'):
+        assert f'[{nid}]' in deliver_n_joined
+
+    eval_ids = ['verify_smoke', 'measure_abba', 'decide_arbitration', 'accept_gates', 'compile_report']
+    eval_criteria_tuples = [tuple(by_id[eid]['outputs'][0]['criteria']) for eid in eval_ids]
+    assert len(set(eval_criteria_tuples)) == len(eval_ids), 'Eval nodes collapsed to identical copy-pasted criteria!'
+    assert by_id['verify_smoke']['outputs'][0]['criteria'][0] == 'Confirm zero preload log lines on arm off.'
+    for eid in eval_ids:
+        joined_e = ' '.join(by_id[eid]['outputs'][0]['criteria'])
+        assert eid in joined_e or by_id[eid]['objective'] in joined_e
+
+
+def test_bug2_build_roles_and_deliver_ship_ref_with_pack_retention():
+    """Bug 2: build_reference gets stock criteria, prepare_model_files omits engine build_obs, and muse_q2 deliver wires build_candidate.sources + retains packs."""
+    cat = plan_catalog.load()
+    muse = copy.deepcopy(req.load(SHIPPED / 'muse-q2-ttft-v2.contract.yaml'))
+    # Add an explicit candidate build obligation mentioning O1/O2 so we prove build_reference & prepare_model_files never inherit it
+    muse['obligations'].append({
+        'id': 'O99',
+        'form': 'provide',
+        'statement': 'Candidate binary compiled from pinned revision plus O1/O2 NVFP4 and scale-wiring changes.',
+        'from': {'origin': 'request'},
+        'deliverable': {'kind': 'build'},
+        'arms': ['changed'],
+        'judged_by': 'verdict',
+        'verdict': {'rule': 'Candidate build succeeds cleanly', 'instrument': 'builder'},
+    })
+    sel = plan_select.context(muse, cat)
+    muse_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [{'part': 'residency-policy', 'add': True, 'why': 'cache sm_87 vs sm_121'}],
+        'merge': {'option': 'M1', 'why': 'Merge reader, scale wiring, and cache'},
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
+            {'id': 'prepare_model_files', 'kind': 'build',
+             'objective': 'Prepare and stage official NVFP4 safetensors manifest and calibration inputs.',
+             'depends_on': ['inspect_engine']},
+            {'id': 'build_reference', 'kind': 'build',
+             'objective': 'Build stock unchanged llama.cpp baseline binary to prove source unchanged.',
+             'depends_on': ['inspect_engine']},
+            {'id': 'preflight_cache', 'kind': 'investigate', 'parts': ['residency-policy'],
+             'objective': 'Verify cache sm_121 portability.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_reader', 'kind': 'integrate', 'parts': ['nvfp4-reader'],
+             'objective': 'Integrate NVFP4 checkpoint reader.', 'depends_on': ['prepare_model_files']},
+            {'id': 'integrate_wiring', 'kind': 'integrate', 'parts': ['expert-scale-wiring'],
+             'objective': 'Integrate per-expert scale wiring.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'],
+             'objective': 'Integrate expert weight cache.', 'depends_on': ['preflight_cache']},
+            {'id': 'build_nvfp4_pack', 'kind': 'build',
+             'capsules': ['weights.build_weight_pack_compiler', 'engine.precision_lab'],
+             'objective': 'Compile intermediate NVFP4 tensor pack.', 'depends_on': ['integrate_reader']},
+            {'id': 'build_q2_pack', 'kind': 'build', 'parts': ['weight-pack-compiler'],
+             'objective': 'Compile final Q2_K expert weight pack.', 'depends_on': ['build_nvfp4_pack']},
+            {'id': 'combine', 'kind': 'merge', 'objective': 'Merge reader, scale wiring, and cache.',
+             'depends_on': ['integrate_reader', 'integrate_wiring', 'integrate_cache']},
+            {'id': 'build_candidate', 'kind': 'build',
+             'objective': 'Build final candidate llama.cpp bundle with integrated changes.',
+             'depends_on': ['combine', 'build_q2_pack']},
+            {'id': 'verify_evidence', 'kind': 'measure',
+             'objective': 'Verify candidate smoke and pack loading evidence.',
+             'depends_on': ['build_candidate', 'build_reference']},
+            {'id': 'deliver', 'kind': 'deliver',
+             'objective': 'Deliver candidate bundle, reference build, and compiled packs to lab.',
+             'depends_on': ['build_nvfp4_pack', 'build_q2_pack', 'build_reference', 'build_candidate', 'verify_evidence']},
+        ],
+    }
+    doc, plan, _ = plan_compile.compile_plan(muse_ir, sel, muse, catalog=cat)
+    contract_doc = req.contract_of(muse)
+    assert node_contract.problems(doc, contract_doc) == []
+    probs, _ = plan_checks.run(doc, plan, muse, cat)
+    assert probs == []
+
+    by_id = {n['node_id']: n for n in doc['nodes']}
+
+    # 1. build_reference gets stock unchanged criteria and NEVER O99 candidate mutation criteria
+    ref_crit = ' '.join(by_id['build_reference']['outputs'][0]['criteria'])
+    assert 'unmodified stock engine' in ref_crit or 'unchanged' in ref_crit.lower()
+    assert 'O99' not in ref_crit and 'O1/O2' not in ref_crit
+    assert 'O99' not in by_id['build_reference'].get('requirement_ids', [])
+
+    # 2. prepare_model_files gets non-engine asset prep evidence and NEVER source_bundle or O99
+    prep_outs = by_id['prepare_model_files']['outputs']
+    assert [o['kind'] for o in prep_outs] == ['evidence']
+    prep_crit = ' '.join(prep_outs[0]['criteria'])
+    assert 'O99' not in prep_crit and 'One final candidate source bundle' not in prep_crit
+
+    # 3. Tool-compiler pack builds do NOT emit spurious sources: source_bundle when build_candidate exists
+    assert 'sources' not in {o['name'] for o in by_id['build_nvfp4_pack']['outputs']}
+    assert 'sources' not in {o['name'] for o in by_id['build_q2_pack']['outputs']}
+
+    # 4. Candidate build carries O99
+    cand_crit = ' '.join(by_id['build_candidate']['outputs'][0]['criteria'])
+    assert '[O99]' in cand_crit
+
+    # 5. deliver wires sources -> build_candidate.sources AND retains packs, reference build, and verify_evidence
+    deliver_in = {i['name']: i['from'] for i in by_id['deliver']['inputs']}
+    assert deliver_in['sources'] == 'build_candidate.sources'
+    from_refs = set(deliver_in.values())
+    assert 'build_nvfp4_pack.compiled_pack' in from_refs
+    assert 'build_q2_pack.compiled_pack' in from_refs
+    assert 'build_reference.sources' in from_refs
+    assert any(r.startswith('verify_evidence.') for r in from_refs)
+
+
+def test_bug3_single_feature_residency_cc_zero_compose_contamination():
+    """Bug 3: Single-feature residency-policy task has zero 6-compose leakage, and _sanitize_cc_obligations strips foreign IDs/parts/arms."""
+    cat = plan_catalog.load()
+    nvfp = _muse_nvfp_21_contract()
+    sel = plan_select.context(nvfp, cat)
+    ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect checkout.', 'depends_on': []},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+             'objective': 'Implement residency preloader.', 'depends_on': ['inspect_engine']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate.', 'depends_on': ['integrate_residency']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver candidate.', 'depends_on': ['build_candidate']},
+        ],
+    }
+    doc, plan, _ = plan_compile.compile_plan(ir, sel, nvfp, catalog=cat)
+    assert plan_checks.run(doc, plan, nvfp, cat)[0] == []
+
+    int_node = next(n for n in doc['nodes'] if n['node_id'] == 'integrate_residency')
+    int_blob = json.dumps(int_node)
+    for forbidden in ('on-preload', 'on-prefetch', 'on-telemetry', 'expert-fetch', 'runtime_event_recorder', 'telemetry'):
+        assert forbidden not in int_blob, f'Leaked 6-compose token {forbidden!r} into single-feature node: {int_blob}'
+
+    # Defensive sanitizer test against hypothetical contaminated CC obligations
+    dirty_cc_lines = [
+        'Keep LLAMA_EXPERT_PRELOAD off by default (O6, O99) on arm on-preload; preserve stock output.',
+        'Coordinate with expert-fetch warming and runtime_event_recorder telemetry (O10/O24/O26).',
+        'Never evict a slot with an active lease (O2) while running.',
+    ]
+    cleaned = plan_compile._sanitize_cc_obligations(
+        dirty_cc_lines,
+        valid_ob_ids={'O1', 'O2'},
+        allowed_parts={'residency-policy', 'expert-cache'},
+        task_arms={'off', 'on'},
+    )
+    cleaned_blob = ' '.join(cleaned)
+    assert 'O99' not in cleaned_blob and 'O6' not in cleaned_blob and 'O24' not in cleaned_blob
+    assert 'on-preload' not in cleaned_blob
+    assert 'expert-fetch' not in cleaned_blob and 'telemetry' not in cleaned_blob
+    assert 'Never evict a slot with an active lease' in cleaned_blob
+
+
+def test_bug4_preflight_disambiguation_and_zero_host_paths(tmp_path: Path):
+    """Bug 4: review_invariants & prepare_seed_profile are not hardware preflights, and zero host paths appear in graph.json / task.json / plan_get."""
+    star = req.load(SHIPPED / 'star-deepseek-v2.contract.yaml')
+    cat = plan_catalog.load()
+    sel = plan_select.context(star, cat)
+    ir = {
+        'format': 'factory.plan-ir/1',
+        'selected_capsules': [{'capsule': 'engine.build_expert_weight_cache', 'why': 'cache'}],
+        'preflight': [{'unit': 'cache', 'add': True, 'why': 'sm_87 vs sm_121 portability check'}],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp checkout.',
+             'depends_on': [], 'capsules': ['factory.engine_inspector']},
+            {'id': 'preflight_cache', 'kind': 'investigate',
+             'objective': 'Check sm_87 vs sm_121 hardware portability for expert_weight_cache.',
+             'depends_on': ['inspect_engine'], 'capsules': ['engine.build_expert_weight_cache']},
+            {'id': 'review_invariants', 'kind': 'inspect',
+             'objective': 'Review off-by-default switch invariants in llama-context.',
+             'criteria': ['Document exact default-off branch invariants before code changes.'],
+             'depends_on': ['inspect_engine'], 'capsules': ['engine.build_expert_weight_cache']},
+            {'id': 'prepare_seed_profile', 'kind': 'investigate',
+             'objective': 'Prepare expert routing seed profile fixture.',
+             'criteria': ['Validate expert routing profile schema for 61 MoE layers.'],
+             'depends_on': ['inspect_engine'], 'capsules': ['engine.build_expert_weight_cache']},
+            {'id': 'integrate_cache', 'kind': 'integrate', 'objective': 'Integrate cache.',
+             'depends_on': ['preflight_cache', 'review_invariants', 'prepare_seed_profile'],
+             'capsules': ['engine.build_expert_weight_cache']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.',
+             'depends_on': ['integrate_cache'], 'capsules': ['factory.builder']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.',
+             'depends_on': ['build_candidate'], 'capsules': ['factory.lab_manager']},
+        ],
+    }
+
+    async def invoke_fixed(_p: str, _s: str) -> dict:
+        return {'text': json.dumps(ir), 'identity': 'mock'}
+
+    plan_dir = tmp_path / 'plan-bug4'
+    status = asyncio.run(ai_planner.synthesize(star, plan_dir, invoke=invoke_fixed))
+    assert status['state'] == 'succeeded', status
+
+    contract_doc = json.loads((plan_dir / 'contract.json').read_text(encoding='utf-8'))
+    nc_by_id = {n['node_id']: n for n in node_contract.from_contract(contract_doc)['nodes']}
+
+    # Genuine preflight gets applicability
+    assert nc_by_id['preflight_cache']['outputs'][0]['name'] == 'applicability'
+
+    # review_invariants & prepare_seed_profile are NOT misclassified as hardware preflights
+    for step_id, expected_crit in (
+        ('review_invariants', 'Document exact default-off branch invariants before code changes.'),
+        ('prepare_seed_profile', 'Validate expert routing profile schema for 61 MoE layers.'),
+    ):
+        node_entry = nc_by_id[step_id]
+        assert node_entry['outputs'][0]['name'] != 'applicability', (step_id, node_entry['outputs'])
+        joined = ' '.join(node_entry['outputs'][0]['criteria'])
+        assert expected_crit in joined
+        assert 'sm_87' not in joined
+
+    # Zero host absolute paths in graph.json, task.json, or seeded plan_get
+    graph_raw = (plan_dir / 'graph.json').read_text(encoding='utf-8')
+    task_raw = (plan_dir / 'task.json').read_text(encoding='utf-8')
+    for raw_label, raw_txt in (('graph.json', graph_raw), ('task.json', task_raw)):
+        assert '/Users/' not in raw_txt and '/home/' not in raw_txt and str(tmp_path) not in raw_txt, (
+            f'Host path leaked into {raw_label}: {raw_txt}'
+        )
+
+    graph_doc = json.loads(graph_raw)
+    assert all(n['inputs'] == [graph_doc['task_id'], 'contract:star-deepseek-v2'] for n in graph_doc['nodes'])
+
+    sched_home = tmp_path / 'sched-bug4'
+    ingested = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', sched_home)
+    seeded_raw = json.dumps(ingested['graph'])
+    assert '/Users/' not in seeded_raw and '/home/' not in seeded_raw and str(tmp_path) not in seeded_raw
+    assert all(n['inputs'] == [ingested['task_id'], f"contract:{ingested['task_id']}"] for n in ingested['graph']['nodes'])
+
+
+def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path: Path):
+    """Part 2: stays, verdict.withheld, open.needs, open.target_defects, description_status, acted_through, misfit, and workspace_resources propagate end-to-end."""
+    compose = copy.deepcopy(req.load(SHIPPED / '6-compose-ttft-features.contract.yaml'))
+    compose['subject']['misfit'] = [
+        {
+            'id': 'M1',
+            'what': {'data': 'routed expert weights', 'size': {'value': 124.0, 'unit': 'GiB', 'status': 'pinned'}},
+            'does_not_fit': {'pool': 'mem0_fast_budget', 'allocatable': {'value': 64.0, 'unit': 'GiB', 'status': 'pinned'}},
+        }
+    ]
+    compose['scope']['parts'].append({
+        'node_type': 'router-gate',
+        'role': 'acted_through',
+        'meaning': 'Selects active experts per token without weight changes.',
+        'why': 'Read-only routing signal observed ahead of expert-fetch.',
+    })
+    compose['workspace_resources'] = [
+        {
+            'id': 'offline_n_ranking',
+            'kind': 'calibration_json',
+            'description': 'Offline expert activation frequency table from /Users/alice/secret/n_ranking.json',
+            'media_type': 'application/json',
+            'sha256': 'a' * 64,
+            'size': 2048,
+            'repo_path': 'fixtures/n_ranking.json',
+            'for_need': 'N-ranking',
+        },
+        {
+            'id': 'local_trace_dir',
+            'kind': 'directory',
+            'description': 'Mutable trace staging directory',
+            'mutable': True,
+            'for_need': 'N-inst-activation-trace',
+        },
+    ]
+
+    cat = plan_catalog.load()
+    sel = plan_select.context(compose, cat)
+    assert len(sel['stays']) == 3
+    assert {w['id'] for w in sel['withheld_verdicts']} == {'O7', 'O8', 'O10', 'O19'}
+    assert sel['engine_description_stale'] is True
+    assert 'router-gate' in sel['acted_through_parts']
+    assert sel['misfit'][0]['id'] == 'M1'
+    assert {r['id'] for r in sel['workspace_resources']} == {'offline_n_ranking', 'local_trace_dir'}
+
+    ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [
+            {'part': 'expert-fetch', 'add': True, 'why': 'sm_87 vs sm_121'},
+            {'part': 'telemetry', 'add': True, 'why': 'sm_87 vs sm_121'},
+        ],
+        'merge': {'option': 'M1', 'why': 'Combine preloader, predictor, and recorder'},
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'parts': ['router-gate'],
+             'objective': 'Inspect pinned source anchors and target defects.', 'depends_on': []},
+            {'id': 'preflight_portability', 'kind': 'investigate', 'parts': ['expert-fetch', 'telemetry'],
+             'objective': 'Check sm_121 applicability.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'], 'needs': ['N-ranking'],
+             'objective': 'Integrate residency preloader with N-ranking.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'],
+             'objective': 'Integrate demand predictor.', 'depends_on': ['preflight_portability']},
+            {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'needs': ['N-inst-activation-trace'],
+             'objective': 'Integrate event recorder.', 'depends_on': ['preflight_portability']},
+            {'id': 'combine', 'kind': 'merge', 'objective': 'Merge three features.',
+             'depends_on': ['integrate_residency', 'integrate_fetch', 'integrate_telemetry']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.', 'depends_on': ['combine']},
+            {'id': 'decide_withheld', 'kind': 'decide',
+             'objective': 'Record withheld verdict status and open decisions before acceptance.',
+             'depends_on': ['build_candidate']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver candidate bundle.',
+             'depends_on': ['build_candidate', 'decide_withheld']},
+        ],
+    }
+
+    contract_doc = req.contract_of(compose)
+    contract_v2.validate(contract_doc)
+    raw_contract_str = json.dumps(contract_doc)
+    assert '/Users/alice' not in raw_contract_str
+
+    seam_ext = contract_doc['extensions']['factory.intent-seam']
+    assert len(seam_ext['stays']) == 3
+    assert len(seam_ext['withheld_verdicts']) == 4
+    assert len(seam_ext['open']['needs']) == 8
+    assert len(seam_ext['open']['target_defects']) == 5
+    assert seam_ext['engine_description_stale'] is True
+    assert 'offline_n_ranking' in contract_doc['inputs']
+    assert {r['id'] for r in contract_doc['extensions']['factory.workspace-resources']['resources']} == {
+        'offline_n_ranking', 'local_trace_dir'
+    }
+
+    nc_doc, plan, derivation = plan_compile.compile_plan(ir, sel, compose, catalog=cat)
+    full_contract = dict(
+        contract_doc,
+        extensions=dict(contract_doc['extensions'], **{node_contract.EXTENSION: nc_doc}),
+    )
+    contract_v2.validate(full_contract)
+    assert node_contract.problems(nc_doc, full_contract) == []
+    probs, warns = plan_checks.run(nc_doc, plan, compose, cat)
+    assert probs == []
+    assert any('withheld_verdict:' in w for w in warns)
+    assert any('open_needs:' in w for w in warns)
+    assert any('target_defects:' in w for w in warns)
+    assert any('engine_description_status:' in w for w in warns)
+    assert any(d['node'] == 'intent_seam' for d in derivation)
+
+    by_id = {n['node_id']: n for n in nc_doc['nodes']}
+    inspect_crit = ' '.join(by_id['inspect_engine']['outputs'][0]['criteria'])
+    assert '[description_status]' in inspect_crit
+    assert '[defect:' in inspect_crit
+
+    res_in_from = {i['from'] for i in by_id['integrate_residency']['inputs']}
+    tel_in_from = {i['from'] for i in by_id['integrate_telemetry']['inputs']}
+    assert 'contract:offline_n_ranking' in res_in_from
+    assert 'contract:local_trace_dir' in tel_in_from
+
+    combine_crit = ' '.join(by_id['combine']['outputs'][0]['criteria'])
+    assert '[stays:residency-policy]' in combine_crit
+
+    decide_crit = ' '.join(by_id['decide_withheld']['outputs'][0]['criteria'])
+    assert 'withheld->' in decide_crit
+

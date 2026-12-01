@@ -251,6 +251,32 @@ def test_all_four_known_task_requirements_run_zero_gap_and_pass_downstream_hando
         assert task_doc['source']['subpath'] and task_doc['source']['pre_integration_commit']
         assert task_doc['constraints']['parallel']['max_parallel'] >= 1
 
+        # Zero host absolute paths in task.json, graph.json, contract.json, or node inputs
+        for fname in ('graph.json', 'task.json', 'contract.json'):
+            raw_txt = (plan_dir / fname).read_text(encoding='utf-8')
+            assert '/Users/' not in raw_txt and '/home/' not in raw_txt and str(tmp_path) not in raw_txt, (
+                f'{expected_id}: leaked host path into {fname}'
+            )
+        assert all(n['inputs'] == [graph_doc['task_id'], f'contract:{expected_id}'] for n in graph_doc['nodes'])
+
+        # Deliver node preserves 100% of obligation IDs, observed metrics, and open.needs within <=12 criteria
+        deliver_node = next(n for n in nc_doc['nodes'] if n['kind'] == 'deliver')
+        deliver_crit = deliver_node['outputs'][0]['criteria']
+        assert len(deliver_crit) <= 12 and all(len(c) <= 600 for c in deliver_crit)
+        deliver_joined = ' \n '.join(deliver_crit)
+        for ob in req.obligations_list(doc):
+            assert f"[{ob['id']}]" in deliver_joined, f"{expected_id}: missing {ob['id']} in deliver criteria"
+        for mid in req.measurement_info(doc)['observed']:
+            assert f'[{mid}]' in deliver_joined, f'{expected_id}: missing {mid} in deliver criteria'
+        for need in req.open_info(doc)['needs']:
+            assert f"[{need['id']}]" in deliver_joined, f"{expected_id}: missing {need['id']} in deliver criteria"
+
+        # Single-feature muse-nvfp4-preload must have zero 6-compose cross-task contamination
+        if expected_id == 'muse-nvfp4-preload':
+            nc_raw = json.dumps(nc_doc)
+            for forbidden in ('on-preload', 'on-prefetch', 'on-telemetry', 'expert-fetch', 'runtime_event_recorder'):
+                assert forbidden not in nc_raw, f'muse-nvfp4-preload leaked {forbidden!r}'
+
         round_tla = (plan_dir / 'rounds' / '1' / 'tla' / 'Graph.tla').read_text(encoding='utf-8')
         assert round_tla.isascii()
         parsed_tla = tla_graph.parse_taskgraph_tla(round_tla)
@@ -260,6 +286,8 @@ def test_all_four_known_task_requirements_run_zero_gap_and_pass_downstream_hando
         sched_home = tmp_path / f'sched-{expected_id}'
         ingested = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', sched_home)
         assert ingested['task_id']
+        seeded_txt = json.dumps(ingested['graph'])
+        assert '/Users/' not in seeded_txt and '/home/' not in seeded_txt and str(tmp_path) not in seeded_txt
         preview = scheduler_handoff.finalize_node(
             sched_home, ingested['task_id'], node_id='inspect_engine', preview_only=True,
         )

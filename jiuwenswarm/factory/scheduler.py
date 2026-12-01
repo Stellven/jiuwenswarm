@@ -753,12 +753,10 @@ def finalize_brief(store, task_id, node_id):
 
 def planner_binding_advice(host, task, prelim):
     """Recognize the pinned preliminary contract installed by the native handoff."""
-    from pathlib import Path
-
     return (any(slot['at'] == 'ccs' for slot in prelim.get('slots', []))
             and bool((task.get('constraints') or {}).get('contract_sha256'))
             and bool(task.get('contract_id'))
-            and Path(task['contract_id']) == host.home / 'planner_handoff' / 'contract.json')
+            and (host.home / task['contract_id']).resolve() == (host.home / 'planner_handoff' / 'contract.json').resolve())
 
 
 def proposal_problems(contract, document, prelim, final, known, task=None, *, planner_advice=False):

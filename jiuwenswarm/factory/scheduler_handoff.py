@@ -253,7 +253,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     _retain_file(handoff / 'graph.json', graph_bytes)
     contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
     envelope = {k: copy.deepcopy(task_doc[k]) for k in TASK_KEYS if k in task_doc}
-    envelope.update(task_id=clean_tid, contract_id=str(contract_file.resolve()), plan='plan.json')
+    envelope.update(task_id=clean_tid, contract_id=contract_file.relative_to(home).as_posix(), plan='plan.json')
     constraints = dict(envelope.get('constraints') or {}, contract_sha256=contract_sha256)
     if mode == 'rehearse':
         constraints['finalize_ahead_of_dependencies'] = True

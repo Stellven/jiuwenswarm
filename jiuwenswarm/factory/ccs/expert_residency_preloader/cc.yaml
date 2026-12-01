@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_expert_residency_preloader
-version: 1.0.1
+version: 1.0.2
 materials:
   guide:
     path: GUIDE.md
@@ -64,7 +64,7 @@ capabilities:
     changes:
     - process.exec
   verify:
-    does: Check a candidate residency-policy expert preloader diff for allowed source scope, independent default-off LLAMA_EXPERT_PRELOAD gate parity, activation/stats INFO markers, offline N-ranking loader validation, and cache-slot arbitration with expert-fetch warming.
+    does: Check a candidate residency-policy expert preloader diff for allowed source scope, independent default-off LLAMA_EXPERT_PRELOAD gate parity, activation/stats INFO markers, offline ranking loader validation, and bounded cache-slot headroom and lease safety.
     takes:
       checkout:
         kind: text

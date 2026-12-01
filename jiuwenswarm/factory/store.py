@@ -171,7 +171,10 @@ class Store:
         return self._decode(table, row)
 
     def get_task(self, task_id):
-        return self._get('tasks', task_id, task_id)
+        result = self._get('tasks', task_id, task_id)
+        from .contract import register_task_base
+        register_task_base(result.get('task_id'), self.home, result.get('contract_id'))
+        return result
 
     def _record_contract_revision(self, task, candidate, values):
         """Repin a task and append the operator receipt inside the graph revision transaction."""

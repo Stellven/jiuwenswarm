@@ -84,7 +84,7 @@ bool llama_expert_preload_seed_entry(
         return false;
     }
     if (lease_count > 0) {
-        return false; // O20: never overwrite an active computation lease
+        return false; // never overwrite an active computation lease
     }
     std::fprintf(stderr, "expert_residency_preloader: active seeded=1 bytes=4096 share_cap=0.50\\n");
     std::fprintf(stderr, "expert_residency_preloader: stats seeded=1 retained=1 warming_headroom_slots=1\\n");

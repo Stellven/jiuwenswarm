@@ -268,6 +268,20 @@ class Controller:
         task.setdefault('task_id', 'factory-' + uuid.uuid4().hex)
         # Paths use task IDs; prohibit traversal even for operator-supplied IDs.
         self._state_path(task['task_id'])
+        raw_cid = task.get('contract_id')
+        if isinstance(raw_cid, str) and ('/' in raw_cid or '\\' in raw_cid or raw_cid.endswith('.json')) and not Path(raw_cid).is_absolute():
+            sibling = (Path(task_file).parent / raw_cid).resolve()
+            if sibling.is_file():
+                home_resolved = self.home.resolve()
+                if sibling.is_relative_to(home_resolved):
+                    task['contract_id'] = sibling.relative_to(home_resolved).as_posix()
+                else:
+                    dest = self.home / 'contracts' / f"{task['task_id']}.json"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(sibling.read_bytes())
+                    task['contract_id'] = f"contracts/{task['task_id']}.json"
+        from .contract import register_task_base
+        register_task_base(task['task_id'], self.home, task.get('contract_id'))
         if plan is not None or seed_plan is not None:
             from .planner import plan_for_task
             plan_for_task(task, plan)  # refuse a bad plan before creating the task

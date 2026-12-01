@@ -597,7 +597,10 @@ class FactoryHttpService:
             temporary = Path(directory)
             self.copy_store(path, temporary)
             data = snapshot(temporary, item['task_id'])
-            self.validate_contract(data['tasks'][0].get('contract_id'))
+            cid = data['tasks'][0].get('contract_id')
+            self.validate_contract(cid, home=path)
+            from jiuwenswarm.factory.contract import register_task_base
+            register_task_base(item['task_id'], path, cid)
             transcript = (_inside(path, f"sessions/{item['task_id']}.jsonl")
                           if include_transcript and not item.get('live_demo') else None)
             relative = f"sessions/{item['task_id']}.state.json"
@@ -633,12 +636,14 @@ class FactoryHttpService:
                 continue  # SQLite can checkpoint and remove the WAL between the two reads.
         raise ValueError('Factory evidence changed during read; retry')
 
-    def validate_contract(self, contract):
+    def validate_contract(self, contract, home=None):
         if not contract:
             return
         contract_path = Path(contract)
         if '/' not in contract and not contract.endswith('.json'):
             contract_path = CONTRACTS / (contract + '.json')
+        elif home is not None and not contract_path.is_absolute():
+            contract_path = Path(home) / contract_path
         resolved = contract_path.resolve()
         permitted = (*self.roots, CONTRACTS.resolve())
         if not any(resolved.is_relative_to(root) for root in permitted):
@@ -761,7 +766,7 @@ class FactoryHttpService:
                 if target.is_file() and self.cached_hash(target) == expected:
                     candidates.append((target, relative, expected))
         elif active and task.get('contract_id'):
-            sources = self.live_contract_sources(data)
+            sources = self.live_contract_sources(data, home=path)
             candidates.extend((target, None, digest) for target, digest in sources)
             if sources:
                 current, expected = sources[0]
@@ -781,14 +786,17 @@ class FactoryHttpService:
                                   path=relative, sha256=digest, version=document.get('version'))))
         return factory_planner.project(data, graph, contracts, observation_path, allow_run_contract=allow_run_contract)
 
-    def live_contract_sources(self, data):
+    def live_contract_sources(self, data, home=None):
         task = data['tasks'][0]
         constraints = task.get('constraints') or {}
         reference = constraints.get('contract_revision') or task.get('contract_id')
         if not reference:
             return []
-        self.validate_contract(reference)
-        current = Path(reference) if '/' in reference or reference.endswith('.json') else CONTRACTS / (reference + '.json')
+        self.validate_contract(reference, home=home)
+        if '/' in reference or reference.endswith('.json'):
+            current = (Path(home) / reference) if (home is not None and not Path(reference).is_absolute()) else Path(reference)
+        else:
+            current = CONTRACTS / (reference + '.json')
         candidates = [(current, constraints.get('contract_sha256'))]
         for row in factory_nodes.recent_rows(data, 'operator_contract_revision'):
             for filename, digest_key in (('previous_file', 'previous_sha256'), ('contract_file', 'contract_sha256')):
@@ -800,13 +808,13 @@ class FactoryHttpService:
                             candidates.append((target, expected))
         return list(dict.fromkeys(candidates))
 
-    def live_contract_versions(self, item, data):
+    def live_contract_versions(self, item, data, home=None):
         if not item.get('live_demo') or not data.get('_contract'):
             return [], {}
         amendments = {row['values'].get('contract_sha256'): row['values']
                       for row in factory_nodes.recent_rows(data, 'operator_contract_revision')}
         versions, files = {}, {}
-        for target, expected in self.live_contract_sources(data):
+        for target, expected in self.live_contract_sources(data, home=home):
             if not expected or not target.is_file() or target.stat().st_size > MAX_FILE:
                 continue
             raw = target.read_bytes()
@@ -834,7 +842,7 @@ class FactoryHttpService:
         plan = taskgraph.from_records(data)
         state = self._state(item, path, data, plan)
         files = self.files(item, path, data)
-        contract_versions, version_files = self.live_contract_versions(item, data)
+        contract_versions, version_files = self.live_contract_versions(item, data, home=path)
         files.extend({key: value for key, value in row.items() if key not in {'content', 'truncated'}}
                      for row in version_files.values())
         planner_plan = self.planner_plan(item, path, data, plan, files)
@@ -1286,7 +1294,7 @@ class FactoryHttpService:
         item, path = self.resolve(run_id)
         data = self.load(item, path)
         if relative.startswith('contract-versions/') and item.get('live_demo'):
-            _, versions = self.live_contract_versions(item, data)
+            _, versions = self.live_contract_versions(item, data, home=path)
             if relative in versions:
                 return sanitize(versions[relative])
         if relative == factory_planner.ARTIFACT_PATH:

@@ -1,0 +1,1829 @@
+{
+  "sources": [
+    {
+      "id": "source-runs-inferssd-comparison",
+      "title": "InferSSD current 4K comparison data",
+      "url": "https://github.com/wici-ai/inferssd/blob/76515a50a90ba9611d72f657f5f848403f14e518/docs/benchmarks/current-comparison.json",
+      "path": "sources/runs/inferssd-current-comparison.json",
+      "revision": "76515a50a90ba9611d72f657f5f848403f14e518",
+      "capture": "full",
+      "evidence_form": "reported_benchmark",
+      "sha256": "f8c481a72c658d80abd9ae51771d9f1a7916fe05931a49612a03c6b4d322fb39"
+    },
+    {
+      "id": "source-runs-inferssd-methodology",
+      "title": "InferSSD benchmark methodology",
+      "url": "https://github.com/wici-ai/inferssd/blob/76515a50a90ba9611d72f657f5f848403f14e518/docs/benchmark.md",
+      "path": "sources/runs/inferssd-benchmark.md",
+      "revision": "76515a50a90ba9611d72f657f5f848403f14e518",
+      "capture": "full",
+      "evidence_form": "technical_report",
+      "sha256": "63c38cbc06319d3024741e4ae82853ad1c2d1d118e6f770aa8b889afb979915f"
+    },
+    {
+      "id": "source-runs-inferssd-readme",
+      "title": "InferSSD project and benchmark tables",
+      "url": "https://github.com/wici-ai/inferssd/blob/76515a50a90ba9611d72f657f5f848403f14e518/README.md",
+      "path": "sources/runs/inferssd-readme.md",
+      "revision": "76515a50a90ba9611d72f657f5f848403f14e518",
+      "capture": "full",
+      "evidence_form": "technical_report",
+      "sha256": "4d98b05ed23a3c86530aacc7d717efb1cf23ddaffd63cbb91a410fd431665285"
+    },
+    {
+      "id": "source-runs-nvidia-forum-386058",
+      "title": "Firsthand NVIDIA forum report on Muse Spark Open on two DGX Sparks",
+      "url": "https://forums.developer.nvidia.com/t/muse-spark-open-816b-on-two-dgx-sparks-6-8-7-0-tok-s-and-32k-context-measured/386058",
+      "path": "sources/runs/nvidia-forum-386058.json",
+      "revision": null,
+      "capture": "full",
+      "evidence_form": "reported_benchmark",
+      "sha256": "b2d7984ce469f0db3a4a8a141dd3a13f7bf0deb3b7fecad3369bee5d6be7379a"
+    },
+    {
+      "id": "source-runs-dual-muse-results",
+      "title": "James LaCroix two-Spark Muse measured results",
+      "url": "https://github.com/jlacroix82/muse-spark-open-2x-dgx-spark/blob/82268ce9d793d28f267be56024e04effbb37ee99/docs/RESULTS.md",
+      "path": "sources/runs/dual-spark-results.md",
+      "revision": "82268ce9d793d28f267be56024e04effbb37ee99",
+      "capture": "full",
+      "evidence_form": "reported_benchmark",
+      "sha256": "89dc66cee1bda9edc68c4e7cac3ab3e61bcd7e447ea61f4922470def9af48649"
+    },
+    {
+      "id": "source-runs-strata-5170",
+      "title": "STRATA issue #5170 CPU lane timings on one Spark",
+      "url": "https://github.com/Niko1221/Strata/issues/5170",
+      "path": "sources/runs/strata-issue-5170.json",
+      "revision": null,
+      "capture": "full",
+      "evidence_form": "technical_report",
+      "sha256": "08bc2e6f23adf40a90e6d0792a49d73f453c0d22dc3ec1030c6e67ef801f201d"
+    },
+    {
+      "id": "source-runs-strata-5453",
+      "title": "STRATA PR #5453 opt-in shared-memory expert tier",
+      "url": "https://github.com/Niko1221/Strata/pull/5453",
+      "path": "sources/runs/strata-pr-5453.json",
+      "revision": null,
+      "capture": "full",
+      "evidence_form": "technical_report",
+      "sha256": "9b9b2a5799db9710b7c83447851401b6591679852050e911b20c389f926bbbdf"
+    },
+    {
+      "id": "source-runs-strata-2769",
+      "title": "STRATA experimental Muse CPU/CUDA reference PR #2769",
+      "url": "https://github.com/Niko1221/Strata/pull/2769",
+      "path": "sources/runs/strata-pr-2769.json",
+      "revision": null,
+      "capture": "full",
+      "evidence_form": "technical_report",
+      "sha256": "88393fe5a6f1ada95e4d971ef5e7a2b86c006e7f6885a72369bc9ad15eb9b65b"
+    },
+    {
+      "id": "source-runs-bhimani-methodology",
+      "title": "Bhimani et al. GB10 vLLM benchmark methodology",
+      "url": "https://arxiv.org/html/2611.20289v1",
+      "path": "sources/runs/bhimani-arxiv-2611.20289v1.html",
+      "revision": "2611.20289v1",
+      "capture": "full",
+      "evidence_form": "technical_report",
+      "sha256": "81945837eae5149b00c3716820a5f3f9658fad24078720e0639add54d20800e2"
+    },
+    {
+      "id": "source-runs-vllm-qwen3next80b-pp2-c16-r1",
+      "title": "Bhimani et al. Qwen3-Next 80B pp2, concurrency 16, repeat 1 run summary",
+      "url": "https://github.com/kevinhbhimani/dgx-spark-llm-serving-benchmark/blob/808c89c06cc6801da704f3057f3eb6662282826e/results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/qwen3-next-80b-nvfp4_pp2_closed_16_r1_20261109-210757-732497687.summary.json",
+      "path": "sources/runs/qwen3-next-80b-nvfp4_pp2_closed_16_r1_20261109-210757-732497687.summary.json",
+      "revision": "808c89c06cc6801da704f3057f3eb6662282826e",
+      "capture": "full",
+      "evidence_form": "run_artifact",
+      "sha256": "daa7583e71a2158d54018743fc8a54bd2ba421550eb05b6ed1f4fe92fbfb86cd"
+    },
+    {
+      "id": "source-runs-vllm-qwen3next80b-pp2-c1-r1",
+      "title": "Bhimani et al. Qwen3-Next 80B pp2, concurrency 1, repeat 1 run summary",
+      "url": "https://github.com/kevinhbhimani/dgx-spark-llm-serving-benchmark/blob/808c89c06cc6801da704f3057f3eb6662282826e/results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/qwen3-next-80b-nvfp4_pp2_closed_1_r1_20261109-202923-941492661.summary.json",
+      "path": "sources/runs/qwen3-next-80b-nvfp4_pp2_closed_1_r1_20261109-202923-941492661.summary.json",
+      "revision": "808c89c06cc6801da704f3057f3eb6662282826e",
+      "capture": "full",
+      "evidence_form": "run_artifact",
+      "sha256": "ee25a33d9f73f6085dc4da214945d7ae8f01ebd7bccf440d245a50350027ab94"
+    },
+    {
+      "id": "source-runs-vllm-qwen3next80b-single-c16-r1",
+      "title": "Bhimani et al. Qwen3-Next 80B single, concurrency 16, repeat 1 run summary",
+      "url": "https://github.com/kevinhbhimani/dgx-spark-llm-serving-benchmark/blob/808c89c06cc6801da704f3057f3eb6662282826e/results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/qwen3-next-80b-nvfp4_single_closed_16_r1_20261109-181559-300320888.summary.json",
+      "path": "sources/runs/qwen3-next-80b-nvfp4_single_closed_16_r1_20261109-181559-300320888.summary.json",
+      "revision": "808c89c06cc6801da704f3057f3eb6662282826e",
+      "capture": "full",
+      "evidence_form": "run_artifact",
+      "sha256": "2fed6f5f8703b945cf7f4cbadcf1c5e83fd93596ccae82bf8da6b48802f138da"
+    },
+    {
+      "id": "source-runs-vllm-qwen3next80b-single-c1-r1",
+      "title": "Bhimani et al. Qwen3-Next 80B single, concurrency 1, repeat 1 run summary",
+      "url": "https://github.com/kevinhbhimani/dgx-spark-llm-serving-benchmark/blob/808c89c06cc6801da704f3057f3eb6662282826e/results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/qwen3-next-80b-nvfp4_single_closed_1_r1_20261109-173744-709591103.summary.json",
+      "path": "sources/runs/qwen3-next-80b-nvfp4_single_closed_1_r1_20261109-173744-709591103.summary.json",
+      "revision": "808c89c06cc6801da704f3057f3eb6662282826e",
+      "capture": "full",
+      "evidence_form": "run_artifact",
+      "sha256": "67c3b6893e64c4364bce5c6e45d66337484e13e0181cff4458eb7edb5f400635"
+    },
+    {
+      "id": "source-runs-vllm-qwen3next80b-tp2-c16-r1",
+      "title": "Bhimani et al. Qwen3-Next 80B tp2, concurrency 16, repeat 1 run summary",
+      "url": "https://github.com/kevinhbhimani/dgx-spark-llm-serving-benchmark/blob/808c89c06cc6801da704f3057f3eb6662282826e/results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/qwen3-next-80b-nvfp4_tp2_closed_16_r1_20261109-194254-879735892.summary.json",
+      "path": "sources/runs/qwen3-next-80b-nvfp4_tp2_closed_16_r1_20261109-194254-879735892.summary.json",
+      "revision": "808c89c06cc6801da704f3057f3eb6662282826e",
+      "capture": "full",
+      "evidence_form": "run_artifact",
+      "sha256": "10dc01ad8cd0ba2bcb4bac006b1205a5825899ad7f4cf647a31710a4e5763706"
+    },
+    {
+      "id": "source-runs-vllm-qwen3next80b-tp2-c1-r1",
+      "title": "Bhimani et al. Qwen3-Next 80B tp2, concurrency 1, repeat 1 run summary",
+      "url": "https://github.com/kevinhbhimani/dgx-spark-llm-serving-benchmark/blob/808c89c06cc6801da704f3057f3eb6662282826e/results/RDMA-Betelgeuse-Suite-benchmark-2026-10-30-001/results/qwen3-next-80b-nvfp4_tp2_closed_1_r1_20261109-190436-900645853.summary.json",
+      "path": "sources/runs/qwen3-next-80b-nvfp4_tp2_closed_1_r1_20261109-190436-900645853.summary.json",
+      "revision": "808c89c06cc6801da704f3057f3eb6662282826e",
+      "capture": "full",
+      "evidence_form": "run_artifact",
+      "sha256": "eb402f1688c9d2845d8277406d42ee01c8bcc0ee4c7e8b6849316e871e082e39"
+    }
+  ],
+  "records": [
+    {
+      "id": "run-muse-4k-single-llamacpp",
+      "source_id": "source-runs-inferssd-comparison",
+      "kind": "run",
+      "title": "Single Spark Muse 4K tier with llama.cpp",
+      "finding": "Reported 1.740 tok/s prefill and 0.120 tok/s decode over output tokens 129–256.",
+      "locator": "rows with model=Muse-Spark-Open, system=DGX Spark; rates_tps.llama.cpp; pinned README, 4K results; pinned benchmark.md, Measurement definitions and Data provenance.",
+      "limitations": "Tester-reported Linux summary; exact input count, binary revision, run count and timing artifacts are unavailable in the summary. The comparison mixes complete engine configurations and does not isolate a single optimization, measure model quality, or characterize memory residency and thermal steadiness.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "Unsloth UD-Q4_K_XL GGUF",
+      "workload": "4K labeled prompt tier; 256 generated tokens; last 128 output tokens used for decode.",
+      "symptom": "Very low reported single-node prefill and decode rates.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 1.74,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode_last_128",
+          "value": 0.12,
+          "unit": "tok/s"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-inferssd-methodology",
+        "source-runs-inferssd-readme"
+      ]
+    },
+    {
+      "id": "run-muse-4k-single-inferssd",
+      "source_id": "source-runs-inferssd-comparison",
+      "kind": "run",
+      "title": "Single Spark Muse 4K tier with InferSSD",
+      "finding": "Reported 83.900 tok/s prefill and 2.140 tok/s decode over output tokens 129–256. The published ratios against the reported baseline are 48.22× and 17.83×.",
+      "locator": "rows with model=Muse-Spark-Open, system=DGX Spark; rates_tps.InferSSD; pinned README, 4K results; pinned benchmark.md, Measurement definitions and Data provenance.",
+      "limitations": "Tester-reported Linux summary; exact input count, binary revision, run count and timing artifacts are unavailable in the summary. The comparison mixes complete engine configurations and does not isolate a single optimization, measure model quality, or characterize memory residency and thermal steadiness.",
+      "model": "Muse Spark Open",
+      "engine": "InferSSD",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "Unsloth UD-Q4_K_XL GGUF",
+      "workload": "4K labeled prompt tier; 256 generated tokens; last 128 output tokens used for decode.",
+      "symptom": "Reported throughput for the SSD-backed configuration.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 83.9,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode_last_128",
+          "value": 2.14,
+          "unit": "tok/s"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-inferssd-methodology",
+        "source-runs-inferssd-readme"
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-load",
+      "source_id": "source-runs-nvidia-forum-386058",
+      "kind": "diagnostic",
+      "title": "Two-Spark Muse IQ1_M model loading and memory headroom",
+      "finding": "The firsthand report measured a 10 min 48 s model load and observed roughly 9–10 GB free per node while serving 32K.",
+      "locator": "Discourse JSON post_stream.posts[0].cooked, paragraphs after the Numbers, single request table; pinned companion RESULTS.md, Bring-up timings and Memory.",
+      "limitations": "Single firsthand setup. The free-memory range in this post is approximate; the companion results report exact readings of 10.2 GB on the head and 8.8 GB on the peer.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Model load across two GB10 nodes via llama.cpp RPC on 200 GbE negotiated RoCEv2; context 32K with q8_0 K/V.",
+      "symptom": "Long startup and limited shared-memory headroom.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "model_load",
+          "value": 648,
+          "unit": "s"
+        },
+        {
+          "metric": "weights_on_disk",
+          "value": 194.6,
+          "unit": "GiB"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-28",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M with 28 input tokens",
+      "finding": "Measured 7.01 tok/s decode, 26 tok/s prefill and 1.08 s TTFT.",
+      "locator": "Inference at concurrency 1 (measured, n_slots=1), row for 28 prompt tokens; NVIDIA forum topic 386058, post 1, supplies rounded values.",
+      "limitations": "Firsthand measurements from one machine pair and a pinned prerelease CUDA/RPC fork. Decode is the rate reported by this recipe for the supplied generation length. Model-quality spot checks and the later upstream build are outside the benchmark.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Single request with 28 input and 256 output tokens; 32,768 context, q8_0 K/V, flash attention, one slot and RPC over reported 200 GbE RoCEv2.",
+      "symptom": "The pair ran with limited available memory.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "input",
+          "value": 28,
+          "unit": "tokens"
+        },
+        {
+          "metric": "output",
+          "value": 256,
+          "unit": "tokens"
+        },
+        {
+          "metric": "ttft",
+          "value": 1.08,
+          "unit": "s"
+        },
+        {
+          "metric": "prefill",
+          "value": 26,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 7.01,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-160",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M with 160 input tokens",
+      "finding": "Measured 6.92 tok/s decode, 49.9 tok/s prefill and 3.21 s TTFT.",
+      "locator": "Inference at concurrency 1 (measured, n_slots=1), row for 160 prompt tokens; NVIDIA forum topic 386058, post 1, supplies rounded values.",
+      "limitations": "Firsthand measurements from one machine pair and a pinned prerelease CUDA/RPC fork. Decode is the rate reported by this recipe for the supplied generation length. Model-quality spot checks and the later upstream build are outside the benchmark.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Single request with 160 input and 96 output tokens; 32,768 context, q8_0 K/V, flash attention, one slot and RPC over reported 200 GbE RoCEv2.",
+      "symptom": "The pair ran with limited available memory.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "input",
+          "value": 160,
+          "unit": "tokens"
+        },
+        {
+          "metric": "output",
+          "value": 96,
+          "unit": "tokens"
+        },
+        {
+          "metric": "ttft",
+          "value": 3.21,
+          "unit": "s"
+        },
+        {
+          "metric": "prefill",
+          "value": 49.9,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 6.92,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-650",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M with 650 input tokens",
+      "finding": "Measured 6.88 tok/s decode, 101.6 tok/s prefill and 6.4 s TTFT.",
+      "locator": "Inference at concurrency 1 (measured, n_slots=1), row for 650 prompt tokens; NVIDIA forum topic 386058, post 1, supplies rounded values.",
+      "limitations": "Firsthand measurements from one machine pair and a pinned prerelease CUDA/RPC fork. Decode is the rate reported by this recipe for the supplied generation length. Model-quality spot checks and the later upstream build are outside the benchmark.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Single request with 650 input and 128 output tokens (tool request); 32,768 context, q8_0 K/V, flash attention, one slot and RPC over reported 200 GbE RoCEv2.",
+      "symptom": "The pair ran with limited available memory.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "input",
+          "value": 650,
+          "unit": "tokens"
+        },
+        {
+          "metric": "output",
+          "value": 128,
+          "unit": "tokens"
+        },
+        {
+          "metric": "ttft",
+          "value": 6.4,
+          "unit": "s"
+        },
+        {
+          "metric": "prefill",
+          "value": 101.6,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 6.88,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-9146",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M with 9,146 input tokens",
+      "finding": "Measured 6.76 tok/s decode, 263.3 tok/s prefill and 34.7 s TTFT.",
+      "locator": "Inference at concurrency 1 (measured, n_slots=1), row for 9146 prompt tokens; NVIDIA forum topic 386058, post 1, supplies rounded values.",
+      "limitations": "Firsthand measurements from one machine pair and a pinned prerelease CUDA/RPC fork. Decode is the rate reported by this recipe for the supplied generation length. Model-quality spot checks and the later upstream build are outside the benchmark.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Single request with 9146 input and 64 output tokens; 32,768 context, q8_0 K/V, flash attention, one slot and RPC over reported 200 GbE RoCEv2.",
+      "symptom": "The pair ran with limited available memory.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "input",
+          "value": 9146,
+          "unit": "tokens"
+        },
+        {
+          "metric": "output",
+          "value": 64,
+          "unit": "tokens"
+        },
+        {
+          "metric": "ttft",
+          "value": 34.7,
+          "unit": "s"
+        },
+        {
+          "metric": "prefill",
+          "value": 263.3,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 6.76,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq2xxs-155",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ2_XXS with 155 input tokens",
+      "finding": "The 8K setup served the request at 7.02 tok/s decode, 62.4 tok/s prefill and 2.49 s TTFT.",
+      "locator": "The “2-bit on 256 GB” claim — tested, row for 155 prompt tokens; NVIDIA forum topic 386058, post 1.",
+      "limitations": "Two measured 8K requests on one pair; the source projects higher 32K memory use and explicitly leaves the 32K scenario untested. Quality differences between quants were unmeasured.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ2_XXS GGUF",
+      "workload": "Two-Spark RPC serving, 8K context and q8_0 K/V; 155 input tokens and 128 generated tokens.",
+      "symptom": "Peer memory headroom was 1.90 GiB while serving at 8K.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "input",
+          "value": 155,
+          "unit": "tokens"
+        },
+        {
+          "metric": "output",
+          "value": 128,
+          "unit": "tokens"
+        },
+        {
+          "metric": "ttft",
+          "value": 2.49,
+          "unit": "s"
+        },
+        {
+          "metric": "prefill",
+          "value": 62.4,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 7.02,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "peer_free_memory",
+          "value": 1.9,
+          "unit": "GiB"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq2xxs-372",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ2_XXS with 372 input tokens",
+      "finding": "The 8K setup served the request at 6.98 tok/s decode, 135.6 tok/s prefill and 2.74 s TTFT.",
+      "locator": "The “2-bit on 256 GB” claim — tested, row for 372 prompt tokens; NVIDIA forum topic 386058, post 1.",
+      "limitations": "Two measured 8K requests on one pair; the source projects higher 32K memory use and explicitly leaves the 32K scenario untested. Quality differences between quants were unmeasured.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ2_XXS GGUF",
+      "workload": "Two-Spark RPC serving, 8K context and q8_0 K/V; 372 input tokens and 128 generated tokens.",
+      "symptom": "Peer memory headroom was 1.90 GiB while serving at 8K.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "input",
+          "value": 372,
+          "unit": "tokens"
+        },
+        {
+          "metric": "output",
+          "value": 128,
+          "unit": "tokens"
+        },
+        {
+          "metric": "ttft",
+          "value": 2.74,
+          "unit": "s"
+        },
+        {
+          "metric": "prefill",
+          "value": 135.6,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 6.98,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "peer_free_memory",
+          "value": 1.9,
+          "unit": "GiB"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-batching-1",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M batching at concurrency 1",
+      "finding": "Measured 6.08 tok/s aggregate at concurrency 1 with four server slots.",
+      "locator": "Throughput scaling with -np 4 (IQ1_M, 32K total context = 8K/slot), row for concurrent=1.",
+      "limitations": "Single reported batch experiment per listed concurrency with a 128-token cap. Aggregate throughput includes wall time; the author reports per-request decode separately. At concurrency 8 the four slots serve two waves.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Simultaneously submitted requests (concurrency 1); four slots; 32K total context, 8K per slot; max_tokens=128.",
+      "symptom": "Concurrent requests trade per-stream decode speed for aggregate throughput.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 1,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 6.08,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-batching-2",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M batching at concurrency 2",
+      "finding": "Measured 10.68 tok/s aggregate at concurrency 2 with four server slots.",
+      "locator": "Throughput scaling with -np 4 (IQ1_M, 32K total context = 8K/slot), row for concurrent=2.",
+      "limitations": "Single reported batch experiment per listed concurrency with a 128-token cap. Aggregate throughput includes wall time; the author reports per-request decode separately. At concurrency 8 the four slots serve two waves.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Simultaneously submitted requests (concurrency 2); four slots; 32K total context, 8K per slot; max_tokens=128.",
+      "symptom": "Concurrent requests trade per-stream decode speed for aggregate throughput.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 2,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 10.68,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-batching-3",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M batching at concurrency 3",
+      "finding": "Measured 14.3 tok/s aggregate at concurrency 3 with four server slots.",
+      "locator": "Throughput scaling with -np 4 (IQ1_M, 32K total context = 8K/slot), row for concurrent=3.",
+      "limitations": "Single reported batch experiment per listed concurrency with a 128-token cap. Aggregate throughput includes wall time; the author reports per-request decode separately. At concurrency 8 the four slots serve two waves.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Simultaneously submitted requests (concurrency 3); four slots; 32K total context, 8K per slot; max_tokens=128.",
+      "symptom": "Concurrent requests trade per-stream decode speed for aggregate throughput.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 3,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 14.3,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-batching-4",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M batching at concurrency 4",
+      "finding": "Measured 14.05 tok/s aggregate at concurrency 4 with four server slots.",
+      "locator": "Throughput scaling with -np 4 (IQ1_M, 32K total context = 8K/slot), row for concurrent=4.",
+      "limitations": "Single reported batch experiment per listed concurrency with a 128-token cap. Aggregate throughput includes wall time; the author reports per-request decode separately. At concurrency 8 the four slots serve two waves.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Simultaneously submitted requests (concurrency 4); four slots; 32K total context, 8K per slot; max_tokens=128.",
+      "symptom": "Concurrent requests trade per-stream decode speed for aggregate throughput.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 4,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 14.05,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-muse-dual-iq1m-batching-8",
+      "source_id": "source-runs-dual-muse-results",
+      "kind": "run",
+      "title": "Two-Spark Muse IQ1_M batching at concurrency 8",
+      "finding": "Measured 15.88 tok/s aggregate at concurrency 8 with four server slots.",
+      "locator": "Throughput scaling with -np 4 (IQ1_M, 32K total context = 8K/slot), row for concurrent=8.",
+      "limitations": "Single reported batch experiment per listed concurrency with a 128-token cap. Aggregate throughput includes wall time; the author reports per-request decode separately. At concurrency 8 the four slots serve two waves.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "hardware": "DGX Spark GB10",
+      "nodes": 2,
+      "quantization": "Unsloth UD-IQ1_M GGUF",
+      "workload": "Simultaneously submitted requests (concurrency 8); four slots; 32K total context, 8K per slot; max_tokens=128.",
+      "symptom": "Concurrent requests trade per-stream decode speed for aggregate throughput.",
+      "engine_revision": "335916ad3f0cab876a7a3cf16faaaaea28bf9a96",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 8,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 15.88,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5170-1308-baseline",
+      "source_id": "source-runs-strata-5170",
+      "kind": "diagnostic",
+      "title": "DeepSeek CPU-lane profile: Six routed experts, DSpark off",
+      "finding": "The reporter measured 28.92 ms CPU-lane wait within 92.8 ms GPU time per token, with 10.42 tok/s decode.",
+      "locator": "JSON body, What do you want to do?, profiler table: Six routed experts, DSpark off at 1308 prompt tokens.",
+      "limitations": "Firsthand synchronized CUDA profiling of the STRATA CLI, on one GB10 in a container with other services present. This is DeepSeek mechanism evidence by analogy; it gives no inferred Muse speed or placement.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set, reported 2.25 bpw",
+      "workload": "1308-token prompt; 256 output tokens; Six routed experts, DSpark off; synchronized profiling (DS4_PROF=1 DS4_PROF_SYNC=1); 12 GiB unified-memory headroom.",
+      "symptom": "A small fraction of expert selections on the CPU lane can occupy a substantial portion of token time.",
+      "engine_revision": "strata-dsv41-0.1.56-linux-aarch64-cuda-cuda13",
+      "measurements": [
+        {
+          "metric": "gpu_per_token",
+          "value": 92.8,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "cpu_lane_wait",
+          "value": 28.92,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "decode",
+          "value": 10.42,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 1851,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5170-1308-lane-skip",
+      "source_id": "source-runs-strata-5170",
+      "kind": "diagnostic",
+      "title": "DeepSeek CPU-lane profile: CPU-lane computation skipped (DS4_LANE_SKIP=1)",
+      "finding": "The reporter measured 0.34 ms CPU-lane wait within 59.07 ms GPU time per token, with 16.12 tok/s decode.",
+      "locator": "JSON body, What do you want to do?, profiler table: CPU-lane computation skipped (DS4_LANE_SKIP=1) at 1308 prompt tokens.",
+      "limitations": "Firsthand synchronized CUDA profiling of the STRATA CLI, on one GB10 in a container with other services present. This is DeepSeek mechanism evidence by analogy; it gives no inferred Muse speed or placement. This diagnostic skipped required work and the reporter explicitly recorded wrong answers.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set, reported 2.25 bpw",
+      "workload": "1308-token prompt; 256 output tokens; CPU-lane computation skipped (DS4_LANE_SKIP=1); synchronized profiling (DS4_PROF=1 DS4_PROF_SYNC=1); 12 GiB unified-memory headroom.",
+      "symptom": "CPU lane removed as a timing diagnostic; invalid output.",
+      "engine_revision": "strata-dsv41-0.1.56-linux-aarch64-cuda-cuda13",
+      "measurements": [
+        {
+          "metric": "gpu_per_token",
+          "value": 59.07,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "cpu_lane_wait",
+          "value": 0.34,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "decode",
+          "value": 16.12,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5170-1308-experts5",
+      "source_id": "source-runs-strata-5170",
+      "kind": "diagnostic",
+      "title": "DeepSeek CPU-lane profile: Five routed experts, DSpark off",
+      "finding": "The reporter measured 19.25 ms CPU-lane wait within 79.64 ms GPU time per token, with 11.97 tok/s decode.",
+      "locator": "JSON body, What do you want to do?, profiler table: Five routed experts, DSpark off at 1308 prompt tokens.",
+      "limitations": "Firsthand synchronized CUDA profiling of the STRATA CLI, on one GB10 in a container with other services present. This is DeepSeek mechanism evidence by analogy; it gives no inferred Muse speed or placement.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set, reported 2.25 bpw",
+      "workload": "1308-token prompt; 256 output tokens; Five routed experts, DSpark off; synchronized profiling (DS4_PROF=1 DS4_PROF_SYNC=1); 12 GiB unified-memory headroom.",
+      "symptom": "A small fraction of expert selections on the CPU lane can occupy a substantial portion of token time.",
+      "engine_revision": "strata-dsv41-0.1.56-linux-aarch64-cuda-cuda13",
+      "measurements": [
+        {
+          "metric": "gpu_per_token",
+          "value": 79.64,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "cpu_lane_wait",
+          "value": 19.25,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "decode",
+          "value": 11.97,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5170-65k-baseline",
+      "source_id": "source-runs-strata-5170",
+      "kind": "diagnostic",
+      "title": "DeepSeek CPU-lane profile: Six routed experts, DSpark off",
+      "finding": "The reporter measured 25.43 ms CPU-lane wait within 88.15 ms GPU time per token, with 10.94 tok/s decode.",
+      "locator": "JSON body, What do you want to do?, profiler table: Six routed experts, DSpark off at 65095 prompt tokens.",
+      "limitations": "Firsthand synchronized CUDA profiling of the STRATA CLI, on one GB10 in a container with other services present. This is DeepSeek mechanism evidence by analogy; it gives no inferred Muse speed or placement.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set, reported 2.25 bpw",
+      "workload": "65095-token prompt; 128 output tokens; Six routed experts, DSpark off; synchronized profiling (DS4_PROF=1 DS4_PROF_SYNC=1); 12 GiB unified-memory headroom.",
+      "symptom": "A small fraction of expert selections on the CPU lane can occupy a substantial portion of token time.",
+      "engine_revision": "strata-dsv41-0.1.56-linux-aarch64-cuda-cuda13",
+      "measurements": [
+        {
+          "metric": "gpu_per_token",
+          "value": 88.15,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "cpu_lane_wait",
+          "value": 25.43,
+          "unit": "ms/token"
+        },
+        {
+          "metric": "decode",
+          "value": 10.94,
+          "unit": "tok/s"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-release-1",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 1 (0.1.57 release)",
+      "finding": "Measured 144.69 tok/s prompt processing and 11.17 tok/s decode; CPU lane handled 1670 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 1. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. Default placement; drafter off.",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "0.1.57",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 144.69,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 11.17,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 1670,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-main-2",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 2 (main)",
+      "finding": "Measured 154.95 tok/s prompt processing and 12.03 tok/s decode; CPU lane handled 1616 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 2. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. Default placement; drafter off.",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "9f7d977",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 154.95,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 12.03,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 1616,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-3",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 3 (PR branch)",
+      "finding": "Measured 186.53 tok/s prompt processing and 14.17 tok/s decode; CPU lane handled 2241 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 3. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 186.53,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 14.17,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 2241,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-main-4",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 4 (main)",
+      "finding": "Measured 157.49 tok/s prompt processing and 11.94 tok/s decode; CPU lane handled 1574 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 4. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. Default placement; drafter off.",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "9f7d977",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 157.49,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 11.94,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 1574,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-5",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 5 (PR branch)",
+      "finding": "Measured 190.7 tok/s prompt processing and 14.12 tok/s decode; CPU lane handled 2351 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 5. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 190.7,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 14.12,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 2351,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-main-6",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 6 (main)",
+      "finding": "Measured 163.91 tok/s prompt processing and 11.72 tok/s decode; CPU lane handled 1712 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 6. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. Default placement; drafter off.",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "9f7d977",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 163.91,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 11.72,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 1712,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-7",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 7 (PR branch)",
+      "finding": "Measured 187.66 tok/s prompt processing and 14.19 tok/s decode; CPU lane handled 2242 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 7. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 187.66,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 14.19,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 2242,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-pr-default-8",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 8 (PR branch)",
+      "finding": "Measured 160.06 tok/s prompt processing and 12.23 tok/s decode; CPU lane handled 1662 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 8. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. Default placement; drafter off.",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 160.06,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 12.23,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 1662,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-prefill-copy-9",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 9 (PR branch)",
+      "finding": "Measured 163.27 tok/s prompt processing and 14.24 tok/s decode; CPU lane handled 2161 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 9. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1 DS4_FLOW_IN_PLACE=0",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 163.27,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 14.24,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 2161,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-main-drafter-10",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 10 (main)",
+      "finding": "Measured 159.18 tok/s prompt processing and 15.27 tok/s decode; CPU lane handled 3164 of 70260 picks.",
+      "locator": "JSON body, Validation, ordered table run 10. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. --dspark auto --dspark-conf 0.65",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "9f7d977",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 159.18,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 15.27,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 3164,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 70260,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-drafter-11",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 11 (PR branch)",
+      "finding": "Measured 177.29 tok/s prompt processing and 23.33 tok/s decode; CPU lane handled 3135 of 70740 picks.",
+      "locator": "JSON body, Validation, ordered table run 11. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1 --dspark auto --dspark-conf 0.65",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 177.29,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 23.33,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 3135,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 70740,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-main-drafter-12",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 12 (main)",
+      "finding": "Measured 156.37 tok/s prompt processing and 13.5 tok/s decode; CPU lane handled 3411 of 72855 picks.",
+      "locator": "JSON body, Validation, ordered table run 12. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. --dspark auto --dspark-conf 0.65",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "9f7d977",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 156.37,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 13.5,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 3411,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 72855,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-drafter-13",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 13 (PR branch)",
+      "finding": "Measured 181.07 tok/s prompt processing and 22.22 tok/s decode; CPU lane handled 3382 of 75000 picks.",
+      "locator": "JSON body, Validation, ordered table run 13. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 1308 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1 --dspark auto --dspark-conf 0.65",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 181.07,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 22.22,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 3382,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 75000,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-main-65k-14",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 14 (main)",
+      "finding": "Measured 541.6 tok/s prompt processing and 9.96 tok/s decode; CPU lane handled 2272 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 14. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 65000 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. Default placement; drafter off.",
+      "symptom": "Main or default path retains CPU-lane expert computation.",
+      "engine_revision": "9f7d977",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 541.6,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 9.96,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 2272,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-5453-tier-65k-15",
+      "source_id": "source-runs-strata-5453",
+      "kind": "run",
+      "title": "DeepSeek shared-memory tier experiment, run 15 (PR branch)",
+      "finding": "Measured 528.61 tok/s prompt processing and 13.52 tok/s decode; CPU lane handled 2169 of 61200 picks.",
+      "locator": "JSON body, Validation, ordered table run 15. See Limits for scope; API merged=false.",
+      "limitations": "Single GB10 with the same DeepSeek IQ2_XS pack and CLI only. The PR was closed without merging. The author measured an earlier PR branch state and did not report its exact run commit. Continuations differed even between main repeats. This is evidence by analogy for Muse; runtime support, performance, quality and server behavior do not transfer.",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ2_XS expert set",
+      "workload": "Greedy CLI; 65000 prompt tokens and 256 output tokens, --max-context 262144, 12 GiB headroom, DS4_LANE_CAL=none. DS4_UMA_TIER=1 DS4_UMA_CTX_GB=3",
+      "symptom": "Opt-in GPU in-place reads still leave store misses on the CPU lane.",
+      "measurements": [
+        {
+          "metric": "prefill",
+          "value": 528.61,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "decode",
+          "value": 13.52,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "cpu_lane_picks",
+          "value": 2169,
+          "unit": "picks"
+        },
+        {
+          "metric": "total_expert_picks",
+          "value": 61200,
+          "unit": "picks"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-muse-synthetic-2080ti",
+      "source_id": "source-runs-strata-2769",
+      "kind": "diagnostic",
+      "title": "STRATA Muse synthetic numerical validation on GeForce RTX 2080 Ti",
+      "finding": "All 448 fixture logits passed the reported absolute and relative tolerances of 2e-5 against the independent oracle.",
+      "locator": "JSON body, Validation, independent-oracle fixture logits GPU table and Problem and result.",
+      "limitations": "Synthetic numerical validation of an experimental opt-in text reference CLI on a discrete GPU. No full Muse 816B checkpoint execution, real-model throughput, GB10 performance, quality, or server integration was measured. PR closed without merging.",
+      "model": "Muse Spark Open",
+      "engine": "STRATA",
+      "hardware": "GeForce RTX 2080 Ti",
+      "nodes": 1,
+      "quantization": "Synthetic F32, F16/Q8_0 and IQ1_S/Q6_K/Q8_0 fixtures",
+      "workload": "CPU/CUDA reference evaluation compared to an independent NumPy oracle on fixtures.",
+      "symptom": "Synthetic correctness evidence only.",
+      "measurements": [
+        {
+          "metric": "oracle_logits_checked",
+          "value": 448,
+          "unit": "logits"
+        },
+        {
+          "metric": "max_absolute_logit_error_vs_oracle",
+          "value": 1.60896658e-06,
+          "unit": "absolute"
+        },
+        {
+          "metric": "max_absolute_logit_error_vs_cpu",
+          "value": 1.162e-06,
+          "unit": "absolute"
+        }
+      ]
+    },
+    {
+      "id": "run-strata-muse-synthetic-3060",
+      "source_id": "source-runs-strata-2769",
+      "kind": "diagnostic",
+      "title": "STRATA Muse synthetic numerical validation on GeForce RTX 3060",
+      "finding": "All 448 fixture logits passed the reported absolute and relative tolerances of 2e-5 against the independent oracle.",
+      "locator": "JSON body, Validation, independent-oracle fixture logits GPU table and Problem and result.",
+      "limitations": "Synthetic numerical validation of an experimental opt-in text reference CLI on a discrete GPU. No full Muse 816B checkpoint execution, real-model throughput, GB10 performance, quality, or server integration was measured. PR closed without merging.",
+      "model": "Muse Spark Open",
+      "engine": "STRATA",
+      "hardware": "GeForce RTX 3060",
+      "nodes": 1,
+      "quantization": "Synthetic F32, F16/Q8_0 and IQ1_S/Q6_K/Q8_0 fixtures",
+      "workload": "CPU/CUDA reference evaluation compared to an independent NumPy oracle on fixtures.",
+      "symptom": "Synthetic correctness evidence only.",
+      "measurements": [
+        {
+          "metric": "oracle_logits_checked",
+          "value": 448,
+          "unit": "logits"
+        },
+        {
+          "metric": "max_absolute_logit_error_vs_oracle",
+          "value": 1.60896658e-06,
+          "unit": "absolute"
+        },
+        {
+          "metric": "max_absolute_logit_error_vs_cpu",
+          "value": 1.19e-06,
+          "unit": "absolute"
+        }
+      ]
+    },
+    {
+      "id": "run-vllm-qwen3next80b-pp2-c16-r1",
+      "source_id": "source-runs-vllm-qwen3next80b-pp2-c16-r1",
+      "kind": "run",
+      "title": "vLLM Qwen3-Next 80B NVFP4 at concurrency 16 (two Sparks, PP=2)",
+      "finding": "The run recorded 199.10 aggregate output tok/s with 0 failed requests.",
+      "locator": "Run summary keys output_token_throughput_tps, ttft_s, itl_s, requests_failed, requests_completed_in_window, measure_s, config, and server_info. Workload and hardware in paper §§ III–IV.",
+      "limitations": "The research systems were ASUS Ascent GX10 units based on the DGX Spark GB10 design. First replicate of one published Qwen serving configuration on ASUS Ascent GX10 GB10 systems. Two-node runs used the paper’s direct 200 GbE RoCEv2 configuration. Generalization across replicates or to Muse or DeepSeek would require additional measurements. Output throughput counts received tokens across requests within the measured window; latency is computed for requests started in the window and tracked to completion.",
+      "model": "Qwen3-Next-80B-A3B-Instruct",
+      "engine": "vLLM",
+      "hardware": "ASUS Ascent GX10 (GB10)",
+      "nodes": 2,
+      "quantization": "NVIDIA NVFP4; FP8 E4M3 KV cache",
+      "workload": "Closed-loop concurrency 16, replicate 1/3, two Sparks, PP=2. Mixed nominal input/output buckets 128/128, 1024/256, 4096/256, 8192/512 tokens; 120 s warmup, 600 s measurement, prefix caching disabled.",
+      "symptom": "Aggregate serving throughput and tail latency vary with concurrency and deployment.",
+      "engine_revision": "0.29.0+5013de39.dev",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 16,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 199.09666666666666,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "ttft_p50",
+          "value": 0.7686611149692908,
+          "unit": "s"
+        },
+        {
+          "metric": "ttft_p95",
+          "value": 1.422424961917568,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p50",
+          "value": 0.05741520400624722,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p95",
+          "value": 0.2505917205940931,
+          "unit": "s"
+        },
+        {
+          "metric": "requests_completed_in_window",
+          "value": 463,
+          "unit": "requests"
+        },
+        {
+          "metric": "requests_failed",
+          "value": 0,
+          "unit": "requests"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-bhimani-methodology"
+      ]
+    },
+    {
+      "id": "run-vllm-qwen3next80b-pp2-c1-r1",
+      "source_id": "source-runs-vllm-qwen3next80b-pp2-c1-r1",
+      "kind": "run",
+      "title": "vLLM Qwen3-Next 80B NVFP4 at concurrency 1 (two Sparks, PP=2)",
+      "finding": "The run recorded 35.48 aggregate output tok/s with 0 failed requests.",
+      "locator": "Run summary keys output_token_throughput_tps, ttft_s, itl_s, requests_failed, requests_completed_in_window, measure_s, config, and server_info. Workload and hardware in paper §§ III–IV.",
+      "limitations": "The research systems were ASUS Ascent GX10 units based on the DGX Spark GB10 design. First replicate of one published Qwen serving configuration on ASUS Ascent GX10 GB10 systems. Two-node runs used the paper’s direct 200 GbE RoCEv2 configuration. Generalization across replicates or to Muse or DeepSeek would require additional measurements. Output throughput counts received tokens across requests within the measured window; latency is computed for requests started in the window and tracked to completion.",
+      "model": "Qwen3-Next-80B-A3B-Instruct",
+      "engine": "vLLM",
+      "hardware": "ASUS Ascent GX10 (GB10)",
+      "nodes": 2,
+      "quantization": "NVIDIA NVFP4; FP8 E4M3 KV cache",
+      "workload": "Closed-loop concurrency 1, replicate 1/3, two Sparks, PP=2. Mixed nominal input/output buckets 128/128, 1024/256, 4096/256, 8192/512 tokens; 120 s warmup, 600 s measurement, prefix caching disabled.",
+      "symptom": "Aggregate serving throughput and tail latency vary with concurrency and deployment.",
+      "engine_revision": "0.29.0+5013de39.dev",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 1,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 35.48166666666667,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "ttft_p50",
+          "value": 0.2520272770198062,
+          "unit": "s"
+        },
+        {
+          "metric": "ttft_p95",
+          "value": 1.098156065546209,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p50",
+          "value": 0.026497927552554756,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p95",
+          "value": 0.02797940917080268,
+          "unit": "s"
+        },
+        {
+          "metric": "requests_completed_in_window",
+          "value": 82,
+          "unit": "requests"
+        },
+        {
+          "metric": "requests_failed",
+          "value": 0,
+          "unit": "requests"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-bhimani-methodology"
+      ]
+    },
+    {
+      "id": "run-vllm-qwen3next80b-single-c16-r1",
+      "source_id": "source-runs-vllm-qwen3next80b-single-c16-r1",
+      "kind": "run",
+      "title": "vLLM Qwen3-Next 80B NVFP4 at concurrency 16 (one Spark)",
+      "finding": "The run recorded 178.44 aggregate output tok/s with 0 failed requests.",
+      "locator": "Run summary keys output_token_throughput_tps, ttft_s, itl_s, requests_failed, requests_completed_in_window, measure_s, config, and server_info. Workload and hardware in paper §§ III–IV.",
+      "limitations": "The research systems were ASUS Ascent GX10 units based on the DGX Spark GB10 design. First replicate of one published Qwen serving configuration on ASUS Ascent GX10 GB10 systems. Two-node runs used the paper’s direct 200 GbE RoCEv2 configuration. Generalization across replicates or to Muse or DeepSeek would require additional measurements. Output throughput counts received tokens across requests within the measured window; latency is computed for requests started in the window and tracked to completion.",
+      "model": "Qwen3-Next-80B-A3B-Instruct",
+      "engine": "vLLM",
+      "hardware": "ASUS Ascent GX10 (GB10)",
+      "nodes": 1,
+      "quantization": "NVIDIA NVFP4; FP8 E4M3 KV cache",
+      "workload": "Closed-loop concurrency 16, replicate 1/3, one Spark. Mixed nominal input/output buckets 128/128, 1024/256, 4096/256, 8192/512 tokens; 120 s warmup, 600 s measurement, prefix caching disabled.",
+      "symptom": "Aggregate serving throughput and tail latency vary with concurrency and deployment.",
+      "engine_revision": "0.29.0+5013de39.dev",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 16,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 178.44,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "ttft_p50",
+          "value": 1.0289208715548739,
+          "unit": "s"
+        },
+        {
+          "metric": "ttft_p95",
+          "value": 2.139837109181099,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p50",
+          "value": 0.058127362513914704,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p95",
+          "value": 0.32191689321771266,
+          "unit": "s"
+        },
+        {
+          "metric": "requests_completed_in_window",
+          "value": 418,
+          "unit": "requests"
+        },
+        {
+          "metric": "requests_failed",
+          "value": 0,
+          "unit": "requests"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-bhimani-methodology"
+      ]
+    },
+    {
+      "id": "run-vllm-qwen3next80b-single-c1-r1",
+      "source_id": "source-runs-vllm-qwen3next80b-single-c1-r1",
+      "kind": "run",
+      "title": "vLLM Qwen3-Next 80B NVFP4 at concurrency 1 (one Spark)",
+      "finding": "The run recorded 34.69 aggregate output tok/s with 0 failed requests.",
+      "locator": "Run summary keys output_token_throughput_tps, ttft_s, itl_s, requests_failed, requests_completed_in_window, measure_s, config, and server_info. Workload and hardware in paper §§ III–IV.",
+      "limitations": "The research systems were ASUS Ascent GX10 units based on the DGX Spark GB10 design. First replicate of one published Qwen serving configuration on ASUS Ascent GX10 GB10 systems. Two-node runs used the paper’s direct 200 GbE RoCEv2 configuration. Generalization across replicates or to Muse or DeepSeek would require additional measurements. Output throughput counts received tokens across requests within the measured window; latency is computed for requests started in the window and tracked to completion.",
+      "model": "Qwen3-Next-80B-A3B-Instruct",
+      "engine": "vLLM",
+      "hardware": "ASUS Ascent GX10 (GB10)",
+      "nodes": 1,
+      "quantization": "NVIDIA NVFP4; FP8 E4M3 KV cache",
+      "workload": "Closed-loop concurrency 1, replicate 1/3, one Spark. Mixed nominal input/output buckets 128/128, 1024/256, 4096/256, 8192/512 tokens; 120 s warmup, 600 s measurement, prefix caching disabled.",
+      "symptom": "Aggregate serving throughput and tail latency vary with concurrency and deployment.",
+      "engine_revision": "0.29.0+5013de39.dev",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 1,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 34.685,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "ttft_p50",
+          "value": 0.24472584994509816,
+          "unit": "s"
+        },
+        {
+          "metric": "ttft_p95",
+          "value": 1.6906579929636791,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p50",
+          "value": 0.02662975899875164,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p95",
+          "value": 0.028367289900779722,
+          "unit": "s"
+        },
+        {
+          "metric": "requests_completed_in_window",
+          "value": 81,
+          "unit": "requests"
+        },
+        {
+          "metric": "requests_failed",
+          "value": 0,
+          "unit": "requests"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-bhimani-methodology"
+      ]
+    },
+    {
+      "id": "run-vllm-qwen3next80b-tp2-c16-r1",
+      "source_id": "source-runs-vllm-qwen3next80b-tp2-c16-r1",
+      "kind": "run",
+      "title": "vLLM Qwen3-Next 80B NVFP4 at concurrency 16 (two Sparks, TP=2)",
+      "finding": "The run recorded 252.17 aggregate output tok/s with 0 failed requests.",
+      "locator": "Run summary keys output_token_throughput_tps, ttft_s, itl_s, requests_failed, requests_completed_in_window, measure_s, config, and server_info. Workload and hardware in paper §§ III–IV.",
+      "limitations": "The research systems were ASUS Ascent GX10 units based on the DGX Spark GB10 design. First replicate of one published Qwen serving configuration on ASUS Ascent GX10 GB10 systems. Two-node runs used the paper’s direct 200 GbE RoCEv2 configuration. Generalization across replicates or to Muse or DeepSeek would require additional measurements. Output throughput counts received tokens across requests within the measured window; latency is computed for requests started in the window and tracked to completion.",
+      "model": "Qwen3-Next-80B-A3B-Instruct",
+      "engine": "vLLM",
+      "hardware": "ASUS Ascent GX10 (GB10)",
+      "nodes": 2,
+      "quantization": "NVIDIA NVFP4; FP8 E4M3 KV cache",
+      "workload": "Closed-loop concurrency 16, replicate 1/3, two Sparks, TP=2. Mixed nominal input/output buckets 128/128, 1024/256, 4096/256, 8192/512 tokens; 120 s warmup, 600 s measurement, prefix caching disabled.",
+      "symptom": "Aggregate serving throughput and tail latency vary with concurrency and deployment.",
+      "engine_revision": "0.29.0+5013de39.dev",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 16,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 252.16833333333332,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "ttft_p50",
+          "value": 0.7712989010615274,
+          "unit": "s"
+        },
+        {
+          "metric": "ttft_p95",
+          "value": 1.632932176347822,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p50",
+          "value": 0.03864722000434995,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p95",
+          "value": 0.3105928568169474,
+          "unit": "s"
+        },
+        {
+          "metric": "requests_completed_in_window",
+          "value": 593,
+          "unit": "requests"
+        },
+        {
+          "metric": "requests_failed",
+          "value": 0,
+          "unit": "requests"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-bhimani-methodology"
+      ]
+    },
+    {
+      "id": "run-vllm-qwen3next80b-tp2-c1-r1",
+      "source_id": "source-runs-vllm-qwen3next80b-tp2-c1-r1",
+      "kind": "run",
+      "title": "vLLM Qwen3-Next 80B NVFP4 at concurrency 1 (two Sparks, TP=2)",
+      "finding": "The run recorded 50.56 aggregate output tok/s with 0 failed requests.",
+      "locator": "Run summary keys output_token_throughput_tps, ttft_s, itl_s, requests_failed, requests_completed_in_window, measure_s, config, and server_info. Workload and hardware in paper §§ III–IV.",
+      "limitations": "The research systems were ASUS Ascent GX10 units based on the DGX Spark GB10 design. First replicate of one published Qwen serving configuration on ASUS Ascent GX10 GB10 systems. Two-node runs used the paper’s direct 200 GbE RoCEv2 configuration. Generalization across replicates or to Muse or DeepSeek would require additional measurements. Output throughput counts received tokens across requests within the measured window; latency is computed for requests started in the window and tracked to completion.",
+      "model": "Qwen3-Next-80B-A3B-Instruct",
+      "engine": "vLLM",
+      "hardware": "ASUS Ascent GX10 (GB10)",
+      "nodes": 2,
+      "quantization": "NVIDIA NVFP4; FP8 E4M3 KV cache",
+      "workload": "Closed-loop concurrency 1, replicate 1/3, two Sparks, TP=2. Mixed nominal input/output buckets 128/128, 1024/256, 4096/256, 8192/512 tokens; 120 s warmup, 600 s measurement, prefix caching disabled.",
+      "symptom": "Aggregate serving throughput and tail latency vary with concurrency and deployment.",
+      "engine_revision": "0.29.0+5013de39.dev",
+      "measurements": [
+        {
+          "metric": "concurrency",
+          "value": 1,
+          "unit": "requests"
+        },
+        {
+          "metric": "aggregate_output_throughput",
+          "value": 50.56,
+          "unit": "tok/s"
+        },
+        {
+          "metric": "ttft_p50",
+          "value": 0.1941584069863893,
+          "unit": "s"
+        },
+        {
+          "metric": "ttft_p95",
+          "value": 1.265540670143673,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p50",
+          "value": 0.017877999518532306,
+          "unit": "s"
+        },
+        {
+          "metric": "inter_token_latency_p95",
+          "value": 0.01928326634224504,
+          "unit": "s"
+        },
+        {
+          "metric": "requests_completed_in_window",
+          "value": 118,
+          "unit": "requests"
+        },
+        {
+          "metric": "requests_failed",
+          "value": 0,
+          "unit": "requests"
+        }
+      ],
+      "supporting_sources": [
+        "source-runs-bhimani-methodology"
+      ]
+    }
+  ]
+}

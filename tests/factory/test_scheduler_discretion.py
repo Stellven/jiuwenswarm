@@ -82,6 +82,11 @@ def test_native_handoff_can_replace_planner_advice_and_keep_task_floors(intake):
     final['outputs'][0]['criteria'].append('Cite the gated change in the submitted patch.')
     assert any('outside work.eligible_ccs' in reason for reason in node_finalize.check_final(preliminary, final))
     with Store(home) as store:
+        task = store.get_task(TASK)
+        assert task['contract_id'] == 'planner_handoff/contract.json'
+        old_absolute = dict(task, contract_id=str(home / task['contract_id']))
+        assert scheduler.planner_binding_advice(store, old_absolute, preliminary)
+        assert not scheduler.planner_binding_advice(store, dict(task, contract_id='contracts/manual.json'), preliminary)
         brief = scheduler.finalize_brief(store, TASK, NODE)
         assert brief['planner_binding_advice'] and CC in brief['capsules']
         weak = dict(final, authority_ceiling=dict(effects=['workspace.write'], workspace='write'))

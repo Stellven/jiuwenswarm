@@ -1,0 +1,459 @@
+{
+  "sources": [
+    {
+      "id": "muse-spark-model-card",
+      "title": "Meta Muse Spark Open model card, overview excerpt",
+      "url": "https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B/blob/a604fa753b672b5dca3304d8648cf756120e29db/README.md?code=true#L129",
+      "path": "sources/muse/spark-model-card-overview.excerpt.md",
+      "revision": "a604fa753b672b5dca3304d8648cf756120e29db",
+      "capture": "excerpt",
+      "evidence_form": "model_card",
+      "sha256": "05a358e4746cb78af8d5477cc7bcca4594ffe46f899f17f27a63dfabd9f32de2"
+    },
+    {
+      "id": "muse-spark-bf16-files",
+      "title": "Hugging Face Muse Spark Open BF16 file listing",
+      "url": "https://huggingface.co/api/models/meta-models/Muse-Spark-Open-816B-A42B/revision/a604fa753b672b5dca3304d8648cf756120e29db?expand%5B%5D=sha&expand%5B%5D=gated&expand%5B%5D=siblings",
+      "path": "sources/muse/spark-bf16-files.json",
+      "revision": "a604fa753b672b5dca3304d8648cf756120e29db",
+      "capture": "full",
+      "evidence_form": "repository_metadata",
+      "sha256": "e4b449bb05e1b9c37b2430bcf3c21b5ae9b65939f8da7dac95bfd77d0d1ef43f"
+    },
+    {
+      "id": "muse-spark-nvfp4-files",
+      "title": "Hugging Face Muse Spark Open NVFP4 file listing",
+      "url": "https://huggingface.co/api/models/meta-models/Muse-Spark-Open-816B-A42B-NVFP4/revision/75271573ed1e94a216d2e69a988c3354a4b69208?expand%5B%5D=sha&expand%5B%5D=gated&expand%5B%5D=siblings",
+      "path": "sources/muse/spark-nvfp4-files.json",
+      "revision": "75271573ed1e94a216d2e69a988c3354a4b69208",
+      "capture": "full",
+      "evidence_form": "repository_metadata",
+      "sha256": "8432ddf8f31c657f209211b3b95193703daeff3903b784cd6b95583bac01e464"
+    },
+    {
+      "id": "muse-spark-quickstart",
+      "title": "Meta open-weight cookbook, Muse Spark Open checkpoint quickstart",
+      "url": "https://raw.githubusercontent.com/meta-models/meta-oss-cookbook/78297b1fde97a5d3ba08409ee8e9c3f1fae302c1/muse-spark/quickstart/README.md",
+      "path": "sources/muse/spark-meta-quickstart.md",
+      "revision": "78297b1fde97a5d3ba08409ee8e9c3f1fae302c1",
+      "capture": "full",
+      "evidence_form": "technical_documentation",
+      "sha256": "7589c1976ef42a7dd9fc1c93f54381730be587081918901a1c21f958e61a60fd"
+    },
+    {
+      "id": "muse-spark-transformers-config",
+      "title": "Hugging Face Transformers Muse Spark configuration classes",
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/671aa77576266f41f33f9c28e2d824bfd1b1b63c/src/transformers/models/muse_spark/configuration_muse_spark.py",
+      "path": "sources/muse/spark-transformers-config.py",
+      "revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c",
+      "capture": "full",
+      "evidence_form": "source_code",
+      "sha256": "21a28f0efae0a08030cfac4b39c12c0ff4233cdae9bbb33e99e81d6940e9fc69"
+    },
+    {
+      "id": "muse-spark-transformers-modeling",
+      "title": "Hugging Face Transformers Muse Spark model implementation",
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/671aa77576266f41f33f9c28e2d824bfd1b1b63c/src/transformers/models/muse_spark/modeling_muse_spark.py",
+      "path": "sources/muse/spark-transformers-modeling.py",
+      "revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c",
+      "capture": "full",
+      "evidence_form": "source_code",
+      "sha256": "241e06b724fb18cd2f3fc6968a36c0c9152fb21585e53e1e156a3285433286cd"
+    },
+    {
+      "id": "muse-spark-ggml-header",
+      "title": "ggml-org Muse Spark Open BF16 GGUF metadata prefix",
+      "url": "https://huggingface.co/ggml-org/Muse-Spark-Open-816B-A42B-GGUF/resolve/ada96652107984f184027153a77ec250d67ed271/Muse-Spark-Open-816B-A42B-BF16-00001-of-00022.gguf",
+      "path": "sources/muse/spark-ggml-header-prefix.bin",
+      "revision": "ada96652107984f184027153a77ec250d67ed271",
+      "capture": "excerpt",
+      "evidence_form": "model_header",
+      "sha256": "81012c142e729938618f624962ada76347acd2aa1bf755074ea1e634e6383af1"
+    },
+    {
+      "id": "muse-spark-ggml-card",
+      "title": "ggml-org Muse Spark Open GGUF converter model card",
+      "url": "https://huggingface.co/ggml-org/Muse-Spark-Open-816B-A42B-GGUF/raw/ada96652107984f184027153a77ec250d67ed271/README.md",
+      "path": "sources/muse/spark-ggml-model-card.md",
+      "revision": "ada96652107984f184027153a77ec250d67ed271",
+      "capture": "full",
+      "evidence_form": "model_card",
+      "sha256": "3d0c70f5b23ab2bffb907420494b88bb713db74fb1dc08b9d9faf5ed4f74bdbf"
+    }
+  ],
+  "records": [
+    {
+      "id": "muse-spark-architecture",
+      "source_id": "muse-spark-model-card",
+      "kind": "specification",
+      "title": "Muse Spark Open size and modalities",
+      "finding": "Muse Spark Open is a multimodal MoE transformer with 816B total parameters and 42B active per token. Meta lists text, image, video and audio inputs and text output.",
+      "locator": "Excerpt lines 9–13, Parameters, Type and Modalities rows (upstream README lines 136–140).",
+      "limitations": "Meta’s published architecture for this open-weight release. Runtime memory and throughput depend on serving settings.",
+      "model": "Muse Spark Open",
+      "measurements": [
+        {
+          "metric": "total_parameters",
+          "value": 816,
+          "unit": "billion parameters"
+        },
+        {
+          "metric": "active_parameters_per_token",
+          "value": 42,
+          "unit": "billion parameters"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-decoder",
+      "source_id": "muse-spark-model-card",
+      "kind": "specification",
+      "title": "Muse Spark Open text decoder and GQA",
+      "finding": "The 62-layer decoder has hidden size 8192, vocabulary 202,048 and untied input and output embeddings. Gated grouped-query attention uses 128 query heads, 16 KV heads and head dimension 64.",
+      "locator": "Excerpt lines 12 and 16, Vocabulary Size and Language Model rows (upstream README lines 139 and 143).",
+      "limitations": "Meta’s published architecture for this open-weight release. Runtime memory and throughput depend on serving settings.",
+      "model": "Muse Spark Open",
+      "measurements": [
+        {
+          "metric": "decoder_layers",
+          "value": 62,
+          "unit": "layers"
+        },
+        {
+          "metric": "decoder_hidden_size",
+          "value": 8192,
+          "unit": "dimensions"
+        },
+        {
+          "metric": "vocabulary_size",
+          "value": 202048,
+          "unit": "tokens"
+        },
+        {
+          "metric": "query_heads",
+          "value": 128,
+          "unit": "heads"
+        },
+        {
+          "metric": "key_value_heads",
+          "value": 16,
+          "unit": "heads"
+        },
+        {
+          "metric": "head_dimension",
+          "value": 64,
+          "unit": "dimensions"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-perception-encoder",
+      "source_id": "muse-spark-model-card",
+      "kind": "specification",
+      "title": "Muse Spark Open perception encoder",
+      "finding": "Meta describes a 1.8B-parameter perception encoder with 50 layers, width 1536, 16 heads and 14×14 patches. It combines learned absolute positions with 2D RoPE and uses periodic full attention in the vision stack.",
+      "locator": "Excerpt line 17, Perception Encoder row (upstream README line 144).",
+      "limitations": "The row describes the vision encoder. Decoder attention and audio encoding have separate configurations.",
+      "model": "Muse Spark Open"
+    },
+    {
+      "id": "muse-spark-gguf-attention",
+      "source_id": "muse-spark-ggml-header",
+      "kind": "specification",
+      "title": "GGUF decoder context and sliding-window schedule",
+      "finding": "The BF16 GGUF reports a 1,048,576-token context, 2,048-token sliding window and a 62-entry sliding-window mask. Counting the mask yields 46 sliding and 16 full-attention layers. The first full-attention layer is index 1 and the last is index 61, counting from zero.",
+      "locator": "GGUF metadata keys muse-spark.block_count, .context_length, .attention.sliding_window and .attention.sliding_window_pattern at byte offsets 316, 354, 1025 and 1121.",
+      "limitations": "Metadata from ggml-org’s BF16 GGUF conversion. The captured byte range contains the architecture keys and zero tensors. The GGUF values describe that conversion.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "quantization": "BF16 GGUF",
+      "measurements": [
+        {
+          "metric": "max_context",
+          "value": 1048576,
+          "unit": "tokens"
+        },
+        {
+          "metric": "sliding_window",
+          "value": 2048,
+          "unit": "tokens"
+        },
+        {
+          "metric": "full_attention_layers",
+          "value": 16,
+          "unit": "layers"
+        },
+        {
+          "metric": "sliding_attention_layers",
+          "value": 46,
+          "unit": "layers"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-gguf-experts",
+      "source_id": "muse-spark-ggml-header",
+      "kind": "specification",
+      "title": "GGUF expert width and routing counts",
+      "finding": "The BF16 GGUF reports 256 routed experts and 8 used per token. Both the latent MoE width and the expert feed-forward width are 4096. The expert weights are marked normalized, with a scale of 1.",
+      "locator": "GGUF metadata keys muse-spark.expert_count, .expert_used_count, .moe_latent_size, .expert_feed_forward_length, .expert_weights_scale and .expert_weights_norm at byte offsets 681, 720, 1250, 1292, 1345 and 1392.",
+      "limitations": "Metadata from ggml-org’s BF16 GGUF conversion. The captured byte range contains the architecture keys and zero tensors. The GGUF values describe that conversion.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "quantization": "BF16 GGUF",
+      "measurements": [
+        {
+          "metric": "routed_experts",
+          "value": 256,
+          "unit": "experts"
+        },
+        {
+          "metric": "active_experts_per_token",
+          "value": 8,
+          "unit": "experts"
+        },
+        {
+          "metric": "moe_latent_size",
+          "value": 4096,
+          "unit": "dimensions"
+        },
+        {
+          "metric": "expert_feed_forward_size",
+          "value": 4096,
+          "unit": "dimensions"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-transformers-attention-defaults",
+      "source_id": "muse-spark-transformers-config",
+      "kind": "implementation",
+      "title": "Transformers sliding attention, RoPE and KV defaults",
+      "finding": "MuseSparkTextConfig defaults to a 2048-token sliding window and a full-attention layer every fourth layer counted backward from the last layer. Full-attention layers default to NoPE (per-layer theta 0). Sliding layers use RoPE theta 500,000. The config defaults to use_cache=true.",
+      "locator": "MuseSparkTextConfig lines 119–140 and 158–178.",
+      "limitations": "Defaults and validation in the pinned Transformers source. Direct access to Meta’s original checkpoint config.json requires approval on Hugging Face.",
+      "model": "Muse Spark Open",
+      "engine": "Transformers",
+      "engine_revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c"
+    },
+    {
+      "id": "muse-spark-transformers-cache",
+      "source_id": "muse-spark-transformers-modeling",
+      "kind": "implementation",
+      "title": "Transformers mixed attention masks and KV cache",
+      "finding": "MuseSparkTextModel initializes DynamicCache when caching is requested and none is supplied. The decoder selects either the full or sliding causal mask per layer and supplies rotary embeddings only on layers with nonzero theta. MuseSparkTextAttention updates the cache after K normalization and optional rotary.",
+      "locator": "MuseSparkTextModel.forward lines 636–669 and MuseSparkTextAttention.forward lines 397–410.",
+      "limitations": "Behavior of this pinned Transformers implementation. Other engines may use different kernels and cache layouts.",
+      "model": "Muse Spark Open",
+      "engine": "Transformers",
+      "engine_revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c"
+    },
+    {
+      "id": "muse-spark-transformers-gates",
+      "source_id": "muse-spark-transformers-modeling",
+      "kind": "implementation",
+      "title": "Transformers QK normalization and attention output gate",
+      "finding": "The attention path applies scaleless RMS normalization to Q and K and multiplies normalized Q by the configured QK scale. The implementation normalizes the attention output, applies a sigmoid gate computed from the input hidden states, and then applies the output projection. Decoder blocks also gate the post-attention and post-FFN residual updates.",
+      "locator": "MuseSparkTextAttention lines 374–430 and MuseSparkResidualGate / MuseSparkTextDecoderLayer lines 434–491.",
+      "limitations": "Behavior of this pinned Transformers implementation. Other engines may use different kernels and cache layouts.",
+      "model": "Muse Spark Open",
+      "engine": "Transformers",
+      "engine_revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c"
+    },
+    {
+      "id": "muse-spark-transformers-router",
+      "source_id": "muse-spark-transformers-modeling",
+      "kind": "implementation",
+      "title": "Transformers latent MoE router and expert projections",
+      "finding": "MuseSparkTopkRouter projects the full-width hidden state in FP32, applies sigmoid scores and a correction bias for expert selection, and normalizes the selected weights. MuseSparkMoE projects tokens into the latent width, dispatches routed experts with post-expert RMS normalization, then projects the accumulated output back to decoder width.",
+      "locator": "MuseSparkTopkRouter, MuseSparkExperts and MuseSparkMoE, lines 182–271.",
+      "limitations": "Behavior of this pinned Transformers implementation. Other engines may use different kernels and cache layouts.",
+      "model": "Muse Spark Open",
+      "engine": "Transformers",
+      "engine_revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c"
+    },
+    {
+      "id": "muse-spark-transformers-audio",
+      "source_id": "muse-spark-transformers-config",
+      "kind": "implementation",
+      "title": "Transformers audio encoder configuration",
+      "finding": "The default audio encoder has four convolutional stages with stride factors 16, 6, 5 and 4. Their product is 1920 waveform samples per output token. The projected audio output width matches the 8192-wide text embeddings.",
+      "locator": "MuseSparkAudioConfig lines 191–245 and MuseSparkConfig.validate_architecture lines 295–301.",
+      "limitations": "Defaults and validation in the pinned Transformers source. Direct access to Meta’s original checkpoint config.json requires approval on Hugging Face.",
+      "model": "Muse Spark Open",
+      "engine": "Transformers",
+      "engine_revision": "671aa77576266f41f33f9c28e2d824bfd1b1b63c"
+    },
+    {
+      "id": "muse-spark-bf16-recipe",
+      "source_id": "muse-spark-quickstart",
+      "kind": "specification",
+      "title": "Meta BF16 checkpoint footprint and B300 recipe",
+      "finding": "Meta lists about 1.65 TB of BF16 weights for meta-models/Muse-Spark-Open-816B-A42B and a recipe with eight B300 GPUs, attention tensor parallelism TP8 and expert parallelism EP8.",
+      "locator": "Choose a checkpoint, lines 14–24, BF16 row.",
+      "limitations": "Meta's approximate weight-only footprint. GPU count and TP/EP are a published serving recipe. KV cache, activations, and runtime overhead are additional.",
+      "model": "Muse Spark Open",
+      "hardware": "NVIDIA B300",
+      "quantization": "BF16",
+      "measurements": [
+        {
+          "metric": "weight_footprint",
+          "value": 1.65,
+          "unit": "TB"
+        },
+        {
+          "metric": "gpu_count",
+          "value": 8,
+          "unit": "GPUs"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-nvfp4-recipe",
+      "source_id": "muse-spark-quickstart",
+      "kind": "specification",
+      "title": "Meta NVFP4 checkpoint footprint and B300 recipe",
+      "finding": "Meta lists about 537 GB of weights for meta-models/Muse-Spark-Open-816B-A42B-NVFP4. Most weights are stored in 4-bit and some layers remain BF16. The published recipe uses four B300 GPUs, TP4 for attention and EP4 for experts.",
+      "locator": "Choose a checkpoint, lines 14–24, NVFP4 row.",
+      "limitations": "Meta's approximate weight-only footprint. GPU count and TP/EP are a published serving recipe. KV cache, activations, and runtime overhead are additional.",
+      "model": "Muse Spark Open",
+      "hardware": "NVIDIA B300",
+      "quantization": "NVFP4",
+      "measurements": [
+        {
+          "metric": "weight_footprint",
+          "value": 537,
+          "unit": "GB"
+        },
+        {
+          "metric": "gpu_count",
+          "value": 4,
+          "unit": "GPUs"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-bf16-safetensors",
+      "source_id": "muse-spark-bf16-files",
+      "kind": "specification",
+      "title": "Meta BF16 sharded Safetensors layout",
+      "finding": "The BF16 repository lists 65 Safetensors shards and model.safetensors.index.json, together with configuration, tokenizer, processor, and chat template files.",
+      "locator": "Pinned Hugging Face API response, $.gated and $.siblings[*].rfilename.",
+      "limitations": "Public repository listing confirms names and shard count. Hugging Face requires manual approval for the original checkpoint files, including its config.",
+      "model": "Muse Spark Open",
+      "quantization": "BF16",
+      "measurements": [
+        {
+          "metric": "weight_shards",
+          "value": 65,
+          "unit": "files"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-nvfp4-safetensors",
+      "source_id": "muse-spark-nvfp4-files",
+      "kind": "specification",
+      "title": "Meta NVFP4 sharded Safetensors layout",
+      "finding": "The NVFP4 repository lists 127 Safetensors shards, model.safetensors.index.json, and hf_quant_config.json, together with configuration, tokenizer, processor, and chat template files.",
+      "locator": "Pinned Hugging Face API response, $.gated and $.siblings[*].rfilename.",
+      "limitations": "Public repository listing confirms names and shard count. Hugging Face requires manual approval for the original checkpoint files, including its config.",
+      "model": "Muse Spark Open",
+      "quantization": "NVFP4",
+      "measurements": [
+        {
+          "metric": "weight_shards",
+          "value": 127,
+          "unit": "files"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-gguf-bf16",
+      "source_id": "muse-spark-ggml-card",
+      "kind": "specification",
+      "title": "ggml-org BF16 GGUF conversion",
+      "finding": "The ggml-org publisher lists a BF16 Muse Spark Open GGUF conversion at 1.64 TB.",
+      "locator": "Files table, line 28, BF16 row.",
+      "limitations": "Publisher-reported aggregate weight footprint for this ggml-org conversion. Runtime memory depends on context length, offload and cache settings.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "quantization": "BF16 GGUF",
+      "measurements": [
+        {
+          "metric": "weight_footprint",
+          "value": 1.64,
+          "unit": "TB"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-gguf-q4-ks",
+      "source_id": "muse-spark-ggml-card",
+      "kind": "specification",
+      "title": "ggml-org Q4_K_S GGUF conversion",
+      "finding": "The ggml-org publisher lists its Q4_K_S Muse Spark Open conversion at 470 GB.",
+      "locator": "Files table, line 30, Q4_K_S row.",
+      "limitations": "Publisher-reported aggregate weight footprint for this ggml-org conversion. Runtime memory depends on context length, offload and cache settings.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "quantization": "Q4_K_S",
+      "measurements": [
+        {
+          "metric": "weight_footprint",
+          "value": 470,
+          "unit": "GB"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-gguf-q2-k",
+      "source_id": "muse-spark-ggml-card",
+      "kind": "specification",
+      "title": "ggml-org Q2_K GGUF conversion",
+      "finding": "The ggml-org publisher lists its importance-matrix-calibrated Q2_K checkpoint at 304 GB. It uses Q2_K for routed gate/up, Q3_K for expert down projections, and Q8_0 for latent projections and attention output gates.",
+      "locator": "Files table and Notes, lines 31–37.",
+      "limitations": "Publisher-reported aggregate weight footprint for this ggml-org conversion. Runtime memory depends on context length, offload and cache settings.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "quantization": "Q2_K",
+      "measurements": [
+        {
+          "metric": "weight_footprint",
+          "value": 304,
+          "unit": "GB"
+        }
+      ]
+    },
+    {
+      "id": "muse-spark-gguf-mmproj",
+      "source_id": "muse-spark-ggml-card",
+      "kind": "specification",
+      "title": "ggml-org GGUF multimodal sidecar",
+      "finding": "The converter lists a separate mmproj GGUF for vision and audio, at 4.1 GB in either BF16 or F16 and 2.2 GB in Q8_0.",
+      "locator": "Files table, line 32, mmproj row.",
+      "limitations": "Sidecar sizes apply to the perception components in this conversion.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp"
+    },
+    {
+      "id": "muse-spark-gguf-q8",
+      "source_id": "muse-spark-ggml-card",
+      "kind": "specification",
+      "title": "ggml-org Q8_0 GGUF conversion",
+      "finding": "The ggml-org publisher lists its Q8_0 Muse Spark Open conversion at 872 GB, with weight matrices stored at Q8_0.",
+      "locator": "Files table, line 29, Q8_0 row.",
+      "limitations": "Publisher-reported aggregate weight footprint for this ggml-org conversion. Runtime memory depends on context length, offload and cache settings.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "quantization": "Q8_0",
+      "measurements": [
+        {
+          "value": 872,
+          "metric": "weight_footprint",
+          "unit": "GB"
+        }
+      ]
+    }
+  ]
+}
