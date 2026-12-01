@@ -137,6 +137,11 @@ def _build_node_spec_record(node: dict, out_kinds: dict[tuple[str, str], str]) -
         'requirement_ids': list(node.get('requirement_ids', [])),
         'capability': work.get('capability') or '',
         'helpful_ccs': list(work.get('helpful_ccs', [])),
+        'eligible_ccs': list(work.get('eligible_ccs', [])),
+        'stage': node.get('stage') or '',
+        'slots': [{'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s.get('from') or ''}
+                  for s in node.get('slots', [])],
+        'briefing': (node.get('briefing') or {}).get('summary') or '',
         'inputs': inputs_list,
         'outputs': outputs_list,
         'verifiers': verifiers_list,
@@ -627,6 +632,8 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
         work: dict[str, Any] = {}
         if spec.get('helpful_ccs'):
             work['helpful_ccs'] = list(spec['helpful_ccs'])
+        if spec.get('eligible_ccs'):
+            work['eligible_ccs'] = list(spec['eligible_ccs'])
         if spec.get('capability'):
             work['capability'] = spec['capability']
 
@@ -654,6 +661,13 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
             nc_entry['evidence_obligations'] = list(spec['evidence_obligations'])
         if work:
             nc_entry['work'] = work
+        if spec.get('stage'):
+            nc_entry['stage'] = spec['stage']
+        if spec.get('slots'):
+            nc_entry['slots'] = [{k: v for k, v in dict(slot).items() if v != '' or k != 'from'}
+                                 for slot in spec['slots']]
+        if spec.get('briefing'):
+            nc_entry['briefing'] = {'summary': spec['briefing']}
         nc_nodes.append(nc_entry)
         plan_nodes.append({
             'node_id': nid,

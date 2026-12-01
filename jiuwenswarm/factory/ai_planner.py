@@ -536,8 +536,10 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     )
 
 
-def _task_bundle(task_input, compiled, contract_path, plan_path):
-    """Build a downstream ``task.json`` envelope pointing at verified ``contract.json`` + ``plan.json``."""
+def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None):
+    """Build a downstream ``task.json`` envelope pointing at verified ``contract.json`` + ``plan.json``. The run keeps
+    what the TLC proof assumed (``constraints.parallel``): at most ``max_parallel`` nodes at once and the exclusive
+    resources each node holds; how many nodes actually run at once (``max_nodes``) stays the operator's choice."""
     first_cap = next(
         ((n.get('work') or {}).get('capability', '')
          for n in compiled['node_contracts']['nodes']
@@ -551,7 +553,9 @@ def _task_bundle(task_input, compiled, contract_path, plan_path):
     return dict(
         task_id=req.input_id(task_input),
         objective=req.objective_text(task_input),
-        constraints=dict(owned_checkout_only=True),
+        constraints=dict(owned_checkout_only=True, **({'parallel': dict(
+            max_parallel=int(execution_model['max_parallel']), exclusive=execution_model['exclusive'])}
+            if execution_model else {})),
         allowed_effects=list(ec['allowed_effects']),
         target=target['profile'],
         budget=dict(ec['budget']),
@@ -613,7 +617,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification):
     )
     _write(graph_path, graph)
     _write(verification_path, verification)
-    _write(task_path, _task_bundle(task_input, compiled, contract_path, plan_path))
+    _write(task_path, _task_bundle(task_input, compiled, contract_path, plan_path, verification['execution_model']))
     norm_ir = compiled.get('resolved_ir', ir) if isinstance(compiled, dict) else ir
     _write(run.directory / 'ir.json', norm_ir)
     _write(run.directory / 'derivation.json', compiled['derivation'])
