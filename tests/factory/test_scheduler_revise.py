@@ -5,10 +5,12 @@ import sys
 from tempfile import mkdtemp
 
 import pytest
+import yaml
 
 from jiuwenswarm.factory import halt_policy, run_pause, scheduler, scheduler_actions
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.controller import Controller
+from jiuwenswarm.factory.final_binding import release_digest
 from jiuwenswarm.factory.store import ScopeDenied
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 
@@ -128,17 +130,22 @@ def test_a_revision_needs_a_failed_check(failing):
 def test_the_attempt_limit_stops_revisions_and_halts_the_run(failing):
     fail(failing)
     assert scheduler_actions.revise_final(failing, 'rv', 'integrate', revised_final(), 'second attempt')['admitted']
-    fail(failing)  # the node runs again under its revised final and fails again
+    check = fail(failing)  # the node runs again under its revised final and fails again
     calls = []
     controller = Controller(store=failing, facade=object(), scheduler=lambda *a, **k: calls.append(a))
-    assert controller._revise_failed('rv', {}) == [] and calls == []
+    state = {}
+    assert controller._revise_failed('rv', state) == [] and calls == []
+    assert state['parallel_stuck'] == {'integrate': 'cap'}
+    assert not scheduler.turn_outcomes(failing, 'rv')
+    (_, stopped, _), = scheduler._host_records(failing, 'rv', 'scheduler_gave_up')
+    assert (stopped['mode'], stopped['reason'], stopped['check_id']) == ('revise', 'cap', check)
     refused = scheduler_actions.revise_final(failing, 'rv', 'integrate', revised_final(25), 'third')
     assert refused['outcome'] == 'owner_decision_needed' and 'used its 2 attempts' in ' '.join(refused['problems'])
     halts = halt_policy.find(failing, 'rv', plan_get(failing, 'rv')['nodes'], failing.get_task('rv'))
     assert any(h['key'].startswith('attempts:integrate:') for h in halts)
 
 
-def test_a_capsule_request_holds_the_node_until_a_new_release(failing, monkeypatch):
+def test_an_unqualified_capsule_release_cannot_clear_a_request_hold(failing, monkeypatch, contract_capsules):
     check = fail(failing)
     monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
 
@@ -149,19 +156,27 @@ def test_a_capsule_request_holds_the_node_until_a_new_release(failing, monkeypat
         assert result['admitted']
         return 0
     controller = Controller(store=failing, facade=object(), scheduler=runner)
-    controller._revise_failed('rv', {})
+    assert controller._revise_failed('rv', {}) == ['integrate']
     held = node(failing)
-    assert held['hold'].startswith(scheduler_actions.AWAITING_CC)
+    request, = scheduler_actions.open_cc_requests(failing, 'rv')
+    assert held['hold'] == scheduler_actions.AWAITING_CC + request['obs_id']
+    assert request['evidence_ids'] == [check]
     assert [o['outcome'] for o in scheduler.turn_outcomes(failing, 'rv')] == ['cc_requested']
     assert 'its verifier cannot see the unset path' in (failing.home / 'CC_REQUESTS.md').read_text()
     assert scheduler_actions.poll_cc_requests(failing, 'rv') == []  # nothing new yet
-    monkeypatch.setattr(scheduler_actions, '_release', lambda cc: ('9.9.9', 'new-release-digest'))
-    resolved = scheduler_actions.poll_cc_requests(failing, 'rv')
-    assert resolved and 'new release' in resolved[0]['how']
+    declaration = contract_capsules / 'thing/cc.yaml'
+    manifest = yaml.safe_load(declaration.read_text())
+    major, minor, patch = manifest['version'].split('.')
+    manifest['version'] = f'{major}.{minor}.{int(patch) + 1}'
+    declaration.write_text(yaml.safe_dump(manifest, sort_keys=False))
+    assert release_digest(declaration.parent) != request['target_release']
+    assert scheduler_actions.poll_cc_requests(failing, 'rv') == []
     after = node(failing)
-    assert not after.get('hold') and not after.get('final_contract')  # finalized again with the new capsule
-    assert [i['node_id'] for i in scheduler.next_work(failing, 'rv')['to_finalize']] == ['integrate']
-    assert scheduler_actions.open_cc_requests(failing, 'rv') == []
+    assert after['hold'] == held['hold'] and after['final_contract'] == held['final_contract']
+    assert scheduler_actions.open_cc_requests(failing, 'rv') == [request]
+    work = scheduler.next_work(failing, 'rv')
+    assert not work['to_finalize'] and not work['runnable']
+    assert held['hold'] in work['waiting']['integrate']
 
 
 def test_a_capsule_request_goes_to_a_configured_cc_factory(failing, monkeypatch, tmp_path):
@@ -174,6 +189,11 @@ def test_a_capsule_request_goes_to_a_configured_cc_factory(failing, monkeypatch,
         evidence_ids=[check], why='none exists'))
     assert result['admitted'], result
     assert result['sent']['returncode'] == 0
+    assert scheduler_actions.poll_cc_requests(failing, 'rv') == []
+    assert node(failing)['hold'] == scheduler_actions.AWAITING_CC + result['request_id']
+    with pytest.raises(ValueError, match=f'held by the operator: .*{result["request_id"]}'):
+        with scheduler.admitted(failing, 'rv', 'builder.submit', {'node_id': 'integrate', 'idem_key': 'k'}):
+            pytest.fail('dispatched work while a capsule request was pending')
     sent = json.loads(out.read_text())
     assert sent['target'] == {'cc': 'test.unset_gate_checker'}
     assert sent['kind'] == 'new' and sent['task_id'] == 'rv' and sent['request_id'] == result['request_id']

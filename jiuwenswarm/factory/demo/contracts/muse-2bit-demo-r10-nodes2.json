@@ -484,8 +484,7 @@
        "engine.gpu_kernel_lab"
       ],
       "eligible_ccs": [
-       "engine.gpu_kernel_lab",
-       "factory.node_check"
+       "engine.gpu_kernel_lab"
       ]
      },
      "hands_to": "build_image",
@@ -502,8 +501,7 @@
       "summary": "Only after positive dispatch eligibility, create and verify a gateable D patch against original quantized paths.",
       "how_to_fill": [
        "Bind engine.gpu_kernel_lab. This node is conditional: no work unless the accepted trace seals may_build true.",
-       "Use the gated implementation and compare with the original quantized path using small fixtures. Record patch and fixture digests.",
-       "Obtain the factory.node_check sign-off on candidate_patch before the fixture checker runs. Cite that sign-off, the accepted trace and the operator fixture receipt."
+       "Use the gated implementation and compare with the original quantized path using small fixtures. Record patch and fixture digests."
       ]
      },
      "ccs": [
@@ -523,15 +521,6 @@
        },
        "outputs": [
         "fixture_evidence"
-       ]
-      },
-      {
-       "cc": "factory.node_check",
-       "checker": {
-        "tools": []
-       },
-       "outputs": [
-        "candidate_patch"
        ]
       }
      ],

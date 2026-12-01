@@ -149,11 +149,14 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
 
     class ActorCatalog(Catalog):
         def scan(self):
+            from jiuwenswarm.ccv2.roles import read_audience_roles
+
             entries = []
             for cc, release in releases.items():
                 declaration = self.host.describe(release)
-                _, bundle = self.host.release(release)
-                entries.append(self.summary(declaration, release, Path(bundle).name))
+                full_declaration, bundle = self.host.release(release)
+                roles = read_audience_roles(full_declaration, bundle)
+                entries.append(self.summary(declaration, release, Path(bundle).name, roles))
             return entries
 
         def release_for(self, cc):

@@ -13,7 +13,7 @@ from jiuwenswarm.factory.taskgraph import seed_plan
 from test_node_check_binding import ccs, checkout  # noqa: F401
 from test_node_contracts import tiny_nodes, write_contract
 from test_node_finalize import CC, good_final, planned  # noqa: F401
-from test_node_kit_fixtures import RoleReviewer
+from test_node_kit_fixtures import RoleReviewer, contract_capsules  # noqa: F401
 from test_scheduler_revise import fail, revised_final
 
 
@@ -144,11 +144,35 @@ def test_broken_tasks_cannot_dispatch_unnamed_work(store, tmp_path, missing_cont
             pytest.fail('dispatched uncontracted work')
 
 
-def test_a_dangling_final_pin_stops_scheduling(planned, monkeypatch):
+def test_a_dangling_final_pin_stops_scheduling(planned):
     pin = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'first')['digest']
-    monkeypatch.setattr(scheduler, 'recorded_finals', lambda *a: [])
-    with pytest.raises(ValueError, match=f'integrate.*{pin}'):
-        scheduler.next_work(planned, 'pf')
+    planned._db.execute('DROP TRIGGER observations_delete')  # simulate damage to the persisted store
+    planned._db.execute('DELETE FROM observations WHERE task_id=? AND kind=?', ('pf', scheduler.FINAL_KIND))
+    work = scheduler.next_work(planned, 'pf')
+    assert not work['runnable'] and not work['to_finalize']
+    assert pin in work['waiting']['integrate']
+    with pytest.raises(ValueError, match=f'Node integrate.*pin {pin}'):
+        with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'integrate', 'idem_key': 'k'}):
+            pytest.fail('dispatched work with a dangling final pin')
+    with pytest.raises(ValueError, match='Node integrate.*no current admitted final'):
+        with scheduler.admitted(planned, 'pf', 'node_verifier.start', {'node_id': 'integrate'}):
+            pytest.fail('started review with a dangling final pin')
+
+
+def test_stale_final_pin_cannot_be_revised_using_an_earlier_failure(planned):
+    pin = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'first')['digest']
+    check = fail(planned, 'pf')
+    assert scheduler_actions.failures(planned, 'pf')[0]['check_id'] == check
+    record, = scheduler.recorded_finals(planned, 'pf')
+    record['generation'] = 'stale-generation'
+    planned._db.execute('DROP TRIGGER observations_update')  # simulate damage to the persisted store
+    planned._db.execute('UPDATE observations SET "values"=? WHERE task_id=? AND kind=?',
+                        (json.dumps(record), 'pf', scheduler.FINAL_KIND))
+    with pytest.raises(scheduler.ContractUnavailable, match=f'Node integrate.*pin {pin}'):
+        scheduler_actions.failures(planned, 'pf')
+    with pytest.raises(scheduler.ContractUnavailable, match=f'Node integrate.*pin {pin}'):
+        scheduler_actions.revise_final(planned, 'pf', 'integrate', revised_final(), 'do not reuse stale final')
+    assert not scheduler_actions.revisions(planned, 'pf', 'integrate')
 
 
 @pytest.mark.parametrize('mode', ['finalize', 'revise'])
@@ -190,8 +214,10 @@ def test_malformed_turn_budgets_raise(store, budget):
         c._turn_budget({'budget': budget}, {'turns': 0})
 
 
-@pytest.mark.parametrize('mode', ['finalize', 'revise'])
-@pytest.mark.parametrize('validator', ['document', 'comparison'])
+@pytest.mark.parametrize(('mode', 'validator'), [
+    ('finalize', 'document'), ('revise', 'document'),
+    ('finalize', 'comparison'), ('revise', 'comparison'), ('revise', 'prior-final comparison'),
+])
 def test_validator_crash_closes_the_turn_as_host_error(planned, monkeypatch, validator, mode):
     check = None
     if mode == 'revise':
@@ -199,6 +225,7 @@ def test_validator_crash_closes_the_turn_as_host_error(planned, monkeypatch, val
         check = fail(planned, 'pf')
     turn = scheduler.issue_turn(planned, 'pf', 'integrate', 1, deadline_s=600, mode=mode, check_id=check)
     original = node_contract.problems
+    compare = node_finalize._compare
 
     def crash(*args, **kwargs):
         raise RuntimeError('validator crashed')
@@ -208,14 +235,21 @@ def test_validator_crash_closes_the_turn_as_host_error(planned, monkeypatch, val
             return crash()
         return original(doc, *args, **kwargs)
 
-    if validator == 'document':
-        monkeypatch.setattr(node_contract, 'problems', document_check)
-    else:
-        monkeypatch.setattr(node_finalize, '_compare', crash)
+    def compare_prior_final(base, *args, **kwargs):
+        if 'slots' not in base:  # the prior final has already filled the preliminary slots
+            return crash()
+        return compare(base, *args, **kwargs)
+
     action, final = (scheduler.finalize, good_final()) if mode == 'finalize' else (
         scheduler_actions.revise_final, revised_final())
-    result = action(planned, 'pf', 'integrate', final, 'changed', turn=turn['token'])
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        if validator == 'document':
+            patch.setattr(node_contract, 'problems', document_check)
+        elif validator == 'prior-final comparison':
+            patch.setattr(node_finalize, '_compare', compare_prior_final)
+        else:
+            patch.setattr(node_finalize, '_compare', crash)
+        result = action(planned, 'pf', 'integrate', final, 'changed', turn=turn['token'])
     assert not action(planned, 'pf', 'integrate', final, 'try again', turn=turn['token'])['admitted']
     ended = scheduler.close_turn(planned, 'pf', turn['turn_id'], 0)
     assert result['outcome'] == ended['outcome'] == 'host_error'

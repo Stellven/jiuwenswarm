@@ -770,13 +770,14 @@ class LabManager:
         for name, reference in listed.items():
             if attached.get(name, {}).get('sha256') != reference.get('sha256'):
                 found.append(f'files/{name}: not attached to the report message with this digest')
+        if not found:
+            found = admission_problems(body, package, request_id)
         files = []
         if not found:
             try:
                 files = self._ingest_files(task_id, request_id, message['files'])
             except MailboxError as exc:
                 found.append(str(exc))
-        found += admission_problems(body, package, request_id) if not found else []
         record = self._record(task_id, f'{request_id}:report.json',(canonical(message) + '\n').encode())
         valid = not found
         admission = body.get('admission') if valid else None

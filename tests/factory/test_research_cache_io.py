@@ -8,6 +8,7 @@ import threading
 from concurrent.futures import CancelledError
 import pytest
 from jiuwenswarm.ccv2.ccv2 import Host
+from jiuwenswarm.factory.cc_roles import release_kit
 
 BASE=Path(__file__).resolve().parents[2]/'jiuwenswarm/factory/ccs'
 
@@ -102,11 +103,21 @@ def test_all_capabilities_real_host_and_bundled_attachment(tmp_path,name,caps):
     package=BASE/name
     release=host.prepare(package)
     data=json.loads((package/'fixtures/example.json').read_text())
-    assert set(host.describe(release)['capabilities'])==set(caps)
+    declaration, bundle = host.release(release)
+    assert set(declaration['capabilities']) == {*caps, 'check'}
+    assert set(release_kit(declaration, bundle, 'actor')['capabilities']) == set(caps)
+    assert release_kit(declaration, bundle, 'checker')['capabilities'] == ['check']
     for capability in caps:
         receipt=host.call(release,capability,{'inputs':data})
         assert receipt['state']=='succeeded',receipt
         assert isinstance(receipt['outputs']['result'],dict)
+        packet = dict(operation=capability, source={'inputs': data}, product=receipt['outputs'])
+        verdict = host.call(release, 'check', packet)
+        assert verdict['state'] == 'succeeded' and verdict['outputs']['done'] is True, verdict
+        forged = dict(packet, product={'result': dict(receipt['outputs']['result'], forged=True)})
+        verdict = host.call(release, 'check', forged)
+        assert verdict['state'] == 'succeeded' and verdict['outputs']['done'] is False, verdict
+        assert verdict['outputs']['checks'][0]['status'] == 'fail'
     assert host.call(release,caps[0],{'inputs':{'ranges':[[-1,2]],'trace':[event(0,-1)]}})['state']=='failed'
     units=json.loads((package/'VERIFICATION-UNITS.json').read_text())
     assert units['scope'].startswith('CPU reference certification only')

@@ -17,6 +17,12 @@ capabilities and their output coverage. Read the capsule's actor and checker
 materials to make that choice. Retain all binding, checker, output, stage, seal, and
 input floors already in effect. Keep the single node verifier enabled.
 
+Write output criteria that the verifier can evaluate from the candidate and its
+evidence. The current node-verifier session supplies the blocking verdict on the
+same candidate map after the capsule sign-offs. The host records that verdict and
+requires a current pass before closure. Keep review and closure in this lifecycle
+and require candidate evidence for every substantive criterion.
+
 Submit the final with the propose capability and explain the evidence for the
 bindings and each slot. If control refuses it, read the refusal and correct the
 proposal while the turn is open. When the task allows finalizing ahead of dependencies,

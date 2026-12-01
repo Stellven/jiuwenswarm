@@ -1,24 +1,26 @@
 """Native Run 4 authority gates, without a graph session, engine build or model."""
-from pathlib import Path
+from datetime import datetime
 import json
+from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
 from jiuwenswarm.factory import api, scheduler, taskgraph
 
+from jiuwenswarm.factory.demo import TASKS
 from jiuwenswarm.factory.demo import muse_r11_gate as gate
 from jiuwenswarm.factory.contract import load_for_task, read_snapshot
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.lab_manager import LabManager, task_problems
-from jiuwenswarm.factory.node_check import NodeChecks
+from jiuwenswarm.factory.node_check import NodeChecks, accepted_tool_receipts
 from jiuwenswarm.factory.node_contract import from_contract
 from jiuwenswarm.factory.node_finalize import draft_final
-from test_node_kit_fixtures import RoleReviewer, judge_fixture_evidence
+from test_node_kit_fixtures import RoleReviewer, judge_candidate
 
 
 TASK = 'muse-2bit-demo-r11'
-from jiuwenswarm.factory.demo import TASKS
 
 
 @pytest.fixture
@@ -40,11 +42,12 @@ def store(tmp_path):
     controller.store.close()
 
 
-def close_output(store, node_id, output, monkeypatch, sealed=None):
-    evidence, receipt = judge_fixture_evidence(store, TASK, node_id, output, monkeypatch, sealed)
+def close_output(checks, node_id, output, refs):
+    store = checks.store
+    evidence, verdict = judge_candidate(checks, TASK, node_id, {output: {'refs': {'evidence_ids': refs}}})
     publish(store, dict(type='investigate'), evidence, expected_graph_rev=taskgraph.plan_get(store, TASK)['rev'],
             plan_patch=dict(update=[dict(node_id=node_id, state='done', evidence_ids=evidence)]))
-    return receipt
+    return verdict
 
 
 def publish(store, action, evidence=(), **extra):
@@ -54,30 +57,58 @@ def publish(store, action, evidence=(), **extra):
 
 
 def finalize(store):
-    for node in from_contract(load_for_task(store.get_task(TASK), TASK))['nodes']:
+    nodes = from_contract(load_for_task(store.get_task(TASK), TASK))['nodes']
+    for node in nodes:
         final = draft_final(node)
         final['verifier']['review'] = True
-        assert scheduler.finalize(store, TASK, node['node_id'], final, 'Unit test only')['admitted']
+        result = scheduler.finalize(store, TASK, node['node_id'], final, 'Bind the declared capsules')
+        assert result['admitted'], result
+    finals = scheduler.recorded_finals(store, TASK)
+    assert {record['node_id']: record['digest'] for record in finals} == {
+        node['node_id']: node['final_contract'] for node in gate.graph(store, TASK).values()
+    }
+    assert len(finals) == len(nodes)
 
 
-def _source_guard_wired():
-    from jiuwenswarm.factory import source_workbench
-    return 'source_guard' in Path(source_workbench.__file__).read_text(encoding='utf-8')
+@pytest.fixture
+def pin_parent(store, tmp_path, monkeypatch):
+    task = store.get_task(TASK)
+    protocol = gate.policy(task)
+    source = gate.checkout(store, task)
+    parent = dict(protocol['baseline'], evidence={})
+    parent['engine_source'] = dict(
+        commit=gate.git(source, 'rev-parse', 'HEAD').decode().strip(),
+        tree=gate.git(source, 'rev-parse', 'HEAD^{tree}').decode().strip())
+    protocol['baseline']['engine_source'] = parent['engine_source']
+    path = tmp_path / 'parent-reference.json'
+    raw = gate.profile_bytes(parent)
+    path.write_bytes(raw)
+    artifact = store.put_artifact(TASK, 'fixture-aqbc-parent', raw, 'application/json', None)
+    protocol.update(parent_reference=dict(path=str(path), sha256=artifact['sha256']),
+                    source_root=str(source), profile_directory=str(tmp_path / 'profile'))
+    monkeypatch.setattr(gate, 'policy', lambda _: protocol)
+    observation = store.append_observation(TASK, dict(
+        kind='operator_input', source_artifacts=[artifact['artifact_id']],
+        values=dict(key='aqbc_parent', path=str(path), sha256=artifact['sha256'], artifact_id=artifact['artifact_id'])))
+
+    def close(checks):
+        verdict = close_output(checks, 'pin_inputs', 'pinned_inputs', [observation['obs_id']])
+        receipt, = verdict['measurements']
+        return receipt['obs_id']
+
+    return close, Path(protocol['profile_directory'])
 
 
-@pytest.mark.skipif(not _source_guard_wired(), reason='source_workbench.py does not yet call the source_guard '
-                    'extension point (extensions.py); the base source workbench is kept in this tree')
 def test_run4_blocks_candidate_source_edits_before_the_premise(store):
     finalize(store)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='Dispatch dependencies not done: check_seeding_premise'):
         api.dispatch(store, TASK, 'source_workbench.write',
                      dict(inputs={'path': 'candidate.txt', 'text': 'source', 'expected_sha256': None}))
+    assert not (gate.checkout(store, store.get_task(TASK)) / 'candidate.txt').exists()
 
 
-def test_run4_admits_without_profile_and_blocks_every_candidate_path(store, monkeypatch):
+def test_run4_admits_without_profile_and_blocks_every_candidate_path(store, monkeypatch, pin_parent):
     # Run 4 had a fixed target deadline; evaluate the waits as of one hour before it.
-    from datetime import datetime
-    from types import SimpleNamespace
     deadline = datetime.fromisoformat(gate.policy(store.get_task(TASK))['target_deadline']).timestamp()
     monkeypatch.setattr(gate, 'time', SimpleNamespace(time=lambda: deadline - 3600))
     finalize(store)
@@ -88,11 +119,13 @@ def test_run4_admits_without_profile_and_blocks_every_candidate_path(store, monk
                        ('lab.submit', {'node_id': 'check_seeding_premise'})]:
         with pytest.raises(ValueError):
             api.dispatch(store, TASK, name, dict(inputs=args))
-    pin = close_output(store, 'pin_inputs', 'pinned_inputs', monkeypatch)
+    checks = NodeChecks(store, reviewer=RoleReviewer())
+    close_pin, _ = pin_parent
+    pin = close_pin(checks)
     task = store.get_task(TASK)
     checkpoint = task['constraints']['seeding_checkpoint']
     assert gate.external_wait(store, task, checkpoint)[0].startswith('Awaiting operator')
-    checks = NodeChecks(store, reviewer=RoleReviewer())
+
     def premise_check(**candidate):
         result = checks.start(TASK, 'check_seeding_premise', 'cc:engine.build_expert_weight_cache',
                               candidates={'premise': candidate}, step_claim='Check the premise', background=False)
@@ -103,17 +136,49 @@ def test_run4_admits_without_profile_and_blocks_every_candidate_path(store, monk
     assert 'operator-imported seeding_trace' in premise_check(refs=refs)
 
 
-def test_sealed_negative_premise_keeps_build_and_unlinked_stop_closed(store, monkeypatch):
+def test_sealed_negative_premise_keeps_build_and_unlinked_stop_closed(store, monkeypatch, pin_parent):
     finalize(store)
-    pin = close_output(store, 'pin_inputs', 'pinned_inputs', monkeypatch)
-    premise = close_output(store, 'check_seeding_premise', 'premise', monkeypatch,
-        dict(format=gate.PREMISE_SCHEMA, may_build=False, reason='No held-out cache benefit'))
-    with pytest.raises(ValueError, match='refused candidate work'):
+    reviewer = RoleReviewer()
+    checks = NodeChecks(store, reviewer=reviewer)
+    close_pin, profile = pin_parent
+    pin = close_pin(checks)
+    profile.mkdir()
+    (profile / 'trace.mct').write_bytes(b'fixture trace; capsule replay is stubbed')
+    task = store.get_task(TASK)
+    prescribed = gate.calibration_requests(load_for_task(task, TASK))
+    manifest = dict(requests=[
+        dict(id=row['id'], cohort='calibration', cache_prompt=False, generated_n=row['n_predict'],
+             prompt_sha256=gate.digest(row['rendered_prompt'].encode()),
+             **{key: row[key] for key in ('token_ids_sha256',) if key in row})
+        for row in prescribed
+    ])
+    (profile / 'manifest.json').write_bytes(gate.profile_bytes(manifest))
+    supplied = [pin, *gate.import_profile(store, task)]
+    negative = dict(format=gate.PREMISE_SCHEMA, may_build=False, reason='No held-out cache benefit')
+
+    def replay_fixture(request, _work):
+        verifier = request['verifier']
+        assert verifier['capability'] == 'check_seeding_premise'
+        gate.verifier_call(store, task, task['constraints']['seeding_checkpoint'], request)
+        return dict(release=verifier['release'], capability=verifier['capability'], state='succeeded',
+                    call='fixture-replay', outputs=dict(done=True, premise=negative, checks=[
+                        dict(name='fixture_replay', status='pass', stage='native CC execution')]))
+
+    monkeypatch.setattr(checks, '_call_verifier', replay_fixture)
+    verdict = close_output(checks, 'check_seeding_premise', 'premise', supplied)
+    nodes = gate.graph(store, TASK)
+    sealed, = accepted_tool_receipts(store, TASK, nodes['check_seeding_premise'], 'premise')
+    check, result = gate.premise(store, TASK, task['constraints']['seeding_checkpoint'], nodes)
+    assert (check['obs_id'], result) == (sealed['obs_id'], negative)
+    assert [packet['role'] for packet in reviewer.packets] == ['checker', 'node_verifier'] * 2
+    with pytest.raises(ValueError, match='refused candidate work: No held-out cache benefit'):
         taskgraph.dispatch_precondition(store, TASK, 'implement_seeding')
     stop = dict(type='stop_missing_prerequisite', reason='The sealed premise found no headroom.')
     with pytest.raises(ValueError, match='cited sealed result'):
         publish(store, stop, [pin])
-    assert publish(store, stop, [premise])['action'] == stop
+    with pytest.raises(ValueError, match='cited sealed result'):
+        publish(store, stop, [verdict['obs_id']])
+    assert publish(store, stop, [sealed['obs_id']])['action'] == stop
 
 
 def test_lab_draft_has_same_image_scopes_exact_container_mount_and_receipts(store):

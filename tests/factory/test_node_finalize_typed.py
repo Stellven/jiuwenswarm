@@ -136,6 +136,8 @@ def _two_outputs():
 @pytest.mark.parametrize('change,message', [
     (lambda f: (f['outputs'].pop(1), f['ccs'].pop(1)), 'output notes dropped'),
     (lambda f: f['ccs'].pop(1), 'revision removed bound CC test.pack_thing'),
+    (lambda f: f['ccs'][1]['checker']['tools'].clear(), 'revision removed checker tool for this output'),
+    (lambda f: f['ccs'][1]['checker']['tools'][0].pop('stage'), 'checker stage must remain at least native CC execution'),
     (lambda f: f['ccs'][1]['checker']['tools'][0].update(seal=False), 'retain the checker seal'),
     (lambda f: f['ccs'][1]['checker']['tools'][0].update(tool='test.build_thing.other'), 'checker-only capability of test.pack_thing'),
     (lambda f: f['inputs'].reverse(), 'inputs must stay'),
@@ -147,6 +149,39 @@ def test_removed_or_changed_parts_are_refused(change, message):
     change(final)
     found = check_final(p, final, known_ccs=KNOWN)
     assert any(message in f for f in found), found
+
+
+def test_a_partial_cc_assignment_is_refused_even_when_the_port_still_has_a_checker():
+    p = _two_outputs()
+    p['ccs'][0]['outputs'].append('notes')
+    final = good_final(p)
+    assert check_final(p, final, known_ccs=KNOWN) == []
+    final['ccs'][0]['outputs'].remove('notes')
+    assert any('revision removed checked outputs' in problem for problem in check_final(p, final, known_ccs=KNOWN))
+
+
+def test_a_cataloged_actor_tool_cannot_be_used_as_a_checker(contract_capsules):
+    p = prelim()
+    final = good_final(p)
+    assert check_final(p, final, known_ccs=KNOWN) == []
+    path = contract_capsules / 'thing' / 'roles.json'
+    roles = json.loads(path.read_text())
+    roles['capabilities']['verify']['for'] = 'actor'
+    path.write_text(json.dumps(roles))
+    assert f'{CC}.verify must be a checker-only capability of {CC}' in check_final(p, final, known_ccs=KNOWN)
+
+
+@pytest.mark.parametrize('key,message', [
+    ('checkout', 'checkout and diff_path are set by the host'),
+    ('unknown', "unknown pinned checker inputs ['unknown']"),
+])
+def test_a_slot_cannot_bypass_checker_input_policy(key, message):
+    p = prelim()
+    p['slots'].append(dict(id='extra', at=f'ccs.{CC}.checker.tools.change.verify.inputs.{key}',
+                           kind='text', **{'from': 'the scheduler proposal'}))
+    final = good_final(p)
+    final['ccs'][0]['checker']['tools'][0]['inputs'][key] = 'fixture value'
+    assert f'{CC}.verify: {message}' in check_final(p, final, known_ccs=KNOWN)
 
 
 def test_reordering_ordered_inputs_is_visible_in_the_edits():

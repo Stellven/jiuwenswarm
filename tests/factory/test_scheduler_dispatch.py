@@ -13,6 +13,7 @@ from jiuwenswarm.factory.taskgraph import plan_get, plan_patch, seed_plan
 from test_node_check_binding import ccs
 from test_node_contracts import tiny_nodes, write_contract
 from test_node_finalize import CC, good_final, planned, preliminary_nodes  # noqa: F401
+from test_node_kit_fixtures import contract_capsules  # noqa: F401
 
 
 def attempts(store, task_id):
@@ -59,12 +60,13 @@ def test_an_unreadable_or_invalid_pinned_contract_fails_closed(planned, breakage
     assert attempts(planned, 'pf') == 0
 
 
-def test_an_uncontracted_node_in_a_contracted_task_is_refused(planned):
+def test_a_handwritten_node_in_a_contracted_task_needs_a_scheduler_final(planned):
     rev = plan_get(planned, 'pf')['rev']
     plan_patch(planned, 'pf', {'add': [dict(node_id='side', kind='integrate', title='agent side work')]}, rev, 1)
-    with pytest.raises(ValueError, match='carries no node contract'):
+    with pytest.raises(ValueError, match='preliminary node contract'):
         with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'side', 'idem_key': 'k'}):
             pass
+    assert attempts(planned, 'pf') == 0
 
 
 def test_an_uncontracted_task_keeps_task_level_jobs(store):
@@ -115,7 +117,7 @@ def ahead(store, tmp_path, ccs):
 
 
 def test_finalizing_ahead_of_dependencies_never_dispatches_on_a_pending_upstream(ahead):
-    assert {i['node_id'] for i in scheduler.next_work(ahead, 'ah')['to_finalize']} == {'integrate', 'build'}
+    assert {i['node_id'] for i in scheduler.next_work(ahead, 'ah')['to_finalize']} == {'integrate', 'build', 'deliver'}
     build = next(n for n in ahead_nodes()['nodes'] if n['node_id'] == 'build')
     final = draft_final(build)
     final['verifier']['review'] = True
@@ -124,7 +126,7 @@ def test_finalizing_ahead_of_dependencies_never_dispatches_on_a_pending_upstream
     assert record['ahead_of'] == ['integrate'] and record['inputs']['change']['value'] is None
     work = scheduler.next_work(ahead, 'ah')
     assert 'build' not in [i['node_id'] for i in work['runnable']] and 'integrate' in work['waiting']['build']
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='Dispatch dependencies not done: integrate is proposed'):
         with scheduler.admitted(ahead, 'ah', 'builder.submit', {'node_id': 'build', 'idem_key': 'k'}):
             pass
     with pytest.raises(ValueError, match='dependency integrate is proposed'):

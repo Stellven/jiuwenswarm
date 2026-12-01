@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .ccv2 import CCError, Host, callable_entries, service_entries
+from .roles import read_role_metadata
 
 MAX_TEXT = 200_000
 
@@ -54,7 +55,11 @@ class Catalog:
             try:
                 release = self.host.prepare(folder)
                 release = release['release'] if isinstance(release, dict) else release
-                declaration = self.host.describe(release)
+                declaration, bundle = self.host.release(release)
+                try:
+                    roles = read_role_metadata(declaration, bundle, legacy=True)
+                except ValueError as e:
+                    raise CCError('INVALID_ROLES', str(e)) from e
             except CCError as e:
                 self.errors[folder.name] = e.record()
                 entries.append({'folder': folder.name, 'usable': False, 'error': e.record()})
@@ -65,9 +70,6 @@ class Catalog:
                 entries.append({'folder': folder.name, 'usable': False, 'error': err})
                 continue
             self.releases[declaration['id']] = release
-            from .roles import read_roles
-            _, bundle = self.host.release(release)
-            roles = read_roles(declaration, bundle, legacy=True)
             entries.append(self.summary(declaration, release, folder.name, roles))
         return entries
 
@@ -78,6 +80,7 @@ class Catalog:
         services = service_entries(declaration)
         caps = {}
         for name, cap in declaration.get('capabilities', {}).items():
+            role = roles.get('capabilities', {}).get(name, 'tool')
             caps[name] = {
                 'kind': 'service' if name in services else 'finite',
                 'does': cap.get('does'),
@@ -86,13 +89,20 @@ class Catalog:
                 'needs': cap.get('needs', []),
                 'effects': cap.get('changes', []),
                 'binding': (declaration['bindings'].get(cap.get('using', 'default')) or {}).get('kind'),
-                'module': roles.get('capabilities', {}).get(name, 'tool'),
+                'module': role['kind'] if isinstance(role, dict) else role,
             }
+            if isinstance(role, dict):
+                caps[name]['audience'] = role['for']
+        materials = declaration.get('materials', {})
+        material_roles = roles.get('materials', {})
         return {
             'cc': declaration['id'], 'version': declaration['version'], 'release': release,
             'folder': folder, 'usable': True, 'capabilities': caps,
-            'materials': {k: v.get('description') for k, v in declaration.get('materials', {}).items()},
-            'material_kinds': {k: roles.get('materials', {}).get(k, 'reference') for k in declaration.get('materials', {})},
+            'materials': {k: v.get('description') for k, v in materials.items()},
+            'material_kinds': {k: material_roles[k]['kind'] if isinstance(material_roles.get(k), dict)
+                               else material_roles.get(k, 'reference') for k in materials},
+            'material_audiences': {k: material_roles[k]['for'] for k in materials
+                                   if isinstance(material_roles.get(k), dict)},
             'callable': sorted(callable_), 'services': sorted(services),
         }
 

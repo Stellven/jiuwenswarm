@@ -14,6 +14,7 @@ import time
 from ..config import expand_sources
 from ..contract import load_for_task
 from ..store import NotFound
+from .checker_evidence import sealed_output
 
 PREMISE_SCHEMA = 'factory.muse-seeding-premise/1'
 PROFILE_SCHEMA = 'factory.muse-expert-seed-profile/1'
@@ -561,7 +562,7 @@ def lab_host_path(contract, seeding, lab_task, path):
 def check_inputs(checks, host, task, checkpoint, node, entry, checkout_path, diff_path, verifier_inputs, refs):
     from ..extensions import NOT_HANDLED
     from ..node_check import CheckError
-    if entry['name'] == 'premise':
+    if entry['name'] == 'premise' and entry.get('verifier'):
         if verifier_inputs:
             raise CheckError('The seeding premise takes only host-imported trace and manifest inputs')
         return premise_inputs(host, task, refs)
@@ -587,6 +588,9 @@ def host_check(store, task, checkpoint, node, entry, refs):
     from ..extensions import NOT_HANDLED
     if entry['name'] == 'pinned_inputs':
         return pin_inputs(store, task, refs)
+    if entry['name'] == 'premise':
+        return sealed_output(store, task['task_id'], node, 'premise', refs,
+                             'engine.build_expert_weight_cache', 'check_seeding_premise')
     if entry['name'] == 'fixture_evidence':
         return check_fixture(store, task, refs)
     return NOT_HANDLED

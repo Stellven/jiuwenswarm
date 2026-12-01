@@ -355,6 +355,7 @@ def test_node_limits_are_charged(pipeline):
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (root / 'main.c').write_text('int main(void){return 0;}\n')
     mark_done(store, 'integrate', judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})[0])
+    finalize_planned_node(store, 'lt', 'build')
     store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
     with pytest.raises(ValueError, match='used its build_attempts'):
         scheduler.charge(store, 'lt', 'build', 'build')
@@ -366,6 +367,7 @@ def test_operator_excused_host_fault_frees_the_node_limit(pipeline):
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (root / 'main.c').write_text('int main(void){return 0;}\n')
     mark_done(store, 'integrate', judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})[0])
+    finalize_planned_node(store, 'lt', 'build')
     attempt = store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
     with pytest.raises(ValueError, match='still'):
         scheduler.excuse(store, 'lt', attempt['attempt_id'], 'bus missing')
@@ -464,6 +466,7 @@ def test_authority_ceiling_and_idempotent_limits(pipeline):
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (root / 'main.c').write_text('int main(void){return 5;}\n')
     mark_done(store, 'integrate', judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})[0])
+    finalize_planned_node(store, 'lt', 'build')
     store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
     scheduler.charge(store, 'lt', 'build', 'build', 'b1')  # a retry of the admitted job is not charged again
     with pytest.raises(ValueError, match='used its build_attempts'):

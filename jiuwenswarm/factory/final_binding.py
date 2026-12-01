@@ -123,7 +123,7 @@ def resolve(host, task, node, graph=None, document=None, *, current_preliminary=
                 if digest(final) != binding['final_digest'] or check_spec(final) != node['check']:
                     raise ValueError(f'Node {node["node_id"]}: the recorded dispatch contract differs from the accepted checks')
                 return dict(legacy, final=final, check=check_spec(final), digest=binding['final_digest']), None
-    if document is None and name:
+    if document is None and (name or (pinned and (task.get('constraints') or {}).get('contract_sha256'))):
         document = _documents(task)
     prelim = contract_node_of(document, name) if name else None
     if name and prelim is None:
@@ -140,6 +140,7 @@ def resolve(host, task, node, graph=None, document=None, *, current_preliminary=
     prelim_digest = digest(prelim)
     matches = [r for r in _finals(host, task['task_id'])
                if r.get('node_id') == node['node_id'] and r.get('digest') == pinned
+               and r.get('generation') == node.get('checks_after')
                and (r.get('preliminary_digest') == prelim_digest or not current_preliminary)
                and isinstance(r.get('final'), dict)
                and digest(r['final']) == pinned]

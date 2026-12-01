@@ -80,7 +80,13 @@ def load(contract_id):
 
 def load_for_task(task, requested_id):
     """Resolve the approved file and its internal identifier to the same contract."""
-    return _task_contract(task, requested_id, load)
+    contract = _task_contract(task, requested_id, load)
+    constraints = task.get('constraints')
+    if isinstance(constraints, dict) and constraints.get('contract_sha256') and not constraints.get('contract_revision'):
+        from .contract_v2 import file_sha256
+        if file_sha256(contract.path) != constraints['contract_sha256']:
+            raise ValueError('The pinned task contract changed')
+    return contract
 
 
 def read_task_snapshot(task, requested_id):

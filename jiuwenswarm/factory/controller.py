@@ -145,7 +145,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                 'FACTORY_YIELD_ON_JOBS', 'FACTORY_BUILD_RECIPE', 'FACTORY_NATIVE_BUILDER_IMAGE',
                 'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_MUSE_DEMO',
                 'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_TIMEOUT', 'FACTORY_REVIEW_MAX_DIFF',
-                'FACTORY_CHECKER_MEMORY_BYTES'):
+                'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
         if key in os.environ:
             env[key] = os.environ[key]
     # The user's runtime dir and session bus, so systemd-run --user (the memory cap of capped runs and of capsule
@@ -910,6 +910,8 @@ class Controller:
                 item = next((f for f in actions.failures(self.store, task_id) if f['check_id'] == check), None)
                 if item is None:
                     return
+                if item['attempts'] >= item['max_attempts']:
+                    reason = 'cap'
             elif not any(i['node_id'] == key for i in sched.next_work(self.store, task_id)['to_finalize']):
                 tries.pop(key, None)
                 return

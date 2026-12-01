@@ -154,7 +154,8 @@ def test_checkpoint_with_review(store, tmp_path, ccs):
     doc = tiny_nodes()
     n = doc['nodes'][0]
     n['outputs'] = [dict(name='change', kind='evidence')]
-    n['ccs'] = [dict(cc='test.pack_thing', outputs=['change'], checker={'tools': [{'tool':'test.pack_thing.verify','seal': True, 'outputs': ['change']}]})]
+    n['ccs'] = [dict(cc='test.pack_thing', outputs=['change'], checker={'tools': [
+        dict(tool='test.pack_thing.verify', seal='trace', outputs=['change'])]})]
     n['verifier'] = {'review':True}
     folder = ccs / 'pack'
     y = folder / 'cc.yaml'
@@ -228,11 +229,7 @@ def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
     monkeypatch.setenv('FACTORY_HOME', str(store.home))
     monkeypatch.setenv('FACTORY_TASK_ID', task)
     with monkeypatch.context() as patch:
-
-        def offline(*args):
-            raise node_check.ExecutionError('temporary outage')
-
-        patch.setattr(checks, '_call_verifier', offline)
+        patch.setenv('FACTORY_DOCKER', shlex.join([sys.executable, '-c', 'import time; time.sleep(10)']))
         e = checks.start(
             task,
             'integrate',
@@ -241,6 +238,9 @@ def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
             background=False,
         )
         assert e['outcome'] == 'error'
+        verifier = e['measurements'][0]['verifier']
+        assert verifier['call_reason'] == 'TIMEOUT' and verifier['checks'] == []
+        assert not node_check.part_failures(store, task, node_of(store, task, 'integrate'))
     monkeypatch.delenv('FACTORY_TASK_ID')
     assert scheduler_actions.retry_check_errors(store, task)[0] == {'integrate'}
     for _ in range(200):

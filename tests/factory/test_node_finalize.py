@@ -3,22 +3,20 @@
 The planner writes a rough contract with slots; the scheduler agent proposes the final one; control
 code admits it only when it is more concrete or stricter, never weaker.
 """
-import copy
-import json
-
 import pytest
 
-from jiuwenswarm.factory import node_contract, scheduler
+from jiuwenswarm.factory import final_binding, node_contract, scheduler
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.controller import Controller
-from jiuwenswarm.factory.node_check import checks_for
+from jiuwenswarm.factory.node_check import NodeChecks
 from jiuwenswarm.factory.node_finalize import check_final, diff, draft_final, preliminary_problems
 from jiuwenswarm.factory.store import ScopeDenied
 from jiuwenswarm.factory.taskgraph import operator_patch, plan_get, plan_patch, seed_plan
 
 from test_node_contracts import tiny_nodes, write_contract
 
-from test_node_kit_fixtures import contract_capsules, install_contract_capsules
+from test_node_check import git
+from test_node_kit_fixtures import RoleReviewer, complete_diff, contract_capsules, install_contract_capsules
 
 pytestmark = pytest.mark.usefixtures('contract_capsules')
 
@@ -118,12 +116,16 @@ def test_final_cannot_substitute_an_advisory_review():
     final = good_final(blocking)
     final['verifier']['review'] = 'advisory'
     assert any('boolean' in f for f in check_final(blocking, final, known_ccs={CC}))
+
+
 def test_unknown_capsules_are_refused():
     p = prelim()
     p['work'].pop('eligible_ccs')
     final = good_final(p)
     final['ccs'].append(dict(cc='made.up_capsule', outputs=['change'], checker={'tools': []}))
     assert any('No capsule made.up_capsule' in f for f in check_final(p, final, known_ccs={CC}))
+    final['ccs'][-1]['cc'] = 'test.pack_thing'  # Installed, but unavailable in this admission catalog.
+    assert 'ccs names unknown capsules: test.pack_thing' in check_final(p, final, known_ccs={CC})
 
 
 def test_bad_slot_and_bound_declarations():
@@ -211,17 +213,25 @@ def test_agents_cannot_set_a_final_contract(planned):
         planned.scoped('pf').append_observation('pf', dict(kind='prior_artifact', values={'key': 'q2_pack'}))
 
 
-def test_a_reopened_node_needs_a_new_and_different_final(planned):
-    scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'first')
+def test_a_reopened_node_needs_a_final_from_the_new_generation(planned):
+    turn = scheduler.issue_turn(planned, 'pf', 'integrate', 1, deadline_s=600)['token']
+    first = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'first', turn=turn)
+    assert first['admitted'], first
+    old = final_binding.current_final(planned, 'pf', 'integrate')
     rev = plan_get(planned, 'pf')['rev']
     plan_patch(planned, 'pf', {'update': [dict(node_id='integrate', state='failed', reason='verifier failed')]}, rev, 1)
     operator_patch(planned, 'pf', 'reopen', 'integrate', 'try again')
     assert [i['node_id'] for i in scheduler.next_work(planned, 'pf')['to_finalize']] == ['integrate']
-    again = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'same again')
-    assert not again['admitted'] and 'something must change' in again['problems'][0]
-    changed = good_final()
-    changed['ccs'][0]['checker']['tools'][0]['inputs']['tolerance'] = 1
-    assert scheduler.finalize(planned, 'pf', 'integrate', changed, 'tighter tolerance after the failure')['admitted']
+    assert final_binding.current_final(planned, 'pf', 'integrate') is None
+    stale = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'stale proposal', turn=turn)
+    assert not stale['admitted'] and stale['outcome'] == 'stale'
+    assert any('reopened since this turn' in problem for problem in stale['problems'])
+
+    fresh = scheduler.issue_turn(planned, 'pf', 'integrate', 1, deadline_s=600)['token']
+    again = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'operator requested a rerun', turn=fresh)
+    assert again['admitted'] and again['digest'] == first['digest'], again
+    current = final_binding.current_final(planned, 'pf', 'integrate')
+    assert current['generation'] > old['generation'] and current['record_id'] != old['record_id']
 
 
 def test_only_the_scheduler_role_proposes(planned, monkeypatch):
@@ -301,25 +311,49 @@ def test_a_preliminary_accuracy_bound_refuses_a_looser_margin():
     assert found and all('min_letter_mass' in f for f in found), found
 
 
-def test_the_brief_carries_what_accepted_upstream_checks_measured(planned):
-    entry = dict(name='pack', kind='evidence', verifier='weights.x.verify_pack', stage='native CC execution')
-    plan_patch(planned, 'pf', {'add': [dict(node_id='inspect', kind='inspect', title='Inspect pack',
-                                            check={'outputs': [entry]})]}, 1, 1)
+def test_the_brief_carries_what_accepted_upstream_checks_measured(planned, tmp_path, contract_capsules):
+    tool = contract_capsules / 'thing' / 'run.py'
+    detail = 'The candidate has no BAD marker. ' + 'Fixture diagnostic. ' * 25
+    source = tool.read_text()
+    assert 'detail=""' in source
+    tool.write_text(source.replace('detail=""', f'detail={detail!r}'))
+    result = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'check the source change')
+    assert result['admitted'], result
+    checkout = tmp_path / 'checkout'
+    checkout.mkdir()
+    git(checkout, 'init', '-q')
+    (checkout / 'a.c').write_text('int a;\n')
+    git(checkout, 'add', 'a.c')
+    git(checkout, 'commit', '-qm', 'base')
+    (checkout / 'a.c').write_text('int a = 1;\n')
+    checks = NodeChecks(planned, reviewer=RoleReviewer(), ccs_roots=[contract_capsules])
+    accepted_ids, verdict = complete_diff(checks, 'pf', checkout)
 
-    def check(output, passed, detail):
-        planned.append_observation('pf', dict(kind='node_check', host_run=dict(by='test'), values=dict(
-            node_id='inspect', output=output, entry=entry, state='finished', passed=passed,
-            verifier=dict(cc='weights.x', capability='verify_pack', stage_reached='native CC execution',
-                          checks=[dict(name='total_bytes', status='pass' if passed else 'fail', detail=detail)]))))
-    check('pack', False, 'too small')
-    check('pack', True, '528942162176 bytes' + ' x' * 400)
-    assert scheduler.accepted_checks(planned, 'pf', 'inspect') == {}  # a pass the node does not cite was not accepted
-    passed = [c['obs_id'] for c in checks_for(planned, 'pf', 'inspect') if c.get('passed')]
+    # Standalone observations, even a newer claimed pass, cannot close a v2 node.
+    entry = dict(name='change', kind='diff', verifier=f'{CC}.verify', stage='native CC execution')
+    stray = []
+    for passed in (False, True):
+        obs = planned.append_observation('pf', dict(kind='node_check', host_run=dict(by='test'), values=dict(
+            node_id='integrate', output='change', entry=entry, state='finished', passed=passed,
+            verifier=dict(cc=CC, capability='verify', stage_reached='native CC execution',
+                          checks=[dict(name='unaccepted', status='pass' if passed else 'fail', detail='Stray check')]))))
+        stray.append(obs['obs_id'])
+    assert scheduler.accepted_checks(planned, 'pf', 'integrate') == {}
     rev = plan_get(planned, 'pf')['rev']
-    plan_patch(planned, 'pf', {'update': [dict(node_id='inspect', state='done', evidence_ids=passed)]}, rev, 1)
-    found = scheduler.accepted_checks(planned, 'pf', 'inspect')
-    assert list(found) == ['pack'] and found['pack']['verifier'] == 'weights.x.verify_pack'
-    assert found['pack']['checks'][0]['detail'].startswith('528942162176 bytes') and len(found['pack']['checks'][0]['detail']) == 300
+    with pytest.raises(ValueError, match='cite .* to close this node') as refused:
+        plan_patch(planned, 'pf', {'update': [dict(node_id='integrate', state='done', evidence_ids=stray)]}, rev, 1)
+    assert accepted_ids[0] in str(refused.value)
+    plan_patch(planned, 'pf', {'update': [dict(node_id='integrate', state='done', evidence_ids=accepted_ids)]}, rev, 1)
+    found = scheduler.accepted_checks(planned, 'pf', 'integrate')
+    assert list(found) == ['change']
+    assert found['change']['check'] == verdict['obs_id']
+    assert found['change']['signoffs'] == {CC: accepted_ids[0]}
+    assert found['change']['checks'] == [
+        dict(cc=CC, tool=f'{CC}.verify', stage_reached='native CC execution', name='no_bad_marker',
+             status='pass', detail=detail[:300])
+    ]
+    upstream = scheduler.finalize_brief(planned, 'pf', 'build')['upstream']['integrate']
+    assert upstream['accepted_checks']['change']['checks'][0]['detail'] == detail
     assert scheduler.accepted_checks(planned, 'pf', 'other') == {}
 
 

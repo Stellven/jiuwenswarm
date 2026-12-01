@@ -104,15 +104,20 @@ def decide(checks, task, node, selector, evidence):
 
 
 @pytest.mark.parametrize('cap', [1, 2], ids=['serial', 'parallel'])
-def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
+@pytest.mark.parametrize('handwritten', [False, True], ids=['declared', 'handwritten'])
+def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritten):
     monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
     with Store(tmp_path / 'home') as store:
-        key, task = 'inspect', 'repair'
-        keys = [key, 'inspect_peer'] if cap == 2 else [key]
-        write_task(store, tmp_path, task, keys, parallel=cap)
+        key, task = ('inspect-source' if handwritten else 'inspect'), 'repair'
+        peer = 'inspect-peer' if handwritten else 'inspect_peer'
+        keys = [key, peer] if cap == 2 else [key]
+        write_task(store, tmp_path, task, None if handwritten else keys, parallel=cap, manual_key=key)
+        if handwritten and cap == 2:
+            plan_patch(store, task, {'add': [dict(node_id=peer, kind='inspect', title='Inspect the peer')]},
+                       plan_get(store, task)['rev'], 1)
         reviewer = ScriptedReview()
         reviews = {key: NodeChecks(store, reviewer=reviewer),
-                   'inspect_peer': NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))}
+                   peer: NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))}
         calls, actor_queries, inflight = [], [], set()
         overlap = False
 
@@ -127,6 +132,8 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
                         # Leave actual delivery to the delivery integration; the checked inspect node is retained.
                         return 69
                     final = node_finalize.draft_final(prelim)
+                    if handwritten:
+                        final['ccs'] = [dict(cc=CC, outputs=['result'], checker=dict(tools=[]))]
                     result = scheduler.finalize(host, task_id, node_id, final, 'Bind task evidence', turn=turn)
                 else:
                     current, _ = scheduler.effective_contract(host, task_id, node, scheduler._contracts(host, host.get_task(task_id)))
@@ -140,7 +147,10 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
         async def facade(request):
             query = json.loads(request.params['query'])
             nonlocal overlap
-            node = query['node']
+            node = query.get('node')
+            if node is None:
+                yield {'event': 'chat.final'}
+                return
             actor_node = node['node_id']
             if actor_node == key:
                 actor_queries.append(node)
@@ -163,7 +173,8 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
 
         controller = Controller(store=store, facade=facade, scheduler=runner, grants=['process.exec'])
         status = asyncio.run(controller.run(task))
-        assert status['outcome'] == 'paused', status
+        if not handwritten:
+            assert status['outcome'] == 'paused', status
         assert all(graph_node(store, task, node)['state'] == 'done' for node in keys), status
         assert overlap is (cap == 2)
         assert [mode for node, mode, _ in calls if node == key] == ['finalize', 'revise']
@@ -175,6 +186,12 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
         assert actor_queries[3]['final_contract'] != actor_queries[2]['final_contract']
         assert [role for role, _ in reviewer.calls] == ['checker', 'checker', 'checker', 'node_verifier', 'checker', 'node_verifier']
         assert len({session for _, session in reviewer.calls}) == len(reviewer.calls)
+        if handwritten:
+            final = final_binding.require_final(store, task, key, purpose='verify closed node')
+            assert final['node_id'] == key
+            assert final['final']['node_id'] == scheduler.contract_node_id(key)
+            assert final['reopen'] is not None
+            return
         record = run_record(store, task)
         row = next(n for n in record['nodes'] if n['node_id'] == key)
         assert record['schema'] == 'factory.run-record/2'
@@ -321,11 +338,13 @@ def test_actor_review_model_matches_host_configuration(tmp_path, monkeypatch):
 
     monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'model-configured-for-task')
     monkeypatch.setenv('FACTORY_REVIEW_TIMEOUT', '72')
+    monkeypatch.setenv('FACTORY_VERIFY_TIMEOUT', '44')
     monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-review-key')
     config = configure_agent(dict(task_id='review', allowed_effects=['process.exec']), ['process.exec'], tmp_path, 'node')
     env = tomllib.loads(config.read_text())['mcp_servers']['cc']['env']
     assert env['FACTORY_REVIEW_MODEL'] == 'model-configured-for-task'
     assert env['FACTORY_REVIEW_TIMEOUT'] == '72'
+    assert env['FACTORY_VERIFY_TIMEOUT'] == '44'
     assert 'FACTORY_REVIEW_API_KEY' not in config.read_text()
 
 
@@ -353,3 +372,10 @@ def test_as_written_declaration_still_gets_a_stricter_scheduler_final(tmp_path):
         binding = scheduler.bind_dispatch(store, task_id, graph_node(store, task_id, key))
         assert binding['final_digest'] == result['digest']
         assert final_binding.current_final(store, task_id, key)['final'] == final
+        assert binding['contract_sha256'] == task['constraints']['contract_sha256']
+
+        # A byte change outside the node declaration also invalidates the operative task pin.
+        contract_path = Path(task['contract_id'])
+        contract_path.write_bytes(contract_path.read_bytes() + b'\n')
+        with pytest.raises(ValueError, match='pinned task contract changed'):
+            final_binding.require_binding_current(store, task_id, key, binding)

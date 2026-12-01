@@ -262,8 +262,8 @@ def test_staged_muse_contract_pins_and_plans(revision):
     demo = Path(__file__).resolve().parents[2] / 'jiuwenswarm/factory/demo'
     task_id = f'muse-2bit-demo-{revision}'
     task = json.loads((demo / 'tasks' / f'{task_id}.json').read_bytes())
-    path = demo / 'contracts' / f'{task_id}-nodes2.json'
-    assert task['constraints']['contract_revision'] == path.stem
+    pin = task['constraints']['contract_revision']
+    path = demo / 'contracts' / f'{pin}.json'
     assert task['constraints']['contract_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
     document = node_contract.from_contract(contract.load(path))
     plan = json.loads((demo / 'tasks' / task['plan']).read_bytes())

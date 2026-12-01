@@ -899,7 +899,7 @@ def assess(receipt, stage):
             raise ExecutionError(f'Verifier row {row.get("name", "?")} returned status {row.get("status")!r}: '
                                  f'{row.get("detail", "")}')
     if receipt.get('reason') in {'MISSING_IMPLEMENTATION', 'ENVIRONMENT_UNBOUND', 'ENVIRONMENT_CHANGED',
-                                  'MISSING_DELEGATE'}:
+                                 'MISSING_DELEGATE', 'TIMEOUT', 'DEADLINE'}:
         details = ', '.join(d['message'] for d in receipt.get('diagnostics', []) if d.get('message'))
         raise ExecutionError(f'CCv2 verifier runtime unavailable ({receipt["reason"]}): {details}')
     if receipt.get('state') != 'succeeded':
@@ -1129,6 +1129,12 @@ def _role_prompt(role, packet):
                    'Judge every submitted output together against the node contract. Report issues with concrete '
                    'evidence to the scheduler. Historical findings apply to the candidate named in their receipt. '
                    'Trace receipts identify calls and jobs and do not establish the contents of their payloads. '
+                   'This session supplies the required blocking node verdict for this exact candidate map. '
+                   'Your verdict will be recorded after you respond, and the host will require a current pass '
+                   'from this review before closure. A criterion requiring that blocking review is a lifecycle '
+                   'requirement fulfilled by issuing your verdict here; no prior receipt for your own verdict '
+                   'or subsequent closure is required in the candidate evidence. Evaluate every substantive '
+                   'criterion and the supplied capsule sign-offs independently. '
                    'If evidence required by the criteria is missing, do not pass. '
                    'Use null for an issue that applies to the node as a whole.')
     return f'{instruction}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
@@ -1764,7 +1770,7 @@ class NodeChecks:
             required = allowed = set(parts[selector]['outputs'])
             _, staged = _staged_document(task)
             if staged and staged['factory_stage'] in {
-                    f'{node["node_contract"]}.{name}' for name in required}:
+                    f'{context["final"]["node_id"]}.{name}' for name in required}:
                 allowed = allowed | {name for name, out in outputs.items() if out['kind'] == 'image'
                                      and out.get('required', True)}
             tool_outputs = set()
@@ -2703,7 +2709,8 @@ class NodeChecks:
                     check['missing_tool'] = row['missing_tool']
                 checks.append(check)
         result = dict(cc=verifier['cc'], capability=verifier['capability'], release=verifier['release'],
-                      call=receipt.get('call'), state=receipt.get('state'), checks=checks)
+                      call=receipt.get('call'), state=receipt.get('state'), call_reason=receipt.get('reason'),
+                      checks=checks)
         if 'capped_attempt_id' in receipt:
             result['capped_attempt_id'] = receipt['capped_attempt_id']
         try:

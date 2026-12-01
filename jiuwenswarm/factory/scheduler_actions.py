@@ -142,14 +142,14 @@ def latest_failure(host, task_id, node):
 
     if not node.get('final_contract'):
         return None
+    task = host.get_task(task_id)
+    final, _ = effective_contract(host, task_id, node, _contracts(host, task), task)
     requests = requests_for(host, task_id, node, 'node')
     if requests:
         verdict, _ = decisive(host, task_id, node, 'node')
         if (verdict and verdict['outcome'] == 'fail'
                 and verdict['generation'] == attempt_generation(host, task_id, node)):
             return verdict
-    task = host.get_task(task_id)
-    final, _ = effective_contract(host, task_id, node, _contracts(host, task), task)
     repair = fix_progress(host, task_id, node, final)
     if repair['findings'] and repair['used'] >= repair['limit']:
         # A pending new sign-off must be allowed to report before the budget decides.
@@ -547,8 +547,11 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
             before = dict(previous['final'], stage='preliminary')
             if 'bounds' in prelim:
                 before['bounds'] = prelim['bounds']
-            found = _compare(before, final, set(known))
-            if found:
+            try:
+                found = _compare(before, final, set(known))
+            except Exception as exc:  # match the host-error handling of the preliminary comparison
+                found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
+            else:
                 outcome = 'refused'
         if not found and (final_digest == node['final_contract'] or _repeated(host, task_id, earlier, identity)):
             found = ['the revised final repeats a final that already ran for this node contract; something must change '

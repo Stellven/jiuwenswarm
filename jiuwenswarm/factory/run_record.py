@@ -187,8 +187,25 @@ def _decision(store, task_id, obs, bindings):
         raise ValueError(f'Decision {obs["obs_id"]} has no matching dispatch binding')
     record.update(verdict=values['outcome'], session=values.get('session_id'),
                   candidates=values['candidates'], reply=values.get('agent_reply'))
-    record['measurements'] = [_check(store, task_id, store._get('observations', task_id, row['obs_id']))
-                              for row in values.get('measurements', [])]
+    measurements = []
+    for entry in values.get('measurements', []):
+        measurement_id = entry['obs_id']
+        measurement = store._get('observations', task_id, measurement_id)
+        measured = measurement['values']
+        # Older receipts may omit the binding. A format-5 measurement always carries it.
+        measured_binding = (measured.get('binding') if measured.get('format') == node_check.FORMAT
+                            else measured.get('binding', values['binding']))
+        if (measurement['kind'] != node_check.KIND or 'subjects' in measured
+                or measured['node_id'] != values['node_id'] or measured['output'] not in values['candidates']
+                or measured_binding != values['binding']):
+            raise ValueError(f'Decision {obs["obs_id"]} cites an unrelated measurement {measurement_id}')
+        check = _check(store, task_id, measurement)
+        if verifier := check['verifier']:
+            pin = binding['releases'].get(verifier['cc'])
+            if pin is None or verifier['release'] != pin['release']:
+                raise ValueError(f'Measurement {measurement_id} differs from its pinned verifier release')
+        measurements.append(check)
+    record['measurements'] = measurements
     if output == 'node':
         record.update(issues=values.get('issues', []), signoffs=values['signoffs'])
     else:

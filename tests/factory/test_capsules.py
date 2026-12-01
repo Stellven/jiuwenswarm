@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from xml.etree import ElementTree
@@ -11,7 +12,7 @@ import jsonschema
 import pytest
 import yaml
 
-from jiuwenswarm.ccv2.ccv2 import Host, load
+from jiuwenswarm.ccv2.ccv2 import CCError, Host, load
 from jiuwenswarm.ccv2.agent_mcp import Catalog
 from jiuwenswarm.factory.store import Store
 
@@ -51,7 +52,10 @@ def run_capsule_suite(folder, tmp_path):
 @pytest.mark.parametrize('name', SELF_TESTED)
 def test_capsule_self_tests_pass(name, tmp_path, capsys):
     """Each capsule's own helper/verifier tests run from the capsule directory and pass."""
-    skips = run_capsule_suite(CCS / name, tmp_path)
+    # Some self-tests create temporary Git fixtures beside their test files.
+    folder = tmp_path / name
+    shutil.copytree(CCS / name, folder, ignore=shutil.ignore_patterns('__pycache__', '.pytest_cache'))
+    skips = run_capsule_suite(folder, tmp_path)
     if skips:
         with capsys.disabled():
             print(f'\n{name}\n{skips}', flush=True)
@@ -237,11 +241,37 @@ def test_catalog_factory_capsules(tmp_path):
     assert set(by_id['factory.evidence']['capabilities']) == {
         'query', 'read', 'publish', 'plan_get', 'plan_next', 'plan_patch', 'check',
     }
+    for cc in ('factory.lab_client', 'factory.lab_manager', 'factory.evidence'):
+        capabilities = by_id[cc]['capabilities']
+        assert capabilities['check']['audience'] == 'checker'
+        assert all(cap['audience'] in ('actor', 'both') for name, cap in capabilities.items() if name != 'check')
+    component = by_id['factory.components.expert_fill']
+    assert component['material_kinds']['component'] == 'component'
+    assert component['material_audiences']['component'] == 'both'
     from jiuwenswarm.factory.job_packages import ROUTES
     assert set(by_id['engine.strata_prefill_workbench']['capabilities']) == set(ROUTES['engine.strata_prefill_workbench'])
     assert set(by_id['factory.cc_qualification']['capabilities']) == {'inspect_package','verify_unit','assess_admission'}
     assert set(by_id['factory.inference_lab']['capabilities']) == set(ROUTES['factory.inference_lab'])
     assert set(by_id['factory.integration_skill']['capabilities']) == set(ROUTES['factory.integration_skill'])
+
+
+def test_actor_catalog_preserves_visible_roles_and_refuses_checker_entries(store, tmp_path):
+    from jiuwenswarm.factory.node_worker import actor_catalog
+
+    catalog = actor_catalog([CCS], store.home / 'ccstore', ['process.exec'], tmp_path, store.home, 't')
+    by_id = {row['cc']: row for row in catalog.scan()}
+    row = by_id['engine.expert_cache_lab']
+    assert row['material_kinds']['component'] == 'component'
+    assert row['material_kinds']['integration'] == 'skill'
+    assert row['material_audiences']['component'] == 'both'
+    assert row['capabilities']['replay']['audience'] == 'actor'
+    assert 'checker' not in row['materials']
+    assert 'checker' not in row['material_audiences']
+    assert 'check' not in row['capabilities']
+    with pytest.raises(CCError, match='checker'):
+        catalog.material(row['cc'], 'checker')
+    with pytest.raises(CCError, match='check'):
+        catalog.host.call(row['release'], 'check', {})
 
 
 def test_lab_unknown_attempt_is_not_found(setup, tmp_path):

@@ -379,13 +379,15 @@ def admitted(store, task_id, capability, inputs):
             if graph_node.get('node_contract') and contract_node_named(contracts, graph_node['node_contract']) is None:
                 raise ValueError(f'Node {node_id}: node contract {graph_node["node_contract"]} is not in the task '
                                  'contract; revise the graph before work starts')
+        if contracts is not None and capability == 'lab_manager.compose' and graph_node['kind'] != 'deliver':
+            raise ValueError(f'Node {node_id} is not the contracted deliver node; only it hands the engine to the lab manager')
+        dispatch_precondition(store, task_id, node_id)
         contract_node, needs_final = effective_contract(host, task_id, graph_node, contracts, task)
         if needs_final:
             raise ValueError(f'Node {node_id} has a preliminary node contract; the scheduler finalizes it before work starts')
         if contracts is not None and capability == 'lab_manager.compose' and (
-                not contract_node or contract_node['kind'] != 'deliver' or graph_node.get('kind') != 'deliver'):
+                not contract_node or contract_node['kind'] != 'deliver'):
             raise ValueError(f'Node {node_id} is not the contracted deliver node; only it hands the engine to the lab manager')
-        dispatch_precondition(store, task_id, node_id)
         if recipes is not None and capability == 'capped_runner.start' and \
                 node_id in (constraints.get('halt_policy') or {}).get('step_nodes', []):
             reopened = graph_node.get('checks_after')
@@ -1179,7 +1181,7 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
             earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == (node.get('node_contract') or node_id)]
             if _repeated(host, task_id, earlier, identity) and not node.get('checks_after'):
                 found = ['an identical final contract (same contract, inputs and capsule releases) already ran for '
-                         f'{node["node_contract"]} without completing; something must change']
+                         f'{node.get("node_contract") or node_id} without completing; something must change']
         now = time.time()
         if found:
             _refuse(host, task_id, node, dict(by=by, problems=found, outcome=outcome, proposal_digest=final_digest,

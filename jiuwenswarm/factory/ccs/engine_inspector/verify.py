@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from jiuwenswarm.factory.inspector import Inspector
+from jiuwenswarm.factory.inspector import InspectionError, Inspector
 from jiuwenswarm.factory.store import FactoryError, Store
 
 
@@ -25,6 +25,9 @@ if __name__ == '__main__':
     try:
         row.update(status='pass', detail=verify(json.load(sys.stdin)['inputs']))
     except (KeyError, OSError, ValueError, FactoryError) as exc:
+        if isinstance(exc, InspectionError) and exc.code == 'TIMEOUT':
+            print(json.dumps(dict(outcome='error', error=dict(code=exc.code, message=str(exc)))))
+            sys.exit(0)
         row.update(status='fail', detail=str(exc))
         if isinstance(exc, FileNotFoundError) and exc.filename == 'git':
             row['missing_tool'] = 'git'
