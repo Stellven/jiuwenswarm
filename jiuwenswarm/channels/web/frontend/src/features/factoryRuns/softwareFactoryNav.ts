@@ -43,7 +43,7 @@ export function plannerHref(plan?: string, tab?: PlannerTab): string {
 export function readFactoryEntry(hash: string): FactoryEntry | undefined {
   if (!hash || !hash.startsWith('#')) return undefined;
 
-  const studioMatch = /^#\/?(?:software-)?factory(?:\/(intent|planner|scheduler)(?:\/([^/?#]+))?)?(?:\?([^#]*))?$/.exec(hash);
+  const studioMatch = /^#\/?(?:software-)?factory(?:\/(intent|planner|scheduler)(?:\/([^/?#]+))?)?\/?(?:\?([^#]*))?$/.exec(hash);
   if (studioMatch) {
     try {
       const stage: FactoryStage = (studioMatch[1] as FactoryStage | undefined) ?? 'intent';
@@ -51,7 +51,8 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
       if (id && !SAFE_ID.test(id)) return undefined;
       const query = new URLSearchParams(studioMatch[3]);
       const rawTab = query.get('tab');
-      const tab: PlannerTab | undefined = rawTab === 'live' || rawTab === 'ablation' ? rawTab : undefined;
+      const tab: PlannerTab | undefined =
+        stage === 'planner' && (rawTab === 'live' || rawTab === 'ablation') ? rawTab : undefined;
       const fromIntent = query.get('intent') ?? undefined;
       const fromPlan = query.get('plan') ?? undefined;
       if (fromIntent && !SAFE_ID.test(fromIntent)) return undefined;
@@ -71,17 +72,21 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
     }
   }
 
-  const legacyPlannerMatch = /^#\/?(?:planner|factory-planner)(?:\/([^/?#]+))?(?:\?([^#]*))?$/.exec(hash);
+  const legacyPlannerMatch = /^#\/?(?:planner|factory-planner)(?:\/([^/?#]+))?\/?(?:\?([^#]*))?$/.exec(hash);
   if (legacyPlannerMatch) {
     try {
       const id = legacyPlannerMatch[1] ? decodeURIComponent(legacyPlannerMatch[1]) : undefined;
       if (id && !SAFE_ID.test(id)) return undefined;
-      const rawTab = new URLSearchParams(legacyPlannerMatch[2]).get('tab');
+      const query = new URLSearchParams(legacyPlannerMatch[2]);
+      const rawTab = query.get('tab');
       const tab: PlannerTab | undefined = rawTab === 'live' || rawTab === 'ablation' ? rawTab : undefined;
+      const fromIntent = query.get('intent') ?? undefined;
+      if (fromIntent && !SAFE_ID.test(fromIntent)) return undefined;
       return {
         view: 'softwareFactory',
         stage: 'planner',
         ...(id ? { planId: id } : {}),
+        ...(fromIntent ? { intentId: fromIntent } : {}),
         ...(tab ? { tab } : {}),
       };
     } catch {

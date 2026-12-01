@@ -5174,6 +5174,8 @@
       "static": "静态检查未通过",
       "tla": "TLC 找到反例",
       "init": "init 关口拒绝",
+      "missing_capabilities": "缺少能力胶囊",
+      "unrealizable": "需求不可实现",
       "passed": "已证明",
       "error": "模型调用失败",
       "pending": "进行中"
@@ -5283,7 +5285,7 @@
       "planner": {
         "num": "02",
         "title": "形式化规划器",
-        "subtitle": "70 胶囊能力选择 + M1/M2 静态 + 双遍 TLC → graph.json"
+        "subtitle": "{{catalogLabel}} 能力选择 + M1/M2 静态 + 双遍 TLC → graph.json"
       },
       "scheduler": {
         "num": "03",
@@ -5318,16 +5320,16 @@
     },
     "scheduler": {
       "title": "分阶段运行时调度器",
-      "description": "零下游 JVM 接收经 TLC 证明的 graph.json，结合 70 个实时能力胶囊完成节点终态绑定并驱动执行。",
+      "description": "接收经 TLC 证明的四文件交付包，结合实时 {{catalogLabel}} 能力胶囊库完成节点终态绑定并驱动执行。",
       "incomingTitle": "从已验证 TaskGraph 初始化调度",
       "selectPlan": "已通过验证的规划记录",
-      "noVerifiedPlans": "暂无已完成的规划记录 —— 请先在第二阶段生成或上传已验证的 graph.json。",
+      "noVerifiedPlans": "暂无已完成的规划记录 —— 请先在第二阶段生成或粘贴已验证的四文件交付包。",
       "initBtn": "初始化调度运行",
       "initializing": "正在初始化…",
-      "uploadGraph": "或粘贴 / 上传已验证的 graph.json",
-      "initCustomBtn": "导入自定义 graph.json",
+      "uploadGraph": "或粘贴四文件交付包 ({graph, contract, plan, task})",
+      "initCustomBtn": "导入四文件交付包",
       "history": "已调度工厂运行",
-      "empty": "暂无调度运行。请从第二阶段发送已验证的 graph.json 初始化。",
+      "empty": "暂无调度运行。请从第二阶段发送已验证的交付包初始化。",
       "provenance": "形式化溯源链",
       "finalizeNext": "终态收敛下一个就绪节点",
       "finalizing": "正在收敛…",

@@ -160,11 +160,36 @@ export function AblationTab() {
 
   useEffect(() => {
     if (!data?.running) return;
-    const timer = window.setTimeout(() => {
-      void loadAblation();
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const res = await plannerApi.ablation();
+        if (stopped) return;
+        setData(res);
+        setError('');
+        if (res.running) {
+          timer = window.setTimeout(() => {
+            void poll();
+          }, 2000);
+        }
+      } catch (err) {
+        if (!stopped) {
+          setError(String(err instanceof Error ? err.message : err));
+          timer = window.setTimeout(() => {
+            void poll();
+          }, 3000);
+        }
+      }
+    };
+    timer = window.setTimeout(() => {
+      void poll();
     }, 2000);
-    return () => window.clearTimeout(timer);
-  }, [data?.running, loadAblation]);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [data?.running]);
 
   const triggerRerun = async () => {
     setTriggering(true);
@@ -210,7 +235,7 @@ export function AblationTab() {
             <RefreshCw size={14} aria-hidden />
             {t('factoryRuns.refresh')}
           </button>
-          {data?.available && (
+          {(data?.report_available ?? data?.available) && (
             <a
               className="planner-btn"
               href={plannerApi.ablationReportUrl()}
@@ -261,10 +286,10 @@ export function AblationTab() {
                   })}
                 </span>
                 <span className="planner-badge">
-                  tla2tools SHA: {results.environment.tla2tools_sha256.slice(0, 10)}
+                  tla2tools SHA: {(results.environment?.tla2tools_sha256 ?? '—').slice(0, 10)}
                 </span>
                 <span className="planner-badge">
-                  git: {results.environment.git_commit.slice(0, 8)}
+                  git: {(results.environment?.git_commit ?? '—').slice(0, 8)}
                 </span>
               </>
             )}
@@ -286,7 +311,8 @@ export function AblationTab() {
           <section className="factory-planner-tiles" style={{ marginBottom: 0 }}>
             <div className="factory-planner-tile">
               <strong>
-                {pct(summary?.m1_escape_rate ?? summary?.static_escape_rate)} / {pct(summary?.static_escape_rate)} → 0%
+                {pct(summary?.m1_escape_rate ?? summary?.static_escape_rate)} / {pct(summary?.static_escape_rate)} →{' '}
+                {typeof summary?.tla_catch_rate === 'number' ? pct(Math.max(0, 1 - summary.tla_catch_rate)) : '—'}
               </strong>
               <span>{t('factoryPlanner.ablationTab.kpiEscape')}</span>
             </div>
@@ -535,17 +561,23 @@ export function AblationTab() {
                                   <strong>TLC Counterexample State Trace ({c.tla_pipeline.counterexample_trace.length} steps)</strong>
                                   <div className="planner-trace-grid">
                                     {c.tla_pipeline.counterexample_trace.map((step, idx, arr) => {
-                                      const activeNodes = Object.entries(step.st).filter(([, s]) => s === 'active').map(([k]) => k);
-                                      const doneNodes = Object.entries(step.st).filter(([, s]) => s === 'done').map(([k]) => k);
+                                      const stMap = step.st && typeof step.st === 'object' ? step.st : null;
+                                      const entries = stMap ? Object.entries(stMap) : [];
+                                      const activeNodes = entries.filter(([, s]) => s === 'active').map(([k]) => k);
+                                      const doneNodes = entries.filter(([, s]) => s === 'done').map(([k]) => k);
                                       return (
                                         <div
-                                          key={step.state}
+                                          key={`${step.state}-${idx}`}
                                           className={`planner-trace-card${idx === arr.length - 1 ? ' is-last' : ''}`}
                                         >
-                                          <div><strong>State {step.state}</strong></div>
+                                          <div><strong>{step.state < 0 ? 'Loop' : `State ${step.state}`}</strong></div>
                                           <div className="factory-muted">{step.action}</div>
-                                          <div>active: {activeNodes.join(', ') || '—'}</div>
-                                          <div>done: {doneNodes.length}/{Object.keys(step.st).length}</div>
+                                          {stMap && (
+                                            <>
+                                              <div>active: {activeNodes.join(', ') || '—'}</div>
+                                              <div>done: {doneNodes.length}/{entries.length}</div>
+                                            </>
+                                          )}
                                         </div>
                                       );
                                     })}
@@ -571,9 +603,11 @@ export function AblationTab() {
                 <div key={rc.case_id} className="planner-qa-item">
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
                     <code>{rc.case_id}</code>
-                    <span className="planner-badge is-good">
-                      <ShieldCheck size={12} aria-hidden />
-                      Repaired in {rc.tla_rounds_taken} rounds ({rc.tla_total_latency_s}s)
+                    <span className={`planner-badge ${rc.tla_final_state === 'succeeded' ? 'is-good' : 'is-bad'}`}>
+                      {rc.tla_final_state === 'succeeded' ? <ShieldCheck size={12} aria-hidden /> : <ShieldAlert size={12} aria-hidden />}
+                      {rc.tla_final_state === 'succeeded'
+                        ? `Repaired in ${rc.tla_rounds_taken} rounds (${rc.tla_total_latency_s}s)`
+                        : `Unrepaired (${rc.tla_final_state}, ${rc.tla_rounds_taken} rounds)`}
                     </span>
                   </div>
                   <h4>{rc.title}</h4>
@@ -627,7 +661,7 @@ export function AblationTab() {
               <div className="planner-qa-item">
                 <h4>Live LLM vs Deterministic Synthesize Loops</h4>
                 <p>
-                  Live external LLM runs status: <strong>{results.live_trials.status}</strong>. All Class C self-repair loops exercise the exact <code>ai_planner.synthesize()</code> pipeline with scripted Round 1 faulty IR, real TLC counterexample feedback, and Round 2 repaired IR convergence.
+                  Live external LLM runs status: <strong>{results.live_trials?.status ?? 'unavailable'}</strong>. All Class C self-repair loops exercise the exact <code>ai_planner.synthesize()</code> pipeline with scripted Round 1 faulty IR, real TLC counterexample feedback, and Round 2 repaired IR convergence.
                 </p>
               </div>
             </div>
