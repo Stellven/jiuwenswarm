@@ -5324,7 +5324,7 @@
       "noVerifiedPlans": "暂无已完成的规划记录 —— 请先在第二阶段生成或上传已验证的 graph.json。",
       "initBtn": "初始化调度运行",
       "initializing": "正在初始化…",
-      "uploadGraph": "或粘贴 / 上传已验证的 graph.json",
+      "uploadGraph": "或粘贴规划运行结果（graph、contract、plan、task）",
       "initCustomBtn": "导入自定义 graph.json",
       "history": "已调度工厂运行",
       "empty": "暂无调度运行。请从第二阶段发送已验证的 graph.json 初始化。",

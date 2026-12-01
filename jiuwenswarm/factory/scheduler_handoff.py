@@ -8,9 +8,9 @@ Who owns what:
   problem named. It never writes contract content the planner did not write: no placeholder model, metric,
   target or engine revision.
 * The **scheduler** (``scheduler.py``, ``scheduler_agent.py``) turns each preliminary node contract into its final
-  one right before the node runs, and may only make it stricter. Every planned node contract is preliminary by
-  definition, so a node the planner left without a stage is declared preliminary here and given the one slot the
-  scheduler always fills (``work.bound_ccs``); the declaration is recorded in the hand-off metadata.
+  one right before the node runs, and may only make it stricter. The planner writes every node contract
+  preliminary, with its eligible capsules, the bind slot (``work.bound_ccs``) and a judge for every output with
+  criteria; a contract that is not preliminary is refused here, never patched.
 * ``finalize_node`` runs one scheduler agent turn for a node (Codex; ``runner`` is injectable for tests), admits an
   operator-authored final (recorded ``by='operator'``), or previews a proposal without admitting it. All three go
   through the same never-weaker admission.
@@ -25,12 +25,23 @@ import re
 import time
 from typing import Any
 
-from . import contract_v2, node_contract, node_finalize, plan_catalog, scheduler, targets
+from . import contract_v2, node_contract, node_finalize, scheduler, targets
 from .controller import Controller
 
 SAFE_TASK_ID = re.compile(r'^[A-Za-z0-9_-]+$')
 HANDOFF = 'factory.scheduler-handoff/2'
 DELIVERABLE = ('graph.json', 'contract.json', 'plan.json', 'task.json')
+COMMIT = re.compile(r'[0-9a-f]{7,40}')  # a commit hash (short ones are git prefixes); never a moving ref like HEAD
+
+
+class SchedulerUnavailable(RuntimeError):
+    """The scheduler agent cannot run on this machine (no Codex binary or sign-in); every reason is in ``problems``."""
+
+    def __init__(self, problems):
+        self.problems = list(problems)
+        super().__init__('The scheduler agent is not available: ' + '; '.join(self.problems))
+
+
 TASK_KEYS = ('objective', 'constraints', 'allowed_effects', 'target', 'budget', 'initial_run_config', 'component_cc',
              'source', 'resources', 'operator_labels')
 
@@ -81,32 +92,68 @@ def _read(path: Path) -> dict[str, Any]:
     return value
 
 
-def _declare_preliminary(contract_doc: dict[str, Any], catalog_ids: set[str]) -> tuple[dict[str, Any], list[str]]:
-    """Mark the planner's node contracts preliminary (the scheduler finalizes every planned node) and give each the
-    bind slot. Nothing else changes: criteria, verifiers, reviews, ceilings and capsules stay as the planner wrote
-    them; a missing judge or capsule is the scheduler's to add (stricter) or the planner's to fix."""
-    document = copy.deepcopy(contract_doc)
-    nodes = ((document.get('extensions') or {}).get(node_contract.EXTENSION) or {}).get('nodes') or []
-    declared = []
-    for node in nodes:
-        if node.get('stage') in (None, node_finalize.PRELIMINARY):
-            if node.get('stage') is None:
-                node['stage'] = node_finalize.PRELIMINARY
-                declared.append(node['node_id'])
-            work = node.setdefault('work', {})
-            if not work.get('eligible_ccs'):
-                work['eligible_ccs'] = [c for c in work.get('helpful_ccs') or [] if c in catalog_ids]
-            slots = node.setdefault('slots', [])
-            if not any(slot.get('at') == 'work.bound_ccs' for slot in slots):
-                slots.append({'id': 'bind', 'at': 'work.bound_ccs', 'kind': 'ccs',
-                              'from': 'work.eligible_ccs, the capsule catalog and what failed before for this node.'})
-            node.setdefault('briefing', dict(summary=str(node.get('objective') or node['node_id'])[:300]))
-    return document, declared
+def _stage_problems(nc_doc: dict[str, Any] | None) -> list[str]:
+    """Every planned node contract is preliminary, as the planner writes it (plan_compile): the scheduler writes each
+    final. A planner node in any other stage would skip the scheduler, so it is refused."""
+    return [f'{n.get("node_id", "?")}: the planner wrote stage {n.get("stage")!r}; a planned node contract is '
+            f'{node_finalize.PRELIMINARY!r} (the scheduler writes the final)'
+            for n in (nc_doc or {}).get('nodes', []) if n.get('stage') != node_finalize.PRELIMINARY]
 
 
 def deliverable_problems(plan_dir: Path) -> list[str]:
     missing = [name for name in DELIVERABLE if not (plan_dir / name).is_file()]
     return [f'the planning run has no {name}' for name in missing]
+
+
+def parallel_problems(task_doc: dict[str, Any], model: dict[str, Any]) -> list[str]:
+    """task.json's parallel bounds (written by the planner from its proof) must be the proof's: the same exclusive
+    resources and max_parallel, and no more nodes at once than were proven."""
+    parallel = (task_doc.get('constraints') or {}).get('parallel') or {}
+    found = []
+    if 'exclusive' in parallel and parallel['exclusive'] != model.get('exclusive'):
+        found.append('task.json constraints.parallel.exclusive differs from the proven execution model')
+    if 'max_parallel' in parallel and parallel['max_parallel'] != model.get('max_parallel'):
+        found.append('task.json constraints.parallel.max_parallel differs from the proven execution model')
+    proven = model.get('max_parallel')
+    if isinstance(parallel.get('max_nodes'), int) and isinstance(proven, int) and parallel['max_nodes'] > proven:
+        found.append(f'task.json runs {parallel["max_nodes"]} nodes at once; the proof covers at most {proven}')
+    return found
+
+
+def reprove(nc_doc: dict[str, Any], model: dict[str, Any], directory: Path) -> list[str]:
+    """Model-check the node contracts again with TLC (the planner's check) and compare the execution model with
+    the one the deliverable claims. A deliverable that was not stored by the planner is trusted only this way."""
+    from . import tla_check
+    try:
+        result = tla_check.check(nc_doc, directory, max_parallel=model.get('max_parallel'),
+                                 attempts=model.get('default_attempts'))
+    except tla_check.TlaUnavailable as exc:
+        return [f'the pasted planning run cannot be proven here ({exc}); start from a stored planning run']
+    found = [f'TLC: {p}' for p in result.get('problems') or []]
+    if not result.get('passed'):
+        found.append('TLC did not prove the pasted node contracts')
+    proven = result.get('execution_model') or {}
+    if proven.get('exclusive') != model.get('exclusive'):
+        found.append('graph.json execution_model.exclusive is not what TLC derives from the contract')
+    return found
+
+
+def write_deliverable(bundle: dict[str, Any], directory: Path) -> Path:
+    """Write a deliverable sent as one JSON object (``{graph, contract, plan, task}``) as a planning run directory;
+    returns its graph.json path. A bare graph, or a bundle with parts missing, is refused naming what is missing."""
+    parts = {name: bundle.get(name.removesuffix('.json')) for name in DELIVERABLE}
+    if not isinstance(parts['graph.json'], dict):
+        validate_verified_graph(bundle)  # a bare graph: an unverified one is refused for that first
+        missing = [name for name in DELIVERABLE if name != 'graph.json']
+    else:
+        missing = [name for name, doc in parts.items() if not isinstance(doc, dict)]
+    if missing:
+        raise ValueError('Incomplete planner deliverable: send {"graph", "contract", "plan", "task"} (the planning '
+                         "run's four files) or start from the planning run; missing " + ', '.join(missing))
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, doc in parts.items():
+        (directory / name).write_text(json.dumps(doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    return directory / 'graph.json'
 
 
 def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | Path, *, mode: str = 'rehearse',
@@ -116,10 +163,14 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     ``factory_home``. ``mode`` is ``rehearse`` (finalize ahead of dependencies to preview the graph) or ``live``."""
     if mode not in {'rehearse', 'live'}:
         raise ValueError(f"Unsupported scheduler mode {mode!r}; expected 'rehearse' or 'live'")
-    if not isinstance(graph_json_path, (str, Path)):
-        validate_verified_graph(graph_json_path)  # an unverified graph is refused for that first
-        raise ValueError('Hand over a planning run (its graph.json path): the contract, plan and task travel with the '
-                         'graph; a bare graph is not enough to run')
+    uploaded = isinstance(graph_json_path, dict)
+    if uploaded:
+        if mode != 'rehearse':
+            raise ValueError('A pasted planning run starts a rehearsal only; a live run starts from a planning run '
+                             'the planner stored')
+        graph_json_path = write_deliverable(graph_json_path, Path(factory_home).expanduser().resolve() / 'planner_upload')
+    elif not isinstance(graph_json_path, (str, Path)):
+        raise ValueError('Hand over a planning run: its graph.json path or its four files as one JSON object')
     gpath = Path(graph_json_path).expanduser().resolve()
     plan_dir = gpath.parent
     problems = deliverable_problems(plan_dir)
@@ -129,12 +180,12 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     provenance = validate_verified_graph(graph)
     contract_doc, plan_doc, task_doc = (_read(plan_dir / name) for name in ('contract.json', 'plan.json', 'task.json'))
 
-    catalog_ids = set(plan_catalog.load()['capsules'])
     clean_tid = sanitize_task_id(task_id or task_doc.get('task_id') or graph.get('task_id') or source_plan_id)
-    contract_doc, declared = _declare_preliminary(dict(contract_doc, contract_id=clean_tid), catalog_ids)
+    contract_doc = dict(contract_doc, contract_id=clean_tid)
     contract_v2.validate(contract_doc)
     nc_doc = node_contract.from_contract(contract_doc)
     found = list(node_contract.problems(nc_doc, contract_doc) if nc_doc else ['contract.json carries no node contracts'])
+    found += _stage_problems(nc_doc)
     for node in (nc_doc or {}).get('nodes', []):
         found += node_finalize.preliminary_problems(node)
     target = task_doc.get('target')
@@ -143,9 +194,12 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     source = task_doc.get('source') or {}
     if not source.get('subpath') or not source.get('pre_integration_commit'):
         found.append('task.json names no source (subpath and pre_integration_commit)')
-    elif mode == 'live' and not re.fullmatch(r'[0-9a-f]{40}', str(source['pre_integration_commit'])):
-        found.append(f'task.json source revision {source["pre_integration_commit"]!r} is not a pinned commit; a live '
-                     'run needs the full commit the planner was given')
+    elif mode == 'live' and not COMMIT.fullmatch(str(source['pre_integration_commit'])):
+        found.append(f'task.json source revision {source["pre_integration_commit"]!r} is not a commit; a live run '
+                     'needs the commit the planner was given, not a moving ref')
+    found += parallel_problems(task_doc, provenance.get('execution_model') or {})
+    if not found and uploaded:  # its verification block is only a claim: prove the contract again here
+        found += reprove(nc_doc, provenance.get('execution_model') or {}, plan_dir / 'tlc')
     if found:
         raise ValueError('The planner deliverable cannot start a factory task: ' + '; '.join(found[:20]))
 
@@ -178,12 +232,23 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         ctrl.store.close()
     run_id = compute_run_id(home, seeded)
     meta = dict(schema=HANDOFF, created_at=time.time(), mode=mode, task_id=seeded, run_id=run_id,
-                source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
-                declared_preliminary=declared)
+                source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance)
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return dict(run_id=run_id, task_id=seeded, factory_home=str(home), mode=mode, source_plan_id=plan_id,
-                source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance,
-                declared_preliminary=declared)
+                source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance)
+
+
+def preview_draft(brief: dict[str, Any]) -> dict[str, Any]:
+    """What Preview checks when no final is given: the draft final with its bind slot filled from the node's eligible
+    capsules that the catalog holds (the one slot every node has). Everything else is the planner's contract as
+    written, so Preview shows whether that contract can be finalized. Only ever previewed, never admitted: a final
+    is written by the scheduler agent or, recorded as such, by the operator."""
+    final = node_finalize.draft_final(brief['preliminary'])
+    work = final.setdefault('work', {})
+    if not work.get('bound_ccs'):
+        known = brief.get('capsules') or {}
+        work['bound_ccs'] = [c for c in work.get('eligible_ccs') or [] if c in known]
+    return final
 
 
 def finalize_node(factory_home: str | Path, task_id: str, *, node_id: str | None = None,
@@ -202,7 +267,7 @@ def finalize_node(factory_home: str | Path, task_id: str, *, node_id: str | None
             node_id = str(waiting[0]['node_id'])
         brief = scheduler.finalize_brief(store, task_id, node_id)
         if preview_only:
-            proposal = final if final is not None else node_finalize.draft_final(brief['preliminary'])
+            proposal = final if final is not None else preview_draft(brief)
             result = scheduler.preview_proposal(store, task_id, node_id, proposal, rationale or 'preview')
             return dict(result, node_id=node_id, preview_only=True, mode='preview', brief=brief,
                         preliminary=brief['preliminary'], proposal=proposal, next_work=scheduler.next_work(store, task_id))
@@ -210,7 +275,9 @@ def finalize_node(factory_home: str | Path, task_id: str, *, node_id: str | None
             verdict = scheduler.finalize(store, task_id, node_id, final, rationale or '', by='operator')
             mode, turn_id = 'operator', None
         else:
-            from .scheduler_agent import run_subprocess, turn_seconds
+            from .scheduler_agent import run_subprocess, turn_seconds, unavailable
+            if runner is None and (missing := unavailable(home, task_id)):
+                raise SchedulerUnavailable(missing)
             run = runner or run_subprocess
             attempt = 1 + sum(o['node_id'] == node_id for o in scheduler.turn_outcomes(store, task_id))
             turn = scheduler.issue_turn(store, task_id, node_id, attempt, deadline_s=turn_seconds(None)[1])
@@ -226,7 +293,7 @@ def finalize_node(factory_home: str | Path, task_id: str, *, node_id: str | None
         record = records[-1] if records and verdict.get('admitted') else None
         admitted = (record or {}).get('final')
         return dict(verdict, node_id=node_id, preview_only=False, mode=mode, turn_id=turn_id, brief=brief,
-                    preliminary=brief['preliminary'], final=admitted, proposal=final,
+                    preliminary=brief['preliminary'], final=admitted, proposal=final if final is not None else admitted,
                     diff=(record or {}).get('diff', verdict.get('diff', [])), edits=(record or {}).get('edits'),
                     bound_ccs=((admitted or {}).get('work') or {}).get('bound_ccs', []),
                     cc_versions=(record or {}).get('cc_versions', {}), rationale=(record or {}).get('rationale'),

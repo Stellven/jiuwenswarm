@@ -40,7 +40,8 @@ FINAL_KIND, REFUSAL_KIND = 'node_contract_final', 'node_contract_refusal'
 TURN_KIND, TURN_END_KIND = 'scheduler_turn', 'scheduler_turn_outcome'
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'refused', 'malformed',
-                 'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted')
+                 'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
+                 'unavailable')
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 # Work submissions: on a task with node contracts each names its graph node (node_id).
 WORK_CAPABILITIES = frozenset(NODE_CAPABILITIES)
@@ -808,6 +809,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
                              problems=[str(p)[:300] for p in (last.get('problems') or [])[:5]])
     if returncode == 124:
         return 'timeout', detail
+    if returncode == 69:  # scheduler_agent.UNAVAILABLE: no Codex binary or sign-in, the agent never started
+        return 'unavailable', detail
     if returncode not in (None, 0):
         return 'transport_error', detail
     return 'no_proposal', detail
