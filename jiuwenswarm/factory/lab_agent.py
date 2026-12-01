@@ -465,7 +465,7 @@ class QueueAdapter:
         polled = self.poll(state['submitted'])
         if not all(row['result'].get('state') in {'succeeded', 'failed', 'cancelled'} for row in polled):
             return None
-        with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
+        with tempfile.TemporaryDirectory() as scratch:
             report, files = self.build_report(package, polled, scratch)
             return agent.report(request_id, report, files)
 

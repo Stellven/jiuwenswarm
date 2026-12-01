@@ -114,16 +114,10 @@ def factory_home():
     return Path(os.environ.get('FACTORY_HOME', '~/.jiuwenswarm-factory')).expanduser().resolve()
 
 
-def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
-    """Configure one operator-owned profile; grants are always an intersection.
-
-    With ``node_id`` (parallel execution, parallel.py) the profile is the node's own: its MCP config carries
-    FACTORY_NODE_ID, so every capability call is bound to that node, its agent data (Codex profile) is separate and
-    the agent works in ``cwd`` (the node's worktree) when given."""
+def configure_agent(task, grants=(), home=None):
+    """Configure one operator-owned profile; grants are always an intersection."""
     home = Path(home or factory_home()).resolve()
     workspace, data = home / 'agent-workspace', home / 'agent-data'
-    if node_id is not None:
-        data = home / 'agent-data-nodes' / node_id
     for directory in (home, workspace, data, home / 'sessions', home / 'ccstore'):
         directory.mkdir(parents=True, exist_ok=True)
     effective = sorted(set(task.get('allowed_effects', [])) & set(grants))
@@ -155,12 +149,8 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     reads = read_tasks(task)
     if reads:
         env['FACTORY_READ_TASKS'] = ','.join(reads)
-    mcp = home / 'agent-mcp.toml'
-    if node_id is not None:
-        env['FACTORY_NODE_ID'] = node_id
-        mcp = home / 'agent-mcp-nodes' / f'{task["task_id"]}-{node_id}.toml'
-        mcp.parent.mkdir(parents=True, exist_ok=True)
     quote = json.dumps
+    mcp = home / 'agent-mcp.toml'
     mcp.write_text('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
                    + 'args = ' + json.dumps(args) + '\n'
                    + 'env_vars = ["FACTORY_TURN", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "TMP", "TEMP"]\n'
@@ -169,7 +159,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                    + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()), encoding='utf-8')
     os.environ.update(env | {'JIUWENSWARM_DATA_DIR': str(data),
         'JIUWENSWARM_AGENT_SDK': 'codex_subscription', 'JIUWENSWARM_CODEX_AGENT': '1',
-        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(cwd or workspace),
+        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(workspace),
         'JIUWENSWARM_SKIP_DOTENV': '1'})
     return mcp
 
@@ -491,7 +481,7 @@ class Controller:
         from .telemetry import emit as telemetry_emit
         started = self.clock()
         calls, tokens, pending_tools = {}, None, {}
-        outcome, turn_error = 'error', None
+        outcome = 'error'
         os.environ['FACTORY_TURN'] = str(turn)
         # MCP may outlive a turn; native entrypoints also read the durable reservation.
         try:
@@ -560,14 +550,13 @@ class Controller:
                         tokens.update({key: observed[key] for key in ('input_tokens_details', 'output_tokens_details', 'cached_input_tokens') if key in observed})
                     if kind in {'chat.error', 'error'}:
                         outcome = 'stream_error'
-                        self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
+                        self.last_turn_error = payload.get('code') or payload.get('error')
                 emit({'event': 'turn.end', 'turn': turn})
                 outcome = 'ok' if outcome != 'stream_error' else 'error'
         finally:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        return turn_error  # this turn's own error (parallel turns share last_turn_error)
 
     def _finish(self, task_id, state, outcome):
         data = self._snapshot(task_id)
@@ -613,11 +602,6 @@ class Controller:
             try:
                 # Also reconciles on ordinary run, making restart safe by default.
                 self._reconcile(task_id)
-                from .parallel import settings
-                cap, per_node, worktrees = settings(task)
-                if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
-                    from .parallel_run import run_parallel
-                    return await run_parallel(self, task_id, task, state, cap, per_node, worktrees)
                 while True:
                     self._scheduler_requests(task_id)  # replans to the planner seam, resolved capsule requests
                     if self._paused(task_id, state):
@@ -950,8 +934,7 @@ class Controller:
         graph = operator_patch(self.store, task_id, op, node_id, reason)
         from .operator_notes import publish
         publish(self.home, task_id, f'Operator {op} on plan node {node_id}: {reason}. Graph revision {graph["rev"]}.'
-                + (' Earlier attempts and checks of the reopened nodes no longer count; start fresh ones.' if op == 'reopen' else ''),
-                node_id=node_id)
+                + (' Earlier attempts and checks of the reopened nodes no longer count; start fresh ones.' if op == 'reopen' else ''))
         return graph
 
     def revise(self, task_id, reason, dry_run=False, contract_revision=None):
@@ -1008,18 +991,12 @@ class Controller:
         self._save(task_id, state)
         return info
 
-    def add_note(self, task_id, text, node_id=None):
-        """Operator instruction delivered with the agent's next turn (reopens inconclusive/partial tasks on resume).
-        With node_id (parallel execution) only that node's worker gets it, or the task-level turn when the node
-        does not run again."""
+    def add_note(self, task_id, text):
+        """Operator instruction delivered with the agent's next turn (reopens inconclusive/partial tasks on resume)."""
         self._state_path(task_id)
         self.store.get_task(task_id)
-        if node_id is not None:
-            from .taskgraph import plan_get
-            if node_id not in {n['node_id'] for n in plan_get(self.store, task_id)['nodes']}:
-                raise ValueError('Unknown plan node: ' + str(node_id))
         from .operator_notes import publish
-        return publish(self.home, task_id, text, node_id=node_id)
+        return publish(self.home, task_id, text)
 
     async def resume(self, task_id):
         return await self.run(task_id)

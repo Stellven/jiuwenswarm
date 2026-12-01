@@ -22,7 +22,7 @@ def test_declaration_fits_the_verifier_grants_and_stages():
     import yaml
     from jiuwenswarm.factory.node_check import STAGES, VERIFIER_GRANTS
     declaration = yaml.safe_load((CAPSULE / 'cc.yaml').read_text(encoding='utf-8'))
-    assert declaration['id'] == 'engine.build_expert_fill'
+    assert declaration['id'] == 'engine.build_expert_fill' and declaration['version'] == '2.0.0'
     verify = declaration['capabilities']['verify']
     assert set(verify['changes']) <= set(VERIFIER_GRANTS)
     assert {'checkout', 'diff_path', 'tiny_dir', 'cuda_build', 'cuda_stock_bin'} <= set(verify['takes'])

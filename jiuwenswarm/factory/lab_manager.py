@@ -448,7 +448,7 @@ class LabManager:
 
     # ---- releases ---------------------------------------------------------------------
     def release(self, task_id, source_artifact=None, pack_manifest=None, pack_files=(), pack_root=None,
-                engine=None, launch=None, workload=(), regenerate=None, contract_id=None, shard_parts=False):
+                engine=None, launch=None, workload=(), regenerate=None, contract_id=None):
         """Seal a ``factory.release/1`` from factory results; return its digest and size.
 
         ``source_artifact`` is a stored source bundle (``source_bundle``). The pack comes from a
@@ -458,8 +458,6 @@ class LabManager:
         ``platform``, ``profile``, ``executable`` {path, sha256} and ``repository``.
         ``launch`` maps arms to {argv, env, mounts, limits}. Local paths stay in the factory:
         the release names content only, and the paths are kept in a private source map.
-        ``shard_parts`` seals every GGUF shard with its header and data parts (pack_parts.py), so a later
-        release whose shards differ only in metadata moves only the header parts.
         """
         from . import release as rel
         task = self.store.get_task(task_id)
@@ -471,8 +469,8 @@ class LabManager:
             sections['source'] = rel.source_section(path)
             sources[record['sha256']] = dict(artifact_id=source_artifact)
         if pack_manifest or pack_files:
-            sections['pack'], found = rel.pack_section(pack_files, pack_manifest, pack_root, parts=shard_parts)
-            sources.update({sha: p if isinstance(p, dict) else dict(path=str(p)) for sha, p in found.items()})
+            sections['pack'], found = rel.pack_section(pack_files, pack_manifest, pack_root)
+            sources.update({sha: dict(path=str(p)) for sha, p in found.items()})
         if engine:
             engine = dict(engine)
             from .targets import PROFILES
@@ -513,29 +511,9 @@ class LabManager:
         from .blobstore import push
         release_digest = package['release']['digest']
         sources = json.loads(self.store.artifact_bytes(task_id, 'release-sources:' + release_digest))
-        from .pack_parts import Slice
         from .release import blobs
-        document = package['release']['document']
-        # A shard sealed with parts travels as its header and data parts when the lab lacks it whole: a change of
-        # metadata alone then moves only the header part. The lab installs the shard once the parts hash to it.
-        partable = {m['sha256']: m for m in (document.get('pack') or {}).get('members', []) if m.get('parts')}
-        lacking = set()
-        if partable:
-            lacking = {row['sha256'] for row in self.mailbox.blobs_missing(
-                request_id, [dict(sha256=m['sha256'], size=m['size']) for m in partable.values()])}
         items = []
-        for row in blobs(document):
-            if row['sha256'] in partable:
-                if row['sha256'] not in lacking:
-                    continue
-                for part in partable[row['sha256']]['parts']:
-                    where = sources.get(part['sha256'])
-                    if where is None or 'offset' not in where:
-                        raise ValueError(f'shard part {part["sha256"][:16]}: this factory does not hold its bytes')
-                    items.append((dict(sha256=part['sha256'], size=part['size'],
-                                       name=f'{row.get("name")}.{part["role"]}'),
-                                  Slice(where['path'], where['offset'], where['length'])))
-                continue
+        for row in blobs(package['release']['document']):
             where = sources.get(row['sha256'])
             if where is None:
                 raise ValueError(f'release blob {row["sha256"][:16]}: this factory does not hold its bytes')
@@ -548,12 +526,6 @@ class LabManager:
         import time as _time
         started = _time.monotonic()
         moved = push(self.mailbox, request_id, items)
-        if lacking:
-            still = self.mailbox.blobs_missing(request_id, [dict(sha256=s, size=partable[s]['size']) for s in lacking])
-            if still:
-                raise ValueError('the lab manager did not install shards from their parts: '
-                                 + ', '.join(partable[r['sha256']]['name'] for r in still))
-            moved['assembled'] = len(lacking)
         moved['seconds'] = round(_time.monotonic() - started, 3)
         return moved
 

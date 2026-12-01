@@ -68,36 +68,6 @@ Bearer tokens: the factory token opens requests, posts factory messages and uplo
 
 **Authorization stays per request.** A blob route accepts only a digest that the request's release names; any other digest is refused (`409 Blob not named by the release of this request`). The cache is shared, so a digest someone already sent is not sent again, but reading it needs a request that names it.
 
-## Quantized packs: who does what
-
-A quantized pack is hundreds of GB of GGUF shards. It is sent once. After that only what changed moves, and a
-dropped connection costs only the bytes that were in flight.
-
-| Step | Owner | What it does | Code |
-|---|---|---|---|
-| Plan the recipe | Factory (pack compiler CC, scheduler, node verifier) | `plan_recipe` with `keep_split`: output shards follow the source shards, so a recipe that changes some layers rewrites only the shards holding them. `verify_recipe` checks the recipe against the contract-pinned target before anything converts. | `ccs/weight_pack_compiler` |
-| Quantize | Factory (capped runner job) | Runs the recipe; writes the shards and a `factory.pack-manifest/1` (name, bytes, sha256 per shard). `verify_pack` checks the result. | `capped_run.py` |
-| Seal | Factory | `LabManager.release(..., shard_parts=True)`: each GGUF shard is named by its whole sha256 and by two parts, the **header** (metadata and tensor table, KB to MB) and the **data** (the tensor bytes). Paths stay in the factory. | `release.py`, `pack_parts.py` |
-| Negotiate | Factory asks, lab manager answers | One `POST .../blobs`: which whole shards the lab lacks. A shard the lab holds whole moves nothing. For the rest the factory asks again about their parts. | `lab_manager._push_release` |
-| Send | Factory | Only the missing parts, in 64 MiB ranged chunks, hashed while sent. A shard whose tensor data did not change moves only its header part. `llama-quantize --keep-split` writes the metadata into every shard, so this matters after a change of file type or imatrix metadata. | `blobstore.push`, `lab_http` |
-| Survive a drop | Both | Each part is an ordinary blob. The lab keeps the staged bytes (`blobs/partial/`); the next send continues from that offset after a broken link or a restart of either side. A part whose bytes do not hash to its name is discarded, never installed. | `blobstore.receive` |
-| Reassemble | Lab manager | When every part of a shard is present it concatenates them, checks the whole sha256, and only then installs the shard (`blobs/sha256/<whole>`). A mismatch installs nothing. It also reassembles before answering a negotiation, so parts that arrived earlier are never asked for again. | `lab_mailbox.assemble_shards`, `pack_parts.assemble` |
-| Keep | Lab manager | Keeps whole shards and parts across requests, pins what an admitted release uses, and collects the rest by LRU within a byte budget (`jiuwenswarm-factory cleanup`). | `blobstore`, `cleanup.py` |
-| Admit and run | Lab agent (another team's adapter is fine) | `admit` sees whole shards only, verifies them and exposes the pack as a read-only directory view. It never deals with parts. | `release.admit`, `lab_agent.py` |
-| Report | Lab agent → lab manager → factory | `factory.lab-report/1` with the admission receipt; the factory accepts it only for the release it sealed. | `lab_manager.report` |
-
-**Before sending**, either side can see the cost with `pack_parts.plan(members, have, old_headers, new_headers)`.
-It lists each shard as `have` (no bytes), `header` (header part only), `data` or `new`, with the bytes to send, and
-reads from the headers why a shard changed: which tensors were retyped or reshaped and which metadata keys differ.
-
-**Not the factory's job:** where the lab keeps its disks, how much cache it holds, when it evicts, which GPU runs the
-pack. **Not the lab manager's job:** choosing the quantization or judging the recipe; the node verifier and the
-scheduler settle that before a release exists.
-
-Measured on synthetic two-shard packs (`tests/factory/test_pack_parts.py`, over HTTP): a re-send moves 0 bytes; a
-metadata-only requant moves only the two header parts (under 5% of the pack); a part upload cut after 8 KiB resumes
-and moves exactly the rest; the reassembled shards admit with `--verify`.
-
 ## Admission (lab side)
 
 `LabAgent.admit(request_id)` (CLI: `lab-agent admit <request>`; the command stand-in does it before every run):
@@ -131,8 +101,6 @@ The builder and the target are separate. `spark_engine` builds natively on arm64
 ## Factory container
 
 `deploy/factory/` holds a multi-arch factory image (linux/amd64 and linux/arm64), a compose file with an optional local lab manager for development, and the setup for two machines ([README](../../../deploy/factory/README.md)).
-
-`deploy/factory/smoke.sh` is the one-command container smoke for any branch, on either architecture: it builds the image for the host (or `--arch`), then runs the scheduler smoke, a pytest spot subset, and a **single-machine loopback delivery** (`compose.smoke.yaml`): a lab manager container and the factory container with separate volumes, talking only HTTP on a private compose network. The loopback seals a synthetic two-shard pack (2 MiB per shard by default, no model, no engine) and checks: the first send moves every blob, a re-send moves 0 bytes, one changed shard moves exactly that shard, the factory client will not send bytes that miss their digest, and the lab manager answers wrong bytes put straight on the wire with HTTP 409 and keeps the blob missing; then the lab side admits every delivered release after verifying each blob. It prints PASS/FAIL per step, exits non-zero on failure, and removes everything it created (containers, compose network and volumes, token files, its throwaway image tag; all labelled `org.jiuwenswarm.factory=1`, `org.jiuwenswarm.factory.smoke=1`) unless `--keep`. The two-machine smoke below remains the test of a real link.
 
 ## Measured
 
@@ -183,17 +151,6 @@ Inside the factory container on the x86-64 workstation (2 vCPU, -j4, Ninja, ccac
 | Same build key again | 0.07 s (receipt reused, logged) |
 | `llama-simple` on the two-shard tiny GGUF | 18 s, 8 tokens, prints the diff's line |
 
-### Container smoke (`deploy/factory/smoke.sh`, 2026-11-30, revision `867c37178e21` + this lane's files)
-
-| | linux/amd64 (workstation, Docker Desktop, docker 29.9.3, 16 GB) | linux/arm64 (Spark, docker 29, `nice -n 10`) |
-|---|---|---|
-| Build | 46 s first, 8 s warm | 33 s first, 5 s warm |
-| Scheduler smoke (5 scenarios) | 13 s, PASS | 6 s, PASS |
-| pytest spot subset (7 files, 97 tests) | 27 s, PASS | 15 s, PASS |
-| Loopback delivery + lab admission (2 × 2 MiB) | 13 s, PASS (loopback itself 0.6 s) | 7 s, PASS (0.44 s) |
-| Whole run, warm | about 61 s | 33 s |
-| Left behind (containers, images, volumes, networks by the smoke label; token dirs) | none | none |
-
 ### Factory image
 
 | | linux/amd64 (workstation) | linux/arm64 (Spark, native, CPUs 12–19) |
@@ -230,8 +187,6 @@ docker run --rm -v <home>:/var/lib/factory -v <checkout with a small diff>:/src 
 ```
 
 A tiny pack: split any small GGUF with `llama-gguf-split --split --split-max-size 200M`; copy the directory and flip one byte of the last shard for the changed pack.
-
-Use a throwaway `FACTORY_HOME` for this smoke; `smoke_delivery.py done` removes it afterwards (it refuses a home without the smoke's `smoke-source.json`). On the lab, stop the lab manager and agent and remove the smoke mailbox directory, or run `jiuwenswarm-factory cleanup --mailbox <dir> ...` (see `cleanup --help`).
 
 ## Open items
 

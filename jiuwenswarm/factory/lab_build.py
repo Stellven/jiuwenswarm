@@ -202,7 +202,7 @@ def _source_spec(checkout, base, staging, prefix, repository=None, include_base=
     checkout = Path(checkout)
     base = _git(checkout, 'rev-parse', '--verify', f'{base}^{{commit}}')
     if worktree:
-        with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
+        with tempfile.TemporaryDirectory() as scratch:
             env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
             _git(checkout, 'read-tree', 'HEAD', env=env)
             _git(checkout, 'add', '-A', env=env)
@@ -240,7 +240,7 @@ def make_bundle(checkout, base, output, recipe, repository=None, include_base=Fa
     for flag in extra_flags:
         if not FLAG.fullmatch(flag):
             raise BuildError(f'Extra flag {flag!r} must look like -DNAME=value')
-    with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
+    with tempfile.TemporaryDirectory() as scratch:
         staging = Path(scratch)
         source = _source_spec(checkout, base, staging, '', repository, include_base, worktree)
         dependencies = []
@@ -486,12 +486,10 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
                 (context / 'Dockerfile').write_text(runtime_dockerfile(runtime['base'], install, executable.name))
                 tag = tag or f'factory/lab-build:{source["head_tree"][:16]}'
                 from .lab_payload import _docker
-                from .cleanup import label_argv
                 done = _docker(['docker', 'build', '--network=none', '--pull=false', '-t', tag,
                                 '--label', f'factory.head_tree={source["head_tree"]}',
                                 '--label', f'factory.base_commit={source["base_commit"]}',
-                                '--label', f'factory.recipe={document["recipe"]}', *label_argv(created=False),
-                                str(context)], 1800)
+                                '--label', f'factory.recipe={document["recipe"]}', str(context)], 1800)
                 if done.returncode:
                     raise BuildError(f'docker build failed: {(done.stderr or done.stdout).strip()[-600:]}')
                 inspected = _docker(['docker', 'image', 'inspect', '--format', '{{.Id}}', tag], 60)

@@ -197,19 +197,6 @@ def test_verify_recipe_rejects_types_without_gb10_kernel_and_disk_over_grant(wor
     assert failed(out) == ["disk_grant"]
 
 
-def test_verify_recipe_names_admission_not_kernels_for_q1(world):
-    # q1_0 has a ggml type, and a real Q1 projection ran on GB10; the verifier rejects it because it is outside the
-    # admitted list (quality not yet shown), and must say that rather than claim a missing kernel.
-    out = call("plan_recipe", pack_manifest=str(world["src"][0]), imatrix=str(world["imatrix"]), hash=True,
-               target="q1_0", recipe_out=str(world["dir"] / "q1.json"), llama_quantize="/opt/llama.cpp/bin/llama-quantize")
-    checked = recipe_check(world, world["dir"] / "q1.json", target="q1_0")
-    detail = next(c["detail"] for c in checked["checks"] if c["name"] == "gb10_kernel_types")
-    assert "gb10_kernel_types" in failed(checked) and "outside the admitted GB10 types" in detail, detail
-    assert "kernel" not in detail, detail
-    widened = recipe_check(world, world["dir"] / "q1.json", target="q1_0", gb10_types=["q1_0", "f32", "f16", "bf16"])
-    assert "gb10_kernel_types" not in failed(widened), out
-
-
 def test_verify_recipe_notices_a_different_source(world, tmp_path):
     other = tmp_path / "other"
     other.mkdir()

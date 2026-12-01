@@ -172,29 +172,6 @@ def test_seam1_ontology_example_and_preset_pass_planner_intake(tmp_path: Path):
     assert '0 findings' in (preset_dir / 'check.txt').read_text(encoding='utf-8')
 
 
-
-def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
-    """Test stand-in for one scheduler agent turn (no model): bind the first eligible capsule, give every output
-    without a mandatory judge a blocking review, keep every criterion, verifier and ceiling, and propose the final
-    under the host-issued turn token, as scheduler_agent.py does."""
-    from jiuwenswarm.factory.store import Store
-    with Store(home) as store:
-        brief = scheduler.finalize_brief(store, task_id, node_id)
-        final = copy.deepcopy(brief['preliminary'])
-        final['stage'] = 'final'
-        final.pop('slots', None)
-        final.pop('bounds', None)
-        work = final.setdefault('work', {})
-        eligible = list(work.get('eligible_ccs') or work.get('helpful_ccs') or [])
-        work['bound_ccs'] = [c for c in eligible if c in (brief.get('capsules') or {})][:2] or eligible[:2]
-        # An output with criteria but no mandatory judge gets a blocking review: stricter, as the agent would.
-        for verifier in final.get('verifiers') or []:
-            if not verifier.get('verifier') and verifier.get('review') is not True:
-                verifier['review'] = True
-        result = scheduler.finalize(store, task_id, node_id, final, 'test stand-in: bind the first eligible capsule',
-                                    turn=turn)
-    return 0 if result['admitted'] else 1
-
 def _ids(items: list) -> list[str]:
     return [x['node_id'] if isinstance(x, dict) else str(x) for x in items]
 
@@ -277,8 +254,7 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
     # Stage 3 Scheduler handoff on the freshly compiled & TLC-proven graph
     sched_home = tmp_path / 'sched-from-nl-intent'
     ingested = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', sched_home)
-    fin = scheduler_handoff.finalize_node(sched_home, ingested['task_id'], node_id='inspect_engine',
-                                         runner=stand_in_scheduler)
+    fin = scheduler_handoff.finalize_node(sched_home, ingested['task_id'], node_id='inspect_engine')
     assert fin['admitted'] is True
     assert 'inspect_engine' in _ids(fin['next_work']['runnable'])
 
@@ -343,14 +319,13 @@ def test_seam2_shipped_and_standalone_graphs_ingest_and_finalize_cleanly(tmp_pat
             assert node_finalize.preliminary_problems(n) == []
 
         # Finalize root node through real scheduler.finalize_brief -> issue_turn -> finalize
-        fin = scheduler_handoff.finalize_node(home, ingested['task_id'], node_id='inspect_engine',
-                                             runner=stand_in_scheduler)
+        fin = scheduler_handoff.finalize_node(home, ingested['task_id'], node_id='inspect_engine')
         assert fin['admitted'] is True, fin
         assert len(fin['bound_ccs']) >= 1
         assert len(fin['diff']) >= 1
         assert 'inspect_engine' in _ids(fin['next_work']['runnable'])
 
-    # A bare graph.json without the planner's contract, plan and task cannot start a task: nothing is invented.
+    # Also verify pure standalone graph.json (no sibling contract.json or task.json)
     standalone_dir = tmp_path / 'standalone-only'
     standalone_dir.mkdir()
     standalone_graph_path = standalone_dir / 'graph.json'
@@ -358,8 +333,15 @@ def test_seam2_shipped_and_standalone_graphs_ingest_and_finalize_cleanly(tmp_pat
         (tmp_path / 'plan-muse' / 'graph.json').read_text(encoding='utf-8'),
         encoding='utf-8',
     )
-    with pytest.raises(ValueError, match='Incomplete planner deliverable'):
-        scheduler_handoff.ingest_graph_for_scheduler(standalone_graph_path, tmp_path / 'sched-standalone')
+    standalone_home = tmp_path / 'sched-standalone'
+    standalone_ingested = scheduler_handoff.ingest_graph_for_scheduler(standalone_graph_path, standalone_home)
+    standalone_fin = scheduler_handoff.finalize_node(
+        standalone_home,
+        standalone_ingested['task_id'],
+        node_id='inspect_engine',
+    )
+    assert standalone_fin['admitted'] is True
+    assert 'inspect_engine' in _ids(standalone_fin['next_work']['runnable'])
 
 
 def test_seam2_scheduler_finalize_refuses_weakened_proposal(tmp_path: Path):
@@ -375,7 +357,7 @@ def test_seam2_scheduler_finalize_refuses_weakened_proposal(tmp_path: Path):
     task_id = ingested['task_id']
 
     brief = scheduler_handoff.finalize_node(home, task_id, node_id='inspect_engine', preview_only=True)['brief']
-    bad_final = node_finalize.draft_final(brief['preliminary'])
+    bad_final, _ = scheduler_handoff.build_final_from_brief(brief)
     # Tamper with immutable node kind AND bind a capsule outside eligible_ccs
     bad_final['kind'] = 'deliver'
     bad_final['work']['bound_ccs'] = ['nonexistent.rogue_capsule']
@@ -413,9 +395,10 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         app,
         service=FactoryPlannerService(root=planner_root, intent_root=intent_root, invoke=mock_planner_invoke),
     )
-    scheduler_svc = FactorySchedulerService(root=scheduler_root, planner_root=planner_root, factory_service=factory_svc)
-    scheduler_svc.scheduler_runner = stand_in_scheduler  # one scheduler agent turn without a model
-    attach_scheduler_routes(app, scheduler_svc)
+    attach_scheduler_routes(
+        app,
+        FactorySchedulerService(root=scheduler_root, planner_root=planner_root, factory_service=factory_svc),
+    )
 
     origin = {'Origin': 'http://testserver'}
     with TestClient(app) as client:

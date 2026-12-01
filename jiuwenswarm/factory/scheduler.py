@@ -711,7 +711,7 @@ def issue_turn(store, task_id, node_id, attempt, *, deadline_s, mode='finalize',
     secret = secrets.token_hex(16)
     now = time.time()
     values = dict(turn_id=f'{node_id}-{attempt}-{secret[:8]}', node_id=node_id, attempt=attempt, graph_rev=graph['rev'],
-                  brief_sha256=brief_view(graph, node_id), mode=mode, check_id=check_id,
+                  mode=mode, check_id=check_id,
                   preliminary_digest=digest(prelim) if prelim else None, generation=node.get('checks_after'),
                   token_sha256=hashlib.sha256(secret.encode()).hexdigest(), issued=now,
                   deadline=now + max(0, float(deadline_s)))
@@ -721,26 +721,8 @@ def issue_turn(store, task_id, node_id, attempt, *, deadline_s, mode='finalize',
     return dict(values, token=values['turn_id'] + '.' + secret)
 
 
-def brief_view(graph, node_id):
-    """Digest of what a node's scheduler brief rests on: the node, every node upstream of it and the graph's shape.
-    A change elsewhere (a sibling's final admitted in a parallel run) leaves it unchanged, so it does not make an
-    open turn on this node stale."""
-    import hashlib
-    by_id = {n['node_id']: n for n in graph['nodes']}
-    upstream, stack = set(), [node_id]
-    while stack:
-        for dep in (by_id.get(stack.pop()) or {}).get('depends_on') or []:
-            if dep not in upstream:
-                upstream.add(dep)
-                stack.append(dep)
-    shape = sorted([n['node_id'], sorted(n.get('depends_on') or [])] for n in graph['nodes'])
-    view = [by_id.get(node_id), [by_id[k] for k in sorted(upstream) if k in by_id], shape]
-    return hashlib.sha256(json.dumps(view, sort_keys=True, default=str).encode()).hexdigest()
-
-
-def turn_problems(host, task_id, token, node, prelim_digest, graph):
-    """Why a proposal's turn token does not admit it now; empty when the turn is open and current. ``graph`` is the
-    current plan view; a bare revision number is still accepted and compared as before."""
+def turn_problems(host, task_id, token, node, prelim_digest, graph_rev):
+    """Why a proposal's turn token does not admit it now; empty when the turn is open and current."""
     import hashlib
     if not isinstance(token, str) or token.count('.') != 1:
         return ['the proposal carries no valid scheduler turn token']
@@ -756,12 +738,7 @@ def turn_problems(host, task_id, token, node, prelim_digest, graph):
         found.append(f'scheduler turn {turn_id} was issued for node {issued["node_id"]}')
     if time.time() > issued['deadline']:
         found.append(f'scheduler turn {turn_id} passed its deadline')
-    graph_rev = graph['rev'] if isinstance(graph, dict) else graph
-    if isinstance(graph, dict) and issued.get('brief_sha256'):
-        if issued['brief_sha256'] != brief_view(graph, node['node_id']):
-            found.append(f'the plan changed for this node, its upstream or the graph\'s shape (revision '
-                         f'{issued["graph_rev"]} to {graph_rev}) since this turn\'s brief; the next turn reads it again')
-    elif issued['graph_rev'] != graph_rev:
+    if issued['graph_rev'] != graph_rev:
         found.append(f'the plan changed (revision {issued["graph_rev"]} to {graph_rev}) since this turn\'s brief; '
                      'the next turn reads it again')
     if issued['preliminary_digest'] != prelim_digest:
@@ -778,9 +755,9 @@ def hmac_equal(a, b):
 
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
-    from .scheduler_actions import CC_REQUEST_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
+    from .scheduler_actions import CC_REQUEST_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
-    kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND)
+    kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND)
     rows = host._db.execute('SELECT kind, "values" FROM observations WHERE task_id=? AND rowid>? AND kind IN '
                             f'({", ".join("?" * len(kinds))}) ORDER BY rowid', (task_id, rowid, *kinds)).fetchall()
     mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
@@ -790,8 +767,6 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     for kind, v in mine:  # an action admitted in this turn decides it (a revise turn's final is its revision)
         if kind == REVISION_KIND:
             return 'revised', dict(detail, proposal_digest=v.get('digest'), revision=v.get('revision'))
-        if kind == MERGE_REOPEN_KIND:  # a join's merge conflict: a predecessor reopened with a brief
-            return 'revised', dict(detail, reopened=v.get('predecessor'))
         if kind == FINAL_KIND and not revise:
             return 'admitted', dict(detail, proposal_digest=v.get('digest'))
         if kind == CC_REQUEST_KIND:
@@ -833,14 +808,11 @@ def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None):
     return dict(row['values'], obs_id=row['obs_id'])
 
 
-def reconcile_turns(store, task_id, running=()):
-    """Close the turns a stopped controller left open (outcome from the records, else interrupted). Turns on the
-    nodes in ``running`` are still in flight in this controller (a parallel run) and stay open."""
+def reconcile_turns(store, task_id):
+    """Close the turns a stopped controller left open (outcome from the records, else interrupted)."""
     host = getattr(store, '_store', store)
-    running = set(running)
     return [close_turn(host, task_id, turn_id, None, outcome='interrupted')
-            for turn_id, (issued, _, ended) in _turns(host, task_id).items()
-            if ended is None and issued['node_id'] not in running]
+            for turn_id, (_, _, ended) in _turns(host, task_id).items() if ended is None]
 
 
 def turn_outcomes(store, task_id, node_id=None):
@@ -928,7 +900,7 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
         prelim_digest = digest(prelim)
         turn_id = turn.split('.')[0] if isinstance(turn, str) else None
         owner = _owner_problems(host, task, task_id, node)
-        stale = turn_problems(host, task_id, turn, node, prelim_digest, graph) if turn is not None else []
+        stale = turn_problems(host, task_id, turn, node, prelim_digest, graph['rev']) if turn is not None else []
         inputs, versions, bound = {}, {}, []
         if owner:
             found, outcome = owner + stale, 'owner_decision_needed'

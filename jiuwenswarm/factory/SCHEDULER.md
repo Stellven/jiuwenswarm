@@ -156,21 +156,6 @@ how many final contracts the node has used and its limit. Read it, then do **one
    itself is wrong: repeated failures that no node-level change can fix, a wrong decomposition, a
    missing node. The run pauses and goes back to the planner.
 
-**Merge conflicts at a join** (parallel execution with `constraints.parallel.worktrees`). When the
-accepted diffs of a join's predecessors do not combine, the host records a `node_merge` conflict
-(`base`, the diffs `applied`, the one that `failed` and why, the ones `remaining`) and the join does
-not dispatch. You are called for the join in `revise` mode with the conflict record as the failed
-check; `failure.merge_conflict` in the brief holds it and the reopens made so far. Besides revise,
-cc_request and replan you may then:
-
-4. **Reopen a predecessor** (`factory.scheduler.reopen`, `{"node_id": join, "predecessor", "rationale",
-   "worker_brief"}`): one done predecessor named in the conflict goes back to proposed (with its
-   descendants); it is finalized again as usual and `worker_brief` reaches its worker (also in its
-   finalize brief as `merge_reopen`). Once its new diff is accepted the join merges again. A revise of
-   the join's final instead runs the join with the diffs that apply and hands it the conflicting ones
-   (`unmerged_diffs`) to combine by hand. The join's revisions plus its reopens count against
-   `max_node_attempts`.
-
 You can never pass a check, change a verifier, its inputs or the gate, or excuse a failure. Weakening
 anything the preliminary contract requires goes to the planner (replan), never into a revision.
 
@@ -216,55 +201,3 @@ cite a record of the checkpoint or of its node) and a question for the human (`F
 Everything else is refused and recorded: passing a check, changing a verifier or its inputs, excusing
 an attempt, releasing or holding a node, lifting a pause, approving a model load. The node stays held and
 the run paused until an authorized operator action resolves it.
-
-**Parallel execution (`parallel.py`, `parallel_run.py`).** A task sets `constraints.parallel`:
-`{"max_nodes": n, "node_max_turns"?: m, "worktrees"?: true}`. With `max_nodes` 1 (the default) the controller runs
-its serial loop unchanged. With more:
-
-- Every runnable node in `next_work` gets its own worker session `{task}-{node}-g{gen}`, up to `max_nodes` at
-  once. A live worker turn runs in its own process (`node_worker.py`) with the node's own MCP config
-  (`agent-mcp-nodes/{task}-{node}.toml`, carrying `FACTORY_NODE_ID`) and Codex profile. Every capability call of
-  that worker is bound to the node: a submission, node check, decision patch or plan patch naming another node is
-  refused, and node-scoped work capabilities must name it.
-- Your turns run per node and concurrently with the worker turns of other nodes; the rules above (turn tokens,
-  never-weaker finals, admitted final before dispatch, the frozen dispatch binding, tries per node and per failed
-  check) are unchanged. A failed node gets its revise turn while its siblings keep working.
-- Decisions and plan patches still carry `expected_rev` / `expected_graph_rev`. A node worker's write that lost a
-  race to a sibling is rebased onto the current revisions and retried by the host, unless a later revision changed
-  that node (any graph patch naming it: an operator hold or reopen, your finalize or revise, its own earlier patch)
-  or published a terminal decision; then it is refused as stale and the worker reads the plan again.
-- Turns count against `budget.max_turns`; each node also has `node_max_turns` (default: none) and stops getting
-  turns after three consecutive turns that changed nothing on it (graph node, its attempts, records naming it).
-- A node with a queued or running job of its own waits for it; a job that names no node holds all dispatch. GPU
-  and model-load jobs go through the same jobq queue as before, which runs them one at a time.
-- An operator pause, a halt or a step checkpoint stops new dispatch (worker and scheduler turns); turns already in
-  flight finish, then the run stops. Operator revise is refused while the controller runs, as before.
-- With `worktrees`, each node works in `node-worktrees/{task}/{node}-{stamp}`: `source.pre_integration_commit` plus
-  the accepted `diff` outputs of every done ancestor, by digest, in topological order, each committed, so the
-  node's own diff is its working diff. A predecessor diff that is missing, does not match its digest or does not
-  apply is a `node_merge` record (`outcome: conflict`, the diffs applied, the one that failed and why, the ones not
-  tried); that node gets no turn while the graph revision stays the same.
-- When no node can run and the run is not finished, one task-level turn (the serial message) lets the agent publish
-  the task decision.
-
-## Smoke tests
-
-`python scripts/factory/smoke_scheduler.py` (from the repo root; `--keep` keeps the scratch folder) runs the
-scheduler end to end in a scratch `FACTORY_HOME` with fake scheduler runners, a scripted worker, a fake capsule
-verifier and a fake reviewer: no model calls, no model, no GPU, no network, a few seconds. It prints a step log and
-exits 0 only when every scenario behaves as expected:
-
-1. finalize -> dispatch -> pass: a preliminary node waits; `builder.submit` and a node check before the final are
-   refused; in one scheduler turn a weaker proposal is refused (never weaker) and the stricter final is admitted;
-   the node then dispatches, its check passes under that final and the node closes.
-2. verifier fail -> revise -> pass: the check fails; the controller's revise turn refuses a weaker revision, admits
-   revision 2 with a worker brief (shown in `next_work`); the rerun passes and the node closes. The revision chain
-   is printed.
-3. seams: a `cc_request` holds the node and, with no `FACTORY_CC_FACTORY`, is recorded in `CC_REQUESTS.md`; a
-   `replan_request` pauses the run and, with no `FACTORY_REPLANNER`, is surfaced once in `REPLAN.md`.
-4. parallel: with `constraints.parallel.max_nodes = 2` two independent nodes overlap (from
-   `sessions/<task>.parallel.jsonl`), the join starts after both, and a worker bound to one node cannot submit
-   work for another.
-5. the real example `muse-2bit-demo-r8` initializes and `finalize_brief` briefs its first node.
-
-`tests/factory/test_smoke_scheduler.py` runs the same script in process under pytest.

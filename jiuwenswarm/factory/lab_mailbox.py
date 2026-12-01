@@ -326,7 +326,7 @@ class Mailbox:
             found = {}
             if isinstance(package.get('release'), dict):
                 from .release import blobs
-                found = {row['sha256']: row for row in blobs(package['release']['document'], parts=True)}
+                found = {row['sha256']: row for row in blobs(package['release']['document'])}
             self._release_blobs[request_id] = found
         return self._release_blobs[request_id]
 
@@ -341,8 +341,6 @@ class Mailbox:
     def blobs_missing(self, request_id, wanted):
         """The named blobs the cache lacks (with bytes already staged), so a sender moves only those."""
         rows = [self._authorized(request_id, item['sha256']) for item in wanted]
-        if any(row.get('role') == 'pack' for row in rows):
-            self.assemble_shards(request_id)  # a shard whose parts all arrived earlier is installed before we answer
         return self.blobs.missing(rows)
 
     def blob_size(self, request_id, sha256):
@@ -354,27 +352,9 @@ class Mailbox:
         if size != row['size']:
             raise MailboxError('Blob size differs from the release')
         try:
-            have = self.blobs.receive(sha256, size, offset, stream, length)
+            return self.blobs.receive(sha256, size, offset, stream, length)
         except BlobError as exc:
             raise MailboxError(str(exc)) from None
-        if row.get('role') == 'pack-part' and have == size:
-            self.assemble_shards(request_id)
-        return have
-
-    def assemble_shards(self, request_id):
-        """Install every shard of the request's release whose parts are all here (pack_parts.assemble: the
-        concatenation must hash to the shard digest). Returns the names of the shards still missing."""
-        from .pack_parts import PackError, assemble
-        package = self.package(request_id)
-        members = ((package.get('release') or {}).get('document') or {}).get('pack', {}).get('members', [])
-        missing = []
-        for member in members:
-            try:
-                if not assemble(self.blobs, member):
-                    missing.append(member['name'])
-            except PackError as exc:
-                raise MailboxError(str(exc)) from None
-        return missing
 
     def blob_upload(self, request_id, descriptor, source, progress=None):
         """Local counterpart of the HTTP upload: copy a file into the cache. Returns bytes moved."""
@@ -385,8 +365,6 @@ class Mailbox:
             self.blobs.put_file(source, descriptor['sha256'])
         except BlobError as exc:
             raise MailboxError(str(exc)) from None
-        if self.release_blobs(request_id)[descriptor['sha256']].get('role') == 'pack-part':
-            self.assemble_shards(request_id)
         return descriptor['size']
 
     def blob_download(self, request_id, descriptor, store, progress=None):

@@ -247,7 +247,7 @@ def _lab_agent_args(argv):
             home, index = raw[index].split('=', 1)[1], index + 1
         else:
             return None
-    if index < len(raw) and raw[index] in {'lab-agent', 'lab-server', 'cleanup'}:
+    if index < len(raw) and raw[index] in {'lab-agent', 'lab-server'}:
         return home, raw[index], raw[index + 1:]
     return None
 
@@ -258,9 +258,6 @@ def main(argv=None):
     if lab is not None:
         # The lab agent and server have their own options; argparse would swallow them as ours.
         import os
-        if lab[1] == 'cleanup':
-            from .cleanup import main as cleanup_main
-            raise SystemExit(cleanup_main(lab[2], home=lab[0]))
         if lab[0]:
             os.environ['FACTORY_HOME'] = lab[0]
         if lab[1] == 'lab-server':
@@ -307,7 +304,6 @@ def main(argv=None):
     note = sub.add_parser('note', help='operator: queue an instruction for the agent\'s next turn')
     note.add_argument('task_id')
     note.add_argument('text')
-    note.add_argument('--node', help='the plan node the instruction is for (default: the whole task)')
     excuse = sub.add_parser('excuse', help='operator: an attempt failed for a host reason; it does not use its node limits')
     excuse.add_argument('task_id')
     excuse.add_argument('attempt_id')
@@ -373,9 +369,6 @@ def main(argv=None):
     lab_server = sub.add_parser('lab-server', help='serve the lab mailbox over HTTP for a lab on another machine (see lab-server --help)',
                                 add_help=False)
     lab_server.add_argument('lab_args', nargs=argparse.REMAINDER)
-    cleanup = sub.add_parser('cleanup', help='remove what finished factory work left behind; dry run unless --apply '
-                                             '(see cleanup --help)', add_help=False)
-    cleanup.add_argument('cleanup_args', nargs=argparse.REMAINDER)
     monitor = sub.add_parser('monitor', help='serve the read-only live factory monitor')
     monitor.add_argument('--port', type=int, default=8787)
     monitor.add_argument('--bind', default='127.0.0.1')
@@ -489,7 +482,7 @@ def main(argv=None):
             result = asyncio.run(getattr(controller, args.command)(args.task_id))
             print(format_status(scrub(result), args.plain, controller._snapshot(args.task_id)))
         elif args.command == 'note':
-            controller.add_note(args.task_id, args.text, node_id=args.node)
+            controller.add_note(args.task_id, args.text)
         elif args.command == 'excuse':
             from .scheduler import excuse
             print(json.dumps(excuse(controller.store, args.task_id, args.attempt_id, args.reason), indent=2))

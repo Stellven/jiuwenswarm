@@ -28,7 +28,7 @@ flowchart LR
 |---|---|---|---|---|
 | Task contract | Contract or planner team | `factory.contract/2` files in `jiuwenswarm/factory/contracts/` | `schemas/contract-2.schema.json`, `contract_v2.py`, [CONTRACT.md](CONTRACT.md) | Write your contracts in this format, or convert yours to it |
 | **Node contracts** | Contract or planner team writes them; the factory consumes them | Written by hand for the Spark contract (`star-deepseek-v2`, nine nodes) | `extensions["factory.node-contracts"]` in the contract, `schemas/node-contract-1.schema.json`, `node_contract.py`, [NODE-CONTRACTS.md](NODE-CONTRACTS.md) | Generate them; `node_contract.problems()` says what is wrong |
-| **Planner** | Planner team | `ai_planner` (TLC-checked task graphs) delivers a planning run that `scheduler_handoff` takes (below). **Stand-in** for hand-written contracts: `planner.contract_plan` orders the node contracts as they are | `factory.plan/1`, `planner.py`, `plan` in the task file (`schemas/task.schema.json`) or `FACTORY_PLANNER=module:function` | Return a plan; the factory checks it against the node contracts |
+| **Planner** | Planner team | **Stand-in:** `planner.contract_plan` orders the node contracts as they are | `factory.plan/1`, `planner.py`, `plan` in the task file (`schemas/task.schema.json`) or `FACTORY_PLANNER=module:function` | Return a plan; the factory checks it against the node contracts |
 | M1 run plan | M1 planner | Adapter, `run_plan_adapter.from_run_plan` | M1 `run_plan` (design package, `reference/run-plan.md`) | Use the adapter as a starting point. A research plan still needs a deliver node |
 | Scheduler, task graph | **Ours** | `scheduler.py`, `taskgraph.py` | `factory.evidence.plan_next` and `plan_get`/`plan_patch` | Keep |
 | Node work (agent, CCs, tools) | **Ours** | `controller.py`, `ccs/` (53 capsules), `AGENT.md` | CC v2 host (`jiuwenswarm/ccv2`) through the agent MCP tools | Keep; add capsules |
@@ -41,7 +41,6 @@ flowchart LR
 | Lab kit (queue, image builder, runner) | Lab team | Bundled copy in `factory/labkit/` | `FACTORY_LAB_ROOT`, `FACTORY_JOBQ_BIN`, and the others in [REPOS.md](REPOS.md) | Point the variables at yours |
 | System Ontology | Ontology team | Not merged; each builder's `ONTOLOGY.yaml` is the component map | `ontology.py`; slices can carry `node_types` (README "Component map") | Add `node_types` to slices; no factory change |
 | Web UI | Ours | Factory runs page, `factory_http.py` | `/api/factory/*` ([FACTORY-RUNS-HTTP.md](FACTORY-RUNS-HTTP.md)) | Optional |
-| Cleanup | Ours | `cleanup.py`, `jiuwenswarm-factory cleanup` (dry run unless `--apply`) | `org.jiuwenswarm.factory*` Docker labels, `<home>/cleanup/registry.jsonl`, blob cache `pins/`; [CLEANUP.md](CLEANUP.md) | Label your own Docker objects the same way and they are cleaned with the factory's |
 
 ## The hand-offs, in order
 
@@ -66,15 +65,6 @@ flowchart LR
    - what is left of the node's limits.
 
    A job that names a node is refused once the node's `node_limits` are used up.
-
-   **Parallel nodes.** With `constraints.parallel.max_nodes` above 1 the controller works up to that many runnable
-   nodes at once, each in its own worker session bound to its node (`FACTORY_NODE_ID`; a call for another node is
-   refused), with the scheduler finalizing and revising nodes concurrently. With `constraints.parallel.worktrees`
-   each node gets its own git worktree of the owned checkout: the source base plus every done ancestor's accepted
-   diff, applied by digest in topological order. At a join (the node that combines predecessors, typically
-   integrate or deliver) the diffs that do not combine are a `node_merge` conflict record and the join does not
-   run; its verifier checks the merged checkout otherwise. Default 1: one worker, as before. See SCHEDULER.md,
-   "Parallel execution".
 4. **Node → node check → done.** Each output is checked by `node_check.start`:
    - **A change (`diff`)** is checked by the capsule's verifier, then by an independent reviewer that never sees the agent's context.
    - **Evidence** gets its records checked; the reviewer reads them when the output asks for review.
@@ -91,18 +81,6 @@ flowchart LR
    - reports.
 
    `report` checks the report against the package and records it as `lab_report` evidence.
-
-## Planner → scheduler (`scheduler_handoff.py`)
-
-| Planner (theirs) delivers | The hand-off (ours) checks | The scheduler (ours) does |
-|---|---|---|
-| A planning run: `graph.json` with static checks and the TLC proof, `contract.json`, `plan.json`, `task.json` | All four files are present; the graph is verified; the node contracts pass `node_contract.problems` and `preliminary_problems`; the target is a known profile; a live run has a pinned source commit. Any problem refuses the run, every problem named. | Finalizes each node right before it runs (`scheduler_agent.py`), only ever stricter: binds capsules, fills slots, adds a missing judge (for example a blocking review) |
-
-The hand-off writes nothing the planner did not write. It declares the planned node contracts preliminary and gives
-each the bind slot, and records that in `planner_handoff/metadata.json`. A bare `graph.json` without the planner's
-contract, plan and task is refused. An operator can author a final through the same admission; it is recorded
-`by='operator'`, never as the scheduler agent. The web routes (`/api/factory/scheduler/*`) take a same-origin
-request or a client on the same machine.
 
 ## What the stand-ins are for
 

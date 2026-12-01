@@ -69,9 +69,8 @@ def inspect(image, log, *, allow_missing=False):
 
 
 def scratch_container(image_id, name, log):
-    from .cleanup import label_argv
     docker(['container', 'create', '--pull=never', '--network=none', '--read-only',
-            '--runtime=runc', '--name', name, *label_argv(), image_id], log)
+            '--runtime=runc', '--name', name, image_id], log)
 
 
 def verify_config(base, image, config, image_id):

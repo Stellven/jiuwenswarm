@@ -62,8 +62,6 @@ def _dispatch(store, task_id, capability, packet):
     inputs = packet.get('inputs', {})
     # Jobs that name a node: precondition, authority ceiling and node limits, held under a node lock.
     from .scheduler import admitted
-    from .parallel import refuse_cross_node
-    refuse_cross_node(capability, inputs, inputs.get('record') if isinstance(inputs, dict) else None)
     with admitted(store, task_id, capability, inputs):
         return _route(store, task_id, capability, packet, inputs)
 
@@ -127,7 +125,7 @@ def _route(store, task_id, capability, packet, inputs):
     if capability.startswith('expert_streaming.'):
         from .expert_streaming import dispatch as streaming_dispatch
         return streaming_dispatch(store, task_id, capability.removeprefix('expert_streaming.'), inputs)
-    if capability in {'scheduler.revise', 'scheduler.cc_request', 'scheduler.replan', 'scheduler.reopen'}:
+    if capability in {'scheduler.revise', 'scheduler.cc_request', 'scheduler.replan'}:
         # After a failed check (a revise turn): control code checks each action (scheduler_actions.py).
         if os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
             raise ScopeDenied('Only the scheduler agent revises finals, requests capsules or asks for a replan')
@@ -139,11 +137,6 @@ def _route(store, task_id, capability, packet, inputs):
             fields(inputs, {'node_id', 'final', 'rationale', 'worker_brief'}, {'node_id', 'final', 'rationale'})
             return {'result': actions.revise_final(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'],
                                                    inputs.get('worker_brief'), turn=turn)}
-        if capability == 'scheduler.reopen':  # a join's merge conflict: reopen one predecessor with a brief
-            fields(inputs, {'node_id', 'predecessor', 'rationale', 'worker_brief'},
-                   {'node_id', 'predecessor', 'rationale', 'worker_brief'})
-            return {'result': actions.reopen_for_merge(store, task_id, inputs['node_id'], inputs['predecessor'],
-                                                       inputs['rationale'], inputs['worker_brief'], turn=turn)}
         if capability == 'scheduler.cc_request':
             fields(inputs, {'node_id', 'kind', 'target', 'capability', 'evidence_ids', 'why'},
                    {'node_id', 'kind', 'evidence_ids', 'why'})
@@ -186,14 +179,13 @@ def _route(store, task_id, capability, packet, inputs):
             store._check(task_id)
         return {'next': next_work(getattr(store, '_store', store), task_id)}
     if capability in {'evidence.plan_get', 'evidence.plan_patch'}:
-        from .taskgraph import plan_get
+        from .taskgraph import plan_get, plan_patch
         if capability == 'evidence.plan_get':
             fields(inputs, {'rev'})
             return {'plan': plan_get(store, task_id, **inputs)}
         fields(inputs, {'patch', 'expected_graph_rev', 'decision_rev'},
                {'patch', 'expected_graph_rev', 'decision_rev'})
-        from .parallel import publish_patch
-        return {'plan': publish_patch(store, task_id, **inputs)}
+        return {'plan': plan_patch(store, task_id, **inputs)}
     if capability.startswith('lifecycle.'):
         fields(inputs, {'attempt_id'}, {'attempt_id'})
         operation = capability.removeprefix('lifecycle.')
@@ -334,8 +326,7 @@ def _route(store, task_id, capability, packet, inputs):
             if record['action']['type'] == 'keep_component':
                 from .controller import validate_keep_evidence
                 validate_keep_evidence(store, task_id, record)
-        from .parallel import publish_decision
-        return publish_decision(store, task_id, expected_rev, record)
+        return store.advance_decision(task_id, expected_rev, record)
     if inputs['type'] == 'artifact':
         if 'expected_rev' in inputs:
             raise ValueError('expected_rev applies only to decisions')

@@ -182,8 +182,7 @@ def native_compile_argv(image, source, dependency, build, out, flags, *, name=No
         argv += ['--mount', f'type=bind,src={path},dst={path}' + (',readonly' if readonly else '')]
     if name:
         argv += ['--name', name]
-    from jiuwenswarm.factory.cleanup import docker_labels
-    for key, value in sorted({**docker_labels(), **(labels or {})}.items()):
+    for key, value in sorted((labels or {}).items()):
         argv += ['--label', key + '=' + value]
     for key in ('CFLAGS', 'CXXFLAGS', 'LDFLAGS'):
         if key in os.environ:
@@ -460,8 +459,6 @@ def main():
         from jiuwenswarm.factory.targets import labels
         for k,v in labels(a.target).items():
             argv += ['--label',k+'='+v]
-        from jiuwenswarm.factory.cleanup import label_argv
-        argv += label_argv(created=False)
         argv += ['--label','factory.source='+a.commit,'--label','factory.owner=cc-dgx-spark',out/'image']
         run('package',argv)
         record['image'] = json.loads(run('image',['docker','image','inspect',a.tag]))[0]

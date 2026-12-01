@@ -1,4 +1,4 @@
-"""weights.build_muse_nvfp4_reader as the factory calls it for node ingest_nvfp4.
+"""weights.build_muse_nvfp4_reader 1.2.0 as the factory calls it for node ingest_nvfp4.
 
 A node contract names verify (converter diff; runtime acceptance is the bar) and verify_pack
 (nvfp4_pack evidence, stage native CC execution, judged against the checkpoint's own index and scale_2); the local NODE below keeps the declaration
@@ -43,7 +43,7 @@ def test_contract_names_capabilities_the_capsule_declares():
     import yaml
     from jiuwenswarm.factory.node_check import VERIFIER_GRANTS
     declaration = yaml.safe_load((CAPSULE / 'cc.yaml').read_text(encoding='utf-8'))
-    assert declaration['id'] == 'weights.build_muse_nvfp4_reader'
+    assert declaration['id'] == 'weights.build_muse_nvfp4_reader' and declaration['version'] == '1.2.0'
     read_only = declaration['capabilities']['inspect_scale_layout']
     assert read_only['changes'] == ['workspace.read'] and 'out' not in read_only['takes']
     verifiers = stages()
