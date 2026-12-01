@@ -1,0 +1,27 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7",
+      "from_commit": "9686fda41871d58152fe04c6132479eec5e36bfa",
+      "to_version": "1.0.1",
+      "to_release": "9e51052ec7ddd19fe29f811c03378d9ec326708a6afdb54ad346555202b2159a",
+      "changed_files": [
+        "GUIDE.md",
+        "METHOD.md",
+        "ONTOLOGY.yaml",
+        "SOURCE-MAP.md",
+        "SPARK-PROFILE.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/expert_residency_preloader/component.yaml",
+        "helpers/verify_gate.py",
+        "tests/test_residency_preloader.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Scrub task-specific obligation IDs, arm names, and cross-feature coupling from expert_residency_preloader"
+    }
+  ]
+}

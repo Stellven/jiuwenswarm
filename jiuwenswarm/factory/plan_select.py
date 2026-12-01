@@ -602,6 +602,11 @@ def context(task_input, catalog=None):
     target = req.target_info(task_input)
     ec = req.constraints_info(task_input)
     changed_parts, relied_on_parts, all_parts = req.scope_parts(task_input)
+    stays = req.stays_info(task_input)
+    acted_through = req.acted_through_info(task_input)
+    withheld = req.withheld_verdicts(task_input)
+    misfit = req.misfit_info(task_input)
+    ws_resources = req.workspace_resources_info(task_input)
     obligations = req.obligations_list(task_input)
     meas = req.measurement_info(task_input)
     open_data = req.open_info(task_input)
@@ -692,16 +697,28 @@ def context(task_input, catalog=None):
         format='factory.plan-selection/1',
         task_id=req.input_id(task_input),
         engine_revision=rev,
+        engine_description_status=engine['description_status'],
+        engine_description_stale=req.is_stale_description_status(engine['description_status']),
         target=target,
         subject=dict(engine=engine, model=model, machine=target),
         changed_parts=[p.get('node_type') for p in changed_parts if p.get('node_type')],
         relied_on_parts=[p.get('node_type') for p in relied_on_parts if p.get('node_type')],
+        acted_through_parts=acted_through['part_names'],
+        acted_through=acted_through,
+        stays=stays,
+        withheld_verdicts=withheld,
+        misfit=misfit,
+        workspace_resources=ws_resources,
         obligations=[
             dict(
                 id=o['id'],
                 form=o['form'],
                 judged_by=o.get('judged_by'),
                 deliverable_kind=(o.get('deliverable') or {}).get('kind') if isinstance(o.get('deliverable'), dict) else None,
+                arms=[str(a) for a in (o.get('arms') or [])],
+                depends_on=[str(d) for d in (o.get('depends_on') or [])],
+                part=(o.get('from') or {}).get('part') if isinstance(o.get('from'), dict) else None,
+                withheld=(o.get('verdict') or {}).get('withheld') if isinstance(o.get('verdict'), dict) else None,
                 description=o['statement'],
             )
             for o in obligations

@@ -15,6 +15,68 @@ from datetime import datetime, timezone
 CONTRACTS = Path(__file__).parent / 'contracts'
 OUTCOMES = {'ok', 'config_rejected', 'measurement_failed', 'candidate_failed',
             'wrong_target', 'bad_digest', 'cancelled', 'upload_pending'}
+_TASK_CONTRACT_BASES: dict[tuple[str, str], Path] = {}
+_TASK_LATEST_BASE: dict[str, Path] = {}
+
+
+def register_task_base(task_id: str | None, base_dir: str | Path | None, contract_id: str | None = None) -> None:
+    """Record a task's factory/run home so relative ``contract_id`` paths resolve without host-path leakage."""
+    if not task_id or not base_dir:
+        return
+    resolved = Path(base_dir).expanduser().resolve()
+    tid = str(task_id)
+    _TASK_LATEST_BASE[tid] = resolved
+    if contract_id:
+        _TASK_CONTRACT_BASES[(tid, str(contract_id))] = resolved
+
+
+def _resolve_for_task_target(task: dict, target: str) -> str | Path:
+    if not target:
+        return target
+    tid = str(task.get('task_id') or '')
+    approved = str(task.get('contract_id') or '')
+    candidate_bases: list[Path] = []
+    for raw_base in (
+        task.get('_base_dir'),
+        _TASK_CONTRACT_BASES.get((tid, target)),
+        _TASK_CONTRACT_BASES.get((tid, approved)),
+        _TASK_LATEST_BASE.get(tid),
+        os.environ.get('FACTORY_HOME'),
+        Path.cwd(),
+    ):
+        if raw_base:
+            bp = Path(raw_base).expanduser()
+            if bp not in candidate_bases:
+                candidate_bases.append(bp)
+
+    if '/' in target or '\\' in target or target.endswith('.json'):
+        p = Path(target)
+        if p.is_absolute():
+            return p
+        for base in candidate_bases:
+            cand = base / p
+            if cand.is_file():
+                return cand
+        return p
+
+    # Logical contract_id: check shipped/extension contracts first, then task-local contract files
+    shipped = CONTRACTS / f'{target}.json'
+    if shipped.is_file():
+        return target
+    from .extensions import contract_dirs
+    if any((Path(d) / shipped.name).is_file() for d in contract_dirs()):
+        return target
+    for base in candidate_bases:
+        for rel in (Path('contract.json'), Path('planner_handoff/contract.json'), Path(f'contracts/{target}.json')):
+            cand = base / rel
+            if cand.is_file():
+                try:
+                    data = json.loads(cand.read_text(encoding='utf-8'))
+                    if isinstance(data, dict) and data.get('contract_id') == target:
+                        return cand
+                except (OSError, ValueError):
+                    continue
+    return target
 
 
 class ContractFrozen(ValueError):
@@ -75,7 +137,9 @@ def load_for_task(task, requested_id):
     constraints = task.get('constraints')
     constraints = constraints if isinstance(constraints, dict) else {}
     revision = constraints.get('contract_revision')
-    result = load(revision or approved or requested_id)
+    raw_target = revision or approved or requested_id
+    resolved_target = _resolve_for_task_target(task, str(raw_target or ''))
+    result = load(resolved_target)
     if approved and requested_id not in {approved, result['contract_id']}:
         raise ValueError('Lab contract must match the task')
     if revision:

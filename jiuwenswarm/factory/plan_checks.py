@@ -182,7 +182,7 @@ def join_before_build(nodes):
 ACCEPTS = {'inspect': {'evidence'}, 'investigate': {'evidence', 'diff'}, 'decide': {'evidence'},
            'integrate': {'evidence', 'diff', 'source_bundle'}, 'build': {'diff', 'evidence', 'source_bundle'},
            'measure': {'image', 'source_bundle', 'evidence'}, 'tune': {'evidence', 'diff'},
-           'accept': {'evidence'}, 'report': {'evidence'}, 'deliver': {'source_bundle', 'image'}}
+           'accept': {'evidence'}, 'report': {'evidence'}, 'deliver': {'source_bundle', 'image', 'evidence'}}
 
 
 def port_types(nodes):
@@ -270,6 +270,43 @@ def _plan_topology_problems(plan) -> list[str]:
     return found
 
 
+def seam_warnings(task_input):
+    """Non-silent warnings for ``intent.contract/2`` withheld verdicts, unmet needs, target defects, and stale descriptions."""
+    if not isinstance(task_input, dict) or task_input.get('schema') != 'intent.contract/2':
+        return []
+    from .requirements import (
+        engine_info,
+        is_stale_description_status,
+        open_info,
+        withheld_verdicts,
+    )
+    warnings = []
+    withheld = withheld_verdicts(task_input)
+    if withheld:
+        ob_ids = [w['id'] for w in withheld]
+        u_ids = sorted({u for w in withheld for u in w['withheld']})
+        modes = sorted({w['until_then'] for w in withheld})
+        warnings.append(
+            f"withheld_verdict: obligations {', '.join(ob_ids)} have withheld pass/fail verdicts pending "
+            f"{', '.join(u_ids)} (until_then={', '.join(modes)})"
+        )
+    op = open_info(task_input)
+    unmet_needs = [str(n.get('id') or '?') for n in op['needs'] if n.get('met') is not True]
+    if unmet_needs:
+        warnings.append(
+            f"open_needs: prerequisite calibration/evidence needs {', '.join(unmet_needs)} are not yet marked met=true"
+        )
+    if op['target_defects']:
+        defects_about = [str(d.get('about') or 'target') for d in op['target_defects']]
+        warnings.append(
+            f"target_defects: {len(op['target_defects'])} baseline/target defect(s) flagged ({', '.join(defects_about[:5])})"
+        )
+    eng_status = engine_info(task_input).get('description_status', '')
+    if is_stale_description_status(eng_status):
+        warnings.append(f"engine_description_status: {eng_status}; inspect_engine must verify source anchors against pinned commit")
+    return warnings
+
+
 def run_detailed(document, plan, task_input, catalog, contract=None):
     """Run legacy M1 ``binding.plan_checks`` (bridged) + M2 8-rule checks, returning full audit details."""
     from .m1_verifier_bridge import run_m1_plan_checks
@@ -300,7 +337,7 @@ def run_detailed(document, plan, task_input, catalog, contract=None):
     found += join_before_build(nodes)
     found += port_types(nodes)
     found += purpose(nodes)
-    warns = budget(nodes, task_input)
+    warns = budget(nodes, task_input) + seam_warnings(task_input)
     return dict(problems=found, warnings=warns, m1_bridge=m1_bridge)
 
 

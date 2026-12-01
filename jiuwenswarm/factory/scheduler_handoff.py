@@ -437,7 +437,7 @@ def ingest_graph_for_scheduler(
         'allowed_effects': allowed_effects,
         'target': norm_target,
         'budget': budget,
-        'contract_id': str(contract_out.resolve()),
+        'contract_id': contract_out.relative_to(home).as_posix(),
         'plan': plan_out.name,
         'initial_run_config': dict(task_stub.get('initial_run_config') or {'env': {}}),
         'component_cc': first_cc,

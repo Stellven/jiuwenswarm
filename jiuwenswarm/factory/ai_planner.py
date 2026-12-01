@@ -141,7 +141,12 @@ def graph_preview(task_id, target_path, plan=None):
     """The factory.taskgraph/1 the factory seeds at init, through the same gate init uses."""
     from .planner import plan_for_task
     from .taskgraph import _node, _view
-    task_stub = dict(task_id=task_id, contract_id=str(target_path))
+    raw = str(target_path)
+    p = Path(raw)
+    if ('/' in raw or '\\' in raw or raw.endswith('.json')) and p.is_file():
+        task_stub = dict(task_id=task_id, contract_id=p.name, _base_dir=str(p.parent.resolve()))
+    else:
+        task_stub = dict(task_id=task_id, contract_id=raw)
     planner, nodes = plan_for_task(task_stub, plan)
     seeded = {n['node_id']: _node(n, 0) for n in nodes}
     return dict(_view(task_id, 0, seeded, []), planner=planner)
@@ -1037,7 +1042,7 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         allowed_effects=list(ec['allowed_effects']),
         target=target['profile'],
         budget=dict(ec['budget']),
-        contract_id=str(contract_path.resolve()),
+        contract_id=contract_path.name,
         plan=plan_path.name,
         initial_run_config=dict(env={}),
         component_cc=comp_cc,
@@ -1166,6 +1171,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
         warnings=effective_warnings,
         derivation=compiled['derivation'],
         cc_resolution=compiled.get('cc_resolution'),
+        intent_seam=(contract.get('extensions') or {}).get('factory.intent-seam'),
         execution_model=graph['execution_model'],
         graph_tla_sha256=graph_tla_sha,
         outputs=outputs,

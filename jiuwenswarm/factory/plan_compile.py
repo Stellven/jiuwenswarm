@@ -70,6 +70,33 @@ WORKSPACE = {
     'deliver': 'none',
 }
 MAX_CRITERIA = 12
+MAX_CRITERION_LEN = 600
+MAX_NODE_INPUTS = 16
+
+_KNOWN_ONTOLOGY_PARTS = frozenset({
+    'residency-policy', 'expert-cache', 'expert-fetch', 'storage-reader',
+    'expert-source', 'telemetry', 'placement', 'batch-layout', 'nvfp4-reader',
+    'model-loading', 'expert-scale-wiring', 'weight-pack-compiler', 'prefix-reuse',
+    'positional-state-store', 'memory-planning', 'draft-proposal',
+    'draft-verification', 'layer-compute', 'configuration',
+})
+
+_NON_PREFLIGHT_STEP_TOKENS = (
+    'review', 'invariant', 'prepare', 'seed', 'profile', 'ranking',
+    'protocol', 'defect', 'audit', 'baseline', 'model', 'source_map',
+    'inspect_engine',
+)
+
+_PREFLIGHT_HINT_TOKENS = (
+    'preflight', 'portability', 'applicability', 'hardware', 'arch', 'sm_', 'cuda',
+)
+
+_STEP_STOP_WORDS = frozenset({
+    'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'all', 'each',
+    'step', 'node', 'run', 'runs', 'verify', 'check', 'checks', 'against',
+    'target', 'engine', 'model', 'arm', 'arms', 'candidate', 'pinned', 'commit',
+    'output', 'outputs', 'evidence', 'artifact', 'artifacts', 'contract',
+})
 
 
 class CompileError(ValueError):
@@ -78,9 +105,152 @@ class CompileError(ValueError):
         self.problems = problems
 
 
-def _clip(text):
-    text = ' '.join(str(text).split())
-    return text if len(text) <= 600 else text[:597] + '...'
+def _clean_text(text) -> str:
+    return ' '.join(str(text or '').split())
+
+
+def _clip(text, limit: int = MAX_CRITERION_LEN) -> str:
+    cleaned = _clean_text(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:max(1, limit - 3)].rstrip() + '...'
+
+
+def _pack_criteria(
+    priority_items: list[str],
+    detail_items: list[str],
+    *,
+    max_items: int = MAX_CRITERIA,
+    max_len: int = MAX_CRITERION_LEN,
+) -> list[str]:
+    """Deterministically pack criteria into ``<= max_items`` strings of ``<= max_len`` chars with zero ID loss.
+
+    ``priority_items`` (e.g. ``step['criteria']`` and step objective) stay at the front and are never
+    truncated off the tail. When total items exceed ``max_items``, overflow items are compacted from
+    their trailing prose (preserving leading ``[ID]`` tags) and grouped with ``' ; '`` within ``max_len``.
+    """
+    seen: set[str] = set()
+    p_clean: list[str] = []
+    for raw in priority_items:
+        txt = _clean_text(raw)
+        if txt and txt not in seen:
+            seen.add(txt)
+            p_clean.append(txt)
+    d_clean: list[str] = []
+    for raw in detail_items:
+        txt = _clean_text(raw)
+        if txt and txt not in seen:
+            seen.add(txt)
+            d_clean.append(txt)
+
+    total = len(p_clean) + len(d_clean)
+    if total == 0:
+        return ['Satisfy the node contract objective.']
+    if total <= max_items:
+        return [_clip(x, max_len) for x in [*p_clean, *d_clean]]
+
+    if d_clean:
+        keep_p = min(len(p_clean), max(1, max_items - 3)) if p_clean else 0
+    else:
+        keep_p = max(0, max_items - 1)
+    head = [_clip(x, max_len) for x in p_clean[:keep_p]]
+    remaining = p_clean[keep_p:] + d_clean
+    slots = max(1, max_items - len(head))
+
+    def _bucketize(items: list[str], item_cap: int) -> list[str]:
+        buckets: list[str] = []
+        cur = ''
+        for raw in items:
+            piece = _clip(raw, min(item_cap, max_len))
+            if not cur:
+                cur = piece
+            elif len(cur) + 3 + len(piece) <= max_len:
+                cur = f'{cur} ; {piece}'
+            else:
+                buckets.append(cur)
+                cur = piece
+        if cur:
+            buckets.append(cur)
+        return buckets
+
+    for cap in (max_len, 320, 240, 180, 140, 110, 85, 65, 50, 38, 28, 20):
+        packed = _bucketize(remaining, cap)
+        if len(packed) <= slots:
+            return head + packed
+
+    # Extreme fallback (>200 items): preserve leading [ID] tags or prefixes within slots
+    tags = []
+    for raw in remaining:
+        m = re.match(r'^(\[[^\]]+\])', raw)
+        tags.append(m.group(1) if m else raw[:16])
+    packed_tags = _bucketize(tags, 24)
+    return (head + packed_tags)[:max_items]
+
+
+def _sanitize_cc_obligations(
+    raw_lines: list[str],
+    valid_ob_ids: set[str],
+    allowed_parts: set[str],
+    task_arms: set[str],
+) -> list[str]:
+    """Ensure reusable CC ``correctness_obligations`` never inject foreign obligation IDs, parts, or arms."""
+    foreign_parts = {p.lower() for p in (_KNOWN_ONTOLOGY_PARTS - allowed_parts)}
+    foreign_tokens = set(foreign_parts)
+    if 'telemetry' not in allowed_parts:
+        foreign_tokens.update({'runtime_event_recorder', 'telemetry'})
+    if 'expert-fetch' not in allowed_parts:
+        foreign_tokens.update({'expert-fetch', 'expert_demand_predictor'})
+
+    sanitized: list[str] = []
+    for raw in raw_lines or []:
+        txt = _clean_text(raw)
+        if not txt:
+            continue
+
+        # Scrub parenthetical or inline foreign O<digits> citations not belonging to this task
+        def _scrub_paren_obs(match: re.Match) -> str:
+            inner = match.group(1)
+            obs_found = re.findall(r'\bO\d+\b', inner)
+            if obs_found and any(oid not in valid_ob_ids for oid in obs_found):
+                # If the parenthetical is purely obligation IDs/slashes/commas, drop it cleanly
+                if re.fullmatch(r'[\s,/;andorO0-9-]+', inner):
+                    return ''
+                cleaned_inner = re.sub(
+                    r'\bO\d+(?:/O\d+)*\b',
+                    lambda m2: m2.group(0) if all(x in valid_ob_ids for x in m2.group(0).split('/')) else '',
+                    inner,
+                )
+                cleaned_inner = re.sub(r'\s+', ' ', cleaned_inner).strip(' ,;/')
+                return f'({cleaned_inner})' if cleaned_inner else ''
+            return match.group(0)
+
+        txt = re.sub(r'\(([^)]*)\)', _scrub_paren_obs, txt)
+        txt = re.sub(
+            r'\bO\d+(?:/O\d+)*\b',
+            lambda m: m.group(0) if all(x in valid_ob_ids for x in m.group(0).split('/')) else '',
+            txt,
+        )
+        txt = re.sub(r'\s+', ' ', txt).strip(' ,;.')
+        if not txt:
+            continue
+
+        # Drop clauses that reference foreign ontology parts or foreign on-<feature> arms
+        clauses = [c.strip() for c in re.split(r'(?<=[.;])\s+', txt) if c.strip()]
+        kept_clauses: list[str] = []
+        for clause in clauses:
+            low_c = clause.lower()
+            if any(fp in low_c for fp in foreign_tokens):
+                continue
+            named_on_arms = set(re.findall(r'\bon-[a-z0-9-]+\b', low_c))
+            if named_on_arms and not (named_on_arms <= {a.lower() for a in task_arms}):
+                continue
+            kept_clauses.append(clause)
+        if kept_clauses:
+            joined = ' '.join(kept_clauses)
+            if not joined.endswith('.'):
+                joined += '.'
+            sanitized.append(joined)
+    return sanitized
 
 
 def _slug_id(raw: str) -> str:
@@ -112,10 +282,32 @@ def _has_tool_compiler(step: dict, capsules: dict) -> str | None:
     return None
 
 
-def _is_preflight_step(step: dict, unit_caps: set[str]) -> bool:
-    if step['kind'] not in {'inspect', 'investigate'}:
+def _is_preflight_step(
+    step: dict,
+    unit_caps: set[str],
+    *,
+    cap_to_unit: dict[str, str] | None = None,
+    preflight: dict[str, dict] | None = None,
+    risks: dict[str, str] | None = None,
+) -> bool:
+    """True only for genuine hardware-portability preflight steps, never invariant-review or seed-prep steps."""
+    if step.get('kind') not in {'inspect', 'investigate'}:
         return False
-    return bool(step['id'].startswith('preflight_') or (step.get('depends_on') and (unit_caps & set(step.get('capsules') or []))))
+    sid = str(step.get('id') or '').lower()
+    if sid.startswith('preflight_'):
+        return True
+    if any(tok in sid for tok in _NON_PREFLIGHT_STEP_TOKENS):
+        return False
+    scaps = [c for c in (step.get('capsules') or []) if c in unit_caps]
+    if not scaps or not cap_to_unit or not preflight or not risks:
+        return False
+    matched_units = [cap_to_unit[c] for c in scaps if c in cap_to_unit]
+    if not any(u in preflight for u in matched_units):
+        return False
+    if not any(c in risks for c in scaps):
+        return False
+    combined = f"{sid.replace('_', ' ')} {step.get('objective') or ''}".lower()
+    return any(tok in combined for tok in _PREFLIGHT_HINT_TOKENS)
 
 
 def _expand_merge_steps(steps: list[dict], ir: dict, units: dict, cap_to_unit: dict[str, str], catalog=None) -> list[dict]:
@@ -239,6 +431,23 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     obligations = req.obligations_list(task_input)
     meas = req.measurement_info(task_input)
     open_data = req.open_info(task_input)
+    stays = req.stays_info(task_input)
+    acted_through = req.acted_through_info(task_input)
+    withheld = req.withheld_verdicts(task_input)
+    withheld_by_id = {w['id']: w for w in withheld}
+    misfit = req.misfit_info(task_input)
+    ws_resources = req.workspace_resources_info(task_input)
+    engine_meta = req.engine_info(task_input)
+    engine_desc_status = engine_meta.get('description_status', '')
+    engine_desc_stale = req.is_stale_description_status(engine_desc_status)
+    changed_parts_raw, relied_parts_raw, _ = req.scope_parts(task_input)
+    allowed_task_parts = {
+        *(str(p.get('node_type')) for p in changed_parts_raw if p.get('node_type')),
+        *(str(p.get('node_type')) for p in relied_parts_raw if p.get('node_type')),
+        *acted_through['part_names'],
+    }
+    valid_ob_ids = {str(o['id']) for o in obligations if o.get('id')}
+    task_arm_ids = {str(a['id']) for a in meas['arms'] if a.get('id')}
     req_ids_map = req.ids(task_input)
 
     def _ob_kind(ob: dict) -> str:
@@ -277,10 +486,62 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     selected_reasons = {b['capsule']: b['why'] for b in norm_ir['selected_capsules']}
     step_binding_by_id = {b['step_id']: b for b in cc_resolution.get('step_bindings', [])}
 
-    deliver_deps = {d for s in ordered_steps if s['kind'] == 'deliver' for d in eff_deps[s['id']]}
-    final_packaging_builds = {
-        s['id'] for s in ordered_steps if s['kind'] == 'build' and not _has_tool_compiler(s, capsules)
-    }
+    ancestors: dict[str, set[str]] = {}
+    for st in ordered_steps:
+        p = list(eff_deps[st['id']])
+        ancestors[st['id']] = set(p) | {a for dep in p for a in ancestors.get(dep, ())}
+
+    diff_step_ids = {s['id'] for s in ordered_steps if s['kind'] in {'integrate', 'merge', 'tune'}}
+
+    def _step_has_diff_ancestor(step_id: str) -> bool:
+        return bool(ancestors.get(step_id, set()) & diff_step_ids)
+
+    def _is_non_engine_prep_build(s: dict) -> bool:
+        if s.get('kind') != 'build' or _has_tool_compiler(s, capsules):
+            return False
+        if _step_has_diff_ancestor(s['id']):
+            return False
+        s_outs = s.get('outputs') or []
+        if any(isinstance(o, dict) and o.get('kind') in {'source_bundle', 'image'} for o in s_outs):
+            return False
+        sid_low = str(s.get('id') or '').lower()
+        obj_low = str(s.get('objective') or '').lower()
+        combined = f'{sid_low} {obj_low}'
+        prep_tokens = (
+            'prepare_model', 'model_file', 'model_input', 'model_asset',
+            'safetensor', 'ranking', 'seed_profile', 'calibration',
+            'fixture', 'dataset', 'instrument',
+        )
+        if any(tok in combined for tok in prep_tokens):
+            return True
+        return 'prepare' in sid_low and 'engine' not in sid_low and 'binary' not in obj_low
+
+    def _is_reference_build(s: dict) -> bool:
+        if s.get('kind') != 'build' or _has_tool_compiler(s, capsules) or _is_non_engine_prep_build(s):
+            return False
+        sid_low = str(s.get('id') or '').lower()
+        obj_low = str(s.get('objective') or '').lower()
+        if any(tok in sid_low for tok in ('reference', 'baseline', 'stock', 'control', 'unchanged')):
+            return not _step_has_diff_ancestor(s['id'])
+        if not _step_has_diff_ancestor(s['id']):
+            ref_phrases = (
+                'stock', 'unchanged', 'unmodified', 'reference arm',
+                'reference binary', 'reference engine', 'baseline binary', 'baseline engine',
+            )
+            return any(tok in obj_low for tok in ref_phrases)
+        return False
+
+    candidate_engine_builds = [
+        s['id'] for s in ordered_steps
+        if s['kind'] == 'build'
+        and not _has_tool_compiler(s, capsules)
+        and not _is_non_engine_prep_build(s)
+        and not _is_reference_build(s)
+    ]
+    tool_builds = [
+        s['id'] for s in ordered_steps
+        if s['kind'] == 'build' and _has_tool_compiler(s, capsules)
+    ]
 
     log, nodes, problems = [], [], []
 
@@ -290,6 +551,17 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     derive('cc_resolution', 'task_driven_selection',
            f"mode={cc_resolution['selection_mode']}, resolved={[r['part'] + '->' + r['capsule'] for r in cc_resolution['part_resolutions']]}")
     derive('steps', 'autonomous_topology', f'{len(ordered_steps)} steps: ' + ' -> '.join(s['id'] for s in ordered_steps))
+    derive(
+        'intent_seam',
+        'contract_consumption',
+        f"stays={len(stays)}, withheld={[w['id'] for w in withheld]}, "
+        f"needs={[n.get('id') for n in open_data['needs']]}, "
+        f"target_defects={len(open_data['target_defects'])}, "
+        f"undecided={[u.get('id') for u in open_data['undecided']]}, "
+        f"misfit={[m['id'] for m in misfit]}, "
+        f"acted_through={acted_through['part_names']} ({acted_through['status'] or 'clean'}), "
+        f"engine_description_status={engine_desc_status or 'unspecified'}",
+    )
 
     def authority(key, step_key, capability=None, ws_override=None, extra_capabilities=()):
         effects = {'process.exec'}
@@ -321,9 +593,11 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
     def node(key, kind, step_key, objective, predecessors, inputs, outputs, verifiers, requirement_ids, helpful,
              capability=None, extra_evidence=(), step_limits=None, step_criteria=None, ws_override=None):
-        extra = list(step_criteria or []) + list((norm_ir.get('criteria') or {}).get(key, []))
-        if extra and outputs:
-            outputs[0]['criteria'] = (outputs[0].get('criteria', []) + [_clip(c) for c in extra])[:MAX_CRITERIA]
+        extra = [_clean_text(c) for c in (list(step_criteria or []) + list((norm_ir.get('criteria') or {}).get(key, []))) if _clean_text(c)]
+        if outputs:
+            outputs[0]['criteria'] = _pack_criteria(extra, outputs[0].get('criteria', []))
+            for secondary in outputs[1:]:
+                secondary['criteria'] = _pack_criteria([], secondary.get('criteria', []))
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
         verifier_caps = [v['verifier'] for v in verifiers if isinstance(v, dict) and v.get('verifier')]
         dedup_helpful = list(dict.fromkeys(helpful))[:12]
@@ -332,8 +606,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             eligible = ['factory.source_workbench']
         entry = dict(
             node_id=key, kind=kind, stage='preliminary', objective=_clip(objective)[:300],
-            requirement_ids=sorted(set(requirement_ids)),
-            predecessors=list(dict.fromkeys(predecessors)), inputs=inputs, outputs=outputs,
+            requirement_ids=sorted(set(requirement_ids))[:40],
+            predecessors=list(dict.fromkeys(predecessors)), inputs=inputs[:MAX_NODE_INPUTS], outputs=outputs,
             evidence_obligations=evidence, node_limits=limits(key, step_key, step_limits),
             authority_ceiling=authority(key, step_key, capability, ws_override=ws_override, extra_capabilities=verifier_caps),
             work=dict(
@@ -393,14 +667,215 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             found_parts.add('configuration')
         return found_parts
 
+    def _step_tokens(text: str) -> set[str]:
+        return {
+            t for t in re.findall(r'[a-z0-9]+', (text or '').lower())
+            if len(t) > 3 and t not in _STEP_STOP_WORDS
+        }
+
+    def _attach_workspace_resources(step: dict, inputs: list[dict]) -> list[dict]:
+        if not ws_resources or len(inputs) >= MAX_NODE_INPUTS:
+            return inputs
+        sneeds = {str(x) for x in (step.get('needs') or []) if str(x).strip()}
+        raw_blob = f"{step.get('id') or ''} {step.get('objective') or ''} {' '.join(sneeds)}".lower()
+        seen_names = {i['name'] for i in inputs}
+        seen_from = {i['from'] for i in inputs}
+        out = list(inputs)
+        for r in ws_resources:
+            rid = r['id']
+            ref = f'contract:{rid}'
+            if ref in seen_from:
+                continue
+            for_need = str(r.get('for_need') or '')
+            if (for_need and (for_need in sneeds or for_need.lower() in raw_blob)) or rid.lower() in raw_blob:
+                in_name = _unique_in_name(rid, seen_names, 'contract')
+                out.append(dict(name=in_name, **{'from': ref}))
+                seen_from.add(ref)
+                if len(out) >= MAX_NODE_INPUTS:
+                    break
+        return out
+
+    def _matched_needs_for_step(step: dict, *, default_kinds: set[str] = frozenset()) -> list[dict]:
+        if not open_data['needs']:
+            return []
+        sneeds = {str(x) for x in (step.get('needs') or []) if str(x).strip()}
+        sparts = {str(x) for x in (step.get('parts') or []) if str(x).strip()}
+        raw_blob = ' '.join([
+            str(step.get('id') or ''),
+            str(step.get('objective') or ''),
+            *sneeds,
+            *sparts,
+            *[str(c) for c in (step.get('criteria') or [])],
+        ]).lower()
+        step_toks = _step_tokens(raw_blob)
+        matched_n: list[dict] = []
+        for n in open_data['needs']:
+            nid = str(n.get('id') or '')
+            nkind = str(n.get('need') or '')
+            prod_part = str(n.get('produced_by_node_type') or '')
+            for_req = str(n.get('for_requirement') or '')
+            n_toks = _step_tokens(f"{nid} {n.get('says') or ''} {for_req}")
+            if (
+                nid in sneeds
+                or (nid and nid.lower() in raw_blob)
+                or (prod_part and prod_part in sparts)
+                or (for_req and for_req.lower() in raw_blob)
+                or (nkind in default_kinds and n.get('met') is not True)
+                or len(step_toks & n_toks) >= 2
+            ):
+                matched_n.append(n)
+        return matched_n
+
+    def _step_specific_eval_items(step: dict) -> tuple[list[str], list[str], list[str]]:
+        """Build distinct, step-targeted ``(priority_criteria, detail_criteria, requirement_ids)``."""
+        sid = step['id']
+        skind = step['kind']
+        sparts = {str(x) for x in (step.get('parts') or []) if str(x).strip()}
+        sneeds = {str(x) for x in (step.get('needs') or []) if str(x).strip()}
+        raw_text = ' '.join([
+            sid.replace('_', ' '),
+            str(step.get('objective') or ''),
+            str(step.get('feature') or ''),
+            *sparts,
+            *sneeds,
+            *[str(c) for c in (step.get('criteria') or [])],
+        ])
+        low_text = raw_text.lower()
+        step_toks = _step_tokens(raw_text)
+        explicit_obs = set(re.findall(r'\bO\d+\b', raw_text))
+        mentioned_arms = {aid for aid in task_arm_ids if re.search(rf'\b{re.escape(aid.lower())}\b', low_text)}
+        mentioned_metrics = {
+            mid for mid in meas['observed']
+            if mid.lower() in low_text or mid.lower().removeprefix('c-') in step_toks
+        }
+
+        priority_c = [f"[{sid}] ({skind}) {step['objective']}"]
+        detail_c: list[str] = []
+        req_ids: list[str] = []
+
+        # Match obligations specifically relevant to this step's kind, parts, arms, metrics, and tokens
+        scored_obs: list[tuple[int, int, dict]] = []
+        for idx, ob in enumerate(obligations):
+            oid = str(ob['id'])
+            oform = str(ob.get('form') or '')
+            okind = _ob_kind(ob)
+            opart = str((ob.get('from') or {}).get('part') or '')
+            oreq = str((ob.get('from') or {}).get('requirement') or '')
+            oarms = {str(a) for a in (ob.get('arms') or [])}
+            odeps = {str(d) for d in (ob.get('depends_on') or [])}
+            is_withheld = oid in withheld_by_id
+            ob_toks = _step_tokens(f"{oid} {ob.get('statement') or ''} {opart} {oreq}")
+
+            score = 0
+            if oid in explicit_obs:
+                score += 20
+            if sparts and opart in sparts:
+                score += 6
+            if sneeds and (sneeds & odeps):
+                score += 6
+            if mentioned_metrics and oreq in mentioned_metrics:
+                score += 6
+            if mentioned_arms and (mentioned_arms & oarms):
+                score += 4
+            overlap_cnt = len(step_toks & ob_toks)
+            score += min(6, overlap_cnt * 2)
+
+            if skind == 'measure':
+                if okind == 'evidence' or oform == 'bound':
+                    score += 2
+                elif oform == 'report':
+                    score -= 2
+            elif skind == 'accept':
+                if oform in {'invariant', 'bound'} or is_withheld:
+                    score += 2
+            elif skind == 'report':
+                if oform == 'report' or (is_withheld and withheld_by_id[oid]['until_then'] == 'report'):
+                    score += 4
+            elif skind == 'decide':
+                if is_withheld:
+                    score += 6
+            elif skind == 'tune':
+                if oform == 'bound':
+                    score += 3
+            elif skind in {'inspect', 'investigate'}:
+                if okind == 'description' or ( 'invariant' in low_text and oform == 'invariant'):
+                    score += 4
+
+            min_threshold = 4 if skind in {'inspect', 'investigate', 'decide', 'tune'} else 3
+            if score >= min_threshold:
+                scored_obs.append((score, -idx, ob))
+
+        scored_obs.sort(reverse=True)
+        matched_obs = [ob for _, _, ob in scored_obs]
+
+        # Kind-specific fallback only if zero obligations matched token/part/metric/arm filters
+        if not matched_obs and skind in {'measure', 'accept', 'report', 'tune'}:
+            if skind == 'report':
+                matched_obs = [o for o in obligations if o.get('form') == 'report'] or eval_obs[:4]
+            elif skind == 'accept':
+                matched_obs = [o for o in obligations if o.get('form') in {'invariant', 'bound'} and _ob_kind(o) == 'evidence'] or eval_obs[:4]
+            elif skind == 'measure':
+                matched_obs = [o for o in eval_obs if o.get('form') != 'report'] or eval_obs[:4]
+            elif skind == 'tune':
+                matched_obs = [o for o in obligations if o.get('form') == 'bound'][:4]
+
+        for ob in matched_obs:
+            oid = str(ob['id'])
+            req_ids.append(oid)
+            if oid in withheld_by_id:
+                w = withheld_by_id[oid]
+                detail_c.append(
+                    f"[{oid}] (withheld->{','.join(w['withheld'])}, until_then={w['until_then']}) "
+                    f"{w['rule_once_decided'] or ob['statement']}"
+                )
+            else:
+                detail_c.append(f"[{oid}] ({ob.get('form')}) {ob['statement']}")
+
+        # Metrics relevant to this step
+        if skind in {'measure', 'accept', 'report'}:
+            target_metrics = list(mentioned_metrics) if mentioned_metrics else (
+                list(meas['observed'].keys()) if skind in {'measure', 'report'} else []
+            )
+            for mid in target_metrics:
+                if mid in meas['observed']:
+                    mspec = meas['observed'][mid]
+                    req_ids.append(mid)
+                    detail_c.append(
+                        f"[{mid}] ({mspec.get('kind')}, {mspec.get('polarity', 'none')}) {mspec.get('quantity')}"
+                    )
+
+        # Open needs relevant to this step
+        default_need_kinds = {'instrument'} if skind == 'measure' else set()
+        for n in _matched_needs_for_step(step, default_kinds=default_need_kinds):
+            detail_c.append(f"[{n['id']}] (need:{n.get('need') or 'input'}, met={n.get('met')}) {n.get('says') or n['id']}")
+
+        # Decide steps surface undecided items + withheld gates explicitly
+        if skind == 'decide':
+            for u in open_data['undecided']:
+                uid = str(u.get('id') or 'U-open')
+                if uid.lower() in low_text or not explicit_obs:
+                    q = u.get('question') or '; '.join(str(s) for s in (u.get('says') or []))
+                    detail_c.append(f"[{uid}] (undecided) {q}")
+            for w in withheld:
+                if w['id'] not in req_ids:
+                    req_ids.append(w['id'])
+                    detail_c.append(
+                        f"[{w['id']}] (withheld->{','.join(w['withheld'])}, until_then={w['until_then']}) "
+                        f"{w['rule_once_decided'] or w['statement']}"
+                    )
+
+        # Invariant review / boundary inspection steps also surface stays
+        if skind in {'inspect', 'investigate', 'accept'} and ('invariant' in low_text or 'stays' in low_text or 'boundary' in low_text):
+            for s in stays:
+                if not sparts or s['part'] in sparts:
+                    detail_c.append(f"[stays:{s['part']}] {s['summary']}")
+
+        return priority_c, detail_c, list(dict.fromkeys(req_ids))
+
     node_by_id: dict[str, dict] = {}
     diff_units_covered: dict[str, list[str]] = {}
     pairs_map = {frozenset((p['a'], p['b'])): p for p in interference(unit_components(units, catalog))}
     merge_ids = [s['id'] for s in ordered_steps if s['kind'] == 'merge']
-    ancestors: dict[str, set[str]] = {}
-    for st in ordered_steps:
-        p = list(eff_deps[st['id']])
-        ancestors[st['id']] = set(p) | {a for dep in p for a in ancestors.get(dep, ())}
 
     def _pull_inputs(consumer_kind: str, preds: list[str], *, preferred_kinds: tuple[str, ...] | None = None,
                      all_matching: bool = False, skip_ports: set[str] | None = None) -> list[dict]:
@@ -439,20 +914,22 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             sb = step_binding_by_id[sid]
             derive(sid, 'cc_resolution', f"source={sb['resolution_source']}, parts={sb['requested_parts']}, bound={sb['bound_ccs']}")
 
-        if _is_preflight_step(step, unit_caps):
+        if _is_preflight_step(step, unit_caps, cap_to_unit=cap_to_unit, preflight=preflight, risks=risks):
             matched_units = [cap_to_unit[c] for c in scaps if c in cap_to_unit]
             unit_lbl = matched_units[0] if matched_units else sid
             detail = '; '.join(risks[c] for c in scaps if c in risks) or (preflight.get(unit_lbl) or {}).get('why', step['objective'])
-            inputs = _pull_inputs('inspect', preds) or [dict(name='source', **{'from': 'task:source'})]
-            outputs = [dict(
-                name='applicability', kind='evidence',
-                criteria=[
-                    _clip(f'States whether the capsule method, source anchors and build settings apply to {target_profile} ({detail}), citing the files read.'),
-                    'Names every target adaptation needed beyond the capsule method, or states that none is needed.',
-                ],
-            )]
+            inputs = _attach_workspace_resources(
+                step,
+                _pull_inputs('inspect', preds) or [dict(name='source', **{'from': 'task:source'})],
+            )
+            pf_criteria = [
+                _clip(step['objective']),
+                _clip(f'States whether the capsule method, source anchors and build settings apply to {target_profile} ({detail}), citing the files read.'),
+                'Names every target adaptation needed beyond the capsule method, or states that none is needed.',
+            ]
+            outputs = [dict(name='applicability', kind='evidence', criteria=pf_criteria)]
             if raw_outs:
-                outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
+                outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=pf_criteria) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'preflight', step['objective'], preds, inputs, outputs,
                 [_judged(o) for o in outputs], [],
@@ -464,26 +941,63 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             continue
 
         if skind == 'inspect':
-            inputs = _pull_inputs('inspect', preds) if preds else [dict(name='source', **{'from': 'task:source'})]
-            desc_ids = [str(o['id']) for o in desc_obs] if not preds else []
-            desc_criteria = [_clip(o['statement']) for o in desc_obs] if (not preds and desc_obs) else []
-            outputs = [dict(
-                name='engine_map', kind='evidence',
-                criteria=(desc_criteria or [f'Names engine revision {revision}, target {target_profile}, and source anchors for {", ".join(sorted(units))}.'])[:MAX_CRITERIA],
-            )]
-            if raw_outs:
-                outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
-            entry = node(
-                sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
-                [_judged(o) for o in outputs], desc_ids,
-                scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+            inputs = _attach_workspace_resources(
+                step,
+                _pull_inputs('inspect', preds) if preds else [dict(name='source', **{'from': 'task:source'})],
             )
+            is_root_inspect = (not preds) or sid == 'inspect_engine'
+            if is_root_inspect:
+                desc_ids = [str(o['id']) for o in desc_obs]
+                inspect_priority = [f"[{sid}] {step['objective']}"]
+                inspect_detail = [f"[{o['id']}] {o['statement']}" for o in desc_obs] or [
+                    f'Names engine revision {revision}, target {target_profile}, and source anchors for {", ".join(sorted(units)) or "scoped parts"}.'
+                ]
+                if engine_desc_stale:
+                    inspect_detail.append(
+                        f"[description_status] Engine ontology description is {engine_desc_status}; "
+                        f"verify source file anchors, symbols, and call paths directly against pinned commit {revision}."
+                    )
+                if acted_through['status']:
+                    inspect_detail.append(
+                        f"[acted_through] {acted_through['status']}; confirm acted-through call boundaries in pinned source."
+                    )
+                for n in _matched_needs_for_step(step, default_kinds={'description'}):
+                    inspect_detail.append(
+                        f"[{n['id']}] (need:{n.get('need') or 'description'}, met={n.get('met')}) {n.get('says') or n['id']}"
+                    )
+                for d in open_data['target_defects']:
+                    inspect_detail.append(f"[defect:{d.get('about') or 'target'}] {d.get('says') or d.get('quote') or ''}")
+                packed_inspect = _pack_criteria(inspect_priority, inspect_detail)
+                outputs = [dict(name='engine_map', kind='evidence', criteria=packed_inspect)]
+                if raw_outs:
+                    outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=packed_inspect) for o in raw_outs]
+                entry = node(
+                    sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
+                    [_judged(o) for o in outputs], desc_ids,
+                    scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+                )
+            else:
+                p_items, d_items, step_reqs = _step_specific_eval_items(step)
+                packed_sec = _pack_criteria(p_items, d_items)
+                default_out_name = _slug_id(f'{sid}_notes')
+                outputs = [dict(name=default_out_name, kind='evidence', criteria=packed_sec)]
+                if raw_outs:
+                    outputs = [dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=packed_sec) for o in raw_outs]
+                entry = node(
+                    sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
+                    [_judged(o) for o in outputs], step_reqs,
+                    scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+                )
             node_by_id[sid] = entry
             continue
 
         if skind == 'integrate':
             diff_caps = [cid for cid in scaps if capsules[cid]['builder']]
-            inputs = _pull_inputs('integrate', preds, preferred_kinds=('evidence', 'diff'))
+            inputs = _attach_workspace_resources(
+                step,
+                _pull_inputs('integrate', preds, preferred_kinds=('evidence', 'diff')),
+            )
+            sparts = {str(x) for x in (step.get('parts') or []) if str(x).strip()}
             outputs, verifiers, req_ids, covered = [], [], [], []
             for idx, cid in enumerate(diff_caps):
                 capsule = capsules[cid]
@@ -493,11 +1007,25 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 name = 'change' if len(diff_caps) == 1 else f'change_{idx + 1}'
                 matched_ac = _matching_ac(cid, is_pack=is_converter)
                 req_ids.extend(str(c['id']) for c in matched_ac)
-                criteria = [f'Implements the {component["name"].replace("_", " ")} as {cid} describes, touching only the files its source map allows.']
-                criteria.extend(_clip(c['statement']) for c in matched_ac)
-                criteria.extend(_clip(o) for o in component['correctness_obligations'][:4])
-                criteria.extend(_clip(n) for n in notes)
-                outputs.append(dict(name=name, kind='diff', criteria=criteria[:MAX_CRITERIA]))
+                part_hints = sparts | _part_keywords(cid)
+                cc_obs_clean = _sanitize_cc_obligations(
+                    component.get('correctness_obligations') or [],
+                    valid_ob_ids,
+                    allowed_task_parts,
+                    task_arm_ids,
+                )
+                int_priority = [
+                    f'Implements the {component["name"].replace("_", " ")} as {cid} describes, touching only the files its source map allows.',
+                ]
+                int_detail = [f"[{c['id']}] {c['statement']}" for c in matched_ac]
+                for s in stays:
+                    if not part_hints or s['part'] in part_hints or s['part'] == 'boundary':
+                        int_detail.append(f"[stays:{s['part']}] {s['summary']}")
+                for n in _matched_needs_for_step(step):
+                    int_detail.append(f"[{n['id']}] (need:{n.get('need') or 'input'}) {n.get('says') or n['id']}")
+                int_detail.extend(cc_obs_clean[:4])
+                int_detail.extend(notes)
+                outputs.append(dict(name=name, kind='diff', criteria=_pack_criteria(int_priority, int_detail)))
                 verifiers.append(dict(output=name, verifier=cid + '.verify',
                                       stage='fixture' if has_pack_v else 'native CC execution', review=True))
                 if has_pack_v:
@@ -505,10 +1033,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         1 for c in diff_caps
                         if capsules[c]['component'].get('change_kind') == 'converter' and 'verify_pack' in capsules[c]['verifiers']
                     ) == 1 else f'converted_pack_{idx + 1}'
-                    pack_criteria = [_clip(c['statement']) for c in matched_ac] or [
+                    pack_detail = [f"[{c['id']}] {c['statement']}" for c in matched_ac] or [
                         f'Converted weight pack passes {cid}.verify_pack and lists per-file sha256 and tensor census.'
                     ]
-                    outputs.append(dict(name=pack_name, kind='evidence', criteria=pack_criteria[:MAX_CRITERIA]))
+                    outputs.append(dict(name=pack_name, kind='evidence', criteria=_pack_criteria([], pack_detail)))
                     verifiers.append(dict(output=pack_name, verifier=cid + '.verify_pack',
                                           stage='native CC execution', review=True))
                 if cid in cap_to_unit:
@@ -534,7 +1062,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             continue
 
         if skind == 'merge':
-            inputs = _pull_inputs('integrate', preds, preferred_kinds=('diff', 'evidence'), all_matching=True)
+            inputs = _attach_workspace_resources(
+                step,
+                _pull_inputs('integrate', preds, preferred_kinds=('diff', 'evidence'), all_matching=True),
+            )
             covered = sorted({u for p in preds for u in diff_units_covered.get(p, [])})
             diff_units_covered[sid] = covered
             overlap = []
@@ -542,8 +1073,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 for b in covered[i + 1:]:
                     pair = pairs_map.get(frozenset((a, b)))
                     if pair and pair['files']:
-                        overlap.append(_clip(f'Where {a} and {b} both change {", ".join(pair["files"])}, '
-                                             'the merge keeps both behaviours and each switch still works alone.'))
+                        overlap.append(f'Where {a} and {b} both change {", ".join(pair["files"])}, '
+                                       'the merge keeps both behaviours and each switch still works alone.')
             has_downstream_merge = any(
                 oid != sid and sid in ancestors.get(oid, ()) for oid in merge_ids
             ) or any(
@@ -551,17 +1082,20 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 for other in ordered_steps
             )
             is_final = not has_downstream_merge
-            criteria = [
+            merge_priority = [
                 f'Contains the changes of {", ".join(covered) or "upstream branches"} and nothing else.',
                 'Each component keeps its own switch and stays off by default; any one can be enabled alone.',
-            ] + overlap
+            ]
+            merge_detail = list(overlap)
+            for s in stays:
+                merge_detail.append(f"[stays:{s['part']}] {s['summary']}")
             final_obs = [o for o in source_obs if not _is_pack_ob(o)]
             if is_final:
-                criteria.extend(_clip(o['statement']) for o in final_obs)
+                merge_detail.extend(f"[{o['id']}] {o['statement']}" for o in final_obs)
             merge_reqs = [str(o['id']) for o in final_obs] if is_final else []
             entry = node(
                 sid, 'integrate', 'merge', step['objective'], preds, inputs,
-                [dict(name='combined', kind='diff', criteria=criteria[:MAX_CRITERIA])],
+                [dict(name='combined', kind='diff', criteria=_pack_criteria(merge_priority, merge_detail))],
                 [dict(output='combined', review=True)], merge_reqs, scaps + HELPFUL['merge'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
@@ -575,21 +1109,27 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             if tool_cid:
                 capsule = capsules[tool_cid]
                 matched_ac = _matching_ac(tool_cid, is_pack=True)
-                inputs = _pull_inputs('build', preds, preferred_kinds=('evidence', 'diff', 'source_bundle'))
+                inputs = _attach_workspace_resources(
+                    step,
+                    _pull_inputs('build', preds, preferred_kinds=('evidence', 'diff', 'source_bundle')),
+                )
                 outputs, verifiers = [], []
                 if 'verify_recipe' in capsule['verifiers']:
                     outputs.append(dict(name='recipe', kind='evidence',
                                         criteria=['Names source pack digest, per-role target types and imatrix digest.']))
                     verifiers.append(dict(output='recipe', verifier=tool_cid + '.verify_recipe', stage='fixture', review=True))
-                pack_criteria = [_clip(c['statement']) for c in matched_ac] + [_clip(n) for n in notes]
-                if not pack_criteria:
-                    pack_criteria = [f'Output pack passes {tool_cid}.verify_pack.']
-                outputs.append(dict(name='compiled_pack', kind='evidence', criteria=pack_criteria[:MAX_CRITERIA]))
+                pack_priority = [_clip(step['objective'])]
+                pack_detail = [f"[{c['id']}] {c['statement']}" for c in matched_ac] + list(notes)
+                if not pack_detail:
+                    pack_detail = [f'Output pack passes {tool_cid}.verify_pack.']
+                packed_pack_criteria = _pack_criteria(pack_priority, pack_detail)
+                outputs.append(dict(name='compiled_pack', kind='evidence', criteria=packed_pack_criteria))
                 verifiers.append(dict(output='compiled_pack', verifier=tool_cid + '.verify_pack',
                                       stage='native CC execution', review=True))
-                has_later_packaging = bool(final_packaging_builds - {sid})
-                if not has_later_packaging or (raw_outs and any(o['kind'] in {'source_bundle', 'image'} for o in raw_outs)):
-                    outputs.append(dict(name='sources', kind='source_bundle', criteria=pack_criteria[:MAX_CRITERIA]))
+                is_sole_final_packager = (not candidate_engine_builds) and bool(tool_builds) and sid == tool_builds[-1]
+                explicit_ship_out = bool(raw_outs and any(o['kind'] in {'source_bundle', 'image'} for o in raw_outs))
+                if is_sole_final_packager or explicit_ship_out:
+                    outputs.append(dict(name='sources', kind='source_bundle', criteria=packed_pack_criteria))
                     verifiers.append(dict(output='sources'))
                 if tool_cid in selected_reasons:
                     derive(sid, 'selected_capsule', f'{tool_cid}: {selected_reasons[tool_cid]}')
@@ -600,17 +1140,75 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     extra_evidence=('mandatory_checks', 'semantic_assessment'),
                     step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
                 )
-            else:
-                inputs = _pull_inputs('build', preds, preferred_kinds=('diff', 'evidence'), all_matching=True,
-                                      skip_ports={'sources', 'image'})
-                build_reqs = [str(o['id']) for o in build_obs]
-                build_criteria = [f'One final source bundle for {model_name} against pinned commit {revision} ({target_profile}).']
-                build_criteria.extend(_clip(o['statement']) for o in build_obs)
+            elif _is_non_engine_prep_build(step):
+                inputs = _attach_workspace_resources(
+                    step,
+                    _pull_inputs('build', preds, preferred_kinds=('evidence', 'source_bundle', 'diff'))
+                    or [dict(name='source', **{'from': 'task:source'})],
+                )
+                prep_priority = [_clip(step['objective'])]
+                prep_detail = [
+                    f"[{n['id']}] (need:{n.get('need') or 'input'}, met={n.get('met')}) {n.get('says') or n['id']}"
+                    for n in _matched_needs_for_step(step, default_kinds={'input', 'instrument'})
+                ]
+                packed_prep = _pack_criteria(prep_priority, prep_detail)
                 if raw_outs:
-                    outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=build_criteria[:MAX_CRITERIA]) for o in raw_outs]
+                    outputs = [
+                        dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=packed_prep)
+                        for o in raw_outs
+                    ]
+                else:
+                    outputs = [dict(name='prepared_assets', kind='evidence', criteria=packed_prep)]
+                verifiers = [_judged(o) for o in outputs]
+                entry = node(
+                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
+                    [], scaps + ['factory.source_workbench', 'factory.lab_manager'],
+                    step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+                )
+                derive(sid, 'build_role', 'non_engine_asset_prep (omitted candidate engine build_obs)')
+            elif _is_reference_build(step):
+                inputs = _attach_workspace_resources(
+                    step,
+                    _pull_inputs('build', preds, preferred_kinds=('evidence',), skip_ports={'sources', 'image'})
+                    or [dict(name='source', **{'from': 'task:source'})],
+                )
+                ref_priority = [
+                    _clip(step['objective']),
+                    f'Compiles unmodified stock engine at pinned commit {revision} on {target_profile} with zero candidate diffs applied (source tree proven unchanged).',
+                ]
+                packed_ref = _pack_criteria(ref_priority, [])
+                if raw_outs:
+                    outputs = [
+                        dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=packed_ref)
+                        for o in raw_outs
+                    ]
+                else:
+                    outputs = [dict(name='sources', kind='source_bundle', criteria=packed_ref)]
+                verifiers = [_judged(o) for o in outputs]
+                entry = node(
+                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
+                    [], scaps + HELPFUL['build'],
+                    step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+                )
+                derive(sid, 'build_role', 'stock_reference_baseline (omitted candidate mutation build_obs)')
+            else:
+                inputs = _attach_workspace_resources(
+                    step,
+                    _pull_inputs('build', preds, preferred_kinds=('diff', 'evidence'), all_matching=True,
+                                 skip_ports={'sources', 'image'}),
+                )
+                build_reqs = [str(o['id']) for o in build_obs]
+                cand_priority = [
+                    _clip(step['objective']),
+                    f'One final candidate source bundle for {model_name} against pinned commit {revision} ({target_profile}) incorporating verified upstream changes.',
+                ]
+                cand_detail = [f"[{o['id']}] {o['statement']}" for o in build_obs]
+                packed_cand = _pack_criteria(cand_priority, cand_detail)
+                if raw_outs:
+                    outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=packed_cand) for o in raw_outs]
                 else:
                     outputs = [
-                        dict(name='sources', kind='source_bundle', criteria=build_criteria[:MAX_CRITERIA]),
+                        dict(name='sources', kind='source_bundle', criteria=packed_cand),
                         dict(name='image', kind='image', required=False,
                              criteria=['Optional: a factory-built image of the final build with its build receipt.']),
                     ]
@@ -620,44 +1218,120 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     build_reqs, scaps + HELPFUL['build'],
                     step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
                 )
+                derive(sid, 'build_role', 'candidate_engine_packaging')
             node_by_id[sid] = entry
             continue
 
         if skind == 'deliver':
-            ship_ref = None
-            for p in preds:
+            # Rank all source_bundle / image producers so candidate engine packaging beats tool packs & reference builds
+            scored_shippers: list[tuple[int, int, int, str, str]] = []
+            node_order = list(node_by_id.keys())
+            for idx, p in enumerate(node_order):
+                pnode = node_by_id[p]
+                out = next(
+                    (o for o in pnode.get('outputs', []) if o['kind'] in {'source_bundle', 'image'} and o.get('required', True)),
+                    None,
+                )
+                if not out:
+                    continue
+                if p in candidate_engine_builds and _step_has_diff_ancestor(p):
+                    tier = 4
+                elif p in candidate_engine_builds:
+                    tier = 3
+                elif p in tool_builds:
+                    tier = 2
+                else:
+                    tier = 1
+                in_preds = 1 if p in preds else 0
+                scored_shippers.append((tier, in_preds, idx, p, out['name']))
+
+            if scored_shippers:
+                scored_shippers.sort(reverse=True)
+                _, _, _, src_node, src_port = scored_shippers[0]
+                if src_node not in preds:
+                    preds.append(src_node)
+            else:
+                src_node, src_port = ('build_candidate', 'sources')
+
+            deliver_inputs: list[dict] = [dict(name='sources', **{'from': f'{src_node}.{src_port}'})]
+            seen_in = {'sources'}
+            seen_refs = {f'{src_node}.{src_port}'}
+
+            # Retain all distinct deliverable outputs (source_bundle, image, evidence) from deliver's predecessors
+            for p in list(preds):
                 pnode = node_by_id.get(p)
                 if not pnode:
                     continue
-                out = next((o for o in pnode.get('outputs', []) if o['kind'] in {'source_bundle', 'image'}), None)
-                if out:
-                    ship_ref = (p, out['name'])
-                    break
-            if ship_ref is None:
-                for p in reversed(list(node_by_id)):
-                    pnode = node_by_id[p]
-                    out = next((o for o in pnode.get('outputs', []) if o['kind'] in {'source_bundle', 'image'}), None)
-                    if out:
-                        ship_ref = (p, out['name'])
-                        if p not in preds:
-                            preds.append(p)
+                for out in pnode.get('outputs', []):
+                    if not out.get('required', True):
+                        continue
+                    if out['kind'] not in plan_checks.ACCEPTS['deliver']:
+                        continue
+                    ref = f"{p}.{out['name']}"
+                    if ref in seen_refs or len(deliver_inputs) >= MAX_NODE_INPUTS:
+                        continue
+                    in_name = _unique_in_name(out['name'], seen_in, p)
+                    deliver_inputs.append(dict(name=in_name, **{'from': ref}))
+                    seen_refs.add(ref)
+
+            # Also ensure no upstream compiled_pack / candidate build deliverable is orphaned across the DAG
+            already_consumed_refs = {
+                i['from']
+                for n in node_by_id.values()
+                for i in n.get('inputs', [])
+            } | seen_refs
+            for p in [*candidate_engine_builds, *tool_builds]:
+                pnode = node_by_id.get(p)
+                if not pnode or len(deliver_inputs) >= MAX_NODE_INPUTS:
+                    continue
+                for out in pnode.get('outputs', []):
+                    if not out.get('required', True) or out['kind'] not in plan_checks.ACCEPTS['deliver']:
+                        continue
+                    ref = f"{p}.{out['name']}"
+                    if ref in already_consumed_refs:
+                        continue
+                    if p not in preds:
+                        preds.append(p)
+                    in_name = _unique_in_name(out['name'], seen_in, p)
+                    deliver_inputs.append(dict(name=in_name, **{'from': ref}))
+                    seen_refs.add(ref)
+                    already_consumed_refs.add(ref)
+                    if len(deliver_inputs) >= MAX_NODE_INPUTS:
                         break
-            src_node, src_port = ship_ref or ('build_candidate', 'sources')
+
             arm_names = [a.get('id') for a in meas['arms'] if a.get('id')]
-            deliver_criteria = [
-                f'Delivers the verified artifact against pinned commit {revision} on {target_profile}.',
-                f'Verifies all {len(obligations)} contract obligations across arms [{", ".join(arm_names)}].',
+            deliver_priority = [
+                _clip(step['objective']),
+                f'Delivers verified artifact ({src_node}.{src_port}) against pinned commit {revision} on {target_profile} across arms [{", ".join(arm_names)}].',
             ]
+            deliver_detail: list[str] = []
             for item in obligations:
-                deliver_criteria.append(_clip(f"[{item['id']}] ({item['form']}) {item['statement']}"))
+                oid = str(item['id'])
+                if oid in withheld_by_id:
+                    w = withheld_by_id[oid]
+                    deliver_detail.append(
+                        f"[{oid}] ({item['form']}, withheld->{','.join(w['withheld'])}, until_then={w['until_then']}) "
+                        f"{item['statement']}"
+                    )
+                else:
+                    deliver_detail.append(f"[{oid}] ({item['form']}) {item['statement']}")
             for mid, mspec in meas['observed'].items():
-                deliver_criteria.append(_clip(f"[{mid}] ({mspec.get('kind')}) {mspec.get('quantity')} ({mspec.get('polarity', 'none')})"))
-            if open_data['needs']:
-                deliver_criteria.append(_clip('Open needs: ' + ', '.join(n['id'] for n in open_data['needs'])))
+                deliver_detail.append(
+                    f"[{mid}] ({mspec.get('kind')}, {mspec.get('polarity', 'none')}) {mspec.get('quantity')}"
+                )
+            for n in open_data['needs']:
+                deliver_detail.append(
+                    f"[{n['id']}] (need:{n.get('need') or 'input'}, met={n.get('met')}) {n.get('says') or n['id']}"
+                )
+            for s in stays:
+                deliver_detail.append(f"[stays:{s['part']}] {s['summary']}")
+            for d in open_data['target_defects']:
+                deliver_detail.append(f"[defect:{d.get('about') or 'target'}] {d.get('says') or d.get('quote') or ''}")
+
             entry = node(
                 sid, 'deliver', 'deliver', step['objective'], preds,
-                [dict(name='sources', **{'from': f'{src_node}.{src_port}'})],
-                [dict(name='lab_request', kind='lab_request', criteria=deliver_criteria[:MAX_CRITERIA])],
+                deliver_inputs,
+                [dict(name='lab_request', kind='lab_request', criteria=_pack_criteria(deliver_priority, deliver_detail))],
                 [dict(output='lab_request')], all_req_ids, scaps + HELPFUL['deliver'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
@@ -667,13 +1341,12 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
         # Generic autonomous step kinds: investigate, decide, tune, measure, accept, report
         preferred = ('source_bundle', 'image', 'evidence', 'diff') if skind in {'measure', 'accept', 'report'} else ('evidence', 'diff', 'source_bundle')
-        inputs = _pull_inputs(skind, preds, preferred_kinds=preferred)
-        is_post_or_eval = skind in {'measure', 'accept', 'report', 'tune'} or sid in deliver_deps
-        stage_obs = (eval_obs or obligations) if is_post_or_eval else []
-        stage_req_ids = [str(o['id']) for o in stage_obs]
-        if is_post_or_eval:
-            stage_req_ids = list(dict.fromkeys([*stage_req_ids, *meas['observed'].keys()]))
-        stage_criteria = [_clip(o['statement']) for o in stage_obs] or [_clip(step['objective'])]
+        inputs = _attach_workspace_resources(
+            step,
+            _pull_inputs(skind, preds, preferred_kinds=preferred),
+        )
+        p_criteria, d_criteria, stage_req_ids = _step_specific_eval_items(step)
+        packed_stage_criteria = _pack_criteria(p_criteria, d_criteria)
 
         verifier_cap = None
         for cid in scaps:
@@ -687,10 +1360,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 break
 
         default_kind = 'diff' if skind == 'tune' else 'evidence'
-        default_name = 'smoke_evidence' if sid == 'verify_smoke' else ('tuned_diff' if skind == 'tune' else 'stage_out')
+        default_name = 'smoke_evidence' if sid == 'verify_smoke' else ('tuned_diff' if skind == 'tune' else _slug_id(f'{sid}_out'))
         outs_spec = raw_outs or [{'name': default_name, 'kind': default_kind}]
         outputs = [
-            dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=stage_criteria[:MAX_CRITERIA])
+            dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=packed_stage_criteria)
             for o in outs_spec
         ]
         verifiers = []

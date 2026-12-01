@@ -98,9 +98,18 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
     cc_res = selection.get('cc_resolution') or {}
     part_to_cap = cc_res.get('part_to_capsule') or {}
     unchanged_parts = {
-        str(p['part'])
-        for p in (selection.get('unchanged_parts') or [])
-        if isinstance(p, dict) and p.get('part')
+        *(str(p) for p in (selection.get('relied_on_parts') or []) if isinstance(p, str) and p),
+        *(str(p) for p in (selection.get('acted_through_parts') or []) if isinstance(p, str) and p),
+        *(
+            str(p['part'])
+            for p in (selection.get('unchanged_parts') or [])
+            if isinstance(p, dict) and p.get('part')
+        ),
+        *(
+            str(s['part'])
+            for s in (selection.get('stays') or [])
+            if isinstance(s, dict) and s.get('part') and s['part'] not in part_to_cap
+        ),
     }
     gaps = {g['part']: g for g in (cc_res.get('gaps') or [])}
     candidates = selection.get('candidates') or []
