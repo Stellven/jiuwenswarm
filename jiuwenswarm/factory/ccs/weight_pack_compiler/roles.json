@@ -1,5 +1,9 @@
 {
   "capabilities": {
+    "inspect_pack": {
+      "for": "actor",
+      "kind": "tool"
+    },
     "plan_recipe": {
       "for": "actor",
       "kind": "tool"

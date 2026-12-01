@@ -473,6 +473,9 @@ def _candidate_problem(host, task_id, node, check):
     if verifier and ('inputs_sha256' in check or verifier.get('call')) and 'file_digests' not in check:
         return 'the verifier inputs predate file digest checks; submit a new check'
     try:
+        if check.get('kind') == 'lab_request' and (check.get('found') or {}).get('delivery'):
+            # A newer lab submission can supersede this verdict between review and graph closure.
+            NodeChecks(host)._lab_request(host.get_task(task_id), node, check['refs'])
         if 'sibling_checks' in check:
             _require_siblings(host, task_id, node, check['sibling_checks'])
         if verifier.get('release'):
@@ -1785,6 +1788,12 @@ class NodeChecks:
             worker_keys = set(supplied) - host_keys
         else:
             worker_keys = set(supplied)
+            retained = self._retained_pack_inputs(task_id, node_id, entry, refs)
+            if retained:
+                if any(key in retained and value != retained[key] for key, value in supplied.items()):
+                    raise CheckError('The retained pack checker uses the operator-admitted proof and recipe')
+                verifier_inputs = {**supplied, **retained}
+                worker_keys -= retained.keys()
         if verifier_inputs and not entry.get('verifier'):
             raise CheckError(f'Output {entry["name"]} has no capsule verifier to take verifier_inputs')
         verifier_inputs = pin_inputs(entry, verifier_inputs)
@@ -1805,6 +1814,32 @@ class NodeChecks:
         if not checkout:
             raise CheckError(f'Output {entry["name"]} is a diff: pass the checkout')
         return self._start_diff(task, node, entry, checkout, diff_path, verifier_inputs, request_context)
+
+    def _retained_pack_inputs(self, task_id, node_id, entry, refs):
+        if entry.get('verifier') != 'weights.build_weight_pack_compiler.verify_pack':
+            return {}
+        if set(entry.get('inputs', {})) & {'retained', 'recipe', 'source_pack', 'target', 'expect_bytes_range'}:
+            return {}  # a final's explicit checker policy takes precedence
+        admitted = []
+        for evidence_id in (refs or {}).get('evidence_ids', []):
+            record = self.store.read(task_id, evidence_id)
+            values = record.get('values', {})
+            if (record.get('kind') == 'operator_input' and record.get('host_run')
+                    and values.get('node_id') == node_id and 'retained_pack_check' in values):
+                admitted.append((values['retained_pack_check'], record['source_artifacts']))
+        if not admitted:
+            return {}
+        if len(admitted) != 1:
+            raise CheckError('Retained pack checking requires exactly one operator-admitted proof')
+        policy, artifacts = admitted[0]
+        proof_id, recipe_id = policy['proof_artifact'], policy['recipe_artifact']
+        if proof_id not in artifacts or recipe_id not in artifacts:
+            raise CheckError('Retained proof and recipe must be retained as source artifacts')
+        proof = self.store.read_artifact(task_id, proof_id)
+        recipe = self.store.read_artifact(task_id, recipe_id)
+        return dict(retained=dict(path=str(self.store.home / proof['location']), sha256=proof['sha256']),
+                    recipe=str(self.store.home / recipe['location']), target=policy['target'],
+                    expect_bytes_range=policy['expect_bytes_range'])
 
     def _start_decision(self, task, node, context, selector, candidates, claim, background):
         from .final_binding import freeze_binding
@@ -3158,9 +3193,41 @@ class NodeChecks:
             missing = sorted(r for r in contract_node.get('requirement_ids', []) if r not in tested.get(kinds.get(r), set()))
         if missing:
             raise CheckError('the lab task does not test ' + ', '.join(missing))
-        return dict(request_id=request_id, package_id=sent['values']['package_id'], contract_sha256=package_digest,
-                    tests=[t['id'] for t in lab_task['tests']],
-                    artifacts=['lab-package:' + sent['values']['package_id']])
+        found = dict(request_id=request_id, package_id=sent['values']['package_id'], contract_sha256=package_digest,
+                     tests=[t['id'] for t in lab_task['tests']],
+                     artifacts=['lab-package:' + sent['values']['package_id']])
+        release_digest = (package.get('release') or {}).get('digest')
+        if release_digest:
+            found['release_digest'] = release_digest
+        report_id = refs.get('report_id')
+        from .lab_manager import latest_report_requests, requires_lab_report
+        delivery = sent['values'].get('delivery')
+        if requires_lab_report(node) and not delivery:
+            raise CheckError('The node contract requires a report-bound request from its current dispatch')
+        if delivery:
+            from .final_binding import frozen_binding
+            host = getattr(self.store, '_store', self.store)
+            binding = frozen_binding(host, task['task_id'], node['node_id'])
+            if not binding or binding['digest'] != delivery['dispatch']:
+                raise CheckError('The lab request belongs to another delivery dispatch')
+            if (delivery.get('node_id') != node['node_id'] or delivery.get('final_digest') != binding['final_digest']
+                    or latest_report_requests(host, task['task_id'], {node['node_id']: binding}).get(node['node_id']) != request_id):
+                raise CheckError('The lab request is not the current request for this delivery final and dispatch')
+            if not report_id:
+                raise CheckError('refs.report_id is required for a delivery that awaits the lab report')
+            found['delivery'] = delivery
+        if report_id:
+            if report_id != request_id + ':report':
+                raise CheckError('refs.report_id must name the report for this lab request')
+            report = self.store.read(task['task_id'], report_id)
+            values = report['values']
+            if (report['kind'] != 'lab_report' or not values.get('valid') or values.get('verdict') != 'pass'
+                    or values.get('request_id') != request_id or values.get('package_id') != found['package_id']
+                    or values.get('contract_sha256') != package_digest or values.get('release_digest') != release_digest):
+                raise CheckError('The lab report must pass for this request, package, contract and release')
+            found['evidence_ids'] = [report_id]
+            found['artifacts'].extend(report['source_artifacts'])
+        return found
 
     def _evidence(self, task, node, refs):
         ids = refs.get('evidence_ids') if isinstance(refs, dict) else None

@@ -724,9 +724,12 @@ class Controller:
                         state.pop('stop_reason', None)
                     work = _sched.next_work(self.store, task_id)
                     pending_checks = pending_decisions(self.store, task_id)
-                    work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in pending_checks]
-                    if pending_checks and not work['runnable']:
-                        await self.sleep(min(1, remaining['wall_clock_s']))
+                    from .lab_manager import pending_reports
+                    pending_lab = pending_reports(self.store, task_id, work['runnable'])
+                    blocked = pending_checks | pending_lab
+                    work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in blocked]
+                    if blocked and not work['runnable']:
+                        await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
                         continue
                     if work['runnable']:
                         from .parallel_run import serial_node_turn
@@ -779,10 +782,7 @@ class Controller:
         task = self.store.get_task(task_id)
         from .taskgraph import plan_get
         nodes = plan_get(self.store, task_id)['nodes']
-        managed = {n['node_id'] for n in nodes if n.get('final_contract') and 'ccs' in (n.get('check') or {})}
-        halts = [h for h in halt_policy.find(self.store, task_id, nodes, task)
-                 if not (h['node_id'] in managed and h['key'].startswith('checks:'))]
-        new = halt_policy.halt(self.store, task_id, state, halts)
+        new = halt_policy.halt(self.store, task_id, state, halt_policy.find(self.store, task_id, nodes, task))
         self._save(task_id, state)
         if new:
             return new
@@ -989,7 +989,17 @@ class Controller:
         """Return the nodes that received a revise turn after a failed check."""
         from . import scheduler_actions as actions
         actions.close_failed_attempts(self.store, task_id)
-        return [f['node_id'] for f in actions.failures(self.store, task_id)
+        failures = actions.failures(self.store, task_id)
+        if not failures:
+            return []
+        from . import halt_policy
+        from .taskgraph import plan_get
+        limit = halt_policy.policy(self.store.get_task(task_id))['failed_checks_in_a_row']
+        halts = halt_policy.check_streaks(self.store, task_id, plan_get(self.store, task_id)['nodes'], limit)
+        if any(h['key'] not in state.get('halts_seen', []) for h in halts):
+            # Leave the failure in place for the next halt check. Still record an exhausted scheduler budget.
+            failures = [f for f in failures if f['attempts'] >= f['max_attempts']]
+        return [f['node_id'] for f in failures
                 if self._run_scheduler_node(task_id, state, f['node_id'], f['check_id'])]
 
     def _stuck_reason(self, state):

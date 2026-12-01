@@ -499,3 +499,91 @@ def test_blocked_verifier_reason_carries_the_diagnostics():
     passed, _, reason = assess(receipt, 'native CC execution')
     assert not passed and reason == "verifier call blocked: INVALID_INPUT (Missing input ports: ['pack', 'source_pack'])"
     assert assess(dict(state='failed', reason='X'), 'fixture')[2] == 'verifier call failed: X'
+
+
+def test_report_required_delivery_closes_on_current_request(store, contract_capsules, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import final_binding
+    from jiuwenswarm.factory.lab_manager import pending_reports
+    from jiuwenswarm.factory.node_finalize import draft_final
+    from test_lab_manager import build
+
+    task_id = 'report-required'
+    declaration = tiny_nodes()['nodes'][-1]
+    declaration.pop('predecessors')
+    declaration.pop('inputs')
+    declaration['outputs'][0]['require_report'] = True
+    path = write_contract(tmp_path, dict(format=node_contract.FORMAT, nodes=[declaration]))
+    store.create_task(dict(task_id=task_id, objective='receive report', contract_id=path))
+    task = store.get_task(task_id)
+    monkeypatch.setenv('FACTORY_NODE_ID', 'deliver')
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
+    manager = LabManager(store, route='mailbox')
+    subjects = {name: dict(kind='native_build', identity=dict(executable_sha256=digest),
+                          build_attempt_id=build(store, task_id, digest))
+                for name, digest in [('cache', 'e' * 64), ('stock', 'a' * 64)]}
+    package = manager.compose(task_id, lab_task(subjects), contract_id=path, node_id='deliver')['package_id']
+    send_only = manager.send(task_id, package, 'before-final')['request_id']
+    seed_plan(store, task)
+    store.advance_decision(task_id, 0, {'hypothesis': 'receive the report'})
+    weak = draft_final(dict(declaration, stage='preliminary'))
+    weak['outputs'][0].pop('require_report')
+    refused = scheduler.finalize(store, task_id, 'deliver', weak, 'omit report')
+    assert not refused['admitted'] and 'passing lab report remains required' in str(refused['problems'])
+    finalize_planned_node(store, task_id, 'deliver')
+    binding = final_binding.freeze_binding(store, task_id, 'deliver', ccs_roots=[contract_capsules])
+    node, = plan_get(store, task_id)['nodes']
+    first = manager.send(task_id, package, 'first', wait_for_report=False)['request_id']
+    current = manager.send(task_id, package, 'current')['request_id']
+    origin = store.read(task_id, current + ':request')['values']['delivery']
+    assert origin == dict(node_id='deliver', dispatch=binding['digest'], final_digest=binding['final_digest'])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[contract_capsules])
+    def verify(request_id, report_id=None):
+        refs = dict(request_id=request_id)
+        if report_id:
+            refs['report_id'] = report_id
+        return checks.host_check(task, node, node['check']['outputs'][0], refs)
+    assert pending_reports(store, task_id, [node]) == {'deliver'}
+    assert not verify(send_only)['passed']
+    assert not verify(current)['passed']
+    assert not verify(current, first + ':report')['passed']
+    agent = LabAgent(manager.mailbox, 'spark-lab', 'operator', 'spark-gb10')
+    samples = tmp_path / 'samples.json'
+    samples.write_text('[50,49,23,24]')
+    agent.accept(current)
+    agent.report(current, good_report(), {'samples': samples})
+    report = manager.report(task_id, current)
+    assert report['valid']
+    assert pending_reports(store, task_id, [node]) == set()
+    assert verify(current, report['evidence_id'])['passed']
+    agent.accept(first)
+    agent.report(first, good_report(), {'samples': samples})
+    superseded = manager.report(task_id, first)
+    assert superseded['valid']
+    assert not verify(first, superseded['evidence_id'])['passed']
+    ids, verdict = judge_candidate(checks, task_id, 'deliver',
+                                  {'lab_request': {'refs': dict(request_id=current, report_id=report['evidence_id'])}})
+    assert verdict['passed'], verdict
+    def close(evidence):
+        return plan_patch(store, task_id, {'update': [dict(node_id='deliver', state='done', evidence_ids=evidence)]},
+                          plan_get(store, task_id)['rev'], 1)
+
+    newest = manager.send(task_id, package, 'newest')['request_id']
+    with pytest.raises(ValueError, match='current request'):
+        close(ids)
+    agent.accept(newest)
+    agent.report(newest, good_report(), {'samples': samples})
+    new_report = manager.report(task_id, newest)
+    ids, verdict = judge_candidate(checks, task_id, 'deliver',
+                                   {'lab_request': {'refs': dict(request_id=newest, report_id=new_report['evidence_id'])}})
+    assert verdict['passed'], verdict
+    close(ids)
+    assert scheduler.next_work(store, task_id)['delivered']
+
+    from jiuwenswarm.factory.taskgraph import operator_patch
+    operator_patch(store, task_id, 'reopen', 'deliver', 'new dispatch')
+    finalize_planned_node(store, task_id, 'deliver')
+    new_binding = final_binding.freeze_binding(store, task_id, 'deliver', ccs_roots=[contract_capsules])
+    assert new_binding['digest'] != binding['digest']
+    node, = plan_get(store, task_id)['nodes']
+    assert not verify(newest, new_report['evidence_id'])['passed']
+    assert pending_reports(store, task_id, [node]) == set()

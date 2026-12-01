@@ -382,11 +382,13 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 if n.get('state') == 'running' or node_attempts_active(host, task_id, key, ACTIVE)}
             held = {r: key for key in occupied if key in graph_nodes for r in hold(graph_nodes[key])}
             pending_checks = actions.pending_decisions(host, task_id, busy)
+            from .lab_manager import pending_reports
+            pending_lab = pending_reports(host, task_id, work['runnable'])
             blocked = {}
             for item in work['runnable']:
                 key = item['node_id']
                 info = nodes.get(key, {})
-                if key in busy or key in pending_checks:
+                if key in busy or key in pending_checks or key in pending_lab:
                     continue
                 if key in merge_failed and merge_failed[key]['graph_rev'] == work['graph_rev']:
                     blocked[key] = 'merge conflict: record ' + merge_failed[key]['record']
@@ -417,6 +419,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             # Nothing in flight and nothing dispatched.
             if pending_checks:
                 await c.sleep(min(1, remaining['wall_clock_s']))
+                continue
+            if pending_lab:
+                await c.sleep(min(5, remaining['wall_clock_s']))
                 continue
             if any(a['state'] in ACTIVE for a in c._snapshot(task_id)['attempts']):
                 await c.sleep(min(15, remaining['wall_clock_s']))

@@ -1,0 +1,19 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "bbbe819366ef97838993e3fcb4603cae69c8203f9c7664cad1a5f816537ea9eb",
+      "from_commit": "f045aa673e486e50b8815ba0bad6cb9376f175a1",
+      "to_version": "1.1.2",
+      "to_release": "86a14d281dfe60efc8a988c272afadc61434678c2b6559679e835ffa4c249c4e",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Expose digest-bound release sealing, release-aware compose and opt-in report waiting to the lab manager actor."
+    }
+  ]
+}

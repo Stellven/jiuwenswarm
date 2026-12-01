@@ -1,8 +1,8 @@
 """When the controller stops a run for an operator (a person or a repair agent), and the step checkpoints.
 
 Halts (always on; thresholds from task constraints.halt_policy):
-- a node output failed its node check `failed_checks_in_a_row` times in a row (default 2): the worker is not
-  converging and someone should look before it spends more turns;
+- a whole-node verdict, or a standalone output check, failed `failed_checks_in_a_row` times in a row
+  (default 2). Capsule sign-offs and their measurements belong to the node's bounded repair loop.
 - a capped run failed on the machine or the host (codes in `infra_codes`: MACHINE_BUSY, MEMORY_LOW,
   UNEXPECTED, SERVER_EXIT, DISK, SOURCE, STATE), or the same recipe failed `failed_runs_in_a_row` times
   in a row on one node (default 2).
@@ -38,25 +38,53 @@ def _observations(host, task_id, kind):
     return [(obs_id, json.loads(values)) for obs_id, values in rows]
 
 
+def check_streaks(host, task_id, graph_nodes, limit):
+    """Check-streak halts based on decisions at the node's acceptance boundary."""
+    streak = {}
+    finished_requests = set()
+    from .node_check import _later
+    live = {n['node_id']: n for n in graph_nodes if n['state'] not in {'done', 'cancelled', 'superseded'}}
+    later = {key: _later(host, task_id, node) for key, node in live.items()}
+    for obs_id, v in _observations(host, task_id, 'node_check'):
+        node_id = v.get('node_id')
+        if node_id not in live or v.get('state') != 'finished' or v.get('outcome') not in {None, 'pass', 'fail'}:
+            continue
+        if later[node_id] is not None and obs_id not in later[node_id]:
+            continue  # before the node's latest restart (a reopen or a scheduler revision): its streak starts again
+        node = live[node_id]
+        output = v.get('output', 'change')
+        if 'ccs' in (node.get('check') or {}):
+            if output != 'node' or 'subjects' not in v:
+                continue  # CC sign-offs and tool rows are subordinate, including a tool output named "node".
+            generation = v.get('generation') or {}
+            if generation.get('final') != node.get('final_contract') or generation.get('reopen') != node.get('checks_after'):
+                continue  # a worker can write its receipt after its generation ended
+        key = (node_id, output)
+        if v.get('request_seq') is not None:
+            request = (*key, v['request_seq'])
+            if request in finished_requests:
+                continue
+            finished_requests.add(request)
+        if v['passed']:
+            streak.pop(key, None)
+        else:
+            streak.setdefault(key, {}).setdefault(v.get('key') or obs_id, obs_id)
+    halts = []
+    for (node_id, output), receipts in streak.items():
+        if len(receipts) >= limit:
+            failed = list(receipts.values())
+            subject = (f'node {node_id} failed whole-node verification' if 'ccs' in (live[node_id].get('check') or {})
+                       else f'output {output} of {node_id} failed its node check')
+            halts.append(dict(key=f'checks:{node_id}:{output}:{failed[-1]}', node_id=node_id, evidence=failed,
+                              reason=f'{subject} {len(failed)} times in a row'))
+    return halts
+
+
 def find(host, task_id, graph_nodes, task):
     """Halts that apply now: [{key, node_id, reason, evidence}]."""
     p = policy(task)
-    halts = []
-    live = {n['node_id']: n for n in graph_nodes if n['state'] not in {'done', 'cancelled', 'superseded'}}
-    streak = {}
-    from .node_check import _later
-    later = {key: _later(host, task_id, node) for key, node in live.items()}
-    for obs_id, v in _observations(host, task_id, 'node_check'):
-        if v.get('node_id') not in live or v.get('state') != 'finished' or v.get('outcome') == 'error':
-            continue
-        if later[v['node_id']] is not None and obs_id not in later[v['node_id']]:
-            continue  # before the node's latest restart (a reopen or a scheduler revision): its streak starts again
-        key = (v['node_id'], v.get('output', 'change'))
-        streak[key] = [] if v['passed'] else streak.get(key, []) + [obs_id]
-    for (node_id, output), failed in streak.items():
-        if len(failed) >= p['failed_checks_in_a_row']:
-            halts.append(dict(key=f'checks:{node_id}:{output}:{failed[-1]}', node_id=node_id, evidence=failed,
-                              reason=f'output {output} of {node_id} failed its node check {len(failed)} times in a row'))
+    halts = check_streaks(host, task_id, graph_nodes, p['failed_checks_in_a_row'])
+    live = {n['node_id'] for n in graph_nodes if n['state'] not in {'done', 'cancelled', 'superseded'}}
     runs = {}
     for obs_id, v in _observations(host, task_id, 'capped_run'):
         node_id = v.get('node_id')

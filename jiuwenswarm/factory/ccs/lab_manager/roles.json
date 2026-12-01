@@ -20,6 +20,10 @@
       "for": "actor",
       "kind": "tool"
     },
+    "release": {
+      "for": "actor",
+      "kind": "tool"
+    },
     "reply": {
       "for": "actor",
       "kind": "tool"

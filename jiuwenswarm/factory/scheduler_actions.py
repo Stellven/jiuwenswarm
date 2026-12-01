@@ -698,11 +698,21 @@ def reopen_for_merge(store, task_id, node_id, predecessor, rationale, worker_bri
 
 # -- capsule requests ----------------------------------------------------------------------------------------
 
-def _release(cc_id):
-    from .final_binding import release_digest
-    from .scheduler import catalog
+def _repair_target(host, task, graph, node, contracts, cc_id, known, selected):
+    from .final_binding import release_digest, require_for_node
     from .scheduler_brief import ccs_root
-    entry = catalog().get(cc_id)
+
+    if node.get('final_contract'):
+        final = require_for_node(host, task, node, purpose='requesting a capsule repair',
+                                 graph=graph, document=contracts)
+        proposal = host.read(task['task_id'], final['record_id'])['values']
+        release = proposal.get('cc_releases', {}).get(cc_id)
+        if release:
+            return proposal['cc_versions'][cc_id], release
+    if cc_id in selected:
+        pin = selected[cc_id]
+        return pin['version'], pin['release']
+    entry = known.get(cc_id)
     if not entry:
         return None, None
     return entry.get('version'), release_digest(ccs_root() / entry['folder'])
@@ -727,12 +737,14 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
         if kind not in CC_KINDS:
             found.append('kind is one of ' + ', '.join(CC_KINDS))
         known = catalog()
+        selected = selected_capsules(host, task_id, node_id)
+        available = known.keys() | selected.keys()
         cc = target.get('cc') if isinstance(target, dict) else None
         if not isinstance(cc, str) or not ID.fullmatch(cc):
             found.append('a capsule request names its target capsule id in target.cc')
-        elif kind in ('fix', 'revise') and (cc not in known or set(target) - {'cc', 'version'}):
+        elif kind in ('fix', 'revise') and (cc not in available or set(target) - {'cc', 'version'}):
             found.append('a fix or revise names a target {cc, version?} from the capsule catalog')
-        elif kind == 'new' and (cc in known or set(target) != {'cc'}):
+        elif kind == 'new' and (cc in available or set(target) != {'cc'}):
             found.append('a new capsule request names a target {cc} absent from the catalog')
         if kind == 'new' and not _text(request.get('capability')):
             found.append('a new capsule request describes the capability it needs')
@@ -748,9 +760,11 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
                                               outcome='owner_decision_needed' if owner else 'stale' if stale else 'malformed',
                                               turn_id=turn.split('.')[0] if isinstance(turn, str) else None), now)
             return dict(admitted=False, node_id=node_id, problems=problems)
-        version, release = _release(target['cc']) if kind in ('fix', 'revise') else (None, None)
-        if kind in ('fix', 'revise') and not release:
-            raise ValueError(f'Cannot record the current release digest of capsule {cc}')
+        version, release = None, None
+        if kind in ('fix', 'revise'):
+            version, release = _repair_target(host, task, graph, node, contracts, cc, known, selected)
+            if not release:
+                raise ValueError(f'Cannot record the current release digest of capsule {cc}')
         row = host_record(host, task_id, CC_REQUEST_KIND, dict(
             node_id=node_id, kind=kind, target=target, capability=request.get('capability'),
             evidence_ids=request['evidence_ids'], why=request['why'], by=by, at=now,

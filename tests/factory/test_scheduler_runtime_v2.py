@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from jiuwenswarm.factory import final_binding, node_contract, node_finalize, scheduler, scheduler_actions
+from jiuwenswarm.factory import final_binding, halt_policy, node_contract, node_finalize, scheduler, scheduler_actions
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.node_check import NodeChecks
 from jiuwenswarm.factory.node_worker import actor_catalog
@@ -41,8 +41,11 @@ def graph_node(store, task, key):
     return next(n for n in plan_get(store, task)['nodes'] if n['node_id'] == key)
 
 
-def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2, manual_key='hand_written', planned_stage='preliminary'):
+def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2, manual_key='hand_written',
+               planned_stage='preliminary', halt_after=None):
     constraints = dict(parallel=dict(max_nodes=parallel), scheduler=dict(max_node_attempts=3))
+    if halt_after is not None:
+        constraints['halt_policy'] = dict(failed_checks_in_a_row=halt_after)
     if nodes is not None:
         document = dict(format=node_contract.FORMAT, nodes=[proposal(key, fix_turns=fix_turns) for key in nodes])
         # The fixture's normal contract validator requires a deliver leaf.
@@ -104,21 +107,24 @@ def decide(checks, task, node, selector, evidence):
 
 
 @pytest.mark.parametrize('cap', [1, 2], ids=['serial', 'parallel'])
-@pytest.mark.parametrize('handwritten', [False, True], ids=['declared', 'handwritten'])
-def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritten):
+@pytest.mark.parametrize(('handwritten', 'fail_node', 'halt_after'),
+                         [(False, False, None), (False, True, None), (True, True, None), (False, True, 1)],
+                         ids=['repair-in-place', 'declared-revision', 'handwritten-revision', 'whole-node-halt'])
+def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritten, fail_node, halt_after):
     monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
     with Store(tmp_path / 'home') as store:
         key, task = ('inspect-source' if handwritten else 'inspect'), 'repair'
         peer = 'inspect-peer' if handwritten else 'inspect_peer'
         keys = [key, peer] if cap == 2 else [key]
-        write_task(store, tmp_path, task, None if handwritten else keys, parallel=cap, manual_key=key)
+        write_task(store, tmp_path, task, None if handwritten else keys, parallel=cap, manual_key=key,
+                   halt_after=halt_after)
         if handwritten and cap == 2:
             plan_patch(store, task, {'add': [dict(node_id=peer, kind='inspect', title='Inspect the peer')]},
                        plan_get(store, task)['rev'], 1)
-        reviewer = ScriptedReview()
+        reviewer = ScriptedReview(fail_node=fail_node)
         reviews = {key: NodeChecks(store, reviewer=reviewer),
                    peer: NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))}
-        calls, actor_queries, inflight = [], [], set()
+        calls, actor_queries, rejected_parts, inflight = [], [], [], set()
         overlap = False
 
         def runner(home, task_id, node_id, mode='finalize', turn=None, check_id=None, **_):
@@ -163,6 +169,9 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritt
             evidence = store.append_observation(task, dict(values={'node_id': actor_node, 'source': 'fixture',
                                                                     'turn': len(actor_queries)}))
             signed = decide(reviews[actor_node], task, actor_node, 'cc:' + CC, evidence['obs_id'])
+            if not signed['passed']:
+                rejected_parts.append(signed)
+                assert not halt_policy.find(store, task, plan_get(store, task)['nodes'], store.get_task(task))
             if signed['passed']:
                 verdict = decide(reviews[actor_node], task, actor_node, 'node', evidence['obs_id'])
                 if verdict['passed']:
@@ -173,10 +182,34 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritt
 
         controller = Controller(store=store, facade=facade, scheduler=runner, grants=['process.exec'])
         status = asyncio.run(controller.run(task))
+        assert len({part['key'] for part in rejected_parts}) == 2
+        assert actor_queries[2]['final_contract'] == actor_queries[0]['final_contract']
+        assert [part['obs_id'] for part in rejected_parts] == [
+            query['capsule_repairs']['findings'][0]['obs_id'] for query in actor_queries[1:3]]
+        if not handwritten:
+            record = run_record(store, task)
+            row = next(n for n in record['nodes'] if n['node_id'] == key)
+            repairs = [a['values'] for a in record['actions'] if a['kind'] == scheduler_actions.FIX_TURN_KIND]
+            assert [r['used'] for r in repairs] == [1, 2]
+            assert [r['signoffs'] for r in repairs] == [[part['obs_id']] for part in rejected_parts]
+        if halt_after is not None:
+            assert status['outcome'] == 'paused' and 'halted for an operator' in status['stop_reason'], status
+            assert [mode for node, mode, _ in calls if node == key] == ['finalize']
+            assert [r['verdict'] for r in row['node_verdicts']] == ['fail']
+            halts = halt_policy._observations(store, task, 'operator_halt')
+            assert [v['evidence'] for _, v in halts] == [[row['node_verdicts'][0]['obs_id']]]
+            return
+        assert not halt_policy._observations(store, task, 'operator_halt')
         if not handwritten:
             assert status['outcome'] == 'paused', status
         assert all(graph_node(store, task, node)['state'] == 'done' for node in keys), status
         assert overlap is (cap == 2)
+        if not fail_node:
+            assert [mode for node, mode, _ in calls if node == key] == ['finalize']
+            assert len(actor_queries) == 3
+            assert [r['verdict'] for r in row['cc_signoffs']] == ['fail', 'fail', 'pass']
+            assert [r['verdict'] for r in row['node_verdicts']] == ['pass']
+            return
         assert [mode for node, mode, _ in calls if node == key] == ['finalize', 'revise']
         assert len(actor_queries) == 4
         assert 'capsule_repairs' not in actor_queries[0]
@@ -192,16 +225,11 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritt
             assert final['final']['node_id'] == scheduler.contract_node_id(key)
             assert final['reopen'] is not None
             return
-        record = run_record(store, task)
-        row = next(n for n in record['nodes'] if n['node_id'] == key)
         assert record['schema'] == 'factory.run-record/2'
         assert [r['verdict'] for r in row['cc_signoffs']] == ['fail', 'fail', 'pass', 'pass']
         assert [r['verdict'] for r in row['node_verdicts']] == ['fail', 'pass']
         assert row['cc_signoffs'][-1]['checker_kit_digest'] and row['cc_signoffs'][-1]['tool_rows_digest']
         assert row['node_verdicts'][0]['issues'][0]['what'] == 'Include the source origin'
-        repairs = [a['values'] for a in record['actions'] if a['kind'] == scheduler_actions.FIX_TURN_KIND]
-        assert [r['used'] for r in repairs] == [1, 2]
-        assert [r['signoffs'] for r in repairs] == [[c['obs_id']] for c in row['cc_signoffs'][:2]]
 
 
 @pytest.mark.parametrize('key', ['hand_written', 'hand-written'])

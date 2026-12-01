@@ -647,9 +647,11 @@ class LabManager:
                     or image['identity'].get('id') != stage.get('image_id')):
                 raise ValueError('The staged lab arms must use the checked container image and name its build attempt')
 
-    def send(self, task_id, package_id, idem_key):
+    def send(self, task_id, package_id, idem_key, *, wait_for_report=False):
         if not isinstance(idem_key, str) or not idem_key:
             raise ValueError('idem_key is required')
+        if not isinstance(wait_for_report, bool):
+            raise ValueError('wait_for_report must be a boolean')
         try:
             package = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + package_id))
         except NotFound:
@@ -658,7 +660,29 @@ class LabManager:
         _, current_digest = self._contract(task, package['contract']['id'])
         if package['contract']['sha256'] != current_digest:
             raise ValueError('The lab package was sealed under a stale contract. Compose it again.')
+        delivery = {}
+        node_id = package['origin'].get('node_id')
+        if node_id:
+            from .taskgraph import plan_get
+            graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), {})
+            wait_for_report = wait_for_report or requires_lab_report(graph_node)
+        if wait_for_report:
+            from .final_binding import frozen_binding, require_binding_current
+            if not node_id or node_id != os.environ.get('FACTORY_NODE_ID'):
+                raise ValueError('Only the delivery node that composed the package can await its report')
+            binding = frozen_binding(self.store, task_id, node_id)
+            if binding is None:
+                raise ValueError('Waiting for a report requires a frozen delivery dispatch')
+            require_binding_current(self.store, task_id, node_id, binding)
+            delivery = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
         request_id = 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+        try:
+            existing = self.store.read(task_id, request_id + ':request')['values']
+        except NotFound:
+            pass
+        else:
+            if existing.get('delivery', {}) != delivery:
+                raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
         self.mailbox.open_request(request_id, package)
         thread = self.mailbox.thread(request_id)
         transfer = None
@@ -685,6 +709,10 @@ class LabManager:
                       lab_task_id=package['lab_task']['lab_task_id'], contract=package['contract']['id'])
         if package.get('release'):
             values['release_digest'] = package['release']['digest']
+        if delivery:
+            values['delivery'] = delivery
+            if transfer is not None:
+                values['transfer'] = transfer
         self._observation(task_id, request_id + ':request', dict(
             kind='lab_request', values=values,
             source_artifacts=['lab-package:' + package_id],
@@ -806,6 +834,43 @@ ASSEMBLY_FLOOR_S = 60  # how long the lab may take to install shards from their 
 ASSEMBLY_BYTES_S = 100 << 20  # a conservative rate for reading, hashing and writing a shard on the lab
 
 
+def requires_lab_report(node):
+    return any(output.get('require_report') and output['kind'] == 'lab_request'
+               for output in (node.get('check') or {}).get('outputs', []))
+
+
+def latest_report_requests(store, task_id, bindings):
+    """The most recently sent report-bound request for each exact dispatch in the task."""
+    latest = {}
+    cursor = 0
+    while True:
+        page = store.query(task_id, kinds=['lab_request'], since=cursor)
+        if not page['items']:
+            return latest
+        cursor = page['cursor']
+        for item in page['items']:
+            sent = store.read(task_id, item['id'])['values']
+            delivery = sent.get('delivery', {})
+            node_id = delivery.get('node_id')
+            binding = bindings.get(node_id)
+            if (binding and binding['digest'] == delivery.get('dispatch')
+                    and binding['final_digest'] == delivery.get('final_digest')):
+                latest[node_id] = sent['request_id']
+
+
+def pending_reports(store, task_id, runnable):
+    """Find runnable deliveries awaiting a report for their current frozen dispatch."""
+    from .final_binding import frozen_binding
+    bindings = {node['node_id']: frozen_binding(store, task_id, node['node_id'])
+                for node in runnable if node.get('kind') == 'deliver'}
+    latest = latest_report_requests(store, task_id, bindings) if bindings else {}
+    if not latest:
+        return set()
+    mailbox = LabManager(store).mailbox
+    return {node_id for node_id, request_id in latest.items()
+            if mailbox.thread(request_id)['state'] not in TERMINAL}
+
+
 def dispatch(store, task_id, operation, inputs):
     from .api import fields
     if hasattr(store, '_check'):
@@ -847,7 +912,7 @@ def dispatch(store, task_id, operation, inputs):
         result.pop('document', None)
         return result
     if operation == 'send':
-        fields(inputs, {'package_id', 'idem_key'}, {'package_id', 'idem_key'})
+        fields(inputs, {'package_id', 'idem_key', 'wait_for_report'}, {'package_id', 'idem_key'})
         return manager.send(task_id, **inputs)
     if operation in {'status', 'report'}:
         fields(inputs, {'request_id'}, {'request_id'})

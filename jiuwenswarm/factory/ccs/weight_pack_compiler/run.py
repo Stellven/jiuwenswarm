@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "helpers"))
-from pack_check import load_recipe, verify_pack  # noqa: E402
+from gguf_pack import load_pack  # noqa: E402
+from pack_check import load_recipe, manifest_of, verify_pack, verify_retained_pack  # noqa: E402
 from recipe import plan_recipe  # noqa: E402
 from recipe_check import verify_recipe  # noqa: E402
 
@@ -51,8 +52,19 @@ def checked_pack(inputs, hash_default):
 
 
 def do_verify_pack(inputs):
-    checks, manifest = checked_pack(inputs, False)
+    if 'retained' in inputs:
+        checks, manifest = verify_retained_pack(
+            inputs['pack'], load_recipe(inputs.get('recipe')), inputs.get('expect_bytes_range'),
+            inputs.get('target'), inputs['retained'])
+    else:
+        checks, manifest = checked_pack(inputs, False)
     return result(checks, manifest=manifest)
+
+
+def do_inspect_pack(inputs):
+    manifest = manifest_of(load_pack(inputs['pack']))
+    detail = f"Read {len(manifest['files'])} shard headers and {manifest['tensors']} tensors"
+    return result([dict(name='pack_readable', status='pass', stage=STAGE, detail=detail)], manifest=manifest)
 
 
 def do_publish_manifest(inputs):
@@ -67,6 +79,7 @@ def do_publish_manifest(inputs):
 
 
 CAPABILITIES = {"plan_recipe": do_plan_recipe, "verify_recipe": do_verify_recipe, "verify_pack": do_verify_pack,
+                "inspect_pack": do_inspect_pack,
                 "publish_manifest": do_publish_manifest}
 
 

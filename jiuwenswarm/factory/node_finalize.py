@@ -404,6 +404,8 @@ def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
             found.append(f'output {name}: kind must stay {output.get("kind")}')
         if output.get('required', True) is not False and after.get('required', True) is False:
             found.append(f'output {name}: a required output stays required')
+        if output.get('require_report') and not after.get('require_report'):
+            found.append(f'output {name}: the passing lab report remains required')
         kept = _texts(after.get('criteria'))
         lost = [c for c in output.get('criteria', []) if canonical(c) not in kept]
         if lost:
