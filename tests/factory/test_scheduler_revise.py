@@ -148,9 +148,12 @@ def test_a_capsule_request_goes_to_a_configured_cc_factory(failing, monkeypatch,
     monkeypatch.setenv('FACTORY_CC_FACTORY', f'{sys.executable} -c "import sys,pathlib;'
                                              f'pathlib.Path(r\'{out}\').write_text(sys.stdin.read())"')
     result = scheduler_actions.request_cc(failing, 'rv', 'integrate', dict(
-        kind='new', capability='a fixture checker for the unset gate path', evidence_ids=[check], why='none exists'))
+        kind='new', target={'cc': 'test.unset_gate_checker'}, capability='a fixture checker for the unset gate path',
+        evidence_ids=[check], why='none exists'))
+    assert result['admitted'], result
     assert result['sent']['returncode'] == 0
     sent = json.loads(out.read_text())
+    assert sent['target'] == {'cc': 'test.unset_gate_checker'}
     assert sent['kind'] == 'new' and sent['task_id'] == 'rv' and sent['request_id'] == result['request_id']
     bad = scheduler_actions.request_cc(failing, 'rv', 'integrate', dict(kind='fix', target=dict(cc='made.up'),
                                                                         evidence_ids=[check], why='w'))

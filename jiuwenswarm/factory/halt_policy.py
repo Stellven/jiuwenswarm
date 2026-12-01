@@ -47,12 +47,12 @@ def find(host, task_id, graph_nodes, task):
     from .node_check import _later
     later = {key: _later(host, task_id, node) for key, node in live.items()}
     for obs_id, v in _observations(host, task_id, 'node_check'):
-        if v.get('node_id') not in live or v.get('state') != 'finished':
+        if v.get('node_id') not in live or v.get('state') != 'finished' or v.get('outcome') == 'error':
             continue
         if later[v['node_id']] is not None and obs_id not in later[v['node_id']]:
             continue  # before the node's latest restart (a reopen or a scheduler revision): its streak starts again
         key = (v['node_id'], v.get('output', 'change'))
-        streak[key] = [] if v.get('passed') else streak.get(key, []) + [obs_id]
+        streak[key] = [] if v['passed'] else streak.get(key, []) + [obs_id]
     for (node_id, output), failed in streak.items():
         if len(failed) >= p['failed_checks_in_a_row']:
             halts.append(dict(key=f'checks:{node_id}:{output}:{failed[-1]}', node_id=node_id, evidence=failed,
@@ -72,16 +72,13 @@ def find(host, task_id, graph_nodes, task):
         if len(failed) >= p['failed_runs_in_a_row']:
             halts.append(dict(key=f'runs:{node_id}:{recipe}:{failed[-1]}', node_id=node_id, evidence=failed,
                               reason=f'{len(failed)} {recipe} runs of {node_id} failed in a row'))
-    try:  # a node whose final revisions are used up and whose check failed again: the operator or planner decides
-        from .scheduler_actions import failures
-        for item in failures(host, task_id):
-            if item['attempts'] >= item['max_attempts']:
-                halts.append(dict(key=f'attempts:{item["node_id"]}:{item["check_id"]}', node_id=item['node_id'],
-                                  evidence=[item['check_id']],
-                                  reason=f'{item["node_id"]} failed its check under all {item["attempts"]} final '
-                                         'contracts the scheduler may give it (constraints.scheduler.max_node_attempts)'))
-    except ValueError:
-        pass
+    from .scheduler_actions import failures
+    for item in failures(host, task_id):
+        if item['attempts'] >= item['max_attempts']:
+            halts.append(dict(key=f'attempts:{item["node_id"]}:{item["check_id"]}', node_id=item['node_id'],
+                              evidence=[item['check_id']],
+                              reason=f'{item["node_id"]} failed its check under all {item["attempts"]} final '
+                                     'contracts the scheduler may give it (constraints.scheduler.max_node_attempts)'))
     return halts
 
 

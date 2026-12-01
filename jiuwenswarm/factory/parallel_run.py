@@ -95,7 +95,7 @@ async def _worker_turn(c, task_id, node_id, query, turn, session_id, checkout):
 async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     from . import scheduler as sched
     from . import scheduler_actions as actions
-    from .controller import ACTIVE, STALL_TURNS, SESSION_ERRORS, SCHEDULER_TRIES, SCHEDULER_MIN_TURN_S, _call_runner
+    from .controller import ACTIVE, STALL_TURNS, SESSION_ERRORS
     from .operator_notes import pending
     from .taskgraph import plan_get
     from .parallel import holds, integrate, node_signature, node_attempts_active, node_worktree, remove_node_worktrees
@@ -109,65 +109,14 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     runner = c.scheduler
     if runner is None:
         from .scheduler_agent import run_subprocess as runner
-    from .scheduler_agent import turn_seconds
 
-    async def scheduler_turn(key, attempt, budget, **mode):
-        turn = sched.issue_turn(host, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **mode)
-        _event(c, task_id, event='scheduler.start', node=key, mode=mode.get('mode', 'finalize'))
-        try:
-            code = await asyncio.to_thread(_call_runner, runner, c.home, task_id, key, attempt=attempt,
-                                           turn=turn['token'], timeout=budget, **mode)
-        except Exception:  # noqa: BLE001 - the turn still gets its outcome
-            code = 1
-        _event(c, task_id, event='scheduler.end', node=key)
-        return sched.close_turn(host, task_id, turn['turn_id'], code)
-
-    def to_finalize(key):
-        return any(i['node_id'] == key for i in sched.next_work(host, task_id).get('to_finalize', []))
-
-    async def finalize(key):
-        tries, outcomes = state.setdefault('finalize_tries', {}), state.setdefault('scheduler_outcomes', {})
-        while tries.get(key, 0) < SCHEDULER_TRIES:
-            if current(host, task_id):
-                return
-            if not to_finalize(key):  # reconciled: finalized by an earlier turn
-                tries.pop(key, None)
-                return
-            budget = c._turn_budget(task, state)
-            if budget is not None and budget < SCHEDULER_MIN_TURN_S:
-                outcomes[key] = 'timeout'
-                stuck[key] = 'timeout'
-                return
-            tries[key] = tries.get(key, 0) + 1
-            c._save(task_id, state)
-            ended = await scheduler_turn(key, tries[key], budget)
-            outcomes[key] = ended['outcome']
-            if not to_finalize(key):
-                tries.pop(key, None)
-                return
-            if ended['outcome'] in ('owner_decision_needed', 'unavailable') or current(host, task_id):
-                break
-        if to_finalize(key) and not current(host, task_id):
-            stuck[key] = outcomes.get(key, 'no outcome')
-
-    async def revise(item):
-        key, check = item['node_id'], item['check_id']
-        tries, outcomes = state.setdefault('revise_tries', {}), state.setdefault('scheduler_outcomes', {})
-        tag = f'{key}:{check}'
-        while tries.get(tag, 0) < SCHEDULER_TRIES:
-            if current(host, task_id) or not any(f['check_id'] == check for f in actions.failures(host, task_id)):
-                return
-            budget = c._turn_budget(task, state)
-            if budget is not None and budget < SCHEDULER_MIN_TURN_S:
-                outcomes[key] = 'timeout'
-                return
-            tries[tag] = tries.get(tag, 0) + 1
-            c._save(task_id, state)
-            ended = await scheduler_turn(key, tries[tag], budget, mode='revise', check_id=check)
-            outcomes[key] = ended['outcome']
-            c._scheduler_requests(task_id)
-            if ended['outcome'] in {'revised', 'cc_requested', 'replan_requested', 'owner_decision_needed', 'unavailable'}:
-                return
+    async def scheduler_node(key, check=None):
+        for turn_id, kwargs in c._scheduler_turns(task_id, state, key, check):
+            _event(c, task_id, event='scheduler.start', node=key, mode=kwargs.get('mode', 'finalize'))
+            code, error = await asyncio.to_thread(c._scheduler_runner_result, runner, task_id, key, **kwargs)
+            _event(c, task_id, event='scheduler.end', node=key)
+            c._end_scheduler_turn(task_id, state, key, turn_id, code, error)
+        c._save(task_id, state)
 
     async def node_turn(item, remaining):
         key = item['node_id']
@@ -275,48 +224,64 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
 
     try:
         while True:
-            c._scheduler_requests(task_id)
+            c._scheduler_requests(task_id, state)
             remaining = c._remaining(task, state)
             if remaining['wall_clock_s'] <= 0:
                 await cancel_all()
-                return finish('partial')
+                return finish('paused' if c._paused(task_id, state) else 'partial')
             c._reconcile(task_id)
-            stop = None
             if c._paused(task_id, state):
-                stop = 'paused'
-            elif not any(kind in {'finalize', 'revise'} for kind, _ in inflight):
+                if inflight:
+                    await drain(min(15, remaining['wall_clock_s']))
+                    continue
+                return finish('paused')
+            sched.reconcile_turns(host, task_id, running={node for kind, node in inflight if kind in {'finalize', 'revise'}})
+            if current(host, task_id):
+                continue  # reconciling an interrupted turn can expose a host validation error
+            busy = {key for _, key in inflight}
+            checking, failed_retries = actions.retry_check_errors(host, task_id, busy)
+            if checking:  # finish in-flight turns, then re-evaluate the check before any new dispatch
+                if inflight:
+                    await drain(min(1, remaining['wall_clock_s']))
+                elif not current(host, task_id):
+                    await c.sleep(min(1, remaining['wall_clock_s']))
+                continue
+            failures = actions.failures(host, task_id)
+            for item in failures:
+                key = item['node_id']
+                if key in busy or key in stuck:
+                    continue
+                if item['attempts'] >= item['max_attempts']:
+                    c._scheduler_gave_up(task_id, state, key, 'revise', 'cap', item['check_id'])
+                elif item['check_id'] in failed_retries:
+                    # A recovered check that returned a verdict gets the same revision opportunity as in serial.
+                    inflight['revise', key] = asyncio.create_task(scheduler_node(key, item['check_id']))
+                    busy.add(key)
+            if not any(kind in {'finalize', 'revise'} for kind, _ in inflight):
                 halted = c._halt(task_id, state)
                 c._manage(task_id, state)
                 if halted:
                     state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
                                             'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
-                    stop = 'paused'
-            if stop:  # no new dispatch; what is in flight finishes its current turn
-                if inflight:
-                    await drain(min(15, remaining['wall_clock_s']))
-                    continue
-                return finish(stop)
+                    if inflight:
+                        await drain(min(15, remaining['wall_clock_s']))
+                        continue
+                    return finish('paused')
             if not inflight and c._terminal_ready(task_id) and not (state.get('operator_notes') or pending(c.home, task_id, state)):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
-            sched.reconcile_turns(host, task_id, running={node for kind, node in inflight if kind in {'finalize', 'revise'}})
             work = sched.next_work(host, task_id)
-            busy = {node for _, node in inflight}
             for item in work.get('to_finalize', []):
                 key = item['node_id']
                 if key not in busy and key not in stuck:
-                    inflight[('finalize', key)] = asyncio.create_task(finalize(key))
+                    inflight[('finalize', key)] = asyncio.create_task(scheduler_node(key))
                     busy.add(key)
-            try:
-                failed = actions.failures(host, task_id)
-            except ValueError:
-                failed = []
-            for item in failed:
-                if item['node_id'] not in busy and item['attempts'] < item['max_attempts'] and \
-                        state.get('revise_tries', {}).get(f"{item['node_id']}:{item['check_id']}", 0) < SCHEDULER_TRIES:
-                    inflight[('revise', item['node_id'])] = asyncio.create_task(revise(item))
-                    busy.add(item['node_id'])
+            for item in failures:
+                key = item['node_id']
+                if key not in busy and key not in stuck:
+                    inflight['revise', key] = asyncio.create_task(scheduler_node(key, item['check_id']))
+                    busy.add(key)
             task_jobs = any(a['state'] in ACTIVE and not (a.get('request') or {}).get('node_id')
                             for a in c._snapshot(task_id)['attempts'])
             workers = sum(kind == 'node' for kind, _ in inflight)
@@ -335,6 +300,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     continue
                 if key in merge_failed and merge_failed[key]['graph_rev'] == work['graph_rev']:
                     blocked[key] = 'merge conflict: record ' + merge_failed[key]['record']
+                elif key in stuck:
+                    continue
                 elif info.get('idle', 0) >= STALL_TURNS:
                     blocked[key] = f'stalled: {STALL_TURNS} consecutive turns changed nothing on it'
                 elif per_node is not None and info.get('turns', 0) >= per_node:
@@ -358,11 +325,6 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 await drain(min(15, remaining['wall_clock_s']))
                 continue
             # Nothing in flight and nothing dispatched.
-            if stuck:
-                state['stop_reason'] = ('paused: the scheduler could not finalize the node contract of '
-                                        + ', '.join(f'{n} ({why})' for n, why in stuck.items())
-                                        + ' (see the scheduler_turn_outcome and node_contract_refusal records)')
-                return finish('paused')
             if any(a['state'] in ACTIVE for a in c._snapshot(task_id)['attempts']):
                 await c.sleep(min(15, remaining['wall_clock_s']))
                 c._save(task_id, state)
@@ -370,6 +332,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             if blocked and not work['delivered']:
                 state['stop_reason'] = 'no node can run: ' + '; '.join(f'{k} ({v})' for k, v in blocked.items())
                 return finish('partial')
+            if stuck:
+                state['stop_reason'] = c._stuck_reason(state)
+                return finish('paused')
             paused = c._paused_at(task_id)
             if paused:
                 state['stop_reason'] = 'paused at ' + '; '.join(f'{k} ({v})' for k, v in paused.items())

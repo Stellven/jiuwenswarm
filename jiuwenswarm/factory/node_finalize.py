@@ -331,10 +331,7 @@ def check_final(prelim, final, *, known_ccs=None):
     found = shape_problems(final)
     if found:
         return found
-    try:
-        return _compare(prelim, final, known_ccs)
-    except Exception as exc:  # noqa: BLE001 - a comparison never escapes the refusal path
-        return [f'the final contract could not be compared: {type(exc).__name__}: {exc}'[:300]]
+    return _compare(prelim, final, known_ccs)
 
 
 def _texts(values):
