@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import tarfile
 import time
@@ -137,12 +138,15 @@ def pack_section(files=None, manifest=None, root=None, trust_manifest=True, side
     if not members:
         raise ValueError('A pack needs at least one member')
     if parts:
-        from .pack_parts import is_gguf, parts_of
+        from .pack_parts import PackError, is_gguf, parts_of
         for member in members:
             path = sources[member['sha256']]
             if member.get('role', 'shard') != 'shard' or not is_gguf(path):
                 continue
-            found = parts_of(path)
+            try:
+                found = parts_of(path)
+            except (PackError, ValueError, struct.error):  # a header we cannot split: the shard travels whole
+                continue
             if found['sha256'] != member['sha256'] or found['size'] != member['size']:
                 raise ValueError(f'pack member {member["name"]}: content differs from its recorded digest')
             member['parts'] = found['parts']

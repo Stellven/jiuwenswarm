@@ -132,3 +132,56 @@ def test_two_machines_a_metadata_only_requant_moves_only_header_bytes_and_a_drop
     admitted = release.admit(sealed['document'], sealed['release_digest'], BlobStore(served / 'blobs'), verify=True)
     assert admitted['decision'] == 'admitted', admitted['problems']
     assert json.dumps(sealed['document']).find(str(tmp_path)) == -1  # no factory path leaves the factory
+
+
+def test_shard_parts_are_on_by_default_and_the_agent_api_takes_the_switch(factory, tmp_path):  # noqa: F811
+    from jiuwenswarm.factory.lab_manager import dispatch
+    store, _, _ = factory
+    pack = q2_pack(tmp_path / 'p')
+    assert all(m.get('parts') for m in LabManager(store).release('lt', pack_files=pack)['document']['pack']['members'])
+    off = dispatch(store, 'lt', 'release', dict(pack_files=[str(p) for p in pack], shard_parts=False))
+    document = json.loads(store.artifact_bytes('lt', 'release:' + off['release_digest']))
+    assert not any(m.get('parts') for m in document['pack']['members'])
+
+
+def test_concurrent_uploads_assemble_each_shard_once(tmp_path, monkeypatch):
+    """Upload threads finishing parts at once: one assembles a shard, the others neither repeat nor wait for it;
+    blobs_missing waits for it and then answers."""
+    import threading
+    import time
+    shard = q2_pack(tmp_path / 'a')[0]
+    found = pack_parts.parts_of(shard)
+    member = dict(name=shard.name, sha256=found['sha256'], size=found['size'], parts=found['parts'])
+    box = Mailbox(tmp_path / 'lab')
+    monkeypatch.setattr(Mailbox, 'package', lambda self, request_id: {'release': {'document': {'pack': {'members': [member]}}}})
+    for part in found['parts']:
+        box.blobs.put_file(pack_parts.Slice(shard, part['offset'], part['size']), part['sha256'])
+    calls, real = [], pack_parts.assemble
+
+    def slow(store, item):
+        calls.append(item['name'])
+        time.sleep(0.3)
+        return real(store, item)
+    monkeypatch.setattr(pack_parts, 'assemble', slow)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(box.assemble_shards('r', wait=False))) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert calls == [shard.name]  # one assembly, three skips
+    assert sorted(map(len, results)) == [0, 1, 1, 1]
+    assert box.assemble_shards('r') == [] and calls == [shard.name] and box.blobs.verify(member['sha256'], member['size'])
+
+
+def test_pinning_a_release_pins_its_shard_parts(tmp_path):
+    from jiuwenswarm.factory import cleanup
+    pack = q2_pack(tmp_path / 'p')
+    section, _ = release.pack_section(pack, parts=True)
+    document = tmp_path / 'release.json'
+    document.write_text(json.dumps({'document': {'pack': section}}))
+    store = tmp_path / 'blobs'
+    assert cleanup.main(['pin', '--store', str(store), 'r1', '--release', str(document)]) == 0
+    pinned = BlobStore(store).pinned()[0]
+    parts = {p['sha256'] for m in section['members'] for p in m['parts']}
+    assert parts and parts <= pinned and {m['sha256'] for m in section['members']} <= pinned
