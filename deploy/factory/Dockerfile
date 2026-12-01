@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # Software factory: controller + core, one image for linux/amd64 and linux/arm64.
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/factory/Dockerfile -t <repo>/factory:<tag> .
-# Targets: "factory" (default, last stage) and "codex" (adds the Codex CLI for agent runs).
-# The app itself (gateway + web on port 5175) is deploy/factory/Dockerfile.studio, a separate build context.
+# One target, "factory": the controller, core, capsules and toolchain, without agents.
+# Agents (the scheduler agent, node workers) run inside the JiuwenSwarm app, so they run in the studio image
+# (deploy/factory/Dockerfile.studio: the full app, the Codex CLI and the factory routes on port 5175).
 # Heavy ML extras (capsules that import numpy/safetensors) are opt-in: --build-arg EXTRAS="test ml".
 # Base images are pinned by index digest (multi-arch); deploy/factory/README.md "Bumping the base" says how to move them.
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
@@ -66,20 +67,6 @@ WORKDIR /opt/factory/src
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "jiuwenswarm.factory.cli", "--help"]
 HEALTHCHECK --interval=60s --timeout=20s --start-period=10s --retries=3 CMD ["python", "-m", "jiuwenswarm.factory.cli", "--help"]
-
-# Agents (scheduler, workers) call the Codex CLI; the factory core and the smoke tests do not.
-#   docker buildx build --target codex --build-arg CODEX_VERSION=<x.y.z> ...
-FROM base AS codex
-ARG CODEX_VERSION=0.172.0
-RUN --mount=type=cache,target=/root/.npm \
-    npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" && codex --version
-ARG SOURCE=""
-ARG REVISION=unknown
-LABEL org.opencontainers.image.title="jiuwenswarm-factory-codex" org.opencontainers.image.source="${SOURCE}" \
-      org.opencontainers.image.revision="${REVISION}" org.jiuwenswarm.factory="1"
-# Source last: an edit to the factory rebuilds only this layer.
-COPY --chown=factory:factory . /opt/factory/src
-USER factory
 
 FROM base AS factory
 # Labels after the heavy layers: a new revision rebuilds only the metadata and the source layer.

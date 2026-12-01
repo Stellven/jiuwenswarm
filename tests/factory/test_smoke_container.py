@@ -56,7 +56,8 @@ def test_smoke_script_is_posix_and_cleans_up_by_label():
 
 def test_factory_base_carries_java_tla2tools_and_node():
     text = (FACTORY / 'Dockerfile').read_text()
-    base = text[text.index('AS base\n'):text.index('\nFROM base AS codex')]
+    base = text[text.index('AS base\n'):text.index('\nFROM base AS factory')]
+    assert 'AS codex' not in text  # agents run in the studio image (the whole app), never in the factory image
     assert 'openjdk-17-jre-headless' in base
     assert re.search(r'^ARG TLA2TOOLS_VERSION=\d+\.\d+\.\d+$', text, re.M)
     assert re.search(r'^ARG TLA2TOOLS_SHA256=[0-9a-f]{64}$', text, re.M)
@@ -92,3 +93,20 @@ def test_studio_image_is_pinned_labelled_mirror_free_and_serves_only_5175():
     assert studio['build']['dockerfile'] == 'deploy/factory/Dockerfile.studio' and studio['build']['target'] == 'studio'
     assert 'environment' not in studio, 'no secrets or keys in the environment'
     assert any(v.startswith('studio-codex:') and v.endswith('/subscription/codex-home') for v in studio['volumes'])
+
+
+def test_studio_image_runs_the_factory_agents_and_its_tools():
+    """The scheduler agent and node workers run in the studio (the whole app): it carries the Codex CLI they use,
+    the planner's TLC (Java 17 and the pinned tla2tools.jar), the build toolchain and the Docker CLI, before the
+    dependency venv so a lock change rebuilds none of them."""
+    text = (FACTORY / 'Dockerfile.studio').read_text()
+    runtime = text[text.index('AS runtime\n'):text.index('\nFROM runtime AS deps')]
+    for needed in ('openjdk-17-jre-headless', 'build-essential', 'cmake', 'ninja-build', 'ccache',
+                   'ADD --chmod=0644 --checksum=sha256:${TLA2TOOLS_SHA256}', 'ENV FACTORY_TLA2TOOLS=/opt/tla/tla2tools.jar',
+                   'COPY --from=docker-cli /usr/local/bin/docker', '"@openai/codex@${CODEX_VERSION}"',
+                   'ENV FACTORY_SCHEDULER_CODEX_BIN=/usr/local/bin/codex'):
+        assert needed in runtime, needed
+    factory = (FACTORY / 'Dockerfile').read_text()
+    for arg in ('DOCKER_CLI_IMAGE', 'TLA2TOOLS_VERSION', 'TLA2TOOLS_SHA256'):  # the same pins in both images
+        pin = re.compile(rf'^ARG {arg}=(\S+)$', re.M)
+        assert pin.search(text).group(1) == pin.search(factory).group(1), arg
