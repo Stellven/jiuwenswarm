@@ -463,6 +463,7 @@ class LabManager:
         resumes per part. It reads each shard once more while sealing; ``False`` skips that.
         """
         from . import release as rel
+        from .run_record import MEDIA_TYPE, retain_contract, run_record
         task = self.store.get_task(task_id)
         contract, digest = self._contract(task, contract_id)
         sections, sources = {}, {}
@@ -494,6 +495,16 @@ class LabManager:
         if regenerate:
             sections['regenerate'] = dict(regenerate)
         sections['contract'] = dict(id=contract['contract_id'], sha256=digest)
+        retain_contract(self.store, task, contract, digest)
+        record = run_record(self.store, task_id)
+        if record['task']['contract'] != sections['contract']:
+            raise ValueError('The task contract changed while sealing the release')
+        data = rel.canonical(record).encode()
+        sha = rel.digest_of(record)
+        artifact_id = self._record(task_id, 'run-record:' + sha, data, MEDIA_TYPE)
+        sections['run_record'] = dict(name='run-record.json', role='run-record', media_type=MEDIA_TYPE,
+                                      sha256=sha, size=len(data))
+        sources[sha] = dict(artifact_id=artifact_id)
         document, release_digest = rel.make(**sections)
         self._record(task_id, 'release:' + release_digest, (canonical(document) + '\n').encode(), 'application/vnd.factory.release+json')
         # Where this factory keeps the bytes: never sent, only used by send.

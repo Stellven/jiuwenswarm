@@ -342,6 +342,10 @@ def main(argv=None):
     story.add_argument('--demo', action='store_true', help='presentation view: reasons shown, job/upload noise hidden, colour-coded claims')
     capsules = sub.add_parser('capsules', help='list factory Capability Capsules')
     capsules.add_argument('--plain', action='store_true')
+    record = sub.add_parser('run-record', help='export the stored run record and its canonical SHA-256')
+    record.add_argument('task_id')
+    record.add_argument('--home', default=argparse.SUPPRESS)
+    record.add_argument('--out', help='write the JSON to this file')
     export = sub.add_parser('export', help='export a read-only sanitized evidence bundle')
     export.add_argument('task_id')
     export.add_argument('--out', required=True)
@@ -415,11 +419,27 @@ def main(argv=None):
         export_main([args.task_id, '--out', args.out] + (['--home', args.home] if args.home else [])
                     + [arg for path in args.extra_file for arg in ('--extra-file', path)])
         return
-    if args.command in {'story', 'capsules', 'status', 'plan'}:
+    if args.command in {'story', 'capsules', 'status', 'plan', 'run-record'}:
         from .store import FactoryError
         import sqlite3
         try:
-            if args.command == 'plan':
+            if args.command == 'run-record':
+                from pathlib import Path
+                from .controller import factory_home
+                from .release import canonical, digest_of
+                from .run_record import run_record
+                from .store import Store
+                home = Path(args.home or factory_home()).expanduser()
+                if not (home / 'factory.sqlite').is_file():
+                    raise ValueError(f'No factory.sqlite in {home}')
+                with Store(home) as store:
+                    document = run_record(store, args.task_id)
+                output = canonical(dict(record=document, sha256=digest_of(document)))
+                if args.out:
+                    Path(args.out).write_text(output + '\n', encoding='utf-8')
+                else:
+                    print(output)
+            elif args.command == 'plan':
                 from .story import load_source
                 from .taskgraph import from_records, render_text, to_dot, to_json
                 from .redact import sanitize

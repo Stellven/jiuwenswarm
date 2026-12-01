@@ -430,6 +430,19 @@
         }
       }
     },
+    "run_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The canonical factory run record sealed with this release.",
+      "required": ["name", "sha256", "size", "role", "media_type"],
+      "properties": {
+        "name": {"const": "run-record.json"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {"type": "integer", "minimum": 1},
+        "role": {"const": "run-record"},
+        "media_type": {"const": "application/vnd.factory.run-record+json"}
+      }
+    },
     "regenerate": {
       "type": "object",
       "description": "Optional recipe to regenerate a pack instead of moving it: checkpoint digest, recipe digest, tool version. The lab manager chooses.",

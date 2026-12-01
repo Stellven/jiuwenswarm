@@ -104,8 +104,9 @@ def test_two_machines_a_metadata_only_requant_moves_only_header_bytes_and_a_drop
         return sealed, moved
 
     first_pack = q2_pack(tmp_path / 'v1')
-    _, first = send(first_pack, 'first')
-    assert first['sent_bytes'] == sum(p.stat().st_size for p in first_pack) and first['assembled'] == 2
+    sealed, first = send(first_pack, 'first')
+    assert first['sent_bytes'] == sum(p.stat().st_size for p in first_pack) + sealed['document']['run_record']['size']
+    assert first['assembled'] == 2
 
     again_sealed, again = send(first_pack, 'again')  # the lab holds both shards whole: nothing moves
     assert again['sent_bytes'] == 0 and 'assembled' not in again

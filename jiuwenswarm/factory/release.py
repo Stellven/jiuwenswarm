@@ -241,11 +241,11 @@ def workload_section(paths):
     return dict(assets=assets), sources
 
 
-def make(source=None, engine=None, pack=None, launch=None, workload=None, contract=None, regenerate=None):
+def make(source=None, engine=None, pack=None, launch=None, workload=None, contract=None, regenerate=None, run_record=None):
     """Assemble a release document from its sections; returns ``(document, digest)``."""
     document = dict(schema=SCHEMA)
     for key, value in (('source', source), ('engine', engine), ('pack', pack), ('launch', launch),
-                       ('workload', workload), ('contract', contract), ('regenerate', regenerate)):
+                       ('workload', workload), ('contract', contract), ('regenerate', regenerate), ('run_record', run_record)):
         if value:
             document[key] = value
     problems = problems_of(document)
@@ -278,6 +278,8 @@ def blobs(document, parts=False):
                              size=row['size'], role=key))
     for asset in (document.get('workload') or {}).get('assets', []):
         rows.append(dict(asset, role='workload'))
+    if 'run_record' in document:
+        rows.append(document['run_record'])
     unique = {}
     for row in rows:
         unique.setdefault(row['sha256'], row)
