@@ -1,0 +1,53 @@
+# Read a Factory run
+
+Use the run ID from the M2 Factory UI and the Factory home that owns it. From the `software-factory-rsi` package directory, run the following command with Python 3.9 or later.
+
+```sh
+python3 -I -B integrations/m2/trace.py --home /srv/factory --run-id "$RUN_ID" --verify-files
+```
+
+The command prints one JSON trace. For a relocated copy of a Factory home, pass its original absolute path verbatim with `--origin-home`. M2 derives its 24-character run ID from the home path and task ID. A live home or a snapshot must include the SQLite database, any active WAL, and the referenced artifact files. The adapter copies the index and WAL into a temporary directory and checks that they stayed stable during the copy. It opens only the copy with SQLite. An active controller's status comes from its separate session state file at lookup time.
+
+| Trace field | How to use it |
+| --- | --- |
+| `releases` | All sealed release documents for this factory task, including unsent releases. The release digest identifies the canonical document. The artifact SHA-256 identifies the stored bytes, including the trailing newline. |
+| `requests[]` | Each dispatch has its own request ID, package, contract, subjects by arm and requested release. `admitted_release_digest` comes from a valid report's matching receipt. Admission applies to the request. Consult the arm identity and report outcome when interpreting a measurement. |
+| `report` | Follow a result's JSON pointer into the verified report artifact. Results retain their metric, unit, arm, workload request and samples when supplied. Checks, skipped tests and reasons stay with the report. A report without a recorded trial ID can still cite measurements. |
+| `report.trials` and `native_trials` | Queue report files carry lab attempt IDs. When the Factory also holds the same attempt under the matching request/test/arm submission key, `native_attempt_id` links to its native observation and files. Other native attempts stay scoped to their factory task. |
+| `report.files` and native `evidence` | Each local file has its artifact ID, store-relative location, size, SHA-256 and verification status. Structured records are always hashed. Other files receive a size check by default or a streaming digest check with `--verify-files`. |
+
+An unknown run ID, a broken link or a failed integrity check makes the lookup fail. A request with no ingested report has status `no_ingested_report`. An invalid report exposes the rejection and its original artifact. Legacy packages can have a null release digest. Empty lists preserve the distinction between an absent record and a recorded zero measurement.
+
+## Use from RSI
+
+```js
+import { createM2ObservationAdapter } from './integrations/m2/index.js';
+
+const adapter = createM2ObservationAdapter({
+  factoryHome, developmentRunIds: [runId], verifyFiles: true,
+});
+const trace = await adapter.readTrace(runId);
+const runs = await adapter.readRuns({ finished_only: true, visibility: 'development' });
+```
+
+The host supplies the development run IDs and can set `python` to a specific interpreter. `readRuns` checks the Factory outcome and returns one record per finished factory run. It exposes the evidence trace and an explicit gap for metric/baseline/environment mapping. Running the adapter alone confers no readiness or promotion authority.
+
+## Join records owned by the Lab
+
+Pass an optional asynchronous `lookupLabTrials(key)` function to the JavaScript adapter. It can read the Lab's existing endpoint, report export, or SQLite index. RSI calls it once per traced request with a sealed release. Return an empty array for a successful lookup with no trials. Throw on a lookup failure.
+
+```js
+// key contains factory_run_id, request_id and release_digest.
+// Each row comes from the Lab record and carries its independently recorded keys.
+return [{
+  factory_run_id, request_id, release_digest,
+  lab_id, trial_id, outcome,
+  evidence: [{ location, sha256 }]
+}];
+```
+
+The adapter checks all three keys on each returned row and rejects duplicate trial identities within a request. `requests[].lab_trials` holds the results, including partial and failed trials. Each external evidence reference is marked `lab_reported`. The Lab resolves the location and owns access to its bytes. The bridge works with separate Lab and Factory stores and makes no assumptions about Lab table names. The Python CLI reads the Factory side only.
+
+## Verify
+
+Run `node --test integrations/m2/adapter.test.mjs` for the RSI workflow and Lab lookup contract. Set `RSI_TEST_PYTHON` to select an interpreter. On Linux in an M2 checkout with its Factory dependencies, run `python3 -B integrations/m2/test_trace.py` for the producer compatibility tests. Both suites use temporary records.
