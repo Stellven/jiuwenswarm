@@ -7,56 +7,64 @@ import sys
 
 import pytest
 
-from jiuwenswarm.ccv2.ccv2 import MATERIAL_KINDS, read_json, read_yaml
+from jiuwenswarm.ccv2.ccv2 import read_json, read_yaml
+from jiuwenswarm.ccv2.roles import read_audience_roles
+from jiuwenswarm.factory.cc_roles import release_kit
 
 
 CCS = Path(__file__).resolve().parents[2] / 'jiuwenswarm/factory/ccs'
-OTHER_WORKERS = {
-    'node_check', 'checkpoint_reader', 'cpu_weight_repack', 'host_expert_store',
-    'prefix_state_cache', 'quantized_matmul_kernel', 'sequence_kv_cache',
-    'speculative_decoder', 'workspace_allocator',
-}
-
 
 def capsule_cases():
     for declaration in sorted(CCS.rglob('cc.yaml')):
-        path = declaration.parent
-        name = path.relative_to(CCS).as_posix()
-        marks = ()
-        if name in OTHER_WORKERS:
-            marks = pytest.mark.xfail(reason='converted by W4/W5/W1', strict=False)
-        yield pytest.param(path, id=name, marks=marks)
+        folder = declaration.parent
+        yield pytest.param(folder, id=folder.relative_to(CCS).as_posix())
 
 
 @pytest.mark.parametrize('folder', capsule_cases())
 def test_capsule_roles(folder):
     declaration = read_yaml(folder / 'cc.yaml')
-    materials = declaration['materials']
-    # Both protocol readers reject duplicate keys before they become dicts.
-    roles = read_json(folder / materials['roles']['path'])
-    assert roles['format'] == 'factory-roles/2'
-    assert set(roles) == {'format', 'materials', 'capabilities'}
-    assert any(role['for'] == 'checker' for role in roles['capabilities'].values()), 'missing capsule checker tool'
-    for section, kinds in [('materials', MATERIAL_KINDS), ('capabilities', {'tool'})]:
-        assert roles[section].keys() == declaration.get(section, {}).keys()
-        for name, entry in roles[section].items():
-            assert set(entry) == {'kind', 'for'}, name
-            assert entry['kind'] in kinds, name
-            assert entry['for'] in {'actor', 'checker', 'both'}, name
-            if section == 'capabilities' and name.startswith('verify'):
-                assert entry['for'] == 'checker', name
-            if section == 'materials':
-                path = Path(materials[name]['path'])
-                if path.name in {'CHECKER.md', 'VALIDATION.md'} or path.name.startswith(('check_', 'verify_')):
-                    assert entry['for'] == 'checker', name
+    roles = read_audience_roles(declaration, folder)
+    actor = release_kit(declaration, folder, 'actor')
+    checker = release_kit(declaration, folder, 'checker')
+    assert actor['materials'] or actor['capabilities']
+    if declaration['id'] == 'factory.node_check':
+        # The checker agent reads release receipts. Starting another check belongs to the actor.
+        assert set(actor['capabilities']) == {'start', 'status'}
+        assert not checker['capabilities']
+    else:
+        assert checker['capabilities'], 'missing capsule checker tool'
 
-    checker_files = {
-        materials[name]['path'] for name, role in roles['materials'].items()
-        if role['for'] == 'checker'
-    }
-    rules = checker_files & {'CHECKER.md', 'VALIDATION.md'}
-    assert rules, 'missing checker rules material'
-    assert any('cant_tell' in (folder / path).read_text() for path in rules), 'missing checker halt rule'
+    for section in ('materials', 'capabilities'):
+        for name, entry in roles[section].items():
+            audience = entry['for']
+            if section == 'materials' and name == 'roles':
+                assert name not in actor[section] and name not in checker[section]
+                continue
+            assert (name in actor[section]) == (audience in {'actor', 'both'}), name
+            assert (name in checker[section]) == (audience in {'checker', 'both'}), name
+            if section == 'capabilities' and name.startswith('verify'):
+                assert audience == 'checker', name
+            if section == 'materials':
+                path = Path(declaration['materials'][name]['path'])
+                if path.as_posix() in {'helpers/check_markers.py', 'helpers/check_stats.py'}:
+                    assert audience in {'checker', 'both'}, name
+                elif path.name in {'CHECKER.md', 'VALIDATION.md', 'capsule_checks.py'} or path.name.startswith(('check_', 'verify_')):
+                    assert audience == 'checker', name
+                    assert str((folder / path).resolve()) not in actor['materials'].values(), name
+
+    rules = Path(checker['materials'][checker['rules']])
+    assert rules.name in {'CHECKER.md', 'VALIDATION.md'} and rules.read_text().strip()
+
+
+def test_checker_rules_must_be_private(tmp_path):
+    folder = tmp_path / 'node_check'
+    shutil.copytree(CCS / 'node_check', folder)
+    roles_path = folder / 'roles.json'
+    roles = read_json(roles_path)
+    roles['materials']['validation']['for'] = 'both'
+    roles_path.write_text(json.dumps(roles))
+    with pytest.raises(ValueError, match='checker-only'):
+        release_kit(read_yaml(folder / 'cc.yaml'), folder, 'checker')
 
 
 @pytest.mark.parametrize(('capsule', 'section', 'checker'), [

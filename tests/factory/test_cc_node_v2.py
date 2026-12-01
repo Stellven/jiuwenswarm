@@ -210,6 +210,8 @@ def test_checker_cant_tell_is_infrastructure(run_node, store):
     assert result['outcome'] == 'error' and 'cant_tell twice' in result['reason']
     assert len(run_node[1].calls) == 2
     assert not part_failures(store, 'parts', node_of(store, 'parts', 'build'))
+    with pytest.raises(ValueError, match='passing sign-off'):
+        check(run_node, 'node')
 
 
 @pytest.mark.parametrize('output_field', [{}, {'output': None}])
