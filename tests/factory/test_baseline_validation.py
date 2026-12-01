@@ -110,11 +110,13 @@ def test_packaged_native_provenance_matches_sealed_source(tmp_path):
     import json
     from jiuwenswarm.ccv2.ccv2 import Host
     from jiuwenswarm.ccv2.roles import read_roles
+    from jiuwenswarm.gateway.channel_manager.web.capsule_catalog import CapsuleCatalog
     root=Path(__file__).resolve().parents[2]/'jiuwenswarm/factory/ccs/performance_baseline'
     host=Host(tmp_path/'ccstore')
     release=host.prepare(root)
     declaration,bundle=host.release(release)
-    assert declaration['version']=='1.1.0'
+    pin = CapsuleCatalog().release_pins()[f'{root.name}/cc.yaml']
+    assert release == pin['new_release']
     assert read_roles(declaration,bundle)['materials']['native_provenance']=='reference'
     provenance=json.loads((bundle/'NATIVE-PROVENANCE.json').read_text())
     assert hashlib.sha256((bundle/provenance['source']['path']).read_bytes()).hexdigest()==provenance['source']['sha256']

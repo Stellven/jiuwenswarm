@@ -1,6 +1,6 @@
 cc: '2'
 id: analysis.expert_routing_profile
-version: 1.5.1
+version: 1.5.2
 materials:
   method:
     path: METHOD.md
@@ -109,6 +109,8 @@ capabilities:
       configuration: $configuration
       report: json
     gives:
+      done: json
+      checks: json
       verified: json
     needs: [python]
     changes: [process.exec]
@@ -129,6 +131,8 @@ capabilities:
       ranks: artifact
       report: json
     gives:
+      done: json
+      checks: json
       verified: json
     needs: [python]
     changes: [process.exec]
@@ -155,6 +159,8 @@ capabilities:
       baseline: artifact
       report: json
     gives:
+      done: json
+      checks: json
       verified: json
     needs: [python]
     changes: [process.exec]
@@ -181,6 +187,8 @@ capabilities:
       timing: artifact
       report: json
     gives:
+      done: json
+      checks: json
       verified: json
     needs: [python]
     changes: [process.exec]

@@ -22,14 +22,21 @@ except (ValueError, TypeError):
     detail = ' | '.join(process.stderr.strip().splitlines()[-3:])[-600:] if process.stderr else 'no stderr'
     result = {'outcome': 'error', 'error': {'code': 'API_FAILED',
               'message': 'Factory API did not return a JSON result: ' + detail}}
-if PREFIX == 'lab' and result.get('error', {}).get('code') == 'INVALID_INPUT':
-    # F06 installs lab.* dispatch. Until then the evidence API rejects it.
-    result = {'outcome': 'error', 'error': {'code': 'NOT_IMPLEMENTED', 'message': 'Lab API is not installed'}}
-if result.get('outcome') == 'ok':
-    outputs = result['outputs']
-    if PREFIX == 'evidence' and cap in {'read', 'publish'}:
-        result['outputs'] = {'record': outputs}
-    elif PREFIX in {'builder', 'lab'}:
-        if cap == 'submit':
-            result['outputs'] = {k: outputs[k] for k in ('attempt_id', 'state', 'jobq_id')}
+if cap == 'verify_effective_config':
+    # Inspection errors before the probe runs have no runtime evidence.
+    outputs = result.get('outputs', {})
+    if result['outcome'] == 'ok' and 'exit_status' not in outputs:
+        raise ValueError('Inspector API returned success without a config probe exit status')
+    if 'exit_status' in outputs:
+        passed = result['outcome'] == 'ok'
+        if passed:
+            if outputs['effective']:
+                name, detail = 'effective_config', 'CPU config probe confirmed consistent effective settings.'
+            else:
+                name, detail = 'probe_exit', 'CPU config probe exited normally for the requested environment.'
+        else:
+            name = 'probe_exit' if result['error']['code'] == 'PROBE_FAILED' else 'effective_config'
+            detail = result['error']['message']
+        outputs.update(done=passed, checks=[
+            dict(name=name, stage='runtime acceptance', status='pass' if passed else 'fail', detail=detail)])
 print(json.dumps(result))

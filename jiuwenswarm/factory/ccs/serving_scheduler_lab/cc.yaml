@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.serving_scheduler_lab
-version: 1.0.1
+version: 1.0.2
 materials:
   method:
     path: METHOD.md
@@ -63,6 +63,8 @@ capabilities:
     does: Run package-attached CPU invariant checks, without host qualification.
     takes: {}
     gives:
+      done: json
+      checks: json
       result: json
     needs:
     - python

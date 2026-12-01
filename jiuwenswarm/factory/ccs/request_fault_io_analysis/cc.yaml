@@ -1,6 +1,6 @@
 cc: '2'
 id: analysis.request_fault_io
-version: 1.1.1
+version: 1.1.2
 materials:
   method:
     path: METHOD.md
@@ -48,6 +48,8 @@ capabilities:
       request: artifact
       report: json
     gives:
+      done: json
+      checks: json
       verified: json
     needs: [python]
     changes: [process.exec]
@@ -68,6 +70,8 @@ capabilities:
       engine_log: artifact
       report: json
     gives:
+      done: json
+      checks: json
       verified: json
     needs: [python]
     changes: [process.exec]

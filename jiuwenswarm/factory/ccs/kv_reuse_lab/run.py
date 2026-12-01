@@ -16,11 +16,16 @@ FACTORY_CHECKS = {
 
 def run(capability, inputs):
     if capability == 'verify':
-        return {'result': verification.verify()}
+        return verification.verify()
     if capability == 'verify_cpu_fixture':
         import cpu_fixture
 
-        return {'result': cpu_fixture.verify(inputs['evidence'])}
+        result = cpu_fixture.verify(inputs['evidence'])
+        checks = [dict(name=f'{mode}_cache_log', stage='fixture', status='pass',
+                       detail=f"Checked the recorded {mode} request logs against the shared prefix "
+                              f"of {result['shared_prefix_tokens']} tokens; observed {row['cached_tokens']} reused tokens.")
+                  for mode, row in result['configurations'].items()]
+        return {'done': True, 'checks': checks, 'result': result}
     if capability in FACTORY_CHECKS:
         name, detail = FACTORY_CHECKS[capability]
         result = getattr(prefix_store, capability)(**inputs)

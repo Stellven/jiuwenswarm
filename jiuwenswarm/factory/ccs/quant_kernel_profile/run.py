@@ -16,7 +16,12 @@ def dispatch(packet):
         raise ValueError('Unknown quantized kernel profile capability')
     if capability.startswith('verify_'):
         saved = json.dumps(inputs['report'], sort_keys=True, allow_nan=False)
-        return {'verified': saved == json.dumps(report, sort_keys=True)}
+        matches = saved == json.dumps(report, sort_keys=True, allow_nan=False)
+        subject = capability.removeprefix('verify_')
+        check = dict(name=f'{subject}_report', stage='native CC execution',
+                     status='pass' if matches else 'fail',
+                     detail=f'Submitted report {"matches" if matches else "differs from"} the recomputed {subject}.')
+        return {'verified': matches, 'done': matches, 'checks': [check]}
     return {'report': report}
 
 

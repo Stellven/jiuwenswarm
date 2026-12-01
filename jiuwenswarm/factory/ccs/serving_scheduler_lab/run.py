@@ -11,10 +11,11 @@ def main():
         packet = json.load(sys.stdin)
         cap = packet['capability']
         if cap == 'verify':
-            result = verification.verify()
+            outputs = verification.verify()
         else:
             result = getattr(reference, OPERATIONS[cap])(packet['inputs']['spec'])
-        output = {'outcome':'ok','outputs':{'result':result}}
+            outputs = {'result': result}
+        output = {'outcome': 'ok', 'outputs': outputs}
     except (ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
         output = {'outcome':'error','error':{'code':'INVALID_REFERENCE_INPUT','message':str(error)}}
     print(json.dumps(output,allow_nan=False))

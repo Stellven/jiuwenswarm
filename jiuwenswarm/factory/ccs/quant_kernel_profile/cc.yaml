@@ -1,6 +1,6 @@
 cc: '2'
 id: analysis.quant_kernel_profile
-version: 1.0.0
+version: 1.0.1
 materials:
   method:
     path: METHOD.md
@@ -45,6 +45,8 @@ capabilities:
       report: json
     gives:
       verified: json
+      done: json
+      checks: json
     needs: [python]
     changes: [process.exec]
   profile:
@@ -63,5 +65,7 @@ capabilities:
       report: json
     gives:
       verified: json
+      done: json
+      checks: json
     needs: [python]
     changes: [process.exec]

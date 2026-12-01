@@ -1,0 +1,21 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "quant_kernel_profile/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "410af5c8fc3e53fd5e38c2d328b00a0f786b93189183127a211c6b5c8f268cac",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.1",
+      "to_release": "ba843750c74fea9afc855d7d09d628cf95aa3e9a3c395a15f23fe7445fdf5bfa",
+      "changed_files": [
+        "SHA256SUMS",
+        "cc.yaml",
+        "run.py",
+        "tests/test_verifier.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Report the exact native recomputation check for inventory and trace verifiers so node checks can credit the stage reached."
+    }
+  ]
+}

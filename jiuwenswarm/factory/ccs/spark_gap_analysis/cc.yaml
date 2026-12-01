@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.spark_gap_analysis
-version: 1.8.3
+version: 1.8.4
 materials:
   method:
     path: METHOD.md
@@ -30,6 +30,8 @@ capabilities:
       evidence: json
       analysis: json
     gives:
+      done: json
+      checks: json
       verification: json
     needs: [python]
     changes: [process.exec]
