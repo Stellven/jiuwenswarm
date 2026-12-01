@@ -1,6 +1,6 @@
 cc: '2'
 id: memory.build_sequence_kv_cache
-version: 1.0.2
+version: 1.0.3
 materials:
   checker:
     path: CHECKER.md

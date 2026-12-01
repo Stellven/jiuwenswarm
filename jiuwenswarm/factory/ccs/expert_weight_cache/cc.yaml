@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_expert_weight_cache
-version: 1.5.2
+version: 1.5.3
 materials:
   checker:
     path: CHECKER.md

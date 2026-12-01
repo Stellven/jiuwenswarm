@@ -1,6 +1,6 @@
 cc: '2'
 id: memory.build_workspace_allocator
-version: 1.0.2
+version: 1.0.3
 materials:
   checker:
     path: CHECKER.md

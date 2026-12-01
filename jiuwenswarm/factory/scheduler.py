@@ -444,9 +444,14 @@ def bind_dispatch(host, task_id, graph_node):
     records what it is dispatched on (final_binding.dispatch_binding: dependencies, their cited accepted outputs,
     the inputs, source, contract pin, capsule and verifier releases); every later submission requires that binding
     to be current (final_binding.require_binding_current). Raises ValueError: nothing is submitted."""
+    from .scheduler_actions import run_end
+    if run_end(host, task_id):
+        raise ValueError(f'Task {task_id}: scheduler has ended the run')
     resolver = _final_binding()
     node_id = graph_node['node_id']
-    resolver.require_final(host, task_id, node_id, purpose='dispatch')
+    admitted = resolver.require_final(host, task_id, node_id, purpose='dispatch')
+    if admitted.get('legacy'):
+        raise ValueError(f'Node {node_id} needs a scheduler final before dispatch')
     frozen = resolver.frozen_binding(host, task_id, node_id)
     if frozen is not None:
         resolver.require_binding_current(host, task_id, node_id, frozen)

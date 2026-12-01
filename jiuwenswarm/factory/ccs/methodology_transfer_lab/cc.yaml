@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.methodology_transfer_lab
-version: 0.1.1
+version: 0.1.2
 materials:
   product_check:
     path: check.py

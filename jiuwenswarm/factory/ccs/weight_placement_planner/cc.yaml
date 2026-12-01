@@ -1,6 +1,6 @@
 cc: '2'
 id: placement.build_weight_placement_planner
-version: 1.2.4
+version: 1.2.5
 materials:
   checker:
     path: CHECKER.md

@@ -73,7 +73,7 @@ def test_the_planner_writes_preliminary_contracts_with_judges_and_the_proofs_bou
     contract = json.loads((plan_dir / 'contract.json').read_text(encoding='utf-8'))
     nodes = node_contract.from_contract(contract)['nodes']
     assert all(n['stage'] == 'preliminary' for n in nodes)
-    assert all(any(s['at'] == 'work.bound_ccs' for s in n['slots']) for n in nodes)
+    assert all(any(s['at'] == 'ccs' for s in n['slots']) for n in nodes)
     assert all(n['work']['eligible_ccs'] for n in nodes if n['kind'] in ('inspect', 'integrate'))
     assert [p for n in nodes for p in node_contract.obligation_problems(n)] == []  # every judged output has a judge
     proven = json.loads((plan_dir / 'graph.json').read_text(encoding='utf-8'))['execution_model']
@@ -162,8 +162,9 @@ def test_preview_checks_the_planner_contract_and_admits_nothing(plan_dir, tmp_pa
     task_id = started['task_id']
     shown = scheduler_handoff.finalize_node(tmp_path / 'home', task_id, node_id='inspect_engine', preview_only=True)
     assert shown['validated'] is True and shown['admitted'] is False, shown.get('problems')
-    assert shown['proposal']['work']['bound_ccs']
-    assert shown['proposal']['verifiers'] == shown['preliminary']['verifiers']  # the planner's judges, as written
+    assert shown['proposal']['ccs']
+    assert shown['proposal']['verifier'] == shown['preliminary']['verifier']
+    assert shown['preliminary']['ccs'] == []
     with Controller(tmp_path / 'home').store as store:
         assert scheduler.recorded_finals(store, task_id) == []
         assert 'inspect_engine' in [n['node_id'] for n in scheduler.next_work(store, task_id)['to_finalize']]

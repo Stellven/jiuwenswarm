@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.evidence
-version: 1.2.0
+version: 1.2.1
 materials:
   product_check:
     path: check.py

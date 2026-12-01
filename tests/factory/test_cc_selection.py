@@ -7,8 +7,9 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
-from jiuwenswarm.ccv2.ccv2 import CCError, Host
+from jiuwenswarm.ccv2.ccv2 import CCError, Host, load
 from jiuwenswarm.factory import (
     cc_qualification as qualification, cc_selection, node_contract, scheduler, scheduler_actions,
 )
@@ -32,7 +33,10 @@ def intake(tmp_path):
         candidate = tmp_path / 'candidate'
         shutil.copytree(SOURCE, candidate)
         manifest = candidate / 'cc.yaml'
-        manifest.write_text(manifest.read_text().replace('version: 1.3.1', 'version: 1.3.2'))
+        declaration = yaml.safe_load(manifest.read_text())
+        prefix, patch = declaration['version'].rsplit('.', 1)
+        declaration['version'] = f'{prefix}.{int(patch) + 1}'
+        manifest.write_text(yaml.safe_dump(declaration, sort_keys=False))
         release = host.prepare(candidate)
         policy = dict(id=POLICY, release=release, capabilities=['apply'],
                       required_units=[UNIT], allowed_effects=['process.exec'])
@@ -41,7 +45,9 @@ def intake(tmp_path):
         yield store, original, release
 
 
-def request(store, original, target=CC, version='1.3.1', capability=None):
+def request(store, original, target=CC, version=None, capability=None):
+    if version is None:
+        version = Host(store.home / 'ccstore').release(original)[0]['version']
     return scheduler.host_record(
         store, 'task', 'cc_request',
         dict(kind='revise', target={'cc': target}, target_release=original, target_version=version,
@@ -67,14 +73,16 @@ def test_command_registers_existing_capsule_and_resolves_exact_bytes(intake):
         selected = cc_selection.resolve(reader, 'task', request_id)
         assert selected == json.loads(process.stdout)
         assert cc_selection.register(reader, 'task', request_id, POLICY, [verification]) == selected
-        assert (selected['cc'], selected['version'], selected['release']) == (CC, '1.3.2', release)
         assert selected['capabilities'] == ['apply']
         assert selected['qualification']['runtime_qualified'] is False
         assert not reader.get_task('task')['allowed_effects']
         declaration, bundle = Host(reader.home / 'ccstore').release(release)
+        assert (selected['cc'], selected['version'], selected['release']) == (CC, declaration['version'], release)
         assert declaration['id'] == CC
         assert Path(selected['folder']) == bundle
-        assert Host(reader.home / 'ccstore').release(original)[0]['version'] == '1.3.1'
+        source_version = load(SOURCE / 'cc.yaml')['version']
+        assert Host(reader.home / 'ccstore').release(original)[0]['version'] == source_version
+        assert declaration['version'] != source_version
         assert reader._db.execute('SELECT count(*) FROM attempts').fetchone()[0] == 0
 
 
@@ -85,7 +93,8 @@ def test_wrong_request_and_failed_qualification_do_not_register(intake):
     wrong = request(store, original, target='test.unrelated')
     with pytest.raises(ValueError, match='targets test.unrelated'):
         cc_selection.register(store, 'task', wrong, POLICY, [passing])
-    same_version = request(store, original, version='1.3.2')
+    candidate_version = Host(store.home / 'ccstore').release(release)[0]['version']
+    same_version = request(store, original, version=candidate_version)
     with pytest.raises(ValueError, match='new version and release'):
         cc_selection.register(store, 'task', same_version, POLICY, [passing])
     wrong_capability = request(store, original, capability=f'{CC}.coverage')

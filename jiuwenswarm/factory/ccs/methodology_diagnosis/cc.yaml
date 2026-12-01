@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.methodology_diagnosis
-version: 1.0.1
+version: 1.0.2
 materials:
   product_check:
     path: check.py

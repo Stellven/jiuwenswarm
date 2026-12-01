@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.lab_lifecycle
-version: 1.0.1
+version: 1.0.2
 bindings:
   check:
     kind: native

@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.engine_inspector
-version: 1.2.1
+version: 1.2.2
 bindings:
   verifier:
     kind: native
