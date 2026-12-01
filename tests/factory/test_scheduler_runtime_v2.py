@@ -2,6 +2,7 @@
 import asyncio
 import copy
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,15 @@ from jiuwenswarm.factory.taskgraph import _apply_patch, operator_patch, plan_get
 from test_node_contracts import write_contract
 
 CC = 'factory.evidence'
+
+
+@pytest.fixture(autouse=True)
+def isolate_profile(monkeypatch):
+    for key in ('FACTORY_HOME', 'FACTORY_TASK_ID', 'FACTORY_WORKSPACE', 'FACTORY_AGENT_ROLE', 'FACTORY_TURN',
+                'FACTORY_NODE_ID', 'DOCKER_CMD_PREFIX', 'PYTHONPATH', 'PATH', 'CCV2_PYTHON', 'FACTORY_PYTHON',
+                'JIUWENSWARM_DATA_DIR', 'JIUWENSWARM_AGENT_SDK', 'JIUWENSWARM_CODEX_AGENT',
+                'JIUWENSWARM_CODEX_AGENT_MCP', 'JIUWENSWARM_CODEX_AGENT_CWD', 'JIUWENSWARM_SKIP_DOTENV'):
+        monkeypatch.setenv(key, os.environ.get(key, ''))
 
 
 def proposal(node_id, stage='preliminary', fix_turns=2):
@@ -64,16 +74,17 @@ def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2):
 class ScriptedReview:
     identity = 'scheduler runtime fixture'
 
-    def __init__(self, *, fail_capsule=True, fail_node=True):
+    def __init__(self, *, fail_capsule=2, fail_node=True):
         self.calls = []
-        self.fail_capsule = fail_capsule
+        self.capsule_failures = fail_capsule
         self.fail_node = fail_node
 
     def __call__(self, prompt, *, role, workspace):
         packet = json.loads(prompt.splitlines()[-1])
         self.calls.append((role, packet['session_id']))
         if role == 'checker':
-            fail, self.fail_capsule = self.fail_capsule, False
+            fail = self.capsule_failures > 0
+            self.capsule_failures -= int(fail)
             rule = dict(rule='source evidence', status='fail' if fail else 'pass', evidence='source record')
             return json.dumps(dict(verdict='fail' if fail else 'pass', rules=[rule],
                                    findings=[dict(severity='major', what='Add source details', evidence='source record')] if fail else []))
@@ -94,10 +105,13 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
     monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
     with Store(tmp_path / 'home') as store:
         key, task = 'inspect', 'repair'
-        write_task(store, tmp_path, task, [key], parallel=cap)
+        keys = [key, 'inspect_peer'] if cap == 2 else [key]
+        write_task(store, tmp_path, task, keys, parallel=cap)
         reviewer = ScriptedReview()
-        checks = NodeChecks(store, reviewer=reviewer)
-        calls, actor_queries = [], []
+        reviews = {key: NodeChecks(store, reviewer=reviewer),
+                   'inspect_peer': NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))}
+        calls, actor_queries, inflight = [], [], set()
+        overlap = False
 
         def runner(home, task_id, node_id, mode='finalize', turn=None, check_id=None, **_):
             with Store(home) as host:
@@ -122,39 +136,52 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
 
         async def facade(request):
             query = json.loads(request.params['query'])
+            nonlocal overlap
             node = query['node']
-            actor_queries.append(node)
-            bound = final_binding.frozen_binding(store, task, key)
+            actor_node = node['node_id']
+            if actor_node == key:
+                actor_queries.append(node)
+            inflight.add(actor_node)
+            overlap |= len(inflight) > 1
+            await asyncio.sleep(0.05)
+            bound = final_binding.frozen_binding(store, task, actor_node)
             assert node['final_contract'] == bound['final_digest']
             assert 'checker' not in node['actor_kits'][CC]['materials']
-            evidence = store.append_observation(task, dict(values={'node_id': key, 'source': 'fixture', 'turn': len(actor_queries)}))
-            signed = decide(checks, task, key, 'cc:' + CC, evidence['obs_id'])
+            evidence = store.append_observation(task, dict(values={'node_id': actor_node, 'source': 'fixture',
+                                                                    'turn': len(actor_queries)}))
+            signed = decide(reviews[actor_node], task, actor_node, 'cc:' + CC, evidence['obs_id'])
             if signed['passed']:
-                verdict = decide(checks, task, key, 'node', evidence['obs_id'])
+                verdict = decide(reviews[actor_node], task, actor_node, 'node', evidence['obs_id'])
                 if verdict['passed']:
-                    plan_patch(store, task, {'update': [dict(node_id=key, state='done',
+                    plan_patch(store, task, {'update': [dict(node_id=actor_node, state='done',
                                evidence_ids=[signed['obs_id'], verdict['obs_id']])]}, plan_get(store, task)['rev'], 1)
+            inflight.remove(actor_node)
             yield {'event': 'chat.final'}
 
         controller = Controller(store=store, facade=facade, scheduler=runner, grants=['process.exec'])
         status = asyncio.run(controller.run(task))
         assert status['outcome'] == 'paused', status
-        assert graph_node(store, task, key)['state'] == 'done', status
+        assert all(graph_node(store, task, node)['state'] == 'done' for node in keys), status
+        assert overlap is (cap == 2)
         assert [mode for node, mode, _ in calls if node == key] == ['finalize', 'revise']
-        assert len(actor_queries) == 3
+        assert len(actor_queries) == 4
         assert 'capsule_repairs' not in actor_queries[0]
         assert actor_queries[1]['capsule_repairs']['findings'][0]['findings'][0]['what'] == 'Add source details'
         assert actor_queries[1]['final_contract'] == actor_queries[0]['final_contract']
-        assert actor_queries[2]['final_contract'] != actor_queries[1]['final_contract']
-        assert [role for role, _ in reviewer.calls] == ['checker', 'checker', 'node_verifier', 'checker', 'node_verifier']
+        assert actor_queries[2]['final_contract'] == actor_queries[1]['final_contract']
+        assert actor_queries[3]['final_contract'] != actor_queries[2]['final_contract']
+        assert [role for role, _ in reviewer.calls] == ['checker', 'checker', 'checker', 'node_verifier', 'checker', 'node_verifier']
         assert len({session for _, session in reviewer.calls}) == len(reviewer.calls)
         record = run_record(store, task)
         row = next(n for n in record['nodes'] if n['node_id'] == key)
         assert record['schema'] == 'factory.run-record/2'
-        assert [r['verdict'] for r in row['cc_signoffs']] == ['fail', 'pass', 'pass']
+        assert [r['verdict'] for r in row['cc_signoffs']] == ['fail', 'fail', 'pass', 'pass']
         assert [r['verdict'] for r in row['node_verdicts']] == ['fail', 'pass']
         assert row['cc_signoffs'][-1]['checker_kit_digest'] and row['cc_signoffs'][-1]['tool_rows_digest']
         assert row['node_verdicts'][0]['issues'][0]['what'] == 'Include the source origin'
+        repairs = [a['values'] for a in record['actions'] if a['kind'] == scheduler_actions.FIX_TURN_KIND]
+        assert [r['used'] for r in repairs] == [1, 2]
+        assert [r['signoffs'] for r in repairs] == [[c['obs_id']] for c in row['cc_signoffs'][:2]]
 
 
 def test_handwritten_replanned_and_reopened_have_scheduler_finals(tmp_path, monkeypatch):
@@ -220,3 +247,65 @@ def test_end_run_after_fix_budget_is_durable(tmp_path, monkeypatch):
         assert not scheduler.next_work(store, task)['runnable']
         entry = next(a for a in run_record(store, task)['actions'] if a['kind'] == scheduler_actions.END_KIND)
         assert entry['values']['evidence_ids'] == [failed['obs_id'], evidence['obs_id']]
+
+
+def test_scheduler_turn_profiles_keep_parallel_tokens_separate(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory.scheduler_agent import configure
+
+    monkeypatch.delenv('FACTORY_SCHEDULER_LOGIN', raising=False)
+    monkeypatch.setattr('jiuwenswarm.factory.scheduler_agent.login', lambda *_: None)
+    monkeypatch.setenv('FACTORY_SCHEDULER_NODE_ID', 'one')
+    monkeypatch.setenv('FACTORY_SCHEDULER_TURN', 'one.fixture')
+    first = configure(tmp_path, 'scope')
+    monkeypatch.setenv('FACTORY_SCHEDULER_NODE_ID', 'two')
+    monkeypatch.setenv('FACTORY_SCHEDULER_TURN', 'two.fixture')
+    second = configure(tmp_path, 'scope')
+    assert first.parent != second.parent
+    for path, node in [(first, 'one'), (second, 'two')]:
+        env = tomllib.loads(path.read_text())['mcp_servers']['cc']['env']
+        assert env['FACTORY_SCHEDULER_NODE_ID'] == node
+        assert env['FACTORY_SCHEDULER_TURN'] == f'{node}.fixture'
+        assert path.stat().st_mode & 0o077 == 0
+
+
+def test_node_login_uses_the_isolated_profile_path(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.node_worker import _share_login
+
+    shared, node_profile = tmp_path / 'shared', tmp_path / 'node'
+    relative = Path('subscription/codex-home/auth.json')
+    source = shared / relative
+    source.parent.mkdir(parents=True)
+    source.write_text('{}')
+    monkeypatch.setenv('JIUWENSWARM_DATA_DIR', str(tmp_path / 'already-configured'))
+    _share_login(shared, node_profile)
+    _share_login(shared, node_profile)
+    assert (node_profile / relative).is_symlink()
+    assert (node_profile / relative).resolve() == source
+    assert os.environ['JIUWENSWARM_DATA_DIR'] == str(tmp_path / 'already-configured')
+
+
+def test_replan_updates_dependency_and_keeps_planner_obligations(tmp_path):
+    from jiuwenswarm.factory.run_pause import current, resume
+
+    with Store(tmp_path / 'home') as store:
+        task, key = 'replan', 'inspect'
+        write_task(store, tmp_path, task, [key])
+        evidence = store.append_observation(task, dict(values={'node_id': key, 'reason': 'need a backup source'}))
+        result = scheduler_actions.request_replan(store, task, key, 'Inspect the backup source first',
+                  [evidence['obs_id']], plan_patch={
+                      'add': [dict(node_id='backup', kind='inspect', title='Inspect the backup source')],
+                      'update': [dict(node_id=key, depends_on=['backup'])]})
+        assert result['admitted']
+        assert scheduler_actions.run_replans(store, task)[0]['outcome'] == 'revised'
+        assert not current(store, task)
+        work = scheduler.next_work(store, task)
+        assert [n['node_id'] for n in work['to_finalize']] == ['backup']
+        assert graph_node(store, task, key)['depends_on'] == ['backup']
+        result = scheduler_actions.request_replan(store, task, key, 'Drop an assigned node', [evidence['obs_id']],
+                                                   plan_patch={'cancel': [dict(node_id=key)]})
+        assert result['admitted']  # the graph is validated atomically when this request is applied
+        response, = scheduler_actions.run_replans(store, task)
+        assert response['outcome'] == 'error' and 'stays covered' in response['error']
+        assert graph_node(store, task, key)['state'] == 'proposed'
+        resume(store, task, 'fixture cleanup')

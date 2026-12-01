@@ -198,6 +198,26 @@ def test_report_refuses_a_different_admitted_pack(factory, tmp_path):
         'admission/pack/sha256: differs from the sealed pack']
 
 
+def test_load_oci_reads_the_docker_exit_after_the_stream_closes(tmp_path, monkeypatch):
+    layout = tmp_path / 'layout'
+    layout.mkdir()
+    (layout / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
+    binary = tmp_path / 'docker'
+    binary.write_text(f'#!{sys.executable}\n' + '''
+import sys
+import tarfile
+
+assert sys.argv[1:] == ['load']
+with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as archive:
+    assert archive.extractfile(archive.next()).read() == b'{"imageLayoutVersion":"1.0.0"}'
+sys.stdin.buffer.read()
+print('read OCI layout')
+''')
+    binary.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    assert release.load_oci(layout) == 'read OCI layout\n'
+
+
 def test_a_remote_lab_agent_pulls_only_what_its_cache_lacks(factory, server, tmp_path):
     store, root, base = factory
     url, _ = server

@@ -191,15 +191,19 @@ def test_status_after_strengthening(pair, store, settings):
 
 
 def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
+    import shlex
+    import sys
     import time
     from jiuwenswarm.factory import scheduler_actions
     from jiuwenswarm.factory.node_finalize import draft_final
-    from jiuwenswarm.factory.scheduler_brief import ccs_root
+    from jiuwenswarm.factory import scheduler_brief
 
     task = 'context'
     doc = tiny_nodes()
-    n = doc['nodes'][0]
+    n, build, deliver = doc['nodes']
     n['stage'] = 'preliminary'
+    build['ccs'][0]['cc'] = 'factory.builder'
+    deliver['ccs'][0]['cc'] = 'factory.lab_manager'
     commit = git(checkout, 'rev-parse', 'HEAD')
     n['outputs'] = [dict(name='change', kind='evidence')]
     n['ccs'] = [dict(cc='factory.engine_inspector', outputs=['change'],
@@ -214,9 +218,13 @@ def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
     )
     taskgraph.seed_plan(store, store.get_task(task))
     final = draft_final(n)
-    assert scheduler.finalize(store, task, 'integrate', final, 'verify source')['admitted']
+    monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: CCS)
+    proposal = scheduler.finalize(store, task, 'integrate', final, 'verify source')
+    assert proposal['admitted'], proposal
     obs = store.append_observation(task, dict(kind='source', values=dict(commit=commit)))
-    checks = node_check.NodeChecks(store, ccs_roots=[CCS, ccs], reviewer=RoleReviewer())
+    reviewer = 'import json; print(json.dumps(dict(verdict="pass", rules=[dict(rule="source", status="pass", evidence="checkout")], findings=[])))'
+    monkeypatch.setenv('FACTORY_REVIEW_CMD', shlex.join([sys.executable, '-c', reviewer]))
+    checks = node_check.NodeChecks(store, ccs_roots=[CCS, ccs])
     monkeypatch.setenv('FACTORY_HOME', str(store.home))
     monkeypatch.setenv('FACTORY_TASK_ID', task)
     with monkeypatch.context() as patch:
@@ -236,11 +244,11 @@ def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
     monkeypatch.delenv('FACTORY_TASK_ID')
     assert scheduler_actions.retry_check_errors(store, task)[0] == {'integrate'}
     for _ in range(200):
-        history = node_check.checks_for(store, task, 'integrate')
+        history = node_check.checks_for(store, task, 'integrate', 'cc:factory.engine_inspector')
         if history[-1].get('request_seq') == 2 and history[-1]['state'] == 'finished':
             break
         time.sleep(0.05)
-    assert history[-1]['passed'], (history[-1]['outcome'], history[-1]['verifier']['checks'])
+    assert history[-1]['passed'], history[-1]['reason']
 
 
 def test_overreported_runtime_stage():
@@ -373,7 +381,7 @@ def test_live_source_pin(store, checkout, monkeypatch, subject):
         changed = next(index.parent.glob('*.safetensors'))
         entry = dict(verifier='weights.build_muse_nvfp4_reader.inspect_scale_layout')
         inputs = dict(index=str(index))
-    entry.update(name='pins', kind='evidence')
+    entry.update(name='pins', kind='evidence', stage='native CC execution')
     store.advance_decision('live', 0, dict(hypothesis='inspect'))
     taskgraph.plan_patch(
         store, 'live', dict(add=[dict(node_id='pin', kind='inspect', title='pin', check=dict(outputs=[entry]))]), 0, 1
@@ -406,6 +414,7 @@ def test_foreign_checkout(store, checkout, monkeypatch):
         name='pins',
         kind='evidence',
         verifier='factory.engine_inspector.verify_source',
+        stage='native CC execution',
         inputs=dict(expected_commit=commit),
     )
     taskgraph.plan_patch(

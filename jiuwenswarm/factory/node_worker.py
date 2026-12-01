@@ -15,34 +15,32 @@ import sys
 
 
 def _share_login(shared_data, node_data):
-    """Link the operator's Codex credentials into the node's profile (never copied)."""
-    from jiuwenswarm.common.utils import get_user_workspace_dir
-    saved = os.environ.get('JIUWENSWARM_DATA_DIR')
+    """Link the operator login from the shared Factory profile to the isolated actor profile."""
+    relative = Path('subscription', 'codex-home', 'auth.json')
+    source = Path(shared_data).resolve() / relative
+    target = Path(node_data).resolve() / relative
+    if not source.is_file() or target.is_symlink() or target.exists():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.environ['JIUWENSWARM_DATA_DIR'] = str(shared_data)
-        source = Path(get_user_workspace_dir()).resolve() / 'subscription' / 'codex-home' / 'auth.json'
-        os.environ['JIUWENSWARM_DATA_DIR'] = str(node_data)
-        target = Path(get_user_workspace_dir()).resolve() / 'subscription' / 'codex-home' / 'auth.json'
-    finally:
-        if saved is None:
-            os.environ.pop('JIUWENSWARM_DATA_DIR', None)
-        else:
-            os.environ['JIUWENSWARM_DATA_DIR'] = saved
-    if source.exists() and not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(source)
+    except FileExistsError:
+        pass  # another turn already provisioned this profile
 
 
 async def _run(request):
+    home = Path(request['home']).resolve()
+    node = request.get('node_id')
+    # The Codex service caches the path on first access. Set it before importing the runtime.
+    data = home / 'agent-data-nodes' / node if node is not None else home / 'agent-data'
+    os.environ['JIUWENSWARM_DATA_DIR'] = str(data)
     from .controller import Controller, configure_agent
-    home = Path(request['home'])
     controller = Controller(home, grants=request.get('grants') or ())
     try:
         task = controller.store.get_task(request['task_id'])
-        node = request.get('node_id')
         configure_agent(task, controller.grants, home, node_id=node, cwd=request.get('cwd'))
         if node is not None:
-            _share_login(home / 'agent-data', home / 'agent-data-nodes' / node)
+            _share_login(home / 'agent-data', data)
         try:
             return await controller._turn(request['task_id'], request['query'], request['turn'], request['session_id'])
         finally:

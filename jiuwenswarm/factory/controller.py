@@ -134,7 +134,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     for grant in effective:
         args += ['--grant', grant]
     env = {'FACTORY_HOME': str(home), 'FACTORY_TASK_ID': task['task_id'],
-           'FACTORY_WORKSPACE': str(workspace), 'DOCKER_CMD_PREFIX': DOCKER_PREFIX,
+           'FACTORY_WORKSPACE': str(workspace), 'FACTORY_AGENT_ROLE': 'actor', 'DOCKER_CMD_PREFIX': DOCKER_PREFIX,
            'PYTHONPATH': os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))])),
            # Bind native {python} to the controller's admitted environment.
            'CCV2_PYTHON': sys.executable, 'FACTORY_PYTHON': sys.executable,
@@ -768,7 +768,10 @@ class Controller:
         task = self.store.get_task(task_id)
         from .taskgraph import plan_get
         nodes = plan_get(self.store, task_id)['nodes']
-        new = halt_policy.halt(self.store, task_id, state, halt_policy.find(self.store, task_id, nodes, task))
+        managed = {n['node_id'] for n in nodes if n.get('final_contract') and 'ccs' in (n.get('check') or {})}
+        halts = [h for h in halt_policy.find(self.store, task_id, nodes, task)
+                 if not (h['node_id'] in managed and h['key'].startswith('checks:'))]
+        new = halt_policy.halt(self.store, task_id, state, halts)
         self._save(task_id, state)
         if new:
             return new
@@ -983,7 +986,7 @@ class Controller:
                 or type(budget.get('wall_clock_s')) not in (int, float)
                 or not math.isfinite(budget['wall_clock_s']) or budget['wall_clock_s'] <= 0):
             raise ValueError('budget requires positive max_turns and wall_clock_s')
-        return self._remaining(task, state)['wall_clock_s']
+        return self._remaining(task, {'turns': 0, **state})['wall_clock_s']
 
     def _last_turn(self, task_id, node_id):
         from .scheduler import turn_outcomes
@@ -1131,7 +1134,9 @@ class Controller:
                         'evaluations_present': bool(data['evaluations'])},
                     budget_used={'turns': state['turns'], 'wall_clock_s': self._active(state)},
                     pending_attempts=state.get('pending_attempts', []), pending_questions=state.get('pending_questions', []),
-                    stop_reason=state.get('stop_reason'), **self._operator_status(task_id, state))
+                    stop_reason=state.get('stop_reason'),
+                    **({'scheduler_end_record': state['scheduler_end_record']} if state.get('scheduler_end_record') else {}),
+                    **self._operator_status(task_id, state))
 
     def _operator_status(self, task_id, state):
         """Operator view: the pause in force (reason, who, when), held nodes and operator records not yet acted on."""

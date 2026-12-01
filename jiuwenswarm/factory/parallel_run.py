@@ -21,6 +21,30 @@ import asyncio
 import json
 
 TASK_SESSION = '@task'
+ACTOR_INSTRUCTIONS = """# Factory node actor
+
+Work on the node and final contract in this turn's message. Use the bound actor kits
+to read capsule materials and call capabilities. Work in the owned checkout.
+
+Publish decisions and cite evidence with the Factory evidence capsule. Read the task
+and graph for source inputs, dependencies, and decision and graph revisions. Keep
+source changes scoped to this node. Start long jobs with the node ID and end the
+turn while the jobs or checks run. Use status and recorded results on the next turn.
+
+Submit a candidate to each bound capsule check, using selector cc:<capsule ID>, the
+node ID, a step claim, and candidates keyed by the capsule's contracted outputs.
+Use a checkout for a diff and refs for recorded evidence. Apply capsule repair
+findings to the candidate and repeat the affected capsule checks.
+
+After all capsule sign-offs pass for the current candidate, submit all contracted
+output candidates together for selector node. The node verifier reports its
+verdict to the scheduler. A failed verdict ends this attempt. With a passing
+verdict, publish a graph update that cites it and every passing capsule sign-off,
+along with any linked job attempts and evidence required by the node.
+
+For a delivery node, use its bound lab capsule to compose and send the package
+under the node ID. Keep its package and lab report evidence separate from the
+decision to accept the results."""
 
 
 def _event(c, task_id, **values):
@@ -69,7 +93,7 @@ def node_message(c, task, state, item, checkout, first, notes=()):
     if first:
         message.update(objective=task['objective'], operator_labels=task.get('operator_labels', {}),
                        resources=task.get('resources', {}),
-                       instructions=Path(__file__).with_name('AGENT.md').read_text())
+                       instructions=ACTOR_INSTRUCTIONS)
     return json.dumps(message, ensure_ascii=False, default=str)
 
 
@@ -85,12 +109,14 @@ async def _worker_turn(c, task_id, node_id, query, turn, session_id, checkout):
     try:
         out, _ = await process.communicate(payload.encode())
     except asyncio.CancelledError:
-        process.kill()
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
         raise
     try:
         return json.loads(out.decode().strip().splitlines()[-1]).get('error')
     except (ValueError, IndexError):
-        return 'NEW_SESSION_REQUIRED' if process.returncode else None
+        return 'NEW_SESSION_REQUIRED'
 
 
 async def serial_node_turn(c, task, state, item, timeout):
@@ -142,13 +168,18 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     inflight = {}  # ('node'|'finalize'|'revise'|'task', node) -> asyncio.Task
     hold = holds(task, worktrees)  # resources a node holds from its start until it is done (the proven model)
     runner = c.scheduler
-    if runner is None:
-        from .scheduler_agent import run_subprocess as runner
 
     async def scheduler_node(key, check=None):
         for turn_id, kwargs in c._scheduler_turns(task_id, state, key, check):
             _event(c, task_id, event='scheduler.start', node=key, mode=kwargs.get('mode', 'finalize'))
-            code, error = await asyncio.to_thread(c._scheduler_runner_result, runner, task_id, key, **kwargs)
+            if runner is None:
+                from .scheduler_agent import async_subprocess
+                try:
+                    code, error = await async_subprocess(c.home, task_id, key, **kwargs), None
+                except OSError as exc:
+                    code, error = None, str(exc)
+            else:
+                code, error = await asyncio.to_thread(c._scheduler_runner_result, runner, task_id, key, **kwargs)
             _event(c, task_id, event='scheduler.end', node=key)
             c._end_scheduler_turn(task_id, state, key, turn_id, code, error)
         c._save(task_id, state)
@@ -266,6 +297,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         while True:
             if actions.run_end(host, task_id):
                 await cancel_all()
+                sched.reconcile_turns(host, task_id)
                 return c._scheduler_end(task_id, state)
             if not inflight:
                 c._scheduler_requests(task_id, state)

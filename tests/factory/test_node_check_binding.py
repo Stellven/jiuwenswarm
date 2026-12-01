@@ -236,6 +236,7 @@ def child_nodes():
 def build_final():
     from jiuwenswarm.factory.node_finalize import draft_final
     final = draft_final(child_nodes()['nodes'][1])
+    final['verifier']['review'] = True
     return final
 
 
@@ -249,7 +250,8 @@ def pass_integrate(store, task_id, checks, checkout, text='int a = 1;\n'):
 def test_binding_freezes_the_parent_output_and_a_parent_reopen_invalidates_it(store, tmp_path, ccs, checkout):
     new_task(store, tmp_path, 'bd', child_nodes(), dict(finalize_ahead_of_dependencies=True))
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
-    assert scheduler.finalize(store, 'bd', 'build', build_final(), 'bind the evidence capsule')['admitted']
+    proposal = scheduler.finalize(store, 'bd', 'build', build_final(), 'bind the evidence capsule')
+    assert proposal['admitted'], proposal
     with pytest.raises(ValueError, match='dependency integrate is proposed'):  # a preview, not a dispatch
         final_binding.dispatch_binding(store, 'bd', 'build')
     first = pass_integrate(store, 'bd', checks, checkout)

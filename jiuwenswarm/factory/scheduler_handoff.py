@@ -240,7 +240,6 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
 def preview_draft(brief: dict[str, Any]) -> dict[str, Any]:
     """Preview a draft from the planner's eligible capsule choices and its declared output ports."""
     final = node_finalize.draft_final(brief['preliminary'])
-    final['verifier']['review'] = True
     if not final['ccs']:
         catalog = brief.get('capsules', {})
         planned = (final.get('work') or {}).get('eligible_ccs', [])

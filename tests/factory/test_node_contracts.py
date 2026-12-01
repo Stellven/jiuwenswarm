@@ -97,13 +97,30 @@ def test_node_contract_problems(change, message):
     assert any(message in problem for problem in found), found
 
 
-def test_stand_in_planner_seeds_the_graph_and_the_scheduler_orders_it(store):
+def finalize_planned_node(store, task_id, node_id):
+    from jiuwenswarm.factory.node_finalize import draft_final
+
+    task = store.get_task(task_id)
+    node = next(n for n in plan_get(store, task_id)['nodes'] if n['node_id'] == node_id)
+    declaration = node_contract.node(node_contract.for_task(task), node['node_contract'])
+    final = draft_final(dict(declaration, stage='preliminary'))
+    final['verifier']['review'] = True
+    proposal = scheduler.finalize(store, task_id, node_id, final, 'Admit the fixture node')
+    assert proposal['admitted'], proposal
+
+
+def test_stand_in_planner_seeds_the_graph_and_the_scheduler_orders_it(store, monkeypatch):
+    from jiuwenswarm.factory import scheduler_brief
+
+    monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: STAR.parents[1] / 'ccs')
     store.create_task(dict(task_id='s', objective='Speed up DeepSeek on the Spark', contract_id='star-deepseek-v2'))
     graph = seed_plan(store, store.get_task('s'))
     assert graph['history'][0]['planner'] == 'factory.planner.contract_plan'
     nodes = {n['node_id']: n for n in graph['nodes']}
     assert nodes['integrate_cache']['check']['ccs'][0]['checker']['tools'][0]['tool'] == 'engine.build_expert_weight_cache.verify'
     assert nodes['deliver_to_lab']['kind'] == 'deliver' and nodes['build_candidate']['resources'] == {'class': 'build'}
+    assert [n['node_id'] for n in scheduler.next_work(store, 's')['to_finalize']] == ['inspect_engine']
+    finalize_planned_node(store, 's', 'inspect_engine')
     work = scheduler.next_work(store, 's')
     assert [n['node_id'] for n in work['runnable']] == ['inspect_engine']
     assert work['waiting']['combine'].startswith('waiting for integrate_')
@@ -218,6 +235,7 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     mark_done(store, 'integrate', ids)
 
     # build: the scheduler resolves its input to the passing check; the source bundle is checked by the host.
+    finalize_planned_node(store, 'lt', 'build')
     work = scheduler.next_work(store, 'lt')
     build = work['runnable'][0]
     assert build['node_id'] == 'build' and build['inputs']['change']['value']['check'] == change['obs_id']
@@ -239,6 +257,7 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     with pytest.raises(ValueError, match='not the contracted deliver node'):
         dispatch(store, 'lt', 'lab_manager.compose', {'inputs': dict(packet['inputs'], node_id='build')})
     # Subject names never stand in for checks or metrics: a lab task without the parity test fails the deliver check.
+    finalize_planned_node(store, 'lt', 'deliver')
     thin = lab_task(subjects)
     thin['tests'] = [test for test in thin['tests'] if test['id'] != 'parity']
     thin['subjects']['gate_unset_parity'] = thin['subjects']['stock']
@@ -403,6 +422,7 @@ def test_renamed_plan_nodes_still_receive_their_inputs(pipeline):
     ids, verdict = judge_candidate(checks, 'rn', 'p_integrate', {'change': {'checkout': str(root)}})
     passed, = verdict['measurements']
     plan_patch(store, 'rn', {'update': [dict(node_id='p_integrate', state='done', evidence_ids=ids)]}, 1, 1)
+    finalize_planned_node(store, 'rn', 'p_build')
     build = scheduler.next_work(store, 'rn')['runnable'][0]
     assert build['node_id'] == 'p_build' and build['inputs']['change']['value']['check'] == passed['obs_id']
 

@@ -249,6 +249,10 @@ def test_persisted_contract_admits_stageless_verifier_at_dispatch(store, tmp_pat
     nodes = tiny_nodes()
     del nodes['nodes'][0]['ccs'][0]['checker']['tools'][0]['stage']
     new_task(store, tmp_path, 'old', nodes)
+    from jiuwenswarm.factory.node_finalize import draft_final
+    final = draft_final(nodes['nodes'][0])
+    proposal = scheduler.finalize(store, 'old', 'integrate', final, 'Bind the native checker')
+    assert proposal['admitted'], proposal
     with scheduler.admitted(store, 'old', 'builder.submit', {'node_id': 'integrate', 'idem_key': 'k'}):
         entry, = node_check.tool_entries(node_of(store, 'old', 'integrate')['check'])
         assert entry['verifier'] == 'test.build_thing.verify' and 'stage' not in entry

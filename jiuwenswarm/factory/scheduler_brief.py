@@ -12,7 +12,7 @@
   in full, the evidence records it cites and its capped runs;
 * ``history``: operator records, refused proposals, earlier finals and failures, and this node's scheduler
   turns, outcomes, capsule requests and replans;
-* ``verifier_history``: finished node check counts and historical capsule release identities across the task;
+* Capsule sign-off and node verdict histories by node, including pinned release identities;
 * ``machine``: the machine state file and the job queue (this task's attempts and the shared jobq);
 * ``capsules``: for each capsule the scheduler may bind, its cc.yaml, docs (SKILL.md and its skill and method
   materials), verification units, file list and where this run bound it before.
@@ -190,8 +190,14 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
 def capsule_read(cc_id, path=None, offset=0):
     """factory.scheduler.capsule: the files of one catalog capsule, or one text file from it (FILE_CHARS from
     ``offset``). Read-only; the path stays inside the capsule folder."""
-    from .scheduler import catalog
+    from .scheduler import catalog, selected_catalog
     known = catalog()
+    keys = ('FACTORY_HOME', 'FACTORY_TASK_ID', 'FACTORY_SCHEDULER_NODE_ID')
+    if os.environ.get('FACTORY_AGENT_ROLE') == 'scheduler' and all(os.environ.get(k) for k in keys):
+        from .store import Store
+        home, task_id, node_id = (os.environ[k] for k in keys)
+        with Store(home) as host:
+            known.update(selected_catalog(host, task_id, node_id))
     if not isinstance(cc_id, str) or cc_id not in known:
         raise ValueError(f'Unknown capsule: {cc_id}')
     root = (ccs_root() / known[cc_id]['folder']).resolve()
@@ -451,15 +457,17 @@ def _history(host, task_id, graph, node, limit):
     refusals = [dict(id=o, node_id=v['node_id'], by=v.get('by', 'scheduler-agent'), problems=v['problems'],
                      rationale=_cut_text(v.get('rationale'), limit, _evidence_how(o))['text'])
                 for o, v, _, _ in _observations(host, task_id, REFUSAL_KIND)]
-    failures, _ = _failures(host, task_id, graph, node['node_contract'])
+    contract_name = node.get('node_contract') or node['node_id']
+    failures, _ = _failures(host, task_id, graph, contract_name)
     for failure in failures:
         failure['checks'] = _checks(host, task_id, failure['node_id'], limit)
         failure['capped_runs'] = capped_runs(host, task_id, failure['node_id'], limit)
     finals = [dict(id=o, node_id=v['node_id'], digest=v['digest'], by=v.get('by'), rationale=v['rationale'], diff=v['diff'],
                    final=_bounded(v['final'], 4 * limit, _evidence_how(o)), cc_versions=v.get('cc_versions'))
-              for o, v, _, _ in _observations(host, task_id, FINAL_KIND) if v['node_contract'] == node['node_contract']]
+              for o, v, _, _ in _observations(host, task_id, FINAL_KIND) if v['node_contract'] == contract_name]
     this = dict(failures=failures, earlier_finals=finals,
                 checks=_checks(host, task_id, node['node_id'], limit),
+                traces=_node_traces(host, task_id, node),
                 capped_runs=capped_runs(host, task_id, node['node_id'], limit))
     return dict(operator=operator, refusals=refusals, this_node=this,
                 **_scheduler_history(host, task_id, node['node_id'], limit))
@@ -631,6 +639,21 @@ def _capsules(known, eligible, used, file_chars):
     return out
 
 
+def _node_traces(host, task_id, node):
+    from .node_check import _attempt_traces, checks_for
+
+    finals = [(obs_id, values, created) for obs_id, values, _, created in _observations(host, task_id, 'node_contract_final')
+              if values['node_id'] == node['node_id'] and values['digest'] == node.get('final_contract')]
+    if not finals:
+        return {}
+    obs_id, _, since = finals[-1]
+    claims = {c['output'].removeprefix('cc:'): c.get('step_claim')
+              for c in checks_for(host, task_id, node['node_id'])
+              if c.get('generation', {}).get('final') == node['final_contract'] and c['output'].startswith('cc:')}
+    return _bounded(_attempt_traces(host, task_id, node, since, claims), 4 * RECORD_CHARS,
+                    'Read the node verdict packet artifact for its verifier inputs. ' + _evidence_how(obs_id))
+
+
 def _failure_view(host, task_id, node, contracts):
     """For a revise turn: the current final (start the revision from it) and everything about the failure."""
     from .run_manager import actions as manager_actions
@@ -658,7 +681,8 @@ def _failure_view(host, task_id, node, contracts):
         revisions=[{k: r.get(k) for k in ('revision', 'previous_digest', 'digest', 'failed_check', 'reason', 'worker_brief',
                                           'obs_id')} for r in revisions(host, task_id, node_id)],
         attempts_used=attempts_used(host, task_id, node_id), max_attempts=max_attempts(host.get_task(task_id)),
-        attempts=attempts, capped_runs=capped_runs(host, task_id, node_id, RECORD_CHARS),
+        attempts=attempts, traces=_node_traces(host, task_id, node),
+        capped_runs=capped_runs(host, task_id, node_id, RECORD_CHARS),
         fix_notes=[{k: a.get(k) for k in ('type', 'text', 'evidence_ids', 'checkpoint', 'obs_id')}
                    for a in manager_actions(host, task_id) if a.get('node_id') == node_id],
         actions=('scheduler.revise: revision n+1 of the final with a worker_brief; scheduler.cc_request: a capsule '
@@ -716,7 +740,6 @@ def finalize_brief(store, task_id, node_id):
                  briefing=prelim.get('briefing'), preliminary=prelim, draft_final=draft_final(prelim),
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
                  budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts)
-    fixed['draft_final']['verifier']['review'] = True
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
     limits = fixed['draft_final'].get('node_limits', {})

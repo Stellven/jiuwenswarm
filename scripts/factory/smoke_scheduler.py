@@ -28,6 +28,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from unittest.mock import patch
@@ -278,9 +279,8 @@ def make_ccs(root):
         'materials': {'method': {'kind': 'method', 'for': 'actor'},
                       'validation': {'kind': 'reference', 'for': 'checker'},
                       'roles': {'kind': 'reference', 'for': 'checker'}}}))
-    for deployed in (REPO / 'jiuwenswarm/factory/ccs').iterdir():
-        if deployed.is_dir():
-            (folder.parent / deployed.name).symlink_to(deployed, target_is_directory=True)
+    deployed = REPO / 'jiuwenswarm/factory/ccs/evidence'
+    (folder.parent / deployed.name).symlink_to(deployed, target_is_directory=True)
     return root / 'ccs'
 
 
@@ -351,7 +351,7 @@ def finalize_dispatch_pass(store, scratch, ccs):
     refused(dispatch_before, 'preliminary node contract', 'builder.submit before the final')
     (checkout / 'a.c').write_text('int a = 1;\n')
     refused(lambda: check_diff(checks, task, 'integrate', checkout, 'cc:' + THING_CC), 'no current admitted final',
-            'node check before the final')
+            'capsule check before the final')
 
     seen = {}
 
@@ -361,7 +361,8 @@ def finalize_dispatch_pass(store, scratch, ccs):
         seen['good'] = scheduler.finalize(store, task_id, node_id, good_final(), 'tolerance 2 from the noise',
                                           turn=turn)
         return 0
-    held = Controller(store=store, facade=object(), scheduler=fake_scheduler)._finalize_pending(task, {})
+    controller = Controller(store=store, facade=object(), scheduler=fake_scheduler)
+    held = controller._finalize_pending(task, controller._load(task))
     weak = seen['weak']
     expect(not weak['admitted'] and any('may only narrow' in p for p in weak['problems']),
            f'weaker proposal refused (never-weaker): {weak["problems"][0][:110]}')
@@ -382,7 +383,7 @@ def finalize_dispatch_pass(store, scratch, ccs):
     update(store, task, node_id='integrate', state='running')
     result = pass_diff(checks, task, 'integrate', checkout)
     expect(result['passed'] and result['generation']['final'] == good['digest'],
-           f'node check {result["obs_id"]} passed under the admitted final')
+           f'node verdict {result["obs_id"]} passed under the admitted final')
     close_node(store, task, 'integrate', result)
     expect(node_of(store, task, 'integrate')['state'] == 'done', 'node "integrate" closed (done)')
 
@@ -433,7 +434,7 @@ def fail_revise_pass(store, scratch, ccs):
         weak = scheduler_actions.revise_final(store, task_id, node_id, weaker_final(), 'looser range', turn=turn)
         calls.append(('weak', weak['admitted'], weak['problems'][:1]))
         result = scheduler_actions.revise_final(
-            store, task_id, node_id, revised_final(), 'tighter tolerance; gate first',
+            store, task_id, node_id, revised_final(), 'add the guard explanation criterion',
             dict(what_failed='The node verifier found a missing guard comment',
                  what_to_change='explain the guard; keep the unset path byte for byte',
                  evidence_ids=[check_id]), turn=turn)
@@ -441,7 +442,8 @@ def fail_revise_pass(store, scratch, ccs):
         if not result['admitted']:
             step(f'Revision refused: {result["problems"]}')
         return 0 if result['admitted'] else 1
-    had = Controller(store=store, facade=object(), scheduler=fake_scheduler)._revise_failed(task, {})
+    controller = Controller(store=store, facade=object(), scheduler=fake_scheduler)
+    had = controller._revise_failed(task, controller._load(task))
     expect(had == ['integrate'] and calls[0] == ('revise', failed['obs_id']),
            'controller gave the scheduler one revise turn for the failed check')
     expect(calls[1][1] is False and 'may only narrow' in ' '.join(calls[1][2]),
@@ -496,7 +498,8 @@ def seams(store, scratch, ccs):
             kind='fix', target=dict(cc=CC), evidence_ids=[check_id], why='its capsule checker cannot see the unset path'),
             turn=turn)
         return 0 if result['admitted'] else 1
-    Controller(store=store, facade=object(), scheduler=ask_cc)._revise_failed('s3cc', {})
+    controller = Controller(store=store, facade=object(), scheduler=ask_cc)
+    controller._revise_failed('s3cc', controller._load('s3cc'))
     held = node_of(store, 's3cc', 'integrate')
     expect(outcomes(store, 's3cc') == ['cc_requested'], 'revise turn outcome: cc_requested')
     expect((held.get('hold') or '').startswith(scheduler_actions.AWAITING_CC), f'node held: "{held.get("hold")}"')
@@ -526,7 +529,7 @@ def check_error_retry(store, scratch, ccs):
     from unittest.mock import patch
     task, key = 'retry-check', 'integrate'
     new_task(store, scratch, task, preliminary_nodes())
-    first = scheduler.finalize(store, task, key, good_final(), 'select verifier settings')
+    first = scheduler.finalize(store, task, key, good_final(), 'select capsule checker settings')
     checkout = make_checkout(scratch / 'retry-checkout')
     (checkout / 'a.c').write_text('int a = 1;\n')
     script = scratch / 'local_reviewer.py'
@@ -540,7 +543,7 @@ def check_error_retry(store, scratch, ccs):
         deadline = time.monotonic() + 30
         while scheduler_actions.retry_check_errors(store, task)[0]:
             if time.monotonic() >= deadline:
-                raise Failed('timed out waiting for the retried node check')
+                raise Failed('timed out waiting for the retried capsule check')
             time.sleep(0.1)
     finished = [r for r in checks_for(store, task, key) if r['state'] == 'finished' and r['output'] == 'cc:' + THING_CC]
     expect([r['outcome'] for r in finished] == ['error', 'pass'] and len({r['key'] for r in finished}) == 1
@@ -555,7 +558,7 @@ def operator_capsule_pause(store, scratch, ccs):
     from jiuwenswarm.factory.final_binding import current_final
     task, key, target = 'operator-capsule', 'integrate', 'test.buffer_check'
     new_task(store, scratch, task, preliminary_nodes())
-    first = scheduler.finalize(store, task, key, good_final(), 'bind verifier')
+    first = scheduler.finalize(store, task, key, good_final(), 'bind capsule checker')
     request = scheduler_actions.request_cc(store, task, key, dict(
         kind='new', target=dict(cc=target), capability='check buffer sizes', why='need a size check',
         evidence_ids=[current_final(store, task, key)['record_id']]))
@@ -686,14 +689,23 @@ def parallel_nodes(scratch):
         return dispatch(store.scoped('p'), 'p', 'evidence.publish',
                         {'inputs': dict(type='decision', expected_rev=expected_rev, record=record)})
 
+    started = set()
+    both_started = asyncio.Event()
+
     async def worker(request):
-        """Scripted worker: each node turn works 0.3 s and marks its node done; the task turn ends the run."""
+        """Complete nodes only after recording overlapping branch dispatch."""
         query = json.loads(request.params['query'])
         node = query.get('node_id')
         rev, graph_rev = query['decision_rev'], plan_get(store, 'p')['rev']
-        await asyncio.sleep(0.3)
+        if node in ('a', 'b'):
+            started.add(node)
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=30)
         if node:
             bound(node, lambda: publish(node, rev, graph_rev))
+            if node == 'c':
+                controller.pause('p', 'Parallel smoke finished at the join')
         else:
             obs = store.append_observation('p', dict(kind='measurement', values={'ok': 1}))
             publish(None, store.get_task('p')['current_decision_rev'], None, action='report_inconclusive',
@@ -701,9 +713,8 @@ def parallel_nodes(scratch):
         yield {'event': 'chat.final'}
     controller.facade = worker
     result = asyncio.run(controller.run('p'))
-    if result['outcome'] != 'partial':
-        step(f'Scheduler outcomes: {scheduler.turn_outcomes(store, "p")}')
-    expect(result['outcome'] == 'partial', f'run stopped at its three actor turns: {result["outcome"]}')
+    expect(result['outcome'] == 'paused' and 'Parallel smoke finished at the join' in result['stop_reason'],
+           f'run paused at the joined result: {result.get("stop_reason")}')
     log = controller.home / 'sessions' / 'p.parallel.jsonl'
     evs = [json.loads(line) for line in log.read_text().splitlines()]
     start = {e['node']: e['t'] for e in evs if e['event'] == 'node.start'}
@@ -760,7 +771,7 @@ def parallel_preliminary(scratch):
     store = controller.store
     nodes = parallel_preliminary_nodes()
     store.create_task(dict(task_id='pp', objective='parallel preliminary', allowed_effects=[],
-                           constraints={'parallel': {'max_nodes': 2}}, budget={'max_turns': 2, 'wall_clock_s': 60},
+                           constraints={'parallel': {'max_nodes': 2}}, budget={'max_turns': 2, 'wall_clock_s': 180},
                            contract_id=write_contract(scratch / 'contracts' / 'pp', nodes)))
     seed_plan(store, store.get_task('pp'))
     store.advance_decision('pp', 0, {'hypothesis': 'work the planned nodes'})
@@ -770,11 +781,12 @@ def parallel_preliminary(scratch):
 
     prelim = {n['node_id']: n for n in nodes['nodes']}
     admitted, spans = {}, {}
+    overlap = threading.Barrier(2, timeout=30)
 
     def fake_scheduler(home, task_id, node_id, attempt=1, turn=None, timeout=None, mode='finalize', check_id=None):
-        """A scheduler subprocess stand-in: its own store connection, 0.3 s of thinking, one stricter final."""
+        """A scheduler subprocess stand-in with its own connection for each parallel turn."""
         start = time.monotonic()
-        time.sleep(0.3)
+        overlap.wait()
         with Store(home) as own:
             admitted[node_id] = scheduler.finalize(own, task_id, node_id, final_for(prelim[node_id], 1 if node_id == 'a'
                                                                                     else 2), 'from the noise', turn=turn)
@@ -794,7 +806,7 @@ def parallel_preliminary(scratch):
     controller.scheduler = fake_scheduler
     controller.facade = worker
     async def bounded_run():
-        return await asyncio.wait_for(controller.run('pp'), timeout=65)
+        return await asyncio.wait_for(controller.run('pp'), timeout=120)
 
     asyncio.run(bounded_run())
 

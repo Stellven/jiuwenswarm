@@ -536,8 +536,16 @@ def diff(before, after, path=''):
 
 def _list_identity(before, after):
     """How list items are matched: by a unique name field shared by every object, else by typed value."""
+    items = before + after
+    if items and all(isinstance(x, dict) and isinstance(x.get('tool'), str)
+                     and isinstance(x.get('outputs'), list) and all(isinstance(o, str) for o in x['outputs'])
+                     for x in items):
+        def tool_identity(row):
+            return canonical([row['tool'], sorted(row['outputs'])])
+
+        if all(len({tool_identity(row) for row in side}) == len(side) for side in (before, after)):
+            return tool_identity
     for key in ('cc', 'output', 'name', 'id'):
-        items = before + after
         if items and all(isinstance(x, dict) and isinstance(x.get(key), str) for x in items):
             if all(len({x[key] for x in side}) == len(side) for side in (before, after)):
                 return lambda x, key=key: 'key:' + x[key]

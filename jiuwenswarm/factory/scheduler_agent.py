@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -118,7 +119,11 @@ def unavailable(home, task_id=None):
 def configure(home, task_id):
     """This agent's own JiuwenSwarm profile and MCP configuration for one task; returns the MCP file."""
     home = Path(home).resolve()
+    os.environ.pop('FACTORY_NODE_ID', None)
     base = profile(home, task_id)
+    node_id = os.environ.get('FACTORY_SCHEDULER_NODE_ID')
+    if node_id:
+        base = base / 'nodes' / hashlib.sha256(node_id.encode()).hexdigest()[:24]
     workspace, data = base / 'workspace', base / 'data'
     for directory in (base, workspace, data, base / 'ccstore'):
         directory.mkdir(parents=True, exist_ok=True)
@@ -138,17 +143,21 @@ def configure(home, task_id):
            'PYTHONPATH': os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))])),
            'CCV2_PYTHON': sys.executable, 'FACTORY_PYTHON': sys.executable, 'PATH': os.environ.get('PATH', '')}
     for key in ('FACTORY_MACHINE_STATE', 'FACTORY_READ_TASKS', 'JOBQ_DIR', 'FACTORY_SCHEDULER_PREVIEW',
-                'FACTORY_SCHEDULER_TURN'):  # the turn token binds this turn's proposals (scheduler.issue_turn)  # JOBQ_DIR: the brief lists the queue
+                'FACTORY_SCHEDULER_TURN', 'FACTORY_SCHEDULER_NODE_ID'):  # the turn token binds this turn's proposals (scheduler.issue_turn)  # JOBQ_DIR: the brief lists the queue
         if key in os.environ:
             env[key] = os.environ[key]
     quote = json.dumps
-    mcp = base / 'mcp.toml'
-    mcp.write_text('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
+    token = env.get('FACTORY_SCHEDULER_TURN')
+    suffix = '-' + hashlib.sha256(token.encode()).hexdigest()[:24] if token else ''
+    mcp = base / f'mcp{suffix}.toml'
+    fd = os.open(mcp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as config:
+        config.write('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
                    + 'args = ' + json.dumps(args) + '\n'
                    + 'env_vars = ["FACTORY_TURN", "HOME", "TMP", "TEMP"]\n'
                    + 'startup_timeout_sec = 60\ntool_timeout_sec = 120\n'
                    + 'default_tools_approval_mode = "approve"\n[mcp_servers.cc.env]\n'
-                   + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()), encoding='utf-8')
+                   + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()))
     os.environ.update(env | {'JIUWENSWARM_DATA_DIR': str(data), 'JIUWENSWARM_AGENT_SDK': 'codex_subscription',
                              'JIUWENSWARM_CODEX_AGENT': '1', 'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp),
                              'JIUWENSWARM_CODEX_AGENT_CWD': str(workspace), 'JIUWENSWARM_SKIP_DOTENV': '1'})
@@ -241,15 +250,11 @@ def turn_seconds(budget_s=None):
     return max(1.0, min(TURN_TIMEOUT_S, budget_s - grace)), budget_s
 
 
-def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None, mode='finalize', check_id=None):
-    """Run one scheduler turn in its own process (own profile, transport and MCP server).
-
-    ``turn``: the host-issued turn token; ``timeout``: the run's remaining budget, which caps the deadline.
-    Returns the process return code (124 on timeout; UNAVAILABLE at once when Codex or its sign-in is missing)."""
+def _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id):
     missing = unavailable(home, task_id)
     if missing:
         print('scheduler agent not available: ' + '; '.join(missing), file=sys.stderr)
-        return UNAVAILABLE
+        return None
     turn_s, process_s = turn_seconds(timeout)
     argv = [sys.executable, '-m', 'jiuwenswarm.factory.scheduler_agent', '--home', str(home), '--task', task_id,
             '--node', node_id, '--attempt', str(attempt), '--timeout', str(turn_s), '--mode', mode]
@@ -261,9 +266,36 @@ def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None
     # The child drops JIUWENSWARM_* (its own transport settings), so it gets the sign-in this check found by path.
     env[LOGIN_ENV] = str(login(home, task_id))
     env['PYTHONPATH'] = os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))]))
+    return argv, env, process_s
+
+
+def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None, mode='finalize', check_id=None):
+    """Run one scheduler turn in its own process using the host-issued token and deadline."""
+    command = _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id)
+    if command is None:
+        return UNAVAILABLE
+    argv, env, process_s = command
     try:
         return subprocess.run(argv, env=env, timeout=process_s).returncode
     except subprocess.TimeoutExpired:
+        return 124
+
+
+async def async_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None, mode='finalize', check_id=None):
+    """Schedule one subprocess and reap it when the parallel run ends."""
+    command = _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id)
+    if command is None:
+        return UNAVAILABLE
+    argv, env, process_s = command
+    process = await asyncio.create_subprocess_exec(*argv, env=env)
+    try:
+        return await asyncio.wait_for(process.wait(), timeout=process_s)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return 124
 
 
@@ -278,6 +310,7 @@ def main(argv=None):
     parser.add_argument('--model', help=f'Codex model (default FACTORY_SCHEDULER_MODEL or {DEFAULT_MODEL})')
     parser.add_argument('--timeout', type=float, default=TURN_TIMEOUT_S, help='turn deadline in seconds')
     args = parser.parse_args(argv)
+    os.environ['FACTORY_SCHEDULER_NODE_ID'] = args.node
     configure(args.home, args.task)
 
     async def bounded():

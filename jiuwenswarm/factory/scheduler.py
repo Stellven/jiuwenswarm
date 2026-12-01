@@ -45,6 +45,7 @@ TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'end
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 # Work submissions: on a task with node contracts each names its graph node (node_id).
 WORK_CAPABILITIES = frozenset(NODE_CAPABILITIES)
+DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
 
 class ContractUnavailable(ValueError):
@@ -153,24 +154,33 @@ def operator_inputs(host, task_id, text_chars=600):
 
 
 def accepted_checks(host, task_id, node_id, limit=40, detail_chars=300):
-    """What the accepted node checks of a finished node measured: per output, the latest passing check's verifier
-    checks (name, status, a short detail). Only checks the node cites (its evidence_ids) count: a passing check the
-    node does not cite was not accepted. A scheduler finalizing a downstream node reads its slots' facts here
-    (for example the census of an accepted pack) instead of guessing; bounded so a brief stays small."""
-    from .node_check import checks_for
+    """Evidence accepted per output, with the capsule measurements that informed the node verdict."""
+    from .node_check import node_verdict, signoffs
     node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), None)
-    cited = set((node or {}).get('evidence_ids') or [])
-    latest = {}
-    for c in checks_for(host, task_id, node_id):
-        if c.get('state') == 'finished' and c.get('passed') and c['obs_id'] in cited:
-            latest[c.get('output', 'change')] = c
+    if not node or node['state'] != 'done' or not node.get('final_contract'):
+        return {}
+    verdict = node_verdict(host, task_id, node)
+    if verdict is None or not verdict['passed'] or verdict['obs_id'] not in node['evidence_ids']:
+        return {}
+    parts = signoffs(host, task_id, node)
     out = {}
-    for output, c in sorted(latest.items()):
-        verifier = c.get('verifier') or {}
-        out[output] = dict(check=c['obs_id'], verifier=f"{verifier.get('cc')}.{verifier.get('capability')}" if verifier.get('cc') else None,
-                           stage_reached=verifier.get('stage_reached'),
-                           checks=[dict(name=k.get('name'), status=k.get('status'), detail=str(k.get('detail'))[:detail_chars])
-                                   for k in (verifier.get('checks') or [])[:limit]])
+    for measurement in verdict.get('measurements', []):
+        output = measurement['output']
+        checks = []
+        for cc, signoff in parts.items():
+            if signoff['obs_id'] not in node['evidence_ids']:
+                continue
+            for row in signoff.get('measurements', []):
+                if row['output'] != output:
+                    continue
+                receipt = row.get('verifier') or {}
+                checks.extend(dict(cc=cc, tool=row['entry'].get('verifier'), stage_reached=receipt.get('stage_reached'),
+                                   name=item.get('name'), status=item.get('status'),
+                                   detail=str(item.get('detail'))[:detail_chars])
+                              for item in receipt.get('checks', []))
+        out[output] = dict(check=verdict['obs_id'], host_measurement=measurement['obs_id'],
+                           signoffs={cc: part['obs_id'] for cc, part in parts.items() if output in part['candidates']},
+                           checks=checks[:limit])
     return out
 
 
@@ -184,7 +194,7 @@ def _accepted(host, task_id, producer, output):
     except ValueError as exc:
         return None, str(exc)[:300]
     return dict(node_id=producer['node_id'], check=check['obs_id'], artifacts=check.get('source_artifacts', []),
-                **{k: check[k] for k in ('found', 'diff_sha256', 'head') if check.get(k)}), None
+                **{k: check[k] for k in ('found', 'diff_sha256', 'head', 'node_verdict', 'cc_signoffs') if check.get(k)}), None
 
 
 def _contract_input(task, name):
@@ -297,13 +307,24 @@ def _node_lock(home, task_id, node_id):
 @contextmanager
 def admitted(store, task_id, capability, inputs):
     """Admit a job that names a node; held while the job is submitted so limits cannot be raced."""
+    from .scheduler_actions import require_running
+    host = getattr(store, '_store', store)
+    if capability in NODE_CAPABILITIES or capability in DECISION_STARTS or capability == 'lab_manager.send':
+        require_running(host, task_id)
+    if capability in DECISION_STARTS:
+        from .taskgraph import dispatch_precondition
+        node_id = inputs.get('node_id')
+        dispatch_precondition(store, task_id, node_id)
+        graph_node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+        if not graph_node.get('final_contract'):
+            raise ValueError(f'Node {node_id} needs a scheduler final before review')
+        bind_dispatch(host, task_id, graph_node)
+        yield
+        return
     if capability not in NODE_CAPABILITIES:
         yield
         return
-    from .scheduler_actions import require_running
-    require_running(getattr(store, "_store", store), task_id)
     from .taskgraph import dispatch_precondition
-    host = getattr(store, '_store', store)
     task = host.get_task(task_id)
     contracts = _contracts(host, task)
     capsule, cap, kind = NODE_CAPABILITIES[capability]
@@ -439,6 +460,15 @@ def is_finalized(contracts, graph_node):
     return bool(graph_node and graph_node.get('final_contract'))
 
 
+def attempt_generation(host, task_id, node, graph=None):
+    """Identity common to reviews, actor fix turns and worker sessions."""
+    from .final_binding import _finalized_rev
+    from .node_check import generation_of
+    graph = graph or _graph(host, task_id)
+    return generation_of(node, dict(digest=node.get('final_contract'),
+                                    generation=_finalized_rev(graph, node['node_id'])))
+
+
 def bind_dispatch(host, task_id, graph_node):
     """Dispatch of a finalized node: require its admitted final (final_binding.require_final). The first submission
     records what it is dispatched on (final_binding.dispatch_binding: dependencies, their cited accepted outputs,
@@ -554,7 +584,8 @@ def next_work(host, task_id):
                         bound_ccs=[entry['cc'] for entry in contract_node['ccs']],
                         capsule_checks=[dict(cc=cc['cc'], outputs=cc['outputs']) for cc in contract_node['ccs']],
                         verifier=contract_node['verifier'],
-                        final_contract=node['final_contract'], generation=node.get('checks_after'),
+                        final_contract=node['final_contract'],
+                        generation=attempt_generation(host, task_id, node, graph),
                         inputs=_resolve(host, task, contract_node, graph['nodes'], node),
                         limits_left=remaining_limits(host, task_id, key, contract_node.get('node_limits', {})),
                         authority_ceiling=contract_node.get('authority_ceiling', {}),
@@ -620,7 +651,8 @@ def effective_contract(host, task_id, graph_node, contracts, task=None):
     for record in reversed(recorded_finals(host, task_id)):
         if (record['digest'] == pin and record['node_id'] == graph_node['node_id']
                 and record['generation'] == graph_node.get('checks_after')
-                and record['preliminary_digest'] == digest(prelim) and digest(record['final']) == pin):
+                and (graph_node['state'] == 'done' or record['preliminary_digest'] == digest(prelim))
+                and digest(record['final']) == pin):
             return record['final'], False
     raise ContractUnavailable(f'Node {graph_node["node_id"]} has no current scheduler final for pin {pin}')
 
@@ -686,7 +718,7 @@ def _failures(host, task_id, graph, name):
     finals = [r for r in recorded_finals(host, task_id) if r['node_contract'] == name]
     history = []
     for node in graph['nodes']:
-        if node.get('node_contract') != name:
+        if (node.get('node_contract') or node['node_id']) != name:
             continue
         if node['state'] in {'failed', 'superseded', 'cancelled'} or node.get('retry_from'):
             history.append(dict(node_id=node['node_id'], state=node['state'], reason=node.get('reason', ''),
@@ -714,8 +746,6 @@ def proposal_problems(contract, document, prelim, final, known, task=None):
     from .node_contract import problems
     from .node_finalize import check_final
     found = check_final(prelim, final, known_ccs=set(known))
-    if not (final.get('verifier') or {}).get('review'):
-        found.append('A scheduler final must enable the node verifier')
     if found:
         return found
     if document and contract_node_named(document, prelim['node_id']) is not None:

@@ -64,6 +64,8 @@ CC_KINDS = ('fix', 'revise', 'new')
 AWAITING_CC = 'awaiting CC: '
 TEXT_MAX = 4000
 BRIEF_FIELDS = {'what_failed', 'what_to_change', 'evidence_ids', 'cc_sections'}
+DECISION_PACKET_FIELDS = ('format', 'task_id', 'node_id', 'output', 'subjects', 'candidates', 'generation',
+                          'binding', 'reviewer', 'step_claim', 'signoffs', 'catalog_roots', 'key', 'request_seq')
 
 
 def _host(store):
@@ -105,7 +107,8 @@ def attempts_used(host, task_id, node_id, *, revising=False):
 def fix_progress(host, task_id, node, final):
     from .node_check import part_failures
 
-    generation = node.get('checks_after')
+    from .scheduler import attempt_generation
+    generation = attempt_generation(host, task_id, node)
     used = sum(v['node_id'] == node['node_id'] and v['generation'] == generation
                and v['final_digest'] == node.get('final_contract')
                for _, v, _ in _records(host, task_id, FIX_TURN_KIND))
@@ -118,13 +121,15 @@ def record_fix_turn(host, task_id, item, turn):
     if not repair:
         return
     node_id = item['node_id']
-    from .scheduler import _graph
-    node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+    from .scheduler import _graph, attempt_generation
     with host._transaction():
+        node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+        if attempt_generation(host, task_id, node) != item['generation']:
+            raise ValueError(f'Node {node_id} changed before the capsule fix turn could start')
         if any(v['turn'] == turn and v['node_id'] == node_id for _, v, _ in _records(host, task_id, FIX_TURN_KIND)):
             return
         host_record(host, task_id, FIX_TURN_KIND, dict(node_id=node_id, turn=turn,
-                    generation=node.get('checks_after'), final_digest=item['final_contract'],
+                    generation=item['generation'], final_digest=item['final_contract'],
                     signoffs=[f['obs_id'] for f in repair['findings']], used=repair['used'] + 1,
                     limit=repair['limit']), by='controller', module=MODULE,
                     limitations='A bounded actor repair turn was dispatched for these capsule findings.')
@@ -133,7 +138,7 @@ def record_fix_turn(host, task_id, item, turn):
 def latest_failure(host, task_id, node):
     """A failing node verdict or exhausted actor repair budget for this final."""
     from .node_check import decisive, requests_for
-    from .scheduler import effective_contract, _contracts
+    from .scheduler import attempt_generation, effective_contract, _contracts
 
     if not node.get('final_contract'):
         return None
@@ -141,8 +146,7 @@ def latest_failure(host, task_id, node):
     if requests:
         verdict, _ = decisive(host, task_id, node, 'node')
         if (verdict and verdict['outcome'] == 'fail'
-                and verdict['generation'].get('final') == node['final_contract']
-                and verdict['generation'].get('reopen') == node.get('checks_after')):
+                and verdict['generation'] == attempt_generation(host, task_id, node)):
             return verdict
     task = host.get_task(task_id)
     final, _ = effective_contract(host, task_id, node, _contracts(host, task), task)
@@ -160,17 +164,19 @@ def latest_failure(host, task_id, node):
 
 def pending_decisions(host, task_id, busy=()):
     from .node_check import decisive, requests_for
-    from .scheduler import _graph
+    from .scheduler import _graph, attempt_generation
     pending = set()
     busy = set(busy)
-    for node in _graph(host, task_id)['nodes']:
+    graph = _graph(host, task_id)
+    for node in graph['nodes']:
         key = node['node_id']
         if key in busy or not node.get('final_contract') or node.get('hold') or node['state'] in {'done', 'failed', 'cancelled', 'superseded'}:
             continue
+        generation = attempt_generation(host, task_id, node, graph)
         labels = ['cc:' + c['cc'] for c in (node.get('check') or {}).get('ccs', [])] + ['node']
         for label in labels:
             records = requests_for(host, task_id, node, label)
-            if records and decisive(host, task_id, node, label)[0] is None:
+            if records and records[-1]['generation'] == generation and decisive(host, task_id, node, label)[0] is None:
                 pending.add(key)
                 break
     return pending
@@ -246,9 +252,9 @@ def _retry_decision(host, task_id, node, check):
     checks = NodeChecks(host)
     output = check['output']
     last = requests_for(host, task_id, node, output)[-1]
-    fields = ('format', 'task_id', 'node_id', 'output', 'subjects', 'candidates', 'generation', 'binding',
-              'reviewer', 'step_claim', 'signoffs', 'catalog_roots', 'key', 'request_seq')
-    request = {field: check[field] for field in fields}
+    if not re.fullmatch(r'[0-9a-f]{64}', check['key']):
+        raise ValueError(f'Invalid decision key in {check["obs_id"]}')
+    request = {field: check[field] for field in DECISION_PACKET_FIELDS}
     if _packet_digest(request) != last['packet_sha256']:
         raise ValueError(f'The packet of {check["obs_id"]} differs from its host reservation')
     seq = checks._request(task_id, node['node_id'], output, request)
@@ -268,106 +274,35 @@ def _retry_decision(host, task_id, node, check):
                        reason=f'Could not launch retry: {exc}', issues=[], findings=[], measurements=[]), [])
 
 
-def _retry_check(host, task_id, node, check):
-    """Launch the original host-prepared check through the ordinary claim, request and recording path."""
-    from .final_binding import frozen_binding, require_binding_current
-    from .node_check import NodeChecks, _sha
-    from .taskgraph import dispatch_precondition
-    if 'subjects' in check:
-        return _retry_decision(host, task_id, node, check)
-    key, node_id = check['key'], node['node_id']
-    if not re.fullmatch(r'[0-9a-f]{64}', key):
-        raise ValueError(f'Invalid check key for node {node_id}: {key}')
-    dispatch_precondition(host, task_id, node_id)
-    binding = frozen_binding(host, task_id, node_id)
-    require_binding_current(host, task_id, node_id, binding)
-    checks = NodeChecks(host)
-    work = checks._root() / key[:32]
-    request = json.loads((work / 'request.json').read_text())
-    # The prepared packet is mutable on disk. Match its authority and candidate against host records.
-    verifier = None
-    if check['entry'].get('verifier'):
-        cc, _, capability = check['entry']['verifier'].rpartition('.')
-        verifier = dict(cc=cc, capability=capability, release=binding['releases'][cc]['release'])
-    fields = ('node_id', 'output', 'key', 'generation', 'binding', 'entry', 'kind',
-              'head', 'diff_sha256', 'inputs_sha256', 'subject_inputs')
-    candidate = ('checkout', 'working') if check['kind'] == 'diff' else ('refs', 'records_sha256')
-    # An expired retry may have died after numbering its request, before updating request.json.
-    packet_seq = check.get('prepared_seq', check['request_seq'])
-    if (request['request_seq'] != packet_seq or request['task_id'] != task_id
-            or request['generation']['final'] != node['final_contract']
-            or request['binding'] != binding['digest'] or request['verifier'] != verifier
-            or any(request[k] != check[k] for k in (*fields, *candidate))):
-        raise ValueError(f'The prepared request for {node_id} differs from its errored check {check["obs_id"]}')
-    subject = (work / 'patch.diff').read_bytes()
-    if _sha(subject) != check['diff_sha256'] or _sha(request['verifier_inputs']) != check['inputs_sha256']:
-        raise ValueError(f'The subject or inputs of check {check["obs_id"]} changed before its retry')
-    checks._launch(request, subject, background=True)
-
-
 def _lost_retry(host, task_id, request, previous):
-    """Finish an abandoned retry, using the same claim lifetime as NodeChecks._launch."""
-    from .node_check import KIND, NodeChecks, decisive, requests_for
+    """Record an abandoned retry after its bounded worker deadline."""
+    from .node_check import NodeChecks, decisive, requests_for
     from .scheduler import _graph
-    key = request['key']
-    if not re.fullmatch(r'[0-9a-f]{64}', key):
-        raise ValueError(f'Invalid retry check key: {key}')
-    checks = NodeChecks(host)
-    if 'subjects' in previous:
-        # Grouped decisions use a numbered request directory rather than a per-output claim.
-        work = checks._root() / f'{key}-{request["seq"]}'
-        deadline = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600)) * 2 + 900
-        if time.time() - host._get('observations', task_id, request['obs_id'])['created'] < deadline:
-            return None
-        current_node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == request['node_id'])
-        finished, _ = decisive(host, task_id, current_node, request['output'])
-        if finished:
-            return finished
-        fields = ('format', 'task_id', 'node_id', 'output', 'subjects', 'candidates', 'generation', 'binding',
-                  'reviewer', 'step_claim', 'signoffs', 'catalog_roots', 'key')
-        packet = {field: previous[field] for field in fields}
-        return checks._record(task_id, request['node_id'], dict(packet, request_seq=request['seq'],
-                              state='finished', outcome='error', passed=False, issues=[], findings=[],
-                              measurements=[], reason=f'Retry worker did not report from {work.name}'), [])
-    claim = checks._root() / key[:32] / 'running'
-    try:
-        age = time.time() - claim.stat().st_mtime
-    except FileNotFoundError:
-        reason = 'retry worker claim is missing'
-    else:
-        if age < float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600)) + 900:
-            return None
-        reason = 'retry worker claim expired'
-    with host._transaction():
-        # The worker commits its result before dropping the claim. Re-read under the write lock.
-        node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == request['node_id'])
-        requests = requests_for(host, task_id, node, request['output'])
-        if not requests or requests[-1]['obs_id'] != request['obs_id']:
-            return None
-        finished, _ = decisive(host, task_id, node, request['output'])
-        if finished:
-            return finished
-        fields = ('format', 'node_id', 'output', 'kind', 'entry', 'key', 'generation', 'binding',
-                  'inputs_sha256', 'subject_inputs', 'head', 'diff_sha256', 'checkout', 'working',
-                  'refs', 'records_sha256')
-        values = {k: previous[k] for k in fields if k in previous}
-        packet_seq = json.loads(claim.with_name('request.json').read_text())['request_seq']
-        if packet_seq not in {request['seq'], previous.get('prepared_seq', previous['request_seq'])}:
-            raise ValueError(f'Prepared check packet {packet_seq} does not belong to retry {request["seq"]}')
-        return host_record(host, task_id, KIND, dict(values, state='finished', passed=False, outcome='error',
-                           reason=reason, request_seq=request['seq'], prepared_seq=packet_seq),
-                           by='scheduler', module=MODULE, limitations='The retry worker lost its claim before reporting.')
+    deadline = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600)) * 2 + 900
+    if time.time() - host._get('observations', task_id, request['obs_id'])['created'] < deadline:
+        return None
+    node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == request['node_id'])
+    history = requests_for(host, task_id, node, request['output'])
+    if not history or history[-1]['obs_id'] != request['obs_id']:
+        return None
+    finished, _ = decisive(host, task_id, node, request['output'])
+    if finished:
+        return finished
+    packet = {field: previous[field] for field in DECISION_PACKET_FIELDS if field != 'request_seq'}
+    return NodeChecks(host)._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
+                                   state='finished', outcome='error', passed=False, issues=[], findings=[],
+                                   measurements=[], reason='Retried decision worker did not report before its deadline'), [])
 
 
 def _error_retries(host, task_id, node, graph):
     """Match finished results to their generation and request before counting consecutive errors."""
-    from .final_binding import _finalized_rev
-    from .node_check import current_checks, generation_of, requests_for
-    checks = current_checks(host, task_id, node, None)
+    from .node_check import current_checks, requests_for
+    from .scheduler import attempt_generation
+    checks = [row for row in current_checks(host, task_id, node, None) if 'subjects' in row]
     errors = [c for c in checks if c.get('outcome') == 'error']
     if not errors:
         return
-    generation = generation_of(node, dict(digest=node['final_contract'], generation=_finalized_rev(graph, node['node_id'])))
+    generation = attempt_generation(host, task_id, node, graph)
     stale = {v['check_id'] for _, v, _ in _records(host, task_id, 'scheduler_check_stale')}
     for output in {c['output'] for c in errors}:
         # Late workers can record results after a reopen. Their requests precede the
@@ -433,7 +368,7 @@ def retry_check_errors(host, task_id, busy=()):
                 return waiting, failed
             if result['key'] != request['key']:
                 raise ValueError(f'Check {result["obs_id"]} does not match request {request["seq"]}')
-            _retry_check(host, task_id, node, result)
+            _retry_decision(host, task_id, node, result)
     return waiting, failed
 
 
@@ -536,11 +471,18 @@ def worker_brief_problems(host, task_id, brief):
 
 def _turn_state(host, task, task_id, node, graph, prelim, turn):
     from .node_finalize import digest
-    from .scheduler import _owner_problems, turn_problems
+    from .scheduler import _owner_problems, _turns, turn_problems
     require_running(host, task_id)
     owner = _owner_problems(host, task, task_id, node)
     stale = turn_problems(host, task_id, turn, node, digest(prelim) if prelim else None, graph) \
         if turn is not None else []
+    if turn and not stale:
+        issued = _turns(host, task_id)[turn.split('.')[0]][0]
+        if issued['mode'] == 'revise':
+            from .parallel import open_conflict
+            failure = latest_failure(host, task_id, node) or open_conflict(host, task_id, node['node_id'], node)
+            if failure is None or failure['obs_id'] != issued['check_id']:
+                stale.append('The deciding failure changed since this scheduler turn started')
     return owner, stale
 
 

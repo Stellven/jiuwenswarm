@@ -125,7 +125,7 @@ def test_converter_preserves_policy_by_tool_and_output():
     assert migrated['verifier'] == {'review': True}
 
 
-def test_converter_preserves_a_named_seal_only_when_unambiguous(tool_capsule):
+def test_converter_preserves_and_validates_named_seals(tool_capsule):
     contract = node()
     del contract['ccs'], contract['verifier']
     contract['outputs'] = [dict(name='receipt', kind='evidence')]
@@ -137,6 +137,14 @@ def test_converter_preserves_a_named_seal_only_when_unambiguous(tool_capsule):
     row['seal'] = 'checks'
     with pytest.raises(ValueError, match='declared evidence port is result'):
         convert(prior)
+    declaration = tool_capsule / 'cc.yaml'
+    data = yaml.safe_load(declaration.read_bytes())
+    data['capabilities']['verify_evidence']['gives']['alternative'] = 'json'
+    declaration.write_text(yaml.safe_dump(data))
+    row['seal'] = 'result'
+    converted, = convert(prior)['nodes']
+    assert converted['ccs'][0]['checker']['tools'][0]['seal'] == 'result'
+    assert node_finalize.shape_problems(converted) == []
 
 
 def test_revision_bound_applies_only_to_the_addressed_tool(tool_capsule):
@@ -245,3 +253,18 @@ def test_muse_task_pins_and_tool_rows(task_id, revision):
         runner, = [c for c in requant if c['cc'] == 'factory.capped_runner']
         assert [r['tool'] for r in runner['checker']['tools']] == ['factory.capped_runner.verify_run'] * 2
         assert [len(r['inputs']['runs']) for r in runner['checker']['tools']] == [1, 2]
+
+
+@pytest.mark.parametrize('revision', ['r9', 'r10', 'r11'])
+def test_staged_muse_contract_pins_and_plans(revision):
+    from jiuwenswarm.factory import contract, planner
+
+    demo = Path(__file__).resolve().parents[2] / 'jiuwenswarm/factory/demo'
+    task_id = f'muse-2bit-demo-{revision}'
+    task = json.loads((demo / 'tasks' / f'{task_id}.json').read_bytes())
+    path = demo / 'contracts' / f'{task_id}-nodes2.json'
+    assert task['constraints']['contract_revision'] == path.stem
+    assert task['constraints']['contract_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+    document = node_contract.from_contract(contract.load(path))
+    plan = json.loads((demo / 'tasks' / task['plan']).read_bytes())
+    assert planner.check_plan(plan, document) == []

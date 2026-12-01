@@ -41,6 +41,7 @@ OUTPUT_KINDS = ('diff', 'source_bundle', 'image', 'lab_request', 'evidence', 're
 VERIFIER_GRANTS = ['workspace.read', 'process.exec']
 MAX_DIFF = int(os.environ.get('FACTORY_REVIEW_MAX_DIFF', 120_000))
 MAX_MATERIAL = 24_000
+MAX_NODE_REVIEW_BYTES = 1_048_576
 REQUEST_KIND = 'node_check_request'  # host record: one per check request, numbering the requests of one output
 # Record fields an independent reviewer never reads: the builder's reasoning, narrative and session text.
 NARRATIVE_KEYS = frozenset({'hypothesis', 'reasoning', 'rationale', 'reason_for_change', 'uncertainty', 'thoughts',
@@ -1118,8 +1119,7 @@ def _limited(argv, role):
     return ['prlimit', f'--as={cap}', '--', *argv]
 
 
-def _role_decision(reviewer, role, packet, workspace):
-    import jsonschema
+def _role_prompt(role, packet):
     schema = ROLE_SCHEMAS[role]
     instruction = ('Check this CC against its checker rules. The candidate copies and checker materials are in '
                    'the working directory if further inspection is needed. Judge each applicable rule separately '
@@ -1127,8 +1127,19 @@ def _role_decision(reviewer, role, packet, workspace):
                    'including what to fix and the '
                    'exact candidate or tool evidence.' if role == 'checker' else
                    'Judge every submitted output together against the node contract. Report issues with concrete '
-                   'evidence to the scheduler. Use null for an issue that applies to the node as a whole.')
-    prompt = f'{instruction}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
+                   'evidence to the scheduler. Historical findings apply to the candidate named in their receipt. '
+                   'Trace receipts identify calls and jobs and do not establish the contents of their payloads. '
+                   'If evidence required by the criteria is missing, do not pass. '
+                   'Use null for an issue that applies to the node as a whole.')
+    return f'{instruction}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
+
+
+def _role_decision(reviewer, role, packet, workspace):
+    import jsonschema
+    schema = ROLE_SCHEMAS[role]
+    prompt = _role_prompt(role, packet)
+    if role == 'node_verifier' and len(prompt.encode()) > MAX_NODE_REVIEW_BYTES:
+        raise ExecutionError(f'Node review exceeds {MAX_NODE_REVIEW_BYTES} bytes with complete evidence')
     for attempt in range(2):
         with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
             work = Path(private) / 'work'
@@ -1298,11 +1309,48 @@ def _subject(host, task_id, kind, inputs):
     return identity, dict(kind=kind, refs=refs, records=[review_record(r) for r in records], sha256=identity)
 
 
+def _trace_fields(row, fields):
+    return {key: row[key] for key in fields if key in row}
+
+
+def _tool_trace(call_id, result):
+    # The transcript stores either JSON text or a decoded runner result.
+    original = result.encode() if isinstance(result, str) else result
+    receipt = dict(call_id=call_id, result_sha256=_sha(original))
+    # Unwrap the runner and MCP envelopes only. The CC output can contain arbitrary tool data.
+    for _ in range(4):
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                break  # Runner may record an incomplete or non-JSON tool response.
+        if not isinstance(result, dict):
+            break
+        if 'status' in result:
+            receipt['status'] = result['status']
+        if isinstance(result.get('error'), dict) and 'code' in result['error']:
+            receipt['error_code'] = result['error']['code']
+        if result.get('cc') == '2':
+            receipt.update(_trace_fields(result, ('call', 'release', 'capability', 'outcome', 'state')))
+            break
+        if 'isError' in result:
+            receipt['tool_error'] = result['isError']
+        if 'status' in result and 'result' in result:
+            result = result['result']
+        else:
+            content = result.get('content')
+            if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                    or content[0].get('type') != 'text'):
+                break
+            result = content[0].get('text')
+    return receipt
+
+
 def _attempt_traces(host, task_id, node, since, claims):
-    """Correlate host events by node, turn and tool-call id, including interleaved workers."""
+    """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
-    call_nodes = {}
+    call_ids = set()
     transcript = host.home / 'sessions' / (task_id + '.jsonl')
     if transcript.is_file():
         active = {}
@@ -1328,50 +1376,61 @@ def _attempt_traces(host, task_id, node, since, claims):
                     if turn is None and len(active) == 1:
                         turn, = active
                     addressed = args.get('inputs', args)
-                    if event['t'] < since or not (turn in turns or addressed.get('node_id') == node_id):
+                    if event['t'] < since or addressed.get('node_id', node_id) != node_id:
                         continue
-                    # Status, kit reads and review packets can contain private checker material.
-                    name = tool['name'].lower()
-                    if any(t in name for t in ('node_check', 'cc_material', 'cc_list')):
+                    if turn not in turns and addressed.get('node_id') != node_id:
                         continue
-                    call_nodes[tool['tool_call_id']] = node_id
-                    calls.append(dict(turn=turn, call_id=tool['tool_call_id'], name=tool['name'], arguments=args))
-                elif kind == 'chat.tool_result' and call_nodes.get(event.get('tool_call_id')) == node_id:
-                    tool_results.append(dict(call_id=event['tool_call_id'], result=event.get('result')))
+                    call_id = tool['tool_call_id']
+                    call_ids.add(call_id)
+                    calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
+                                      arguments_sha256=_sha(args), **_trace_fields(args, ('cc', 'capability')),
+                                      **_trace_fields(addressed, ('id', 'attempt_id'))))
+                elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
+                    tool_results.append(_tool_trace(event['tool_call_id'], event.get('result')))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
             for line in stream:
                 event = json.loads(line)
                 if (event['task_id'] == task_id and event['event'] == 'cc.call' and event['ts'] >= since
-                        and (event.get('turn') in turns or event.get('inputs', {}).get('node_id') == node_id)
-                        and 'node_check' not in event['capability']):
-                    calls.append(event)
+                        and event.get('inputs', {}).get('node_id', node_id) == node_id
+                        and (event.get('turn') in turns or event.get('inputs', {}).get('node_id') == node_id)):
+                    calls.append(dict(_trace_fields(event, ('turn', 'call_id', 'seq', 'ts', 'capsule',
+                        'capability', 'release_sha256', 'attempt_id', 'attempt_task_id', 'outcome', 'error_code')),
+                        telemetry_sha256=_sha(event)))
     for record in host._db.execute("SELECT * FROM attempts WHERE task_id=? AND json_extract(request, '$.node_id')=?",
                                    (task_id, node_id)):
         attempt = host._decode('attempts', record)
         if attempt['history'][0]['created'] < since:
             continue
-        job = review_record(attempt)
+        job = dict(_trace_fields(attempt, ('attempt_id', 'kind', 'state', 'result_refs', 'fingerprint',
+                                           'jobq_id', 'history', 'cleanup_state')), record_sha256=_sha(attempt))
         job['artifacts'] = []
-        artifacts = host._db.execute('SELECT artifact_id FROM artifacts WHERE task_id=? AND producer_attempt=?',
+        artifacts = host._db.execute('SELECT artifact_id, sha256, size, media_type FROM artifacts '
+                                     'WHERE task_id=? AND producer_attempt=? ORDER BY rowid',
                                      (task_id, attempt['attempt_id']))
-        for aid, in artifacts:
-            artifact = host.read(task_id, aid)
-            receipt = review_record(artifact)
-            if artifact['media_type'].startswith('text/'):
-                receipt['log'] = artifact['text_preview']
-                receipt['truncated'] = artifact['preview_truncated']
-            job['artifacts'].append(receipt)
+        for aid, digest, size, media_type in artifacts:
+            job['artifacts'].append(dict(artifact_id=aid, sha256=digest, size=size, media_type=media_type))
         jobs.append(job)
-    history = host._db.execute('SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=? AND created>=? '
+    history = host._db.execute('SELECT obs_id, "values", source_artifacts FROM observations WHERE task_id=? AND kind=? AND created>=? '
                                """AND json_extract("values", '$.node_id')=? ORDER BY rowid""", (task_id, KIND, since, node_id))
     step_history = []
-    for observation, raw in history:
+    for observation, raw, artifacts in history:
         row = json.loads(raw)
-        if row['output'].startswith('cc:') and row.get('step_claim'):
-            step_history.append(dict(cc=row['output'][3:], claim=row['step_claim'], signoff=observation))
-    return dict(step_claims=claims, step_history=step_history, turns=sorted(turns), events=events,
+        if not (row['output'].startswith('cc:') or row['output'] == 'node' or row.get('outcome') == 'fail'):
+            continue
+        check = dict(_trace_fields(row, ('output', 'outcome', 'passed', 'generation', 'binding', 'release',
+                                         'session_id', 'candidates', 'candidate_sha256', 'step_claim',
+                                         'findings', 'issues')),
+                     receipt=observation, values_sha256=_sha(row), source_artifacts=json.loads(artifacts))
+        # A transport error can quote a prior prompt. Its receipt still links to the exact error.
+        if row.get('outcome') == 'fail' and 'reason' in row:
+            check['reason'] = row['reason']
+        check['failed_tools'] = [r for r in row.get('tool_rows', []) if r['status'] != 'pass']
+        if row['output'].startswith('cc:'):
+            check['measurements'] = [m['obs_id'] for m in row.get('measurements', [])]
+        step_history.append(check)
+    return dict(node_id=node_id, since=since, step_claims=claims, step_history=step_history, turns=sorted(turns), events=events,
                 calls=calls, tool_results=tool_results, jobs=jobs)
 
 def _exec_checker(argv):
@@ -1988,6 +2047,16 @@ class NodeChecks:
             name = out['name']
             if name not in subjects:
                 continue
+            for record in subjects[name].get('records', []):
+                if 'missing_record' in record:
+                    raise ExecutionError(f'{name}: missing cited record {record["missing_record"]}')
+                media_type = record.get('media_type', '')
+                if 'artifact_id' in record and (media_type == 'application/json' or media_type.startswith('text/')):
+                    data = self.store.artifact_bytes(task['task_id'], record['artifact_id'])
+                    if _sha(data) != record['sha256']:
+                        raise ExecutionError(f'{name}: cited artifact digest changed')
+                    record['content'] = (_without_narrative(json.loads(data)) if media_type == 'application/json'
+                                         else data.decode('utf-8'))
             inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
             measure = self._measure(task, node, context, out, **inputs)
             row = self._measurement(task['task_id'], measure)

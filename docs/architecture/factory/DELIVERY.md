@@ -20,6 +20,7 @@ One delivery is **one release** (`factory.release/1`, [schema](../../../jiuwensw
 | `launch` | Per arm: argv after the entrypoint (`{pack}`, `{workload}`, `{output}` name logical mounts), env, logical mounts (`pack`, `workload`, `output`, `scratch` → container targets), limits (memory, swap, GPUs, CPUs, device budget); `digest` = SHA-256 of the canonical arms | The digest matches the arms; the Spark admits zero swap only |
 | `workload` | Prompt, profile and other assets by name and digest | Present in the cache |
 | `contract` | Contract id and SHA-256 | Equals the package's contract digest |
+| `run_record` | Digest and size of the canonical `factory.run-record/2` blob captured at sealing | Carried as a release blob by digest |
 | `regenerate` | Optional recipe to rebuild a pack instead of moving it (checkpoint digest, recipe digest, tool version) | The lab manager decides whether to use it |
 
 The release digest is the SHA-256 of the canonical JSON (sorted keys, no spaces). The lab package carries it as an additive field, `package.release = {digest, document, fetch}`; packages without it are unchanged, and so are `factory.contract/2`, `factory.lab-package/1` and `factory.lab-report/1` consumers.
@@ -39,6 +40,21 @@ manager.send(task_id, composed['package_id'], idem_key)     # returns transfer: 
 ```
 
 The local paths of the pack, layout and assets stay in a private factory record (`release-sources:<digest>`); only digests leave the factory. A pack manifest written by the capped runner is trusted for its digests (each byte is verified again when it arrives), so sealing a release over hundreds of GB does not reread them.
+
+The release's run record is a snapshot taken at seal time. Use the
+[controller record commands](CONTROLLER.md#read-the-run-record) to inspect current
+store evidence. In a capsule check or node verifier entry, follow the measurement
+`obs_id` to the stored observation. A cached tool result can carry
+`values.reused_from`, the ID of the original observation, and retains its source
+artifact IDs. Read both records with `show` to trace the reused measurement.
+Separately, a repeated submission of an identical current capsule check or node
+verdict can return the same observation ID. These IDs identify the original
+measurement or judgment.
+
+For a reused production pack, follow the cited capped-run observation to
+`values.replayed_from` for the original job ID, run ID, timestamp and duration.
+The replay's `receipt_sha256` is in its request. The replay is evidence of
+verification of the original pack. See the [Muse example](EXAMPLE-MUSE-2BIT.md#inputs).
 
 ## Transfer
 
@@ -75,7 +91,7 @@ dropped connection costs only the bytes that were in flight.
 
 | Step | Owner | What it does | Code |
 |---|---|---|---|
-| Plan the recipe | Factory (pack compiler CC, scheduler, node verifier) | `plan_recipe` with `keep_split`: output shards follow the source shards, so a recipe that changes some layers rewrites only the shards holding them. `verify_recipe` checks the recipe against the contract-pinned target before anything converts. | `ccs/weight_pack_compiler` |
+| Plan the recipe | Factory (pack compiler CC, capsule checker, node verifier) | `plan_recipe` with `keep_split`: output shards follow the source shards, so a recipe that changes some layers rewrites only the shards holding them. `verify_recipe` checks the recipe against the contract-pinned target before anything converts. | `ccs/weight_pack_compiler` |
 | Quantize | Factory (capped runner job) | Runs the recipe; writes the shards and a `factory.pack-manifest/1` (name, bytes, sha256 per shard). `verify_pack` checks the result. | `capped_run.py` |
 | Seal | Factory | `LabManager.release(..., shard_parts=True)`: each GGUF shard is named by its whole sha256 and by two parts, the **header** (metadata and tensor table, KB to MB) and the **data** (the tensor bytes). Paths stay in the factory. | `release.py`, `pack_parts.py` |
 | Negotiate | Factory asks, lab manager answers | One `POST .../blobs`: which whole shards the lab lacks. A shard the lab holds whole moves nothing. For the rest the factory asks again about their parts. | `lab_manager._push_release` |
@@ -126,7 +142,7 @@ Staged files carry a timestamp derived from their content (`lab_build.staged_mti
 
 The builder and the target are separate. `spark_engine` builds natively on arm64, or on x86-64 with the CUDA 13 cross toolchain (`$FACTORY_CROSS_TOOLCHAIN`, `labkit/cross/aarch64-cuda13.toolchain.cmake`; dependencies by `readelf`, not `ldd`). Target GPU checks (other compute on the GPU, free memory) run only when the builder is the target (`$FACTORY_BUILD_ON_TARGET`, default: an arm64 host with `nvidia-smi`). The image check and native delivery run on the target. `lab_build` adds `llama-cpu-smoke` (llama-simple, no GPU) for any x86-64 or arm64 worker.
 
-**Build once per key** (`build_cache.py`): `key_for(source_tree, recipe_sha256, flags, toolchain, target_platform, deps)` names a build; `record` keeps its receipt and artifact digests; `lookup` returns it again (`reused: true`) after checking the artifacts are still there, and logs the reuse. `lab_build.assemble` uses it (`<cache>/receipts`), so a second request for the same tree, recipe, flags, toolchain and target returns the existing receipt without compiling, and a changed key builds incrementally in the warm slot. Node checks call `lookup`; they never build.
+**Build once per key** (`build_cache.py`): `key_for(source_tree, recipe_sha256, flags, toolchain, target_platform, deps)` names a build; `record` keeps its receipt and artifact digests; `lookup` returns it again (`reused: true`) after checking the artifacts are still there, and logs the reuse. `lab_build.assemble` uses it (`<cache>/receipts`), so a second request for the same tree, recipe, flags, toolchain and target returns the existing receipt without compiling, and a changed key builds incrementally in the warm slot. Build evidence checks call `lookup`; the receipt identifies the original build.
 
 ## Factory container
 
@@ -209,7 +225,7 @@ Inside the factory container on the x86-64 workstation (2 vCPU, -j4, Ninja, ccac
 Lab machine (the lab manager and a command lab agent next to it; tokens are files you create):
 
 ```bash
-jiuwenswarm-factory lab-server --mailbox $LAB/mailbox --host <tailnet address> --port <free port> \
+jiuwenswarm-factory lab-server --mailbox $LAB/mailbox --host <tailnet address> --port 5175 \
     --factory-token-file factory.token --lab-token-file lab.token
 jiuwenswarm-factory lab-agent --mailbox $LAB/mailbox --lab spark-lab --profile spark-gb10 --state $LAB/agent \
     serve --adapter command --command "python3 <lab command> {output} {admission} {pack}" --interval 3
@@ -222,7 +238,7 @@ Factory machine, in the factory container (`deploy/factory/smoke_delivery.py`, c
 ```bash
 docker run --rm -v <home>:/var/lib/factory -v <checkout with a small diff>:/src -v <pack dirs>:/packs:ro \
   -v <factory.token>:/run/secrets/factory_lab_token:ro \
-  -e FACTORY_LAB_MANAGER_URL=http://<lab address>:<port> -e FACTORY_LAB_TOKEN_FILE=/run/secrets/factory_lab_token \
+  -e FACTORY_LAB_MANAGER_URL=http://<lab address>:5175 -e FACTORY_LAB_TOKEN_FILE=/run/secrets/factory_lab_token \
   -e SMOKE_SOURCE=/src -e SMOKE_BASE=<base commit> -e SMOKE_ENGINE_DIGEST=<image id on the lab> \
   jiuwenswarm-factory:dev python deploy/factory/smoke_delivery.py init       # then:
   ... python deploy/factory/smoke_delivery.py send /packs/a first             # all blobs
@@ -234,6 +250,22 @@ docker run --rm -v <home>:/var/lib/factory -v <checkout with a small diff>:/src 
 A tiny pack: split any small GGUF with `llama-gguf-split --split --split-max-size 200M`; copy the directory and flip one byte of the last shard for the changed pack.
 
 Use a throwaway `FACTORY_HOME` for this smoke; `smoke_delivery.py done` removes it afterwards (it refuses a home without the smoke's `smoke-source.json`). On the lab, stop the lab manager and agent and remove the smoke mailbox directory, or run `jiuwenswarm-factory cleanup --mailbox <dir> ...` (see `cleanup --help`).
+
+### Live delivery smoke
+
+On the Spark, with a real OCI layout and pack already available, run:
+
+```bash
+python -m deploy.factory.smoke_delivery live CONFIG_JSON EVIDENCE_DIR
+```
+
+The config supplies `contract`, `manifest`, `pack_root`, `layout`, `executable`,
+`launch`, `workload`, `arm` and `request`. The smoke uses authenticated
+loopback HTTP on port 5175. Use a fresh evidence directory for each run.
+Read `release.json`, `transfer.json`, `admission.json` and
+`factory-report.json` there to match the release and request through lab
+admission and the measured report. The smoke exits successfully only for a
+valid factory report with verdict `pass`.
 
 ## Open items
 

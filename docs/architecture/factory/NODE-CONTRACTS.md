@@ -1,6 +1,6 @@
 # Node contracts
 
-A format-2 task contract carries a `factory.node-contracts/2` document under `extensions["factory.node-contracts"]`. The schema is `jiuwenswarm/factory/schemas/node-contract-2.schema.json`. The planner orders nodes by predecessor and input edges. Finalization fixes the outputs, bound CCs, check policies and node review before dispatch.
+A format-2 task contract carries a `factory.node-contracts/2` document under `extensions["factory.node-contracts"]`. The schema is `jiuwenswarm/factory/schemas/node-contract-2.schema.json`. The planner orders nodes by predecessor and input edges. The scheduler writes the final node contract before dispatch, binding the responsible CCs and their output assignments. The host admits the final and freezes the selected release digests, inputs, accepted predecessor outputs and source identity in a dispatch binding. See [integration](INTEGRATION.md#the-hand-offs-in-order).
 
 ```json
 {
@@ -22,8 +22,14 @@ A format-2 task contract carries a `factory.node-contracts/2` document under `ex
 }
 ```
 
-Each CC appears once and names one or more declared outputs. Every tool row belongs to that CC, uses a checker-only capability and names the outputs it checks. With an empty tool list, the checker agent judges its part directly. A bound CC needs a checker-only `CHECKER.md` or `VALIDATION.md`. Each tool row carries its own pinned inputs, optional seal and stage floor. A seal can name a declared JSON evidence port explicitly or use `true` when there is exactly one. Slots and bounds address inputs by `ccs.<capsule-id>.checker.tools.<output>.<capability>.inputs.<port>`. A preliminary node can defer binding to a `ccs` slot with eligible capsules.
+Each CC appears once and names one or more declared outputs. Every tool row belongs to that CC, uses a checker-only capability and names the outputs it checks. With an empty tool list, the capsule checker judges its part directly. A bound CC needs a checker-only `CHECKER.md` or `VALIDATION.md`. Each tool row carries its own pinned inputs, optional seal and stage floor. A seal can name a declared JSON evidence port explicitly or use `true` when there is exactly one. Slots and bounds address inputs by `ccs.<capsule-id>.checker.tools.<output>.<capability>.inputs.<port>`. A preliminary node can defer binding to a `ccs` slot with eligible capsules.
 
-Each node declares one verifier. A diff requires review. Other output kinds retain their host checks. The verifier judges the whole candidate against the node's objective, criteria, requirements and limits. The scheduler may add CCs and increase a stage. It must retain every admitted CC, its outputs, every checker tool and stage floor, and blocking review. Helpful CCs remain advice.
+Each node declares one node verifier. A diff requires `verifier.review: true`. Every format-2 node needs a passing node verifier agent verdict at closure. Host checks still apply to the corresponding output kinds. The node verifier judges the whole candidate against the node's objective, criteria, requirements and limits. The scheduler may add CCs and increase a stage. It must retain every admitted CC, its outputs, every checker tool and stage floor, and blocking review. Helpful CCs remain advice.
 
-The archived Muse format-1 contracts stay immutable and are superseded for admission. Earlier planner contracts retain their per-output verification and stage rules. To convert a file, run `python scripts/factory/convert_node_contracts.py SOURCE DESTINATION --task TASK`. The converter verifies the original task pin and computes the new SHA-256 from the exact serialized bytes. Give published revisions a new destination. Use `--bind NODE=CC` to assign a responsible CC to a host-only node with several eligible capsules.
+The archived Muse format-1 contracts stay immutable and are superseded for admission. Earlier planner contracts retain their per-output verification and stage rules. To migrate a task pinned to a format-1 contract, use a new destination in a registered contracts directory for the format-2 revision and pass a copy of the task JSON to the converter:
+
+```bash
+python scripts/factory/convert_node_contracts.py SOURCE DESTINATION --task TASK
+```
+
+The converter moves per-output tools, pins and stage floors into their owning CCs and updates the supplied task file in place. It checks the old contract ID and SHA-256 before setting `constraints.contract_revision` to the destination filename stem and `constraints.contract_sha256` to the digest of the new bytes. Use `--bind NODE=CC` when the converter needs an explicit responsible CC. Validate the new task with `jiuwenswarm-factory init TASK`. Keep the original contract and evidence with their original identities.
