@@ -116,13 +116,16 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
     (attempt / 'request.json').write_text(json.dumps(dict(
         release=release, capability='verify', inputs=inputs, resources={'private': 'private-payload'})))
     (attempt / 'receipt.json').write_text(json.dumps(dict(outputs={'raw': 'private-payload' * 10_000})))
-    measurement = dict(output='result', kind='evidence', outcome='pass', obs_id='measured',
+    subject = dict(kind='evidence', refs=refs)
+    candidates = {'result': node_check._sha(subject)}
+    binding = dict(binding='f' * 64, generation=2)
+    measurement = dict(output='result', kind='evidence', outcome='pass', obs_id='measured', **binding,
                        entry=dict(verifier=tool, inputs={'unadmitted': 'private-payload'}),
-                       refs=dict(refs, extra='private-payload'), source_artifacts=['sealed'],
+                       refs=refs, source_artifacts=['sealed'],
                        verifier=dict(release=release, capability='verify', call=call, state='succeeded',
                                      checks=[dict(name='source_pin', status='pass', stage='native CC execution',
                                                   detail='private-payload')]))
-    signoff = dict(passed=True, obs_id='signed', release=release, candidates={'result': 'candidate-digest'},
+    signoff = dict(passed=True, obs_id='signed', release=release, candidates=candidates, **binding,
                    step_claim='claim', measurements=[measurement],
                    subjects={'result': {'inputs': {'verifier_inputs': {'commit': 'unadmitted'}}}},
                    agent_reply={'reasoning': 'private-payload'}, prompt='private-payload')
@@ -130,13 +133,14 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
     output = dict(name='result', kind='evidence')
     result = store.append_observation('t', dict(values=dict(passed=True)))
     monkeypatch.setattr(checks, '_measure', lambda *args, **kwargs: result)
-    req = dict(signoffs={'example.inspector': 'signed'}, subjects={'result': dict(inputs={})})
+    req = dict(signoffs={'example.inspector': 'signed'}, subjects={'result': dict(inputs={})},
+               candidates=candidates, **binding)
     context = dict(check={'outputs': [output]}, final=dict(outputs=[output], ccs=[]))
     packet = checks._node_packet(store.get_task('t'), {'node_id': 'build'}, context, req,
-                                 dict(measurements=[], issues=[]), {'result': {}})
+                                 dict(measurements=[], issues=[]), {'result': subject})
 
     assert packet['result']['signoffs'] == {'example.inspector': dict(
-        release=release, signoff='signed', candidates={'result': 'candidate-digest'}, measurements=[
+        release=release, signoff='signed', candidates=candidates, measurements=[
             dict(output='result', tool=tool, status='pass', observation='measured', refs=refs,
                  source_artifacts=['sealed'], inputs=inputs, receipt=dict(call=call, state='succeeded'),
                  checks=[dict(name='source_pin', status='pass', stage='native CC execution')])])}
