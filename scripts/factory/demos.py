@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Run the factory's offline demos. Add --live for the Codex scheduler repair drill."""
 import argparse
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 import io
 import os
-from pathlib import Path
 import secrets
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from unittest.mock import patch
 
@@ -29,7 +28,6 @@ with patch.dict(os.environ, clean_factory_environment(), clear=True):
     from deploy.factory import smoke_delivery
     from jiuwenswarm.factory import lab_http, pack_parts, release
     from jiuwenswarm.factory.ccs.weight_pack_compiler.tests import wpc_gguf_fixture
-    from jiuwenswarm.factory.lab_mailbox import Mailbox
     from jiuwenswarm.factory.lab_manager import LabManager
     from jiuwenswarm.factory.store import Store
     from scripts.factory import drill_repair
@@ -43,24 +41,8 @@ def run_script(scratch, script, *args):
         raise RuntimeError(f'{script} exited {proc.returncode}')
 
 
-@contextmanager
-def local_mailbox(scratch):
-    box = Mailbox(scratch / 'mailbox')
-    token = secrets.token_hex(24)
-    with lab_http.MailboxServer(('127.0.0.1', 0), box, {'factory': token}) as server:
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            remote = lab_http.RemoteMailbox(f'http://127.0.0.1:{server.server_port}', token,
-                                            cache=scratch / 'client-cache')
-            yield remote, box
-        finally:
-            server.shutdown()
-            thread.join()
-
-
 def delivery(scratch):
-    with local_mailbox(scratch) as (remote, box):
+    with smoke_delivery.local_mailbox(scratch, host='127.0.0.3') as (remote, box):
         if smoke_delivery.loopback(mailbox=remote):
             raise RuntimeError('delivery loopback failed')
         if smoke_delivery.lab_admit(box.root):
@@ -89,7 +71,7 @@ def cut_upload(remote, request, path, part):
 def pack_resend(scratch):
     """Interrupt a part upload after its first acknowledged chunk, then send the release again."""
     task = 'resend'
-    with local_mailbox(scratch) as (remote, box), Store(scratch / 'factory') as store:
+    with smoke_delivery.local_mailbox(scratch, host='127.0.0.4') as (remote, box), Store(scratch / 'factory') as store:
         store.create_task(dict(task_id=task, objective='resend synthetic GGUF shards',
                                contract_id='star-deepseek-v2'))
         manager = LabManager(store, remote, route='mailbox')

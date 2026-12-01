@@ -243,7 +243,7 @@ def test_all_four_known_task_requirements_run_zero_gap_and_pass_downstream_hando
         for n in nc_doc['nodes']:
             assert n['stage'] == 'preliminary'
             assert n['work'].get('eligible_ccs')
-            assert any(s['id'] == 'bind' and s['at'] == 'work.bound_ccs' for s in n.get('slots', []))
+            assert any(s['id'] == 'bind' and s['at'] == 'ccs' for s in n.get('slots', []))
             assert node_contract.obligation_problems(n) == []
             assert node_finalize.preliminary_problems(n) == []
 

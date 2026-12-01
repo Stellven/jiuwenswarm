@@ -1,66 +1,17 @@
-"""Node checks: the host verifies every output of a task graph node before the node can be done.
+"""CC sign-offs and node acceptance, recorded by the host.
 
-A node's ``check`` lists its outputs, one verifier each, like M1's one verifier subnode
-per output. Nodes planned from node contracts get it from their contract
-(``node_contract.check_spec``); a hand-written node can carry the short form
-``{verifier, stage, review}``, which means one ``diff`` output named ``change``; a task
-can set one per node kind in ``constraints.node_checks``.
+Scheduler queries accept the host store, task_id and graph node dict.
+signoffs(host, task_id, node) -> {cc_id: latest current CC sign-off}
+node_verdict(host, task_id, node) -> latest current node verdict with issues, or None
+part_failures(host, task_id, node) -> failed CC sign-offs with findings for a fix turn
 
-The done rule: a checked node closes only by citing, for every required output, the
-decisive ``node_check`` observation of that output, and that check must have passed with
-the same settings. Only the host writes those observations.
-
-* **The current request decides.** Every check request gets a per-output sequence number
-  (a host ``node_check_request`` record, assigned atomically). Only the result of the
-  latest request counts; an older request that finishes late, or a check requested before
-  an operator reopen, stays in the history and decides nothing.
-* **Preliminary contracts need their admitted final.** A node planned from a preliminary
-  node contract is checked, set running and closed only under the current admitted final
-  (``final_binding.require_final``), with the checks derived from that exact final, and only
-  while the identities frozen at dispatch (``final_binding``: dependencies' accepted outputs,
-  inputs, capsule content) are unchanged. Legacy contracts run as written.
-* **Closure binds the candidate that passed.** A checked working checkout must still hold
-  the checked commit and changes when the node closes; a supplied patch is checked only by
-  a verifier that reads the patch; an image must come from a build this node submitted.
-* **Every obligation has a mandatory decider.** Output criteria need a capsule verifier, a
-  blocking review or a host check; ``evidence_obligations`` map to verifier rows
-  (``mandatory_checks``: no skipped row at or below the stage claimed), a recorded verifier
-  call (``invocation_observation``) and a blocking review (``semantic_assessment``). An
-  advisory review stays advice.
-* **Verifier inputs.** The contract owns policy inputs (pinned values); a worker may supply
-  only the verifier's required subject ports, and for evidence each such value must be one
-  of the cited records. The effective input digest is recorded on the check.
-* **A failure is not an error.** A check that could not run (reviewer timeout, verifier
-  crash) records ``outcome: error`` and is never reused; the same bytes are checked again.
-
-How each output kind is checked, cheapest first:
-
-* ``diff``: the capsule's own ``verify`` capability on the exact change (sealed release,
-  digests recomputed), up to a required stage; then, if asked, an **independent
-  reviewer**. The reviewer reads a packet with only the node's objective and criteria,
-  the capsule's method materials, the verifier's checks and the diff. It runs in its own
-  process and session, in an empty directory, with no factory environment, so the agent
-  that made a change never approves it. A blocker finding fails the check. Review runs
-  only after the verifier passes. ``review: "advisory"`` runs the same reviewer and records its
-  verdict and findings on the check (``review.advisory: true``), but only the capsule verifier
-  and the host checks decide pass or fail; a reviewer that is missing or errors out does not
-  block it either. A reviewer needs no capsule: the node's criteria are
-  enough, and the capsule's method makes it sharper when there is one.
-* ``source_bundle``: each named lab source bundle is stored, readable and intact.
-* ``image``: a successful build attempt of this task whose receipt names the image.
-* ``lab_request``: a request sent through the lab manager from this node, whose lab task
-  covers the node's arms, checks and metrics.
-* ``evidence``: the cited records exist in this task (for a contracted node judged by the
-  host alone, each is linked to this node). An evidence reviewer reads an allowlisted view of
-  the records (no decision narrative, no text previews), and a blocking reviewer that saw
-  only part of its subject cannot pass it.
-
-Diff checks run in the background (a reviewer can take minutes) and are cached by the
-exact work, settings and reviewer. Host checks run at once. Expensive evidence (real-model
-parity, speed) belongs to the lab, after the deliver node.
+start selects cc:<capsule id> or node and takes candidates keyed by output name.
+The host owns tool receipts and reservations. Only the latest reservation can decide.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -74,14 +25,16 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 
 import yaml
 
-from .node_contract import STAGES, verifier_stage_problem
+from .node_contract import (STAGES, checker_seal_port, checker_tools, dispatched_catalog,
+                            duplicate_verifiers, verifier_stage_problem)
 from .store import NotFound
 
 KIND = 'node_check'
-FORMAT = 'factory.node-check/3'
+FORMAT = 'factory.node-check/5'
 SHORT_FIELDS = {'verifier', 'stage', 'review'}
 OUTPUT_FIELDS = {'name', 'kind', 'required', 'verifier', 'stage', 'review', 'criteria', 'inputs', 'seal'}
 OUTPUT_KINDS = ('diff', 'source_bundle', 'image', 'lab_request', 'evidence', 'release')
@@ -121,6 +74,18 @@ REVIEW_SCHEMA = {
 
 class CheckError(ValueError):
     pass
+
+
+class OutputNotAccepted(CheckError):
+    """A declared output lacks a complete, decisive set of matching verdicts."""
+
+
+class RetiredVerifier(CheckError):
+    def __init__(self, release, capability, replacement, reason):
+        self.release = release
+        self.capability = capability
+        super().__init__(f'Retired verifier release {release}: {reason} '
+                         f'Revise the final to use replacement release {replacement}.')
 
 
 class ExecutionError(CheckError):
@@ -182,16 +147,28 @@ def pin_inputs(entry, given):
     return merged | pinned or None
 
 
-def validate_spec(spec):
+def validate_spec(spec, node_id='check'):
     """A node check: {outputs: [...]} or the short diff form {verifier?, stage?, review?}."""
+    if isinstance(spec, dict) and 'ccs' in spec:
+        from .node_finalize import shape_problems
+        from .scheduler import contract_node_id
+        found = shape_problems(dict(spec, node_id=contract_node_id(node_id), kind='inspect',
+                                    objective='Validate check', hands_to='next'))
+        if found:
+            raise ValueError('; '.join(found))
+        return spec
     if isinstance(spec, dict) and 'outputs' in spec:
         if set(spec) != {'outputs'} or not isinstance(spec['outputs'], list) or not spec['outputs']:
             raise ValueError('A node check is {"outputs": [...]} with at least one output')
         for entry in spec['outputs']:
             _check_output(entry)
-        names = [e['name'] for e in spec['outputs']]
-        if len(set(names)) != len(names):
-            raise ValueError('Check output names must be unique')
+        problems = duplicate_verifiers(spec['outputs'], 'name')
+        if problems:
+            raise ValueError('; '.join(problems))
+        for name, entries in grouped_entries(spec).items():
+            if len(entries) > 1:
+                raise ValueError(f'Check output {name} has multiple verifier entries. Bind CCs and one node verifier.')
+        selectable_entries(spec)  # hand-written names must also have unambiguous selectors
         return spec
     if not isinstance(spec, dict) or set(spec) - SHORT_FIELDS:
         raise ValueError('Node check fields are outputs, or verifier, stage and review')
@@ -214,6 +191,48 @@ def outputs_of(spec):
     if 'outputs' in spec:
         return spec['outputs']
     return [dict(name='change', kind='diff', **spec)]
+
+
+def tool_entries(spec):
+    outputs = {out['name']: out for out in spec['outputs']}
+    for name, row in checker_tools(spec):
+        yield dict(outputs[name], verifier=row['tool'],
+                   **{k: v for k, v in row.items() if k not in ('tool', 'outputs')})
+
+
+def grouped_entries(spec):
+    groups = {}
+    for entry in outputs_of(spec) if spec else []:
+        groups.setdefault(entry['name'], []).append(entry)
+    return groups
+
+
+def selectable_entries(spec):
+    """The node_check.start output selector for each entry (the public capsule takes text)."""
+    selected = {}
+    for output, entries in grouped_entries(spec).items():
+        for entry in entries:
+            selector = output if len(entries) == 1 else f'{output}/{entry.get("verifier") or "host"}'
+            if selector in selected:
+                raise ValueError(f'Ambiguous node check output selector {selector}')
+            selected[selector] = entry
+    return selected
+
+
+def entry_label(output, verifier):
+    return f'{output} ({verifier or "non-capsule"})'
+
+
+def reached_stage(checks):
+    """The weakest observed stage among the entries that report one."""
+    stages = []
+    for check in checks:
+        reached = (check.get('verifier') or {}).get('stage_reached')
+        if reached is None and check.get('entry', {}).get('stage'):
+            return None
+        if reached is not None:
+            stages.append(reached)
+    return min(stages, key=STAGES.index, default=None)
 
 
 def effective_spec(task, node):
@@ -253,7 +272,7 @@ def current_checks(host, task_id, node, output):
     return checks if later is None else [c for c in checks if c['obs_id'] in later]
 
 
-def requests_for(host, task_id, node, output):
+def requests_for(host, task_id, node, output, verifier=...):
     """The host check requests of one output (oldest first), after the node's latest reopen."""
     rows = host._db.execute('SELECT obs_id, "values", host_run FROM observations WHERE task_id=? AND kind=? '
                             'ORDER BY created, rowid', (task_id, REQUEST_KIND))
@@ -262,6 +281,7 @@ def requests_for(host, task_id, node, output):
     for obs_id, values, host_run in rows:
         values = json.loads(values)
         if (json.loads(host_run or '{}') and values.get('node_id') == node['node_id'] and values.get('output') == output
+                and (verifier is ... or 'entry_verifier' not in values or values['entry_verifier'] == verifier)
                 and (later is None or obs_id in later)):
             found.append(dict(values, obs_id=obs_id))
     return found
@@ -273,16 +293,21 @@ def generation_of(node, context):
     return dict(reopen=node.get('checks_after'), final=context.get('digest'), final_generation=context.get('generation'))
 
 
-def decisive(host, task_id, node, output):
+def decisive(host, task_id, node, output, verifier=...):
     """(the check that decides this output, None) or (None, why not).
 
     The latest REQUEST decides; the result of an older request (finished late, or before a reopen) stays history.
     Records from before request numbering fall back to the latest check."""
     checks = current_checks(host, task_id, node, output)
-    requests = requests_for(host, task_id, node, output)
+    if verifier is ... and len(grouped_entries(node.get('check')).get(output, [])) > 1:
+        raise CheckError(f'Output {output} has several verifier entries; select its verifier')
+    if verifier is not ...:
+        checks = [c for c in checks if c.get('entry', {}).get('verifier') == verifier]
+    requests = requests_for(host, task_id, node, output, verifier)
     if requests:
         latest = requests[-1]
-        finished = [c for c in checks if c.get('request_seq') == latest['seq'] and c.get('state') == 'finished']
+        finished = [c for c in checks if c.get('request_seq') == latest['seq'] and c.get('key') == latest['key']
+                    and c.get('state') == 'finished']
         if finished:
             return finished[-1], None
         return None, f"node check request {latest['seq']} ({str(latest.get('key', ''))[:12]}) has not finished"
@@ -294,11 +319,46 @@ def decisive(host, task_id, node, output):
     return latest, None
 
 
+def _sibling_selectors(entry, inputs):
+    """Resolve the output references in verifier policy to exact host verdicts."""
+    capability = entry.get('verifier')
+    selectors = []
+    if capability == 'factory.builder.verify_build' and inputs.get('image_start') and 'image_output' in inputs:
+        selectors.append((inputs['image_output'], None))
+    if capability == 'factory.capped_runner.verify_run':
+        selectors.extend((run['build_output'], 'factory.capped_runner.verify_build')
+                         for run in inputs['runs'] if run['recipe'] == 'serve' and 'build_output' in run)
+    return selectors
+
+
+def _sibling_checks(host, task_id, node, entry, inputs):
+    capability = entry.get('verifier')
+    selectors = _sibling_selectors(entry, inputs)
+    pins = {}
+    for output, verifier in selectors:
+        if inputs['node_id'] != node['node_id']:
+            raise CheckError(f'{capability}: sibling {output} must belong to node {node["node_id"]}')
+        check, why = decisive(host, task_id, node, output, verifier)
+        if not check or not check['passed']:
+            raise CheckError(f'Sibling output {output} needs a passing check: {why or check["reason"]}')
+        pins[check['obs_id']] = dict(output=output, verifier=verifier)
+    return pins
+
+
+def _require_siblings(host, task_id, node, pins):
+    for expected, selector in pins.items():
+        current, why = decisive(host, task_id, node, **selector)
+        if not current or current['obs_id'] != expected:
+            raise CheckError(f'The sibling check for {selector["output"]} changed after {expected}: '
+                             f'{why or current["obs_id"]}. Run the dependent check again.')
+
+
 def _context(host, task, node, strict=True):
     """(context, reason): the final or legacy marker a node is checked under, or why there is none."""
     from .final_binding import resolve
     try:
-        context, _ = resolve(host, task, node, current_preliminary=strict)
+        with dispatched_catalog(host, task['task_id']):
+            context, _ = resolve(host, task, node, current_preliminary=strict)
     except ValueError as exc:
         return None, str(exc)
     if context is None:
@@ -354,12 +414,60 @@ def _require_files(files):
             raise ExecutionError(f'Checked file {path} changed: expected {expected}, found {found}')
 
 
-def _candidate_problem(host, task_id, check):
+_closure_results = ContextVar('node_check_closure_results', default=None)
+
+
+@contextmanager
+def closure_checks(host, task_id, patch):
+    """Rerun state-dependent verdicts before the graph's write lock. The transaction checks the exact IDs again."""
+    results = {}
+    updates = patch.get('update') if isinstance(patch, dict) else None
+    for change in updates if isinstance(updates, list) else ():
+        if not isinstance(change, dict) or change.get('state') != 'done':
+            continue
+        from .taskgraph import plan_get
+        node = next((n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == change['node_id']), None)
+        if not node or node['state'] == 'done':
+            continue
+        cited = set(node['evidence_ids']) | set(change.get('evidence_ids', []))
+        spec = effective_spec(host.get_task(task_id), node) or {'outputs': []}
+        if 'ccs' in spec:
+            for part in signoffs(host, task_id, node).values():
+                if part['obs_id'] in cited and part['passed']:
+                    for check in part['measurements']:
+                        if check.get('fresh_verdict'):
+                            results[check['obs_id']] = NodeChecks(host)._recheck(task_id, check)
+            continue
+        for entry in outputs_of(spec):
+            check, _ = decisive(host, task_id, node, entry['name'], entry.get('verifier'))
+            if (check and check['obs_id'] in cited and check['passed'] and check.get('fresh_verdict')
+                    and check['entry'] == entry):
+                results[check['obs_id']] = NodeChecks(host)._recheck(task_id, check)
+    token = _closure_results.set((host.home, task_id, results))
+    try:
+        yield
+    finally:
+        _closure_results.reset(token)
+
+
+def _candidate_problem(host, task_id, node, check):
     """At closure, require the checked files and checkout to still match the verdict."""
     verifier = check.get('verifier') or {}
+    if verifier and check.get('format') and check['format'] != FORMAT:
+        return 'the capsule verdict predates current dispatch and dependency checks; run the check again'
     if verifier and ('inputs_sha256' in check or verifier.get('call')) and 'file_digests' not in check:
         return 'the verifier inputs predate file digest checks; submit a new check'
     try:
+        if 'sibling_checks' in check:
+            _require_siblings(host, task_id, node, check['sibling_checks'])
+        if verifier.get('release'):
+            _require_active_release(verifier['release'], verifier['capability'])
+        if check.get('fresh_verdict'):
+            context = _closure_results.get()
+            if not context or context[:2] != (host.home, task_id) or check['obs_id'] not in context[2]:
+                return 'a fresh verifier result is required at closure; submit the closure through the task graph'
+            if problem := context[2][check['obs_id']]:
+                return problem
         if 'file_digests' in check:
             _require_files(check['file_digests'])
         runner = _scoped_runner(check)
@@ -388,13 +496,13 @@ def obligation_results(context, spec, decided):
     # the scheduler adds a mandatory judge when it admits a final whose preliminary left one open.
     if not contract or (context or {}).get('legacy'):
         return []
-    hooked = {name for name, check in decided.items() if check.get('decided_by') == 'host_hook'}
+    hooked = {check['output'] for check in decided.values() if check.get('decided_by') == 'host_hook'}
     found = obligation_problems(contract, hooked)
     obligations = set(contract.get('evidence_obligations') or [])
-    entries = {e['name']: e for e in outputs_of(spec)}
+    entries = selectable_entries(spec)
     if 'mandatory_checks' in obligations:
-        for name, check in sorted(decided.items()):
-            entry = entries.get(name) or {}
+        for name, check in decided.items():
+            entry = entries[name]
             if not entry.get('verifier'):
                 continue
             verifier = check.get('verifier') or {}
@@ -414,7 +522,7 @@ def obligation_results(context, spec, decided):
         found.append('invocation_observation needs a recorded capsule verifier call or host-run record among the '
                      'decided checks')
     if 'captured_input_and_output' in obligations:
-        for name, check in sorted(decided.items()):
+        for name, check in decided.items():
             if check.get('kind') == 'diff' and not check.get('source_artifacts'):
                 found.append(f'output {name}: captured_input_and_output needs the checked diff stored with its check')
     return found
@@ -437,13 +545,28 @@ def pending(host, task, node, closing=False):
             return 'the graph check differs from the checks of its admitted final contract'
     if not spec:
         return None
+    if 'ccs' in spec:
+        if spec != context.get('check'):
+            return 'graph check differs from its node contract'
+        return _decision_pending(host, task, node, context, closing)
     generation = generation_of(node, context)
     reasons, decided = [], {}
-    for entry in outputs_of(spec):
-        if not entry.get('required', True):
+    groups = grouped_entries(spec)
+    optional = set()
+    if closing:
+        for output, entries in groups.items():
+            if entries[0].get('required', True):
+                continue
+            try:
+                cited_checks(host, task['task_id'], node, output, entries)
+            except OutputNotAccepted:
+                continue  # An incomplete optional set contributes no accepted output.
+            optional.add(output)
+    for name, entry in selectable_entries(spec).items():
+        if not entry.get('required', True) and entry['name'] not in optional:
             continue
-        name = entry['name']
-        latest, why = decisive(host, task['task_id'], node, name)
+        output = entry['name']
+        latest, why = decisive(host, task['task_id'], node, output, entry.get('verifier'))
         if latest is None:
             reasons.append(f'output {name} {why}' if why.startswith('needs') else f'output {name}: {why}')
             continue
@@ -478,11 +601,17 @@ def pending(host, task, node, closing=False):
                     except ValueError as exc:
                         problem = str(exc)
             if closing and problem is None:
-                problem = _candidate_problem(host, task['task_id'], latest)
+                problem = _candidate_problem(host, task['task_id'], node, latest)
             if problem:
                 reasons.append(f'output {name}: {problem}')
             else:
                 decided[name] = latest
+    for output, entries in groups.items():
+        if len(entries) == 1:
+            continue
+        sibling_checks = [c for c in decided.values() if c['output'] == output]
+        if different_candidates(sibling_checks):
+            reasons.append(f'output {output}: the verifiers checked different candidates')
     # A done node keeps the closure it passed; checks recorded before request numbering (an upgraded store) do
     # not say who decided them, so they keep the earlier rule too.
     if not reasons and node.get('node_contract') and strict and all('generation' in c for c in decided.values()):
@@ -496,7 +625,7 @@ def running_problem(host, task, node):
     context, reason = _context(host, task, node)
     if context is None:
         return reason
-    if context.get('legacy'):
+    if context.get('legacy') and 'ccs' not in (context.get('check') or {}):
         return None
     from .final_binding import freeze_binding
     try:
@@ -533,15 +662,78 @@ def _staged_document(task):
     return document, (document or {}).get('staged_release')
 
 
-def accepted_output(host, task_id, node, output):
-    """Return the current check that the completed node cites."""
+def different_candidates(checks):
+    """Compare the shared output, independently of each verifier's input pins."""
+    if len(checks) < 2:
+        return False
+    if checks[0]['kind'] == 'diff':
+        return len({(c['head'], c['diff_sha256']) for c in checks}) != 1
+    capsules = [c for c in checks if c['entry'].get('verifier')]
+    if len(capsules) > 1:
+        subjects = {c.get('candidate_sha256') for c in capsules}
+        if None in subjects or len(subjects) != 1:
+            return True
+    return (any(c['refs'] != checks[0]['refs'] for c in checks) or
+            len({c['records_sha256'] for c in checks if 'records_sha256' in c}) > 1)
+
+
+def accepted_entries(host, task_id, node, output):
+    """All decisive, cited checks of an accepted output in declaration order."""
     task = host.get_task(task_id)
     if node['state'] != 'done' or pending(host, task, node):
         raise CheckError(f'Node {node["node_id"]} lacks its current passing checks')
-    check, _ = decisive(host, task_id, node, output)
-    if not check or not check.get('passed') or check['obs_id'] not in node['evidence_ids']:
-        raise CheckError(f'Node {node["node_id"]} has no accepted output {output}')
-    return check
+    if 'ccs' in (node.get('check') or {}):
+        parts, verdict, _ = _decision_state(host, task_id, node)
+        if output not in verdict['candidates']:
+            raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted output {output}')
+        receipt, = [c for c in verdict['measurements'] if c['output'] == output]
+        covering = {cc: p['obs_id'] for cc, p in parts.items() if output in p['candidates']}
+        return [dict(receipt, node_verdict=verdict['obs_id'], cc_signoffs=covering,
+                     candidate_digest=verdict['candidates'][output])]
+    entries = grouped_entries(effective_spec(task, node)).get(output)
+    if not entries:
+        raise CheckError(f'Node {node["node_id"]} has no checked output {output}')
+    return cited_checks(host, task_id, node, output, entries)
+
+
+def cited_checks(host, task_id, node, output, entries):
+    """Resolve the verdicts an output cites using only persisted graph and observation records."""
+    checks = []
+    for entry in entries:
+        check, _ = decisive(host, task_id, node, output, entry.get('verifier'))
+        if (not check or check.get('entry') != entry or not check.get('passed')
+                or check['obs_id'] not in node['evidence_ids']
+                or ('generation' in check and (check['generation']['reopen'] != node.get('checks_after')
+                    or check['generation']['final'] != node.get('final_contract')))):
+            raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted output {entry_label(output, entry.get("verifier"))}')
+        checks.append(check)
+    if different_candidates(checks):
+        raise OutputNotAccepted(f'Output {output}: the verifiers checked different candidates')
+    return checks
+
+
+def accepted_groups(host, task_id, node, *, kind=None):
+    """Yield complete accepted outputs in contract order. An incomplete optional output contributes nothing."""
+    if node['state'] != 'done':
+        return
+    for output, entries in grouped_entries(effective_spec(host.get_task(task_id), node)).items():
+        if kind and entries[0]['kind'] != kind:
+            continue
+        try:
+            checks = accepted_entries(host, task_id, node, output)
+        except OutputNotAccepted:
+            if entries[0].get('required', True):
+                raise
+        else:
+            yield output, checks
+
+
+def accepted_output(host, task_id, node, output):
+    """The cited verdict for a single entry, or all cited verdicts for a shared output."""
+    checks = accepted_entries(host, task_id, node, output)
+    if len(checks) == 1:
+        return checks[0]
+    return dict(output=output, entries=checks, stage_reached=reached_stage(checks))
 
 
 def _predecessor(host, task_id, node, contract_id):
@@ -554,6 +746,15 @@ def _predecessor(host, task_id, node, contract_id):
     return matches[0]
 
 
+def accepted_tool_receipts(host, task_id, node, output):
+    """The sealed CC tool evidence for one accepted port, under its node verdict."""
+    receipts = accepted_entries(host, task_id, node, output)
+    if 'ccs' not in node['check']:
+        return [m for m in receipts if m['entry'].get('verifier')]
+    return [m for p in signoffs(host, task_id, node).values() for m in p['measurements']
+            if m['output'] == output and m['entry'].get('verifier')]
+
+
 def accepted_stage(host, task_id, node, stage):
     """Resolve a configured stage to the accepted check of this node's predecessor."""
     _, staged = _staged_document(host.get_task(task_id))
@@ -561,7 +762,10 @@ def accepted_stage(host, task_id, node, stage):
         raise CheckError('This task does not declare staged release')
     stage_id, output = staged[stage].split('.')
     producer = _predecessor(host, task_id, node, stage_id)
-    return producer, accepted_output(host, task_id, producer, output)
+    capsules = accepted_tool_receipts(host, task_id, producer, output)
+    if len(capsules) != 1:
+        raise CheckError(f'Staged output {output} requires exactly one capsule checker tool')
+    return producer, capsules[0]
 
 
 def accepted_delivery(host, task_id, runtime_node):
@@ -630,6 +834,15 @@ def _require_verifier_pin(cc, releases, found):
         raise ExecutionError(f'Capsule {cc} release differs from dispatch: pinned {pin}, found {found}')
 
 
+def _require_active_release(release, capability):
+    # Any migration may retire the release it replaces (retired_reason); every migration file is consulted.
+    for path in sorted(Path(__file__).with_name('ccs').glob('*migration.json')):
+        for row in json.loads(path.read_bytes())['releases']:
+            if 'retired_reason' in row and release == row['from_release'] and (
+                    'retired_capabilities' not in row or capability in row['retired_capabilities']):
+                raise RetiredVerifier(release, capability, row['to_release'], row['retired_reason'])
+
+
 def _packet_digest(request):
     # Numbering adds request_seq only after the host has prepared the packet.
     return _sha({k: v for k, v in request.items() if k != 'request_seq'})
@@ -665,24 +878,25 @@ def _materials(bundle, declaration, names):
 def assess(receipt, stage):
     """Judge the verifier's receipt. A skipped tool check carries missing_tool (the executable name).
     Missing tools and CCv2 UNAVAILABLE checker verdicts raise a retryable ExecutionError at any stage.
-    Shipped C++ verifiers that predate missing_tool report an absent compiler as the whole detail "g++ unavailable"
-    (or "cmake not found"); a message that may also mean "nothing to compile" is not treated as a missing tool.
     """
     for checker in (receipt.get('assessment') or {}).get('checks', []):
         if checker.get('verdict') == 'UNAVAILABLE':
             raise ExecutionError(f'CCv2 checker unavailable: {checker["id"]}')
     outputs = receipt.get('outputs') or {}
-    checks = [c for c in outputs.get('checks') or [] if isinstance(c, dict)]
+    checks = outputs.get('checks', [])
+    if not isinstance(checks, list):
+        raise ExecutionError('Verifier checks must be a list of rows')
     for row in checks:
+        if not isinstance(row, dict):
+            raise ExecutionError(f'Invalid verifier row: {row!r}')
         if 'missing_tool' in row:
             tool = row['missing_tool']
             if not isinstance(tool, str) or not tool.strip():
                 raise ExecutionError('Verifier missing_tool must name the unavailable tool')
             raise ExecutionError(f'Verifier tool unavailable: {tool}')
-        detail = row.get('detail')
-        if isinstance(detail, str) and row.get('status') in ('skipped', 'fail') and (
-                re.fullmatch(r'g\+\+ (?:is )?unavailable\.?', detail) or detail == 'cmake not found'):
-            raise ExecutionError(f'Verifier could not run its tool check: {detail}')
+        if row.get('status') not in ('pass', 'fail', 'info', 'skipped', 'inconclusive'):
+            raise ExecutionError(f'Verifier row {row.get("name", "?")} returned status {row.get("status")!r}: '
+                                 f'{row.get("detail", "")}')
     if receipt.get('reason') in {'MISSING_IMPLEMENTATION', 'ENVIRONMENT_UNBOUND', 'ENVIRONMENT_CHANGED',
                                   'MISSING_DELEGATE'}:
         details = ', '.join(d['message'] for d in receipt.get('diagnostics', []) if d.get('message'))
@@ -691,12 +905,22 @@ def assess(receipt, stage):
         # Carry the diagnostics (for example "Missing input ports: [...]") so the worker can repair the call.
         said = '; '.join(str(d.get('message')) for d in receipt.get('diagnostics') or [] if isinstance(d, dict) and d.get('message'))
         return False, None, f"verifier call {receipt.get('state')}: {receipt.get('reason')}" + (f' ({said[:600]})' if said else '')
-    flag = outputs.get('done', outputs.get('verified'))
+    flag = outputs.get('done') if stage is None else outputs.get('done', outputs.get('verified'))
     if type(flag) is not bool:
-        return False, None, 'the verifier gave no pass/fail output (done or verified)'
+        field = 'done' if stage is None else 'done or verified'
+        return False, None, f'the verifier gave no pass/fail output ({field})'
     failed = [c.get('name', '?') for c in checks if c.get('status') == 'fail']
-    reached = max((STAGES.index(c['stage']) for c in checks if c.get('status') == 'pass' and c.get('stage') in STAGES),
-                  default=None)
+    ceiling = len(STAGES)
+    if 'stage_reached' in outputs:
+        reported = outputs['stage_reached']
+        if reported is not None and reported not in STAGES:
+            raise ExecutionError(f'Unknown verifier stage_reached: {reported!r}')
+        ceiling = STAGES.index(reported) + 1 if reported else 0
+    failed_stages = [STAGES.index(c['stage']) if c.get('stage') in STAGES else 0
+                     for c in checks if c['status'] == 'fail']
+    ceiling = min([ceiling, *failed_stages])
+    reached = max((i for i, name in enumerate(STAGES[:ceiling])
+                   if any(c['status'] == 'pass' and c.get('stage') == name for c in checks)), default=None)
     reached_name = STAGES[reached] if reached is not None else None
     if failed:
         return False, reached_name, 'verifier checks failed: ' + ', '.join(failed)
@@ -752,12 +976,17 @@ def review_record(record):
         if record.get('media_type') == 'application/json' and not record.get('preview_truncated'):
             try:
                 out['content'] = _without_narrative(json.loads(record.get('text_preview') or ''))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise CheckError(f'Invalid JSON in reviewed artifact {record["artifact_id"]}: {exc}') from exc
         return out
     if 'obs_id' in record:
         out = {k: record.get(k) for k in ('obs_id', 'kind', 'source_artifacts', 'confidence')}
         values = record.get('values') or {}
+        if record.get('kind') in (KIND, REQUEST_KIND):
+            out.pop('source_artifacts')
+            out['values'] = {k: values[k] for k in ('node_id', 'output', 'outcome', 'passed', 'generation',
+                                                     'diff_sha256', 'candidates') if k in values}
+            return out
         out['values'] = values if record.get('kind') in HOST_KINDS or record.get('host_run') else _without_narrative(values)
         out['host_run'] = bool(record.get('host_run'))
         return out
@@ -854,28 +1083,383 @@ def _clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith(('FACTORY_', 'JIUWENSWARM_', 'CCV2_', 'JOBQ_'))}
 
 
+STATUS = {'type': 'string', 'enum': ['pass', 'fail', 'cant_tell']}
+NONEMPTY = {'type': 'string', 'minLength': 1}
+SEVERITY = {'type': 'string', 'enum': list(SEVERITIES)}
+
+
+def _object_schema(fields):
+    return {'type': 'object', 'properties': fields, 'required': list(fields),
+            'additionalProperties': False}
+
+
+def _rows(fields, minimum=0):
+    return {'type': 'array', 'minItems': minimum, 'items': _object_schema(fields)}
+
+
+ROLE_SCHEMAS = {
+    'checker': _object_schema(dict(verdict=STATUS,
+        rules=_rows(dict(rule=NONEMPTY, status=STATUS, evidence=NONEMPTY), minimum=1),
+        findings=_rows(dict(severity=SEVERITY, what=NONEMPTY, evidence=NONEMPTY)))),
+    'node_verifier': _object_schema(dict(verdict=STATUS,
+        outputs=_rows(dict(output=NONEMPTY, status=STATUS, evidence=NONEMPTY), minimum=1),
+        issues=_rows(dict(severity=SEVERITY, output={'type': ['string', 'null'], 'minLength': 1},
+                          what=NONEMPTY, evidence=NONEMPTY,
+                          likely_cause={'type': 'string', 'enum': ['work', 'cc', 'contract', 'input', 'environment']}))))
+}
+
+
+def _limited(argv, role):
+    if role != 'checker':
+        return argv
+    cap = int(os.environ.get('FACTORY_CHECKER_MEMORY_BYTES', 2 * 1024**3))
+    if cap <= 0 or not shutil.which('prlimit'):
+        raise ExecutionError('Checker requires a positive memory limit and the prlimit capping tool')
+    return ['prlimit', f'--as={cap}', '--', *argv]
+
+
+def _role_decision(reviewer, role, packet, workspace):
+    import jsonschema
+    schema = ROLE_SCHEMAS[role]
+    instruction = ('Check this CC against its checker rules. The candidate copies and checker materials are in '
+                   'the working directory if further inspection is needed. Judge each applicable rule separately '
+                   'and cite the observed evidence for each status. Give the actor concrete findings for failures, '
+                   'including what to fix and the '
+                   'exact candidate or tool evidence.' if role == 'checker' else
+                   'Judge every submitted output together against the node contract. Report issues with concrete '
+                   'evidence to the scheduler. Use null for an issue that applies to the node as a whole.')
+    prompt = f'{instruction}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
+    for attempt in range(2):
+        with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
+            work = Path(private) / 'work'
+            shutil.copytree(workspace, work, symlinks=True)
+            raw = reviewer(prompt, role=role, workspace=work)
+        try:
+            reply = json.loads(raw)
+            if role == 'node_verifier' and isinstance(reply, dict) and isinstance(reply.get('issues'), list):
+                # Command and endpoint reviewers may omit the field for node-wide issues.
+                for issue in reply['issues']:
+                    if isinstance(issue, dict):
+                        issue.setdefault('output', None)
+            jsonschema.validate(reply, schema)
+        except (ValueError, jsonschema.ValidationError) as exc:
+            raise ExecutionError(f'{role} reply does not match the schema: {exc}') from exc
+        rows = reply['rules' if role == 'checker' else 'outputs']
+        field = 'rule' if role == 'checker' else 'output'
+        names = [r[field] for r in rows]
+        if len(set(names)) != len(names):
+            raise ExecutionError(f'{role}: duplicate {field} in reply')
+        if role == 'node_verifier':
+            if set(names) != set(packet['artifacts']):
+                raise ExecutionError('Node verifier must judge every submitted output exactly once')
+            for issue in reply['issues']:
+                if issue['output'] is None:
+                    del issue['output']
+                elif issue['output'] not in names:
+                    raise ExecutionError('Node verifier issue names an unknown output')
+        if reply['verdict'] == 'cant_tell' or any(r['status'] == 'cant_tell' for r in rows):
+            continue
+        findings = reply['issues' if role == 'node_verifier' else 'findings']
+        failed_rows = [row for row in rows if row['status'] == 'fail']
+        if reply['verdict'] == 'fail' and not (failed_rows or findings):
+            raise ExecutionError(f'{role} reported failure without evidence of what failed')
+        failed = reply['verdict'] == 'fail' or bool(failed_rows) or any(f['severity'] == 'blocker' for f in findings)
+        return reply, not failed
+    raise ExecutionError(f'{role} returned cant_tell twice')
+
+
+def _has_agent_judgment(row):
+    return bool(row.get('reviewer') and row.get('session_id') and row.get('agent_reply'))
+
+
+def _decision_state(host, task_id, node):
+    """Resolve reservations in host order. Completion order cannot revive an older candidate."""
+    context, _ = _context(host, host.get_task(task_id), node, strict=node['state'] != 'done')
+    if context is None or 'ccs' not in (context.get('check') or {}):
+        return {}, None, {}
+    generation = generation_of(node, context)
+    latest, digests = {}, {}
+    rows = host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? AND host_run != ? '
+                            'ORDER BY rowid', (task_id, REQUEST_KIND, '{}'))
+    for row, in rows:
+        req = json.loads(row)
+        if req['node_id'] == node['node_id'] and req.get('generation') == generation and 'candidates' in req:
+            digests.update(req['candidates'])
+            latest[req['output']] = req
+    results, running = {}, {label: req['seq'] for label, req in latest.items()}
+    for check in current_checks(host, task_id, node, None):
+        req = latest.get(check['output'])
+        if (req and req['seq'] == check.get('request_seq') and req['key'] == check['key']
+                and check['state'] == 'finished'):
+            running.pop(check['output'], None)
+            if all(digests[k] == v for k, v in req['candidates'].items()):
+                results[check['output']] = check
+    results = {label: row for label, row in results.items() if not row['passed'] or _has_agent_judgment(row)}
+    if node['state'] != 'done':
+        for label, row in list(results.items()):
+            if any(_subject(host, task_id, item['kind'], item['inputs'])[0] != row['candidates'][name]
+                   for name, item in row['subjects'].items()):
+                del results[label]
+                continue
+            for measure in row.get('measurements', ()):
+                try:
+                    _require_files(measure.get('file_digests', {}))
+                except ExecutionError:
+                    del results[label]
+                    break
+    parts = {c['cc']: results['cc:' + c['cc']] for c in context['check']['ccs'] if 'cc:' + c['cc'] in results}
+    verdict = results.get('node')
+    if verdict and verdict['signoffs'] != {cc: row['obs_id'] for cc, row in parts.items()}:
+        verdict = None
+    return parts, verdict, running
+
+
+def signoffs(host, task_id, node):
+    return _decision_state(host, task_id, node)[0]
+
+
+def node_verdict(host, task_id, node):
+    return _decision_state(host, task_id, node)[1]
+
+
+def part_failures(host, task_id, node):
+    return [_actor_result(c) for c in signoffs(host, task_id, node).values() if c['outcome'] == 'fail']
+
+
+def _tool_feedback(checks):
+    return [{k: row[k] for k in ('name', 'status', 'stage', 'detail') if k in row} for row in checks]
+
+
+def _decision_pending(host, task, node, context, closing):
+    from .final_binding import binding_record, require_binding_current
+    parts, verdict, _ = _decision_state(host, task['task_id'], node)
+    for cc in context['check']['ccs']:
+        part = parts.get(cc['cc'])
+        if not part or not part['passed']:
+            return f'{cc["cc"]}: ' + (part['reason'] if part else 'needs a current passing sign-off; candidate changed or has no sign-off')
+    if not verdict or not verdict['passed']:
+        return verdict['reason'] if verdict else 'needs a current passing node verdict'
+    for row in [*parts.values(), verdict]:
+        if row['obs_id'] not in node['evidence_ids']:
+            return f'cite {row["obs_id"]} to close this node'
+    if closing:
+        try:
+            binding = binding_record(host, task['task_id'], node['node_id'], verdict['binding'])
+            require_binding_current(host, task['task_id'], node['node_id'], binding)
+            for bound in context['check']['ccs']:
+                cc = bound['cc']
+                row = parts[cc]
+                _require_verifier_pin(cc, binding['releases'], row['release'])
+                expected = list(tool_entries(dict(outputs=context['check']['outputs'], ccs=[bound])))
+                if [m['entry'] for m in row['measurements']] != expected:
+                    return f'{cc}: sign-off does not cover every contracted checker tool and output'
+                for measurement in row['measurements']:
+                    receipt = measurement['verifier']
+                    _require_verifier_pin(cc, binding['releases'], receipt['release'])
+                    if f'{cc}.{receipt["capability"]}' != measurement['entry']['verifier'] or cc != receipt['cc']:
+                        return f'{cc}: tool receipt differs from the accepted checker capability'
+            for row in [*parts.values(), verdict]:
+                if row['binding'] != binding['digest']:
+                    return 'decision belongs to a different dispatch binding'
+                for measure in row['measurements']:
+                    if problem := _candidate_problem(host, task['task_id'], node, measure):
+                        return problem
+                for name, candidate in row['subjects'].items():
+                    current, _ = _subject(host, task['task_id'], candidate['kind'], candidate['inputs'])
+                    if current != row['candidates'][name]:
+                        return f'{name}: candidate changed since {row["obs_id"]}'
+        except (ValueError, OSError, NotFound) as exc:
+            return str(exc)
+    return None
+
+
+def _subject(host, task_id, kind, inputs):
+    if not isinstance(inputs, dict) or set(inputs) - {'checkout', 'diff_path', 'refs', 'verifier_inputs'}:
+        raise CheckError('Each candidate supplies checkout/diff_path or refs and optional verifier_inputs')
+    if kind == 'diff':
+        if not inputs.get('checkout') or 'refs' in inputs:
+            raise CheckError('A diff candidate requires a checkout')
+        path = inputs.get('diff_path')
+        data = Path(path).read_bytes() if path else working_diff(inputs['checkout'])
+        head = _git(inputs['checkout'], 'rev-parse', 'HEAD')
+        identity = dict(kind=kind, head=head, diff_sha256=_sha(data))
+        text = data.decode('utf-8', errors='replace')
+        return _sha(identity), dict(identity, diff=text[:MAX_DIFF], truncated=len(text) > MAX_DIFF)
+    if not isinstance(inputs.get('refs'), dict) or set(inputs) & {'checkout', 'diff_path'}:
+        raise CheckError(f'{kind} requires refs')
+    refs = inputs['refs']
+    records = []
+    for ref in refs.get('evidence_ids', []) + refs.get('artifact_ids', []):
+        try:
+            records.append(host.read(task_id, ref))
+        except NotFound:
+            records.append(dict(missing_record=ref))  # the host evidence check records a failing verdict
+    identity = _sha(dict(kind=kind, refs=refs, records=records))
+    return identity, dict(kind=kind, refs=refs, records=[review_record(r) for r in records], sha256=identity)
+
+
+def _attempt_traces(host, task_id, node, since, claims):
+    """Correlate host events by node, turn and tool-call id, including interleaved workers."""
+    node_id = node['node_id']
+    turns, events, calls, tool_results, jobs = set(), [], [], [], []
+    call_nodes = {}
+    transcript = host.home / 'sessions' / (task_id + '.jsonl')
+    if transcript.is_file():
+        active = {}
+        with transcript.open(encoding='utf-8') as stream:
+            for line in stream:
+                event = json.loads(line)
+                kind = event.get('event_type', event.get('event'))
+                if kind == 'turn.start':
+                    query = json.loads(event['query'])
+                    active[event['turn']] = query.get('node_id') if event['t'] >= since else None
+                    if active[event['turn']] == node_id:
+                        turns.add(event['turn'])
+                        events.append(dict(turn=event['turn'], event=kind, time=event['t']))
+                elif kind == 'turn.end':
+                    if active.pop(event['turn'], None) == node_id:
+                        events.append(dict(turn=event['turn'], event=kind, time=event['t']))
+                elif kind == 'chat.tool_call':
+                    tool = event['tool_call']
+                    args = tool.get('arguments', {})
+                    if isinstance(args, str):
+                        args = json.loads(args)
+                    turn = event.get('turn')
+                    if turn is None and len(active) == 1:
+                        turn, = active
+                    addressed = args.get('inputs', args)
+                    if event['t'] < since or not (turn in turns or addressed.get('node_id') == node_id):
+                        continue
+                    # Status, kit reads and review packets can contain private checker material.
+                    name = tool['name'].lower()
+                    if any(t in name for t in ('node_check', 'cc_material', 'cc_list')):
+                        continue
+                    call_nodes[tool['tool_call_id']] = node_id
+                    calls.append(dict(turn=turn, call_id=tool['tool_call_id'], name=tool['name'], arguments=args))
+                elif kind == 'chat.tool_result' and call_nodes.get(event.get('tool_call_id')) == node_id:
+                    tool_results.append(dict(call_id=event['tool_call_id'], result=event.get('result')))
+    telemetry = host.home / 'telemetry' / 'events.jsonl'
+    if telemetry.is_file():
+        with telemetry.open(encoding='utf-8') as stream:
+            for line in stream:
+                event = json.loads(line)
+                if (event['task_id'] == task_id and event['event'] == 'cc.call' and event['ts'] >= since
+                        and (event.get('turn') in turns or event.get('inputs', {}).get('node_id') == node_id)
+                        and 'node_check' not in event['capability']):
+                    calls.append(event)
+    for record in host._db.execute("SELECT * FROM attempts WHERE task_id=? AND json_extract(request, '$.node_id')=?",
+                                   (task_id, node_id)):
+        attempt = host._decode('attempts', record)
+        if attempt['history'][0]['created'] < since:
+            continue
+        job = review_record(attempt)
+        job['artifacts'] = []
+        artifacts = host._db.execute('SELECT artifact_id FROM artifacts WHERE task_id=? AND producer_attempt=?',
+                                     (task_id, attempt['attempt_id']))
+        for aid, in artifacts:
+            artifact = host.read(task_id, aid)
+            receipt = review_record(artifact)
+            if artifact['media_type'].startswith('text/'):
+                receipt['log'] = artifact['text_preview']
+                receipt['truncated'] = artifact['preview_truncated']
+            job['artifacts'].append(receipt)
+        jobs.append(job)
+    history = host._db.execute('SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=? AND created>=? '
+                               """AND json_extract("values", '$.node_id')=? ORDER BY rowid""", (task_id, KIND, since, node_id))
+    step_history = []
+    for observation, raw in history:
+        row = json.loads(raw)
+        if row['output'].startswith('cc:') and row.get('step_claim'):
+            step_history.append(dict(cc=row['output'][3:], claim=row['step_claim'], signoff=observation))
+    return dict(step_claims=claims, step_history=step_history, turns=sorted(turns), events=events,
+                calls=calls, tool_results=tool_results, jobs=jobs)
+
+def _exec_checker(argv):
+    """Apply irreversible filesystem and network restrictions in the command's child process."""
+    import ctypes
+    import errno
+    from jiuwenbox.supervisor.landlock_launcher import apply_landlock
+    cwd = Path.cwd()
+    readonly = {Path('/usr'), Path('/lib'), Path(sys.prefix), Path(sys.base_prefix)}
+    executable = shutil.which(argv[0])
+    if not executable:
+        raise ExecutionError(f'Checker reviewer executable unavailable: {argv[0]}')
+    readonly.add(Path(executable).resolve().parent)
+    # Explicit command files are operator-owned code. Stage individual files, not their parent directories.
+    command_files = cwd / '.review-command'
+    command_files.mkdir()
+    for index, arg in enumerate(argv[1:], 1):
+        path = Path(arg)
+        if path.is_absolute() and path.is_file() and not any(path.is_relative_to(p) for p in readonly):
+            target = command_files / (str(index) + '-' + path.name)
+            shutil.copy2(path, target)
+            argv[index] = str(target)
+    lib = ctypes.CDLL('libseccomp.so.2')
+    lib.seccomp_init.argtypes = [ctypes.c_uint32]
+    lib.seccomp_init.restype = ctypes.c_void_p
+    lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    lib.seccomp_load.argtypes = [ctypes.c_void_p]
+    lib.seccomp_release.argtypes = [ctypes.c_void_p]
+    ctx = lib.seccomp_init(0x7fff0000)  # SCMP_ACT_ALLOW
+    if not ctx:
+        raise ExecutionError('Cannot initialize checker network restrictions')
+    try:
+        for syscall in (b'socket', b'socketpair', b'io_uring_setup', b'ptrace', b'process_vm_writev'):
+            number = lib.seccomp_syscall_resolve_name(syscall)
+            if number < 0 or lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, number, 0) != 0:
+                raise ExecutionError(f'Cannot restrict checker syscall {syscall.decode()}')
+        if lib.seccomp_load(ctx) != 0:
+            raise ExecutionError('Cannot install checker network restrictions')
+    finally:
+        lib.seccomp_release(ctx)
+    apply_landlock({'compatibility': 'hard_requirement', 'read_only': [str(p) for p in readonly],
+                    'read_write': [str(cwd)]})
+    os.execv(executable, argv)
+
+
+def _review_process(argv, prompt, timeout, cwd, env):
+    import signal
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding='utf-8', cwd=cwd, env=env, start_new_session=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise
+    if proc.returncode:
+        raise ExecutionError(f'Reviewer command exited {proc.returncode}: {stderr.strip()[-500:]}')
+    return stdout
+
+
 class CommandReviewer:
     """Any command that reads the prompt on stdin and prints the reply."""
     def __init__(self, command, timeout=600):
         self.argv = shlex.split(command) if isinstance(command, str) else list(command)
         self.timeout, self.identity = timeout, 'cmd:' + ' '.join(self.argv)
 
-    def __call__(self, prompt):
+    def __call__(self, prompt, *, role='node_verifier', workspace=None):
         with tempfile.TemporaryDirectory(prefix='factory-review-') as empty:
-            done = subprocess.run(self.argv, input=prompt, capture_output=True, text=True, encoding='utf-8',
-                                  timeout=self.timeout, cwd=empty, env=_clean_env())
-        if done.returncode:
-            raise ExecutionError(f'reviewer command exited {done.returncode}: {done.stderr.strip()[-300:]}')
-        return done.stdout
+            cwd = str(workspace or empty)
+            env = dict(_clean_env(), FACTORY_REVIEW_ROLE=role)
+            argv = self.argv
+            if role == 'checker':
+                program = ('import sys;sys.path.insert(0,sys.argv[1]);'
+                           'from jiuwenswarm.factory.node_check import _exec_checker;_exec_checker(sys.argv[2:])')
+                argv = _limited([sys.executable, '-I', '-c', program, str(Path(__file__).resolve().parents[2]), *argv], role)
+                env['TMPDIR'] = cwd
+            return _review_process(argv, prompt, self.timeout, cwd, env)
+
 
 
 class CodexReviewer:
-    """A fresh, ephemeral Codex session in a read-only sandbox and an empty directory."""
+    """A fresh Codex session with workspace access scoped to the review role."""
     def __init__(self, model=None, timeout=600, codex='codex'):
         self.model, self.timeout, self.codex = model, timeout, codex
         self.identity = 'codex-exec' + (f':{model}' if model else '')
 
-    def __call__(self, prompt):
+    def __call__(self, prompt, *, role=None, workspace=None):
         env = _clean_env()
         with tempfile.TemporaryDirectory(prefix='factory-review-') as empty, \
                 tempfile.TemporaryDirectory(prefix='factory-review-home-') as private:
@@ -886,16 +1470,18 @@ class CodexReviewer:
                 shutil.copyfile(login, Path(private) / 'auth.json')
                 env['CODEX_HOME'] = private
             schema, reply = Path(empty) / '.schema.json', Path(empty) / '.reply.json'
-            schema.write_text(json.dumps(REVIEW_SCHEMA))
-            argv = [self.codex, 'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-C', empty,
+            schema.write_text(json.dumps(REVIEW_SCHEMA if role is None else ROLE_SCHEMAS[role]))
+            argv = [self.codex, 'exec', '--ephemeral', '--skip-git-repo-check', '-s',
+                    'workspace-write' if role == 'checker' else 'read-only', '-C', str(workspace or empty),
+                    '-c', 'sandbox_workspace_write.network_access=false',
                     '--output-schema', str(schema), '-o', str(reply)]
             if self.model:
                 argv += ['-m', self.model]
-            done = subprocess.run(argv + ['-'], input=prompt, capture_output=True, text=True, encoding='utf-8',
-                                  timeout=self.timeout, cwd=empty, env=env)
-            if done.returncode:
-                raise ExecutionError(f'codex exec exited {done.returncode}: {done.stderr.strip()[-300:]}')
-            return reply.read_text(encoding='utf-8') if reply.exists() else done.stdout
+            _review_process(_limited(argv + ['-'], role), prompt, self.timeout, empty, env)
+            if not reply.is_file():
+                raise ExecutionError('Codex reviewer did not produce its requested output file')
+            return reply.read_text(encoding='utf-8')
+
 
 
 class OpenAIReviewer:
@@ -904,8 +1490,8 @@ class OpenAIReviewer:
         self.url, self.model, self.timeout, self.api_key_env = base_url.rstrip('/') + '/chat/completions', model, timeout, api_key_env
         self.identity = f'openai:{base_url.rstrip("/")}|{model}'
 
-    def __call__(self, prompt):
-        body = json.dumps({'model': self.model, 'temperature': 0, 'messages': [{'role': 'user', 'content': prompt}]}).encode()
+    def __call__(self, prompt, *, role='node_verifier', workspace=None):
+        body = json.dumps({'model': self.model, 'temperature': 0, 'messages': [{'role': 'system', 'content': role}, {'role': 'user', 'content': prompt}]}).encode()
         headers = {'Content-Type': 'application/json'}
         if os.environ.get(self.api_key_env):
             headers['Authorization'] = 'Bearer ' + os.environ[self.api_key_env]
@@ -972,20 +1558,23 @@ class NodeChecks:
         if not spec:
             raise CheckError(f'Node {node["node_id"]} has no check; plan it from a node contract or add one')
         validate_node_check(node['node_id'], spec)
-        entries = outputs_of(spec)
-        if output is None:
-            if len(entries) != 1:
-                raise CheckError(f'Node {node["node_id"]} checks several outputs; name one of: ' + ', '.join(e['name'] for e in entries))
-            return entries[0]
-        for entry in entries:
-            if entry['name'] == output:
-                return entry
-        raise CheckError(f'Node {node["node_id"]} has no checked output {output}')
+        entries = selectable_entries(spec)
+        if output is None and len(entries) == 1:
+            return next(iter(entries.values()))
+        if not isinstance(output, str) or output not in entries:
+            raise CheckError(f'Node {node["node_id"]}: select a checked output from: ' + ', '.join(entries))
+        return entries[output]
 
     def start(self, task_id, node_id, output=None, checkout=None, diff_path=None, verifier_inputs=None, refs=None,
-              background=True):
-        """Check one output of a node. Diffs run in the background; host checks run at once."""
-        from .final_binding import freeze_binding, require_for_node
+              background=True, candidates=None, step_claim=None):
+        """Start a CC sign-off or node verdict under the current dispatch binding."""
+        with dispatched_catalog(self.store, task_id, self.ccs_roots):
+            return self._start(task_id, node_id, output, checkout, diff_path, verifier_inputs, refs,
+                               background, candidates, step_claim)
+
+    def _start(self, task_id, node_id, output, checkout, diff_path, verifier_inputs, refs, background,
+               candidates, step_claim):
+        from .final_binding import require_for_node
         task = self.store.get_task(task_id)
         node = self._node(task_id, node_id)
         host = getattr(self.store, '_store', self.store)
@@ -993,7 +1582,22 @@ class NodeChecks:
             context = require_for_node(host, task, node, purpose='its node check')
         except ValueError as exc:
             raise CheckError(str(exc)) from None
+        spec = context.get('check') or effective_spec(task, node) or {}
+        if context.get('final') and node.get('check') != context['check']:
+            raise CheckError('The graph check differs from its admitted final contract')
+        if 'ccs' in spec:
+            if context.get('final') is None:
+                raise CheckError('A CC sign-off requires a node contract with its objective and output criteria')
+            if any(value is not None for value in (checkout, diff_path, verifier_inputs, refs)):
+                raise CheckError('Submit the candidate inputs keyed by output name in candidates')
+            return self._start_decision(task, node, context, output, candidates, step_claim, background)
         entry = self._entry(task, node, output, context)
+        return self._measure(task, node, context, entry, checkout, diff_path, verifier_inputs, refs, background)
+
+    def _measure(self, task, node, context, entry, checkout=None, diff_path=None, verifier_inputs=None, refs=None,
+                 background=False):
+        from .final_binding import freeze_binding
+        task_id, node_id, host = task['task_id'], node['node_id'], self.store
         document, staged = _staged_document(task)
         port = f'{node.get("node_contract")}.{entry["name"]}'
         checkpoint = (task.get('constraints') or {}).get('dispatch_checkpoint')
@@ -1007,9 +1611,27 @@ class NodeChecks:
                              'graph run without target hardware or a full model. Deliver through the lab manager and '
                              'judge it at the staged release (runtime_stage reads the validated lab report).')
         binding = None
-        if not context.get('legacy'):  # the identities this node was dispatched against, frozen once
+        if not context.get('legacy') or 'ccs' in (context.get('check') or {}):  # the identities this node was dispatched against, frozen once
             try:
                 binding = freeze_binding(host, task_id, node_id, ccs_roots=self.ccs_roots)
+                if entry.get('verifier'):
+                    cc, capability = _split(entry['verifier'])
+                    _require_active_release(binding['releases'][cc]['release'], capability)
+            except RetiredVerifier as exc:
+                from .final_binding import frozen_binding
+                frozen = frozen_binding(host, task_id, node_id)
+                check_spec = context['check']
+                blocked_entries = tool_entries(check_spec) if 'ccs' in check_spec else outputs_of(check_spec)
+                for blocked in blocked_entries:
+                    cc, _, cap = (blocked.get('verifier') or '').rpartition('.')
+                    if cc and cap == exc.capability and frozen['releases'][cc]['release'] == exc.release:
+                        values = dict(format=FORMAT, node_id=node_id, output=blocked['name'], entry=blocked,
+                                      kind=blocked['kind'], key=_sha([frozen['digest'], blocked]), state='finished',
+                                      passed=False, outcome='fail', reason=str(exc), seconds={}, started=time.time(),
+                                      generation=generation_of(node, context), binding=frozen['digest'])
+                        values['request_seq'] = self._request(task_id, node_id, blocked['name'], values)
+                        self._close(task_id, node_id, values, [])
+                raise
             except ValueError as exc:
                 raise CheckError(str(exc)) from None
         supplied = dict(verifier_inputs or {})
@@ -1021,7 +1643,7 @@ class NodeChecks:
                 break
         if bound is not NOT_HANDLED:
             verifier_inputs = bound
-        elif staged and port == staged['runtime_stage']:
+        elif staged and port == staged['runtime_stage'] and entry.get('verifier'):
             measured = self._runtime_measurement(task_id, node, refs)
             post_load = task['constraints'].get('runtime_check_revision')
             approved = {'measurements': measured}
@@ -1060,6 +1682,351 @@ class NodeChecks:
             raise CheckError(f'Output {entry["name"]} is a diff: pass the checkout')
         return self._start_diff(task, node, entry, checkout, diff_path, verifier_inputs, request_context)
 
+    def _start_decision(self, task, node, context, selector, candidates, claim, background):
+        from .final_binding import freeze_binding
+        spec = context['check']
+        if node.get('check') != spec:
+            raise CheckError('The graph check differs from its node contract')
+        parts = {'cc:' + c['cc']: c for c in spec['ccs']}
+        if selector != 'node' and selector not in parts:
+            raise CheckError('Select a CC check or node verdict: ' + ', '.join([*parts, 'node']))
+        if not isinstance(candidates, dict) or not all(isinstance(entry, dict) for entry in candidates.values()):
+            raise CheckError('Supply candidates keyed by the contracted output names')
+        task_id, node_id = task['task_id'], node['node_id']
+        binding = freeze_binding(self.store, task_id, node_id, ccs_roots=self.ccs_roots)
+        outputs = {o['name']: o for o in spec['outputs']}
+        if selector == 'node':
+            required = {o['name'] for o in outputs.values() if o.get('required', True)}
+            required.update(o for c in parts.values() for o in c['outputs'])
+            allowed = outputs.keys()
+            tool_outputs = set()
+        else:
+            required = allowed = set(parts[selector]['outputs'])
+            _, staged = _staged_document(task)
+            if staged and staged['factory_stage'] in {
+                    f'{node["node_contract"]}.{name}' for name in required}:
+                allowed = allowed | {name for name, out in outputs.items() if out['kind'] == 'image'
+                                     and out.get('required', True)}
+            tool_outputs = set()
+            for entry in tool_entries(dict(outputs=spec['outputs'], ccs=[parts[selector]])):
+                tool_outputs.add(entry['name'])
+                given = candidates.get(entry['name'], {}).get('verifier_inputs', {})
+                if not isinstance(given, dict):
+                    raise CheckError(f'{entry["name"]}: checker tool inputs must be an object')
+                prerequisites = _sibling_selectors(entry, given | entry.get('inputs', {}))
+                allowed = allowed | {name for name, tool in prerequisites if tool is None}
+            required = required | (allowed - set(parts[selector]['outputs']))
+            if not isinstance(claim, str) or not claim.strip():
+                raise CheckError('A CC check needs a step_claim')
+        for name, inputs in candidates.items():
+            if 'verifier_inputs' not in inputs:
+                continue
+            if name not in tool_outputs:
+                raise CheckError(f'{selector}/{name} does not take checker tool inputs')
+            if not isinstance(inputs['verifier_inputs'], dict):
+                raise CheckError(f'{name}: checker tool inputs must be an object')
+        if not required <= candidates.keys() <= allowed:
+            raise CheckError(f'{selector} needs candidates for {sorted(required)}; received {sorted(candidates)}')
+        subjects = {name: dict(kind=outputs[name]['kind'], inputs=inputs) for name, inputs in candidates.items()}
+        digests = {name: _subject(self.store, task_id, sub['kind'], sub['inputs'])[0] for name, sub in subjects.items()}
+        signed = {}
+        if selector == 'node':
+            latest = signoffs(self.store, task_id, node)
+            for cc in spec['ccs']:
+                part = latest.get(cc['cc'])
+                if (not part or not part['passed'] or part['binding'] != binding['digest'] or
+                        any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
+                    raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
+                signed[cc['cc']] = part['obs_id']
+        reviewer = self.reviewer
+        role = 'node_verifier' if selector == 'node' else 'checker'
+        if reviewer is None:
+            raise ExecutionError(f'No {role} reviewer configured for {selector}')
+        req = dict(format=FORMAT, task_id=task_id, node_id=node_id, output=selector, subjects=subjects,
+                   candidates=digests, generation=generation_of(node, context), binding=binding['digest'],
+                   reviewer=reviewer.identity, step_claim=claim, signoffs=signed,
+                   catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
+        req['key'] = _sha(req)
+        # Serialize reservation and result lookup for this node, including concurrent retries.
+        import fcntl
+        self._root().mkdir(parents=True, exist_ok=True)
+        with (self._root() / (_sha([task_id, node_id]) + '.lock')).open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            last = requests_for(self.store, task_id, node, selector)
+            if last and last[-1]['generation'] == req['generation']:
+                current, _ = decisive(self.store, task_id, node, selector)
+                if current is None and (selector == 'node' or last[-1]['key'] == req['key']):
+                    raise CheckError(f'{selector}: request {last[-1]["seq"]} is already in progress')
+                if current and current['key'] == req['key'] and current['outcome'] != 'error':
+                    active_parts, active_verdict, _ = _decision_state(self.store, task_id, node)
+                    active = active_verdict if selector == 'node' else active_parts.get(parts[selector]['cc'])
+                    if active and active['obs_id'] == current['obs_id'] and not any(
+                            m.get('fresh_verdict') for m in active['measurements']):
+                        for measurement in active['measurements']:
+                            if problem := _candidate_problem(self.store, task_id, node, measurement):
+                                raise CheckError(problem)
+                        return dict(current, cached=True)
+                if selector == 'node' and current and _has_agent_judgment(current) and current['outcome'] != 'error':
+                    raise CheckError('This attempt already has a node verdict; the scheduler must revise the final')
+            req['request_seq'] = self._request(task_id, node_id, selector, req)
+        if not background:
+            return self._decide(req)
+        work = self._root() / f'{req["key"]}-{req["request_seq"]}'
+        try:
+            work.mkdir()
+            (work / 'request.json').write_text(json.dumps(req))
+            with (work / 'worker.log').open('ab') as log:
+                _spawn([sys.executable, '-m', 'jiuwenswarm.factory.node_check', 'decision', str(work)],
+                       stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                       env=dict(os.environ, FACTORY_HOME=str(self.store.home), FACTORY_TASK_ID=task_id))
+        except OSError as exc:
+            return self._record(task_id, node_id, dict(req, state='finished', outcome='error', passed=False,
+                                reason=f'Could not launch {selector}: {exc}', issues=[], findings=[], measurements=[]), [])
+        return dict(state='running', node_id=node_id, output=selector, request_seq=req['request_seq'], check_id=work.name)
+
+    def _decide(self, req):
+        task_id, node_id, selector = req['task_id'], req['node_id'], req['output']
+        reserved = self.store._get('observations', task_id, f'node-check-request:{node_id}:{selector}:{req["request_seq"]}')
+        if not reserved['host_run'] or reserved['values']['packet_sha256'] != _packet_digest(req):
+            raise ExecutionError('Decision packet differs from its host reservation')
+        import fcntl
+        lock_path = self._root() / f'{req["key"]}-{req["request_seq"]}.decision.lock'
+        with lock_path.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for row in reversed(checks_for(self.store, task_id, node_id, selector)):
+                if row['key'] == req['key'] and row['request_seq'] == req['request_seq'] and row['state'] == 'finished':
+                    if row['passed'] and not _has_agent_judgment(row):
+                        raise ExecutionError(f'{selector} passed without a recorded reviewer judgment; submit a new check')
+                    return row
+            with dispatched_catalog(self.store, task_id, req['catalog_roots']):
+                return self._judge(req, task_id, node_id, selector)
+
+    def _judge(self, req, task_id, node_id, selector):
+        from .final_binding import binding_record, require_binding_current, require_final
+        values = dict(req, state='finished', passed=False, outcome='error', findings=[], issues=[],
+                      measurements=[], session_id=None, agent_reply=None)
+        artifacts = []
+        try:
+            reviewer = self.reviewer
+            if reviewer is None:
+                raise ExecutionError(f'No reviewer configured for {selector}')
+            if not req['reviewer'] or reviewer.identity != req['reviewer']:
+                raise ExecutionError('Configured reviewer differs from the reserved reviewer')
+            node = self._node(task_id, node_id)
+            task = self.store.get_task(task_id)
+            context = require_final(self.store, task_id, node_id, purpose='node checks')
+            binding = binding_record(self.store, task_id, node_id, req['binding'])
+            require_binding_current(self.store, task_id, node_id, binding)
+            subjects = {}
+            for name, item in req['subjects'].items():
+                digest, subjects[name] = _subject(self.store, task_id, item['kind'], item['inputs'])
+                if digest != req['candidates'][name]:
+                    raise ExecutionError(f'{name}: candidate changed after reservation')
+            with tempfile.TemporaryDirectory(prefix='factory-review-') as tmp:
+                workspace = Path(tmp)
+                if selector == 'node':
+                    packet = self._node_packet(task, node, context, req, values, subjects)
+                    role = 'node_verifier'
+                else:
+                    packet = self._checker_packet(task, node, context, binding, req, values, subjects, workspace)
+                    role = 'checker'
+                if packet is not None:
+                    values['session_id'] = uuid.uuid4().hex
+                    packet['session_id'] = values['session_id']
+                    aid = f'node-check-{values["session_id"]}-packet'
+                    if selector == 'node':
+                        self.store.put_artifact(task_id, aid, json.dumps(packet).encode(), 'application/json', None)
+                        artifacts.append(aid)
+                    else:
+                        values['packet_sha256'] = _sha(packet)
+                    reply, passed = _role_decision(reviewer, role, packet, workspace)
+                    values['agent_reply'] = reply
+                    field = 'issues' if selector == 'node' else 'findings'
+                    values[field].extend(reply[field])
+                    if selector == 'node':
+                        for row in reply['outputs']:
+                            if row['status'] == 'fail' and not any(i.get('output') == row['output'] for i in values[field]):
+                                values[field].append(dict(output=row['output'], severity='blocker', likely_cause='work',
+                                                         what='Output failed node review', evidence=row['evidence']))
+                    elif not reply['findings']:
+                        values[field].extend(dict(severity='blocker', what=f'Failed checker rule: {row["rule"]}',
+                                                  evidence=row['evidence'])
+                                             for row in reply['rules'] if row['status'] == 'fail')
+                    if any(v.get('truncated') for v in subjects.values()):
+                        values.update(outcome='fail', reason=f'{role} had incomplete artifact coverage')
+                    elif not passed and values.get('reason') is None:
+                        values.update(outcome='fail', reason=f'{role} failed')
+                    elif passed and values.get('reason') is None:
+                        values.update(passed=True, outcome='pass', reason='passed')
+            require_binding_current(self.store, task_id, node_id, binding)
+            for name, item in req['subjects'].items():
+                if _subject(self.store, task_id, item['kind'], item['inputs'])[0] != req['candidates'][name]:
+                    raise ExecutionError(f'{name}: candidate changed during review')
+        except Exception as exc:  # Record a retryable infrastructure failure with its reason.
+            values.update(passed=False, outcome='error', reason=f'{type(exc).__name__}: {exc}')
+        return self._record(task_id, node_id, values, artifacts)
+
+    def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
+        from jiuwenswarm.ccv2.ccv2 import Host
+        from .cc_roles import release_kit
+        cc_id = req['output'].removeprefix('cc:')
+        cc = next(c for c in context['check']['ccs'] if c['cc'] == cc_id)
+        pin = binding['releases'][cc_id]['release']
+        declaration, folder = Host(self.store.home / 'ccstore').release(pin)
+        kit = release_kit(declaration, folder, 'checker')
+        from jiuwenswarm.ccv2.roles import read_audience_roles
+        roles = read_audience_roles(declaration, folder)['capabilities']
+        entries = list(tool_entries(dict(outputs=context['check']['outputs'], ccs=[cc])))
+        input_ports = {}
+        for entry in entries:
+            tool = entry['verifier']
+            owner, cap = _split(tool)
+            if owner != cc_id or roles.get(cap, {}).get('for') != 'checker':
+                raise ExecutionError(f'{tool} is not a checker-only capability in pinned release {pin}')
+            input_ports.setdefault(entry['name'], set()).update(declaration['capabilities'][cap]['takes'])
+        for name, ports in input_ports.items():
+            unknown = req['subjects'][name]['inputs'].get('verifier_inputs', {}).keys() - ports
+            if unknown:
+                raise CheckError(f'{name}: no checker tool takes inputs {sorted(unknown)}')
+        materials = {name: Path(path).read_bytes() for name, path in kit['materials'].items()}
+        values.update(cc=cc_id, release=pin, kit_version={k: _sha(v) for k, v in materials.items()}, tool_rows=[])
+        for name in req['subjects'].keys() - set(cc['outputs']):
+            out = next(o for o in context['check']['outputs'] if o['name'] == name)
+            measured = self._measure(task, node, context, out, **req['subjects'][name]['inputs'])
+            if not measured['passed']:
+                values.update(reason=measured['reason'], outcome=measured['outcome'])
+                values['findings'].append(dict(output=name, what=measured['reason'], evidence=measured['obs_id']))
+                return None
+        for entry in entries:
+            name = entry['name']
+            tool = entry['verifier']
+            cap = _split(tool)[1]
+            ports = declaration['capabilities'][cap]['takes']
+            supplied = dict(req['subjects'][name]['inputs'])
+            if 'verifier_inputs' in supplied:
+                supplied['verifier_inputs'] = {k: v for k, v in supplied['verifier_inputs'].items() if k in ports}
+            measured = self._measure(task, node, context, entry, **supplied)
+            row = self._measurement(task['task_id'], measured)
+            values['measurements'].append(row)
+            if row['kind'] == 'diff' and (row['head'], row['diff_sha256']) != (
+                    subjects[name]['head'], subjects[name]['diff_sha256']):
+                raise ExecutionError(f'{name}: {tool} checked a different patch than the reserved candidate')
+            receipt = row.get('verifier') or {}
+            checks = receipt.get('checks', [])
+            values['tool_rows'].extend(dict(check, tool=tool, output=name) for check in checks)
+            if row['passed'] and 'mandatory_checks' in context['final'].get('evidence_obligations', []):
+                limit = entry.get('stage') or receipt.get('stage_reached')
+                required = [r for r in checks if not limit or r.get('stage') not in STAGES or
+                            STAGES.index(r['stage']) <= STAGES.index(limit)]
+                unmet = [r for r in required if r['status'] != 'pass']
+                if not required or unmet:
+                    values.update(reason='mandatory_checks requires passing tool rows at the claimed stage', outcome='fail')
+                    values['findings'].append(dict(output=name, tool=tool, what=values['reason'],
+                                                   evidence=row['obs_id'], checks=_tool_feedback(unmet)))
+                    return None
+            if not row['passed']:
+                values.update(reason=row['reason'], outcome=row['outcome'])
+                failed = [check for check in checks if check['status'] == 'fail']
+                values['findings'].append(dict(output=name, tool=tool, what=row['reason'],
+                                               evidence=row['obs_id'], checks=_tool_feedback(failed)))
+                return None
+        kit_files = workspace / 'checker'
+        kit_files.mkdir()
+        for path in kit['materials'].values():
+            target = kit_files / Path(path).relative_to(folder)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+        (workspace / 'candidates').mkdir()
+        for name, item in req['subjects'].items():
+            if name not in cc['outputs']:
+                continue
+            if item['kind'] != 'diff':
+                target = workspace / 'candidates' / name
+                target.mkdir()
+                # The cited records are the evidence candidate. Do not dereference arbitrary
+                # paths supplied by an actor, or copy model files from outside this workspace.
+                (target / 'records.json').write_text(json.dumps(subjects[name]), encoding='utf-8')
+                for artifact_id in item['inputs']['refs'].get('artifact_ids', []):
+                    record = self.store.read_artifact(task['task_id'], artifact_id)
+                    shutil.copyfile(self.store.home / record['location'], target / record['sha256'])
+            else:
+                inputs = item['inputs']
+                target = workspace / 'candidates' / name
+                # Clone the exact base without sharing objects or git configuration with the actor.
+                _git(inputs['checkout'], 'clone', '--no-local', '--no-checkout', '--template=', '--',
+                     inputs['checkout'], target)
+                _git(target, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', subjects[name]['head'])
+                patch = Path(inputs['diff_path']).read_bytes() if 'diff_path' in inputs else working_diff(inputs['checkout'])
+                if _sha(patch) != subjects[name]['diff_sha256']:
+                    raise ExecutionError(f'{name}: patch changed during checkout preparation')
+                subprocess.run(['git', '-C', str(target), 'apply', '--binary', '-'], input=patch, check=True,
+                               capture_output=True)
+        content = {}
+        for name, data in materials.items():
+            path = Path(kit['materials'][name]).relative_to(folder)
+            material = dict(path=str(Path('checker') / path), sha256=values['kit_version'][name])
+            try:
+                material['text'] = data.decode('utf-8')
+            except UnicodeDecodeError:
+                material['encoding'] = 'binary'
+            content[name] = material
+        return dict(role='checker', cc=cc_id, release=pin, step_claim=req['step_claim'], rules=kit['rules'],
+                    capabilities=kit['capabilities'], materials=content,
+                    tool_rows=values['tool_rows'], outputs={k: subjects[k] for k in cc['outputs']})
+
+    def _measurement(self, task_id, result):
+        row = self.store._get('observations', task_id, result['obs_id'])
+        return dict(row['values'], obs_id=row['obs_id'], source_artifacts=row['source_artifacts'])
+
+    def _node_packet(self, task, node, context, req, values, subjects):
+        signed = signoffs(self.store, task['task_id'], node)
+        if (any(not c['passed'] for c in signed.values()) or
+                {cc: c['obs_id'] for cc, c in signed.items()} != req['signoffs']):
+            raise ExecutionError('A CC sign-off changed after the node verdict was reserved')
+        results = {}
+        for out in context['check']['outputs']:
+            name = out['name']
+            if name not in subjects:
+                continue
+            inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
+            measure = self._measure(task, node, context, out, **inputs)
+            row = self._measurement(task['task_id'], measure)
+            values['measurements'].append(row)
+            results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
+            if not row['passed']:
+                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
+                                             likely_cause='work', severity='blocker'))
+        all_measures = [m for part in signed.values() for m in part['measurements']]
+        for name in subjects:
+            shared = [m for m in all_measures if m['output'] == name]
+            if different_candidates(shared):
+                raise CheckError(f'{name}: the CCs checked different candidates')
+        from .node_contract import obligation_problems
+        problems = obligation_problems(context['final'], {m['output'] for m in values['measurements']
+                                                          if m.get('decided_by') == 'host_hook'})
+        if ('invocation_observation' in context['final'].get('evidence_obligations', []) and
+                not any((m.get('verifier') or {}).get('call') or m.get('decided_by') == 'host_hook'
+                        or m['kind'] in ('source_bundle', 'image', 'lab_request', 'release')
+                        for m in all_measures + values['measurements'])):
+            problems.append('invocation_observation requires a recorded tool or host invocation')
+        for problem in problems:
+            values['issues'].append(dict(what=problem, severity='blocker', likely_cause='contract',
+                                         evidence=context['digest']))
+        if values['issues']:
+            values.update(outcome='fail', reason='A required host check failed')
+        final = context['final']
+        attempt_start = (self.store._get('observations', task['task_id'], context['record_id'])['created']
+                         if 'record_id' in context else self.store._get('tasks', task['task_id'], task['task_id'])['created'])
+        if node.get('checks_after'):
+            attempt_start = max(attempt_start, self.store._get('observations', task['task_id'], node['checks_after'])['created'])
+        traces = _attempt_traces(self.store, task['task_id'], node, attempt_start,
+                                 {cc: c['step_claim'] for cc, c in signed.items()})
+        return dict(role='node_verifier', objective=task['objective'],
+                    contract={k: final[k] for k in ('node_id', 'objective', 'outputs', 'requirement_ids',
+                                                     'node_limits', 'authority_ceiling', 'evidence_obligations') if k in final},
+                    artifacts=subjects, traces=traces, result=dict(host_checks=results, signoffs={
+                        cc: dict(release=c['release'], signoff=c['obs_id']) for cc, c in signed.items()}))
+
     def _stage_inputs(self, task, node, document, port, supplied, with_keys=False):
         from .node_contract import node as contract_node
         host = getattr(self.store, '_store', self.store)
@@ -1070,11 +2037,16 @@ class NodeChecks:
             predecessor, separator, output = edge['from'].partition('.')
             if not separator:
                 continue
-            source = contract_node(document, predecessor)
-            if not any(v['output'] == output and v.get('seal') for v in source['verifiers']):
+            source = contract_node(document, predecessor) or {}
+            tools = (checker_tools(source) if 'ccs' in source
+                     else ((row['output'], row) for row in source.get('verifiers', [])))
+            if not any(output == name and row.get('seal') for name, row in tools):
                 continue
             producer = _predecessor(host, task_id, node, predecessor)
-            accepted = accepted_output(host, task_id, producer, output)
+            seals = [c for c in accepted_tool_receipts(host, task_id, producer, output) if c['entry'].get('seal')]
+            if len(seals) != 1:
+                raise CheckError(f'Input {edge["name"]} requires one unambiguous sealed artifact from {output}')
+            accepted, = seals
             artifact_id = accepted['verifier']['sealed_artifact']
             values[edge['name']] = json.loads(self.store.artifact_bytes(task_id, artifact_id))
         if port == document['staged_release']['factory_stage']:
@@ -1103,14 +2075,25 @@ class NodeChecks:
         if not trace['may_build'] or checkpoint['node_id'] not in node['depends_on']:
             raise CheckError('The candidate fixtures require their accepted eligible trace predecessor')
 
-        patch_entry = next((out for out in outputs_of(node['check'])
-                            if out['name'] == 'candidate_patch' and out['kind'] == 'diff'
-                            and out.get('required', True)), None)
-        patch, _ = decisive(host, task_id, node, 'candidate_patch')
-        patch = patch or {}
-        if (not patch_entry or patch.get('state') != 'finished' or not patch.get('passed')
-                or patch.get('entry') != patch_entry):
-            raise CheckError('Complete the current candidate_patch output check before verifying fixtures')
+        patches = []
+        if 'ccs' in node['check']:
+            parts = signoffs(host, task_id, node)
+            for cc in node['check']['ccs']:
+                if any('candidate_patch' in row['outputs'] for row in cc['checker']['tools']):
+                    part = parts.get(cc['cc'])
+                    if not part or not part['passed']:
+                        raise CheckError(f'Candidate fixtures need the passing {cc["cc"]} patch sign-off')
+                    patches.extend(m for m in part['measurements'] if m['output'] == 'candidate_patch')
+        else:
+            for entry in grouped_entries(node['check']).get('candidate_patch', []):
+                patch, _ = decisive(host, task_id, node, 'candidate_patch', entry.get('verifier'))
+                if (entry['kind'] != 'diff' or not entry.get('required', True) or not patch
+                        or not patch.get('passed') or patch.get('entry') != entry):
+                    raise CheckError('Complete the current candidate_patch output check before verifying fixtures')
+                patches.append(patch)
+        if not patches or different_candidates(patches):
+            raise CheckError('Complete all candidate_patch checks on the same diff before verifying fixtures')
+        patch = patches[0]
         patch_digest = patch['diff_sha256']
         artifacts = (self.store.read_artifact(task_id, aid) for aid in patch['source_artifacts'])
         diffs = [item for item in artifacts
@@ -1119,7 +2102,7 @@ class NodeChecks:
             raise CheckError('The current candidate_patch check does not identify exactly one verified diff')
 
         proof = self._evidence(task, node, refs)['evidence_ids']
-        if trace_check['obs_id'] not in proof or patch['obs_id'] not in proof:
+        if trace_check['obs_id'] not in proof or any(c['obs_id'] not in proof for c in patches):
             raise CheckError('Cite the accepted dispatch trace and the current candidate_patch check together')
         receipt_records = [self.store.read(task_id, eid) for eid in set(proof)]
         receipts = [item for item in receipt_records if item.get('kind') == 'operator_input'
@@ -1150,7 +2133,7 @@ class NodeChecks:
         if not diff.strip():
             raise CheckError('There is no change to check')
         verifier = self._prepare_verifier(entry, context['releases'])
-        if diff_path and verifier and 'diff_path' not in self._takes(verifier)[0]:
+        if diff_path and verifier and 'diff_path' not in self._capability_spec(verifier)[0]['takes']:
             # The pass would be attributed to the patch, but this verifier reads only the checkout.
             raise CheckError(f'{verifier["cc"]}.{verifier["capability"]} reads the checkout, not a patch; apply the patch '
                              'to the checkout and check the checkout instead of passing diff_path')
@@ -1170,11 +2153,11 @@ class NodeChecks:
                        binding=context['binding'])
         return self._launch(request, diff, context['background'])
 
-    def _takes(self, verifier):
-        """(ports, defs) of the verifier capability's declared inputs."""
+    def _capability_spec(self, verifier):
+        """The capability and port definitions of the sealed release."""
         from jiuwenswarm.ccv2.ccv2 import Host
         declaration, _ = Host(self.store.home / 'ccstore').release(verifier['release'])
-        return declaration['capabilities'][verifier['capability']].get('takes') or {}, declaration.get('defs') or {}
+        return declaration['capabilities'][verifier['capability']], declaration['defs']
 
     def _admit_subject_inputs(self, entry, verifier, inputs, worker_keys, records):
         """The verifier inputs a worker may supply: required subject ports of the verifier, never a policy input.
@@ -1189,7 +2172,8 @@ class NodeChecks:
         if not verifier:
             raise CheckError(f'Output {entry["name"]} has no capsule verifier to take verifier_inputs')
         from jiuwenswarm.ccv2.ccv2 import port
-        takes, defs = self._takes(verifier)
+        capability, defs = self._capability_spec(verifier)
+        takes = capability['takes']
         problems = []
         for key in keys:
             if key not in takes:
@@ -1238,11 +2222,47 @@ class NodeChecks:
             declaration, _ = host.release(release)
         except (ValueError, OSError, yaml.YAMLError) as exc:
             raise ExecutionError(f'Cannot prepare verifier {cc_id}, release {release}: {exc}') from exc
+        _require_active_release(release, capability)
         if declaration['id'] != cc_id:
             raise ExecutionError(f'Expected capsule {cc_id}, release {release} contains {declaration["id"]}')
         if capability not in declaration['capabilities']:
             raise CheckError(f'{cc_id} has no capability {capability}')
+        from .node_contract import candidate_input_problem
+        problem = candidate_input_problem(entry['kind'], entry, declaration)
+        if problem:
+            raise CheckError(problem)
         return dict(cc=cc_id, capability=capability, release=release)
+
+    def _candidate_digest(self, entry, verifier, inputs, files):
+        """Bind the candidate port independently of policy and verifier-specific reference ports.
+
+        A sealed capability with several required inputs can identify its candidate with
+        guarantees: [candidate_input:<port>]. A single unpinned required input is unambiguous.
+        Without a unique subject, independent capsule verdicts cannot form an accepted set.
+        """
+        from urllib.parse import unquote, urlsplit
+        from jiuwenswarm.ccv2.ccv2 import port
+
+        capability, defs = self._capability_spec(verifier)
+        required = [key for key, spec in capability['takes'].items()
+                    if key not in entry.get('inputs', {}) and not port(spec, defs)['optional']]
+        selected = [g.removeprefix('candidate_input:') for g in capability['guarantees']
+                    if g.startswith('candidate_input:')]
+        if selected and (len(selected) != 1 or selected[0] not in required):
+            raise CheckError(f'{entry["verifier"]}: candidate_input must name one required unpinned input')
+        keys = selected or required
+        if len(keys) != 1 or keys[0] not in inputs:
+            return None
+        value = inputs[keys[0]]
+        if port(capability['takes'][keys[0]], defs)['kind'] == 'artifact':
+            # The CC host verifies this content pin when staging the candidate into the invocation.
+            return value['sha256']
+        if isinstance(value, str):
+            path = unquote(urlsplit(value).path) if value.startswith('file:') else value
+            if path in files:
+                return files[path]
+        # For structured candidates bind both their values and any local files they reference.
+        return _sha(dict(value=value, files=_file_digests({'candidate': value})))
 
     def _start_records(self, task, node, entry, refs, context, verifier_inputs):
         """An evidence output with a capsule verifier, a review or both: the host checks the records exist,
@@ -1269,16 +2289,19 @@ class NodeChecks:
                            or (verifier_inputs or {}).get('policy') != provenance['policy']):
             provenance = None
         files = _file_digests(verifier_inputs or {})
+        candidate = self._candidate_digest(entry, verifier, verifier_inputs or {}, files) if verifier else None
+        siblings = _sibling_checks(self.store, task['task_id'], node, entry, verifier_inputs or {})
         full = _sha(json.dumps(records, sort_keys=True, default=str).encode())
         key = _sha(dict(format=FORMAT, task=task['task_id'], node=node['node_id'], entry=entry, records=full,
-                        subject=_sha(subject), file_digests=files,
+                        subject=_sha(subject), candidate_sha256=candidate, file_digests=files, sibling_checks=siblings,
                         verifier=verifier, inputs=verifier_inputs or {}, reviewer=reviewer,
                         generation=context['generation'], binding=context['binding'],
                         **({'runtime_check_revision': provenance} if provenance else {})))
         request = dict(format=FORMAT, key=key, task_id=task['task_id'], node_id=node['node_id'], output=entry['name'],
                        entry=entry, kind='evidence', refs=refs, head=None, working=False, diff_sha256=_sha(subject),
                        diff_bytes=len(subject), verifier=verifier, verifier_inputs=verifier_inputs or {}, reviewer=reviewer,
-                       inputs_sha256=_sha(verifier_inputs or {}), subject_inputs=subjects, records_sha256=full, file_digests=files,
+                       inputs_sha256=_sha(verifier_inputs or {}), subject_inputs=subjects, candidate_sha256=candidate,
+                       records_sha256=full, file_digests=files, sibling_checks=siblings,
                        generation=context['generation'], binding=context['binding'])
         if provenance:
             request['runtime_check_revision'] = provenance
@@ -1288,29 +2311,41 @@ class NodeChecks:
         """Number a new check request of one output, atomically; only the latest request decides closure."""
         host = getattr(self.store, '_store', self.store)
         with host._transaction():
+            if 'candidates' in request:
+                from .final_binding import require_for_node
+                current = self._node(task_id, node_id)
+                context = require_for_node(host, host.get_task(task_id), current, purpose='reserve check')
+                if generation_of(current, context) != request['generation']:
+                    raise CheckError('The node attempt changed before its check could be reserved')
             last = host._db.execute(
                 """SELECT "values" FROM observations WHERE task_id=? AND kind=?
                    AND json_extract("values", '$.node_id')=? AND json_extract("values", '$.output')=?
                    ORDER BY rowid DESC LIMIT 1""", (task_id, REQUEST_KIND, node_id, output)).fetchone()
             latest = json.loads(last[0]) if last else None
             digest = _packet_digest(request)
+            seq = latest['seq'] + 1 if latest else 1
+            verifier = request.get('entry', {}).get('verifier')
             if 'request_seq' in request:
+                history = requests_for(host, task_id, {'node_id': node_id}, output, verifier)
+                latest = history[-1] if history else None
                 if latest is None or request['request_seq'] != latest['seq']:
                     return None  # an intervening request superseded this retry
                 if latest.get('packet_sha256') != digest:
                     raise ExecutionError('Cannot retry a packet that differs from its host reservation')
-            seq = latest['seq'] + 1 if latest else 1
             host._insert('observations', dict(
                 obs_id=f'node-check-request:{node_id}:{output}:{seq}', task_id=task_id, source_artifacts=[],
-                kind=REQUEST_KIND, values=dict(node_id=node_id, output=output, seq=seq, key=request.get('key'),
+                kind=REQUEST_KIND, values=dict(node_id=node_id, output=output, seq=seq, entry_verifier=verifier, key=request.get('key'),
                                                generation=request.get('generation'), binding=request.get('binding'),
-                                               packet_sha256=digest),
+                                               packet_sha256=digest, **({'candidates': request['candidates']} if 'candidates' in request else {})),
                 error={}, host_run=dict(by='node_check'), confidence=None,
                 limitations='A node check request; its result decides only while it is the latest request.',
                 created=time.time()))
         return seq
 
     def _launch(self, request, subject, background):
+        verifier = request.get('verifier')
+        if verifier:
+            _require_active_release(verifier['release'], verifier['capability'])
         runner = _scoped_runner(request)
         approved = runner.approved(self.store.home, request) if runner else None
         if runner and 'request_seq' not in request:
@@ -1319,7 +2354,8 @@ class NodeChecks:
         task_id, node_id, entry, key = request['task_id'], request['node_id'], request['entry'], request['key']
         work = self._root() / key[:32]
         work.mkdir(parents=True, exist_ok=True)
-        cached = self._reusable(task_id, node_id, entry['name'], key)
+        fresh = verifier and 'fresh_verdict' in self._capability_spec(verifier)[0]['guarantees']
+        cached = None if fresh else self._reusable(task_id, node_id, entry['name'], key)
         if cached and (runner is None or approved and approved == request['policy_sha256']):
             self._same_work(request)
             if runner:
@@ -1361,7 +2397,7 @@ class NodeChecks:
         log = (work / 'worker.log').open('ab')
         _spawn([sys.executable, '-m', 'jiuwenswarm.factory.node_check', 'work', str(work)],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                         env=dict(os.environ, FACTORY_HOME=str(self.store.home), PYTHONPATH=os.pathsep.join(
+                         env=dict(os.environ, FACTORY_HOME=str(self.store.home), FACTORY_TASK_ID=task_id, PYTHONPATH=os.pathsep.join(
                              filter(None, [str(Path(__file__).resolve().parents[2]), os.environ.get('PYTHONPATH')]))))
         return dict(check_id=key[:32], node_id=node_id, output=entry['name'], state='running')
 
@@ -1369,14 +2405,13 @@ class NodeChecks:
         """A finished verdict of exactly this work (key: subject, settings, verifier release, reviewer, final,
         dispatch binding and reopen generation), or None. A check that could not run is never reused."""
         same = [c for c in checks_for(self.store, task_id, node_id, output)
-                if c.get('key') == key and c.get('state') == 'finished' and c.get('outcome') != 'error'
+                if c.get('format') == FORMAT and c.get('key') == key and c.get('state') == 'finished' and c.get('outcome') != 'error'
                 and not str(c.get('reason', '')).startswith('check could not run')]
         return same[-1] if same else None
 
     def _record(self, task_id, node_id, values, artifacts):
         seq = len(checks_for(self.store, task_id, node_id)) + 1
-        limits = ('Host-run checks of one node output: a capsule verifier and an independent reviewer with a separate '
-                  'context for changes, host record checks for builds and lab requests. None runs the real model or measures speed.')
+        limits = 'Host-recorded candidate measurement, CC sign-off or node verdict for the named node attempt.'
         row = self.store.append_observation(task_id, dict(
             obs_id=f'node-check:{node_id}:{values["output"]}:{seq}:{values["key"][:8]}', kind=KIND, values=values,
             source_artifacts=artifacts, limitations=limits))
@@ -1392,7 +2427,7 @@ class NodeChecks:
                       state='finished', passed=False, outcome='fail', head=request['head'], diff_sha256=request['diff_sha256'],
                       diff_bytes=request['diff_bytes'], verifier=None, review=None, seconds={}, started=time.time())
         for field in ('request_seq', 'generation', 'binding', 'inputs_sha256', 'subject_inputs', 'records_sha256',
-                      'file_digests', 'policy_sha256'):
+                      'file_digests', 'policy_sha256', 'candidate_sha256', 'sibling_checks'):
             if field in request:
                 values[field] = request[field]
         if request['kind'] == 'diff':
@@ -1407,6 +2442,8 @@ class NodeChecks:
             if (reservation['kind'] != REQUEST_KIND or not reservation['host_run']
                     or reservation['values'].get('packet_sha256') != _packet_digest(request)):
                 raise ExecutionError('The prepared packet differs from the host check request; submit a new check')
+            if request['format'] != FORMAT:
+                raise ExecutionError('The verifier packet predates current dispatch and dependency checks; submit a new check')
             if _sha(diff) != request['diff_sha256']:
                 raise CheckError('the diff changed after the check was requested')
             if request['kind'] == 'diff':
@@ -1416,6 +2453,8 @@ class NodeChecks:
                 values['refs'] = request['refs']
             if request['verifier']:
                 t = time.time()
+                if 'fresh_verdict' in self._capability_spec(request['verifier'])[0]['guarantees']:
+                    values['fresh_verdict'] = True
                 values['verifier'] = self._verify(request, work)
                 if values['verifier'].get('sealed_artifact'):
                     artifacts.append(values['verifier']['sealed_artifact'])
@@ -1458,6 +2497,7 @@ class NodeChecks:
         refs = values.get('refs') if isinstance(values.get('refs'), dict) else {}
         return dict(
             outcome=values.get('outcome', 'fail'), reason=values.get('reason'), output=values.get('output'),
+            entry_verifier=values.get('entry', {}).get('verifier'),
             failed_checks=[dict(name=c.get('name'), stage=c.get('stage'), detail=c.get('detail'))
                            for c in verifier.get('checks') or [] if c.get('status') != 'pass'],
             evidence_ids=list(refs.get('evidence_ids') or []),
@@ -1483,6 +2523,9 @@ class NodeChecks:
     def _same_work(self, request):
         """The checkout still holds exactly the work the check was asked about."""
         _require_files(request['file_digests'])
+        if request.get('sibling_checks'):
+            _require_siblings(self.store, request['task_id'], self._node(request['task_id'], request['node_id']),
+                              request['sibling_checks'])
         if request['kind'] == 'evidence':
             return
         if _git(request['checkout'], 'rev-parse', 'HEAD') != request['head']:
@@ -1490,10 +2533,32 @@ class NodeChecks:
         if request['working'] and _sha(working_diff(request['checkout'])) != request['diff_sha256']:
             raise CheckError('the checkout changed after the check was requested')
 
+    def _recheck(self, task_id, check):
+        """Replay the exact reserved verifier packet with an independent CCv2 invocation key."""
+        import uuid
+        work = self._root() / check['key'][:32]
+        request = json.loads((work / 'request.json').read_bytes())
+        reservation = self.store._get('observations', task_id,
+            f'node-check-request:{check["node_id"]}:{check["output"]}:{check["request_seq"]}')
+        if (request['task_id'] != task_id or request['request_seq'] != check['request_seq']
+                or not reservation['host_run'] or reservation['values']['packet_sha256'] != _packet_digest(request)):
+            raise ExecutionError('Closure verifier packet differs from the host reservation')
+        if _sha((work / 'patch.diff').read_bytes()) != request['diff_sha256']:
+            raise ExecutionError('Closure verifier subject differs from the host reservation')
+        # A fresh call must not replay CCv2's earlier receipt, even for a second attempt at closure.
+        result = self._verify(dict(request, closure_call=uuid.uuid4().hex), work)
+        if result['passed'] and check['entry'].get('seal'):
+            if result.get('sealed_artifact') != check['verifier'].get('sealed_artifact'):
+                return 'the fresh verifier returned a different sealed artifact'
+        if not result['passed']:
+            return f'fresh verifier check {check["obs_id"]}: {result["reason"]}'
+        return None
+
     def _verify(self, request, work):
         self._same_work(request)
         verifier = request['verifier']
         cc = verifier['cc']
+        _require_active_release(verifier['release'], verifier['capability'])
         if request.get('binding') is not None:
             from .final_binding import binding_record, require_binding_current, require_final
             task_id, node_id = request['task_id'], request['node_id']
@@ -1501,7 +2566,13 @@ class NodeChecks:
             if binding is None:
                 raise ExecutionError(f'No recorded dispatch binding {request["binding"]} for node {node_id}')
             final = require_final(self.store, task_id, node_id, purpose='verifier execution')
-            entry = self._entry(self.store.get_task(task_id), self._node(task_id, node_id), request['output'], final)
+            if self._node(task_id, node_id).get('check') != final['check']:
+                raise ExecutionError('The graph check differs from the admitted final contract')
+            matches = [e for e in tool_entries(final['check']) if e['name'] == request['output']
+                       and e.get('verifier') == request['entry']['verifier']]
+            if len(matches) != 1:
+                raise ExecutionError('The prepared verifier is not a unique entry in the admitted final')
+            entry, = matches
             cc, capability = _split(entry['verifier'])
             _require_verifier_pin(cc, binding['releases'], verifier['release'])
             verifier = dict(cc=cc, capability=capability, release=binding['releases'][cc]['release'])
@@ -1542,6 +2613,10 @@ class NodeChecks:
         result.update(passed=passed, stage_reached=reached, reason=reason)
         if (passed or request.get('runtime_check_revision')) and request['entry'].get('seal'):
             port = request['entry']['seal']
+            if port is True:
+                from jiuwenswarm.ccv2.ccv2 import Host
+                declaration, _ = Host(self.store.home / 'ccstore').release(verifier['release'])
+                port = checker_seal_port(declaration, verifier['capability'])
             payload = outputs.get(port)
             if not isinstance(payload, dict) and passed:
                 result.update(passed=False, reason=f'Verifier did not return a JSON object at {port}')
@@ -1572,17 +2647,48 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
-        if 'checkout' in takes:
-            inputs['checkout'] = request['checkout']
-        # Uncommitted work is already in the checkout: the verifier reads it there. A patch
-        # file is checked against the checkout it applies to.
-        if 'diff_path' in takes and not request['working']:
-            inputs['diff_path'] = str(Path(work) / 'patch.diff')
+        if 'diff_path' in takes:
+            # Capped workers have a separate job directory. The verified store blob is the same
+            # captured patch for both ordinary and capped dispatch.
+            patch_id = f'node-check-{request["key"][:24]}-diff'
+            patch = self.store.read_artifact(request['task_id'], patch_id)
+            if patch['sha256'] != request['diff_sha256']:
+                raise ExecutionError(f'Captured patch {patch_id} differs from its reserved digest')
+            inputs['diff_path'] = str(self.store.home / patch['location'])
         key_prefix = 'node-check-capped-' if approved_inputs is not None else 'node-check-'
         call_key = f'{key_prefix}{request["key"]}-{request["request_seq"]}'
-        return host.call(verifier['release'], verifier['capability'], inputs, key=call_key,
-                         grants=sorted(set(VERIFIER_GRANTS) & set(capability['changes'])),
-                         timeout=float(os.environ.get('FACTORY_VERIFY_TIMEOUT', 900)))
+        if 'closure_call' in request:
+            call_key += '-closure-' + request['closure_call']
+        # Run the CCv2 host with request-scoped environment, including synchronous and capped calls.
+        # Mutating os.environ here would race other tasks in the same host process.
+        env = dict(os.environ, FACTORY_HOME=str(self.store.home), FACTORY_TASK_ID=request['task_id'])
+        env.pop('CC_SESSION', None)
+        with ExitStack() as stack:
+            if 'checkout' in takes:
+                inputs['checkout'] = request['checkout']
+                if (request['working'] and 'diff_path' in takes
+                        and (verifier['cc'], verifier['capability']) != ('factory.source_workbench', 'verify_change')):
+                    # Patch consumers apply to a preimage. The workbench attests the original path itself
+                    # and reads its preimage from HEAD using a private index.
+                    base = Path(work) / (call_key + '-base')
+                    base.mkdir()
+                    stack.callback(shutil.rmtree, base)
+                    _git(request['checkout'], 'clone', '--quiet', '--shared', '--no-checkout', '--template=',
+                         '--', request['checkout'], base)
+                    _git(base, '-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--detach', request['head'])
+                    inputs['checkout'] = str(base)
+            packet = stack.enter_context(tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=work))
+            json.dump(inputs, packet)
+            packet.flush()
+            command = [sys.executable, '-m', 'jiuwenswarm.ccv2.ccv2', 'call', verifier['release'],
+                       verifier['capability'], '--store', str(host.store), '--inputs', packet.name,
+                       '--trusted-local', '--key', call_key, '--timeout', os.environ.get('FACTORY_VERIFY_TIMEOUT', '900')]
+            for grant in sorted(set(VERIFIER_GRANTS) & set(capability['changes'])):
+                command.extend(['--grant', grant])
+            done = subprocess.run(command, capture_output=True, text=True, env=env)
+        if done.returncode not in (0, 1):
+            raise ExecutionError(f'CCv2 verifier dispatch failed ({done.returncode}): {done.stdout} {done.stderr}')
+        return json.loads(done.stdout)
 
     def _advisory_review(self, request, diff, verifier):
         """The review of an advisory output: run and recorded like any review, marked advisory, and never raised."""
@@ -1685,7 +2791,6 @@ class NodeChecks:
                       key=_sha(dict(node=node_id, entry=entry, refs=refs)), state='finished', passed=False, outcome='fail',
                       refs=refs, found={}, seconds={}, started=time.time(), generation=context['generation'],
                       binding=context['binding'], decided_by='host')
-        values['request_seq'] = self._request(task_id, node_id, entry['name'], values)
         try:
             check = {'source_bundle': self._source_bundles, 'image': self._image,
                      'lab_request': self._lab_request, 'evidence': self._linked_evidence,
@@ -1703,6 +2808,12 @@ class NodeChecks:
             values.update(passed=True, outcome='pass', reason='passed')
         except (CheckError, ValueError, OSError, NotFound) as exc:
             values['reason'] = str(exc)
+        if 'ccs' in (node.get('check') or {}):
+            latest, _ = decisive(self.store, task_id, node, entry['name'], None)
+            if latest and all(values[k] == latest.get(k) for k in
+                              ('entry', 'generation', 'binding', 'refs', 'passed', 'reason', 'found')):
+                return latest  # Same freshly measured host receipt; preserve sibling identity.
+        values['request_seq'] = self._request(task_id, node_id, entry['name'], values)
         artifacts = [a for a in values['found'].get('artifacts', [])] if isinstance(values['found'], dict) else []
         return self._close(task_id, node_id, values, artifacts)
 
@@ -1954,21 +3065,49 @@ class NodeChecks:
         if node is None:
             raise CheckError(f'No node {node_id}')
         spec = effective_spec(task, node)
+        if spec and 'ccs' in spec:
+            parts, verdict, running = _decision_state(self.store, task_id, node)
+            return dict(node_id=node_id, state=node['state'], running=running,
+                        signoffs={cc: _actor_result(row) for cc, row in parts.items()},
+                        node_verdict=_actor_result(verdict) if verdict else None,
+                        done_blocked_by=pending(self.store, task, node))
+        context, _ = _context(self.store, task, node, strict=node['state'] != 'done')
+        generation = generation_of(node, context)
         running = [json.loads((p / 'request.json').read_text()) for p in self._root().glob('*')
                    if (p / 'running').exists() and (p / 'request.json').exists()]
         running = [r for r in running if r['task_id'] == task_id and r['node_id'] == node_id]
         outputs = {}
-        for entry in outputs_of(spec) if spec else []:
-            checks = checks_for(self.store, task_id, node_id, entry['name'])
-            outputs[entry['name']] = dict(kind=entry['kind'], required=entry.get('required', True),
-                                          **({'review': entry['review']} if entry.get('review') else {}),
-                                          latest=self._result(checks[-1]) if checks else None, count=len(checks),
-                                          running=[r['key'][:32] for r in running if r.get('output') == entry['name']])
+        selectors = {(e['name'], e.get('verifier')): key for key, e in selectable_entries(spec).items()}
+        for name, entries in grouped_entries(spec).items():
+            history = checks_for(self.store, task_id, node_id, name)
+            statuses, results = [], []
+            for entry in entries:
+                verifier = entry.get('verifier')
+                checks = [c for c in history if c.get('entry', {}).get('verifier') == verifier]
+                latest, _ = decisive(self.store, task_id, node, name, verifier)
+                if latest and (context is None or latest.get('entry') != entry or
+                               ('generation' in latest and latest['generation'] != generation)):
+                    latest = None
+                if latest:
+                    results.append(latest)
+                statuses.append(dict(kind=entry['kind'], required=entry.get('required', True), verifier=verifier,
+                                     selector=selectors[name, verifier],
+                                     **({'review': entry['review']} if entry.get('review') else {}),
+                                     latest=self._result(latest) if latest else None, count=len(checks),
+                                     running=[r['key'][:32] for r in running if r['output'] == name
+                                              and r['entry'].get('verifier') == verifier]))
+            if len(entries) == 1:
+                outputs[name] = statuses[0]
+            else:
+                complete = len(results) == len(entries)
+                outputs[name] = dict(kind=entries[0]['kind'], required=entries[0].get('required', True), entries=statuses,
+                                     passed=complete and all(c['passed'] for c in results) and not different_candidates(results),
+                                     stage_reached=reached_stage(results) if complete else None)
         return dict(node_id=node_id, state=node['state'], outputs=outputs, done_blocked_by=pending(self.store, task, node))
 
     @staticmethod
     def _result(row, cached=False):
-        keep = ('obs_id', 'node_id', 'output', 'kind', 'state', 'passed', 'reason', 'verifier', 'review', 'found',
+        keep = ('obs_id', 'node_id', 'output', 'entry', 'kind', 'state', 'passed', 'reason', 'verifier', 'review', 'found',
                 'runtime_check_revision', 'outcome', 'failure', 'request_seq', 'generation', 'binding', 'inputs_sha256',
                 'seconds', 'diff_sha256')
         return {k: row[k] for k in keep if k in row} | ({'cached': True} if cached else {}) | {'check_id': row.get('key', '')[:32]}
@@ -1983,6 +3122,13 @@ def runtime_evidence_source(task):
     return 'lab_report' if chosen == 'lab_report' else 'capped_run'
 
 
+def _actor_result(row):
+    """Share decisions and repair findings without disclosing checker rules or private packets."""
+    keys = ('node_id', 'output', 'obs_id', 'state', 'outcome', 'passed', 'reason', 'cc', 'release',
+            'request_seq', 'generation', 'findings', 'issues', 'cached')
+    return {key: row[key] for key in keys if key in row}
+
+
 def dispatch(store, task_id, operation, inputs):
     from .api import fields
     from .store import ScopeDenied
@@ -1992,15 +3138,20 @@ def dispatch(store, task_id, operation, inputs):
         host = store._store
     checks = NodeChecks(host)
     if operation == 'start':
-        fields(inputs, {'node_id', 'output', 'checkout', 'diff_path', 'verifier_inputs', 'refs'}, {'node_id'})
+        fields(inputs, {'node_id', 'output', 'checkout', 'diff_path', 'verifier_inputs', 'refs', 'candidates', 'step_claim'}, {'node_id'})
         from .taskgraph import dispatch_precondition
         dispatch_precondition(host, task_id, inputs['node_id'])
         if host is not store:  # an agent: what it asks to check must be in its workspace
             roots = [Path(v).expanduser().resolve() for v in (os.environ.get('FACTORY_WORKSPACE'),) if v]
-            for path in filter(None, [inputs.get('checkout'), inputs.get('diff_path')]):
+            candidates = inputs.get('candidates') or {}
+            if not isinstance(candidates, dict) or not all(isinstance(item, dict) for item in candidates.values()):
+                raise CheckError('Supply candidates keyed by the contracted output names')
+            for path in filter(None, (item.get(k) for item in [inputs, *candidates.values()]
+                                      for k in ('checkout', 'diff_path'))):
                 if not roots or not any(Path(path).expanduser().resolve().is_relative_to(r) for r in roots):
                     raise ScopeDenied('A checkout or diff to check must be inside the agent workspace')
-        return checks.start(task_id, **inputs)
+        result = checks.start(task_id, **inputs)
+        return _actor_result(result) if 'subjects' in result else result
     if operation == 'status':
         fields(inputs, {'node_id'}, {'node_id'})
         return checks.status(task_id, inputs['node_id'])
@@ -2014,9 +3165,16 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     work = sub.add_parser('work')
     work.add_argument('directory')
+    decision = sub.add_parser('decision')
+    decision.add_argument('directory')
     args = parser.parse_args(argv)
     from .controller import factory_home
-    row = NodeChecks(Store(factory_home())).work(args.directory)
+    with Store(factory_home()) as store:
+        checks = NodeChecks(store)
+        if args.command == 'decision':
+            row = checks._decide(json.loads((Path(args.directory) / 'request.json').read_bytes()))
+        else:
+            row = checks.work(args.directory)
     print(json.dumps(NodeChecks._result(row)))
 
 

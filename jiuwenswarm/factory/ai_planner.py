@@ -55,6 +55,8 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
 4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units are active (never pick an option absent from selection.merge_options); omit when 0 or 1. Declare a single combine step (id="combine", kind="merge") depending on the integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
 5. priority (optional): [[part_or_unit_a, part_or_unit_b], ...] to order one integration before another.
 6. steps: concise ordered list of AT MOST 16 TaskGraph steps total (keeping total node turns within the task's max_turns budget and TLC state exploration fast). Each step has {"id", "kind", "objective", "depends_on"} plus optional {"parts", "needs", "feature", "limits", "criteria", "outputs", "workspace"} (and optional explicit "capsules" only when overriding specific helper CCs):
+   - Write each objective as one sentence of up to 300 characters. Put detailed acceptance conditions in criteria.
+   - Use parts to connect each resolved part in selection.cc_resolution.resolved to its execution step, including task-objective when it appears there.
    - kind must be one of inspect, investigate, integrate, merge, build, measure, decide, tune, accept, report, deliver.
    - Typical structure (6-13 steps): inspect_engine -> consolidated preflight_portability (when risks exist) -> one integrate_<part> step per changed part (plus tool build step if a converter tool CC is resolved) -> combine (kind="merge") when >=2 diff units -> single packaging build_candidate (do NOT add separate build_reference or build_instruments steps; factory.lab_manager owns stock reference arms and lab runtime execution) -> at most 1-2 post-build measure/accept steps (or direct handoff when lab runs all measurements) -> terminal leaf deliver (kind="deliver", exactly one).
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
@@ -137,14 +139,16 @@ def evaluate(ir, task_input, selection, catalog, tla_dir):
     return ('tla' if verification['problems'] else 'passed'), verification['problems'], warnings, verification, compiled
 
 
-def graph_preview(task_id, target_path, plan=None):
-    """The factory.taskgraph/1 the factory seeds at init, through the same gate init uses."""
-    from .planner import plan_for_task
+def graph_preview(task_id, target_path, plan, node_contracts):
+    """Preview the checked planning document using the factory's normal graph seed representation."""
+    from .planner import PlanError, check_plan, graph_nodes
     from .taskgraph import _node, _view
     task_stub = dict(task_id=task_id, contract_id=str(target_path))
-    planner, nodes = plan_for_task(task_stub, plan)
+    if found := check_plan(plan, node_contracts):
+        raise PlanError('The plan does not fit the node contracts: ' + '; '.join(found[:8]))
+    nodes = graph_nodes(task_stub, plan, node_contracts)
     seeded = {n['node_id']: _node(n, 0) for n in nodes}
-    return dict(_view(task_id, 0, seeded, []), planner=planner)
+    return dict(_view(task_id, 0, seeded, []), planner=plan.get('planner', 'unnamed planner'))
 
 
 async def codex_invoke(prompt, system):
@@ -996,24 +1000,18 @@ def _source_commit_info(engine: dict) -> tuple[str, bool]:
 
 def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None):
     """Build the scheduler's task envelope, including the parallelism and resources assumed by TLC."""
-    first_cap = next(
-        ((n.get('work') or {}).get('capability', '')
-         for n in compiled['node_contracts']['nodes']
-         if (n.get('work') or {}).get('capability')),
-        '',
-    )
-    if first_cap:
-        comp_cc = first_cap.rsplit('.', 1)[0] if '.' in first_cap else first_cap
-    else:
-        comp_cc = next(
-            (
-                c
-                for n in compiled['node_contracts']['nodes']
-                for c in ((n.get('work') or {}).get('eligible_ccs') or (n.get('work') or {}).get('helpful_ccs') or [])
-                if c
-            ),
-            'factory.source_workbench',
-        )
+    nodes = compiled['node_contracts']['nodes']
+    comp_cc = next((entry['cc'] for node in nodes for entry in node.get('ccs', [])), None)
+    if comp_cc is None:
+        first_cap = next(((n.get('work') or {}).get('capability') for n in nodes
+                          if (n.get('work') or {}).get('capability')), None)
+        if first_cap:
+            comp_cc = first_cap.rpartition('.')[0] or first_cap
+        else:
+            comp_cc = next(
+                (cc for n in nodes for cc in (n.get('work') or {}).get('eligible_ccs', [])),
+                'factory.source_workbench',
+            )
     engine = req.engine_info(task_input)
     target = req.target_info(task_input)
     ec = req.constraints_info(task_input)
@@ -1089,7 +1087,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
     _write(contract_path, contract)
     _write(plan_path, compiled['plan'])
     try:
-        graph = graph_preview(run.directory.name, contract_path.resolve(), compiled['plan'])
+        graph = graph_preview(run.directory.name, contract_path.resolve(), compiled['plan'], compiled['node_contracts'])
     except ValueError:
         contract_path.unlink(missing_ok=True)
         plan_path.unlink(missing_ok=True)

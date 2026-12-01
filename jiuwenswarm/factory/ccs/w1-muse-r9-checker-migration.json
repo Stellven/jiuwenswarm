@@ -1,0 +1,27 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "kv_reuse_lab/cc.yaml",
+      "from_version": "2.0.1",
+      "from_release": "3271f25062393e50bd8e990d5b20f950b194d9b3affa8d80489f46673f7d4c96",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "2.0.2",
+      "to_release": "ef64f0053954a5c9e89ec02eddcd85ec8d3a85cb62e98a13fdb98ac84d21ce87",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ee5442efee18c2853cdfd02b116f6f11fffff738",
+          "version": "2.0.1",
+          "release": "194b28033a10470989040ef0e0d10aa4c4d36813b2af652114a825ecc4cb23e6"
+        }
+      ],
+      "reason": "Bind staged R9 plan and runtime receipts to checker-only entry points and reuse the existing host adjudicator."
+    }
+  ]
+}

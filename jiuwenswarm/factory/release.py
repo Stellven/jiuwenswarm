@@ -161,6 +161,13 @@ def _oci_blob(layout, digest):
     return Path(layout) / 'blobs' / 'sha256' / digest.split(':', 1)[1]
 
 
+def pack_identity(pack):
+    """The pack identity independent of where the lab materializes the files."""
+    return dict(sha256=hashlib.sha256(canonical(pack['members']).encode()).hexdigest(),
+                members=len(pack['members']), bytes=pack['bytes'], first=pack['first'],
+                manifest_sha256=(pack.get('manifest') or {}).get('sha256'))
+
+
 def engine_section(oci_layout=None, platform=None, requires=None, executable=None, entrypoint=None,
                    repository=None, manifest_digest=None, config_digest=None, index_digest=None):
     """An engine image by digest. From an OCI image layout directory (``docker buildx build
@@ -397,12 +404,22 @@ def oci_view(store, engine, name):
 def load_oci(view, tag=None):
     """Stream an OCI layout to ``docker load`` (no tar file on disk); returns docker's output."""
     import subprocess
-    process = subprocess.Popen(['docker', 'load'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    with tarfile.open(fileobj=process.stdin, mode='w|') as archive:
-        for path in sorted(Path(view).rglob('*')):
-            archive.add(str(path), path.relative_to(view).as_posix(), recursive=False)
-    process.stdin.close()
-    out, err = process.communicate(timeout=3600)
+    with subprocess.Popen(['docker', 'load'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            with process.stdin, tarfile.open(fileobj=process.stdin, mode='w|') as archive:
+                for path in sorted(Path(view).rglob('*')):
+                    archive.add(str(path), path.relative_to(view).as_posix(), recursive=False)
+        except BrokenPipeError:
+            # Docker can reject the stream before EOF. Read its diagnostic below.
+            pass
+        process.stdin = None  # the tar stream is closed; communicate must only drain output
+        try:
+            out, err = process.communicate(timeout=3600)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
     if process.returncode:
         raise ValueError('docker load failed: ' + err.decode(errors='replace')[-400:])
     text = out.decode(errors='replace')
@@ -527,12 +544,10 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
             shards = [(m['name'], m['size'], m['sha256']) for m in pack['members'] if m.get('role', 'shard') == 'shard']
             if rows != shards:
                 problems.append('pack/manifest: the pack manifest lists other files than the release')
-        pack_id = hashlib.sha256(canonical(pack['members']).encode()).hexdigest()
-        receipt['pack'] = dict(sha256=pack_id, members=len(pack['members']), bytes=pack['bytes'], first=pack['first'],
-                               manifest_sha256=(pack.get('manifest') or {}).get('sha256'))
+        receipt['pack'] = pack_identity(pack)
         if not problems:
             try:
-                view = store.view('pack-' + pack_id[:32], pack['members'], verify=verify)
+                view = store.view('pack-' + receipt['pack']['sha256'][:32], pack['members'], verify=verify)
                 receipt['pack']['view'] = str(view)
             except BlobError as exc:
                 problems.append(f'pack: {exc}')

@@ -1,7 +1,7 @@
 {
   "task_id": "muse-2bit-demo-r11",
   "contract_id": "muse-2bit-demo-r11",
-  "objective": "Determine whether a disjoint routing profile can seed AQBC’s existing GPU expert cache at startup and reduce latency with unchanged greedy output, prompt reuse, placement and caps.",
+  "objective": "Determine whether a disjoint routing profile can seed AQBC\u2019s existing GPU expert cache at startup and reduce latency with unchanged greedy output, prompt reuse, placement and caps.",
   "target": "spark-gb10",
   "allowed_effects": [
     "process.exec",
@@ -22,9 +22,12 @@
   },
   "constraints": {
     "contract_immutable": true,
-    "extension_modules": ["jiuwenswarm.factory.demo.muse_r11_gate", "jiuwenswarm.factory.demo.muse_r11_cache"],
-    "contract_revision": "muse-2bit-demo-r11",
-    "contract_sha256": "6204dcd0243948da3765d453a16b18b0fa9eac30f9cb8b896f6b44dc60092b17",
+    "extension_modules": [
+      "jiuwenswarm.factory.demo.muse_r11_gate",
+      "jiuwenswarm.factory.demo.muse_r11_cache"
+    ],
+    "contract_revision": "muse-2bit-demo-r11-nodes2",
+    "contract_sha256": "49a35814c8518547d7f2918c8f5298e1d0f8f6f417eabc8f13838b43ef6f5051",
     "model_runs": false,
     "approved_capped_recipes": {},
     "local_commits": true,

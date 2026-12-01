@@ -23,7 +23,11 @@ from jiuwenswarm.factory.taskgraph import plan_get, plan_patch, seed_plan
 
 from test_lab_build import RECIPES, git
 from test_lab_manager import good_report, lab_task
-from test_node_check import CC_YAML, PASS, Reviewer
+from test_node_check import CC_YAML
+
+from test_node_kit_fixtures import classify_capsule, contract_capsules, RoleReviewer, judge_candidate
+
+pytestmark = pytest.mark.usefixtures('contract_capsules')
 
 REPO = Path(__file__).resolve().parents[2]
 STAR = REPO / 'jiuwenswarm/factory/contracts/star-deepseek-v2.json'
@@ -40,21 +44,21 @@ print(json.dumps(dict(outcome="ok", outputs=dict(done=ok, checks=checks))))
 
 
 def tiny_nodes():
-    return dict(format='factory.node-contracts/1', nodes=[
+    return dict(format='factory.node-contracts/2', nodes=[
         dict(node_id='integrate', kind='integrate', objective='Add the thing to the checkout, off by default.',
              requirement_ids=['C3', 'gate_unset_parity'], inputs=[{'name': 'source', 'from': 'task:source'}],
              outputs=[dict(name='change', kind='diff', criteria=['Off by default.'])],
              work=dict(helpful_ccs=['test.build_thing']),
-             verifiers=[dict(output='change', verifier='test.build_thing.verify', stage='native CC execution', review=True)],
+             ccs=[dict(cc='test.build_thing', outputs=['change'], checker={'tools': [dict(tool='test.build_thing.verify', stage='native CC execution', outputs=['change'])]})], verifier=dict(review=True),
              hands_to='build'),
         dict(node_id='build', kind='build', objective='Bundle the change for the lab.', predecessors=['integrate'],
              inputs=[{'name': 'change', 'from': 'integrate.change'}],
              outputs=[dict(name='sources', kind='source_bundle')], node_limits=dict(build_attempts=1),
-             verifiers=[dict(output='sources')], hands_to='deliver'),
+             ccs=[dict(cc='test.build_thing', outputs=['sources'], checker={'tools': []})], verifier=dict(review=False), hands_to='deliver'),
         dict(node_id='deliver', kind='deliver', objective='Send the build and the lab task to the lab manager.',
              requirement_ids=['A', 'C3', 'gate_unset_parity', 'client_ttft_ms'], predecessors=['build'],
              inputs=[{'name': 'sources', 'from': 'build.sources'}],
-             outputs=[dict(name='lab_request', kind='lab_request')], verifiers=[dict(output='lab_request')],
+             outputs=[dict(name='lab_request', kind='lab_request')], ccs=[dict(cc='test.build_thing', outputs=['lab_request'], checker={'tools': []})], verifier=dict(review=False),
              hands_to='lab_manager')])
 
 
@@ -75,14 +79,14 @@ def test_the_spark_contract_carries_valid_node_contracts():
 
 
 @pytest.mark.parametrize('change,message', [
-    (lambda d: d['nodes'][0]['verifiers'].clear() or d['nodes'][0]['verifiers'].append({'output': 'other'}), 'no output other'),
+    (lambda d: d['nodes'][0]['ccs'][0].update(outputs=['other']), 'no output other'),
     (lambda d: d['nodes'][1].update(predecessors=[]), 'must be a predecessor'),
     (lambda d: d['nodes'][0].update(predecessors=['deliver']), 'cycle'),
     (lambda d: d['nodes'][2].update(kind='build'), 'exactly one leaf, the deliver node'),
     (lambda d: d['nodes'][2]['requirement_ids'].append('Z9'), 'no arm, check or metric Z9'),
-    (lambda d: d['nodes'][1]['verifiers'][0].update(review=True), 'checked by the host'),
-    (lambda d: d['nodes'][1]['verifiers'][0].update(verifier='test.build_thing.verify', stage='native CC execution'),
-     'capsule verifiers check diff and evidence outputs'),
+    (lambda d: d['nodes'][1]['verifier'].update(review='advisory'), 'boolean'),
+    (lambda d: d['nodes'][1]['ccs'][0].update(checker={'tools': [{'tool': 'test.build_thing.verify', 'outputs': ['sources']}]}),
+     'no candidate-bound input'),
     (lambda d: d['nodes'][1].update(hands_to='integrate'), 'must be a node that lists build'),
 ])
 def test_node_contract_problems(change, message):
@@ -98,14 +102,14 @@ def test_stand_in_planner_seeds_the_graph_and_the_scheduler_orders_it(store):
     graph = seed_plan(store, store.get_task('s'))
     assert graph['history'][0]['planner'] == 'factory.planner.contract_plan'
     nodes = {n['node_id']: n for n in graph['nodes']}
-    assert nodes['integrate_cache']['check']['outputs'][0]['verifier'] == 'engine.build_expert_weight_cache.verify'
+    assert nodes['integrate_cache']['check']['ccs'][0]['checker']['tools'][0]['tool'] == 'engine.build_expert_weight_cache.verify'
     assert nodes['deliver_to_lab']['kind'] == 'deliver' and nodes['build_candidate']['resources'] == {'class': 'build'}
     work = scheduler.next_work(store, 's')
     assert [n['node_id'] for n in work['runnable']] == ['inspect_engine']
     assert work['waiting']['combine'].startswith('waiting for integrate_')
     first = work['runnable'][0]
     assert first['helpful_ccs'] == ['factory.engine_inspector', 'factory.source_workbench'] and first['hands_to'] == 'integrate_recorder'
-    assert 'needs a passing node check' in first['done_blocked_by']
+    assert 'sign-off' in first['done_blocked_by']
 
 
 def reverse_planner(task, contract, node_contracts):
@@ -176,6 +180,7 @@ def pipeline(store, tmp_path, monkeypatch):
     (ccs / 'thing/cc.yaml').write_text(CC_YAML)
     (ccs / 'thing/run.py').write_text(VERIFY)
     (ccs / 'thing/METHOD.md').write_text('# Method\nKeep the feature off by default.\n')
+    classify_capsule(ccs / 'thing')
     root = tmp_path / 'engine'
     root.mkdir()
     git(tmp_path, 'init', '-q', str(root))
@@ -201,16 +206,16 @@ def mark_done(store, node_id, evidence):
 
 def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     store, ccs, root, base = pipeline
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
 
     # integrate: the capsule verifier and the independent reviewer check the diff.
     (root / 'main.c').write_text('#include <stdio.h>\nint main(void){printf("cache\\n");return 0;}\n')
-    with pytest.raises(ValueError, match='output change needs a passing node check'):
+    with pytest.raises(ValueError, match='needs a current passing sign-off'):
         mark_done(store, 'integrate', ['lt'])
-    change = checks.start('lt', 'integrate', checkout=root, background=False)
-    assert change['passed'] and change['review']['passed'], change
-    assert 'Off by default.' in checks.reviewer.prompts[0]
-    mark_done(store, 'integrate', [change['obs_id']])
+    ids, verdict = judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})
+    assert 'Off by default.' in checks.reviewer.packets[-1]['contract']['outputs'][0]['criteria']
+    change, = verdict['measurements']
+    mark_done(store, 'integrate', ids)
 
     # build: the scheduler resolves its input to the passing check; the source bundle is checked by the host.
     work = scheduler.next_work(store, 'lt')
@@ -218,11 +223,13 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     assert build['node_id'] == 'build' and build['inputs']['change']['value']['check'] == change['obs_id']
     assert build['limits_left'] == {'build_attempts': 1}
     shipped = LabManager(store, route='mailbox').source_bundle('lt', root, base, 'hello', include_base=True)
-    bad = checks.start('lt', 'build', refs={'artifact_ids': ['nope']})
+    build_task = store.get_task('lt')
+    bad = checks.host_check(build_task, build, {'name':'sources','kind':'source_bundle'}, {'artifact_ids':['nope']})
     assert not bad['passed'] and 'no artifact nope' in bad['reason']
-    sources = checks.start('lt', 'build', refs={'artifact_ids': [shipped['artifact_id']]})
+    ids, verdict = judge_candidate(checks, 'lt', 'build', {'sources': {'refs': {'artifact_ids': [shipped['artifact_id']]}}})
+    sources, = verdict['measurements']
     assert sources['passed'] and sources['found']['bundles'][0]['head_tree'] == shipped['subject']['identity']['head_tree']
-    mark_done(store, 'build', [sources['obs_id']])
+    mark_done(store, 'build', ids)
 
     # deliver: only the deliver node may compose; the lab request must cover the node's requirements.
     subjects = dict(stock=dict(kind='stock', identity=dict(name='stock llama.cpp')), cache=shipped['subject'])
@@ -237,11 +244,13 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     thin['subjects']['gate_unset_parity'] = thin['subjects']['stock']
     thin_pkg = dispatch(store, 'lt', 'lab_manager.compose', {'inputs': dict(lab_task=thin, node_id='deliver')})
     thin_req = dispatch(store, 'lt', 'lab_manager.send', {'inputs': dict(package_id=thin_pkg['package_id'], idem_key='thin')})['request_id']
-    thin_check = checks.start('lt', 'deliver', refs={'request_id': thin_req})
+    deliver = next(n for n in plan_get(store, 'lt')['nodes'] if n['node_id'] == 'deliver')
+    thin_check = checks.host_check(build_task, deliver, deliver['check']['outputs'][0], {'request_id':thin_req})
     assert not thin_check['passed'] and 'does not test gate_unset_parity' in thin_check['reason']
     composed = dispatch(store, 'lt', 'lab_manager.compose', {'inputs': dict(packet['inputs'], node_id='deliver')})
     request = dispatch(store, 'lt', 'lab_manager.send', {'inputs': dict(package_id=composed['package_id'], idem_key='go')})['request_id']
-    request_check = checks.start('lt', 'deliver', refs={'request_id': request})
+    ids, verdict = judge_candidate(checks, 'lt', 'deliver', {'lab_request': {'refs': {'request_id':request}}})
+    request_check, = verdict['measurements']
     assert request_check['passed'] and request_check['found']['tests'] == ['parity', 'ttft'], request_check
 
     # The lab side: a command lab agent answers; the factory records the checked report.
@@ -256,15 +265,15 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     serve(agent, adapter, once=True, log=lambda line: None)
     recorded = LabManager(store, route='mailbox').report('lt', request)
     assert recorded['valid'], recorded['problems']
-    graph = mark_done(store, 'deliver', [request_check['obs_id'], recorded['evidence_id']])
+    graph = mark_done(store, 'deliver', ids + [recorded['evidence_id']])
     assert all(n['state'] == 'done' for n in graph['nodes']) and scheduler.next_work(store, 'lt')['delivered']
 
 
 def test_node_limits_are_charged(pipeline):
     store, ccs, root, base = pipeline
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (root / 'main.c').write_text('int main(void){return 0;}\n')
-    mark_done(store, 'integrate', [checks.start('lt', 'integrate', checkout=root, background=False)['obs_id']])
+    mark_done(store, 'integrate', judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})[0])
     store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
     with pytest.raises(ValueError, match='used its build_attempts'):
         scheduler.charge(store, 'lt', 'build', 'build')
@@ -273,9 +282,9 @@ def test_node_limits_are_charged(pipeline):
 
 def test_operator_excused_host_fault_frees_the_node_limit(pipeline):
     store, ccs, root, base = pipeline
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (root / 'main.c').write_text('int main(void){return 0;}\n')
-    mark_done(store, 'integrate', [checks.start('lt', 'integrate', checkout=root, background=False)['obs_id']])
+    mark_done(store, 'integrate', judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})[0])
     attempt = store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
     with pytest.raises(ValueError, match='still'):
         scheduler.excuse(store, 'lt', attempt['attempt_id'], 'bus missing')
@@ -318,57 +327,50 @@ def test_check_inputs_scope_and_timing(pipeline, monkeypatch):
     store, ccs, root, base = pipeline
     (root / 'main.c').write_text('int main(void){return 0;} /* BAD */\n')
     (root.parent / 'innocent.diff').write_text('')
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
-    with pytest.raises(ValueError, match='set by the host'):
-        checks.start('lt', 'integrate', checkout=root, verifier_inputs={'diff_path': str(root.parent / 'innocent.diff')},
-                     background=False)
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
+    inputs = {'change': {'checkout': str(root), 'verifier_inputs': {'diff_path': str(root.parent / 'innocent.diff')}}}
+    bad = checks.start('lt', 'integrate', 'cc:test.build_thing', candidates=inputs,
+                       step_claim='applied patch', background=False)
+    assert not bad['passed'] and 'set by the host' in bad['reason']
 
-    # A pass does not count while a newer check of other work is still running.
     (root / 'main.c').write_text('int main(void){return 1;}\n')
-    first = checks.start('lt', 'integrate', checkout=root, background=False)
-    assert first['passed']
+    inputs = {'change': {'checkout': str(root)}}
+    ids, _ = judge_candidate(checks, 'lt', 'integrate', inputs)
     (root / 'main.c').write_text('int main(void){return 2;} /* BAD */\n')
     import jiuwenswarm.factory.node_check as node_check_module
-    monkeypatch.setattr(node_check_module, '_spawn', lambda *a, **k: None)  # the worker never finishes
-    assert checks.start('lt', 'integrate', checkout=root)['state'] == 'running'
-    with pytest.raises(ValueError, match='has not finished'):
-        mark_done(store, 'integrate', [first['obs_id']])
+    monkeypatch.setattr(node_check_module, '_spawn', lambda *a, **k: None)
+    assert checks.start('lt', 'integrate', 'cc:test.build_thing', candidates=inputs, step_claim='new patch')['state'] == 'running'
+    with pytest.raises(ValueError, match='sign-off'):
+        mark_done(store, 'integrate', ids)
 
 
 def test_the_checkout_must_still_hold_the_reviewed_work(pipeline):
     store, ccs, root, base = pipeline
     (root / 'main.c').write_text('int main(void){return 3;}\n')
 
-    class Changing(Reviewer):
-        def __call__(self, prompt):
+    class Changing(RoleReviewer):
+        def __call__(self, prompt, **session):
             (root / 'main.c').write_text('int main(void){return 4;} /* BAD */\n')
-            return super().__call__(prompt)
-    result = NodeChecks(store, reviewer=Changing(PASS), ccs_roots=[ccs]).start('lt', 'integrate', checkout=root,
-                                                                                background=False)
-    assert not result['passed'] and 'changed after the check was requested' in result['reason']
+            return super().__call__(prompt, **session)
+    checks = NodeChecks(store, reviewer=Changing(), ccs_roots=[ccs])
+    result = checks.start('lt', 'integrate', 'cc:test.build_thing', candidates={'change': {'checkout': str(root)}},
+                          step_claim='updated candidate', background=False)
+    assert not result['passed'] and 'candidate changed during review' in result['reason']
 
 
 def test_a_diff_needs_a_real_check():
     from jiuwenswarm.factory.node_check import validate_spec
     document = tiny_nodes()
-    document['nodes'][0]['verifiers'] = [{'output': 'change'}]
-    assert any('needs a capsule verifier, a blocking review or both' in p for p in node_contract.problems(document))
-    with pytest.raises(ValueError, match='needs a capsule verifier'):
-        validate_spec({'outputs': [{'name': 'change', 'kind': 'diff'}]})
-    # An advisory review decides nothing, so it cannot be a diff's only check.
-    document['nodes'][0]['verifiers'] = [{'output': 'change', 'review': 'advisory'}]
-    assert any('an advisory review decides nothing' in p for p in node_contract.problems(document))
-    with pytest.raises(ValueError, match='advisory review decides nothing'):
-        validate_spec({'review': 'advisory'})
+    document['nodes'][0]['verifier']['review'] = False
+    assert any('diff requires node verifier review' in p for p in node_contract.problems(document))
+    with pytest.raises(ValueError, match='diff requires node verifier review'):
+        validate_spec(node_contract.check_spec(document['nodes'][0]))
 
 
-def test_advisory_reviews_are_valid_contract_values():
+def test_advisory_is_refused_in_format_two():
     document = tiny_nodes()
-    document['nodes'][0]['verifiers'][0]['review'] = 'advisory'
-    assert node_contract.problems(document) == []
-    assert node_contract.check_spec(document['nodes'][0])['outputs'][0]['review'] == 'advisory'
-    document['nodes'][0]['verifiers'][0]['review'] = 'sometimes'
-    assert any('review' in p for p in node_contract.problems(document))
+    document['nodes'][0]['verifier']['review'] = 'advisory'
+    assert any('boolean' in p for p in node_contract.problems(document))
 
 
 def test_authority_ceiling_and_idempotent_limits(pipeline):
@@ -378,9 +380,9 @@ def test_authority_ceiling_and_idempotent_limits(pipeline):
     with pytest.raises(ValueError, match='allows workspace none'):
         scheduler.check_ceiling(dict(node_id='n', authority_ceiling=dict(workspace='none')), 'source_workbench', 'write')
     scheduler.check_ceiling(dict(node_id='n', authority_ceiling=dict(effects=['process.exec'])), 'builder', 'submit')
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (root / 'main.c').write_text('int main(void){return 5;}\n')
-    mark_done(store, 'integrate', [checks.start('lt', 'integrate', checkout=root, background=False)['obs_id']])
+    mark_done(store, 'integrate', judge_candidate(checks, 'lt', 'integrate', {'change': {'checkout': str(root)}})[0])
     store.create_attempt('lt', dict(kind='build', idem_key='b1', fingerprint='f', request={'node_id': 'build'}))
     scheduler.charge(store, 'lt', 'build', 'build', 'b1')  # a retry of the admitted job is not charged again
     with pytest.raises(ValueError, match='used its build_attempts'):
@@ -397,9 +399,10 @@ def test_renamed_plan_nodes_still_receive_their_inputs(pipeline):
         dict(node_id='p_deliver', node_contract='deliver', depends_on=['p_build'])]))
     store.advance_decision('rn', 0, {'hypothesis': 'renamed plan'})
     (root / 'main.c').write_text('int main(void){return 6;}\n')
-    passed = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs]).start('rn', 'p_integrate', checkout=root,
-                                                                                background=False)
-    plan_patch(store, 'rn', {'update': [dict(node_id='p_integrate', state='done', evidence_ids=[passed['obs_id']])]}, 1, 1)
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
+    ids, verdict = judge_candidate(checks, 'rn', 'p_integrate', {'change': {'checkout': str(root)}})
+    passed, = verdict['measurements']
+    plan_patch(store, 'rn', {'update': [dict(node_id='p_integrate', state='done', evidence_ids=ids)]}, 1, 1)
     build = scheduler.next_work(store, 'rn')['runnable'][0]
     assert build['node_id'] == 'p_build' and build['inputs']['change']['value']['check'] == passed['obs_id']
 

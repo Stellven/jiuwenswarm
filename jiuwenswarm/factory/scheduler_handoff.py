@@ -9,8 +9,7 @@ Who owns what:
   target or engine revision.
 * The **scheduler** (``scheduler.py``, ``scheduler_agent.py``) turns each preliminary node contract into its final
   one right before the node runs, and may only make it stricter. The planner writes every node contract
-  preliminary, with its eligible capsules, the bind slot (``work.bound_ccs``) and a judge for every output with
-  criteria; a contract that is not preliminary is refused here, never patched.
+  preliminary, with its eligible capsules, the bind slot (``ccs``) and one node verifier; a contract that is not preliminary is refused here, never patched.
 * ``finalize_node`` runs one scheduler agent turn for a node (Codex; ``runner`` is injectable for tests), admits an
   operator-authored final (recorded ``by='operator'``), or previews a proposal without admitting it. All three go
   through the same never-weaker admission.
@@ -239,15 +238,15 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
 
 
 def preview_draft(brief: dict[str, Any]) -> dict[str, Any]:
-    """What Preview checks when no final is given: the draft final with its bind slot filled from the node's eligible
-    capsules that the catalog holds (the one slot every node has). Everything else is the planner's contract as
-    written, so Preview shows whether that contract can be finalized. Only ever previewed, never admitted: a final
-    is written by the scheduler agent or, recorded as such, by the operator."""
+    """Preview a draft from the planner's eligible capsule choices and its declared output ports."""
     final = node_finalize.draft_final(brief['preliminary'])
-    work = final.setdefault('work', {})
-    if not work.get('bound_ccs'):
-        known = brief.get('capsules') or {}
-        work['bound_ccs'] = [c for c in work.get('eligible_ccs') or [] if c in known]
+    final['verifier']['review'] = True
+    if not final['ccs']:
+        catalog = brief.get('capsules', {})
+        planned = (final.get('work') or {}).get('eligible_ccs', [])
+        outputs = [out['name'] for out in final['outputs']]
+        final['ccs'] = [dict(cc=cc, outputs=outputs, checker=dict(tools=[]))
+                        for cc in planned if cc in catalog and not catalog[cc].get('unavailable')]
     return final
 
 
@@ -295,7 +294,7 @@ def finalize_node(factory_home: str | Path, task_id: str, *, node_id: str | None
         return dict(verdict, node_id=node_id, preview_only=False, mode=mode, turn_id=turn_id, brief=brief,
                     preliminary=brief['preliminary'], final=admitted, proposal=final if final is not None else admitted,
                     diff=(record or {}).get('diff', verdict.get('diff', [])), edits=(record or {}).get('edits'),
-                    bound_ccs=((admitted or {}).get('work') or {}).get('bound_ccs', []),
+                    bound_ccs=[entry['cc'] for entry in (admitted or {}).get('ccs', [])],
                     cc_versions=(record or {}).get('cc_versions', {}), rationale=(record or {}).get('rationale'),
                     by=(record or {}).get('by'), next_work=scheduler.next_work(store, task_id))
     finally:

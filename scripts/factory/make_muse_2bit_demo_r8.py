@@ -1,8 +1,8 @@
 """Regenerate the Muse 2-bit worked example: contract, task and plan of muse-2bit-demo-r8.
 
-The contract (jiuwenswarm/factory/contracts/muse-2bit-demo-r8.json) is the authored specification: eight node
+The contract (jiuwenswarm/factory/contracts/muse-2bit-demo-r8-rev9.json) holds the authored objectives: eight node
 contracts the scheduler agent finalizes one at a time. This script checks it (identity, revision, the eight
-nodes, the prompt pins against the bytes in ops/spark/prompts/muse), writes it back in canonical form, derives
+nodes, the capsule checker tools and the prompt pins against the bytes in ops/spark/prompts/muse), derives
 the plan from the contract's nodes and writes the task from the definition below. It reads nothing else, so
 it runs in a clean checkout and loads no model.
 
@@ -20,7 +20,8 @@ import sys
 from pathlib import Path
 
 TASK_ID = 'muse-2bit-demo-r8'
-REVISION = 8
+REVISION = 9
+REVISION_KEY = f'{TASK_ID}-rev{REVISION}'
 NODES = ('pin_inputs', 'ingest_nvfp4', 'wire_expert_scales', 'build_base_engine', 'requant_2bit',
          'size_prefill_batch', 'build_image', 'deliver_to_lab')
 # Provenance of the two replayed production steps (original capped_runner attempts and producer commits).
@@ -61,10 +62,10 @@ TASK = {
         'model_execution': 'Use capped_runner for production replays, builds and every model load. '
                            'Every load requires the machine gate, 96 GiB cap and operator approval.',
         'build_jobs': 'Builds use at most resources.build_jobs parallel jobs (the box is shared). '
-                      'Verifiers that compile take jobs of at most 4.',
-        'no_full_rehash': "Do not ask a verifier to hash a whole pack (pass hash: false): reading 500 GB takes the "
-                          "disk for an hour. The checkpoint shard digests come from the hub's download metadata "
-                          '(operator input checkpoint_digests); pack headers are checked live.',
+                      'Capsule checker tools that compile take jobs of at most 4.',
+        'pack_integrity': 'The recipe checker streams the live source members to verify their SHA-256. '
+                          'Replay and header census checks use the original manifest. Checkpoint shard digests '
+                          'come from the hub download metadata.',
         'agent_tools': "Codex's own shell cannot start on this machine (its sandbox needs user namespaces the box "
                        'does not allow). Read, edit and commit the owned checkout with factory.source_workbench '
                        '(read, edit, write, localcommit); run everything else with capsule capabilities and '
@@ -107,7 +108,7 @@ TASK = {
         'need_available_gib': 100,
         'gate_wait_s': 28800,
         'verifier_inputs': {
-            'note': 'Inputs of the capsule verifiers; tiny packs and checkpoints are small test fixtures, not the model.',
+            'note': 'Inputs of the capsule checker tools; tiny packs and checkpoints are small test fixtures, not the model.',
             'reader_python': '${FACTORY_MUSE_SPIKES}/spike-muse-tiny/.venv/bin/python',
             'reader_tiny_checkpoint': '${FACTORY_MUSE_CAPS}/tiny/ckpt/nvfp4',
             'wiring_tiny_dir': '${FACTORY_MUSE_CAPS}/tiny',
@@ -169,17 +170,36 @@ def dump(document):
 
 def checked_contract(root, contract):
     """The authored contract, after the checks that tie it to this example."""
-    assert contract['contract_id'] == TASK_ID and contract['version'] == REVISION, 'not the revision 8 example'
-    nodes = contract['extensions']['factory.node-contracts']['nodes']
-    assert tuple(n['node_id'] for n in nodes) == NODES, 'the example has exactly the eight planned nodes'
+    if (contract['contract_id'], contract['version']) != (TASK_ID, REVISION):
+        raise ValueError(f'{REVISION_KEY}: unexpected Muse contract identity or revision')
+    document = contract['extensions']['factory.node-contracts']
+    if document['format'] != 'factory.node-contracts/2':
+        raise ValueError('Muse generator requires an authored v2 contract; convert with scripts/factory/convert_node_contracts.py')
+    nodes = document['nodes']
+    if tuple(n['node_id'] for n in nodes) != NODES:
+        raise ValueError(f'{REVISION_KEY}: expected exactly the eight planned nodes')
+    selected = set(TASK['resources']['capsules'])
+    for node in nodes:
+        entries = [row for cc in node['ccs'] for row in cc['checker']['tools']]
+        if node['kind'] == 'build' and not entries:
+            raise ValueError(f"{node['node_id']} has no capsule checking its build outputs")
+        if len({entry['cc'] for entry in node['ccs']}) != len(node['ccs']):
+            raise ValueError(f"{node['node_id']}: duplicate bound CC")
+        for entry in node['ccs']:
+            if entry['cc'] not in selected:
+                raise ValueError(f"{node['node_id']}: CC {entry['cc']} is outside the task selection")
+            for row in entry['checker']['tools']:
+                if row['tool'].rpartition('.')[0] != entry['cc']:
+                    raise ValueError(f"{node['node_id']}: checker tool {row['tool']} belongs to another CC")
     text = dump(contract)
     for job in (CONVERT, QUANTIZE):
-        assert job['job_id'] in text and job['producer'] in text, 'replay provenance missing from the contract'
+        if job['job_id'] not in text or job['producer'] not in text:
+            raise ValueError(f'{REVISION_KEY}: replay provenance for job {job["job_id"]} is missing')
     for name, pin in contract['inputs'].items():
         if 'repo_path' in pin:
             data = (root / pin['repo_path']).read_bytes()
-            assert len(data) == pin['size'] and hashlib.sha256(data).hexdigest() == pin['sha256'], \
-                f'input {name} does not match its pin ({pin["repo_path"]})'
+            if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+                raise ValueError(f'input {name} does not match its pin ({pin["repo_path"]})')
     return contract
 
 
@@ -193,6 +213,8 @@ def plan_of(contract):
 def task_of(contract):
     task = dict(json.loads(json.dumps(TASK)), task_id=TASK_ID, objective=contract['purpose'],
                 contract_id=TASK_ID, plan=f'{TASK_ID}.plan.json')
+    task['constraints'].update(contract_revision=REVISION_KEY,
+                               contract_sha256=hashlib.sha256(dump(contract).encode()).hexdigest())
     return {key: task[key] for key in TASK_ORDER}
 
 
@@ -200,7 +222,7 @@ def outputs(root):
     """{path: text} of the three example files, from the authored contract and the definitions above."""
     root = Path(root)
     factory = root / 'jiuwenswarm/factory'
-    contract_path = factory / 'contracts' / f'{TASK_ID}.json'
+    contract_path = factory / 'contracts' / f'{REVISION_KEY}.json'
     contract = checked_contract(root, json.loads(contract_path.read_text(encoding='utf-8')))
     return {contract_path: dump(contract),
             factory / 'tasks' / f'{TASK_ID}.json': dump(task_of(contract)),
@@ -212,7 +234,15 @@ def main(argv):
     args = [a for a in argv if a != '--check']
     root = Path(args[0]) if args else Path(__file__).resolve().parents[2]
     stale = []
-    for path, text in outputs(root).items():
+    files = outputs(root)
+    task_path = root / 'jiuwenswarm/factory/tasks' / f'{TASK_ID}.json'
+    if not check and task_path.exists():
+        pin = json.loads(task_path.read_bytes())['constraints']
+        if pin.get('contract_revision') == REVISION_KEY:
+            path = root / 'jiuwenswarm/factory/contracts' / f'{REVISION_KEY}.json'
+            if hashlib.sha256(files[path].encode()).hexdigest() != pin['contract_sha256']:
+                raise ValueError(f'{REVISION_KEY} is pinned. Publish changed contract bytes under a new revision.')
+    for path, text in files.items():
         current = path.read_bytes() if path.exists() else None
         if current != text.encode('utf-8'):
             stale.append(path)

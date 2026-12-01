@@ -111,19 +111,31 @@ def resolve(host, task, node, graph=None, document=None, *, current_preliminary=
     name = node.get('node_contract')
     legacy = dict(legacy=True, node_id=node['node_id'], node_contract=name, final=None, check=node.get('check'),
                   digest=None, generation=None, reopen=node.get('checks_after'))
-    if not name:
-        return legacy, None
-    if document is None:
-        document = _documents(task)
-    if document is None:
-        raise ValueError(f'Node {node["node_id"]} names node contract {name}, but the task contract has none')
-    prelim = contract_node_of(document, name)
-    if prelim is None:
-        raise ValueError(f'Node {node["node_id"]}: the task contract has no node contract {name}')
-    if not is_preliminary(prelim):
-        return dict(legacy, final=prelim), None
     pinned = node.get('final_contract')
-    if not pinned:
+    if not name and not pinned:
+        return legacy, None
+    if not current_preliminary and node['state'] == 'done' and not pinned:
+        # A later text amendment can change the objective of future work. Finished
+        # outputs still belong to the as-written contract captured at their dispatch.
+        for binding in reversed(_bindings(host, task['task_id'], node['node_id'])):
+            if 'as_written' in binding and binding['reopen'] == node.get('checks_after'):
+                final = binding['as_written']
+                if digest(final) != binding['final_digest'] or check_spec(final) != node['check']:
+                    raise ValueError(f'Node {node["node_id"]}: the recorded dispatch contract differs from the accepted checks')
+                return dict(legacy, final=final, check=check_spec(final), digest=binding['final_digest']), None
+    if document is None and name:
+        document = _documents(task)
+    prelim = contract_node_of(document, name) if name else None
+    if name and prelim is None:
+        raise ValueError(f'Node {node["node_id"]}: the task contract has no node contract {name}')
+    if pinned:
+        from .scheduler import preliminary_for
+        prelim = preliminary_for(task, node, document)
+    elif not is_preliminary(prelim):
+        if not prelim or 'ccs' not in prelim:
+            return dict(legacy, final=prelim), None
+        return dict(legacy, final=prelim, check=check_spec(prelim), digest=digest(prelim)), None
+    else:
         return None, prelim
     prelim_digest = digest(prelim)
     matches = [r for r in _finals(host, task['task_id'])
@@ -186,14 +198,15 @@ def release_digest(folder):
 
 def _capsules(final, check):
     from .node_check import outputs_of
+    if check and 'ccs' in check:
+        return [entry['cc'] for entry in check['ccs']]
     work = (final or {}).get('work') or {}
     ccs = list(work.get('bound_ccs') or [])
     if work.get('capability'):
         ccs.append(work['capability'].rpartition('.')[0])
-    for entry in outputs_of(check) if isinstance(check, dict) else []:
-        if entry.get('verifier'):
-            ccs.append(entry['verifier'].rpartition('.')[0])
-    return list(dict.fromkeys(c for c in ccs if isinstance(c, str) and c))
+    ccs.extend(entry['verifier'].rpartition('.')[0] for entry in outputs_of(check or {'outputs': []})
+               if entry.get('verifier'))
+    return list(dict.fromkeys(cc for cc in ccs if cc))
 
 
 def _releases(store, ccs, ccs_roots=None, pins=None):
@@ -232,6 +245,8 @@ def _releases(store, ccs, ccs_roots=None, pins=None):
 
 def output_digest(check):
     """The identity of an accepted output: what its passing check pinned (diff, head, records, host findings)."""
+    if 'node_verdict' in check:
+        return _sha({k: check[k] for k in ('candidate_digest', 'node_verdict', 'cc_signoffs')})
     verifier = check.get('verifier') or {}
     return _sha({k: check.get(k) for k in ('kind', 'diff_sha256', 'head', 'found', 'refs', 'inputs_sha256')}
                 | dict(sealed=verifier.get('sealed_artifact'), release=verifier.get('release'))
@@ -240,9 +255,16 @@ def output_digest(check):
 
 def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     from .contract import load_for_task
-    from .node_check import CheckError, accepted_output, effective_spec, outputs_of
+    from .node_check import (CheckError, _require_active_release, accepted_entries, effective_spec,
+                             grouped_entries, outputs_of, reached_stage, tool_entries)
     host, task, graph, node = _context(store, task_id, node_id)
     found = require_for_node(host, task, node, purpose='dispatch', graph=graph)
+    spec = found['check'] or node.get('check') or {'outputs': []}
+    releases = _releases(host, _capsules(found.get('final'), spec), ccs_roots, pins)
+    entries = tool_entries(spec) if 'ccs' in spec else outputs_of(spec)
+    for tool in dict.fromkeys(entry['verifier'] for entry in entries if entry.get('verifier')):
+        cc, _, capability = tool.rpartition('.')
+        _require_active_release(releases[cc]['release'], capability)
     nodes = {n['node_id']: n for n in graph['nodes']}
     dependencies = []
     for dep in node['depends_on']:
@@ -251,14 +273,15 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
             raise ValueError(f'Node {node_id}: dependency {dep} is {other["state"]}; a dispatch binds accepted outputs only')
         spec = effective_spec(task, other)
         outputs = {}
-        for entry in outputs_of(spec) if spec else []:
+        for output, entries in grouped_entries(spec).items():
             try:
-                check = accepted_output(host, task_id, other, entry['name'])
+                checks = accepted_entries(host, task_id, other, output)
             except CheckError as exc:
-                if not entry.get('required', True):
+                if not entries[0].get('required', True):
                     continue
-                raise ValueError(f'Node {node_id}: dependency {dep} has no accepted output {entry["name"]}: {exc}') from None
-            outputs[entry['name']] = dict(check=check['obs_id'], digest=output_digest(check))
+                raise ValueError(f'Node {node_id}: dependency {dep} has no accepted output {output}: {exc}') from None
+            refs = [dict(check=c['obs_id'], digest=output_digest(c)) for c in checks]
+            outputs[output] = refs[0] if len(refs) == 1 else dict(entries=refs, stage_reached=reached_stage(checks))
         dependencies.append(dict(node_id=dep, node_contract=other.get('node_contract'), outputs=outputs))
     contract_node = found.get('final') or {}
     inputs = {}
@@ -273,7 +296,9 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
                     declared = load_for_task(task, task['contract_id']).get('inputs') or {}
                 except (OSError, ValueError) as exc:
                     raise ValueError(f'Node {node_id}: contract inputs cannot be read: {exc}') from None
-            inputs[item['name']] = dict(source=source, digest=_sha(declared.get(source[9:])))
+            if source[9:] not in declared:
+                raise ValueError(f'Unresolved contract input {source}')
+            inputs[item['name']] = dict(source=source, digest=_sha(declared[source[9:]]))
         else:
             producer, _, port = source.partition('.')
             matches = [d for d in dependencies if d['node_contract'] == producer]
@@ -290,8 +315,9 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
                    generation=found.get('generation'), reopen=node.get('checks_after'), dependencies=dependencies,
                    inputs=inputs, source=dict(digest=_sha(task.get('source'))) if task.get('source') is not None else None,
                    contract_sha256=constraints.get('contract_sha256'),
-                   releases=_releases(host, _capsules(found.get('final'), found.get('check') or node.get('check')),
-                                      ccs_roots, pins))
+                   releases=releases)
+    if found.get('legacy') and 'ccs' in (found.get('final') or {}):
+        binding['as_written'] = found['final']
     binding['digest'] = _sha(binding)
     return binding
 
@@ -306,8 +332,11 @@ def require_binding_current(store, task_id, node_id, binding):
     if (not isinstance(binding, dict) or binding.get('format') != BINDING_FORMAT
             or binding.get('node_id') != node_id or not isinstance(binding.get('releases'), dict)):
         raise ValueError(f'Node {node_id}: not a dispatch binding of this node')
+    from .node_check import RetiredVerifier
     try:
         now = _bind(store, task_id, node_id, pins=binding['releases'])
+    except RetiredVerifier:
+        raise
     except ValueError as exc:
         raise ValueError(f'Node {node_id}: the dispatch binding is no longer current: {exc}') from None
     changed = []

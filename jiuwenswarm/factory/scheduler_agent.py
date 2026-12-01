@@ -131,7 +131,7 @@ def configure(home, task_id):
         with os.fdopen(fd, 'wb') as out, open(source, 'rb') as src:
             shutil.copyfileobj(src, out)
         os.chmod(auth, 0o600)
-    args = ['-m', 'jiuwenswarm.ccv2.agent_mcp', '--ccs', str(CAPSULES), '--store', str(base / 'ccstore'),
+    args = ['-m', 'jiuwenswarm.factory.node_worker', 'mcp', '--ccs', str(CAPSULES), '--store', str(base / 'ccstore'),
             '--workspace', str(workspace), '--grant', 'process.exec']
     env = {'FACTORY_HOME': str(home), 'FACTORY_TASK_ID': task_id, 'FACTORY_WORKSPACE': str(workspace),
            'FACTORY_AGENT_ROLE': 'scheduler',
@@ -167,7 +167,7 @@ def query(task_id, node_id, attempt, mode='finalize', check_id=None):
         message['host_observation'] = ('A check of this node failed. Read the brief (its failure section: the failed '
                                        'checks and evidence, the diff, the verifier output, the earlier finals, '
                                        'attempts and fix notes). Then revise the final for the next attempt with a '
-                                       'brief for the worker, request a capsule, or ask for a replan, as SCHEDULER.md '
+                                       'brief for the worker, request a capsule, replan, or end the run, as SCHEDULER.md '
                                        'says. Never propose anything weaker than the preliminary contract.')
         return json.dumps(message, ensure_ascii=False)
     if os.environ.get('FACTORY_SCHEDULER_PREVIEW') == '1':

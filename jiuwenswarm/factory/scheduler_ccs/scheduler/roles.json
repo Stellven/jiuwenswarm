@@ -1,16 +1,51 @@
 {
   "capabilities": {
-    "brief": "tool",
-    "capsule": "tool",
-    "cc_request": "tool",
-    "evidence": "tool",
-    "propose": "tool",
-    "replan": "tool",
-    "revise": "tool"
+    "brief": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "capsule": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "cc_request": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "evidence": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "propose": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "replan": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "revise": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "reopen": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "end_run": {
+      "kind": "tool",
+      "for": "actor"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "skill": "skill",
-    "verification": "reference"
+    "skill": {
+      "kind": "skill",
+      "for": "actor"
+    },
+    "verification": {
+      "kind": "reference",
+      "for": "actor"
+    }
   }
 }

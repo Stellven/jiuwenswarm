@@ -21,6 +21,7 @@ from jiuwenswarm.factory import (
     plan_select,
     requirements as req,
     scheduler,
+    scheduler_handoff,
     tla_check,
     tla_graph,
 )
@@ -271,6 +272,18 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
     assert [r['node_id'] for r in fin['next_work']['runnable']] == ['inspect_engine']
     assert fin['next_work']['runnable'][0]['limits_left']['turns'] == 10
 
+    # The planner has no release to bind on this node. The normal scheduler handoff still opens its brief.
+    handoff_home = tmp_path / 'handoff-home'
+    handoff = scheduler_handoff.ingest_graph_for_scheduler(run_dir / 'graph.json', handoff_home, mode='live')
+    assert [row['node_id'] for row in handoff['next_work']['to_finalize']] == ['inspect_engine']
+    with Store(handoff_home) as store:
+        brief = scheduler.finalize_brief(store, handoff['task_id'], 'inspect_engine')
+        preliminary = brief['preliminary']
+        assert preliminary['ccs'] == []
+        assert set(preliminary['work']['eligible_ccs']) == set(brief['capsules'])
+        assert {'factory.engine_inspector', 'factory.source_workbench'} <= set(brief['capsules'])
+        assert preliminary['slots'][0]['at'] == 'ccs'
+
     # Replay check compares generated contract.json + plan.json
     verdicts = ai_planner.replay(run_dir)
     assert verdicts[0]['passed'] and verdicts[0]['same'] and verdicts[0]['same_graph']
@@ -326,11 +339,24 @@ def test_compose_contract_em_dash_and_unicode_render_pure_ascii_for_tla174(tmp_p
         'correctness_obligations:\n  - Default-off parity; offline N-ranking preloading.\n',
         encoding='utf-8',
     )
+    (bundle / 'CHECKER.md').write_text('Check preloader ordering and default-off parity.\n', encoding='utf-8')
+    (bundle / 'roles.json').write_text(json.dumps({
+        'format': 'factory-roles/2',
+        'capabilities': {'verify': {'kind': 'tool', 'for': 'checker'}},
+        'materials': {
+            'guide': {'kind': 'skill', 'for': 'actor'},
+            'method': {'kind': 'method', 'for': 'actor'},
+            'ontology': {'kind': 'reference', 'for': 'both'},
+            'spec': {'kind': 'component', 'for': 'both'},
+            'checker': {'kind': 'reference', 'for': 'checker'},
+        },
+    }), encoding='utf-8')
     manifest = bundle / 'cc.yaml'
     manifest.write_text(
         "cc: '2'\nid: engine.residency_preloader\nversion: 1.0.0\n"
         'materials:\n  guide:\n    path: GUIDE.md\n  method:\n    path: METHOD.md\n'
         '  ontology:\n    path: ONTOLOGY.yaml\n  spec:\n    path: components/residency_preloader/component.yaml\n'
+        '  roles:\n    path: roles.json\n  checker:\n    path: CHECKER.md\n'
         "bindings:\n  default:\n    kind: native\n    command: ['{python}', '-c', 'print(1)']\n"
         'capabilities:\n  verify:\n    does: Verify offline-ranked residency-policy preloader diff.\n'
         '    takes:\n      checkout: text\n    gives:\n      done: json\n    needs: [python]\n    changes: [workspace.read, process.exec]\n',

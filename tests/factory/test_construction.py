@@ -25,7 +25,7 @@ def test_canonical_roles_and_sealed_component(tmp_path):
     host=Host(tmp_path/'ccstore')
     release=host.seal(CCS/'expert_streaming/components/expert_fill')
     declaration,bundle=host.release(release)
-    assert read_roles(declaration,bundle)['materials']['component']=='component'
+    assert read_roles(declaration,bundle)['materials']['component']['kind']=='component'
     assert load('expert_fill',host=host,release=release)
     assert all('kind' not in value for value in declaration['materials'].values())
     (bundle/'component.yaml').write_text('{}')

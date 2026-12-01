@@ -34,7 +34,7 @@ import subprocess
 MERGE_KIND = 'node_merge'
 INTEGRATION_KIND, ARCHIVE_KIND = 'node_integration', 'node_diff_archive'
 TERMINAL_ACTIONS = {'reject', 'accept', 'report_inconclusive', 'stop_missing_prerequisite'}
-NODE_SCOPED = ('node_check.', 'builder.submit', 'lab.submit', 'lab.ab_submit', 'lab_manager.compose',
+NODE_SCOPED = ('capsule_check.', 'node_verifier.', 'node_check.', 'builder.submit', 'lab.submit', 'lab.ab_submit', 'lab_manager.compose',
                'capped_runner.start')
 
 
@@ -241,14 +241,17 @@ def _archived(host, task_id, node_id):
 def accepted_diffs(host, task_id, node, read=True):
     """(check obs_id, output, digest, bytes) of every accepted diff output the done node cites (bytes None when
     ``read`` is false or the diff cannot be read)."""
-    from .node_check import checks_for
-    cited = set(node.get('evidence_ids') or [])
+    from .node_check import accepted_entries, outputs_of
+
     archived = _archived(host, task_id, node['node_id']) if read else {}
     out = []
-    for check in checks_for(host, task_id, node['node_id']):
-        if (check.get('kind') != 'diff' or not check.get('passed') or check.get('state') != 'finished'
-                or check['obs_id'] not in cited):
+    for output in outputs_of(node['check']) if node.get('check') else []:
+        if output['kind'] != 'diff':
             continue
+        checks = accepted_entries(host, task_id, node, output['name'])
+        if not checks:
+            continue
+        check = checks[0]
         digest = check.get('diff_sha256')
         data = None
         artifacts = list(check.get('source_artifacts') or [])

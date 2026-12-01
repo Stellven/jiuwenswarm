@@ -1,9 +1,11 @@
 cc: '2'
 id: factory.node_check
-version: 1.0.0
+version: 2.0.0
 materials:
   method:
     path: NODE-CHECK.md
+  validation:
+    path: CHECKER.md
   roles:
     path: roles.json
     media_type: application/json
@@ -15,27 +17,23 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   start:
-    does: Check one output of a task graph node; a node is done only when every required
-      output passed. A diff output is checked in the background on the exact change in your
-      checkout (or the patch file you name) by the node's capsule verifier and, if asked, an
-      independent reviewer that sees only the step, its criteria, the capsule's method, the
-      verifier's checks and the diff. Builds, lab requests and evidence are checked by the
-      host at once from refs. A repeat check of the same work returns the earlier result.
+    does: Start a bound CC sign-off (cc:<id>) or a whole-node verdict (node). Earlier planner
+      contracts continue to check their declared outputs through the same host API.
     takes:
       node_id: text
       output: {kind: text, optional: true}
+      candidates: {kind: json, optional: true}
       checkout: {kind: text, optional: true}
       diff_path: {kind: text, optional: true}
       verifier_inputs: {kind: json, optional: true}
       refs: {kind: json, optional: true}
+      step_claim: {kind: text, optional: true}
     gives:
       result: json
     needs: [python]
     changes: [process.exec]
   status:
-    does: For each checked output of the node, the latest check (passed or failed, the
-      verifier's checks, the reviewer's findings, the evidence id to cite) and any check
-      still running, plus what still blocks marking the node done.
+    does: Read current CC sign-offs, findings, the node verdict and scheduler issues.
     takes:
       node_id: text
     gives:

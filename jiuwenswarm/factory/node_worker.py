@@ -63,5 +63,132 @@ def main():
     return 0
 
 
+def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=None, *, scheduler=False):
+    """Serve actor materials and capabilities from the exact releases available to this session."""
+    from jiuwenswarm.ccv2.agent_mcp import Catalog
+    from jiuwenswarm.ccv2.ccv2 import CCError, Host
+    from .cc_roles import release_kit
+    from .final_binding import frozen_binding, require_binding_current
+    from .scheduler_actions import require_running, selected_capsules
+    from .store import Store
+    from .taskgraph import plan_get
+
+    with Store(home) as store:
+        if not scheduler:
+            require_running(store, task_id)
+        graph = plan_get(store, task_id)
+        pins = frozen_binding(store, task_id, node_id) if node_id else None
+        if node_id:
+            if pins is None:
+                raise ValueError(f'Node {node_id} has no frozen scheduler dispatch')
+            require_binding_current(store, task_id, node_id, pins)
+        bound = {cc: pin['release'] for cc, pin in (pins or {}).get('releases', {}).items()}
+        final = None
+        selected = selected_capsules(store, task_id, node_id) if node_id else {}
+        if node_id:
+            from .final_binding import require_final
+            final = require_final(store, task_id, node_id, purpose='actor profile')['final']
+    control = {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'}
+    host = Host(store_dir)
+    releases = dict(bound)
+    for root in roots:
+        for path in sorted(set(root.glob('*/cc.yaml')) | set(root.glob('*/components/*/cc.yaml'))):
+            # Read the identity first. Unrelated capsules need not be installed for this actor.
+            import yaml
+            raw = yaml.safe_load(path.read_text(encoding='utf-8'))
+            cc = raw['id']
+            if cc not in releases and (scheduler or cc in control or not graph['nodes']):
+                release = host.prepare(path.parent)
+                releases[cc] = release
+    kits = {}
+    for cc, release in releases.items():
+        kit = release_kit(*host.release(release), 'actor')
+        pin = selected.get(cc)
+        if pin and pin['release'] == release:
+            kit['capabilities'] = [cap for cap in kit['capabilities'] if cap in pin['capabilities']]
+        kits[release] = kit
+
+    class ActorHost(Host):
+        def describe(self, release):
+            declared = super().describe(release)
+            kit = kits[release]
+            materials = kit['materials']
+            caps = kit['capabilities']
+            declared['capabilities'] = {k: v for k, v in declared['capabilities'].items() if k in caps}
+            declared['materials'] = {k: v for k, v in declared['materials'].items() if k in materials}
+            used = {c.get('using', 'default') for c in declared['capabilities'].values()}
+            declared['bindings'] = {k: v for k, v in declared['bindings'].items() if k in used}
+            return declared
+
+        def material(self, release, name):
+            if name not in kits[release]['materials']:
+                raise CCError('UNKNOWN_MATERIAL', name)
+            return super().material(release, name)
+
+        def _admit(self, release, capability):
+            if capability not in kits[release]['capabilities']:
+                raise CCError('UNKNOWN_CAPABILITY', capability)
+            if scheduler:
+                return
+            with Store(home) as store:
+                require_running(store, task_id)
+                if node_id:
+                    require_binding_current(store, task_id, node_id, pins)
+            if final and release in bound.values():
+                # Native calls are also checked by their task API when they submit a job.
+                from .scheduler import check_ceiling
+                declaration, _ = self.release(release)
+                changes = declaration['capabilities'][capability].get('changes', [])
+                check_ceiling(final, declaration['id'], capability, effects=changes)
+
+        def call(self, release, capability, inputs, **options):
+            self._admit(release, capability)
+            return super().call(release, capability, inputs, **options)
+
+        def start(self, release, capability, inputs=None, **options):
+            self._admit(release, capability)
+            return super().start(release, capability, inputs, **options)
+
+    class ActorCatalog(Catalog):
+        def scan(self):
+            entries = []
+            for cc, release in releases.items():
+                declaration = self.host.describe(release)
+                _, bundle = self.host.release(release)
+                entries.append(self.summary(declaration, release, Path(bundle).name))
+            return entries
+
+        def release_for(self, cc):
+            if cc not in releases:
+                raise CCError('UNKNOWN_CC', cc)
+            return releases[cc]
+
+    catalog = ActorCatalog(roots, store_dir, grants, workspace)
+    catalog.host = ActorHost(store_dir, resources=catalog.host.resources, session_grants=grants)
+    return catalog
+
+
+def mcp(argv):
+    import argparse
+    from jiuwenswarm.ccv2.agent_mcp import build
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ccs', action='append', type=Path, required=True)
+    parser.add_argument('--store', type=Path, required=True)
+    parser.add_argument('--workspace', type=Path, required=True)
+    parser.add_argument('--grant', action='append', default=[])
+    args = parser.parse_args(argv)
+    catalog = actor_catalog(args.ccs, args.store, args.grant, args.workspace, Path(os.environ['FACTORY_HOME']),
+                            os.environ['FACTORY_TASK_ID'], os.environ.get('FACTORY_NODE_ID'),
+                            scheduler=os.environ.get('FACTORY_AGENT_ROLE') == 'scheduler')
+    try:
+        build(catalog).run()
+    finally:
+        catalog.stop_all()
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    if sys.argv[1:2] == ['mcp']:
+        mcp(sys.argv[2:])
+    else:
+        sys.exit(main())

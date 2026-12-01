@@ -135,7 +135,7 @@ def submit(store, request, work):
     argv = [python, '-m', 'jiuwenswarm.factory.capped_run', '_exec', task_id, '{attempt_id}']
     env = {k: v for k, v in os.environ.items() if k in {
         'PATH', 'HOME', 'PYTHONPATH', 'LD_LIBRARY_PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'}}
-    env['FACTORY_HOME'] = str(store.home)
+    env.update(FACTORY_HOME=str(store.home), FACTORY_TASK_ID=request['task_id'])
     jobs = Jobs(store)
     try:
         # The GPU queue serializes this CPU scope against full loads. Its attempt kind stays outside model_run.
@@ -176,7 +176,7 @@ def run_job(run):
         raise capped_run.RunError('MACHINE_BUSY', 'GPU processes appeared after the scale-wiring gate passed')
     command = [sys.executable, '-m', 'jiuwenswarm.factory.wiring_fixture', run.task_id, run.attempt['attempt_id']]
     prefix = f"factory-wire-fixture-{run.attempt['attempt_id'][:8]}-"
-    env = dict(FACTORY_TASK_ID=run.task_id, FACTORY_WIRING_FIXTURE_SCOPE=prefix,
+    env = dict(FACTORY_HOME=str(run.store.home), FACTORY_TASK_ID=run.task_id, FACTORY_WIRING_FIXTURE_SCOPE=prefix,
                CUDA_VISIBLE_DEVICES='', HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='')
     code, seconds = run.run(command, 'verifier.log', env=env, unit='wire-fixture')
     if code:

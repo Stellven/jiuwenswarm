@@ -12,12 +12,16 @@ from jiuwenswarm.factory.node_finalize import (apply_edits, canonical, check_fin
 
 from test_node_finalize import CC, good_final, measured_nodes, planned, preliminary_nodes, prelim  # noqa: F401
 
-KNOWN = {CC, 'factory.node_check', 'eval.paired_accuracy', 'factory.lab_manager'}
+from test_node_kit_fixtures import contract_capsules
+
+pytestmark = pytest.mark.usefixtures('contract_capsules')
+
+KNOWN = {CC, 'factory.node_check', 'eval.paired_accuracy', 'factory.lab_manager', 'test.pack_thing'}
 
 
 def with_pinned(**inputs):
     p = prelim()
-    p['verifiers'][0]['inputs'].update(inputs)
+    p['ccs'][0]['checker']['tools'][0]['inputs'].update(inputs)
     return p
 
 
@@ -36,27 +40,26 @@ def test_typed_equality():
 def test_pinned_opaque_values_stay_exact_and_every_swap_is_recorded(before, after):
     p = with_pinned(opaque=before)
     final = good_final(p)
-    final['verifiers'][0]['inputs']['opaque'] = after
+    final['ccs'][0]['checker']['tools'][0]['inputs']['opaque'] = after
     found = check_final(p, final, known_ccs=KNOWN)
-    assert any('verifiers.change.inputs.opaque' in f for f in found), found
-    assert any(c['path'].startswith('verifiers.change.inputs.opaque') for c in diff(p, final))
+    assert any('ccs.test.build_thing.checker.tools.change.verify.inputs.opaque' in f for f in found), found
+    assert any(c['path'].startswith('ccs.test.build_thing.checker.tools.change.verify.inputs.opaque') for c in diff(p, final))
     ops = edits(p, final)
-    assert any(op['path'][:4] == ['verifiers', 0, 'inputs', 'opaque'] for op in ops)
+    assert any(op['path'][:7] == ['ccs', 0, 'checker', 'tools', 0, 'inputs', 'opaque'] for op in ops)
     assert canonical(apply_edits(p, ops)) == canonical(final)
 
 
 @pytest.mark.parametrize('value', [math.nan, math.inf, -math.inf])
 def test_non_finite_numbers_are_refused_at_ingress(value):
     final = good_final()
-    final['verifiers'][0]['inputs']['tolerance'] = value
+    final['ccs'][0]['checker']['tools'][0]['inputs']['tolerance'] = value
     found = check_final(prelim(), final, known_ccs=KNOWN)
     assert found and all(f.startswith('final ') for f in found) and any('finite' in f for f in found)
     nodes = measured_nodes()
     measure = next(n for n in nodes['nodes'] if n['node_id'] == 'measure_accuracy')
     bounded = draft_final(measure)
-    bounded['work']['bound_ccs'] = ['eval.paired_accuracy']
     bounded['outputs'][0]['criteria'].append('Checkpoints at 50 and 100 questions.')
-    bounded['verifiers'][0]['inputs']['margin_pts'] = value  # a lower bound never takes NaN or infinity
+    bounded['ccs'][0]['checker']['tools'][0]['inputs']['margin_pts'] = value  # a lower bound never takes NaN or infinity
     assert any('finite' in f for f in check_final(measure, bounded, known_ccs=KNOWN))
 
 
@@ -64,7 +67,6 @@ def _measure():
     nodes = measured_nodes()
     measure = next(n for n in nodes['nodes'] if n['node_id'] == 'measure_accuracy')
     final = draft_final(measure)
-    final['work']['bound_ccs'] = ['eval.paired_accuracy']
     final['outputs'][0]['criteria'].append('Checkpoints at 50 and 100 questions.')
     return measure, final
 
@@ -77,7 +79,7 @@ def _measure():
 ])
 def test_lower_and_higher_bounds_both_directions_and_endpoints(key, value, ok):
     measure, final = _measure()
-    final['verifiers'][0]['inputs'][key] = value
+    final['ccs'][0]['checker']['tools'][0]['inputs'][key] = value
     found = check_final(measure, final, known_ccs=KNOWN)
     assert (found == []) is ok, found
 
@@ -86,7 +88,7 @@ def test_lower_and_higher_bounds_both_directions_and_endpoints(key, value, ok):
                                       ([10, 101], False), (55, False), ([10.0, 100.0], True)])
 def test_inside_bound_narrows_only(value, ok):
     final = good_final()
-    final['verifiers'][0]['inputs']['expect_range'] = value
+    final['ccs'][0]['checker']['tools'][0]['inputs']['expect_range'] = value
     found = check_final(prelim(), final, known_ccs=KNOWN)
     assert (found == []) is ok, found
 
@@ -94,23 +96,23 @@ def test_inside_bound_narrows_only(value, ok):
 def test_a_bound_with_a_unit_keeps_the_unit_and_form():
     nodes = preliminary_nodes()
     p = nodes['nodes'][0]
-    p['verifiers'][0]['inputs']['budget'] = {'value': 100, 'unit': 'MiB'}
-    p['bounds']['verifiers.change.inputs.budget'] = {'direction': 'lower', 'unit': 'MiB'}
+    p['ccs'][0]['checker']['tools'][0]['inputs']['budget'] = {'value': 100, 'unit': 'MiB'}
+    p['bounds']['ccs.test.build_thing.checker.tools.change.verify.inputs.budget'] = {'direction': 'lower', 'unit': 'MiB'}
     assert preliminary_problems(p) == [] and node_contract.problems(nodes) == []
     for value, ok in (({'value': 90, 'unit': 'MiB'}, True), ({'value': 100, 'unit': 'MiB'}, True),
                       ({'value': 90, 'unit': 'GiB'}, False), (90, False), ({'value': 110, 'unit': 'MiB'}, False)):
         final = good_final(p)
-        final['verifiers'][0]['inputs']['budget'] = value
+        final['ccs'][0]['checker']['tools'][0]['inputs']['budget'] = value
         assert (check_final(p, final, known_ccs=KNOWN) == []) is ok, value
     wrong = copy.deepcopy(p)
-    wrong['bounds']['verifiers.change.inputs.budget'] = {'direction': 'lower', 'unit': 'GiB'}
+    wrong['bounds']['ccs.test.build_thing.checker.tools.change.verify.inputs.budget'] = {'direction': 'lower', 'unit': 'GiB'}
     assert any("declares unit 'GiB'" in f for f in preliminary_problems(wrong))
     opaque = copy.deepcopy(p)
-    opaque['verifiers'][0]['inputs']['pack'] = 'sha256:ab'
-    opaque['bounds']['verifiers.change.inputs.pack'] = 'lower'
+    opaque['ccs'][0]['checker']['tools'][0]['inputs']['pack'] = 'sha256:ab'
+    opaque['bounds']['ccs.test.build_thing.checker.tools.change.verify.inputs.pack'] = 'lower'
     assert any('declared numeric quantity' in f for f in preliminary_problems(opaque))
     unpinned = copy.deepcopy(p)
-    unpinned['bounds']['verifiers.change.inputs.absent'] = 'lower'
+    unpinned['bounds']['ccs.test.build_thing.checker.tools.change.verify.inputs.absent'] = 'lower'
     assert any('none is pinned' in f for f in preliminary_problems(unpinned))
 
 
@@ -124,19 +126,20 @@ def test_a_criteria_slot_needs_a_genuinely_new_criterion():
 def _two_outputs():
     p = prelim()
     p['outputs'].append(dict(name='notes', kind='evidence', criteria=['Names the gate.']))
-    p['verifiers'].append(dict(output='notes', verifier='test.build_thing.verify_notes', seal='result',
-                               stage='native CC execution'))
+    p['work']['eligible_ccs'].append('test.pack_thing')
+    p['ccs'].append(dict(cc='test.pack_thing', outputs=['notes'], checker={'tools': [dict(tool='test.pack_thing.verify',
+                             seal=True, stage='native CC execution', outputs=['notes'])]}))
     p['inputs'].append({'name': 'goal', 'from': 'task:objective'})
     return p
 
 
 @pytest.mark.parametrize('change,message', [
-    (lambda f: (f['outputs'].pop(1), f['verifiers'].pop(1)), 'output notes dropped'),
-    (lambda f: f['verifiers'].pop(1), 'verifier for notes dropped'),
-    (lambda f: f['verifiers'][1].update(seal='other'), 'seal must stay'),
-    (lambda f: f['verifiers'][1].update(verifier='test.build_thing.other'), 'verifier must stay'),
+    (lambda f: (f['outputs'].pop(1), f['ccs'].pop(1)), 'output notes dropped'),
+    (lambda f: f['ccs'].pop(1), 'revision removed bound CC test.pack_thing'),
+    (lambda f: f['ccs'][1]['checker']['tools'][0].update(seal=False), 'retain the checker seal'),
+    (lambda f: f['ccs'][1]['checker']['tools'][0].update(tool='test.build_thing.other'), 'checker-only capability of test.pack_thing'),
     (lambda f: f['inputs'].reverse(), 'inputs must stay'),
-    (lambda f: f['outputs'][1].update(kind='diff'), 'kind must stay'),
+    (lambda f: f['outputs'][1].update(kind='diff'), 'sealing requires an evidence output'),
 ])
 def test_removed_or_changed_parts_are_refused(change, message):
     p = _two_outputs()
@@ -158,10 +161,10 @@ def test_reordering_ordered_inputs_is_visible_in_the_edits():
     (lambda f: f['outputs'].append({'kind': 'diff'}), "'name' is a required property"),
     (lambda f: f['outputs'].append(copy.deepcopy(f['outputs'][0])), 'appears once'),
     (lambda f: f['authority_ceiling'].update(workspace='everything'), 'workspace'),
-    (lambda f: f['verifiers'][0].update(review='yes'), 'review'),
+    (lambda f: f['verifier'].update(review='yes'), 'review'),
     (lambda f: f.update(extra=1), 'Additional properties'),
     (lambda f: f.update(outputs='change'), 'outputs'),
-    (lambda f: f['verifiers'].append({}), "'output' is a required property"),
+    (lambda f: f['ccs'].append({}), "'cc' is a required property"),
 ])
 def test_malformed_proposals_are_refused_before_comparison(mutate, message):
     final = good_final()
@@ -175,7 +178,7 @@ def test_edits_rebuild_both_contracts_exactly():
     p = _two_outputs()
     final = good_final(p)
     final['outputs'][0]['criteria'].insert(0, 'A new first criterion.')
-    final['verifiers'][0]['inputs']['flags'] = {'strict': True}
+    final['ccs'][0]['checker']['tools'][0]['inputs']['flags'] = {'strict': True}
     final['briefing'] = {'summary': 'Read the gate first.'}
     final['node_limits']['turns'] = 7
     ops = edits(p, final)
@@ -204,24 +207,17 @@ def test_a_malformed_proposal_is_recorded_as_malformed(planned):
     assert not result['admitted'] and result['outcome'] == 'malformed'
     assert scheduler.finalize(planned, 'pf', 'integrate', good_final(), '  ')['outcome'] == 'malformed'
     weak = good_final()
-    weak['verifiers'][0]['inputs']['expect_range'] = [1, 1000]
+    weak['ccs'][0]['checker']['tools'][0]['inputs']['expect_range'] = [1, 1000]
     assert scheduler.finalize(planned, 'pf', 'integrate', weak, 'r')['outcome'] == 'refused'
 
 
-def test_a_final_whose_criteria_have_no_mandatory_judge_is_refused_until_it_adds_one():
-    """r8 build_image: image_check and run_config are advisory-only in the preliminary contract."""
-    from pathlib import Path
-    from jiuwenswarm.factory.node_contract import from_contract
-    path = Path(scheduler.__file__).with_name('contracts') / 'muse-2bit-demo-r8.json'
-    document = from_contract(json.loads(path.read_text(encoding='utf-8')))
-    prelim = next(n for n in document['nodes'] if n['node_id'] == 'build_image')
-    final = draft_final(prelim)
-    final['work']['bound_ccs'] = ['factory.builder']
-    found = scheduler.proposal_problems(None, document, prelim, final, scheduler.catalog())
-    assert found and all(p.startswith('no mandatory judge') for p in found)
-    assert any('image_check' in p for p in found) and any('run_config' in p for p in found)
-    assert 'review: true' in found[0]
-    for verifier in final['verifiers']:
-        if verifier['output'] in ('image_check', 'run_config'):
-            verifier['review'] = True  # a blocking independent review: stricter, so never-weaker admits it
-    assert scheduler.proposal_problems(None, document, prelim, final, scheduler.catalog()) == []
+def test_one_node_review_covers_every_output():
+    from jiuwenswarm.factory.node_contract import obligation_problems
+    p = _two_outputs()
+    p['outputs'].append(dict(name='run_config', kind='evidence', criteria=['Both configurations pin the image.']))
+    p['verifier'] = {'review': False}
+    assert any('run_config' in message for message in obligation_problems(p))
+    final = good_final(p)
+    final['verifier']['review'] = True
+    assert obligation_problems(final) == []
+    assert check_final(p, final, known_ccs=KNOWN) == []

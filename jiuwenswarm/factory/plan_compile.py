@@ -2,9 +2,9 @@
 
 The model inspects the full CC Library (``plan_catalog.prompt_view``) and host selection
 context (``plan_select.context``), chooses capsules, and designs its own TaskGraph ``steps``
-(step id, kind, objective, depends_on, bound CCs, optional limits/criteria/outputs).
+(step id, kind, objective, depends_on, CC choices, optional limits/criteria/outputs).
 This module validates those choices and compiles them deterministically into a
-single-solution ``factory.node-contracts/1`` document and ``factory.plan/1`` schedule,
+single-solution ``factory.node-contracts/2`` document and ``factory.plan/1`` schedule,
 ready for M1+M2 static checks and internal 2-pass TLC formal verification.
 """
 from __future__ import annotations
@@ -200,13 +200,6 @@ def _toposort_with_priority(steps: list[dict], priority: list[list[str]], cap_to
     return ordered, eff_deps
 
 
-def _judged(output: dict) -> dict:
-    """Verifier entry for an output without a capsule verifier: diff/evidence outputs with criteria get blocking review."""
-    if output.get('kind') in {'diff', 'evidence'} and output.get('criteria'):
-        return dict(output=output['name'], review=True)
-    return dict(output=output['name'])
-
-
 def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     """(document, plan, derivation, cc_resolution) from Plan IR + task-driven CC resolution + TaskInput."""
     catalog = catalog or plan_catalog.load()
@@ -291,19 +284,17 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
            f"mode={cc_resolution['selection_mode']}, resolved={[r['part'] + '->' + r['capsule'] for r in cc_resolution['part_resolutions']]}")
     derive('steps', 'autonomous_topology', f'{len(ordered_steps)} steps: ' + ' -> '.join(s['id'] for s in ordered_steps))
 
-    def authority(key, step_key, capability=None, ws_override=None, extra_capabilities=()):
+    def authority(key, step_key, tools, ws_override=None):
         effects = {'process.exec'}
         workspace = ws_override or WORKSPACE[step_key]
         effects |= {'workspace.read'} if workspace in {'read', 'write'} else set()
         effects |= {'workspace.write'} if workspace == 'write' else set()
-        for cap_name in (capability, *extra_capabilities):
-            cap_rec = plan_catalog.capability(catalog, cap_name) if cap_name else None
-            if cap_rec:
-                effects |= set(cap_rec['changes'])
+        for tool in tools:
+            effects.update(plan_catalog.capability(catalog, tool)['changes'])
         if effects - allowed:
             problems.append(f'infeasible_authority: step {key} needs {sorted(effects - allowed)}, '
                             f'which the task does not allow')
-        derive(key, 'authority', f'{sorted(effects)} from {capability or "its outputs"}; workspace {workspace}')
+        derive(key, 'authority', f'{sorted(effects)} from {tools or "its outputs"}; workspace {workspace}')
         return dict(effects=sorted(effects), workspace=workspace)
 
     def limits(key, step_key, step_limits=None):
@@ -319,33 +310,43 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         derive(key, 'limits', f'{values} (defaults for {step_key}{", tightened by the plan" if tightened else ""})')
         return values
 
-    def node(key, kind, step_key, objective, predecessors, inputs, outputs, verifiers, requirement_ids, helpful,
-             capability=None, extra_evidence=(), step_limits=None, step_criteria=None, ws_override=None):
+    def node(key, kind, step_key, objective, predecessors, inputs, outputs, checks, requirement_ids, helpful,
+             extra_evidence=(), step_limits=None, step_criteria=None, ws_override=None):
         extra = list(step_criteria or []) + list((norm_ir.get('criteria') or {}).get(key, []))
         if extra and outputs:
             outputs[0]['criteria'] = (outputs[0].get('criteria', []) + [_clip(c) for c in extra])[:MAX_CRITERIA]
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
-        verifier_caps = [v['verifier'] for v in verifiers if isinstance(v, dict) and v.get('verifier')]
-        dedup_helpful = list(dict.fromkeys(helpful))[:12]
-        eligible = [c for c in dict.fromkeys(helpful) if c in capsules][:24]
-        if not eligible and 'factory.source_workbench' in capsules:
+        helpful = list(dict.fromkeys(c for c in helpful if c in capsules))
+        eligible = [c for c in helpful if capsules[c]['checker'] is not None][:24]
+        if not eligible and (capsules.get('factory.source_workbench') or {}).get('checker') is not None:
             eligible = ['factory.source_workbench']
+        ccs = {}
+        for check in checks:
+            tool = check['tool']
+            cc, _, name = tool.rpartition('.')
+            if name not in (capsules[cc]['checker'] or []):
+                problems.append(f'{key}: {tool} has no checker-only declaration and usable checker kit')
+                continue
+            output = check['output']
+            entry = ccs.setdefault(cc, dict(cc=cc, outputs=[], checker=dict(tools=[])))
+            if output not in entry['outputs']:
+                entry['outputs'].append(output)
+            entry['checker']['tools'].append(dict(tool=tool, outputs=[output], stage=check['stage']))
+        if not eligible:
+            problems.append(f'{key}: no eligible CC with a usable checker kit for scheduler binding')
         entry = dict(
             node_id=key, kind=kind, stage='preliminary', objective=_clip(objective)[:300],
             requirement_ids=sorted(set(requirement_ids)),
             predecessors=list(dict.fromkeys(predecessors)), inputs=inputs, outputs=outputs,
             evidence_obligations=evidence, node_limits=limits(key, step_key, step_limits),
-            authority_ceiling=authority(key, step_key, capability, ws_override=ws_override, extra_capabilities=verifier_caps),
-            work=dict(
-                helpful_ccs=dedup_helpful,
-                **({'eligible_ccs': eligible} if eligible else {}),
-                **({'capability': capability} if capability else {}),
+            authority_ceiling=authority(
+                key, step_key, sorted({r['tool'] for cc in ccs.values() for r in cc['checker']['tools']}),
+                ws_override=ws_override,
             ),
-            verifiers=verifiers, hands_to='',
-            slots=[dict(
-                id='bind', at='work.bound_ccs', kind='ccs',
-                **{'from': 'work.eligible_ccs, the capsule catalog and what failed before for this node.'},
-            )],
+            work=dict(helpful_ccs=helpful[:12], eligible_ccs=eligible),
+            ccs=list(ccs.values()), verifier=dict(review=True), hands_to='',
+            slots=[dict(id='bind', at='ccs', kind='ccs',
+                        **{'from': 'Choose from work.eligible_ccs using the catalog and prior node evidence.'})],
             briefing=dict(summary=_clip(objective)[:300]),
         )
         if not entry['predecessors']:
@@ -455,7 +456,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'preflight', step['objective'], preds, inputs, outputs,
-                [_judged(o) for o in outputs], [],
+                [], [],
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             if unit_lbl in preflight:
@@ -475,7 +476,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
-                [_judged(o) for o in outputs], desc_ids,
+                [], desc_ids,
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             node_by_id[sid] = entry
@@ -484,7 +485,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         if skind == 'integrate':
             diff_caps = [cid for cid in scaps if capsules[cid]['builder']]
             inputs = _pull_inputs('integrate', preds, preferred_kinds=('evidence', 'diff'))
-            outputs, verifiers, req_ids, covered = [], [], [], []
+            outputs, checks, req_ids, covered = [], [], [], []
             for idx, cid in enumerate(diff_caps):
                 capsule = capsules[cid]
                 component = capsule['component']
@@ -498,8 +499,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 criteria.extend(_clip(o) for o in component['correctness_obligations'][:4])
                 criteria.extend(_clip(n) for n in notes)
                 outputs.append(dict(name=name, kind='diff', criteria=criteria[:MAX_CRITERIA]))
-                verifiers.append(dict(output=name, verifier=cid + '.verify',
-                                      stage='fixture' if has_pack_v else 'native CC execution', review=True))
+                checks.append(dict(output=name, tool=cid + '.verify',
+                                   stage='fixture' if has_pack_v else 'native CC execution'))
                 if has_pack_v:
                     pack_name = 'converted_pack' if sum(
                         1 for c in diff_caps
@@ -509,8 +510,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         f'Converted weight pack passes {cid}.verify_pack and lists per-file sha256 and tensor census.'
                     ]
                     outputs.append(dict(name=pack_name, kind='evidence', criteria=pack_criteria[:MAX_CRITERIA]))
-                    verifiers.append(dict(output=pack_name, verifier=cid + '.verify_pack',
-                                          stage='native CC execution', review=True))
+                    checks.append(dict(output=pack_name, tool=cid + '.verify_pack',
+                                       stage='native CC execution'))
                 if cid in cap_to_unit:
                     covered.append(cap_to_unit[cid])
                 if cid in selected_reasons:
@@ -522,12 +523,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                          criteria=[_clip(step['objective'])])
                     for o in (raw_outs or [{}])
                 ]
-                verifiers = [_judged(o) for o in outputs]
-            cap_ver = (diff_caps[0] + '.verify') if diff_caps else None
             diff_units_covered[sid] = sorted(set(covered))
             entry = node(
-                sid, 'integrate', 'integrate', step['objective'], preds, inputs, outputs, verifiers,
-                req_ids, scaps + HELPFUL['merge'], capability=cap_ver,
+                sid, 'integrate', 'integrate', step['objective'], preds, inputs, outputs, checks,
+                req_ids, scaps + HELPFUL['merge'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             node_by_id[sid] = entry
@@ -562,7 +561,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             entry = node(
                 sid, 'integrate', 'merge', step['objective'], preds, inputs,
                 [dict(name='combined', kind='diff', criteria=criteria[:MAX_CRITERIA])],
-                [dict(output='combined', review=True)], merge_reqs, scaps + HELPFUL['merge'],
+                [], merge_reqs, scaps + HELPFUL['merge'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             if isinstance(norm_ir.get('merge'), dict):
@@ -576,27 +575,25 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 capsule = capsules[tool_cid]
                 matched_ac = _matching_ac(tool_cid, is_pack=True)
                 inputs = _pull_inputs('build', preds, preferred_kinds=('evidence', 'diff', 'source_bundle'))
-                outputs, verifiers = [], []
+                outputs, checks = [], []
                 if 'verify_recipe' in capsule['verifiers']:
                     outputs.append(dict(name='recipe', kind='evidence',
                                         criteria=['Names source pack digest, per-role target types and imatrix digest.']))
-                    verifiers.append(dict(output='recipe', verifier=tool_cid + '.verify_recipe', stage='fixture', review=True))
+                    checks.append(dict(output='recipe', tool=tool_cid + '.verify_recipe', stage='fixture'))
                 pack_criteria = [_clip(c['statement']) for c in matched_ac] + [_clip(n) for n in notes]
                 if not pack_criteria:
                     pack_criteria = [f'Output pack passes {tool_cid}.verify_pack.']
                 outputs.append(dict(name='compiled_pack', kind='evidence', criteria=pack_criteria[:MAX_CRITERIA]))
-                verifiers.append(dict(output='compiled_pack', verifier=tool_cid + '.verify_pack',
-                                      stage='native CC execution', review=True))
+                checks.append(dict(output='compiled_pack', tool=tool_cid + '.verify_pack',
+                                   stage='native CC execution'))
                 has_later_packaging = bool(final_packaging_builds - {sid})
                 if not has_later_packaging or (raw_outs and any(o['kind'] in {'source_bundle', 'image'} for o in raw_outs)):
                     outputs.append(dict(name='sources', kind='source_bundle', criteria=pack_criteria[:MAX_CRITERIA]))
-                    verifiers.append(dict(output='sources'))
                 if tool_cid in selected_reasons:
                     derive(sid, 'selected_capsule', f'{tool_cid}: {selected_reasons[tool_cid]}')
                 entry = node(
-                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
+                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, checks,
                     [str(c['id']) for c in matched_ac], scaps + ['engine.precision_lab'],
-                    capability=tool_cid + '.verify_pack',
                     extra_evidence=('mandatory_checks', 'semantic_assessment'),
                     step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
                 )
@@ -614,9 +611,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         dict(name='image', kind='image', required=False,
                              criteria=['Optional: a factory-built image of the final build with its build receipt.']),
                     ]
-                verifiers = [_judged(o) for o in outputs]
                 entry = node(
-                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
+                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, [],
                     build_reqs, scaps + HELPFUL['build'],
                     step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
                 )
@@ -658,7 +654,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 sid, 'deliver', 'deliver', step['objective'], preds,
                 [dict(name='sources', **{'from': f'{src_node}.{src_port}'})],
                 [dict(name='lab_request', kind='lab_request', criteria=deliver_criteria[:MAX_CRITERIA])],
-                [dict(output='lab_request')], all_req_ids, scaps + HELPFUL['deliver'],
+                [], all_req_ids, scaps + HELPFUL['deliver'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             entry['hands_to'] = 'lab_manager'
@@ -680,7 +676,9 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             cap = capsules.get(cid)
             if not cap or not cap.get('verifiers'):
                 continue
-            v0 = cap['verifiers'][0]
+            v0 = next((name for name in cap['verifiers'] if name in (cap['checker'] or [])), None)
+            if not v0:
+                continue
             needed = set(cap['capabilities'][v0]['changes'])
             if cid in selected_reasons or needed <= (allowed & {'process.exec', 'workspace.read'}):
                 verifier_cap = f'{cid}.{v0}'
@@ -693,21 +691,17 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=stage_criteria[:MAX_CRITERIA])
             for o in outs_spec
         ]
-        verifiers = []
-        for idx, o in enumerate(outputs):
-            if idx == 0 and verifier_cap and o['kind'] in {'diff', 'evidence'}:
-                verifiers.append(dict(output=o['name'], verifier=verifier_cap,
-                                      stage='native CC execution', review=True))
-            else:
-                verifiers.append(_judged(o))
+        checks = []
+        if verifier_cap and outputs[0]['kind'] in {'diff', 'evidence'}:
+            checks.append(dict(output=outputs[0]['name'], tool=verifier_cap, stage='native CC execution'))
 
         for cid in scaps:
             if cid in selected_reasons:
                 derive(sid, 'selected_capsule', f'{cid}: {selected_reasons[cid]}')
         entry = node(
-            sid, skind, skind, step['objective'], preds, inputs, outputs, verifiers,
+            sid, skind, skind, step['objective'], preds, inputs, outputs, checks,
             stage_req_ids, scaps + HELPFUL.get(skind, ['factory.source_workbench']),
-            capability=verifier_cap, step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+            step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
         )
         node_by_id[sid] = entry
 
@@ -723,7 +717,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     if problems:
         raise CompileError(problems)
 
-    document = dict(format='factory.node-contracts/1', nodes=nodes)
+    document = dict(format='factory.node-contracts/2', nodes=nodes)
     plan = dict(
         format='factory.plan/1',
         planner=PLANNER,

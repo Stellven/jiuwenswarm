@@ -1,6 +1,36 @@
-"""Optional passive factory roles, carried by an ordinary CC material."""
+"""Read the factory audience and material kind declared by a capsule."""
 import json
-from .ccv2 import contained
+
+from .ccv2 import contained, read_json
+
+
+def read_audience_roles(declaration, bundle):
+    cc = declaration['id']
+    descriptor = declaration.get('materials', {}).get('roles')
+    if descriptor is None:
+        raise ValueError(f'{cc}: missing factory-roles/2 roles material')
+    try:
+        path = contained(bundle, descriptor['path'])
+        if path.stat().st_size > 65536:
+            raise ValueError('roles material exceeds 64 KiB')
+        roles = read_json(path)
+        if not isinstance(roles, dict) or roles.get('format') != 'factory-roles/2':
+            raise ValueError(f'expected factory-roles/2, found {roles.get("format") if isinstance(roles, dict) else roles!r}')
+        if set(roles) != {'format', 'capabilities', 'materials'}:
+            raise ValueError('expected format, capabilities and materials')
+        for section, kinds in [('capabilities', {'tool'}), ('materials', {'reference', 'component', 'skill', 'method'})]:
+            entries = roles[section]
+            declared = set(declaration.get(section, {}))
+            if (not isinstance(entries, dict) or set(entries) - declared or
+                    declared - set(entries) - ({'roles'} if section == 'materials' else set())):
+                raise ValueError(f'{section} must classify each declared entry')
+            for name, role in entries.items():
+                if (not isinstance(role, dict) or set(role) != {'kind', 'for'} or
+                        role['kind'] not in kinds or role['for'] not in ('actor', 'checker', 'both')):
+                    raise ValueError(f'{section}.{name} needs a valid kind and for')
+        return roles
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f'{cc}: {exc}') from exc
 
 
 def read_roles(declaration, bundle, *, legacy=False):
@@ -13,6 +43,12 @@ def read_roles(declaration, bundle, *, legacy=False):
     if path.stat().st_size > 65536:
         raise ValueError('Roles material exceeds 64 KiB')
     roles = json.loads(path.read_text())
+    if isinstance(roles, dict) and roles.get('format') == 'factory-roles/2':
+        audience_roles = read_audience_roles(declaration, bundle)
+        return dict(audience_roles, **{
+            section: {name: value['kind'] for name, value in audience_roles[section].items()}
+            for section in ('capabilities', 'materials')
+        })
     if set(roles) != {'format', 'capabilities', 'materials'} or roles['format'] != 'factory-roles/1':
         raise ValueError('Invalid roles material')
     for section, allowed in [('capabilities', {'tool'}), ('materials', {'reference', 'component', 'skill', 'method'})]:

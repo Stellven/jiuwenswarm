@@ -1,13 +1,13 @@
 """Node contracts: what each step of building an inference engine takes, produces and must pass.
 
 A task contract (format 2) can carry its node contracts under
-``extensions["factory.node-contracts"]`` (schema ``schemas/node-contract-1.schema.json``).
+``extensions["factory.node-contracts"]`` (schema ``schemas/node-contract-2.schema.json``).
 Field names follow the M1 Node Execution Contract where the meaning is the same.
 
 Where node contracts sit in the pipeline::
 
     contract (with node contracts) -> planner (orders them into a task graph)
-      -> factory: scheduler + capsules + a verifier per output, node by node
+      -> factory: scheduler + CC sign-offs + one node verdict, node by node
       -> lab manager (the deliver node's lab request) -> lab agent
 
 This module only reads and checks them. ``planner.py`` turns them into a task graph,
@@ -15,37 +15,278 @@ This module only reads and checks them. ``planner.py`` turns them into a task gr
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 from pathlib import Path
+from functools import lru_cache
+
+import yaml
 
 EXTENSION = 'factory.node-contracts'
-FORMAT = 'factory.node-contracts/1'
+FORMAT = 'factory.node-contracts/2'
+LEGACY_FORMAT = 'factory.node-contracts/1'
 # Capsule evidence ladder, weakest first.
 STAGES = ('fixture', 'native CC execution', 'compile', 'runtime acceptance', 'hardware measurement')
-SCHEMA = Path(__file__).with_name('schemas') / 'node-contract-1.schema.json'
-_validator = None
-# contract.load_for_task validates the enclosing format-2 contract, which calls problems() here.
-# Reading a persisted task may defer only the verifier stage check until its node is selected.
+SCHEMA = Path(__file__).with_name('schemas') / 'node-contract-2.schema.json'
+LEGACY_SCHEMA = SCHEMA.with_name('node-contract-1.schema.json')
+# Published Muse v1 revisions are retained for evidence and superseded for admission.
+_ARCHIVED_V1 = frozenset({'muse-2bit-demo-r8', 'muse-q2-ttft-v2'})
 _reading_task = ContextVar('reading_node_contracts', default=False)
 
 
 def verifier_stage_problem(verifier):
     stage = verifier.get('stage')
-    if stage is not None and (stage not in STAGES or not verifier.get('verifier')):
+    if 'stage' in verifier and (stage not in STAGES or not verifier.get('verifier')):
         return f'a stage needs a verifier capability and is one of: {", ".join(STAGES)}'
-    if verifier.get('verifier') and not stage:
+    if verifier.get('verifier') and not stage and not _reading_task.get():
         return f'a capsule verifier requires a stage ({verifier["verifier"]})'
     return None
 
 
-def _schema_problems(document):
-    global _validator
-    if _validator is None:
-        import jsonschema
-        _validator = jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text(encoding='utf-8')))
+@lru_cache(maxsize=256)
+def _declaration(content):
+    return yaml.safe_load(content)
+
+
+def candidate_input_problem(kind, entry, declaration):
+    from jiuwenswarm.ccv2.ccv2 import port
+    name = entry['verifier']
+    capability = name.rpartition('.')[2]
+    spec = declaration['capabilities'].get(capability)
+    if spec is None:
+        return f'{name} is not a verify capability declared by {declaration["id"]}'
+    takes = spec.get('takes', {})
+    if kind == 'diff' and {'checkout', 'diff_path'}.intersection(takes):
+        return None
+    if kind == 'evidence' and any((entry.get('seal') or k not in (entry.get('inputs') or {}))
+                                  and not port(v, declaration.get('defs', {}))['optional'] for k, v in takes.items()):
+        return None
+    return f'{name} has no candidate-bound input for a {kind} output'
+
+
+def duplicate_verifiers(entries, output_field):
+    """A capsule can judge an output once, regardless of which capability it names."""
+    seen, problems = set(), []
+    for entry in entries:
+        output = entry[output_field]
+        verifier = entry.get('verifier')
+        capsule = verifier.rpartition('.')[0] if verifier else None
+        key = (output, capsule)
+        if key in seen:
+            problems.append(f'{output}: duplicate {capsule or "non-capsule"} verifier entry')
+        seen.add(key)
+    return problems
+
+
+def checker_tools(node):
+    """Yield each declared capsule checker tool and the output it judges."""
+    for bound in node['ccs']:
+        for row in bound['checker']['tools']:
+            for output in row['outputs']:
+                yield output, row
+
+
+def checker_input_path(tool, output, key):
+    cc, _, cap = tool.rpartition('.')
+    return f'ccs.{cc}.checker.tools.{output}.{cap}.inputs.{key}'
+
+
+def checker_seal_port(declaration, capability, requested=True):
+    """Resolve a requested seal from the pinned capability's declared evidence port."""
+    from jiuwenswarm.ccv2.ccv2 import port
+    verdict_ports = {'done', 'verified', 'checks', 'stage_reached', 'not_done_because'}
+    ports = []
+    for name, value in declaration['capabilities'][capability]['gives'].items():
+        if name in verdict_ports:
+            continue
+        spec = port(value, declaration.get('defs', {}))
+        if spec['kind'] == 'json' and spec.get('schema', {}).get('type', 'object') == 'object':
+            ports.append(name)
+    if isinstance(requested, str):
+        if requested in ports:
+            return requested
+        detail = f'declared evidence port is {ports[0]}' if len(ports) == 1 else f'declared evidence ports are {sorted(ports)}'
+        raise ValueError(f'{declaration["id"]}.{capability}: cannot seal {requested}; {detail}')
+    if len(ports) != 1:
+        raise ValueError(f'{declaration["id"]}.{capability}: sealing needs one declared JSON evidence port, '
+                         f'found {sorted(ports)}')
+    return ports[0]
+
+
+def retained_verifiers(previous, proposed, node_id, *, output_field='name'):
+    """Preserve every admitted entry and its stage floor across a revision."""
+    indexed = {(v[output_field], v.get('verifier')): v for v in proposed}
+    problems = []
+    for entry in previous:
+        name, verifier = entry[output_field], entry.get('verifier')
+        after = indexed.get((name, verifier))
+        label = f'{name} ({verifier or "non-capsule"})'
+        if after is None:
+            problems.append(f'{node_id}/verifiers/{label}: revision removed the verifier entry')
+        elif entry.get('stage') and (not after.get('stage') or
+                STAGES.index(after['stage']) < STAGES.index(entry['stage'])):
+            problems.append(f'{node_id}/verifiers/{name}: a capsule verifier requires a stage at least '
+                            f'{entry["stage"]} to retain its admitted requirement ({verifier})')
+    return problems
+
+
+def retained_checks(previous, proposed, node_id):
+    """The floor across final and operator revisions, independent of CC list order."""
+    from .node_finalize import _direction_problems, same
+    if ('ccs' in previous) != ('ccs' in proposed):
+        return [f'{node_id}: revision changed the node check format']
+    if 'ccs' not in previous:
+        if 'verifiers' in previous:
+            return retained_verifiers(previous['verifiers'], proposed['verifiers'], node_id, output_field='output')
+        from .node_check import outputs_of
+        return retained_verifiers(outputs_of(previous), outputs_of(proposed) if proposed else [], node_id)
+    after = {entry['cc']: entry for entry in proposed['ccs']}
+    problems = []
+    for entry in previous['ccs']:
+        cc = entry['cc']
+        if cc not in after:
+            problems.append(f'{node_id}: revision removed bound CC {cc}')
+            continue
+        if set(entry['outputs']) - set(after[cc]['outputs']):
+            problems.append(f'{node_id}/{cc}: revision removed checked outputs')
+    new_tools = {(output, row['tool']): row for output, row in checker_tools(proposed)}
+    bounds = previous.get('bounds', {})
+    slots = {slot['at'] for slot in previous.get('slots', [])}
+    for output, old in checker_tools(previous):
+        tool = old['tool']
+        where = f'{node_id}/{output}/{tool}'
+        new = new_tools.get((output, tool))
+        if new is None:
+            problems.append(f'{where}: revision removed checker tool for this output')
+            continue
+        old_seal, new_seal = old.get('seal'), new.get('seal')
+        if old_seal and (not new_seal or isinstance(old_seal, str) and new_seal != old_seal):
+            problems.append(f'{where}: revision must retain the checker seal')
+        if 'stage' in old and ('stage' not in new or STAGES.index(new['stage']) < STAGES.index(old['stage'])):
+            problems.append(f'{where}: checker stage must remain at least {old["stage"]}')
+        old_inputs, new_inputs = old.get('inputs', {}), new.get('inputs', {})
+        for key, value in old_inputs.items():
+            path = checker_input_path(tool, output, key)
+            if key not in new_inputs:
+                problems.append(f'{path}: pinned input dropped')
+            elif path in bounds:
+                problems.extend(_direction_problems(path, bounds[path], value, new_inputs[key]))
+            elif not same(value, new_inputs[key]):
+                problems.append(f'{path}: pinned input must stay unchanged')
+        if previous.get('stage') == 'preliminary':
+            for key in sorted(new_inputs.keys() - old_inputs.keys()):
+                path = checker_input_path(tool, output, key)
+                if path not in slots:
+                    problems.append(f'{path}: new checker inputs come only through a slot')
+    if previous['verifier']['review'] and not proposed['verifier']['review']:
+        problems.append(f'{node_id}: the node verifier review must stay on')
+    return problems
+
+
+_catalog = ContextVar('node_contract_catalog', default=None)
+
+
+@contextmanager
+def dispatched_catalog(host, task_id, roots=None):
+    """Resolve each dispatched node against its sealed releases during a host operation."""
+    from .final_binding import BINDING_KIND
+    from jiuwenswarm.ccv2.ccv2 import Host
+    outer = _catalog.get()
+    if outer and outer[:2] == (host.home, task_id):
+        yield
+        return
+    pins = {}
+    for row, in host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? '
+                                 'AND host_run != ? ORDER BY rowid', (task_id, BINDING_KIND, '{}')):
+        binding = json.loads(row)
+        pins[binding['node_contract']] = binding['releases']
+    token = _catalog.set((host.home, task_id, Host(host.home / 'ccstore') if pins else None, pins, roots))
+    try:
+        yield
+    finally:
+        _catalog.reset(token)
+
+
+def cc_problems(node, roots=None):
+    from .cc_roles import release_kit
+    from .node_check import capsule_folder
+    from jiuwenswarm.ccv2.roles import read_audience_roles
+    outputs = {o['name']: o for o in node['outputs']}
+    found, seen = [], set()
+    if any(o['kind'] == 'diff' for o in outputs.values()) and not node['verifier']['review']:
+        found.append('a diff requires node verifier review')
+    for entry in node['ccs']:
+        cc, checker = entry['cc'], entry['checker']
+        if cc in seen:
+            found.append(f'duplicate bound CC {cc}')
+        seen.add(cc)
+        for name in set(entry['outputs']) - outputs.keys():
+            found.append(f'{cc}: no output {name}')
+        try:
+            catalog = _catalog.get()
+            pin = catalog[3].get(node['node_id'], {}).get(cc) if catalog else None
+            if catalog and pin is None:
+                releases = {parts[cc]['release'] for parts in catalog[3].values() if cc in parts}
+                if len(releases) == 1:
+                    pin = {'release': releases.pop()}
+            if pin:
+                try:
+                    decl, folder = catalog[2].release(pin['release'])
+                except (ValueError, OSError) as exc:
+                    raise ValueError(f'Cannot read pinned release {pin["release"]}: {exc}') from exc
+                if decl['id'] != cc:
+                    raise ValueError(f'Pinned release {pin["release"]} belongs to {decl["id"]}')
+            else:
+                folder = capsule_folder(cc, roots if roots is not None or not catalog else catalog[4])
+                decl = _declaration((folder / 'cc.yaml').read_bytes())
+            release_kit(decl, folder, 'checker')
+            roles = read_audience_roles(decl, folder)
+            used = set()
+            bound_outputs = set(entry['outputs'])
+            for row in checker['tools']:
+                tool = row['tool']
+                owner, _, name = tool.rpartition('.')
+                if owner != cc or roles['capabilities'].get(name, {}).get('for') != 'checker':
+                    found.append(f'{tool} must be a checker-only capability of {cc}')
+                    continue
+                pinned = row.get('inputs', {}).keys()
+                if pinned & {'checkout', 'diff_path'}:
+                    found.append(f'{tool}: checkout and diff_path are set by the host')
+                unknown = pinned - decl['capabilities'][name].get('takes', {}).keys()
+                if unknown:
+                    found.append(f'{tool}: unknown pinned checker inputs {sorted(unknown)}')
+                for output in row['outputs']:
+                    if output not in bound_outputs:
+                        found.append(f'{tool}: {output} is not a bound output of {cc}')
+                        continue
+                    if (tool, output) in used:
+                        found.append(f'{tool}: duplicate checker tool for {output}')
+                    used.add((tool, output))
+                    if output not in outputs:
+                        continue
+                    kind = outputs[output]['kind']
+                    if row.get('seal') and kind != 'evidence':
+                        found.append(f'{tool}: sealing requires an evidence output')
+                    problem = candidate_input_problem(kind, dict(row, verifier=tool), decl)
+                    if problem:
+                        found.append(problem)
+                if row.get('seal') and all(outputs.get(o, {}).get('kind') == 'evidence' for o in row['outputs']):
+                    checker_seal_port(decl, name, row['seal'])
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            found.append(f'{cc}: {exc}')
+    return found
+
+
+@lru_cache(maxsize=2)
+def _validator(schema_path):
+    import jsonschema
+    return jsonschema.Draft202012Validator(json.loads(schema_path.read_text(encoding='utf-8')))
+
+
+def _schema_problems(document, schema_path=SCHEMA):
     return [f"{'/'.join(map(str, e.absolute_path)) or '(document)'}: {e.message}"
-            for e in sorted(_validator.iter_errors(document), key=lambda e: list(e.absolute_path))]
+            for e in sorted(_validator(schema_path).iter_errors(document), key=lambda e: list(e.absolute_path))]
 
 
 def order(nodes):
@@ -68,9 +309,46 @@ def order(nodes):
     return result
 
 
-def problems(document, contract=None):
+def _legacy_verifier_problems(node):
+    key = node['node_id']
+    outputs = [o['name'] for o in node['outputs']]
+    found = []
+    checked = [v['output'] for v in node['verifiers']]
+    found.extend(f'{key}/verifiers/{p}' for p in duplicate_verifiers(node['verifiers'], 'output'))
+    for name in set(checked) - set(outputs):
+        found.append(f'{key}/verifiers: no output {name}')
+    for output in node['outputs']:
+        if output.get('required', True) and output['name'] not in checked:
+            found.append(f'{key}/outputs/{output["name"]}: a required output needs a verifier')
+    for verifier in node['verifiers']:
+        kind = next((o['kind'] for o in node['outputs'] if o['name'] == verifier['output']), None)
+        stage_problem = verifier_stage_problem(verifier)
+        if stage_problem:
+            found.append(f'{key}/verifiers/{verifier["output"]}: {stage_problem}')
+        if verifier.get('seal') and (kind != 'evidence' or not verifier.get('verifier')):
+            found.append(f'{key}/verifiers/{verifier["output"]}: sealing needs an evidence verifier')
+        if verifier.get('inputs') and not verifier.get('verifier'):
+            found.append(f'{key}/verifiers/{verifier["output"]}: pinned inputs need a verifier capability')
+        if set(verifier.get('inputs') or {}) & {'checkout', 'diff_path'}:
+            found.append(f'{key}/verifiers/{verifier["output"]}: checkout and diff_path are set by the host')
+        if kind == 'diff' and not verifier.get('verifier') and verifier.get('review') is not True:
+            found.append(f'{key}/verifiers/{verifier["output"]}: a diff needs a capsule verifier, a blocking review or '
+                         'both (an advisory review decides nothing)')
+        if kind not in ('diff', 'evidence') and verifier.get('verifier'):
+            found.append(f'{key}/verifiers/{verifier["output"]}: capsule verifiers check diff and evidence outputs')
+        if verifier.get('review') and kind not in ('diff', 'evidence'):
+            found.append(f'{key}/verifiers/{verifier["output"]}: reviews read diffs and evidence; '
+                         f'{kind} outputs are checked by the host')
+
+    return found
+
+
+def problems(document, contract=None, *, roots=None):
     """Schema and graph problems of a node-contracts document; empty when valid."""
-    found = _schema_problems(document)
+    legacy = isinstance(document, dict) and document.get('format') == LEGACY_FORMAT
+    if legacy and ((contract or {}).get('contract_id') in _ARCHIVED_V1 or 'nodes' not in document):
+        return ['node contract format 1 uses per-output verifiers; convert it with scripts/factory/convert_node_contracts.py']
+    found = _schema_problems(document, LEGACY_SCHEMA if legacy else SCHEMA)
     if found:
         return found
     nodes = document['nodes']
@@ -108,33 +386,14 @@ def problems(document, contract=None):
                     found.append(f'{key}/inputs/{item["name"]}: no node output {source}')
                 elif producer not in node.get('predecessors', []):
                     found.append(f'{key}/inputs/{item["name"]}: {producer} must be a predecessor')
-        checked = [v['output'] for v in node['verifiers']]
-        if len(set(checked)) != len(checked):
-            found.append(f'{key}: one verifier per output')
-        for name in set(checked) - set(outputs):
-            found.append(f'{key}/verifiers: no output {name}')
-        for output in node['outputs']:
-            if output.get('required', True) and output['name'] not in checked:
-                found.append(f'{key}/outputs/{output["name"]}: a required output needs a verifier')
-        for verifier in node['verifiers']:
-            kind = next((o['kind'] for o in node['outputs'] if o['name'] == verifier['output']), None)
-            stage_problem = verifier_stage_problem(verifier)
-            if stage_problem and (verifier.get('stage') is not None or not _reading_task.get()):
-                found.append(f'{key}/verifiers/{verifier["output"]}: {stage_problem}')
-            if verifier.get('seal') and (kind != 'evidence' or not verifier.get('verifier')):
-                found.append(f'{key}/verifiers/{verifier["output"]}: sealing needs an evidence verifier')
-            if verifier.get('inputs') and not verifier.get('verifier'):
-                found.append(f'{key}/verifiers/{verifier["output"]}: pinned inputs need a verifier capability')
-            if set(verifier.get('inputs') or {}) & {'checkout', 'diff_path'}:
-                found.append(f'{key}/verifiers/{verifier["output"]}: checkout and diff_path are set by the host')
-            if kind == 'diff' and not verifier.get('verifier') and verifier.get('review') is not True:
-                found.append(f'{key}/verifiers/{verifier["output"]}: a diff needs a capsule verifier, a blocking review or '
-                             'both (an advisory review decides nothing)')
-            if kind not in ('diff', 'evidence') and verifier.get('verifier'):
-                found.append(f'{key}/verifiers/{verifier["output"]}: capsule verifiers check diff and evidence outputs')
-            if verifier.get('review') and kind not in ('diff', 'evidence'):
-                found.append(f'{key}/verifiers/{verifier["output"]}: reviews read diffs and evidence; '
-                             f'{kind} outputs are checked by the host')
+        if legacy:
+            found.extend(_legacy_verifier_problems(node))
+        else:
+            if not node['ccs'] and not (node.get('stage') == 'preliminary'
+                                      and any(slot['at'] == 'ccs' for slot in node.get('slots', []))
+                                      and (node.get('work') or {}).get('eligible_ccs')):
+                found.append(f'{key}/ccs: bind a capsule or declare an eligible capsule binding slot')
+            found.extend(f'{key}: {problem}' for problem in cc_problems(node, roots))
         if known_requirements:
             for requirement in set(node.get('requirement_ids', [])) - known_requirements:
                 found.append(f'{key}/requirement_ids: the contract has no arm, check or metric {requirement}')
@@ -174,13 +433,20 @@ def _staged_problems(staged, by_id, leaves, delivers):
     found = []
     for stage_id, stage_port, stage in ((factory_id, factory_port, factory), (runtime_id, runtime_port, runtime)):
         output = next((out for out in stage.get('outputs', []) if out['name'] == stage_port), {})
-        verifier = next((v for v in stage.get('verifiers', []) if v['output'] == stage_port), {})
-        if output.get('kind') != 'evidence' or not output.get('required', True) or not verifier.get('verifier'):
-            found.append(f'staged_release: {stage_id}.{stage_port} needs a required capsule-verified evidence output')
-        if stage_id == factory_id and not verifier.get('seal'):
-            found.append('staged_release: the factory-stage verifier must seal its output for delivery')
-        if stage_id == runtime_id and verifier.get('stage') != 'hardware measurement':
-            found.append('staged_release: the runtime verifier requires hardware measurement')
+        if 'ccs' in stage:
+            tools = [row for name, row in checker_tools(stage) if name == stage_port]
+        else:
+            tools = [row for row in stage.get('verifiers', []) if row['output'] == stage_port and row.get('verifier')]
+        if len(tools) != 1:
+            found.append(f'staged_release: {stage_id}.{stage_port} needs exactly one capsule checker tool')
+            continue
+        tool = tools[0]
+        if output.get('kind') != 'evidence' or not output.get('required', True):
+            found.append(f'staged_release: {stage_id}.{stage_port} needs a required evidence output checked by a capsule')
+        if stage_id == factory_id and not tool.get('seal'):
+            found.append('staged_release: the factory-stage checker tool must seal its output for delivery')
+        if stage_id == runtime_id and tool.get('stage') != 'hardware measurement':
+            found.append('staged_release: the runtime checker tool requires hardware measurement')
     if not delivery or factory_id not in delivery.get('predecessors', []) or runtime.get('kind') != 'measure' \
             or delivery.get('node_id') not in runtime.get('predecessors', []):
         found.append('staged_release: the factory stage must precede delivery and delivery must precede measurement')
@@ -224,7 +490,7 @@ def for_task(task):
 def node(document, node_id):
     for item in (document or {}).get('nodes', []):
         if item['node_id'] == node_id:
-            for verifier in item['verifiers']:
+            for verifier in item.get('verifiers', []):
                 problem = verifier_stage_problem(verifier)
                 if problem:
                     raise ValueError(f'Node {node_id}, output {verifier["output"]}: {problem}')
@@ -233,7 +499,9 @@ def node(document, node_id):
 
 
 def check_spec(node_contract):
-    """The task graph ``check`` a node contract implies: one entry per verified output."""
+    """Contract-owned evidence ports, part checks and node review for the task graph."""
+    if 'ccs' in node_contract:
+        return {key: node_contract[key] for key in ('outputs', 'ccs', 'verifier')}
     kinds = {o['name']: o for o in node_contract['outputs']}
     outputs = []
     for verifier in node_contract['verifiers']:
@@ -250,7 +518,6 @@ def check_spec(node_contract):
     return dict(outputs=outputs)
 
 
-
 def obligation_problems(node_contract, host_checked=()):
     """Must-keep criteria that no mandatory decision covers; empty when every one is covered.
 
@@ -263,16 +530,20 @@ def obligation_problems(node_contract, host_checked=()):
     """
     key = node_contract.get('node_id', '?')
     obligations = set(node_contract.get('evidence_obligations') or [])
-    verifiers = {v['output']: v for v in node_contract.get('verifiers', [])}
     found = []
     for output in node_contract.get('outputs', []):
         if not output.get('required', True) or not output.get('criteria'):
             continue
-        verifier = verifiers.get(output['name'], {})
+        if 'ccs' in node_contract:
+            entries = [dict(verifier=row['tool']) for name, row in checker_tools(node_contract) if name == output['name']]
+            entries.append(dict(review=node_contract['verifier']['review']))
+        else:
+            entries = [v for v in node_contract['verifiers'] if v['output'] == output['name']]
         reviewable = output['kind'] in ('diff', 'evidence')
-        if reviewable and output['name'] not in host_checked and not (verifier.get('verifier') or verifier.get('review') is True):
+        if reviewable and output['name'] not in host_checked and not any(
+                v.get('verifier') or v.get('review') is True for v in entries):
             found.append(f'{key}/outputs/{output["name"]}: its criteria have no mandatory decision (a capsule verifier, '
                          'a blocking review or a named host check; an advisory review decides nothing)')
-        if 'semantic_assessment' in obligations and reviewable and not verifier.get('review'):
+        if 'semantic_assessment' in obligations and reviewable and not any(v.get('review') for v in entries):
             found.append(f'{key}/outputs/{output["name"]}: semantic_assessment needs an independent review')
     return found

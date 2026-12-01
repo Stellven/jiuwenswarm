@@ -38,8 +38,13 @@ def node_message(c, task, state, item, checkout, first, notes=()):
     """The worker brief of one node turn: this node only."""
     from pathlib import Path
     task_id = task['task_id']
-    current = c.store.get_task(task_id)
+    from .scheduler import actor_kits, bind_dispatch
     from .taskgraph import plan_get
+    graph = plan_get(c.store, task_id)
+    node = next(n for n in graph['nodes'] if n['node_id'] == item['node_id'])
+    binding = bind_dispatch(c.store, task_id, node)
+    item = dict(item, actor_kits=actor_kits(c.store, binding))
+    current = c.store.get_task(task_id)
     message = dict(task_id=task_id, node_id=item['node_id'], decision_rev=current['current_decision_rev'],
                    graph_rev=plan_get(c.store, task_id)['rev'], evidence_cursor=current['evidence_cursor'],
                    node=item, remaining_budget=c._remaining(task, state),
@@ -51,13 +56,9 @@ def node_message(c, task, state, item, checkout, first, notes=()):
         message['checkout'] = str(checkout)
         message['parallel'] += (' Your checkout is ' + str(checkout) + ': it holds the source base with the accepted '
                                 'changes of every done predecessor committed; check your change there.')
-    if 'worker_brief' not in item:  # a reopen for a merge conflict reaches nodes without a node contract too
-        from .scheduler_actions import worker_brief_for
-        from .taskgraph import plan_get as graph
-        node = next((n for n in graph(c.store, task_id)['nodes'] if n['node_id'] == item['node_id']), None)
-        said = worker_brief_for(c.store, task_id, node) if node else None
-        if said:
-            message['worker_brief'] = said
+    message['closure'] = ('Submit candidates for each bound capsule check and act on any repair findings. Then '
+                          'submit every output candidate together to the one node verifier. Cite its passing '
+                          'verdict and all current passing sign-offs in the decision that closes this node.')
     unmerged = Path(str(checkout) + '.unmerged') if checkout else None
     if unmerged is not None and unmerged.is_dir():
         message['unmerged_diffs'] = sorted(str(p) for p in unmerged.iterdir())
@@ -90,6 +91,40 @@ async def _worker_turn(c, task_id, node_id, query, turn, session_id, checkout):
         return json.loads(out.decode().strip().splitlines()[-1]).get('error')
     except (ValueError, IndexError):
         return 'NEW_SESSION_REQUIRED' if process.returncode else None
+
+
+async def serial_node_turn(c, task, state, item, timeout):
+    """Dispatch one actor turn with the same profile and repair reservation used in parallel."""
+    from .controller import SESSION_ERRORS
+    from .parallel import node_signature
+    from .scheduler_actions import record_fix_turn
+
+    task_id, key = task['task_id'], item['node_id']
+    info = state.setdefault('nodes', {}).setdefault(key, dict(turns=0, gen=0))
+    identity = [item['final_contract'], item.get('generation')]
+    if info.get('final') != identity or state.pop('needs_context', False):
+        info.update(final=identity, gen=info['gen'] + 1, needs_context=True)
+    notes = node_notes(c, task_id, state, key)
+    checkout = c.home / 'agent-workspace' / task['source']['subpath'] if task.get('source', {}).get('subpath') else None
+    query = node_message(c, task, state, item, checkout, info.pop('needs_context', False), notes)
+    info['turns'] += 1
+    state['turns'] += 1
+    turn = state['turns']
+    c._save(task_id, state)
+    record_fix_turn(c.store, task_id, item, turn)
+    before = node_signature(c.store, task_id, key)
+    try:
+        error = await asyncio.wait_for(_worker_turn(c, task_id, key, query, turn, f'{task_id}-{key}-g{info["gen"]}',
+                                                    checkout), timeout=max(1, timeout))
+    except asyncio.TimeoutError:
+        error = 'RUNTIME_TIMEOUT'
+    if error in SESSION_ERRORS:
+        info['gen'] += 1
+        info['needs_context'] = True
+    state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', []))
+                                               | {n['note_id'] for n in notes})
+    state['idle_turns'] = 0 if item.get('capsule_repairs') or node_signature(c.store, task_id, key) != before else state.get('idle_turns', 0) + 1
+    c._save(task_id, state)
 
 
 async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
@@ -132,7 +167,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 _event(c, task_id, event='merge.conflict', node=key, record=failure['obs_id'])
                 c._save(task_id, state)
                 return
-        first = info['turns'] == 0 or info.pop('needs_context', False)
+        identity = (item['final_contract'], item.get('generation'))
+        fresh = info.get('final') != list(identity)
+        if fresh:
+            info.update(final=list(identity), gen=info['gen'] + 1, idle=0)
+        first = fresh or info['turns'] == 0 or info.pop('needs_context', False)
         info['turns'] += 1
         state['turns'] += 1
         turn = state['turns']
@@ -142,6 +181,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         c._save(task_id, state)
         before = node_signature(host, task_id, key)
         query = node_message(c, task, state, item, checkout, first, notes)
+        actions.record_fix_turn(host, task_id, item, turn)
         _event(c, task_id, event='node.start', node=key, turn=turn)
         try:
             error = await asyncio.wait_for(_worker_turn(c, task_id, key, query, turn, f'{task_id}-{key}-g{info["gen"]}',
@@ -153,7 +193,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             info['gen'] += 1
             info['needs_context'] = True
         progressed = node_signature(host, task_id, key) != before or node_attempts_active(host, task_id, key, ACTIVE)
-        info['idle'] = 0 if progressed else info['idle'] + 1
+        info['idle'] = 0 if progressed or item.get('capsule_repairs') else info['idle'] + 1
         c._save(task_id, state)
 
     async def task_turn(remaining):
@@ -224,7 +264,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
 
     try:
         while True:
-            c._scheduler_requests(task_id, state)
+            if actions.run_end(host, task_id):
+                await cancel_all()
+                return c._scheduler_end(task_id, state)
+            if not inflight:
+                c._scheduler_requests(task_id, state)
             remaining = c._remaining(task, state)
             if remaining['wall_clock_s'] <= 0:
                 await cancel_all()
@@ -246,14 +290,13 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 elif not current(host, task_id):
                     await c.sleep(min(1, remaining['wall_clock_s']))
                 continue
+            actions.close_failed_attempts(host, task_id, busy)
             failures = actions.failures(host, task_id)
             for item in failures:
                 key = item['node_id']
                 if key in busy or key in stuck:
                     continue
-                if item['attempts'] >= item['max_attempts']:
-                    c._scheduler_gave_up(task_id, state, key, 'revise', 'cap', item['check_id'])
-                elif item['check_id'] in failed_retries:
+                if item['check_id'] in failed_retries:
                     # A recovered check that returned a verdict gets the same revision opportunity as in serial.
                     inflight['revise', key] = asyncio.create_task(scheduler_node(key, item['check_id']))
                     busy.add(key)
@@ -292,17 +335,18 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 key for key, n in graph_nodes.items()
                 if n.get('state') == 'running' or node_attempts_active(host, task_id, key, ACTIVE)}
             held = {r: key for key in occupied if key in graph_nodes for r in hold(graph_nodes[key])}
+            pending_checks = actions.pending_decisions(host, task_id, busy)
             blocked = {}
             for item in work['runnable']:
                 key = item['node_id']
                 info = nodes.get(key, {})
-                if key in busy:
+                if key in busy or key in pending_checks:
                     continue
                 if key in merge_failed and merge_failed[key]['graph_rev'] == work['graph_rev']:
                     blocked[key] = 'merge conflict: record ' + merge_failed[key]['record']
                 elif key in stuck:
                     continue
-                elif info.get('idle', 0) >= STALL_TURNS:
+                elif info.get('final') == [item['final_contract'], item.get('generation')] and info.get('idle', 0) >= STALL_TURNS:
                     blocked[key] = f'stalled: {STALL_TURNS} consecutive turns changed nothing on it'
                 elif per_node is not None and info.get('turns', 0) >= per_node:
                     blocked[key] = f'used its {per_node} node turns'
@@ -325,6 +369,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 await drain(min(15, remaining['wall_clock_s']))
                 continue
             # Nothing in flight and nothing dispatched.
+            if pending_checks:
+                await c.sleep(min(1, remaining['wall_clock_s']))
+                continue
             if any(a['state'] in ACTIVE for a in c._snapshot(task_id)['attempts']):
                 await c.sleep(min(15, remaining['wall_clock_s']))
                 c._save(task_id, state)

@@ -261,6 +261,14 @@ def admission_problems(report, package, request_id=None):
     executable = (engine.get('executable') or {}).get('sha256')
     if executable and admission.get('executable_sha256') != executable:
         found.append('admission/executable_sha256: differs from the sealed engine executable')
+    pack = release['document'].get('pack')
+    if pack:
+        from .release import pack_identity
+
+        admitted_pack = admission.get('pack') or {}
+        for field, value in pack_identity(pack).items():
+            if admitted_pack.get(field) != value:
+                found.append(f'admission/pack/{field}: differs from the sealed pack')
     return found
 
 

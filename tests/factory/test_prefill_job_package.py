@@ -56,8 +56,8 @@ def test_actual_host_prefill_job_evidence_method_component_qualification_chain(j
     assert declaration['version'] == '1.2.1'
     from jiuwenswarm.ccv2.roles import read_roles
     roles = read_roles(declaration, PACKAGE)
-    assert roles['materials']['component'] == 'component'
-    assert roles['materials']['integration'] == 'skill'
+    assert roles['materials']['component']['kind'] == 'component'
+    assert roles['materials']['integration']['kind'] == 'skill'
     assert call('inspect')['result']['execution_performed'] is False
     published = call('publish', type='observation', record=dict(obs_id='seed', kind='report',
         values={'status': 'success'}))

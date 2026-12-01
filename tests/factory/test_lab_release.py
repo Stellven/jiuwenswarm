@@ -174,9 +174,28 @@ def test_two_machine_delivery_moves_each_blob_once_and_admits_before_launch(fact
     assert values['admitted_image']['manifest_digest'] == sealed['document']['engine']['manifest']['digest']
     assert values['admitted_launch_digest'] == sealed['document']['launch']['digest']
     assert values['admitted_executable_sha256'] == hashlib.sha256(EXECUTABLE).hexdigest()
+    assert values['admitted_pack_sha256'] == hashlib.sha256(
+        release.canonical(sealed['document']['pack']['members']).encode()).hexdigest()
     names = json.loads(store.artifact_bytes('lt', values['files'][0]['artifact_id']))
     assert names == ['tiny-00001-of-00002.gguf', 'tiny-00002-of-00002.gguf']
     assert not any(str(store.home) in json.dumps(m.get('body')) for m in Mailbox(served).messages(request)[0])
+
+
+def test_report_refuses_a_different_admitted_pack(factory, tmp_path):
+    store, root, base = factory
+    box = Mailbox(tmp_path / 'mailbox')
+    manager = LabManager(store, box, route='mailbox')
+    sealed, subjects = seal(manager, root, base, tmp_path, pack(tmp_path))
+    composed = manager.compose('lt', lab_task(subjects), release=sealed['release_digest'])
+    request = manager.send('lt', composed['package_id'], 'wrong-pack')['request_id']
+    agent = LabAgent(box, 'spark-lab', 'command', 'spark-gb10')
+    admission = agent.admit(request)
+    assert admission['decision'] == 'admitted'
+    from jiuwenswarm.factory.lab_manager import admission_problems
+
+    report = {'admission': dict(admission, pack=dict(admission['pack'], sha256='0' * 64))}
+    assert admission_problems(report, box.package(request), request) == [
+        'admission/pack/sha256: differs from the sealed pack']
 
 
 def test_a_remote_lab_agent_pulls_only_what_its_cache_lacks(factory, server, tmp_path):

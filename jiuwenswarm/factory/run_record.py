@@ -6,12 +6,11 @@ import json
 from . import node_check, parallel, run_pause, scheduler, scheduler_actions, taskgraph
 from .contract_v2 import schema_errors
 from .node_contract import from_contract
-from .node_finalize import is_preliminary
 from .redact import sanitize
 from .release import digest_of
 from .store import NotFound
 
-SCHEMA = 'factory.run-record/1'
+SCHEMA = 'factory.run-record/2'
 MEDIA_TYPE = 'application/vnd.factory.run-record+json'
 CONTRACT_KIND = 'release_contract'
 
@@ -178,6 +177,35 @@ def _check(store, task_id, obs):
                 **{k: v[k] for k in ('reason', 'generation', 'binding', 'request_seq', 'diff_sha256', 'refs') if k in v})
 
 
+def _decision(store, task_id, obs, bindings):
+    values = obs['values']
+    record = _check(store, task_id, obs)
+    record.pop('verifier')
+    output = values['output']
+    binding = bindings.get(values['binding'])
+    if binding is None or binding['node_id'] != values['node_id']:
+        raise ValueError(f'Decision {obs["obs_id"]} has no matching dispatch binding')
+    record.update(verdict=values['outcome'], session=values.get('session_id'),
+                  candidates=values['candidates'], reply=values.get('agent_reply'))
+    record['measurements'] = [_check(store, task_id, store._get('observations', task_id, row['obs_id']))
+                              for row in values.get('measurements', [])]
+    if output == 'node':
+        record.update(issues=values.get('issues', []), signoffs=values['signoffs'])
+    else:
+        cc = output.removeprefix('cc:')
+        pin = binding['releases'].get(cc)
+        if pin is None or values.get('release', pin['release']) != pin['release']:
+            raise ValueError(f'Capsule check {obs["obs_id"]} differs from its pinned release')
+        if values['outcome'] == 'pass' and (not values.get('kit_version') or not values.get('session_id')):
+            raise ValueError(f'Passing capsule check {obs["obs_id"]} has no checker kit or session')
+        kit = values.get('kit_version')
+        tools = values.get('tool_rows')
+        record.update(cc=cc, release=pin['release'], checker_kit_digest=digest_of(kit) if kit is not None else None,
+                      tool_rows_digest=digest_of(tools) if tools is not None else None,
+                      findings=values.get('findings', []), rules=(values.get('agent_reply') or {}).get('rules', []))
+    return record
+
+
 def _check_links(store, task_id, nodes, actions):
     requests = {a['obs_id']: a['kind'] for a in actions}
     parents = {'cc_request_dispatch': scheduler_actions.CC_REQUEST_KIND,
@@ -205,7 +233,16 @@ def _check_links(store, task_id, nodes, actions):
         finals = {(f['digest'], f['previous_digest'], f['failed_check']) for f in node['finals'] if 'revision' in f}
         if revised != finals:
             raise ValueError(f'Final and revision records disagree for node {node["node_id"]}')
-        failures = {c['obs_id'] for c in node['checks'] if c['state'] == 'finished' and not c['passed']}
+        signoffs = {c['obs_id']: c for c in node['cc_signoffs']}
+        decisions = [*signoffs.values(), *node['node_verdicts']]
+        failures = {c['obs_id'] for c in decisions if c['verdict'] == 'fail'}
+        for verdict in node['node_verdicts']:
+            for cc, obs_id in verdict['signoffs'].items():
+                signed = signoffs.get(obs_id)
+                if (signed is None or signed['cc'] != cc or not signed['passed']
+                        or signed['binding'] != verdict['binding']
+                        or any(verdict['candidates'].get(k) != v for k, v in signed['candidates'].items())):
+                    raise ValueError(f'Node verdict {verdict["obs_id"]} cites an invalid sign-off {obs_id}')
         for _, _, failed_check in revised:
             if failed_check in failures:
                 continue
@@ -223,24 +260,38 @@ def _snapshot(store, task_id):
     task = store.get_task(task_id)
     contract, declared = _contract(store, task)
     graph = taskgraph.plan_get(store, task_id)
+    from .final_binding import BINDING_KIND
+    bindings = {v['digest']: v for _, v, _ in scheduler._host_records(store, task_id, BINDING_KIND)}
     nodes = {n['node_id']: dict(node_id=n['node_id'], state=n['state'], preliminary_digest=None, finals=[], revisions=[],
-                                turns=[], turn_outcomes=[], scheduler_gave_up=[], checks=[]) for n in graph['nodes']}
+                                turns=[], turn_outcomes=[], scheduler_gave_up=[], cc_signoffs=[], node_verdicts=[]) for n in graph['nodes']}
     buckets = {scheduler.TURN_KIND: 'turns', scheduler.TURN_END_KIND: 'turn_outcomes',
                scheduler_actions.REVISION_KIND: 'revisions', 'scheduler_gave_up': 'scheduler_gave_up'}
     actions, pause_history = [], []
     integration = None
     kinds = (*buckets, run_pause.KIND, scheduler.REFUSAL_KIND, node_check.KIND, parallel.INTEGRATION_KIND,
-             scheduler_actions.MERGE_REOPEN_KIND, 'scheduler_check_stale')
+             scheduler_actions.MERGE_REOPEN_KIND, scheduler_actions.END_KIND, scheduler_actions.FIX_TURN_KIND,
+             'capsule_check', 'node_verdict', 'node_check', 'scheduler_check_stale')
     # Decode the selected observations at this snapshot, preserving the host_run boundary.
     rows = store._db.execute(f'SELECT * FROM observations WHERE task_id=? AND (kind IN '
                              f'({",".join("?" for _ in kinds)}) OR kind GLOB ? OR kind GLOB ?) ORDER BY rowid',
                              (task_id, *kinds, 'cc_request*', 'replan_*'))
-    for row in rows:
-        obs = store._decode('observations', row)
+    observations = [store._decode('observations', row) for row in rows]
+    measurements = {row['obs_id'] for obs in observations if 'subjects' in obs['values']
+                    for row in obs['values'].get('measurements', [])}
+    for obs in observations:
         kind, obs_id = obs['kind'], obs['obs_id']
         try:
-            if kind == node_check.KIND:
-                nodes[obs['values']['node_id']]['checks'].append(_check(store, task_id, obs))
+            if kind in {node_check.KIND, 'capsule_check', 'node_verdict', 'node_check'}:
+                values = obs['values']
+                if 'subjects' not in values:
+                    if obs_id not in measurements and values.get('format') != node_check.FORMAT:
+                        raise ValueError(f'Legacy node_check observation {obs_id} cannot enter a format-2 run record')
+                    continue
+                output = values['output']
+                if output != 'node' and not output.startswith('cc:'):
+                    raise ValueError(f'Unknown decision selector {output} in {obs_id}')
+                bucket = 'node_verdicts' if output == 'node' else 'cc_signoffs'
+                nodes[values['node_id']][bucket].append(_decision(store, task_id, obs, bindings))
             elif obs['host_run'] or kind == scheduler.REFUSAL_KIND:
                 values = dict(obs['values'], obs_id=obs_id)
                 if kind in buckets:
@@ -271,17 +322,14 @@ def _snapshot(store, task_id):
         retired = n['state'] in taskgraph.TERMINAL
         if retired:
             node['retired_declaration'] = _retired_declaration(store, task_id, n, graph['history']) if name else None
-        if name is None:
-            continue
         declaration = node['retired_declaration'] if retired else (declared or {}).get(name)
         if declaration is not None:
-            if is_preliminary(declaration):
-                node['preliminary_digest'] = digest_of(declaration)
+            node['preliminary_digest'] = digest_of(dict(declaration, stage='preliminary'))
         elif node['turns'] or node['finals']:
             observations = [(t['issued'], t['preliminary_digest']) for t in node['turns']]
             observations.extend((f['created'], f['preliminary_digest']) for f in node['finals'])
             node['preliminary_digest'] = max(observations, key=lambda item: item[0])[1]
-        elif not retired:
+        elif name is not None and not retired:
             raise ValueError(f'No stored contract declaration or preliminary digest for node {n["node_id"]}')
 
     _check_links(store, task_id, nodes, actions)
@@ -294,7 +342,8 @@ def _snapshot(store, task_id):
         else:
             changes.append(integration['failed'])
         for change in changes:
-            if not any(c['obs_id'] == change['check'] for c in nodes[change['node_id']]['checks']):
+            if not any(change['check'] in (verdict['obs_id'], *(m['obs_id'] for m in verdict['measurements']))
+                       for verdict in nodes[change['node_id']]['node_verdicts']):
                 raise ValueError(f'Integration cites missing node check {change["check"]}')
     decisions = [store._decode('decisions', row) for row in store._db.execute(
         'SELECT * FROM decisions WHERE task_id=? ORDER BY rev', (task_id,))]
@@ -316,7 +365,7 @@ def run_record(store, task_id):
                 document = _snapshot(store, task_id)
     except (KeyError, TypeError) as exc:
         raise ValueError(f'Incomplete run record for task {task_id}: {exc}') from exc
-    problems = schema_errors(document, 'run-record-1.schema.json')
+    problems = schema_errors(document, 'run-record-2.schema.json')
     if problems:
         raise ValueError('Invalid run record: ' + '; '.join(problems))
     if sanitize(document) != document:

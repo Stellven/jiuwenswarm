@@ -22,3 +22,5 @@ fail that row. The fixture also verifies stock mode and matching model and execu
 swap a same-size pack, interleave different tenant identities and require a miss when identity
 differs. For persistence work, exercise interrupted publication and a restore lease across
 replacement. The current configuration fixture establishes only in-process reuse.
+
+For a Muse R9 runtime sign-off, verify the host-bound measurement manifest with the pinned scoring policy. Halt with `cant_tell` when measurement lineage or required raw receipts are unavailable.

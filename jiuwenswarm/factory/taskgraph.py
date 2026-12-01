@@ -5,6 +5,7 @@ durability boundary as decisions. No registry, graph executor or polling loop.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -89,7 +90,7 @@ def _validate(nodes, component_cc=None, *, replaying=False):
             from .node_check import validate_spec
             for field in ('check', 'preliminary_check'):
                 if field in node:
-                    validate_spec(node[field])
+                    validate_spec(node[field], node_id=node.get('node_contract') or node['node_id'])
         if 'node_contract' in node and (not isinstance(node['node_contract'], str) or not node['node_contract']):
             raise ValueError('node_contract names a node contract of the task contract')
         if 'hold' in node and (not isinstance(node['hold'], str) or not node['hold'].strip()):
@@ -149,9 +150,11 @@ def _descendants(nodes, key):
 
 def _unfinalize(node):
     """Drop the node's final contract and the checks it implied (back to the preliminary contract's checks)."""
-    node.pop('final_contract', None)
-    if 'preliminary_check' in node:
-        node['check'] = node.pop('preliminary_check')
+    if node.pop('final_contract', None):
+        if 'preliminary_check' in node:
+            node['check'] = node.pop('preliminary_check')
+        else:
+            node.pop('check', None)
 
 
 def _restart(node, reason, since=None):
@@ -497,7 +500,9 @@ def _apply_patch(host, task_id, patch, expected_graph_rev, decision_rev, *, read
 
 def plan_patch(store, task_id, patch, expected_graph_rev, decision_rev):
     host = _host(store, task_id, write=True)
-    with host._transaction():
+    from .node_check import closure_checks
+    from .node_contract import dispatched_catalog
+    with dispatched_catalog(host, task_id), closure_checks(host, task_id, patch), host._transaction():
         return _apply_patch(host, task_id, patch, expected_graph_rev, decision_rev,
                             readable=getattr(store, 'readable', ()))
 
@@ -538,7 +543,7 @@ def revise_changes(task, nodes, contracts, finals, reason, busy=()):
     * A running node must not change. ``busy`` names nodes with a queued or running attempt: they count as
       running even before the graph has reconciled them.
     """
-    from .node_contract import check_spec, order
+    from .node_contract import check_spec, order, retained_checks
     from .node_finalize import digest, is_preliminary
     from .planner import graph_nodes
     by_id = {c['node_id']: c for c in contracts['nodes']}
@@ -615,6 +620,9 @@ def revise_changes(task, nodes, contracts, finals, reason, busy=()):
                 check = node.get('check')  # finalized under this very preliminary contract: it stands
             else:
                 unfinalize = True
+        old_spec = node.get('preliminary_check') if unfinalize else node.get('check')
+        if old_spec:
+            problems.extend(retained_checks(old_spec, check, key))
         depends = dependencies(name, node['depends_on'])
         capability = (contract.get('work') or {}).get('capability')
         if node['title'] != contract['objective']:  # the planner's title: the contract objective
@@ -680,17 +688,32 @@ def _post_load_repin(host, task, graph, attempts, previous, candidate, staged, p
     old_nodes, new_nodes = (from_contract(contract)['nodes'] for contract in (previous, candidate))
     if [n['node_id'] for n in new_nodes] != [n['node_id'] for n in old_nodes]:
         raise ValueError('A post-load amendment must retain the staged graph nodes')
-    scoring_fields = {'outputs', 'verifiers', 'briefing', 'objective', 'node_limits'}
+    from .node_contract import checker_tools
     for old, new in zip(old_nodes, new_nodes):
-        edited = scoring_fields if old['node_id'] == runtime_contract else set()
+        checker_field = 'ccs' if 'ccs' in old else 'verifiers'
+        edited = {'outputs', checker_field, 'briefing', 'objective', 'node_limits'} \
+            if old['node_id'] == runtime_contract else set()
         if any(old.get(key) != new.get(key) for key in (old.keys() | new.keys()) - edited):
             raise ValueError(f'A post-load amendment cannot change {old["node_id"]} outside its runtime checker')
         if edited:
             if new['node_limits'] != dict(old['node_limits'], gpu_launches=0):
                 raise ValueError('A post-load amendment must close the measurement node GPU budget')
-            old_check = next(v for v in old['verifiers'] if v['output'] == runtime_output)
-            new_check = next(v for v in new['verifiers'] if v['output'] == runtime_output)
-            if new_check != dict(old_check, seal='result', inputs={'policy': policy['policy']}):
+            expected = copy.deepcopy(old[checker_field])
+            if checker_field == 'ccs':
+                tools = [row for name, row in checker_tools({'ccs': expected}) if name == runtime_output]
+                if len(tools) != 1:
+                    raise ValueError('The runtime stage requires one measurement checker')
+                row, = tools
+                if row['outputs'] != [runtime_output]:
+                    raise ValueError('The measurement checker must be scoped to the runtime output')
+                row.update(seal=True, inputs={'policy': policy['policy']})
+            else:
+                tools = [row for row in expected if row['output'] == runtime_output and row.get('verifier')]
+                if len(tools) != 1:
+                    raise ValueError('The runtime stage requires one measurement checker')
+                row, = tools
+                row.update(seal='result', inputs={'policy': policy['policy']})
+            if new[checker_field] != expected:
                 raise ValueError('A post-load amendment must retain the runtime verifier and pin its new scoring policy')
 
     runtimes = [node for node in graph['nodes'] if node.get('node_contract') == runtime_contract
@@ -1016,7 +1039,12 @@ def reconcile(store, task_id, expected_graph_rev, decision_rev):
     host = _host(store, task_id, write=True)
     _revision(expected_graph_rev)
     _revision(decision_rev)
-    with host._transaction():
+    from .node_check import closure_checks
+    # Reconciliation confirms graph revision, attempts and decisive check IDs under its write lock.
+    graph = plan_get(host, task_id)
+    attempts = {r['attempt_id']: host._decode('attempts', r) for r in host._db.execute(
+        'SELECT * FROM attempts WHERE task_id=?', (task_id,))}
+    with closure_checks(host, task_id, reconcile_patch(graph, attempts)), host._transaction():
         graph = plan_get(host, task_id)
         if graph['rev'] != expected_graph_rev:
             raise StaleRevision('Current plan revision differs from expected_graph_rev')

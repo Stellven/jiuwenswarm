@@ -9,7 +9,7 @@
       "kind": "tool"
     },
     "plan": {
-      "for": "actor",
+      "for": "checker",
       "kind": "tool"
     },
     "prefix": {
@@ -29,6 +29,10 @@
       "kind": "tool"
     },
     "verify_pins": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_runtime_stage": {
       "for": "checker",
       "kind": "tool"
     }

@@ -1,7 +1,7 @@
 {
   "capabilities": {
     "inspect_scale_layout": {
-      "for": "actor",
+      "for": "checker",
       "kind": "tool"
     },
     "scale_inventory": {

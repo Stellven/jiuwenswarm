@@ -254,7 +254,8 @@ def verify_unit(store, task_id, release, unit_id, evidence_id):
     return {'verification': result, 'observation_id': _save(store, task_id, 'cc_unit_verification', result)}
 
 
-def assess_admission(store, task_id, policy_id, verification_ids):
+def evaluate_admission(store, task_id, policy_id, verification_ids):
+    """Recheck a frozen policy and its evidence without publishing another observation."""
     _names(verification_ids, 'verification_ids', 32)
     configuration = store.get_task(task_id).get('constraints', {}).get('cc_qualification', {})
     policies = configuration.get('policies', []) if isinstance(configuration, dict) else []
@@ -317,6 +318,11 @@ def assess_admission(store, task_id, policy_id, verification_ids):
         authority='No execution, installation, session grants or promotion; normal host admission remains mandatory.',
         runtime_qualified=False, scientific_benefit='not_evaluated', execution_authorized=False,
         promotion_authorized=False)
+    return result
+
+
+def assess_admission(store, task_id, policy_id, verification_ids):
+    result = evaluate_admission(store, task_id, policy_id, verification_ids)
     return {'eligibility': result, 'observation_id': _save(store, task_id, 'cc_admission_assessment', result)}
 
 

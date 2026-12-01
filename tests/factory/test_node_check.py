@@ -192,7 +192,7 @@ def test_background_worker_and_command_reviewer(setup, tmp_path, monkeypatch):
     store, ccs, checkout = setup
     script = tmp_path / 'review.py'
     script.write_text('import json, os, sys\nprompt = sys.stdin.read()\n'
-                      'leaked = [k for k in os.environ if k.startswith(("FACTORY_", "JIUWENSWARM_"))]\n'
+                      'leaked = [k for k in os.environ if k.startswith(("FACTORY_", "JIUWENSWARM_")) and k != "FACTORY_REVIEW_ROLE"]\n'
                       'print(json.dumps(dict(verdict="pass" if not leaked and "+int a = 5;" in prompt else "fail", '
                       'summary=os.getcwd() + " " + ",".join(leaked), findings=[])))\n')
     monkeypatch.setenv('FACTORY_REVIEW_CMD', f'{sys.executable} {script}')

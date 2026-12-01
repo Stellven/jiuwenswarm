@@ -10,14 +10,16 @@ from jiuwenswarm.factory.scheduler_brief import ccs_root
 from jiuwenswarm.factory import final_binding, node_check, node_contract, scheduler, wiring_fixture
 from test_node_check import PASS, Reviewer, setup
 from test_node_check_binding import ccs, checkout, prelim
+from test_node_kit_fixtures import RoleReviewer, check_diff, complete_diff
 from test_node_contracts import tiny_nodes
 from test_node_finalize import good_final
 
 
 @pytest.fixture
-def dispatched(prelim, ccs):
-    store, checks, checkout = prelim
-    scheduler.finalize(store, 'pf', 'integrate', good_final(), 'tolerance 2')
+def dispatched(store, tmp_path, ccs, checkout):
+    from test_node_check_binding import new_task
+    new_task(store, tmp_path, 'pf', tiny_nodes())
+    checks = node_check.NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     binding = final_binding.freeze_binding(store, 'pf', 'integrate', ccs_roots=checks.ccs_roots)
     (checkout / 'a.c').write_text('int a = 1;\n')
     return checks, checkout, ccs / 'thing', binding['releases']['test.build_thing']['release']
@@ -29,9 +31,9 @@ def test_check_uses_the_dispatch_folder_when_another_root_shadows_it(dispatched,
     shutil.copytree(folder, shadow)
     (shadow / 'METHOD.md').write_text('A different method.')
     checks.ccs_roots = [shadow.parent]
-    result = checks.start('pf', 'integrate', checkout=checkout, background=False)
-    assert result['passed'] and result['verifier']['release'] == pinned
-    assert 'Keep the feature off by default' in checks.reviewer.prompts[0]
+    result = check_diff(checks, 'pf', checkout)
+    assert result['passed'] and result['release'] == pinned
+    assert 'validation' in checks.reviewer.packets[0]['materials'] and 'method' not in checks.reviewer.packets[0]['materials']
 
 
 @pytest.mark.parametrize('when', ['before_check', 'during_prepare'])
@@ -43,8 +45,8 @@ def test_drift_reports_both_digests(dispatched, monkeypatch, when):
 
     if when == 'before_check':
         drift()
-        with pytest.raises(node_check.CheckError) as exc:
-            checks.start('pf', 'integrate', checkout=checkout, background=False)
+        with pytest.raises(ValueError) as exc:
+            check_diff(checks, 'pf', checkout)
         message = str(exc.value)
     else:
         prepare = checks._prepare_verifier
@@ -55,7 +57,7 @@ def test_drift_reports_both_digests(dispatched, monkeypatch, when):
             return verifier
 
         monkeypatch.setattr(checks, '_prepare_verifier', change_after_prepare)
-        result = checks.start('pf', 'integrate', checkout=checkout, background=False)
+        result = check_diff(checks, 'pf', checkout)
         assert result['outcome'] == 'error'
         message = result['reason']
     assert 'test.build_thing' in message and pinned in message and final_binding.release_digest(folder) in message
@@ -67,9 +69,9 @@ def test_unreadable_sealed_release_names_the_pin(dispatched):
     assert host.prepare(folder) == pinned
     _, bundle = host.release(pinned)
     (bundle / 'run.py').write_text('# corrupt sealed implementation\n')
-    with pytest.raises(node_check.CheckError) as exc:
-        checks.start('pf', 'integrate', checkout=checkout, background=False)
-    assert 'test.build_thing' in str(exc.value) and pinned in str(exc.value) and 'found' in str(exc.value)
+    with pytest.raises(ValueError) as exc:
+        check_diff(checks, 'pf', checkout)
+    assert 'test.build_thing' in str(exc.value) and pinned in str(exc.value) and 'release' in str(exc.value).lower()
 
 
 def test_malformed_declaration_has_no_release_digest(tmp_path):
@@ -78,10 +80,15 @@ def test_malformed_declaration_has_no_release_digest(tmp_path):
         final_binding.release_digest(tmp_path)
 
 
-def test_capsule_contract_verifier_needs_a_stage():
+def test_capsule_contract_preserves_an_optional_verifier_stage(ccs):
     document = tiny_nodes()
-    del document['nodes'][0]['verifiers'][0]['stage']
-    assert any('integrate/verifiers/change' in p and 'stage' in p for p in node_contract.problems(document))
+    del document['nodes'][0]['ccs'][0]['checker']['tools'][0]['stage']
+    assert node_contract.problems(document) == []
+    node = document['nodes'][0]
+    assert 'stage' not in next(node_check.tool_entries(node_contract.check_spec(node)))
+    node['ccs'][0]['checker']['tools'][0]['stage'] = 'runtime acceptance'
+    entry, = node_check.tool_entries(node_contract.check_spec(node))
+    assert not node_check.assess(receipt(), entry['stage'])[0]  # only compile passed
 
 
 def receipt(*rows):
@@ -99,10 +106,13 @@ def test_rows_not_run_are_named_and_do_not_reach_a_stage(status):
 
 
 @pytest.mark.parametrize('detail', ['g++ unavailable', 'g++ is unavailable', 'g++ unavailable.', 'cmake not found'])
-def test_capsule_missing_tool_details_are_infrastructure_errors(detail):
-    row = dict(name='syntax', stage='compile', status='skipped', detail=detail)
-    with pytest.raises(node_check.ExecutionError, match='cmake' if 'cmake' in detail else r'g\+\+'):
-        node_check.assess(receipt(row), 'fixture')
+@pytest.mark.parametrize('status', ['fail', 'skipped'])
+def test_tool_names_in_detail_follow_the_row_status(detail, status):
+    row = dict(name='syntax', stage='compile', status=status, detail=detail)
+    passed, reached, reason = node_check.assess(receipt(row), 'compile')
+    assert reached == ('compile' if status == 'skipped' else None)
+    assert passed is (status == 'skipped')
+    assert ('syntax (skipped)' if passed else 'checks failed: syntax') in reason
 
 
 @pytest.mark.parametrize('state', ['succeeded', 'blocked'])
@@ -145,10 +155,10 @@ def test_unapproved_host_scoped_verifier_never_runs_normally(setup, monkeypatch)
 def test_queued_check_refuses_changed_capsule_before_calling(dispatched, monkeypatch):
     checks, checkout, folder, pinned = dispatched
     monkeypatch.setattr(node_check, '_spawn', lambda *args, **kwargs: None)
-    queued = checks.start('pf', 'integrate', checkout=checkout)
+    queued = check_diff(checks, 'pf', checkout, background=True)
     (folder / 'run.py').write_text('# replaced while the worker was queued\n')
     monkeypatch.setattr(checks, '_call_verifier', lambda *args: pytest.fail('dispatch binding changed'))
-    result = checks.work(checks.store.home / 'node-checks' / queued['check_id'])
+    result = checks._decide(json.loads((checks._root() / queued['check_id'] / 'request.json').read_text()))
     assert result['outcome'] == 'error' and not result['passed']
     assert pinned in result['reason'] and final_binding.release_digest(folder) in result['reason']
 
@@ -176,16 +186,13 @@ def test_a_cached_verdict_cannot_bypass_operator_approval(setup, monkeypatch):
     assert result['outcome'] == 'error' and wiring_fixture.POLICY_FILE in result['reason']
 
 
-def test_missing_verifier_prevents_dispatch_until_it_is_available(prelim):
-    store, checks, checkout = prelim
-    scheduler.finalize(store, 'pf', 'integrate', good_final(), 'tolerance 2')
+def test_missing_verifier_prevents_dispatch_until_it_is_available(store, tmp_path, ccs):
+    from test_node_check_binding import new_task
+    new_task(store, tmp_path, 'pf', tiny_nodes())
     with pytest.raises(ValueError, match='No capsule test.build_thing'):
-        final_binding.freeze_binding(store, 'pf', 'integrate')
+        final_binding.freeze_binding(store, 'pf', 'integrate', ccs_roots=[tmp_path / 'empty'])
     assert final_binding.frozen_binding(store, 'pf', 'integrate') is None
-    binding = final_binding.freeze_binding(store, 'pf', 'integrate', ccs_roots=checks.ccs_roots)
-    (checkout / 'a.c').write_text('int a = 1;\n')
-    result = checks.start('pf', 'integrate', checkout=checkout, background=False)
-    assert result['passed'] and result['verifier']['release'] == binding['releases']['test.build_thing']['release']
+    assert final_binding.freeze_binding(store, 'pf', 'integrate', ccs_roots=[ccs])['releases']['test.build_thing']
 
 
 def test_evidence_verifier_uses_its_frozen_release(store, tmp_path, ccs):
@@ -194,44 +201,39 @@ def test_evidence_verifier_uses_its_frozen_release(store, tmp_path, ccs):
 
     document = tiny_nodes()
     node = document['nodes'][0]
-    node['stage'] = 'preliminary'
     node['outputs'][0]['kind'] = 'evidence'
-    node['verifiers'][0]['verifier'] = 'test.pack_thing.verify'
+    node['ccs'][0].update(cc='test.pack_thing', checker={'tools': [{'tool':'test.pack_thing.verify', 'outputs': ['change']}]})
     new_task(store, tmp_path, 'ev', document)
-    final = draft_final(node)
-    final['work']['bound_ccs'] = ['factory.evidence']
-    final['outputs'][0]['criteria'].append('Check the cited pack.')
-    admission = scheduler.finalize(store, 'ev', 'integrate', final, 'check the pack')
-    assert admission['admitted'], admission['problems']
     binding = final_binding.freeze_binding(store, 'ev', 'integrate', ccs_roots=[ccs, ccs_root()])
     pack = tmp_path / 'pack'
     pack.write_bytes(b'candidate pack')
     evidence = store.append_observation('ev', dict(kind='measurement', values=dict(node_id='integrate', pack=str(pack))))
-    checks = node_check.NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[tmp_path / 'empty'])
-    result = checks.start('ev', 'integrate', refs={'evidence_ids': [evidence['obs_id']]},
-                          verifier_inputs={'pack': str(pack)}, background=False)
-    assert result['passed'] and result['verifier']['release'] == binding['releases']['test.pack_thing']['release']
+    checks = node_check.NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
+    result = checks.start('ev', 'integrate', 'cc:test.pack_thing', step_claim='pack inspected',
+                          candidates={'change': {'refs': {'evidence_ids':[evidence['obs_id']]},
+                                                 'verifier_inputs': {'pack':str(pack)}}}, background=False)
+    assert result['passed'] and result['release'] == binding['releases']['test.pack_thing']['release']
 
 
 def test_closure_refuses_an_existing_pass_for_another_release(dispatched):
     from test_node_check_binding import update
 
     checks, checkout, _, pinned = dispatched
-    passed = checks.start('pf', 'integrate', checkout=checkout, background=False)
-    [row] = node_check.checks_for(checks.store, 'pf', 'integrate')
-    # A host observation as written when a verifier could be sealed from a shadowing root.
+    row = check_diff(checks, 'pf', checkout)
     other = 'a' * 64
-    values = {k: v for k, v in row.items() if k not in ('obs_id', 'source_artifacts')}
-    values['verifier'] = dict(row['verifier'], release=other)
-    old = checks.store.append_observation('pf', dict(kind='node_check', values=values,
-                                                     source_artifacts=row['source_artifacts']))
-    assert passed['passed']
+    values = {k: v for k,v in row.items() if k not in ('obs_id', 'source_artifacts')}
+    values['measurements'][0]['verifier']['release'] = other
+    superseding = checks.store.append_observation('pf', dict(kind=node_check.KIND, values=values))
+    verdict = checks.start('pf', 'integrate', 'node', candidates={'change':{'checkout':str(checkout)}}, background=False)
+    ids = [superseding['obs_id'], verdict['obs_id']]
     with pytest.raises(ValueError) as exc:
-        update(checks.store, 'pf', node_id='integrate', state='done', evidence_ids=[old['obs_id']])
+        update(checks.store, 'pf', node_id='integrate', state='done', evidence_ids=ids)
     assert 'test.build_thing' in str(exc.value) and pinned in str(exc.value) and other in str(exc.value)
 
 
-def test_an_ambiguous_nothing_to_compile_message_is_not_a_missing_tool():
+def test_missing_tool_field_alone_makes_a_skipped_check_retryable():
     row = dict(name='syntax', stage='compile', status='skipped', detail='No C++ units in scope or g++ unavailable.')
     passed, _, reason = node_check.assess(receipt(row), 'compile')
     assert passed and 'syntax (skipped)' in reason
+    with pytest.raises(node_check.ExecutionError, match=r'tool unavailable: g\+\+'):
+        node_check.assess(receipt(dict(row, missing_tool='g++')), 'compile')

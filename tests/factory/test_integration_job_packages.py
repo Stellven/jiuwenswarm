@@ -49,14 +49,14 @@ def test_self_contained_job_surface(package):
     assert declaration['id'] == ('engine.expert_streaming' if package == 'expert_streaming' else 'factory.integration_skill')
     for name in ('integrate', 'repair', 'preflight', 'integration_job'):
         material = declaration['materials'][name]
-        assert roles['materials'][name] == 'skill'
+        assert roles['materials'][name]['kind'] == 'skill'
         assert (CCS / package / material['path']).is_file()
     for capability in ('lab_submit', 'lab_ab_submit', 'preflight', 'verify_effective_config'):
         assert 'gpu.use' in declaration['capabilities'][capability]['changes']
     assert 'workspace.read' in declaration['capabilities']['inspect']['changes']
     if package == 'expert_streaming':
         assert {'applicability', 'engagement'} <= set(declaration['capabilities'])
-        assert sum(role == 'component' for role in roles['materials'].values()) == 8
+        assert sum(role['kind'] == 'component' for role in roles['materials'].values()) == 8
 
 
 def test_bundled_integration_materials_match_explicit_source():

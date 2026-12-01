@@ -27,6 +27,14 @@ def run(capability, inputs):
                               f"of {result['shared_prefix_tokens']} tokens; observed {row['cached_tokens']} reused tokens.")
                   for mode, row in result['configurations'].items()]
         return {'done': all(row['status'] == 'pass' for row in checks), 'checks': checks, 'result': result}
+    if capability == 'verify_runtime_stage':
+        from jiuwenswarm.factory.demo.muse_r9_runtime import verify_runtime_stage
+
+        result = verify_runtime_stage(inputs['measurements'], policy=inputs.get('policy'))
+        outputs = dict(done=result['done'], checks=result['checks'], result=result)
+        if result['stage_reached']:
+            outputs['stage_reached'] = result['stage_reached']
+        return outputs
     if capability in FACTORY_CHECKS:
         name, detail = FACTORY_CHECKS[capability]
         result = getattr(prefix_store, capability)(**inputs)

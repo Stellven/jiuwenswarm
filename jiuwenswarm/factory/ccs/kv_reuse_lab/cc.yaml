@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.kv_reuse_lab
-version: 2.0.1
+version: 2.0.2
 materials:
   checker:
     path: CHECKER.md
@@ -110,6 +110,19 @@ capabilities:
     gives:
       done: json
       checks: json
+      result: json
+    needs: [python]
+    changes: [process.exec]
+  verify_runtime_stage:
+    does: Recheck the host-bound Muse R9 measurement manifest with the admitted scoring policy.
+    guarantees: [fresh_verdict]
+    takes:
+      measurements: json
+      policy: {kind: text, optional: true}
+    gives:
+      done: {kind: json, schema: {type: boolean}}
+      checks: json
+      stage_reached: {kind: text, optional: true}
       result: json
     needs: [python]
     changes: [process.exec]

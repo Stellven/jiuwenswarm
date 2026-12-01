@@ -13,6 +13,7 @@ from jiuwenswarm.factory.taskgraph import operator_patch, plan_get, plan_patch, 
 
 from test_node_check import PASS, Reviewer, git
 from test_node_contracts import tiny_nodes, write_contract
+from test_node_kit_fixtures import RoleReviewer, check_diff, complete_diff
 from test_node_finalize import CC, good_final, preliminary_nodes
 
 VERIFY = '''import json, subprocess, sys
@@ -42,6 +43,11 @@ capabilities:
       diff_path: {kind: text, optional: true}
       expect_range: {kind: json, optional: true}
       tolerance: {kind: json, optional: true}
+      opaque: {kind: json, optional: true}
+      budget: {kind: json, optional: true}
+      pack: {kind: json, optional: true}
+      flags: {kind: json, optional: true}
+      skip_slow_checks: {kind: json, optional: true}
     gives:
       done: json
       checks: json
@@ -66,6 +72,7 @@ capabilities:
     gives:
       done: json
       checks: json
+      result: {kind: json, optional: true}
     needs: [python]
     changes: [process.exec]
 '''
@@ -75,12 +82,13 @@ from pathlib import Path
 pack = Path(json.load(sys.stdin)["inputs"]["pack"])
 size = len(pack.read_bytes())
 row = dict(name="census", status="pass" if size else "fail", stage="native CC execution", detail=f"{size} bytes")
-print(json.dumps(dict(outcome="ok", outputs=dict(done=bool(size), checks=[row]))))
+print(json.dumps(dict(outcome="ok", outputs=dict(done=bool(size), checks=[row], result=dict(size_bytes=size)))))
 """
 
 
 @pytest.fixture
-def ccs(tmp_path):
+def ccs(tmp_path, monkeypatch):
+    from test_node_kit_fixtures import classify_capsule
     root = tmp_path / 'ccs'
     for name, yaml_text, script in (('thing', THING, VERIFY), ('checkout_only', CHECKOUT_ONLY, VERIFY),
                                     ('pack', PACK, PACK_VERIFY)):
@@ -88,6 +96,13 @@ def ccs(tmp_path):
         (root / name / 'cc.yaml').write_text(yaml_text)
         (root / name / 'run.py').write_text(script)
         (root / name / 'METHOD.md').write_text('# Method\nKeep the feature off by default.\n')
+        classify_capsule(root / name)
+    original = node_check.capsule_folder
+    def lookup(cc, roots=None):
+        return original(cc, [root] if roots is None and cc.startswith('test.') else roots)
+    monkeypatch.setattr(node_check, 'capsule_folder', lookup)
+    from jiuwenswarm.factory import scheduler_brief
+    monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: root)
     return root
 
 
@@ -122,7 +137,7 @@ def update(store, task_id, **change):
 def prelim(store, tmp_path, ccs, checkout):
     """integrate (preliminary: the scheduler binds a capsule and fills a tolerance) -> build -> deliver."""
     new_task(store, tmp_path, 'pf', preliminary_nodes())
-    return store, NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs, ccs_root()]), checkout
+    return store, NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs]), checkout
 
 
 # ---- item 1: the admitted final at check start, running and done ------------------------------------------------
@@ -149,12 +164,13 @@ def test_the_node_closes_only_with_a_check_derived_from_its_final(prelim):
     final_binding.freeze_binding(store, 'pf', 'integrate', ccs_roots=checks.ccs_roots)
     update(store, 'pf', node_id='integrate', state='running')
     (checkout / 'a.c').write_text('int a = 1;\n')
-    result = checks.start('pf', 'integrate', checkout=checkout, background=False)
+    ids, result = complete_diff(checks, 'pf', checkout)
     assert result['passed'] and result['generation']['final'] == admitted['digest'] and result['binding']
-    [row] = node_check.checks_for(store, 'pf', 'integrate')
-    assert row['entry'] == final['check']['outputs'][0] and row['entry']['inputs']['tolerance'] == 2
+    part = node_check.signoffs(store, 'pf', node_of(store, 'pf', 'integrate'))[CC]
+    row, = part['measurements']
+    assert row['entry']['inputs']['tolerance'] == 2
     assert final_binding.binding_record(store, 'pf', 'integrate', row['binding'])['final_digest'] == admitted['digest']
-    graph = update(store, 'pf', node_id='integrate', state='done', evidence_ids=[result['obs_id']])
+    graph = update(store, 'pf', node_id='integrate', state='done', evidence_ids=ids)
     assert next(n for n in graph['nodes'] if n['node_id'] == 'integrate')['state'] == 'done'
 
 
@@ -178,7 +194,7 @@ def test_reopen_drops_the_final_and_its_check(prelim):
     store, checks, checkout = prelim
     scheduler.finalize(store, 'pf', 'integrate', good_final(), 'tolerance 2')
     (checkout / 'a.c').write_text('int a = 1;\n')
-    old = checks.start('pf', 'integrate', checkout=checkout, background=False)
+    old_ids, old = complete_diff(checks, 'pf', checkout)
     assert old['passed']
     operator_patch(store, 'pf', 'reopen', 'integrate', 'rerun')
     node = node_of(store, 'pf', 'integrate')
@@ -186,14 +202,14 @@ def test_reopen_drops_the_final_and_its_check(prelim):
     with pytest.raises(ValueError, match='admitted final'):
         update(store, 'pf', node_id='integrate', state='done', evidence_ids=[old['obs_id']])
     tighter = good_final()
-    tighter['verifiers'][0]['inputs']['tolerance'] = 1
+    tighter['ccs'][0]['checker']['tools'][0]['inputs']['tolerance'] = 1
     second = scheduler.finalize(store, 'pf', 'integrate', tighter, 'tighter after the reopen')
     assert final_binding.current_final(store, 'pf', 'integrate')['generation'] > 0
-    with pytest.raises(ValueError, match='needs a passing node check'):  # the pre-reopen check no longer counts
+    with pytest.raises(ValueError, match='sign-off'):  # the pre-reopen check no longer counts
         update(store, 'pf', node_id='integrate', state='done', evidence_ids=[old['obs_id']])
-    again = checks.start('pf', 'integrate', checkout=checkout, background=False)
+    ids, again = complete_diff(checks, 'pf', checkout)
     assert again['passed'] and not again.get('cached') and again['generation']['final'] == second['digest']
-    update(store, 'pf', node_id='integrate', state='done', evidence_ids=[again['obs_id']])
+    update(store, 'pf', node_id='integrate', state='done', evidence_ids=ids)
 
 
 def test_a_legacy_contract_runs_as_written(store, tmp_path, ccs, checkout):
@@ -201,11 +217,10 @@ def test_a_legacy_contract_runs_as_written(store, tmp_path, ccs, checkout):
     marker = final_binding.require_final(store, 'lg', 'integrate', purpose='its check')
     assert marker['legacy'] and marker['final']['node_id'] == 'integrate'
     (checkout / 'a.c').write_text('int a = 1;\n')
-    result = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs]).start('lg', 'integrate', checkout=checkout,
-                                                                               background=False)
-    assert result['passed'] and result['binding'] is None
+    ids, result = complete_diff(NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs]), 'lg', checkout)
+    assert result['passed'] and result['binding']
     update(store, 'lg', node_id='integrate', state='running')
-    update(store, 'lg', node_id='integrate', state='done', evidence_ids=[result['obs_id']])
+    update(store, 'lg', node_id='integrate', state='done', evidence_ids=ids)
 
 
 # ---- item 3: the dispatch binding ---------------------------------------------------------------------------
@@ -214,28 +229,26 @@ def child_nodes():
     nodes = tiny_nodes()
     build = nodes['nodes'][1]
     build.update(stage='preliminary', work=dict(eligible_ccs=[CC]),
-                 slots=[dict(id='bind', at='work.bound_ccs', kind='ccs', **{'from': 'catalog'})])
+                 slots=[dict(id='bind', at='ccs', kind='ccs', **{'from': 'catalog'})])
     return nodes
 
 
 def build_final():
     from jiuwenswarm.factory.node_finalize import draft_final
     final = draft_final(child_nodes()['nodes'][1])
-    final['work']['bound_ccs'] = [CC]
     return final
 
 
 def pass_integrate(store, task_id, checks, checkout, text='int a = 1;\n'):
     (checkout / 'a.c').write_text(text)
-    result = checks.start(task_id, 'integrate', checkout=checkout, background=False)
-    assert result['passed'], result
-    update(store, task_id, node_id='integrate', state='done', evidence_ids=[result['obs_id']])
-    return result
+    ids, result = complete_diff(checks, task_id, checkout)
+    update(store, task_id, node_id='integrate', state='done', evidence_ids=ids)
+    return result['measurements'][0]
 
 
 def test_binding_freezes_the_parent_output_and_a_parent_reopen_invalidates_it(store, tmp_path, ccs, checkout):
     new_task(store, tmp_path, 'bd', child_nodes(), dict(finalize_ahead_of_dependencies=True))
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     assert scheduler.finalize(store, 'bd', 'build', build_final(), 'bind the evidence capsule')['admitted']
     with pytest.raises(ValueError, match='dependency integrate is proposed'):  # a preview, not a dispatch
         final_binding.dispatch_binding(store, 'bd', 'build')
@@ -253,14 +266,14 @@ def test_binding_freezes_the_parent_output_and_a_parent_reopen_invalidates_it(st
 
 def test_two_producers_of_one_input_are_ambiguous(store, tmp_path, ccs, checkout):
     new_task(store, tmp_path, 'tw', child_nodes())
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     pass_integrate(store, 'tw', checks, checkout)
     integrate = node_of(store, 'tw', 'integrate')
     plan_patch(store, 'tw', {'add': [dict(node_id='integrate_b', kind='integrate', title='twin', node_contract='integrate',
                                           check=integrate['check'])]}, plan_get(store, 'tw')['rev'], 1)
     (checkout / 'a.c').write_text('int a = 2;\n')
-    twin = checks.start('tw', 'integrate_b', checkout=checkout, background=False)
-    update(store, 'tw', node_id='integrate_b', state='done', evidence_ids=[twin['obs_id']])
+    ids, twin = complete_diff(checks, 'tw', checkout, node='integrate_b')
+    update(store, 'tw', node_id='integrate_b', state='done', evidence_ids=ids)
     update(store, 'tw', node_id='build', depends_on=['integrate', 'integrate_b'])
     scheduler.finalize(store, 'tw', 'build', build_final(), 'bind')
     with pytest.raises(ValueError, match='exactly one dependency implementing integrate, found 2'):
@@ -271,23 +284,22 @@ def test_capsule_content_drift_under_the_same_version_breaks_the_binding(prelim,
     store, checks, checkout = prelim
     scheduler.finalize(store, 'pf', 'integrate', good_final(), 'tolerance 2')
     (checkout / 'a.c').write_text('int a = 1;\n')
-    result = checks.start('pf', 'integrate', checkout=checkout, background=False)
+    ids, result = complete_diff(checks, 'pf', checkout)
     (ccs / 'thing' / 'METHOD.md').write_text('# Method\nAnything goes.\n')  # same version 1.0.0
     with pytest.raises(ValueError, match='capsule test.build_thing content'):
-        update(store, 'pf', node_id='integrate', state='done', evidence_ids=[result['obs_id']])
+        update(store, 'pf', node_id='integrate', state='done', evidence_ids=ids)
 
 
 # ---- item 4: closure binds the candidate that passed ----------------------------------------------------------
 def test_a_checkout_changed_after_its_pass_cannot_close(store, tmp_path, ccs, checkout):
     new_task(store, tmp_path, 'cd', tiny_nodes())
     (checkout / 'a.c').write_text('int a = 1;\n')
-    result = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs]).start('cd', 'integrate', checkout=checkout,
-                                                                               background=False)
+    ids, result = complete_diff(NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs]), 'cd', checkout)
     (checkout / 'a.c').write_text('int a = 2; /* BAD */\n')  # no new check
     with pytest.raises(ValueError, match='no longer holds the work'):
-        update(store, 'cd', node_id='integrate', state='done', evidence_ids=[result['obs_id']])
+        update(store, 'cd', node_id='integrate', state='done', evidence_ids=ids)
     (checkout / 'a.c').write_text('int a = 1;\n')
-    update(store, 'cd', node_id='integrate', state='done', evidence_ids=[result['obs_id']])
+    update(store, 'cd', node_id='integrate', state='done', evidence_ids=ids)
 
 
 def test_a_patch_is_not_credited_to_a_checkout_only_verifier(store, ccs, checkout, tmp_path):
@@ -379,35 +391,35 @@ def test_another_pack_or_a_policy_switch_is_refused(pack_node):
 
 
 # ---- item 7: every obligation has a mandatory decider ------------------------------------------------------
-def test_criteria_judged_only_by_an_advisory_review_or_record_existence_are_uncovered():
+def test_criteria_need_a_mandatory_decision():
     node = dict(node_id='n', evidence_obligations=['semantic_assessment'],
                 outputs=[dict(name='r', kind='evidence', criteria=['The census matches.'])],
-                verifiers=[dict(output='r', review='advisory')])
-    found = node_contract.obligation_problems(node)
-    assert any('no mandatory decision' in f for f in found)
-    assert node_contract.obligation_problems(node, host_checked={'r'}) == []  # a named host check judges it
-    node['verifiers'] = [dict(output='r', verifier='test.pack_thing.verify', stage='native CC execution', review='advisory')]
+                ccs=[dict(cc='test.pack_thing', outputs=['r'], checker={'tools': []})], verifier=dict(review=False))
+    assert any('no mandatory decision' in f for f in node_contract.obligation_problems(node))
+    assert all('semantic_assessment' in item for item in node_contract.obligation_problems(node, host_checked={'r'}))
+    node['ccs'][0]['checker'] = {'tools': [{'tool':'test.pack_thing.verify', 'outputs': ['r']}]}
+    assert any('independent review' in f for f in node_contract.obligation_problems(node))
+    node['verifier']['review'] = True
     assert node_contract.obligation_problems(node) == []
-    del node['verifiers'][0]['review']
-    assert any('semantic_assessment needs an independent review' in f for f in node_contract.obligation_problems(node))
 
 
-def test_a_skipped_mandatory_row_below_a_higher_pass_fails_closure():
-    context = dict(final=dict(node_id='n', evidence_obligations=['mandatory_checks'],
-                              outputs=[dict(name='o', kind='evidence')],
-                              verifiers=[dict(output='o', verifier='a.b.verify', stage='compile')]))
-    spec = node_contract.check_spec(context['final'])
-    rows = [dict(name='compiles', status='pass', stage='compile'), dict(name='fixture', status='skipped', stage='fixture')]
-    check = dict(kind='evidence', verifier=dict(stage_reached='compile', checks=rows, call='c1'))
-    assert any('fixture' in f for f in node_check.obligation_results(context, spec, {'o': check}))
-    rows[1]['status'] = 'pass'
-    assert node_check.obligation_results(context, spec, {'o': check}) == []
+def test_a_skipped_mandatory_row_below_a_higher_pass_fails_closure(store, tmp_path, ccs, checkout):
+    nodes = tiny_nodes()
+    nodes['nodes'][0]['evidence_obligations'] = ['mandatory_checks']
+    new_task(store, tmp_path, 'mandatory', nodes)
+    script = ccs / 'thing/run.py'
+    script.write_text(script.read_text().replace('checks=checks', 'checks=checks + [dict(name="fixture", status="skipped", stage="fixture")]'))
+    (checkout / 'a.c').write_text('int improved;')
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
+    part = check_diff(checks, 'mandatory', checkout)
+    assert not part['passed'] and 'mandatory_checks' in part['reason']
+    with pytest.raises(ValueError, match='passing sign-off'):
+        checks.start('mandatory', 'integrate', 'node', candidates={'change':{'checkout':str(checkout)}}, background=False)
 
 
-def test_host_judged_evidence_must_belong_to_the_node(store, tmp_path):
+def test_host_judged_evidence_must_belong_to_the_node(store, tmp_path, ccs):
     nodes = tiny_nodes()
     nodes['nodes'][1]['outputs'].append(dict(name='notes', kind='evidence'))
-    nodes['nodes'][1]['verifiers'].append(dict(output='notes'))
     new_task(store, tmp_path, 'ev', nodes)
     checks = NodeChecks(store)
     unrelated = store.append_observation('ev', dict(kind='measurement', values=dict(node_id='integrate', x=1)))
@@ -425,58 +437,57 @@ def test_host_judged_evidence_must_belong_to_the_node(store, tmp_path):
 def test_only_the_latest_request_decides_even_when_an_older_one_finishes_last(store, tmp_path, ccs, checkout, monkeypatch):
     new_task(store, tmp_path, 'rq', tiny_nodes())
     monkeypatch.setattr(node_check, '_spawn', lambda *a, **k: None)
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (checkout / 'a.c').write_text('int a = 1;\n')
-    a = checks.start('rq', 'integrate', checkout=checkout)
+    a = check_diff(checks, 'rq', checkout, background=True)
     (checkout / 'a.c').write_text('int a = 2; /* BAD */\n')
-    b = checks.start('rq', 'integrate', checkout=checkout)
-    root = store.home / 'node-checks'
-    failed = checks.work(root / b['check_id'])          # B (the latest request) fails first
+    b = check_diff(checks, 'rq', checkout, background=True)
+    def finish(reservation):
+        packet = checks._root() / reservation['check_id'] / 'request.json'
+        return checks._decide(json.loads(packet.read_text()))
+    assert finish(b)['outcome'] == 'fail'
     (checkout / 'a.c').write_text('int a = 1;\n')
-    passed = checks.work(root / a['check_id'])          # A (older) passes later
-    assert not failed['passed'] and passed['passed'] and passed['request_seq'] < failed['request_seq']
-    with pytest.raises(ValueError, match='failed'):
-        update(store, 'rq', node_id='integrate', state='done', evidence_ids=[passed['obs_id']])
+    old = finish(a)
+    assert old['passed']
+    with pytest.raises(ValueError, match='no_bad_marker'):
+        update(store, 'rq', node_id='integrate', state='done', evidence_ids=[old['obs_id']])
 
 
 def test_a_late_result_across_a_reopen_decides_nothing(store, tmp_path, ccs, checkout, monkeypatch):
     new_task(store, tmp_path, 'lr', tiny_nodes())
     monkeypatch.setattr(node_check, '_spawn', lambda *a, **k: None)
-    checks = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     (checkout / 'a.c').write_text('int a = 1;\n')
-    a = checks.start('lr', 'integrate', checkout=checkout)
+    queued = check_diff(checks, 'lr', checkout, background=True)
     operator_patch(store, 'lr', 'reopen', 'integrate', 'driver fix')
-    late = checks.work(store.home / 'node-checks' / a['check_id'])
-    assert late['passed']
-    with pytest.raises(ValueError, match='before a reopen'):
-        update(store, 'lr', node_id='integrate', state='done', evidence_ids=[late['obs_id']])
-
-
-class TimingOut(Reviewer):
-    def __call__(self, prompt):
-        raise subprocess.TimeoutExpired('reviewer', 1)
+    result = checks._decide(json.loads((checks._root() / queued['check_id'] / 'request.json').read_text()))
+    assert result['outcome'] == 'error' and 'reopen' in result['reason']
+    assert node_check.signoffs(store, 'lr', node_of(store, 'lr', 'integrate')) == {}
 
 
 def test_a_reviewer_timeout_is_an_error_and_the_same_bytes_are_checked_again(store, tmp_path, ccs, checkout):
+    class Timeout(RoleReviewer):
+        def __call__(self, prompt, **session):
+            raise subprocess.TimeoutExpired('reviewer', 1)
+
     new_task(store, tmp_path, 'to', tiny_nodes())
     (checkout / 'a.c').write_text('int a = 1;\n')
-    timeout = NodeChecks(store, reviewer=TimingOut(PASS), ccs_roots=[ccs]).start('to', 'integrate', checkout=checkout,
-                                                                                 background=False)
-    assert not timeout['passed'] and timeout['outcome'] == 'error' and timeout['failure']['outcome'] == 'error'
-    reviewer = Reviewer(PASS)
-    retry = NodeChecks(store, reviewer=reviewer, ccs_roots=[ccs]).start('to', 'integrate', checkout=checkout,
-                                                                        background=False)
-    assert retry['passed'] and not retry.get('cached') and len(reviewer.prompts) == 1
+    timeout = check_diff(NodeChecks(store, reviewer=Timeout(), ccs_roots=[ccs]), 'to', checkout)
+    assert timeout['outcome'] == 'error' and 'TimeoutExpired' in timeout['reason']
+    reviewer = RoleReviewer()
+    retry = check_diff(NodeChecks(store, reviewer=reviewer, ccs_roots=[ccs]), 'to', checkout)
+    assert retry['passed'] and not retry.get('cached') and len(reviewer.packets) == 1
 
 
 def test_a_failed_check_exposes_what_the_scheduler_needs(store, tmp_path, ccs, checkout):
     new_task(store, tmp_path, 'fl', tiny_nodes())
     (checkout / 'a.c').write_text('int a = 2; /* BAD */\n')
-    failed = NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs]).start('fl', 'integrate', checkout=checkout,
-                                                                               background=False)
-    failure = failed['failure']
-    assert failure['failed_checks'][0]['name'] == 'no_bad_marker' and failure['verifier']['cc'] == 'test.build_thing'
-    assert failure['candidate']['diff_sha256'] == failed['diff_sha256'] and failure['candidate']['head']
+    failed = check_diff(NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs]), 'fl', checkout)
+    history = node_check.part_failures(store, 'fl', node_of(store, 'fl', 'integrate'))
+    assert history[0]['obs_id'] == failed['obs_id'] and history[0]['findings']
+    assert failed['tool_rows'][0]['name'] == 'no_bad_marker'
+    assert 'no_bad_marker' in history[0]['findings'][0]['what']
+    assert failed['measurements'][0]['diff_sha256'] and failed['measurements'][0]['head']
 
 
 # ---- item 9: reviewer packets -------------------------------------------------------------------------------
