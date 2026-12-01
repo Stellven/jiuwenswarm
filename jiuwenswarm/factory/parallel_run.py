@@ -97,13 +97,15 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     from . import scheduler_actions as actions
     from .controller import ACTIVE, STALL_TURNS, SESSION_ERRORS, SCHEDULER_TRIES, SCHEDULER_MIN_TURN_S, _call_runner
     from .operator_notes import pending
-    from .parallel import integrate, node_signature, node_attempts_active, node_worktree, remove_node_worktrees
+    from .taskgraph import plan_get
+    from .parallel import holds, integrate, node_signature, node_attempts_active, node_worktree, remove_node_worktrees
     from .run_pause import current
     host = c.store
     nodes = state.setdefault('nodes', {})
     stuck = state.setdefault('parallel_stuck', {})
     merge_failed = state.setdefault('merge_failed', {})
     inflight = {}  # ('node'|'finalize'|'revise'|'task', node) -> asyncio.Task
+    hold = holds(task, worktrees)  # resources a node holds from its start until it is done (the proven model)
     runner = c.scheduler
     if runner is None:
         from .scheduler_agent import run_subprocess as runner
@@ -143,7 +145,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             if not to_finalize(key):
                 tries.pop(key, None)
                 return
-            if ended['outcome'] == 'owner_decision_needed' or current(host, task_id):
+            if ended['outcome'] in ('owner_decision_needed', 'unavailable') or current(host, task_id):
                 break
         if to_finalize(key) and not current(host, task_id):
             stuck[key] = outcomes.get(key, 'no outcome')
@@ -164,7 +166,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             ended = await scheduler_turn(key, tries[tag], budget, mode='revise', check_id=check)
             outcomes[key] = ended['outcome']
             c._scheduler_requests(task_id)
-            if ended['outcome'] in {'revised', 'cc_requested', 'replan_requested', 'owner_decision_needed'}:
+            if ended['outcome'] in {'revised', 'cc_requested', 'replan_requested', 'owner_decision_needed', 'unavailable'}:
                 return
 
     async def node_turn(item, remaining):
@@ -318,6 +320,13 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             task_jobs = any(a['state'] in ACTIVE and not (a.get('request') or {}).get('node_id')
                             for a in c._snapshot(task_id)['attempts'])
             workers = sum(kind == 'node' for kind, _ in inflight)
+            # A node holds its resources while its turn runs, while it is running between turns and while it has
+            # jobs in flight (a build outlives the turn that started it).
+            graph_nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
+            occupied = {node for kind, node in inflight if kind == 'node'} | {
+                key for key, n in graph_nodes.items()
+                if n.get('state') == 'running' or node_attempts_active(host, task_id, key, ACTIVE)}
+            held = {r: key for key in occupied if key in graph_nodes for r in hold(graph_nodes[key])}
             blocked = {}
             for item in work['runnable']:
                 key = item['node_id']
@@ -334,8 +343,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     continue
                 elif remaining['turns'] <= 0 or workers >= cap:
                     continue
+                elif any(held.get(r, key) != key for r in hold(graph_nodes.get(key, item))):
+                    continue  # another running node holds its checkout or the builder; it waits for it
                 else:
                     workers += 1
+                    held.update({r: key for r in hold(graph_nodes.get(key, item))})
                     remaining['turns'] -= 1
                     inflight[('node', key)] = asyncio.create_task(node_turn(item, remaining['wall_clock_s']))
                     busy.add(key)

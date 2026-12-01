@@ -49,7 +49,35 @@ def settings(task):
         raise ValueError('constraints.parallel.max_nodes must be a positive integer')
     if per_node is not None and (type(per_node) is not int or per_node < 1):
         raise ValueError('constraints.parallel.node_max_turns must be a positive integer')
+    proven = raw.get('max_parallel')  # the planner's TLC proof covers at most this many nodes at once
+    if proven is not None and (type(proven) is not int or cap > proven):
+        raise ValueError(f'constraints.parallel.max_nodes {cap} exceeds the proven max_parallel {proven}')
+    holds(task, bool(raw.get('worktrees')))  # a malformed exclusive map is refused before the run starts
     return cap, per_node, bool(raw.get('worktrees'))
+
+
+def holds(task, worktrees):
+    """``hold(node) -> resources the node holds from its start until it is done`` (a graph node dict). Two nodes that
+    hold the same resource never run at once. The map is the planner's proven execution model (``exclusive``: a
+    node that writes the workspace holds ``checkout``, a build holds ``builder``), carried in constraints.parallel.
+
+    ``checkout`` is the one shared source checkout: it exists only for a task with a source and without per-node
+    worktrees, and then every node the map does not name (a task not handed off by the planner, or a node added
+    during the run) holds it too. Such a node holds ``builder`` when it is a build."""
+    raw = (((task.get('constraints') or {}) if isinstance(task.get('constraints'), dict) else {}).get('parallel') or {})
+    found = raw.get('exclusive') if isinstance(raw, dict) else None
+    if found is not None and (not isinstance(found, dict) or not all(
+            isinstance(v, list) and all(isinstance(r, str) for r in v) for v in found.values())):
+        raise ValueError('constraints.parallel.exclusive must map node ids to lists of resource names')
+    shared = bool(task.get('source')) and not worktrees
+    drop = set() if shared else {'checkout'}
+    named = {key: set(value) - drop for key, value in (found or {}).items()}
+
+    def hold(node):
+        if node['node_id'] in named:
+            return named[node['node_id']]
+        return ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+    return hold
 
 
 def bound_node():
@@ -260,11 +288,26 @@ def merge_plan(host, task_id, node_id, base, read=True, nodes=None):
     from .taskgraph import plan_get
     nodes = nodes if nodes is not None else plan_get(host, task_id)['nodes']
     by_id = {n['node_id']: n for n in nodes}
-    plan = []
+    plan, resolved = [], set()
     for key in ancestors(nodes, node_id):
         for obs_id, output, digest, data in accepted_diffs(host, task_id, by_id[key], read=read):
             plan.append(dict(node_id=key, check=obs_id, output=output, diff_sha256=digest, data=data))
+        resolved |= resolved_by(host, task_id, by_id[key])
+    # A done join that resolved a merge conflict built its accepted work on the diffs that applied, with the
+    # conflicting ones resolved by its worker: below it those diffs are replaced by the join's own, never replayed.
+    plan = [p for p in plan if (p['node_id'], p['diff_sha256']) not in resolved]
     return plan, _stamp(base, plan)
+
+
+def resolved_by(host, task_id, node):
+    """``{(node_id, diff_sha256)}`` a done node left unmerged and resolved in its own accepted work (its latest
+    node_merge record that merged), else empty."""
+    if node.get('state') != 'done':  # any node whose worktree left diffs unmerged for its worker to resolve
+        return set()
+    merged = [r for r in merge_records(host, task_id, node['node_id']) if r.get('outcome') == 'merged']
+    if not merged or not merged[-1].get('resolving'):
+        return set()
+    return {(u['node_id'], u['diff_sha256']) for u in merged[-1].get('unmerged') or []}
 
 
 def merge_failure(host, task_id, node_id, values):
