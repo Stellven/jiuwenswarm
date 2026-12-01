@@ -68,6 +68,8 @@ dependencies = [
     "gitcode-cli==0.12.0",
     # M1 contract validation and custody signatures; already in the frozen closure.
     "jsonschema==4.26.0",
+    # Canonical JSON for capsule and release digests (jiuwenswarm.ccv2, imported by the gateway's factory routes).
+    "rfc8785==0.1.4",
     "cryptography==47.0.0",
 ]
 
