@@ -35,6 +35,10 @@ run as it can:
   slots; start from it; `inputs`: this node's inputs resolved against its own graph dependencies
   and the accepted output each done dependency cites (a sibling implementing the same contract never
   counts; an unresolved input says why in `pending`);
+- `limits_left` shows this node's remaining build and GPU attempts under its current contract.
+  Node turn and time limits are advisory. `budget_left` gives the run's remaining turns and
+  wall-clock seconds, including any shared campaign cap. Before the first checkpoint it says
+  `no run yet`.
 - `upstream`: for each done node, its admitted final contract with the scheduler's rationale and
   diff, its accepted node checks in full, the evidence records it cites, and its capped runs
   (recipe, arguments, outcome, seconds, memory, result, output files and sizes);
@@ -42,6 +46,14 @@ run as it can:
   operator notes; excused attempts; halts; operator inputs; host readings), every refused
   proposal of this task, and for this node contract its earlier finals and failures with their
   checks and capped runs (`refusals`, `failures` and `earlier_finals` repeat this node's part);
+- `history.scheduler_turns` pairs issued turns with their outcomes by `turn_id`. Look here for
+  the mode, attempt, problems and runner return code. `history.scheduler_actions` follows this
+  node's capsule and replan requests through dispatch and resolution by `request_id`.
+  Each record has an evidence ID. An unreadable operator note has a filename and error.
+- `verifier_history` counts finished node checks by verifier capsule and release across this run.
+  Check failures and execution errors have separate counts. Bound capsules appear even with zero
+  checks. Release digests and versions come from historical records. A null field means the
+  corresponding identity was never recorded.
 - `machine`: the machine state (memory, disk, GPU processes) and the job queue (this task's
   active attempts and the shared jobq);
 - `capsules`: the capsules you may bind. For each: version and purpose, its whole `cc.yaml`
@@ -51,6 +63,8 @@ run as it can:
 
 Every file and record has a bound. A cut item says so and names the call that reads it whole; if
 the brief would pass its total bound, `bounds.trimmed` says the bounds were tightened.
+During revision, paging keeps the failure, current final, draft final and planner briefing.
+If required context exceeds the byte limit, `bounds.over_budget` says so.
 
 - `factory.scheduler.capsule`: `{"id": <capsule id>}` lists the files in its folder,
   `{"id": ..., "path": <a listed path>, "offset"?: n}` returns one text file (read-only). Use it
@@ -149,9 +163,10 @@ how many final contracts the node has used and its limit. Read it, then do **one
    `constraints.scheduler.max_node_attempts` finals (default 3); after that the run halts for the
    operator.
 2. **Ask for a capsule** (`factory.scheduler.cc_request`, `{"node_id", "kind": "fix"|"revise"|"new",
-   "target"?: {"cc", "version"?}, "capability"?: text, "evidence_ids", "why"}`) when no capsule in the
-   catalog can do what the node needs. The node is held until a new release of the target capsule (or
-   a new capsule) appears or the operator releases it; then you finalize it again.
+   "target": {"cc", "version"?}, "capability"?: text, "evidence_ids", "why"}`) when no capsule in the
+   catalog can do what the node needs. Every request names its target CC. A new capsule also requires
+   a capability description. When the requested capsule appears or its release changes, the controller
+   reopens the held node. Each subsequent admission consumes another node attempt.
 3. **Replan** (`factory.scheduler.replan`, `{"node_id", "reason", "evidence_ids"}`) when the plan
    itself is wrong: repeated failures that no node-level change can fix, a wrong decomposition, a
    missing node. The run pauses and goes back to the planner.
@@ -193,13 +208,20 @@ stopped controller left open). A node an earlier turn already finalized is not t
 carry a node contract that is in the task contract, and a contract that cannot be read or is invalid
 stops all node work (fail closed). Task-level operations without a node are unchanged.
 
-**CC factory seam.** A `cc_request` record (kind fix|revise|new, target capsule and version or the
-needed capability, evidence ids, why, the target's release digest and the catalog at request time) is
-sent to `FACTORY_CC_FACTORY`, a command that receives the request JSON on stdin (its return code and
-output are recorded as `cc_request_dispatch`). Without one it is appended to
-`FACTORY_HOME/CC_REQUESTS.md`. The controller resolves a request (`scheduler_actions.poll_cc_requests`)
-when the target capsule's content digest or version changes, when the catalog gains a capsule (kind
-new), or when the operator releases the node; the node then restarts and is finalized again.
+**CC factory seam.** The controller sends the request JSON to `FACTORY_CC_FACTORY` on stdin and
+records the exit code and output in `cc_request_dispatch`. With no command configured it writes
+`FACTORY_HOME/CC_REQUESTS.md` and pauses. For a fix or revision, resolution requires a change
+in the named capsule's release digest. For a new capsule, the named target must appear in the catalog.
+
+An operator can cancel an open request, including a historical request that named only a capability.
+Use the request ID from the pause reason or the request record.
+
+```sh
+python -m jiuwenswarm.factory.scheduler_actions cancel-cc-request TASK REQUEST_ID "reason" --home "$FACTORY_HOME"
+```
+
+Cancellation records `cc_request_resolved` with `by=operator` and releases the hold owned by that
+request. If the run is paused, resume it with `jiuwenswarm-factory resume TASK "reason"`.
 
 **Replan seam.** A `replan_request` pauses the run (by `scheduler-agent`). The controller calls
 `FACTORY_REPLANNER=module:function` as `function(task, contract, node_contracts, request)`; it returns
