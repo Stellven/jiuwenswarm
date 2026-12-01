@@ -21,7 +21,7 @@
   "constraints": {
     "contract_immutable": true,
     "contract_revision": "muse-2bit-demo-r10-nodes2",
-    "contract_sha256": "8569bddc8b9b7ef98955908e11d1dea335aa2cf4a43182a45b06a8aa87ff30e6",
+    "contract_sha256": "9561ad95a6a2eab3275afcc2fc20f3e9a5517f2e5c48bb71a43788d1d9bb8064",
     "model_runs": false,
     "approved_capped_recipes": {},
     "local_commits": false,

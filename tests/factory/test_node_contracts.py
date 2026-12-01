@@ -78,6 +78,68 @@ def test_the_spark_contract_carries_valid_node_contracts():
     assert node_contract.order(nodes)[-1] == 'deliver_to_lab' and len(nodes) == 9
 
 
+@pytest.mark.parametrize('kind', ['diff', 'evidence', 'lab_request'])
+def test_fresh_v1_node_contracts_require_conversion(kind, store, tmp_path):
+    from jiuwenswarm.factory import node_finalize
+    from jiuwenswarm.factory.contract import load, read_task_snapshot
+    from jiuwenswarm.factory.controller import Controller
+    from jiuwenswarm.factory.story import load_source
+    from scripts.factory.convert_node_contracts import convert
+
+    current = tiny_nodes()
+    node = dict(zip(('diff', 'evidence', 'lab_request'), current['nodes']))[kind]
+    if kind == 'evidence':
+        node['outputs'][0].update(kind=kind, criteria=['The fixture receipt is recorded.'])
+        node['verifier']['review'] = True
+    legacy = dict(format='factory.node-contracts/1', nodes=copy.deepcopy(current['nodes']))
+    for item in legacy['nodes']:
+        outputs = item.pop('ccs')[0]['checker']['tools']
+        review = item.pop('verifier')['review']
+        name = item['outputs'][0]['name']
+        item['verifiers'] = [dict(output=name, review=review)]
+        if outputs:
+            item['verifiers'][0].update(verifier=outputs[0]['tool'], stage=outputs[0]['stage'])
+
+    invalid = next(item for item in legacy['nodes'] if item['node_id'] == node['node_id'])
+    guidance = node_contract.V1_CONVERSION_REQUIRED
+    assert node_contract.problems(legacy, {'contract_id': 'unpublished-synthetic'}) == [guidance]
+    assert node_contract.problems(dict(legacy, format=node_contract.FORMAT)) == [guidance]
+    assert node_finalize.shape_problems(invalid) == [guidance]
+    assert node_finalize.shape_problems(node) == []
+
+    path = write_contract(tmp_path, legacy)
+    task = dict(task_id='fresh', objective='Check the supplied contract', constraints={}, allowed_effects=[],
+                target='spark-gb10', budget={'max_turns': 1, 'wall_clock_s': 1}, contract_id=path,
+                initial_run_config={}, component_cc='test.build_thing',
+                source={'subpath': 'fixture', 'pre_integration_commit': 'synthetic'})
+    task_path = tmp_path / 'task.json'
+    task_path.write_text(json.dumps(task))
+    controller = Controller(store=store)
+    with pytest.raises(ValueError, match=guidance):
+        load(path)
+    with pytest.raises(ValueError, match=guidance):
+        controller.init_task(task_path)
+    from jiuwenswarm.factory.store import NotFound
+    with pytest.raises(NotFound):
+        store.get_task('fresh')
+
+    # Create a durable record as the persistence layer would have done before the format change.
+    old_task = store.create_task(dict(task, task_id='historical'))
+    assert node_contract.from_contract(read_task_snapshot(old_task, path)) == legacy
+    assert node_contract.from_contract(load_source('historical', store.home)['_contract']) == legacy
+    with pytest.raises(ValueError, match=guidance):
+        seed_plan(store, old_task)
+    assert plan_get(store, 'historical')['nodes'] == []
+
+    updated = convert(legacy, {'build': ['test.build_thing'], 'deliver': ['test.build_thing']})
+    assert updated == current
+    v2_dir = tmp_path / 'current'
+    v2_dir.mkdir()
+    task_path.write_text(json.dumps(dict(task, contract_id=write_contract(v2_dir, updated))))
+    assert controller.init_task(task_path) == 'fresh'
+    assert len(plan_get(store, 'fresh')['nodes']) == 3
+
+
 @pytest.mark.parametrize('change,message', [
     (lambda d: d['nodes'][0]['ccs'][0].update(outputs=['other']), 'no output other'),
     (lambda d: d['nodes'][1].update(predecessors=[]), 'must be a predecessor'),

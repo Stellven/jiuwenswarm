@@ -11,6 +11,7 @@ from jiuwenswarm.factory.taskgraph import plan_get
 
 from test_node_finalize import CC, good_final, planned
 from test_node_contracts import write_contract
+from test_node_kit_fixtures import contract_capsules
 from test_operator_revise import v1, v2, write
 from test_scheduler_revise import fail, failing, node, revised_final
 
@@ -56,10 +57,10 @@ def test_scheduler_records_one_give_up(planned, monkeypatch, parallel, mode, rea
         assert 'integrate' not in controller._load(task)['parallel_stuck']
 
 
-def test_operator_revise_clears_only_affected_stuck_nodes(store, tmp_path):
+def test_operator_revise_clears_only_affected_stuck_nodes(store, tmp_path, contract_capsules):
     from jiuwenswarm.factory.taskgraph import seed_plan
     document = v1()
-    document['nodes'][1]['verifiers'][0]['stage'] = 'native CC execution'
+    document['nodes'][1]['ccs'][0]['checker']['tools'][0]['stage'] = 'native CC execution'
     path = write_contract(tmp_path, document)
     store.create_task(dict(task_id='rv', objective='operator revision', contract_id=path))
     seed_plan(store, store.get_task('rv'))
@@ -183,32 +184,38 @@ def test_check_errors_are_excluded_from_failure_streaks(failing):
 
 
 def test_revised_settings_and_catalog_release_reach_normal_dispatch(store, tmp_path, monkeypatch):
-    import shutil
     import yaml
     from scripts.factory import smoke_scheduler as smoke
-    from jiuwenswarm.factory import final_binding, scheduler_brief
-    from jiuwenswarm.factory.node_check import NodeChecks
+    from jiuwenswarm.factory import final_binding, node_check, scheduler_brief
 
     root = smoke.make_ccs(tmp_path)
-    folder = root / 'evidence'
-    shutil.copytree(scheduler_brief.ccs_root() / scheduler.catalog()[CC]['folder'], folder)
+    locate = node_check.capsule_folder
+    monkeypatch.setattr(node_check, 'capsule_folder', lambda cc, roots=None: locate(cc, roots or [root]))
     monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: root)
+    capsule = smoke.THING_CC
     task, key = 'settings', 'integrate'
     smoke.new_task(store, tmp_path, task, smoke.preliminary_nodes())
-    first = scheduler.finalize(store, task, key, good_final(), 'first settings')['digest']
+    first = scheduler.finalize(store, task, key, smoke.good_final(), 'first settings')['digest']
     checkout = smoke.make_checkout(tmp_path / 'checkout')
-    checks = NodeChecks(store, reviewer=smoke.Reviewer(), ccs_roots=[root])
-    (checkout / 'a.c').write_text('int a = 1; /* BAD */\n')
-    failed = checks.start(task, key, checkout=checkout, background=False)
+    checks = node_check.NodeChecks(store, reviewer=smoke.Reviewer(fail_node=True), ccs_roots=[root])
+    (checkout / 'a.c').write_text('int a = 1;\n')
+    failed = smoke.pass_diff(checks, task, key, checkout)
     assert failed['outcome'] == 'fail' and failed['generation']['final'] == first
-    old_release = final_binding.frozen_binding(store, task, key)['releases'][CC]
-    path = folder / 'cc.yaml'
+    old_release = final_binding.frozen_binding(store, task, key)['releases'][capsule]
+
+    def tool_measurement():
+        part = node_check.signoffs(store, task, node(store, key, task))[capsule]
+        measurement, = part['measurements']
+        return measurement
+
+    failed_measurement = tool_measurement()
+    path = root / 'thing' / 'cc.yaml'
     declaration = yaml.safe_load(path.read_text())
     declaration['version'] = '2.0.0'
     path.write_text(yaml.safe_dump(declaration))
-    revised = revised_final()
+    revised = smoke.revised_final()
     revised['node_limits']['turns'] = 10
-    params = revised['verifiers'][0]['inputs']
+    params = smoke.tool_inputs(revised)
     params['expect_range'] = [2, 200]
     weak = actions.revise_final(store, task, key, revised, 'widen verifier range')
     assert not weak['admitted'] and 'may only narrow' in ' '.join(weak['problems'])
@@ -216,16 +223,17 @@ def test_revised_settings_and_catalog_release_reach_normal_dispatch(store, tmp_p
     second = actions.revise_final(store, task, key, revised, 'tighten range and turn limit')
     assert second['admitted'] and second['digest'] != first
     record = scheduler.recorded_finals(store, task)[-1]
-    assert record['cc_versions'] == {CC: '2.0.0'}
-    (checkout / 'a.c').write_text('int a = 1;\n')
-    passed = checks.start(task, key, checkout=checkout, background=False)
+    assert record['cc_versions'][capsule] == '2.0.0'
+    checks.reviewer.fail_node = False
+    passed = smoke.pass_diff(checks, task, key, checkout)
     binding = final_binding.frozen_binding(store, task, key)
     assert passed['outcome'] == 'pass' and passed['generation']['final'] == second['digest'] == binding['final_digest']
-    assert store.read(task, passed['obs_id'])['values']['entry']['inputs'] == params
-    assert passed['inputs_sha256'] != failed['inputs_sha256']
+    passed_measurement = tool_measurement()
+    assert passed_measurement['entry']['inputs'] == params
+    assert passed_measurement['inputs_sha256'] != failed_measurement['inputs_sha256']
     assert final_binding.current_final(store, task, key)['final']['node_limits']['turns'] == 10
-    assert binding['releases'][CC]['version'] == '2.0.0'
-    assert binding['releases'][CC]['release'] != old_release['release']
+    assert binding['releases'][capsule]['version'] == '2.0.0'
+    assert binding['releases'][capsule]['release'] != old_release['release']
 
 
 def test_smoke_exercises_dispatch_and_each_adaptation(tmp_path, store):

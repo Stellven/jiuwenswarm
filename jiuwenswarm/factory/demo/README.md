@@ -9,7 +9,8 @@ They are activated in one of two ways:
 - The operator sets `FACTORY_EXTENSIONS=jiuwenswarm.factory.demo.<module>,...`.
 
 Importing `jiuwenswarm.factory.demo` registers `demo/contracts` as an extra contract
-directory. `contract.load('muse-2bit-demo-r11')` then resolves after the core contracts.
+directory. The checked-in task files pin the executable `-nodes2` revisions.
+Use `contract.read_snapshot('muse-2bit-demo-r11')` to read the frozen original.
 
 `demo_board.*` (the step-through board) belongs to the gateway/board lane. It is not
 described here.
@@ -25,7 +26,7 @@ described here.
 | `muse_r9_measure.py` | The capped-run recipe `muse_r9_measure`: one capped load measuring AQBC against the AQB control. It also provides shared measurement helpers (`digest`, `read`, `quiet_request`, `read_log` and others). | `capped_run`, through `extensions.register_capped_recipe`. The helpers are used by `muse_r11_*`, `lab/lab_warmup.py` and `lab/warmup_w1.py`. |
 | `muse_r9_runtime.py` | The R9 runtime-stage verdict (`verify_runtime_stage`) and owner re-judging (`rejudge_file`). | `muse_r9_measure.execute`. The `engine.kv_reuse_lab.verify_runtime_stage` checker delegates to this same adjudicator for host-bound measurements. |
 | `lab/` | The Muse lab and benchmark drivers that the modules above run on. They were formerly `scripts/factory/{lab_v4_fast, lab_v4_quiet, lab_v4_inputs, lab_warmup, warmup_w1, warmup_w1_probe, r8_bench_cells, r8_bench_score, r8_final_benchmark, r8_derive_p_ttft, r9_prefix_check, report_muse_r11_lab}.py` and `scripts/spark/r8_empty_watch.py`. | The modules above and `tests/factory/demo`. |
-| `contracts/` | The R9 contract with amendments 004–006, the R10 contract, and the R11 contract with amendment 032. Each is byte-identical to the archived run, except that amendment 032 points its as-run calibration at `fixtures/prompts`. | `contract.load` through the extension contract directory, the tasks below, and the tests. |
+| `contracts/` | The frozen R9–R11 contracts and amendments, alongside the executable `-nodes2` revisions pinned by the tasks. Amendment 032 points its as-run calibration at `fixtures/prompts`. | The tasks below, evidence readers, and the tests. |
 | `tasks/` | The R9, R10 and R11 tasks and their plans. R9 and R11 list their `extension_modules`. | `Controller.init_task` in `tests/factory/demo`. |
 | `fixtures/muse_r11_seed_profile.cpp` | The R11 seed-profile fixture source. | `muse_r11_gate.check_fixture`. |
 | `fixtures/prompts/` | The recorded Muse chat template, its manifest, and the R11 as-run calibration requests. | `muse_r11_gate.calibration_requests` and contract amendment 032. |

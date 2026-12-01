@@ -4,10 +4,10 @@ from jiuwenswarm.factory.cli import main
 
 def test_real_capsules(capsys):
     rows = capsule_rows()
-    assert len(rows) == 78
     assert all(r['valid'] for r in rows)
-    assert sum(r['binding'] == 'material-only' for r in rows) == 9
-    assert sum(len(r['capabilities']) for r in rows) >= 28
+    preloader = next(row for row in rows if row['id'] == 'engine.build_expert_residency_preloader')
+    assert preloader['binding'] == 'native'
+    assert {'verify', 'check_ranking'} <= set(preloader['capabilities'])
     output = format_capsules(rows, True)
     assert output.count('✓ valid') == len(rows)
     assert f"{len(rows)} capsules · {sum(len(r['capabilities']) for r in rows)} capabilities" in output

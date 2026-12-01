@@ -118,7 +118,11 @@ def test_a_planner_contract_that_is_not_preliminary_is_refused_not_patched(plan_
     run = tmp_path / 'final'
     copy_run(plan_dir, run)
     contract = json.loads((run / 'contract.json').read_text(encoding='utf-8'))
-    contract['extensions'][node_contract.EXTENSION]['nodes'][0].pop('stage', None)
+    node = contract['extensions'][node_contract.EXTENSION]['nodes'][0]
+    node.pop('stage')
+    node.pop('slots')
+    node['ccs'] = [dict(cc=node['work']['eligible_ccs'][0],
+                        outputs=[output['name'] for output in node['outputs']], checker=dict(tools=[]))]
     (run / 'contract.json').write_text(json.dumps(contract), encoding='utf-8')
     with pytest.raises(ValueError, match='a planned node contract is'):
         scheduler_handoff.ingest_graph_for_scheduler(run / 'graph.json', tmp_path / 'home')

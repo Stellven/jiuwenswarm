@@ -8,12 +8,13 @@ import pytest
 from jiuwenswarm.factory import api, scheduler, taskgraph
 
 from jiuwenswarm.factory.demo import muse_r11_gate as gate
-from jiuwenswarm.factory.contract import load, load_for_task
+from jiuwenswarm.factory.contract import load_for_task, read_snapshot
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.lab_manager import LabManager, task_problems
 from jiuwenswarm.factory.node_check import NodeChecks
 from jiuwenswarm.factory.node_contract import from_contract
 from jiuwenswarm.factory.node_finalize import draft_final
+from test_node_kit_fixtures import RoleReviewer, judge_fixture_evidence
 
 
 TASK = 'muse-2bit-demo-r11'
@@ -39,21 +40,11 @@ def store(tmp_path):
     controller.store.close()
 
 
-def close_output(store, node_id, output, sealed=None):
-    """Only this isolated test store stands in for completed capsule evidence."""
-    node = gate.graph(store, TASK)[node_id]
-    entry = next(item for item in node['check']['outputs'] if item['name'] == output)
-    values = dict(node_id=node_id, output=output, entry=entry, passed=True, state='finished', reason='passed')
-    artifacts = []
-    if sealed is not None:
-        artifact = store.put_artifact(TASK, f'test-sealed-{output}', gate.profile_bytes(sealed), 'application/json', None)
-        artifacts = [artifact['artifact_id']]
-        values['verifier'] = dict(sealed_artifact=artifacts[0])
-    check = store.append_observation(TASK, dict(kind='node_check', values=values, source_artifacts=artifacts))
-    evidence = [check['obs_id']]
+def close_output(store, node_id, output, monkeypatch, sealed=None):
+    evidence, receipt = judge_fixture_evidence(store, TASK, node_id, output, monkeypatch, sealed)
     publish(store, dict(type='investigate'), evidence, expected_graph_rev=taskgraph.plan_get(store, TASK)['rev'],
             plan_patch=dict(update=[dict(node_id=node_id, state='done', evidence_ids=evidence)]))
-    return check['obs_id']
+    return receipt
 
 
 def publish(store, action, evidence=(), **extra):
@@ -63,9 +54,9 @@ def publish(store, action, evidence=(), **extra):
 
 
 def finalize(store):
-    for node in from_contract(load(TASK))['nodes']:
+    for node in from_contract(load_for_task(store.get_task(TASK), TASK))['nodes']:
         final = draft_final(node)
-        final['work']['bound_ccs'] = node['work']['eligible_ccs']
+        final['verifier']['review'] = True
         assert scheduler.finalize(store, TASK, node['node_id'], final, 'Unit test only')['admitted']
 
 
@@ -97,21 +88,25 @@ def test_run4_admits_without_profile_and_blocks_every_candidate_path(store, monk
                        ('lab.submit', {'node_id': 'check_seeding_premise'})]:
         with pytest.raises(ValueError):
             api.dispatch(store, TASK, name, dict(inputs=args))
-    pin = close_output(store, 'pin_inputs', 'pinned_inputs')
+    pin = close_output(store, 'pin_inputs', 'pinned_inputs', monkeypatch)
     task = store.get_task(TASK)
     checkpoint = task['constraints']['seeding_checkpoint']
     assert gate.external_wait(store, task, checkpoint)[0].startswith('Awaiting operator')
-    checks = NodeChecks(store)
-    with pytest.raises(ValueError, match='only host-imported'):
-        checks.start(TASK, 'check_seeding_premise', verifier_inputs={'request': {}})
-    with pytest.raises(ValueError, match='operator-imported seeding_trace'):
-        checks.start(TASK, 'check_seeding_premise', refs={'evidence_ids': [pin]})
+    checks = NodeChecks(store, reviewer=RoleReviewer())
+    def premise_check(**candidate):
+        result = checks.start(TASK, 'check_seeding_premise', 'cc:engine.build_expert_weight_cache',
+                              candidates={'premise': candidate}, step_claim='Check the premise', background=False)
+        assert not result['passed']
+        return result['reason']
+    refs = {'evidence_ids': [pin]}
+    assert 'only host-imported' in premise_check(refs=refs, verifier_inputs={'request': {}})
+    assert 'operator-imported seeding_trace' in premise_check(refs=refs)
 
 
-def test_sealed_negative_premise_keeps_build_and_unlinked_stop_closed(store):
+def test_sealed_negative_premise_keeps_build_and_unlinked_stop_closed(store, monkeypatch):
     finalize(store)
-    pin = close_output(store, 'pin_inputs', 'pinned_inputs')
-    premise = close_output(store, 'check_seeding_premise', 'premise',
+    pin = close_output(store, 'pin_inputs', 'pinned_inputs', monkeypatch)
+    premise = close_output(store, 'check_seeding_premise', 'premise', monkeypatch,
         dict(format=gate.PREMISE_SCHEMA, may_build=False, reason='No held-out cache benefit'))
     with pytest.raises(ValueError, match='refused candidate work'):
         taskgraph.dispatch_precondition(store, TASK, 'implement_seeding')
@@ -142,7 +137,8 @@ def test_lab_draft_has_same_image_scopes_exact_container_mount_and_receipts(stor
 
 
 def test_pinned_calibration_rejects_short_profile():
-    contract = load(TASK)
+    task = json.loads((TASKS / f'{TASK}.json').read_text())
+    contract = load_for_task(task, TASK)
     with pytest.raises(ValueError, match='specifies 16 requests, trace contains 2'):
         gate.verify_calibration_binding(contract, {'requests': [{'cohort': 'calibration'}] * 2})
 
@@ -173,8 +169,8 @@ def test_rendered_calibration_compares_each_request(tmp_path, monkeypatch):
 
 
 def test_owner_032_preserves_all_other_contract_inputs_and_requirements():
-    original = load(TASK)
-    amended = load(TASK + '-amendment-032')
+    original = read_snapshot(TASK)
+    amended = read_snapshot(TASK + '-amendment-032')
     expected = json.loads(json.dumps(original))
     evidence = amended['extensions']['muse.r11-calibration-amendment']
     expected['version'] = 12

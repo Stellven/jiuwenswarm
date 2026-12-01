@@ -143,7 +143,9 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     # default queue, which the operator's worker does not read.
     for key in ('FACTORY_BRIDGE_DIR', 'FACTORY_HOST_PYTHON', 'FACTORY_JOBQ_BIN', 'JOBQ_DIR', 'FACTORY_LAB_STATE',
                 'FACTORY_YIELD_ON_JOBS', 'FACTORY_BUILD_RECIPE', 'FACTORY_NATIVE_BUILDER_IMAGE',
-                'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_MUSE_DEMO'):
+                'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_MUSE_DEMO',
+                'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_TIMEOUT', 'FACTORY_REVIEW_MAX_DIFF',
+                'FACTORY_CHECKER_MEMORY_BYTES'):
         if key in os.environ:
             env[key] = os.environ[key]
     # The user's runtime dir and session bus, so systemd-run --user (the memory cap of capped runs and of capsule
@@ -265,13 +267,19 @@ class Controller:
         task.setdefault('task_id', 'factory-' + uuid.uuid4().hex)
         # Paths use task IDs; prohibit traversal even for operator-supplied IDs.
         self._state_path(task['task_id'])
+        if plan is not None or seed_plan is not None:
+            from .planner import plan_for_task
+            plan_for_task(task, plan)  # refuse a bad plan before creating the task
+        else:
+            from .node_contract import for_task
+            try:
+                for_task(task)
+            except FileNotFoundError:
+                pass  # Other loaders report missing contracts when they are needed.
         if task['contract_id'] in ENGINE_CONTRACTS:
             self._init_evolve(source)
         elif isinstance(task.get('constraints'), dict) and task['constraints'].get('local_commits'):
             self._init_owned_source(source)
-        if plan is not None or seed_plan is not None:
-            from .planner import plan_for_task
-            plan_for_task(dict(task, task_id=task['task_id']), plan)  # refuse a bad plan before creating the task
         task = self.store.create_task(task)
         if seed_plan is not None:
             seed_plan(self.store, task, plan)

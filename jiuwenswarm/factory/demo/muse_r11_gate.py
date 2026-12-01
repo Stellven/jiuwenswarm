@@ -213,7 +213,15 @@ def import_profile(host, task):
 
 
 def premise(host, task_id, checkpoint, nodes):
-    check = check_for(host, task_id, nodes, checkpoint['premise_node'], 'premise')
+    from ..node_check import accepted_tool_receipts
+    node_id = checkpoint['premise_node']
+    if node_id not in nodes:
+        raise ValueError(f'The seeding plan is missing {node_id}')
+    seals = [row for row in accepted_tool_receipts(host, task_id, nodes[node_id], 'premise')
+             if row['entry'].get('seal')]
+    if len(seals) != 1:
+        raise ValueError('The accepted premise needs exactly one sealed tool result')
+    check, = seals
     verifier = check.get('verifier') or {}
     artifact = verifier.get('sealed_artifact')
     if not artifact or artifact not in check['source_artifacts']:

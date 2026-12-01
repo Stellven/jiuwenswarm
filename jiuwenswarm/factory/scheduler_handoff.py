@@ -205,12 +205,17 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     home = Path(factory_home).expanduser().resolve()
     handoff = home / 'planner_handoff'
     handoff.mkdir(parents=True, exist_ok=True)
-    (handoff / 'contract.json').write_text(json.dumps(contract_doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    contract_file = handoff / 'contract.json'
+    contract_bytes = (json.dumps(contract_doc, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+    if contract_file.exists() and contract_file.read_bytes() != contract_bytes:
+        raise ValueError('This Factory home already has a different planner handoff contract')
+    contract_file.write_bytes(contract_bytes)
+    contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
     (handoff / 'plan.json').write_text(json.dumps(plan_doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     (handoff / 'graph.json').write_text(json.dumps(graph, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     envelope = {k: copy.deepcopy(task_doc[k]) for k in TASK_KEYS if k in task_doc}
-    envelope.update(task_id=clean_tid, contract_id=str((handoff / 'contract.json').resolve()), plan='plan.json')
-    constraints = dict(envelope.get('constraints') or {})
+    envelope.update(task_id=clean_tid, contract_id=str(contract_file.resolve()), plan='plan.json')
+    constraints = dict(envelope.get('constraints') or {}, contract_sha256=contract_sha256)
     if mode == 'rehearse':
         constraints['finalize_ahead_of_dependencies'] = True
     envelope['constraints'] = constraints
@@ -224,6 +229,10 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     ctrl = Controller(home, grants=list(envelope.get('allowed_effects') or []))
     try:
         seeded = ctrl.init_task(handoff / 'task.json')
+        from .contract import load_for_task
+        from .run_record import retain_contract
+        task = ctrl.store.get_task(seeded)
+        retain_contract(ctrl.store, task, load_for_task(task, task['contract_id']), contract_sha256)
         work = scheduler.next_work(ctrl.store, seeded)
         from .taskgraph import plan_get
         seeded_graph = plan_get(ctrl.store, seeded)
@@ -231,7 +240,8 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         ctrl.store.close()
     run_id = compute_run_id(home, seeded)
     meta = dict(schema=HANDOFF, created_at=time.time(), mode=mode, task_id=seeded, run_id=run_id,
-                source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance)
+                source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
+                contract_sha256=contract_sha256)
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return dict(run_id=run_id, task_id=seeded, factory_home=str(home), mode=mode, source_plan_id=plan_id,
                 source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance)

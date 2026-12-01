@@ -288,7 +288,9 @@ def live_delivery(config_path, output):
     contract = Path(config.pop('contract')).resolve()
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    with Store(output / 'factory') as store, local_mailbox(output) as (remote, box):
+    home = output / 'factory'
+    with (patch.dict(os.environ, FACTORY_HOME=str(home)), Store(home) as store,
+          local_mailbox(output) as (remote, box)):
         manager = LabManager(store, mailbox=remote, route='mailbox')
         try:
             store.get_task(TASK)

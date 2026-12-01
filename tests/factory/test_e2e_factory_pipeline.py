@@ -33,7 +33,6 @@ from fastapi.testclient import TestClient
 import pytest
 import yaml
 
-from jiuwenswarm.ccv2 import ccv2
 from jiuwenswarm.factory import (
     ai_planner,
     intent_compiler,
@@ -102,49 +101,6 @@ MUSE_DECOUPLED_IR = {
 }
 
 
-def _write_residency_preloader_cc(cc_root: Path, *, cc_id: str = 'engine.residency_preloader') -> Path:
-    """Create a valid CCv2 ``engine.residency_preloader`` capsule under ``cc_root``."""
-    bundle = cc_root / 'residency_preloader'
-    (bundle / 'components' / 'residency_preloader').mkdir(parents=True, exist_ok=True)
-    (bundle / 'GUIDE.md').write_text(
-        '# Residency Preloader\n\nPreloads top-K ranked experts from offline N-ranking into expert-cache '
-        'before generation under residency-policy with a default-off switch and byte-identical fallback.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'METHOD.md').write_text(
-        '# Residency Preloader Method\n\nPre-generation preloading of N-ranking experts with slot arbitration.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'ONTOLOGY.yaml').write_text(
-        "id: satay.residency-preloader-ontology\nversion: '0.1'\n"
-        'slices:\n  expert_weight_readiness:\n'
-        '    purpose: Pre-generation preloading of ranked experts from offline N-ranking into bounded expert-cache.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'components' / 'residency_preloader' / 'component.yaml').write_text(
-        'kind: builder_spec\nbase:\n  repo: https://github.com/ggml-org/llama.cpp\n'
-        '  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613\n'
-        'change:\n  kind: observability\n  touches: [src/llama-context.cpp, src/llama-moe-cache.cpp]\n'
-        'supported:\n  host:\n    name: dgx-spark-gb10\n    arch: aarch64\n    cuda_arch: sm_121\n'
-        'acceptance:\n  type: performance\n'
-        'modifies_region: [M.expert_weight_range, M.readiness, M.memory_budget]\n'
-        'correctness_obligations:\n  - Default-off byte-identical output; offline N-ranking preloading when enabled.\n',
-        encoding='utf-8',
-    )
-    manifest = bundle / 'cc.yaml'
-    manifest.write_text(
-        f"cc: '2'\nid: {cc_id}\nversion: 1.0.0\n"
-        'materials:\n  guide:\n    path: GUIDE.md\n  method:\n    path: METHOD.md\n'
-        '  ontology:\n    path: ONTOLOGY.yaml\n  spec:\n    path: components/residency_preloader/component.yaml\n'
-        "bindings:\n  default:\n    kind: native\n    command:\n      - '{python}'\n      - '-c'\n      - 'print(1)'\n"
-        'capabilities:\n  verify:\n    does: Verify offline-ranked residency-policy expert preloader diff, default-off switch parity, and activation markers.\n'
-        '    takes:\n      checkout: text\n    gives:\n      done: json\n    needs: [python]\n    changes: [workspace.read, process.exec]\n',
-        encoding='utf-8',
-    )
-    ccv2.load(manifest)
-    return bundle
-
-
 def test_seam1_ontology_example_and_preset_pass_planner_intake(tmp_path: Path):
     doc_check = intent_compiler.doctor()
     assert doc_check['ready'] is True, doc_check
@@ -178,14 +134,8 @@ def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
     from jiuwenswarm.factory.store import Store
     with Store(home) as store:
         brief = scheduler.finalize_brief(store, task_id, node_id)
-        final = copy.deepcopy(brief['preliminary'])
-        final['stage'] = 'final'
-        final.pop('slots', None)
-        final.pop('bounds', None)
-        work = final.setdefault('work', {})
-        eligible = list(work.get('eligible_ccs') or [])
-        work['bound_ccs'] = [c for c in eligible if c in (brief.get('capsules') or {})][:2]
-        result = scheduler.finalize(store, task_id, node_id, final, 'test stand-in: bind the first eligible capsule',
+        final = scheduler_handoff.preview_draft(brief)
+        result = scheduler.finalize(store, task_id, node_id, final, 'test stand-in: bind the previewed eligible capsules',
                                     turn=turn)
     return 0 if result['admitted'] else 1
 
@@ -201,6 +151,7 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
     # Simulate pre-preloader catalog so request_cc overlay creation is exercised end-to-end
     base_ccs = tmp_path / 'ccs_without_preloader'
     base_ccs.mkdir()
+    shipped_preloader = plan_catalog.CCS / 'expert_residency_preloader'
     for item in plan_catalog.CCS.iterdir():
         if item.name == 'expert_residency_preloader':
             continue
@@ -253,7 +204,8 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
 
     def build_missing_cc(cc_req_doc: dict, _target_root) -> dict:
         assert cc_req_doc['gaps'][0]['part'] == 'residency-policy'
-        out_bundle = _write_residency_preloader_cc(cc_root)
+        out_bundle = cc_root / shipped_preloader.name
+        shutil.copytree(shipped_preloader, out_bundle)
         return {'status': 'created', 'cc_root': str(cc_root), 'manifests': [str(out_bundle / 'cc.yaml')]}
 
     async def mock_planner_invoke(_prompt: str, _system: str) -> dict:
@@ -394,7 +346,8 @@ def test_seam2_scheduler_finalize_refuses_weakened_proposal(tmp_path: Path):
     bad_final = node_finalize.draft_final(brief['preliminary'])
     # Tamper with immutable node kind AND bind a capsule outside eligible_ccs
     bad_final['kind'] = 'deliver'
-    bad_final['work']['bound_ccs'] = ['nonexistent.rogue_capsule']
+    bad_final['ccs'] = [dict(cc='nonexistent.rogue_capsule',
+                             outputs=[output['name'] for output in bad_final['outputs']], checker=dict(tools=[]))]
 
     res = scheduler_handoff.finalize_node(home, task_id, node_id='inspect_engine', final=bad_final)
     assert res['admitted'] is False

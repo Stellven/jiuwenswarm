@@ -262,20 +262,19 @@ def _compact_review(value):
     return keep
 
 
-def _check_entries(task, node, contract_node):
-    """The node's checked outputs as the host sees them (node_check.effective_spec), else its node contract's."""
-    from jiuwenswarm.factory.node_check import outputs_of
+def _check_spec(task, node, contract_node):
+    """The check declared on the graph node or its contract."""
     spec = node.get('check')
     if not spec:
         constraints = task.get('constraints')
         defaults = constraints.get('node_checks') if isinstance(constraints, dict) else None
         spec = defaults.get(node.get('kind')) if isinstance(defaults, dict) else None
     if spec:
-        return outputs_of(spec)
+        return spec
     if contract_node:
         from jiuwenswarm.factory.node_contract import check_spec
-        return check_spec(contract_node)['outputs']
-    return []
+        return check_spec(contract_node)
+    return None
 
 
 def _reopened_at(graph):
@@ -303,6 +302,7 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
     """Compact per-node checking record: the node contract's work (CCs, capability), the verified
     outputs and their node_check observations, newest last. Only host records; nothing is inferred."""
     from jiuwenswarm.factory.node_contract import from_contract
+    from jiuwenswarm.factory.node_check import outputs_of, tool_entries
     task = data['tasks'][0]
     tid = task['task_id']
     document = from_contract(data.get('_contract') or {}) or {}
@@ -319,10 +319,16 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
         if only_node is not None and key != only_node:
             continue
         contract_node = contract_nodes.get(node.get('node_contract'))
+        entries, tools, node_review = [], [], None
         try:
-            entries = _check_entries(task, node, contract_node)
+            spec = _check_spec(task, node, contract_node) or {}
+            if spec:
+                entries = outputs_of(spec)
+            if 'ccs' in spec:
+                tools = list(tool_entries(spec))
+                node_review = spec['verifier']['review']
         except (ValueError, KeyError, TypeError):
-            entries = []
+            entries, tools = [], []
         if not entries and not contract_node and key not in rows:
             continue
         verifiers = {v.get('output'): v for v in (contract_node or {}).get('verifiers', []) if isinstance(v, dict)}
@@ -334,6 +340,7 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
         outputs = []
         for name in names:
             entry = next((e for e in entries if e['name'] == name), None)
+            output_tools = [tool for tool in tools if tool['name'] == name]
             checks = []
             history = [r for r in rows.get(key, []) if r['values'].get('output', 'change') == name]
             for row in history[-limit:] if limit else history:
@@ -341,21 +348,24 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
                 checks.append(dict(
                     obs_id=row['obs_id'], created=row.get('created'), state=values.get('state'),
                     passed=bool(values.get('passed')), reason=values.get('reason'), kind=values.get('kind'),
-                    same_settings=entry is not None and values.get('entry') == entry,
+                    same_settings=entry is not None and values.get('entry') in [entry, *output_tools],
                     superseded=key in reopened and (row.get('created') or 0) < reopened[key],
                     cited=row['obs_id'] in node.get('evidence_ids', []), reused_from=values.get('reused_from'),
                     seconds=(values.get('seconds') or {}).get('total'),
                     verifier=_compact_verifier(values.get('verifier')), review=_compact_review(values.get('review')),
                     found=sorted(values['found']) if isinstance(values.get('found'), dict) else None,
                     artifacts=row.get('source_artifacts') or []))
-            spec = entry or {}
-            pinned = spec.get('inputs') or (verifiers.get(name) or {}).get('inputs')
+            declaration = output_tools[0] if len(output_tools) == 1 else entry or {}
+            review = declaration.get('review')
+            if node_review is not None and declaration.get('kind') in ('diff', 'evidence'):
+                review = node_review
+            pinned = declaration.get('inputs') or (verifiers.get(name) or {}).get('inputs')
             outputs.append(dict(
-                name=name, kind=spec.get('kind') or (checks[-1]['kind'] if checks else None),
-                required=spec.get('required', True) if entry else False, declared=entry is not None,
-                verifier=spec.get('verifier'), stage=spec.get('stage'), review=bool(spec.get('review')),
-                review_mode=('advisory' if spec.get('review') == 'advisory' else 'blocking' if spec.get('review') else None),
-                inputs=pinned or None, criteria=list(spec.get('criteria') or []), checks=checks))
+                name=name, kind=declaration.get('kind') or (checks[-1]['kind'] if checks else None),
+                required=declaration.get('required', True) if entry else False, declared=entry is not None,
+                verifier=declaration.get('verifier'), stage=declaration.get('stage'), review=bool(review),
+                review_mode=('advisory' if review == 'advisory' else 'blocking' if review else None),
+                inputs=pinned or None, criteria=list(declaration.get('criteria') or []), checks=checks))
         work = (contract_node or {}).get('work') or {}
         view[key] = dict(
             node_contract=node.get('node_contract'), objective=(contract_node or {}).get('objective'),

@@ -1,0 +1,113 @@
+import hashlib
+import json
+
+import pytest
+
+from jiuwenswarm.factory import node_check
+
+
+def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(store):
+    def transcript_event(kind, t, **fields):
+        return dict(event=kind, t=t, **fields)
+
+    def turn_start(turn, t, node_id):
+        return transcript_event('turn.start', t, turn=turn, query=json.dumps(dict(node_id=node_id)))
+
+    def tool_call(turn, call_id, t, args):
+        return transcript_event('chat.tool_call', t, turn=turn, tool_call=dict(
+            tool_call_id=call_id, name='cc.cc_call', arguments=json.dumps(args)))
+
+    payload = 'recursive-scheduler-status' * 50_000
+    args = dict(cc='factory.node_check', capability='status', inputs=dict(node_id='build', previous=payload))
+    inner = dict(cc='2', call='native-receipt', release='release-pin', outcome='ok', outputs={'status': payload})
+    wrapped = json.dumps(dict(status='completed', result={'content': [
+        dict(type='text', text=json.dumps({'content': [dict(type='text', text=json.dumps(inner))]}))
+    ]}))
+    events = [turn_start(1, 1, 'build'), tool_call(1, 'old', 2, args),
+              turn_start(2, 10, 'build'), turn_start(3, 11, 'other'),
+              tool_call(3, 'other', 12, dict(inputs={'node_id': 'other'})),
+              tool_call(2, 'current', 13, args),
+              transcript_event('chat.tool_result', 14, tool_call_id='current', result=wrapped),
+              transcript_event('turn.end', 15, turn=2)]
+    path = store.home / 'sessions' / 't.jsonl'
+    path.parent.mkdir()
+    original = ''.join(json.dumps(event) + '\n' for event in events)
+    path.write_text(original)
+    telemetry = store.home / 'telemetry' / 'events.jsonl'
+    telemetry.parent.mkdir(exist_ok=True)
+    call = dict(event='cc.call', task_id='t', turn=2, seq=1, ts=13, inputs=args['inputs'],
+                capability='node_check.status', call_id='native-receipt', outcome='ok')
+    with telemetry.open('a') as stream:
+        stream.write(json.dumps(call) + '\n')
+
+    finding = dict(what='Digest differs from the retained manifest', severity='blocker', evidence='manifest-a')
+    values = dict(node_id='build', output='cc:example.cc', outcome='fail', passed=False,
+                  candidates={'result': 'defective-digest'}, findings=[finding], reason='checker failed')
+    store.append_observation('t', dict(kind=node_check.KIND, obs_id='old-check', values=values, created=1))
+    store.append_observation('t', dict(kind=node_check.KIND, obs_id='failed-check', values=values))
+    store.append_observation('t', dict(kind=node_check.KIND, obs_id='other-check',
+                                       values=dict(values, node_id='other')))
+    job = store.create_attempt('t', dict(kind='inspect', idem_key='job', fingerprint='pin',
+                                         request=dict(node_id='build', unrelated=payload)))
+    log = store.put_artifact('t', 'job-log', payload.encode(), 'text/plain', job['attempt_id'])
+    job = store.transition_attempt('t', job['attempt_id'], 'failed', result_refs=['job-log'])
+
+    traces = node_check._attempt_traces(store, 't', {'node_id': 'build'}, 10, {})
+    assert traces['turns'] == [2]
+    assert [row['call_id'] for row in traces['calls']] == ['current', 'native-receipt']
+    assert traces['calls'][0]['arguments_sha256'] == node_check._sha(args)
+    assert traces['calls'][1]['telemetry_sha256'] == node_check._sha(call)
+    result, = traces['tool_results']
+    assert result == dict(call_id='current', result_sha256=hashlib.sha256(wrapped.encode()).hexdigest(),
+                          status='completed', call='native-receipt', release='release-pin', outcome='ok')
+    history, = traces['step_history']
+    assert history['receipt'] == 'failed-check' and history['findings'] == [finding]
+    assert history['values_sha256'] == node_check._sha(values) and history['candidates'] == values['candidates']
+    receipt, = traces['jobs']
+    assert receipt['state'] == 'failed' and receipt['result_refs'] == ['job-log']
+    assert receipt['record_sha256'] == node_check._sha(job)
+    assert receipt['artifacts'][0]['sha256'] == log['sha256']
+    compact = json.dumps(traces)
+    assert len(compact.encode()) < 4_000 and 'recursive-scheduler-status' not in compact
+    assert path.read_text() == original
+    assert store.artifact_bytes('t', 'job-log') == payload.encode()
+    assert store.read('t', 'failed-check')['values'] == values
+
+
+def test_node_packet_uses_full_candidate_and_refuses_missing_cited_evidence(store, monkeypatch):
+    checks = node_check.NodeChecks(store)
+    monkeypatch.setattr(node_check, 'signoffs', lambda *args: {})
+    output = dict(name='result', kind='evidence', criteria=['Confirm the last element equals 41'])
+    req = dict(signoffs={}, subjects={'result': dict(inputs={})})
+    context = dict(check={'outputs': [output]}, final=dict(
+        outputs=[output], ccs=[], verifier={'review': True}))
+    record = store.append_observation('t', dict(values=dict(passed=True, reason='passed')))
+    monkeypatch.setattr(checks, '_measure', lambda *args, **kwargs: record)
+    content = {'readings': ['x' * 66_000, 41]}
+    artifact = store.put_artifact('t', 'candidate', json.dumps(content).encode(), 'application/json', None)
+    source = store.put_artifact('t', 'source', b'original linked content', 'text/plain', None)
+    observation = store.append_observation('t', dict(source_artifacts=['source']))
+    assert store.read('t', artifact['artifact_id'])['preview_truncated']
+    node = {'node_id': 'build'}
+    task = store.get_task('t')
+    values = dict(measurements=[], issues=[])
+    _, candidate = node_check._subject(store, 't', 'evidence', {'refs': {
+        'artifact_ids': ['candidate'], 'evidence_ids': [observation['obs_id']]}})
+    packet = checks._node_packet(task, node, context, req, values, {'result': candidate})
+    assert packet['artifacts']['result']['records'][1]['content'] == content
+    assert packet['artifact_sources']['source']['content'] == 'original linked content'
+    assert packet['artifact_sources']['source']['sha256'] == source['sha256']
+    assert packet['contract']['outputs'] == [output]
+    _, missing = node_check._subject(store, 't', 'evidence', {'refs': {'artifact_ids': ['missing']}})
+    with pytest.raises(node_check.ExecutionError, match='missing cited record missing'):
+        checks._node_packet(task, node, context, req, values, {'result': missing})
+
+
+def test_oversized_complete_node_prompt_fails_before_reviewer(tmp_path):
+    packet = {'artifacts': {'result': 'x' * node_check.MAX_NODE_REVIEW_BYTES}}
+
+    def reviewer(*args, **kwargs):
+        pytest.fail('Oversized evidence reached the reviewer')
+
+    with pytest.raises(node_check.ExecutionError, match='complete evidence'):
+        node_check._role_decision(reviewer, 'node_verifier', packet, tmp_path)

@@ -437,6 +437,7 @@ def test_audited_muse_ccs_are_selected_and_admitted(name, store, tmp_path):
     for node_id in nodes:
         node = nodes[node_id]
         final = draft_final(node)
+        final['verifier']['review'] = True
         for slot in node.get('slots', []):
             if slot['kind'] == 'criteria':
                 output = next(o for o in final['outputs'] if o['name'] == slot['at'].split('.')[1])

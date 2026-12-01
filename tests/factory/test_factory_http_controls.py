@@ -11,21 +11,26 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from jiuwenswarm.factory import contract as contract_module, taskgraph
+from jiuwenswarm.factory import contract as contract_module, node_contract, taskgraph
+from jiuwenswarm.factory.node_check import tool_entries
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.gateway.channel_manager.web import factory_http
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService, attach_factory_routes
 
 TID = 'synthetic-run'
-CID = 'synthetic-checks-v1'
-VERIFY = 'example.converter.verify'
+CID = 'synthetic-checks'
+CC = 'weights.build_muse_nvfp4_reader'
+ACTOR = f'{CC}.inspect_scale_layout'
+VERIFY = f'{CC}.verify'
 
 
-def _node(node_id, kind, outputs, verifiers, hands_to, predecessors=(), inputs=(), work=None):
+def _node(node_id, kind, outputs, hands_to, predecessors=(), inputs=(), *, review=True, tools=(), work=None):
     value = dict(node_id=node_id, kind=kind, objective=f'Synthetic {node_id} step.', requirement_ids=['A'],
                  outputs=outputs, evidence_obligations=['captured_input_and_output'], node_limits={'turns': 5},
                  authority_ceiling={'effects': ['workspace.read', 'process.exec'], 'workspace': 'read'},
-                 work=work or {'helpful_ccs': ['factory.engine_inspector']}, verifiers=verifiers, hands_to=hands_to)
+                 work=work or {'helpful_ccs': ['factory.engine_inspector']},
+                 ccs=[dict(cc=CC, outputs=[output['name'] for output in outputs], checker=dict(tools=list(tools)))],
+                 verifier=dict(review=review), hands_to=hands_to)
     if predecessors:
         value['predecessors'] = list(predecessors)
     if inputs:
@@ -38,22 +43,22 @@ def synthetic_contract(base):
     def evidence(name):
         return dict(name=name, kind='evidence', criteria=[f'{name} is recorded.'])
     nodes = [
-        _node('pin_inputs', 'inspect', [evidence('pins')], [dict(output='pins', review=True)], 'convert'),
+        _node('pin_inputs', 'inspect', [evidence('pins')], 'convert'),
         _node('convert', 'integrate',
               [dict(name='converter', kind='diff', criteria=['Converts the fixture.']), evidence('pack')],
-              [dict(output='converter', verifier=VERIFY, stage='runtime acceptance', review=True,
-                    inputs={'require_stage': 'runtime acceptance'}),
-               dict(output='pack', verifier='example.converter.verify_pack', stage='native CC execution', review=True)],
               'requantize', predecessors=['pin_inputs'], inputs=[{'name': 'pins', 'from': 'pin_inputs.pins'}],
-              work={'helpful_ccs': ['example.converter', 'factory.source_workbench'], 'capability': VERIFY}),
-        _node('requantize', 'integrate', [evidence('small_pack')], [dict(output='small_pack', review=True)],
+              tools=[dict(outputs=['converter'], tool=VERIFY, stage='runtime acceptance',
+                          inputs={'require_stage': 'runtime acceptance'}),
+                     dict(outputs=['pack'], tool=f'{CC}.verify_pack', stage='native CC execution')],
+              work={'helpful_ccs': [CC, 'factory.source_workbench'], 'capability': ACTOR}),
+        _node('requantize', 'integrate', [evidence('small_pack')],
               'deliver_to_lab', predecessors=['convert']),
         _node('deliver_to_lab', 'deliver',
               [dict(name='lab_request', kind='lab_request', criteria=['Requests the lab run.'])],
-              [dict(output='lab_request')], 'lab_manager', predecessors=['requantize']),
+              'lab_manager', predecessors=['requantize'], review=False),
     ]
     return dict(base, contract_id=CID,
-                extensions={'factory.node-contracts': {'format': 'factory.node-contracts/1', 'nodes': nodes}})
+                extensions={'factory.node-contracts': {'format': node_contract.FORMAT, 'nodes': nodes}})
 
 
 PLAN = {'format': 'factory.plan/1', 'planner': 'synthetic test plan', 'nodes': [
@@ -90,8 +95,8 @@ def home(tmp_path):
                                contract_id=str(contract), allowed_effects=['process.exec', 'workspace.read']))
         taskgraph.seed_plan(store, store.get_task(TID), PLAN)
         node = next(n for n in taskgraph.plan_get(store, TID)['nodes'] if n['node_id'] == 'convert')
-        entries = {e['name']: e for e in node['check']['outputs']}
-        verifier = dict(cc='example.converter', capability='verify', passed=False, stage_reached=None,
+        entries = {e['name']: e for e in tool_entries(node['check'])}
+        verifier = dict(cc=CC, capability='verify', passed=False, stage_reached=None,
                         reason='split_order failed', checks=[dict(name='source_map', status='pass', stage='fixture', detail='ok'),
                                                              dict(name='split_order', status='fail', stage='fixture', detail='up first')])
         store.append_observation(TID, dict(obs_id='node-check:convert:converter:1:a', kind='node_check',
@@ -109,8 +114,8 @@ def test_detail_serves_node_contract_work_and_compact_checks(home):
     rid = service.listing()['runs'][0]['id']
     detail = service.detail(rid)
     view = detail['node_checks']['convert']
-    assert 'example.converter' in view['helpful_ccs']
-    assert view['capability'] == VERIFY
+    assert CC in view['helpful_ccs']
+    assert view['capability'] == ACTOR
     outputs = {o['name']: o for o in view['outputs']}
     assert outputs['converter']['stage'] == 'runtime acceptance' and outputs['converter']['review'] is True
     converter = outputs['converter']['checks'][-1]

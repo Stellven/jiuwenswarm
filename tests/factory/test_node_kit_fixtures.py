@@ -87,6 +87,43 @@ def judge_candidate(checks, task, node_id, candidates):
     return ids + [verdict['obs_id']], verdict
 
 
+def judge_fixture_evidence(store, task_id, node_id, output, monkeypatch, sealed=None):
+    """Run the closure protocol with synthetic measurements in place of the lab or capsule."""
+    from jiuwenswarm.factory.final_binding import frozen_binding
+    from jiuwenswarm.factory.node_check import NodeChecks
+
+    checks = NodeChecks(store, reviewer=RoleReviewer())
+    record = store.append_observation(task_id, dict(kind='measurement', values={'node_id': node_id}))
+    candidates = {output: {'refs': {'evidence_ids': [record['obs_id']]}}}
+    sealed_check = None
+
+    def measure(task, node, context, entry, **inputs):
+        nonlocal sealed_check
+        assert entry['name'] == output and entry['kind'] == 'evidence'
+        values = dict(node_id=node_id, output=output, kind='evidence', entry=entry, state='finished',
+                      passed=True, outcome='pass', reason='Fixture measurement', decided_by='host_hook')
+        artifacts = []
+        if tool := entry.get('verifier'):
+            owner, _, cap = tool.rpartition('.')
+            release = frozen_binding(store, task_id, node_id)['releases'][owner]['release']
+            values['verifier'] = dict(cc=owner, capability=cap, release=release)
+            if entry.get('seal'):
+                assert sealed is not None
+                artifact = store.put_artifact(task_id, f'fixture-{node_id}-{output}', json.dumps(sealed).encode(),
+                                              'application/json', None)
+                artifacts.append(artifact['artifact_id'])
+                values['verifier']['sealed_artifact'] = artifact['artifact_id']
+        row = store.append_observation(task_id, dict(kind='node_check', values=values, source_artifacts=artifacts))
+        if artifacts:
+            sealed_check = row['obs_id']
+        return {'obs_id': row['obs_id'], 'passed': True, 'outcome': 'pass', 'reason': values['reason']}
+
+    with monkeypatch.context() as fixture:
+        fixture.setattr(checks, '_measure', measure)
+        ids, verdict = judge_candidate(checks, task_id, node_id, candidates)
+    return ids, sealed_check or verdict['measurements'][0]['obs_id']
+
+
 def check_diff(checks, task, checkout, *, node='integrate', cc='test.build_thing', background=False):
     return checks.start(task, node, 'cc:' + cc, candidates={'change': {'checkout': str(checkout)}},
                         step_claim='updated source', background=background)

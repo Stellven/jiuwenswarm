@@ -49,8 +49,8 @@ import json
 import math
 from functools import lru_cache
 
-from .node_contract import (LEGACY_SCHEMA, SCHEMA, cc_problems,
-                            checker_tools, duplicate_verifiers, retained_checks)
+from .node_contract import (SCHEMA, V1_CONVERSION_REQUIRED, cc_problems,
+                            checker_tools, retained_checks)
 
 PRELIMINARY, FINAL = 'preliminary', 'final'
 IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to')
@@ -100,17 +100,6 @@ def _number(value):
 
 def _range(value):
     return isinstance(value, list) and len(value) == 2 and all(map(_number, value)) and value[0] <= value[1]
-
-
-def _review_rank(value):
-    """none (absent or false) < advisory < blocking (true); anything else ranks below none."""
-    if value is True:
-        return 2
-    if isinstance(value, str) and value == 'advisory':
-        return 1
-    if value is None or value is False:
-        return 0
-    return -1
 
 
 def _bound(spec):
@@ -288,16 +277,14 @@ def shape_problems(final):
     """Why a proposal is not one well-formed node contract; checked before any comparison."""
     if not isinstance(final, dict):
         return ['the final contract must be an object']
-    legacy = 'verifiers' in final and 'ccs' not in final
-    errors = sorted(_validator(LEGACY_SCHEMA if legacy else SCHEMA).iter_errors(final), key=lambda e: [str(p) for p in e.absolute_path])
+    if 'verifiers' in final:
+        return [V1_CONVERSION_REQUIRED]
+    errors = sorted(_validator(SCHEMA).iter_errors(final), key=lambda e: [str(p) for p in e.absolute_path])
     found = [(f'final {"/".join(map(str, e.absolute_path)) or "(contract)"}: {e.message}')[:300]
              for e in errors[:MAX_SHAPE_PROBLEMS]]
     found += [f'final {p}: numbers must be finite (no NaN or infinity)' for p in non_finite(final)[:MAX_SHAPE_PROBLEMS]]
     if not errors:
-        if legacy:
-            found.extend(f'final verifiers: {p}' for p in duplicate_verifiers(final['verifiers'], 'output'))
-        else:
-            found.extend(cc_problems(final))
+        found.extend(cc_problems(final))
     for field, key in (('outputs', 'name'), ('inputs', 'name')):
         items = final.get(field)
         if isinstance(items, list):
@@ -369,11 +356,11 @@ def _direction_problems(path, spec, before, after):
 
 def check_final(prelim, final, *, known_ccs=None):
     """Every reason the proposed final contract may not replace the preliminary one; empty to admit."""
+    if isinstance(prelim, dict) and 'verifiers' in prelim:
+        return [V1_CONVERSION_REQUIRED]
     if not is_preliminary(prelim):
         return ['the node contract is not preliminary; it needs no finalization']
     found = shape_problems(final)
-    if isinstance(final, dict) and ('ccs' in prelim) != ('ccs' in final):
-        found.append('the final contract must retain the preliminary node check format')
     if found:
         return found
     return _compare(prelim, final, known_ccs)
@@ -381,37 +368,6 @@ def check_final(prelim, final, *, known_ccs=None):
 
 def _texts(values):
     return {canonical(v) for v in values or []}
-
-
-def _legacy_verifier_changes(prelim, final, slots, bounds):
-    found = []
-    after_verifiers = {(v['output'], v.get('verifier')): v for v in final['verifiers']}
-    for verifier in prelim['verifiers']:
-        name, capability = verifier['output'], verifier.get('verifier')
-        after = after_verifiers.get((name, capability))
-        if after is None:
-            continue  # retained_verifiers reports the missing entry
-        for field in sorted(set(verifier) - {'output', 'verifier', 'stage', 'inputs', 'review'}):
-            if not same(after.get(field), verifier[field]):
-                found.append(f'verifier for {name}: {field} must stay {canonical(verifier[field])}')
-        if _review_rank(after.get('review')) < _review_rank(verifier.get('review')):
-            found.append(f'verifier for {name}: the review stays on' if not after.get('review') else
-                         f'verifier for {name}: the review stays blocking (true); advisory would be weaker')
-        before_inputs, after_inputs = verifier.get('inputs') or {}, after.get('inputs') or {}
-        for key, value in before_inputs.items():
-            path = f'verifiers.{name}.inputs.{key}'
-            if key not in after_inputs:
-                found.append(f'{path}: pinned input dropped')
-            elif path in bounds:
-                found += _direction_problems(path, bounds[path], value, after_inputs[key])
-            elif not same(after_inputs[key], value):
-                found.append(f'{path}: pinned input must stay {canonical(value)[:200]} (no direction declared)')
-        for key in sorted(set(after_inputs) - set(before_inputs)):
-            path = f'verifiers.{name}.inputs.{key}'
-            if path not in slots or _input_verifier(prelim, name, key) != capability:
-                found.append(f'{path}: new verifier inputs come only through a slot')
-
-    return found
 
 
 def _compare(prelim, final, known_ccs):
@@ -428,7 +384,6 @@ def _compare(prelim, final, known_ccs):
         if missing:
             found.append(f'{label} dropped: ' + ', '.join(sorted(json.loads(m) for m in missing)))
     slots = {s['at']: s for s in prelim.get('slots', [])}
-    bounds = prelim.get('bounds') or {}
 
     before_outputs, after_outputs = _by(prelim.get('outputs'), 'name'), _by(final.get('outputs'), 'name')
     for name, output in before_outputs.items():
@@ -446,8 +401,6 @@ def _compare(prelim, final, known_ccs):
             found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost))
 
     found.extend(retained_checks(prelim, final, prelim['node_id']))
-    if 'verifiers' in prelim:
-        found.extend(_legacy_verifier_changes(prelim, final, slots, bounds))
 
     before_limits, after_limits = prelim.get('node_limits') or {}, final.get('node_limits') or {}
     for key, value in before_limits.items():
@@ -473,16 +426,15 @@ def _compare(prelim, final, known_ccs):
     if before_work.get('capability') and 'work.capability' not in slots \
             and not same(after_work.get('capability'), before_work['capability']):
         found.append(f'work.capability must stay {before_work["capability"]}')
-    bound = [entry['cc'] for entry in final['ccs']] if 'ccs' in final else after_work.get('bound_ccs')
-    bound_field = 'ccs' if 'ccs' in final else 'work.bound_ccs'
-    if not isinstance(bound, list) or not bound:
-        found.append(f'{bound_field}: the final contract binds at least one capsule')
+    bound = [entry['cc'] for entry in final['ccs']]
+    if not bound:
+        found.append('ccs: the final contract binds at least one capsule')
     else:
         eligible = before_work.get('eligible_ccs')
         if eligible:
             outside = [c for c in bound if c not in eligible]
             if outside:
-                found.append(f'{bound_field} outside work.eligible_ccs: ' + ', '.join(outside))
+                found.append('ccs outside work.eligible_ccs: ' + ', '.join(outside))
         if known_ccs is not None:
             unknown = [c for c in bound if c not in known_ccs]
             if unknown:

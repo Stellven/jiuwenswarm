@@ -70,24 +70,20 @@ def node_message(c, task, state, item, checkout, first, notes=()):
     item = dict(item, actor_kits=actor_kits(c.store, binding))
     current = c.store.get_task(task_id)
     message = dict(task_id=task_id, node_id=item['node_id'], decision_rev=current['current_decision_rev'],
-                   graph_rev=plan_get(c.store, task_id)['rev'], evidence_cursor=current['evidence_cursor'],
+                   graph_rev=graph['rev'], evidence_cursor=current['evidence_cursor'],
                    node=item, remaining_budget=c._remaining(task, state),
-                   parallel=('This session is bound to graph node ' + item['node_id'] + '. Other nodes run in other '
-                             'sessions at the same time: work, check and publish for this node only (every call that '
-                             'names another node is refused). A stale decision or plan revision is retried by the '
-                             'host unless your node changed meanwhile; then read the plan again.'))
+                   scope=('Work, submit candidates, and publish for this node only. Re-read the plan when '
+                          'the host reports a stale revision.'))
     if checkout:
         message['checkout'] = str(checkout)
-        message['parallel'] += (' Your checkout is ' + str(checkout) + ': it holds the source base with the accepted '
-                                'changes of every done predecessor committed; check your change there.')
     message['closure'] = ('Submit candidates for each bound capsule check and act on any repair findings. Then '
                           'submit every output candidate together to the one node verifier. Cite its passing '
                           'verdict and all current passing sign-offs in the decision that closes this node.')
     unmerged = Path(str(checkout) + '.unmerged') if checkout else None
     if unmerged is not None and unmerged.is_dir():
         message['unmerged_diffs'] = sorted(str(p) for p in unmerged.iterdir())
-        message['parallel'] += (' The scheduler revised this node after the diffs of its predecessors conflicted: the diffs '
-                                'listed in unmerged_diffs did not apply; combine them into your change by hand.')
+        message['scope'] += (' The listed predecessor diffs did not apply. Reconcile them in this checkout '
+                             'under the revised node contract.')
     if notes:
         message['operator_notes'] = [n['text'] for n in notes]
     if first:

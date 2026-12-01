@@ -12,24 +12,13 @@ from jiuwenswarm.factory.taskgraph import seed_plan
 
 from test_node_contracts import write_contract
 from test_node_finalize import CC, good_final, planned, preliminary_nodes, prelim  # noqa: F401 (planned is a fixture)
+from test_node_kit_fixtures import contract_capsules
 
 CONTRACTS = Path(scheduler.__file__).with_name('contracts')
 BRIEFING = dict(summary='Gate the thing behind FACTORY_THING.',
                 facts=['Stock outputs are byte-identical with the gate unset (run 12, evidence obs-1).'],
                 pitfalls=['The verifier reads the working change, not a patch file.'],
                 how_to_fill=['tolerance: the measured noise of the upstream run, at most 5.'])
-
-
-def _schema_tolerant(nodes):
-    """Rev 8 contracts use review: "advisory" (a schema change made on another branch). Until it lands here, read
-    advisory as a review that is on, so these tests check the briefing and the brief, not that change."""
-    nodes = copy.deepcopy(nodes)
-    if any('is not of type' in p and 'review' in p for p in node_contract.problems(nodes)):
-        for node in nodes['nodes']:
-            for verifier in node['verifiers']:
-                if verifier.get('review') == 'advisory':
-                    verifier['review'] = True
-    return nodes
 
 
 def briefed_nodes():
@@ -39,6 +28,7 @@ def briefed_nodes():
 
 
 # ---- the briefing field ---------------------------------------------------------------------------------
+@pytest.mark.usefixtures('contract_capsules')
 def test_a_briefing_validates_is_carried_over_and_may_be_extended():
     nodes = briefed_nodes()
     assert node_contract.problems(nodes) == []
@@ -64,14 +54,24 @@ def test_a_malformed_briefing_is_refused_by_the_schema(change):
     assert any('briefing' in p for p in node_contract.problems(nodes))
 
 
-def test_every_shipped_contract_still_validates():
+def test_shipped_contracts_use_v2_for_execution():
+    from jiuwenswarm.factory.contract import load, load_for_task, read_snapshot
+
     for path in sorted(CONTRACTS.glob('*.json')):
-        document = json.loads(path.read_text(encoding='utf-8'))
-        nodes = node_contract.from_contract(document)
+        nodes = node_contract.from_contract(read_snapshot(path))
         if nodes:
-            assert node_contract.problems(_schema_tolerant(nodes)) == [], path.name
+            if nodes['format'] == node_contract.LEGACY_FORMAT:
+                with pytest.raises(ValueError, match=node_contract.V1_CONVERSION_REQUIRED):
+                    load(path)
+            else:
+                assert node_contract.problems(nodes) == [], path.name
+    for path in sorted(CONTRACTS.with_name('tasks').glob('*.json')):
+        task = json.loads(path.read_text(encoding='utf-8'))
+        if task.get('contract_id') in {'muse-2bit-demo-r8', 'muse-q2-ttft-v2'}:
+            assert node_contract.from_contract(load_for_task(task, task['contract_id']))['format'] == node_contract.FORMAT
 
 
+@pytest.mark.usefixtures('contract_capsules')
 def test_the_worker_sees_the_briefing_of_a_finalized_node(store, tmp_path):
     store.create_task(dict(task_id='pb', objective='o', contract_id=write_contract(tmp_path, briefed_nodes()), constraints={}))
     seed_plan(store, store.get_task('pb'))
@@ -125,7 +125,7 @@ def test_the_brief_records_where_a_capsule_was_bound_and_the_done_nodes(planned)
 
 def test_the_brief_history_lists_operator_records_and_all_refusals(planned):
     weak = good_final()
-    weak['verifiers'][0]['inputs']['expect_range'] = [1, 1000]
+    weak['ccs'][0]['checker']['tools'][0]['inputs']['expect_range'] = [1, 1000]
     scheduler.finalize(planned, 'pf', 'integrate', weak, 'looser')
     planned.append_observation('pf', dict(kind='operator_halt', host_run=dict(by='test'),
                                           values=dict(key='k', node_id='integrate', reason='two failed checks', evidence=[])))
@@ -144,6 +144,7 @@ def test_a_large_brief_tightens_its_bounds_and_says_so(planned, monkeypatch):
     assert 'trimmed' in brief['bounds'] and len(json.dumps(brief)) < full
 
 
+@pytest.mark.usefixtures('contract_capsules')
 def test_a_cut_capsule_doc_says_how_to_read_it_whole():
     entry = scheduler.catalog()[CC]
     view = scheduler_brief.capsule_view(CC, entry, file_chars=100)
@@ -152,6 +153,7 @@ def test_a_cut_capsule_doc_says_how_to_read_it_whole():
     assert scheduler_brief.capsule_view(CC, entry, file_chars=0)['docs'][0]['cut'].startswith('Left out')
 
 
+@pytest.mark.usefixtures('contract_capsules')
 def test_a_contract_brief_carries_the_planner_briefing_with_its_neighbors(store, tmp_path):
     nodes = briefed_nodes()
     document = json.loads(open(write_contract(tmp_path, nodes)).read())

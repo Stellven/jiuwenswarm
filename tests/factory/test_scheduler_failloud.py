@@ -13,30 +13,36 @@ from jiuwenswarm.factory.taskgraph import seed_plan
 from test_node_check_binding import ccs, checkout  # noqa: F401
 from test_node_contracts import tiny_nodes, write_contract
 from test_node_finalize import CC, good_final, planned  # noqa: F401
+from test_node_kit_fixtures import RoleReviewer
 from test_scheduler_revise import fail, revised_final
 
 
 @pytest.mark.parametrize('parallel', [1, 2])
 @pytest.mark.parametrize('verdict', ['error', 'pass', 'fail'])
-def test_check_errors_retry_the_original_check(store, tmp_path, checkout, monkeypatch, parallel, verdict):
+def test_check_errors_retry_the_original_check(store, tmp_path, ccs, checkout, monkeypatch, parallel, verdict):
     document = tiny_nodes()
     first = document['nodes'][0]
-    first.update(stage='preliminary', verifiers=[dict(output='change', review=True)])
+    first['stage'] = 'preliminary'
+    first['ccs'][0]['checker']['tools'] = []
     task_id, node_id = 'retry', first['node_id']
     store.create_task(dict(task_id=task_id, objective='test check retry', contract_id=write_contract(tmp_path, document),
                            budget=dict(max_turns=4, wall_clock_s=600), constraints={'parallel': {'max_nodes': parallel}}))
     seed_plan(store, store.get_task(task_id))
     final = node_finalize.draft_final(first)
-    final['work']['bound_ccs'] = [CC]
     digest = scheduler.finalize(store, task_id, node_id, final, 'bind the capsule')['digest']
+    (checkout / 'a.c').write_text('int a = 1;\n')
+    candidates = {'change': {'checkout': str(checkout)}}
+    signed = node_check.NodeChecks(store, reviewer=RoleReviewer()).start(
+        task_id, node_id, f'cc:{CC}', candidates=candidates, step_claim='Update the source', background=False)
+    assert signed['passed'], signed
     script = tmp_path / 'review.py'
     script.write_text('import sys\nprint("fixture reviewer offline", file=sys.stderr)\nsys.exit(1)\n')
     monkeypatch.setenv('FACTORY_REVIEW_CMD', f'{sys.executable} {script}')
-    (checkout / 'a.c').write_text('int a = 1;\n')
-    error = node_check.NodeChecks(store).start(task_id, node_id, checkout=checkout, background=False)
+    error = node_check.NodeChecks(store).start(task_id, node_id, 'node', candidates=candidates, background=False)
     assert error['outcome'] == 'error'
     if verdict != 'error':
-        reply = json.dumps(dict(verdict=verdict, summary='fixture review', findings=[]))
+        outputs = [dict(output='change', status=verdict, evidence='The fixture diff')]
+        reply = json.dumps(dict(verdict=verdict, outputs=outputs, issues=[]))
         script.write_text(f'print({reply!r})\n')
     monkeypatch.setattr('jiuwenswarm.factory.controller.configure_agent', lambda *a: None)
 
@@ -52,9 +58,10 @@ def test_check_errors_retry_the_original_check(store, tmp_path, checkout, monkey
 
     controller = Controller(store=store, facade=worker, scheduler=runner)
     status = asyncio.run(controller.run(task_id))
-    records = [c for c in node_check.checks_for(store, task_id, node_id) if c['state'] == 'finished']
+    records = [c for c in node_check.checks_for(store, task_id, node_id, 'node') if c['state'] == 'finished']
     assert [c['outcome'] for c in records] == (['error'] * 3 if verdict == 'error' else ['error', verdict])
     assert {c['generation']['final'] for c in records} == {digest}
+    assert all(c['subjects']['change']['inputs'] == candidates['change'] for c in records)
     assert len({c['key'] for c in records}) == 1
     assert [c['request_seq'] for c in records] == list(range(1, len(records) + 1))
     turns = scheduler.turn_outcomes(store, task_id)
@@ -74,18 +81,25 @@ def test_retried_verifier_uses_the_same_evidence_and_inputs(store, tmp_path, ccs
     document = tiny_nodes()
     first = document['nodes'][0]
     first['outputs'][0]['kind'] = 'evidence'
-    first.update(stage='preliminary', verifiers=[dict(output='change', verifier='test.pack_thing.verify',
-                                                      stage='native CC execution')])
+    pack_cc = 'test.pack_thing'
+    first.update(stage='preliminary', ccs=[dict(cc=pack_cc, outputs=['change'], checker=dict(tools=[
+        dict(tool=f'{pack_cc}.verify', outputs=['change'], stage='native CC execution')]))])
     store.create_task(dict(task_id='ev', objective='verify evidence', contract_id=write_contract(tmp_path, document),
                            budget=dict(max_turns=4, wall_clock_s=300)))
     seed_plan(store, store.get_task('ev'))
     final = node_finalize.draft_final(first)
-    final['work']['bound_ccs'] = [CC]
     assert scheduler.finalize(store, 'ev', 'integrate', final, 'bind evidence reader')['admitted']
     pack = tmp_path / 'pack'
     pack.write_bytes(b'candidate pack')
     inputs = {'pack': str(pack)}
     record = store.append_observation('ev', dict(kind='measurement', values=inputs))
+    script = tmp_path / 'check.py'
+    script.write_text(
+        'import json, sys\n'
+        'packet = json.loads(sys.stdin.read().splitlines()[-1])\n'
+        'row = dict(rule=packet["rules"], status="pass", evidence="The fixture pack")\n'
+        'print(json.dumps(dict(verdict="pass", rules=[row], findings=[])))\n')
+    monkeypatch.setenv('FACTORY_REVIEW_CMD', f'{sys.executable} {script}')
     checks = node_check.NodeChecks(store, ccs_roots=[ccs, ccs_root()])
 
     def unavailable(*args):
@@ -93,7 +107,10 @@ def test_retried_verifier_uses_the_same_evidence_and_inputs(store, tmp_path, ccs
 
     monkeypatch.setattr(checks, '_call_verifier', unavailable)
     refs = {'evidence_ids': [record['obs_id']]}
-    result = checks.start('ev', 'integrate', refs=refs, verifier_inputs=inputs, background=False)
+    selector = f'cc:{pack_cc}'
+    candidates = {'change': dict(refs=refs, verifier_inputs=inputs)}
+    result = checks.start('ev', 'integrate', selector, candidates=candidates, step_claim='Capture the pack',
+                          background=False)
     assert result['outcome'] == 'error'
     monkeypatch.setattr('jiuwenswarm.factory.controller.configure_agent', lambda *a: None)
 
@@ -103,12 +120,14 @@ def test_retried_verifier_uses_the_same_evidence_and_inputs(store, tmp_path, ccs
 
     controller = Controller(store=store, facade=worker, scheduler=lambda *args: 0)
     assert 'worker received evidence' in asyncio.run(controller.run('ev'))['stop_reason']
-    records = [c for c in node_check.checks_for(store, 'ev', 'integrate') if c['state'] == 'finished']
+    records = [c for c in node_check.checks_for(store, 'ev', 'integrate', selector) if c['state'] == 'finished']
     assert [c['outcome'] for c in records] == ['error', 'pass']
-    assert records[0]['key'] == records[1]['key'] and records[1]['refs'] == refs
-    assert records[0]['file_digests'] == records[1]['file_digests'] == {str(pack): node_check._sha(pack.read_bytes())}
-    assert records[1]['verifier']['cc'] == 'test.pack_thing'
-    assert records[0]['entry']['stage'] == records[1]['verifier']['stage_reached'] == 'native CC execution'
+    assert records[0]['key'] == records[1]['key']
+    assert all(c['subjects']['change']['inputs'] == candidates['change'] for c in records)
+    first_measure, second_measure = [c['measurements'][0] for c in records]
+    assert first_measure['file_digests'] == second_measure['file_digests'] == {str(pack): node_check._sha(pack.read_bytes())}
+    assert second_measure['verifier']['cc'] == pack_cc
+    assert first_measure['entry']['stage'] == second_measure['verifier']['stage_reached'] == 'native CC execution'
     assert not scheduler.turn_outcomes(store, 'ev')
 
 
@@ -184,10 +203,10 @@ def test_validator_crash_closes_the_turn_as_host_error(planned, monkeypatch, val
     def crash(*args, **kwargs):
         raise RuntimeError('validator crashed')
 
-    def document_check(doc, *args):
+    def document_check(doc, *args, **kwargs):
         if doc['nodes'][0].get('stage') == 'final':
             return crash()
-        return original(doc, *args)
+        return original(doc, *args, **kwargs)
 
     if validator == 'document':
         monkeypatch.setattr(node_contract, 'problems', document_check)

@@ -101,12 +101,12 @@ def ahead_nodes():
     nodes = preliminary_nodes()
     build = nodes['nodes'][1]
     build.update(stage='preliminary', work=dict(eligible_ccs=[CC]),
-                 slots=[{'id': 'bind', 'at': 'work.bound_ccs', 'kind': 'ccs', 'from': 'catalog'}])
+                 slots=[{'id': 'bind', 'at': 'ccs', 'kind': 'ccs', 'from': 'catalog'}])
     return nodes
 
 
 @pytest.fixture
-def ahead(store, tmp_path):
+def ahead(store, tmp_path, ccs):
     store.create_task(dict(task_id='ah', objective='o', contract_id=write_contract(tmp_path, ahead_nodes()),
                            constraints={'finalize_ahead_of_dependencies': True}))
     seed_plan(store, store.get_task('ah'))
@@ -118,7 +118,7 @@ def test_finalizing_ahead_of_dependencies_never_dispatches_on_a_pending_upstream
     assert {i['node_id'] for i in scheduler.next_work(ahead, 'ah')['to_finalize']} == {'integrate', 'build'}
     build = next(n for n in ahead_nodes()['nodes'] if n['node_id'] == 'build')
     final = draft_final(build)
-    final['work']['bound_ccs'] = [CC]
+    final['verifier']['review'] = True
     assert scheduler.finalize(ahead, 'ah', 'build', final, 'bound ahead from the catalog')['admitted']
     record = scheduler.recorded_finals(ahead, 'ah')[-1]
     assert record['ahead_of'] == ['integrate'] and record['inputs']['change']['value'] is None

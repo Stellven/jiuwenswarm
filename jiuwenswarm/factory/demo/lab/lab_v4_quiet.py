@@ -10,7 +10,6 @@ from jiuwenswarm.factory.lab_host_probe import (
     INTERVAL_SECONDS, WAIT_SECONDS, SHARED, SHARED_POLICY, ProcessCPU,
     processes, shared_cpu_sample, shared_snapshot,
 )
-from jiuwenswarm.factory.demo.lab.lab_v4_inputs import TASK
 
 REVISED = 'r8-owner-revised-v1'
 EMPTY = 'r8-owner-empty-v1'
@@ -19,7 +18,7 @@ EMPTY = 'r8-owner-empty-v1'
 def policy(protocol=None):
     if protocol == SHARED:
         return dict(SHARED_POLICY)
-    declared = contract.load(TASK)['measurement']['protocol']['quiet']
+    declared = contract.load('muse-2bit-demo-r8-rev9')['measurement']['protocol']['quiet']
     limits = dict(max_load_1m=declared['max_load'], no_builds=declared['no_builds'],
                   sample_interval_seconds=INTERVAL_SECONDS)
     if protocol in (REVISED, EMPTY):

@@ -7,10 +7,11 @@ import pytest
 
 import jiuwenswarm.factory.demo  # noqa: F401 (registers the demo contract directory)
 from jiuwenswarm.factory import api, scheduler, taskgraph
-from jiuwenswarm.factory.contract import load
+from jiuwenswarm.factory.contract import load_for_task
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.node_contract import from_contract
 from jiuwenswarm.factory.node_finalize import draft_final
+from test_node_kit_fixtures import RoleReviewer, judge_fixture_evidence
 
 
 TASK = 'muse-2bit-demo-r10'
@@ -25,14 +26,15 @@ def factory(tmp_path):
     return controller.store
 
 
-def judged(final):
-    """A final gives every criterion a mandatory judge (admission refuses it otherwise): an output whose criteria only
-    an advisory review or nothing judges gets a blocking review, which is stricter than the preliminary contract."""
-    from jiuwenswarm.factory.node_contract import obligation_problems
-    for verifier in final['verifiers']:
-        if any(f"/outputs/{verifier['output']}:" in p for p in obligation_problems(final)):
-            verifier['review'] = True
-    return final
+def nodes_for(store):
+    return from_contract(load_for_task(store.get_task(TASK), TASK))['nodes']
+
+
+def finalize_all(store):
+    for draft in nodes_for(store):
+        final = draft_final(draft)
+        final['verifier']['review'] = True
+        assert scheduler.finalize(store, TASK, draft['node_id'], final, 'Bind the declared checkers')['admitted']
 
 
 def by_id(store, key):
@@ -42,45 +44,32 @@ def by_id(store, key):
 def publish(store, action, evidence=(), close=None):
     record = {'action': action, 'evidence_ids': list(evidence)}
     if close:
-        node_id, check = close
+        node_id, checks = close
         record.update(expected_graph_rev=taskgraph.plan_get(store, TASK)['rev'],
-                      plan_patch={'update': [{'node_id': node_id, 'state': 'done', 'evidence_ids': [check]}]})
+                      plan_patch={'update': [{'node_id': node_id, 'state': 'done', 'evidence_ids': checks}]})
     return api.dispatch(store, TASK, 'evidence.publish', {'inputs': {
         'type': 'decision', 'expected_rev': store.get_task(TASK)['current_decision_rev'], 'record': record,
     }})
 
 
-def finish(store, node_id, output, payload=None):
-    """Simulate the native output's reserved records inside the isolated test store."""
-    entry = next(item for item in by_id(store, node_id)['check']['outputs'] if item['name'] == output)
-    values = dict(node_id=node_id, output=output, passed=True, state='finished', entry=entry, reason='passed')
-    artifacts = []
-    if payload is not None:
-        item = store.put_artifact(TASK, 'sealed-test-trace', json.dumps(payload).encode(), 'application/json', None)
-        artifacts = [item['artifact_id']]
-        values['verifier'] = dict(sealed_artifact=artifacts[0])
-    check = store.append_observation(TASK, dict(kind='node_check', values=values, source_artifacts=artifacts))
-    publish(store, {'type': 'investigate'}, [check['obs_id']], close=(node_id, check['obs_id']))
-    return check['obs_id']
+def finish(store, node_id, output, monkeypatch, payload=None):
+    evidence, receipt = judge_fixture_evidence(store, TASK, node_id, output, monkeypatch, payload)
+    publish(store, {'type': 'investigate'}, evidence, close=(node_id, evidence))
+    return receipt
 
 
 def test_eager_scheduler_still_requires_never_weaker_proposals(factory):
-    nodes = from_contract(load(TASK))['nodes']
+    nodes = nodes_for(factory)
     assert [n['node_id'] for n in scheduler.next_work(factory, TASK)['to_finalize']] == [n['node_id'] for n in nodes]
     draft = draft_final(nodes[2])
-    draft['work']['bound_ccs'] = draft['work']['helpful_ccs']
     draft['node_limits']['gpu_launches'] = 1
     assert scheduler.finalize(factory, TASK, 'verify_fixtures', draft, 'Fixture-only simulated proposal')['admitted'] is False
     assert not scheduler.next_work(factory, TASK)['runnable']
 
 
 @pytest.mark.parametrize('eligibility', ['already_batched', 'no_eligible_shapes', 'unresolved'])
-def test_missing_or_negative_trace_blocks_submissions_and_supports_a_sourced_stop(factory, eligibility):
-    for draft in from_contract(load(TASK))['nodes']:
-        final = draft_final(draft)
-        final['work']['bound_ccs'] = list(final['work']['helpful_ccs'])
-        judged(final)
-        assert scheduler.finalize(factory, TASK, draft['node_id'], final, 'Test-only bound capsules')['admitted']
+def test_missing_or_negative_trace_blocks_submissions_and_supports_a_sourced_stop(factory, eligibility, monkeypatch):
+    finalize_all(factory)
     assert [n['node_id'] for n in scheduler.next_work(factory, TASK)['runnable']] == ['pin_inputs']
 
     blocked = [('builder.submit', {'node_id': 'build_image'}), ('builder.submit', {}),
@@ -94,8 +83,8 @@ def test_missing_or_negative_trace_blocks_submissions_and_supports_a_sourced_sto
     with pytest.raises(ValueError):
         publish(factory, stop)
 
-    finish(factory, 'pin_inputs', 'pinned_inputs')
-    checked = finish(factory, 'trace_dispatch', 'dispatch_trace', dict(eligibility=eligibility, may_build=False))
+    finish(factory, 'pin_inputs', 'pinned_inputs', monkeypatch)
+    checked = finish(factory, 'trace_dispatch', 'dispatch_trace', monkeypatch, dict(eligibility=eligibility, may_build=False))
     assert not scheduler.next_work(factory, TASK)['runnable']
     with pytest.raises(ValueError, match='Dispatch checkpoint refused candidate work'):
         taskgraph.dispatch_precondition(factory, TASK, 'verify_fixtures')
@@ -114,30 +103,39 @@ def test_missing_or_negative_trace_blocks_submissions_and_supports_a_sourced_sto
 
 
 def test_candidate_verifier_only_accepts_current_host_bound_trace_diff_and_receipt(factory, monkeypatch):
-    from jiuwenswarm.factory.node_check import NodeChecks
+    from jiuwenswarm.factory.final_binding import require_for_node
+    from jiuwenswarm.factory.node_check import NodeChecks, tool_entries
+    from test_node_check import git
 
-    for draft in from_contract(load(TASK))['nodes']:
-        final = draft_final(draft)
-        final['work']['bound_ccs'] = list(final['work']['helpful_ccs'])
-        judged(final)
-        assert scheduler.finalize(factory, TASK, draft['node_id'], final, 'Test-only bound capsules')['admitted']
-    finish(factory, 'pin_inputs', 'pinned_inputs')
+    finalize_all(factory)
+    finish(factory, 'pin_inputs', 'pinned_inputs', monkeypatch)
     trace = dict(eligibility='eligible', may_build=True)
-    trace_check = finish(factory, 'trace_dispatch', 'dispatch_trace', trace)
+    trace_check = finish(factory, 'trace_dispatch', 'dispatch_trace', monkeypatch, trace)
     node_id = 'verify_fixtures'
-    checks = NodeChecks(factory)
+    checks = NodeChecks(factory, reviewer=RoleReviewer())
     node = by_id(factory, node_id)
-    patch_entry = next(entry for entry in node['check']['outputs'] if entry['name'] == 'candidate_patch')
-    patch_file = factory.put_artifact(TASK, 'test-diff', b'--- before\n+++ after\n', 'text/x-diff', None)
+    task = factory.get_task(TASK)
+    context = require_for_node(factory, task, node, purpose='fixture check')
+    entry, = [row for row in tool_entries(node['check']) if row['name'] == 'fixture_evidence']
 
-    def patch_check(passed):
-        return factory.append_observation(TASK, dict(kind='node_check', source_artifacts=[patch_file['artifact_id']],
-            values=dict(node_id=node_id, output='candidate_patch', state='finished', passed=passed,
-                        entry=patch_entry, diff_sha256=patch_file['sha256'])))['obs_id']
+    def fixture_check(ids, verifier_inputs=None):
+        return checks._measure(task, node, context, entry, refs={'evidence_ids': ids},
+                               verifier_inputs=verifier_inputs)
 
-    with pytest.raises(ValueError, match='candidate_patch output check'):
-        checks.start(TASK, node_id, 'fixture_evidence', refs={'evidence_ids': [trace_check]})
-    patch_id = patch_check(True)
+    with pytest.raises(ValueError, match='patch sign-off'):
+        fixture_check([trace_check])
+    checkout = factory.home / 'checkout'
+    checkout.mkdir()
+    git(checkout, 'init', '-q')
+    git(checkout, 'commit', '--allow-empty', '-qm', 'fixture base')
+    source = checkout / 'candidate.c'
+    source.write_text('int gated(void) { return 1; }\n')
+    part = checks.start(TASK, node_id, 'cc:factory.node_check',
+                        candidates=dict(candidate_patch=dict(checkout=str(checkout))),
+                        step_claim='Check the patch against source criteria', background=False)
+    assert part['passed'], part
+    patch_id = part['obs_id']
+    patch_file = factory.read_artifact(TASK, part['checked_diffs']['candidate_patch']['artifact_id'])
     fixture_file = factory.put_artifact(TASK, 'test-fixture', b'{"format":"fixture-test"}', 'application/json', None)
     fixture_fields = dict(key='candidate_fixture_receipt', artifact_id=fixture_file['artifact_id'],
                           sha256=fixture_file['sha256'])
@@ -145,29 +143,27 @@ def test_candidate_verifier_only_accepts_current_host_bound_trace_diff_and_recei
                                                  source_artifacts=[fixture_file['artifact_id']]))
     trusted = factory.append_observation(TASK, dict(kind='operator_input', values=fixture_fields,
                                                    source_artifacts=[fixture_file['artifact_id']]))
-    refs = {'evidence_ids': [trace_check, patch_id, trusted['obs_id']]}
+    ids = [trace_check, patch_id, trusted['obs_id']]
     for port in ('dispatch_trace', 'fixture_receipt', 'candidate_patch'):
         with pytest.raises(ValueError, match='only host-bound inputs'):
-            checks.start(TASK, node_id, 'fixture_evidence', refs=refs, verifier_inputs={port: {}})
+            fixture_check(ids, verifier_inputs={port: {}})
     with pytest.raises(ValueError, match='host-imported candidate_fixture_receipt'):
-        checks.start(TASK, node_id, 'fixture_evidence',
-                     refs={'evidence_ids': [trace_check, patch_id, bogus['obs_id']]})
+        fixture_check([trace_check, patch_id, bogus['obs_id']])
     with pytest.raises(ValueError, match='current candidate_patch check'):
-        checks.start(TASK, node_id, 'fixture_evidence',
-                     refs={'evidence_ids': [trace_check, trusted['obs_id']]})
+        fixture_check([trace_check, trusted['obs_id']])
     wrong = factory.append_observation(TASK, dict(kind='operator_input',
         values=dict(fixture_fields, sha256='0' * 64), source_artifacts=[fixture_file['artifact_id']]))
     with pytest.raises(ValueError, match='host-pinned JSON digest'):
-        checks.start(TASK, node_id, 'fixture_evidence', refs={'evidence_ids': [trace_check, patch_id, wrong['obs_id']]})
-    monkeypatch.setattr(checks, '_start_records', lambda _task, _node, _entry, _refs, _background, inputs: inputs)
-    inputs = checks.start(TASK, node_id, 'fixture_evidence', refs=refs)
+        fixture_check([trace_check, patch_id, wrong['obs_id']])
+    monkeypatch.setattr(checks, '_start_records', lambda _task, _node, _entry, _refs, _context, inputs: inputs)
+    inputs = fixture_check(ids)
 
-    def pin(file):
-        return dict(uri=(factory.home / file['location']).as_uri(), sha256=file['sha256'])
+    def pin(artifact):
+        return dict(uri=(factory.home / artifact['location']).as_uri(), sha256=artifact['sha256'])
 
     assert inputs == dict(dispatch_trace=trace, fixture_receipt=pin(fixture_file), candidate_patch=pin(patch_file))
-    request = dict(task_id=TASK, node_id=node_id, refs=refs, verifier_inputs=inputs,
+    request = dict(task_id=TASK, node_id=node_id, refs={'evidence_ids': ids}, verifier_inputs=inputs,
                    verifier={'cc': 'engine.gpu_kernel_lab', 'capability': 'verify_candidate'})
-    patch_check(False)
-    with pytest.raises(ValueError, match='candidate_patch output check'):
+    source.write_text('int gated(void) { return 2; }\n')
+    with pytest.raises(ValueError, match='patch sign-off'):
         checks._call_verifier(request, factory.home)

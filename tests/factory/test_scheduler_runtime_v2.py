@@ -41,7 +41,7 @@ def graph_node(store, task, key):
     return next(n for n in plan_get(store, task)['nodes'] if n['node_id'] == key)
 
 
-def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2):
+def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2, manual_key='hand_written', planned_stage='preliminary'):
     constraints = dict(parallel=dict(max_nodes=parallel), scheduler=dict(max_node_attempts=3))
     if nodes is not None:
         document = dict(format=node_contract.FORMAT, nodes=[proposal(key, fix_turns=fix_turns) for key in nodes])
@@ -51,6 +51,9 @@ def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2):
                                       outputs=[dict(name='request', kind='lab_request')],
                                       ccs=[dict(cc=CC, outputs=['request'], checker=dict(tools=[]))],
                                       verifier=dict(review=True)))
+        if planned_stage is None:
+            for node in document['nodes']:
+                node.pop('stage', None)
         contract_id = write_contract(root, document)
         data = Path(contract_id).read_bytes()
         from hashlib import sha256
@@ -63,7 +66,7 @@ def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2):
                            target='spark-gb10', contract_id=contract_id))
     if nodes is None:
         with store._transaction():
-            _apply_patch(store, task_id, {'add': [dict(node_id='hand-written', kind='inspect',
+            _apply_patch(store, task_id, {'add': [dict(node_id=manual_key, kind='inspect',
                                                       title='Capture source evidence')]}, 0, 0, seed=True)
     else:
         store.put_artifact(task_id, 'contract', data, 'application/json', None)
@@ -184,11 +187,12 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap):
         assert [r['signoffs'] for r in repairs] == [[c['obs_id']] for c in row['cc_signoffs'][:2]]
 
 
-def test_handwritten_replanned_and_reopened_have_scheduler_finals(tmp_path, monkeypatch):
+@pytest.mark.parametrize('key', ['hand_written', 'hand-written'])
+def test_handwritten_replanned_and_reopened_have_scheduler_finals(tmp_path, monkeypatch, key):
     monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
     with Store(tmp_path / 'home') as store:
-        task, key = 'hand', 'hand-written'
-        write_task(store, tmp_path, task)
+        task = 'hand'
+        write_task(store, tmp_path, task, manual_key=key)
 
         def finalize(node_id):
             work = scheduler.next_work(store, task)
@@ -309,3 +313,43 @@ def test_replan_updates_dependency_and_keeps_planner_obligations(tmp_path):
         assert response['outcome'] == 'error' and 'stays covered' in response['error']
         assert graph_node(store, task, key)['state'] == 'proposed'
         resume(store, task, 'fixture cleanup')
+
+
+def test_actor_review_model_matches_host_configuration(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory.controller import configure_agent
+
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'model-configured-for-task')
+    monkeypatch.setenv('FACTORY_REVIEW_TIMEOUT', '72')
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-review-key')
+    config = configure_agent(dict(task_id='review', allowed_effects=['process.exec']), ['process.exec'], tmp_path, 'node')
+    env = tomllib.loads(config.read_text())['mcp_servers']['cc']['env']
+    assert env['FACTORY_REVIEW_MODEL'] == 'model-configured-for-task'
+    assert env['FACTORY_REVIEW_TIMEOUT'] == '72'
+    assert 'FACTORY_REVIEW_API_KEY' not in config.read_text()
+
+
+def test_run_record_rejects_legacy_per_output_verdict(tmp_path):
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, 'legacy', ['inspect'])
+        store.append_observation('legacy', dict(kind='node_check', values=dict(
+            format='factory.node-check/3', node_id='inspect', output='result', passed=True, state='finished')))
+        with pytest.raises(ValueError, match='Legacy node_check observation'):
+            run_record(store, 'legacy')
+
+
+def test_as_written_declaration_still_gets_a_stricter_scheduler_final(tmp_path):
+    with Store(tmp_path / 'home') as store:
+        task_id, key = 'as_written', 'inspect'
+        write_task(store, tmp_path, task_id, [key], planned_stage=None)
+        node = graph_node(store, task_id, key)
+        assert not scheduler.next_work(store, task_id)['runnable']
+        task = store.get_task(task_id)
+        preliminary = scheduler.preliminary_for(task, node, node_contract.for_task(task))
+        final = node_finalize.draft_final(preliminary)
+        final['outputs'][0]['criteria'].append('Record the source repository and revision')
+        result = scheduler.finalize(store, task_id, key, final, 'Record reproducible source provenance')
+        assert result['admitted'], result
+        binding = scheduler.bind_dispatch(store, task_id, graph_node(store, task_id, key))
+        assert binding['final_digest'] == result['digest']
+        assert final_binding.current_final(store, task_id, key)['final'] == final

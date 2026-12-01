@@ -43,8 +43,6 @@ TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'end
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
                  'unavailable', 'host_error')
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
-# Work submissions: on a task with node contracts each names its graph node (node_id).
-WORK_CAPABILITIES = frozenset(NODE_CAPABILITIES)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
 
@@ -54,12 +52,15 @@ class ContractUnavailable(ValueError):
 
 def _contracts(host, task):
     """Return None only when the task and its readable plan genuinely have no node contracts."""
-    from .node_contract import for_task
+    from .node_contract import FORMAT, for_task
     try:
         document = for_task(task) if task.get('contract_id') else None
     except (OSError, ValueError) as exc:
         raise ContractUnavailable(f'The node contracts of task {task["task_id"]} cannot be read or are invalid: '
                                   f'{exc}') from exc
+    if document is not None and document.get('format') != FORMAT:
+        raise ContractUnavailable('The scheduler requires factory.node-contracts/2. Convert format 1 with '
+                                  'scripts/factory/convert_node_contracts.py')
     if document is None and any(n.get('node_contract') for n in _graph(host, task['task_id'])['nodes']):
         raise ContractUnavailable(f'The plan for task {task["task_id"]} names node contracts that its contract lacks')
     return document
@@ -441,6 +442,9 @@ def preliminary_for(task, graph_node, document):
     key = graph_node['node_id']
     check = graph_node.get('preliminary_check') if graph_node.get('final_contract') else graph_node.get('check')
     if check is None:
+        defaults = (task.get('constraints') or {}).get('node_checks') or {}
+        check = defaults.get(graph_node['kind'])
+    if check is None:
         check = dict(outputs=[dict(name='result', kind='evidence', criteria=[graph_node['title'][:600]])],
                      ccs=[], verifier=dict(review=True))
     if 'ccs' not in check or not isinstance(check.get('verifier'), dict):
@@ -483,17 +487,20 @@ def bind_dispatch(host, task_id, graph_node):
     if admitted.get('legacy'):
         raise ValueError(f'Node {node_id} needs a scheduler final before dispatch')
     frozen = resolver.frozen_binding(host, task_id, node_id)
-    if frozen is not None:
-        resolver.require_binding_current(host, task_id, node_id, frozen)
-        return frozen
-    selected = selected_catalog(host, task_id, node_id)
-    roots = capsule_roots(selected)
     proposal = next(r for r in reversed(recorded_finals(host, task_id))
                     if r['node_id'] == node_id and r['digest'] == graph_node['final_contract'])
-    candidate = resolver.dispatch_binding(host, task_id, node_id, ccs_roots=roots)
-    if {cc: item['release'] for cc, item in candidate['releases'].items()} != proposal['cc_releases']:
-        raise ValueError(f'Node {node_id}: capsule release changed after finalization')
-    return resolver.freeze_binding(host, task_id, node_id, ccs_roots=roots, by='scheduler dispatch')
+    expected = proposal['cc_releases']
+    if frozen is None:
+        roots = capsule_roots(selected_catalog(host, task_id, node_id))
+        candidate = resolver.dispatch_binding(host, task_id, node_id, ccs_roots=roots)
+        if {cc: item['release'] for cc, item in candidate['releases'].items()} != expected:
+            raise ValueError(f'Node {node_id}: capsule release changed after finalization')
+        frozen = resolver.freeze_binding(host, task_id, node_id, ccs_roots=roots, by='scheduler dispatch')
+    else:
+        resolver.require_binding_current(host, task_id, node_id, frozen)
+    if {cc: item['release'] for cc, item in frozen['releases'].items()} != expected:
+        raise ValueError(f'Node {node_id}: dispatch capsule pins differ from the scheduler final')
+    return frozen
 
 
 def next_work(host, task_id):
@@ -766,7 +773,7 @@ def assess_proposal(host, task, document, prelim, final, rationale, worker_brief
             found = shape_problems(final)
         if not isinstance(rationale, str) or not rationale.strip():
             found.append('A final node contract needs a rationale')
-        found += worker_brief_problems(host, task['task_id'], worker_brief)
+        found += worker_brief_problems(host, task['task_id'], worker_brief, selected=selected)
         if found:
             return found, 'malformed', {}
         known = catalog()

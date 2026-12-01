@@ -1306,7 +1306,8 @@ def _subject(host, task_id, kind, inputs):
         except NotFound:
             records.append(dict(missing_record=ref))  # the host evidence check records a failing verdict
     identity = _sha(dict(kind=kind, refs=refs, records=records))
-    return identity, dict(kind=kind, refs=refs, records=[review_record(r) for r in records], sha256=identity)
+    return identity, dict(kind=kind, refs=refs,
+                          records=[r if 'missing_record' in r else review_record(r) for r in records], sha256=identity)
 
 
 def _trace_fields(row, fields):
@@ -1889,6 +1890,7 @@ class NodeChecks:
                 else:
                     packet = self._checker_packet(task, node, context, binding, req, values, subjects, workspace)
                     role = 'checker'
+                    artifacts.extend(diff['artifact_id'] for diff in values.get('checked_diffs', {}).values())
                 if packet is not None:
                     values['session_id'] = uuid.uuid4().hex
                     packet['session_id'] = values['session_id']
@@ -2020,6 +2022,13 @@ class NodeChecks:
                     raise ExecutionError(f'{name}: patch changed during checkout preparation')
                 subprocess.run(['git', '-C', str(target), 'apply', '--binary', '-'], input=patch, check=True,
                                capture_output=True)
+                if name not in input_ports:
+                    # An agent-only sign-off can supply checked patch bytes to a sibling tool.
+                    artifact = self.store.put_artifact(task['task_id'],
+                        f'node-check-{req["key"][:24]}-{name}-signed-diff', patch, 'text/x-diff', None)
+                    values.setdefault('checked_diffs', {})[name] = dict(
+                        head=subjects[name]['head'], diff_sha256=artifact['sha256'],
+                        artifact_id=artifact['artifact_id'])
         content = {}
         for name, data in materials.items():
             path = Path(kit['materials'][name]).relative_to(folder)
@@ -2037,12 +2046,25 @@ class NodeChecks:
         row = self.store._get('observations', task_id, result['obs_id'])
         return dict(row['values'], obs_id=row['obs_id'], source_artifacts=row['source_artifacts'])
 
+    def _node_review_artifact(self, task_id, record):
+        media = record['media_type'].split(';', 1)[0].strip().lower()
+        is_json = media == 'application/json' or media.endswith('+json')
+        if is_json or media.startswith('text/'):
+            data = self.store.artifact_bytes(task_id, record['artifact_id'])
+            if _sha(data) != record['sha256']:
+                raise ExecutionError(f'Cited artifact digest changed: {record["artifact_id"]}')
+            record['content'] = _without_narrative(json.loads(data)) if is_json else data.decode('utf-8')
+        return record
+
     def _node_packet(self, task, node, context, req, values, subjects):
-        signed = signoffs(self.store, task['task_id'], node)
+        task_id = task['task_id']
+        signed = signoffs(self.store, task_id, node)
         if (any(not c['passed'] for c in signed.values()) or
                 {cc: c['obs_id'] for cc, c in signed.items()} != req['signoffs']):
             raise ExecutionError('A CC sign-off changed after the node verdict was reserved')
-        results = {}
+        results, linked = {}, {}
+        submitted = {r['artifact_id'] for subject in subjects.values()
+                     for r in subject.get('records', []) if 'artifact_id' in r}
         for out in context['check']['outputs']:
             name = out['name']
             if name not in subjects:
@@ -2050,13 +2072,14 @@ class NodeChecks:
             for record in subjects[name].get('records', []):
                 if 'missing_record' in record:
                     raise ExecutionError(f'{name}: missing cited record {record["missing_record"]}')
-                media_type = record.get('media_type', '')
-                if 'artifact_id' in record and (media_type == 'application/json' or media_type.startswith('text/')):
-                    data = self.store.artifact_bytes(task['task_id'], record['artifact_id'])
-                    if _sha(data) != record['sha256']:
-                        raise ExecutionError(f'{name}: cited artifact digest changed')
-                    record['content'] = (_without_narrative(json.loads(data)) if media_type == 'application/json'
-                                         else data.decode('utf-8'))
+                if 'artifact_id' in record:
+                    self._node_review_artifact(task_id, record)
+                # Source links are typed store references. Follow them once and share each artifact across outputs.
+                for aid in record.get('source_artifacts') or ():
+                    if aid not in submitted and aid not in linked:
+                        artifact = self.store.read_artifact(task_id, aid)
+                        linked[aid] = self._node_review_artifact(task_id, _trace_fields(
+                            artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt')))
             inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
             measure = self._measure(task, node, context, out, **inputs)
             row = self._measurement(task['task_id'], measure)
@@ -2093,7 +2116,7 @@ class NodeChecks:
         return dict(role='node_verifier', objective=task['objective'],
                     contract={k: final[k] for k in ('node_id', 'objective', 'outputs', 'requirement_ids',
                                                      'node_limits', 'authority_ceiling', 'evidence_obligations') if k in final},
-                    artifacts=subjects, traces=traces, result=dict(host_checks=results, signoffs={
+                    artifacts=subjects, artifact_sources=linked, traces=traces, result=dict(host_checks=results, signoffs={
                         cc: dict(release=c['release'], signoff=c['obs_id']) for cc, c in signed.items()}))
 
     def _stage_inputs(self, task, node, document, port, supplied, with_keys=False):
@@ -2148,10 +2171,18 @@ class NodeChecks:
         if 'ccs' in node['check']:
             parts = signoffs(host, task_id, node)
             for cc in node['check']['ccs']:
-                if any('candidate_patch' in row['outputs'] for row in cc['checker']['tools']):
-                    part = parts.get(cc['cc'])
-                    if not part or not part['passed']:
-                        raise CheckError(f'Candidate fixtures need the passing {cc["cc"]} patch sign-off')
+                if 'candidate_patch' not in cc['outputs']:
+                    continue
+                part = parts.get(cc['cc'])
+                if not part or not part['passed']:
+                    raise CheckError(f'Candidate fixtures need the passing {cc["cc"]} patch sign-off')
+                if signed_diff := part.get('checked_diffs', {}).get('candidate_patch'):
+                    artifact_id = signed_diff['artifact_id']
+                    if artifact_id not in part['source_artifacts']:
+                        raise CheckError('The candidate_patch sign-off has no linked diff')
+                    patches.append(dict(signed_diff, kind='diff', obs_id=part['obs_id'],
+                                        source_artifacts=[artifact_id]))
+                else:
                     patches.extend(m for m in part['measurements'] if m['output'] == 'candidate_patch')
         else:
             for entry in grouped_entries(node['check']).get('candidate_patch', []):

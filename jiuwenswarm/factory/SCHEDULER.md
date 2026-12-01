@@ -48,3 +48,38 @@ Choose one action and record the reason and evidence.
 
 The host-issued turn token is scoped to this node, its current generation and the
 turn deadline. Re-read the brief on a fresh turn if the plan or deciding failure changed.
+
+## Decision inputs and operator seams
+
+The revise capability takes node_id, final, rationale, and an optional worker_brief.
+A worker brief has what_failed, what_to_change, evidence_ids, and optional cc_sections
+with the capsule ID and its actor material path or section. Each repair stays within
+the planner's slot ranges and the current final's checker and criterion floors.
+
+The cc_request capability takes node_id, kind, target, evidence_ids and why. Supply
+a capability description for a new capsule. FACTORY_CC_FACTORY receives the request
+as JSON on stdin. Its registration pins the capsule release and qualified actor
+capabilities for the requesting node. Without a configured command, the held request
+appears in FACTORY_HOME/CC_REQUESTS.md.
+
+The replan capability takes node_id, reason, evidence_ids, and optionally plan_patch.
+The patch accepts add, update and cancel lists. An update changes dependencies.
+With no patch, FACTORY_REPLANNER receives the task, contract, node contracts and
+request. It can return a checked-in contract_revision. Without a replanner the
+request appears in FACTORY_HOME/REPLAN.md.
+
+The end_run capability takes node_id, reason and evidence_ids. The final run record
+links the deciding failure to the stop reason. Capsule sign-offs and node verdicts
+retain their release, session and candidate identities.
+
+## Runtime
+
+The controller uses the same actor protocol and closure gate in serial and parallel.
+A live node turn runs with an isolated Codex profile and a node-scoped MCP catalog.
+The task's grants intersect the capsule effects and the final authority ceiling.
+
+With constraints.parallel.max_nodes greater than one, independent ready nodes can
+run at the same time. With worktrees enabled, a node starts from the pinned source
+and the accepted predecessor diffs. Revision checks reject a stale write when
+the node or its governing inputs changed. A completion records only the accepted
+work and the evidence that governed it.

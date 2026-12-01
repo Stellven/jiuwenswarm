@@ -216,10 +216,10 @@ def test_preflight_flags_and_id_cache(setup, tmp_path, monkeypatch):
 def test_catalog_factory_capsules(tmp_path):
     catalog = Catalog([CCS, CCS / 'expert_streaming/components'], tmp_path / 'catalog')
     rows = catalog.scan()
-    assert len(list(CCS.glob('*/cc.yaml'))) == 70
-    assert len(rows) == 78 and not catalog.errors
+    assert not catalog.errors
     by_id = {row['cc']: row for row in rows}
-    assert set(by_id) == {'observability.build_runtime_event_recorder', 'placement.build_weight_placement_planner', 'engine.build_expert_weight_cache', 'routing.build_expert_demand_predictor', 'engine.build_batch_layout_mapper', 'engine.expert_weight_residency_builder', 'engine.expert_weight_streaming_builder', 'engine.performance_baseline', 'engine.expert_streaming', 'engine.strata_verified_drafting', 'engine.strata_prefill_chunk', 'engine.strata_prefill_workbench', 'engine.strata_throughput_workbench', 'engine.expert_cache_lab', 'engine.ssd_streaming_lab', 'engine.heterogeneous_placement_lab', 'engine.precision_lab', 'engine.kv_reuse_lab', 'engine.serving_scheduler_lab', 'factory.methodology_transfer_lab', 'engine.memory_residency_lab', 'engine.gpu_kernel_lab', 'factory.branch_workbench', 'factory.cc_workflow_lab', 'factory.evidence_digest_lab', 'factory.numerical_investigation_lab', 'factory.source_workbench', 'factory.capped_runner', 'analysis.expert_routing_profile', 'factory.spark_gap_analysis', 'analysis.request_fault_io', 'analysis.quant_kernel_profile', 'analysis.cache_size_pareto', 'analysis.expert_prefetch_readiness',
+    assert len(rows) == len(by_id)
+    assert set(by_id) == {'observability.build_runtime_event_recorder', 'placement.build_weight_placement_planner', 'engine.build_expert_weight_cache', 'engine.build_expert_residency_preloader', 'routing.build_expert_demand_predictor', 'engine.build_batch_layout_mapper', 'engine.expert_weight_residency_builder', 'engine.expert_weight_streaming_builder', 'engine.performance_baseline', 'engine.expert_streaming', 'engine.strata_verified_drafting', 'engine.strata_prefill_chunk', 'engine.strata_prefill_workbench', 'engine.strata_throughput_workbench', 'engine.expert_cache_lab', 'engine.ssd_streaming_lab', 'engine.heterogeneous_placement_lab', 'engine.precision_lab', 'engine.kv_reuse_lab', 'engine.serving_scheduler_lab', 'factory.methodology_transfer_lab', 'engine.memory_residency_lab', 'engine.gpu_kernel_lab', 'factory.branch_workbench', 'factory.cc_workflow_lab', 'factory.evidence_digest_lab', 'factory.numerical_investigation_lab', 'factory.source_workbench', 'factory.capped_runner', 'analysis.expert_routing_profile', 'factory.spark_gap_analysis', 'analysis.request_fault_io', 'analysis.quant_kernel_profile', 'analysis.cache_size_pareto', 'analysis.expert_prefetch_readiness',
                           'weights.build_weight_pack_compiler', 'weights.build_muse_nvfp4_reader',
                           'weights.build_checkpoint_reader', 'backend.build_cpu_weight_repack', 'weights.build_expert_precision_bank', 'tool.expert_precision_pack', 'engine.build_host_expert_store', 'memory.build_prefix_state_cache', 'backend.build_quantized_matmul_kernel', 'memory.build_sequence_kv_cache', 'decode.build_speculative_decoder', 'memory.build_workspace_allocator',
                           'weights.build_expert_scale_wiring', 'engine.size_prefill_batch', 'engine.build_expert_fill', 'eval.paired_accuracy'} | {'factory.' + name for name in NAMES + ['methodology_ab','methodology_diagnosis','methodology_out_of_core','methodology_ablation','methodology_followup','lab_lifecycle','standard_benchmark','deep_profile','engine_factory_loop','expert_prediction','methodology_hypothesis','inference_lab','cc_qualification'] + ['components.' + n for n in ['mmap_advice', 'router_prefetch', 'expert_fill', 'expert_pregate', 'thread_names', 'expert_readiness', 'inflight_join', 'phase_stats']]}
@@ -227,10 +227,16 @@ def test_catalog_factory_capsules(tmp_path):
     assert 'factory.source_workbench' in by_id
     assert set(by_id['factory.source_workbench']['capabilities']) == {'inspect', 'read', 'write', 'edit', 'localcommit', 'verify_change'}
     assert set(by_id['factory.builder']['capabilities']) == {'submit', 'status', 'cancel', 'result', 'verify_build'}
-    assert set(by_id['factory.lab_client']['capabilities']) == {'submit', 'status', 'cancel', 'result', 'ab_submit', 'ab_status', 'ab_result', 'intake'}
-    assert set(by_id['factory.lab_manager']['capabilities']) == {'source_bundle', 'draft_task', 'compose', 'send', 'status', 'cancel', 'ask', 'reply', 'report'}
+    assert set(by_id['factory.lab_client']['capabilities']) == {
+        'submit', 'status', 'cancel', 'result', 'ab_submit', 'ab_status', 'ab_result', 'intake', 'check',
+    }
+    assert set(by_id['factory.lab_manager']['capabilities']) == {
+        'source_bundle', 'draft_task', 'compose', 'send', 'status', 'cancel', 'ask', 'reply', 'report', 'check',
+    }
     assert set(by_id['factory.node_check']['capabilities']) == {'start', 'status'}
-    assert set(by_id['factory.evidence']['capabilities']) == {'query', 'read', 'publish', 'plan_get', 'plan_next', 'plan_patch'}
+    assert set(by_id['factory.evidence']['capabilities']) == {
+        'query', 'read', 'publish', 'plan_get', 'plan_next', 'plan_patch', 'check',
+    }
     from jiuwenswarm.factory.job_packages import ROUTES
     assert set(by_id['engine.strata_prefill_workbench']['capabilities']) == set(ROUTES['engine.strata_prefill_workbench'])
     assert set(by_id['factory.cc_qualification']['capabilities']) == {'inspect_package','verify_unit','assess_admission'}

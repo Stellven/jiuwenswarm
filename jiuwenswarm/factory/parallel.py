@@ -159,13 +159,35 @@ def rebase(host, task_id, node_id, seen_decision_rev, seen_graph_rev):
 RETRIES = 5
 
 
+def _require_final_for_patch(host, task_id, patch):
+    """An actor can propose new plan nodes and can advance a node only under its scheduler final."""
+    from .scheduler_actions import require_running
+    from .taskgraph import plan_get
+    if not isinstance(patch, dict):
+        return
+    require_running(host, task_id)
+    if any(node.get('state', 'proposed') not in {'proposed', 'cancelled', 'superseded'}
+           for node in patch.get('add', []) if isinstance(node, dict)):
+        raise ValueError('New graph nodes start proposed until the scheduler writes their finals')
+    nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
+    for update in patch.get('update', []):
+        if not isinstance(update, dict) or update.get('state') not in {'ready', 'running', 'done'}:
+            continue
+        node = nodes.get(update.get('node_id'))
+        if node is not None and not node.get('final_contract'):
+            raise ValueError(f'Node {node["node_id"]} needs its scheduler final before it can become {update["state"]}')
+
+
 def publish_decision(store, task_id, expected_rev, record):
     """advance_decision; a node-bound worker's stale write is rebased and retried (see rebase)."""
     from .store import StaleRevision
     node = bound_node()
     host = getattr(store, '_store', store)
+    from .scheduler_actions import require_running
     for attempt in range(RETRIES + 1):
         try:
+            require_running(host, task_id)
+            _require_final_for_patch(host, task_id, record.get('plan_patch'))
             return store.advance_decision(task_id, expected_rev, record)
         except StaleRevision:
             if node is None or attempt == RETRIES or type(expected_rev) is not int:
@@ -184,6 +206,7 @@ def publish_patch(store, task_id, patch, expected_graph_rev, decision_rev):
     host = getattr(store, '_store', store)
     for attempt in range(RETRIES + 1):
         try:
+            _require_final_for_patch(host, task_id, patch)
             return plan_patch(store, task_id, patch, expected_graph_rev, decision_rev)
         except StaleRevision:
             if node is None or attempt == RETRIES or type(expected_graph_rev) is not int:

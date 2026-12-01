@@ -442,7 +442,7 @@ def _text(value):
     return isinstance(value, str) and value.strip() and len(value) <= TEXT_MAX
 
 
-def worker_brief_problems(host, task_id, brief):
+def worker_brief_problems(host, task_id, brief, *, selected=None):
     if brief is None:
         return []
     if not isinstance(brief, dict) or set(brief) - BRIEF_FIELDS:
@@ -458,7 +458,7 @@ def worker_brief_problems(host, task_id, brief):
         from .cc_roles import actor_kit
         for section in sections:
             try:
-                kit = actor_kit(section['cc'])
+                kit = actor_kit(section['cc'], selected if section['cc'] in (selected or {}) else None)
             except ValueError as exc:
                 found.append(f'worker_brief: {exc}')
                 continue

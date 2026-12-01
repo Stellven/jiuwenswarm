@@ -404,15 +404,16 @@ def oci_view(store, engine, name):
 def load_oci(view, tag=None):
     """Stream an OCI layout to ``docker load`` (no tar file on disk); returns docker's output."""
     import subprocess
+    interrupted = None
     with subprocess.Popen(['docker', 'load'], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
             with process.stdin, tarfile.open(fileobj=process.stdin, mode='w|') as archive:
                 for path in sorted(Path(view).rglob('*')):
                     archive.add(str(path), path.relative_to(view).as_posix(), recursive=False)
-        except BrokenPipeError:
+        except BrokenPipeError as error:
             # Docker can reject the stream before EOF. Read its diagnostic below.
-            pass
+            interrupted = error
         process.stdin = None  # the tar stream is closed; communicate must only drain output
         try:
             out, err = process.communicate(timeout=3600)
@@ -422,6 +423,8 @@ def load_oci(view, tag=None):
             raise
     if process.returncode:
         raise ValueError('docker load failed: ' + err.decode(errors='replace')[-400:])
+    if interrupted is not None:
+        raise ValueError('Docker closed the OCI stream before receiving the full layout') from interrupted
     text = out.decode(errors='replace')
     # A loaded image cannot carry labels: the cleanup registry names it (cleanup.py, target images).
     from .cleanup import register
