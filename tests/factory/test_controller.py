@@ -12,6 +12,8 @@ import tomllib
 
 import pytest
 
+from jiuwenswarm.factory import scheduler
+
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.controller import Controller, configure_agent
 
@@ -45,6 +47,12 @@ def make_task(tmp_path, controller, max_turns=3, wall_clock_s=100):
     path = tmp_path / 'task.json'
     path.write_text(json.dumps(task))
     assert controller.init_task(path) == 't'
+    # Start these actor-loop tests after the scheduler has admitted the inspection node.
+    brief = scheduler.finalize_brief(controller.store, 't', 'inspect')
+    final = brief['draft_final']
+    final['ccs'] = [dict(cc='factory.engine_inspector', outputs=['result'], checker=dict(tools=[]))]
+    admitted = scheduler.finalize(controller.store, 't', 'inspect', final, 'inspect the task source')
+    assert admitted['admitted'], admitted
     return controller.store.get_task('t')
 
 
@@ -186,7 +194,7 @@ def test_resume_new_session_with_context(tmp_path, rig):
     assert result['outcome'] == 'accept'
     # A restarted controller cannot continue the old agent session (NEW_SESSION_REQUIRED after a reboot):
     # it opens a new one and re-sends the objective/instructions; evidence stays in the store.
-    assert [call.session_id for call in calls] == ['t', 't-s1']
+    assert [call.session_id for call in calls] == ['t-inspect-g1', 't-inspect-g2']
     assert result['budget_used']['turns'] == 2
     resumed = json.loads(calls[1].params['query'])
     assert resumed['objective'] and 'NEW agent session' in resumed['host_observation']
@@ -378,7 +386,7 @@ def test_resume_after_crash_new_session_and_downtime_not_counted(tmp_path, rig):
     result = asyncio.run(rig.run('t'))
     assert result['outcome'] == 'accept'
     session, message = seen[-1]
-    assert session == 't-s1' and seen[0][0] == 't'
+    assert session == 't-inspect-g2' and seen[0][0] == 't-inspect-g1'
     assert message['objective'] == 'Operator objective' and 'NEW agent session' in message['host_observation']
     # Real running time was 60 s; the in-flight crashed turn (30 s) is lost, never the 10 000 s of downtime.
     assert 30 <= result['budget_used']['wall_clock_s'] <= 100
@@ -541,7 +549,7 @@ def test_a_timed_out_turn_starts_a_new_session_in_the_same_run(tmp_path, rig):
         if len(calls) == 1:
             yield {'event_type': 'chat.error', 'code': 'RUNTIME_TIMEOUT', 'error': 'RUNTIME_TIMEOUT'}
             return
-        if request.session_id == 't':  # the old session cannot continue
+        if request.session_id == calls[0].session_id:  # the old session cannot continue
             yield {'event_type': 'chat.error', 'code': 'NEW_SESSION_REQUIRED', 'error': 'NEW_SESSION_REQUIRED'}
             return
         publish(rig, 'accept')
@@ -550,5 +558,5 @@ def test_a_timed_out_turn_starts_a_new_session_in_the_same_run(tmp_path, rig):
     result = asyncio.run(rig.run('t'))
     assert result['outcome'] == 'accept'
     # the turn after the timeout goes to a new session with the full context, not the dead one
-    assert [c.session_id for c in calls] == ['t', 't-s1']
+    assert [c.session_id for c in calls] == ['t-inspect-g1', 't-inspect-g2']
     assert 'NEW agent session' in json.loads(calls[1].params['query'])['host_observation']

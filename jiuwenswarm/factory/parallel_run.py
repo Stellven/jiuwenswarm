@@ -124,11 +124,25 @@ async def serial_node_turn(c, task, state, item, timeout):
     task_id, key = task['task_id'], item['node_id']
     info = state.setdefault('nodes', {}).setdefault(key, dict(turns=0, gen=0))
     identity = [item['final_contract'], item.get('generation')]
-    if info.get('final') != identity or state.pop('needs_context', False):
+    resumed = state.pop('needs_context', False)
+    if info.get('final') != identity or resumed:
         info.update(final=identity, gen=info['gen'] + 1, needs_context=True)
     notes = node_notes(c, task_id, state, key)
     checkout = c.home / 'agent-workspace' / task['source']['subpath'] if task.get('source', {}).get('subpath') else None
-    query = node_message(c, task, state, item, checkout, info.pop('needs_context', False), notes)
+    fresh = info.pop('needs_context', False)
+    message = json.loads(node_message(c, task, state, item, checkout, fresh, notes))
+    observations = []
+    if fresh and info['turns']:
+        observations.append('This is a NEW agent session. Recover progress from the contract and evidence.')
+    if info.get('missing_decision'):
+        observations.append('Previous turn ended without publishing a new decision revision.')
+    if observations:
+        message['host_observation'] = ' '.join(observations)
+    legacy_notes = state.get('operator_notes', [])
+    if legacy_notes:
+        message['operator_notes'] = legacy_notes + message.get('operator_notes', [])
+    query = json.dumps(message, ensure_ascii=False)
+    decision_rev = message['decision_rev']
     info['turns'] += 1
     state['turns'] += 1
     turn = state['turns']
@@ -136,10 +150,14 @@ async def serial_node_turn(c, task, state, item, timeout):
     record_fix_turn(c.store, task_id, item, turn)
     before = node_signature(c.store, task_id, key)
     try:
-        error = await asyncio.wait_for(_worker_turn(c, task_id, key, query, turn, f'{task_id}-{key}-g{info["gen"]}',
-                                                    checkout), timeout=max(1, timeout))
+        session = f'{task_id}-{key}-g{info["gen"]}'
+        worker = _worker_turn(c, task_id, key, query, turn, session, checkout)
+        error = await c._await_turn(task_id, worker, max(1, timeout))
     except asyncio.TimeoutError:
         error = 'RUNTIME_TIMEOUT'
+    info['missing_decision'] = c.store.get_task(task_id)['current_decision_rev'] == decision_rev
+    if legacy_notes:
+        state.pop('operator_notes', None)
     if error in SESSION_ERRORS:
         info['gen'] += 1
         info['needs_context'] = True

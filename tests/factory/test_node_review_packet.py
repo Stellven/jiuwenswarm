@@ -103,6 +103,47 @@ def test_node_packet_uses_full_candidate_and_refuses_missing_cited_evidence(stor
         checks._node_packet(task, node, context, req, values, {'result': missing})
 
 
+def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
+    checks = node_check.NodeChecks(store)
+    tool = 'example.inspector.verify'
+    release = 'a' * 64
+    call = '00000000-0000-4000-8000-000000000001'
+    evidence = ['second-record', 'first-record']
+    refs = dict(evidence_ids=evidence, artifact_ids=['second-artifact', 'first-artifact'])
+    inputs = dict(commit='expected-head', policy=dict(minimum=3, enabled=True, bins=[2, 1]))
+    attempt = store.home / 'ccstore' / 'attempts' / call
+    attempt.mkdir(parents=True)
+    (attempt / 'request.json').write_text(json.dumps(dict(
+        release=release, capability='verify', inputs=inputs, resources={'private': 'private-payload'})))
+    (attempt / 'receipt.json').write_text(json.dumps(dict(outputs={'raw': 'private-payload' * 10_000})))
+    measurement = dict(output='result', kind='evidence', outcome='pass', obs_id='measured',
+                       entry=dict(verifier=tool, inputs={'unadmitted': 'private-payload'}),
+                       refs=dict(refs, extra='private-payload'), source_artifacts=['sealed'],
+                       verifier=dict(release=release, capability='verify', call=call, state='succeeded',
+                                     checks=[dict(name='source_pin', status='pass', stage='native CC execution',
+                                                  detail='private-payload')]))
+    signoff = dict(passed=True, obs_id='signed', release=release, candidates={'result': 'candidate-digest'},
+                   step_claim='claim', measurements=[measurement],
+                   subjects={'result': {'inputs': {'verifier_inputs': {'commit': 'unadmitted'}}}},
+                   agent_reply={'reasoning': 'private-payload'}, prompt='private-payload')
+    monkeypatch.setattr(node_check, 'signoffs', lambda *args: {'example.inspector': signoff})
+    output = dict(name='result', kind='evidence')
+    result = store.append_observation('t', dict(values=dict(passed=True)))
+    monkeypatch.setattr(checks, '_measure', lambda *args, **kwargs: result)
+    req = dict(signoffs={'example.inspector': 'signed'}, subjects={'result': dict(inputs={})})
+    context = dict(check={'outputs': [output]}, final=dict(outputs=[output], ccs=[]))
+    packet = checks._node_packet(store.get_task('t'), {'node_id': 'build'}, context, req,
+                                 dict(measurements=[], issues=[]), {'result': {}})
+
+    assert packet['result']['signoffs'] == {'example.inspector': dict(
+        release=release, signoff='signed', candidates={'result': 'candidate-digest'}, measurements=[
+            dict(output='result', tool=tool, status='pass', observation='measured', refs=refs,
+                 source_artifacts=['sealed'], inputs=inputs, receipt=dict(call=call, state='succeeded'),
+                 checks=[dict(name='source_pin', status='pass', stage='native CC execution')])])}
+    assert 'private-payload' not in json.dumps(packet)
+    assert len(node_check._role_prompt('node_verifier', packet).encode()) < 4_000
+
+
 def test_oversized_complete_node_prompt_fails_before_reviewer(tmp_path):
     packet = {'artifacts': {'result': 'x' * node_check.MAX_NODE_REVIEW_BYTES}}
 

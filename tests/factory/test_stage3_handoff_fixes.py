@@ -11,6 +11,7 @@
 
 Needs Java 11+ and FACTORY_TLA2TOOLS (the planner's TLC check), like test_e2e_factory_pipeline.py."""
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -134,10 +135,47 @@ def test_a_live_run_takes_a_commit_hash_but_not_a_moving_ref(plan_dir, tmp_path)
         source = dict(task.get('source') or {}, subpath='src', pre_integration_commit=revision)
         graph = copy_run(plan_dir, tmp_path / f'run-{revision}', source=source)
         if ok:
+            record_file = graph.with_name('plan-record.json')
+            record = json.loads(record_file.read_bytes())
+            record['outputs']['task.json'] = hashlib.sha256(graph.with_name('task.json').read_bytes()).hexdigest()
+            record_file.write_text(json.dumps(record), encoding='utf-8')
             scheduler_handoff.ingest_graph_for_scheduler(graph, tmp_path / revision, mode='live')
         else:
             with pytest.raises(ValueError, match='not a commit'):
                 scheduler_handoff.ingest_graph_for_scheduler(graph, tmp_path / revision, mode='live')
+
+
+def test_live_intake_binds_the_accepted_graph_to_the_final_and_run_record(plan_dir, tmp_path):
+    from jiuwenswarm.factory import node_finalize, run_record
+
+    changed = tmp_path / 'changed'
+    shutil.copytree(plan_dir, changed)
+    graph = changed / 'graph.json'
+    graph.write_bytes(graph.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match='graph.json digest differs'):
+        scheduler_handoff.ingest_graph_for_scheduler(graph, tmp_path / 'refused', mode='live')
+    with pytest.raises(ValueError, match='planner run ID differs'):
+        scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', tmp_path / 'refused',
+                                                     mode='live', source_plan_id='different-plan')
+
+    home = tmp_path / 'home'
+    intake = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', home, mode='live')
+    node_id = 'inspect_engine'
+    with Controller(home).store as store:
+        brief = scheduler.finalize_brief(store, intake['task_id'], node_id)
+        final = node_finalize.draft_final(brief['preliminary'])
+        cc = 'factory.engine_inspector'
+        final['ccs'] = [dict(cc=cc, outputs=[o['name'] for o in final['outputs']], checker=dict(tools=[]))]
+        result = scheduler.finalize(store, intake['task_id'], node_id, final, 'Bind the inspector.', by='operator')
+        assert result['admitted'], result
+        record = run_record.run_record(store, intake['task_id'])
+        provenance = record['task']['planner_handoff']
+        final_record = next(n['finals'][0] for n in record['nodes'] if n['node_id'] == node_id)
+        assert intake['planner_handoff_receipt'] == provenance['receipt'] == final_record['planner_handoff_receipt']
+        assert provenance['run_id'] == intake['run_id']
+        assert provenance['outputs']['graph.json'] == hashlib.sha256((plan_dir / 'graph.json').read_bytes()).hexdigest()
+        assert provenance['plan_record_sha256'] == hashlib.sha256((plan_dir / 'plan-record.json').read_bytes()).hexdigest()
+        assert (home / 'planner_handoff/graph.json').read_bytes() == (plan_dir / 'graph.json').read_bytes()
 
 
 def test_the_owned_checkout_pins_a_short_commit_to_the_full_one(tmp_path):

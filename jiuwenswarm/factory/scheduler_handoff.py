@@ -81,14 +81,45 @@ def validate_verified_graph(graph: Any) -> dict[str, Any]:
             'planner_run_id': graph.get('planner_run_id'), 'intent_run_id': graph.get('intent_run_id')}
 
 
-def _read(path: Path) -> dict[str, Any]:
+def _read(path: Path) -> tuple[dict[str, Any], bytes]:
     try:
-        value = json.loads(path.read_text(encoding='utf-8'))
+        data = path.read_bytes()
+        value = json.loads(data)
     except (OSError, ValueError) as exc:
         raise ValueError(f'{path.name}: unreadable ({exc})') from None
     if not isinstance(value, dict):
         raise ValueError(f'{path.name}: not a JSON object')
-    return value
+    return value, data
+
+
+def _retain_file(path: Path, data: bytes) -> None:
+    try:
+        with path.open('xb') as output:
+            output.write(data)
+    except FileExistsError:
+        if path.read_bytes() != data:
+            raise ValueError(f'This Factory home already has a different planner handoff {path.name}') from None
+
+
+def _accepted_provenance(plan_dir, provenance, digests, source_plan_id, source_intent_id):
+    """Use the planner's acceptance record to bind its graph to the other delivered files."""
+    record, data = _read(plan_dir / 'plan-record.json')
+    if record.get('format') != 'factory.plan-record/1' or record.get('outcome') != 'accepted':
+        raise ValueError('The planning run has no accepted plan-record.json')
+    expected = record.get('outputs')
+    if not isinstance(expected, dict):
+        raise ValueError('The accepted plan record has no output digests')
+    for name, sha in digests.items():
+        if expected.get(name) != sha:
+            raise ValueError(f'{name} digest differs from the accepted plan record')
+    plan_id = provenance['planner_run_id']
+    intent_id = provenance['intent_run_id']
+    if not isinstance(plan_id, str) or not plan_id or (source_plan_id and source_plan_id != plan_id):
+        raise ValueError('The planner run ID differs from the accepted graph')
+    if intent_id != record.get('intent_run_id') or (source_intent_id and source_intent_id != intent_id):
+        raise ValueError('The intent run ID differs from the accepted planner lineage')
+    return dict(source_plan_id=plan_id, source_intent_id=intent_id,
+                plan_record_sha256=hashlib.sha256(data).hexdigest(), outputs=digests)
 
 
 def _stage_problems(nc_doc: dict[str, Any] | None) -> list[str]:
@@ -175,9 +206,11 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     problems = deliverable_problems(plan_dir)
     if problems:
         raise ValueError('Incomplete planner deliverable: ' + '; '.join(problems))
-    graph = _read(gpath)
+    graph, graph_bytes = _read(gpath)
     provenance = validate_verified_graph(graph)
-    contract_doc, plan_doc, task_doc = (_read(plan_dir / name) for name in ('contract.json', 'plan.json', 'task.json'))
+    contract_doc, source_contract_bytes = _read(plan_dir / 'contract.json')
+    _, plan_bytes = _read(plan_dir / 'plan.json')
+    task_doc, source_task_bytes = _read(plan_dir / 'task.json')
 
     clean_tid = sanitize_task_id(task_id or task_doc.get('task_id') or graph.get('task_id') or source_plan_id)
     contract_doc = dict(contract_doc, contract_id=clean_tid)
@@ -197,22 +230,28 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         found.append(f'task.json source revision {source["pre_integration_commit"]!r} is not a commit; a live run '
                      'needs the commit the planner was given, not a moving ref')
     found += parallel_problems(task_doc, provenance.get('execution_model') or {})
-    if not found and uploaded:  # its verification block is only a claim: prove the contract again here
-        found += reprove(nc_doc, provenance.get('execution_model') or {}, plan_dir / 'tlc')
     if found:
         raise ValueError('The planner deliverable cannot start a factory task: ' + '; '.join(found[:20]))
+
+    accepted = None
+    if not uploaded and (mode == 'live' or (plan_dir / 'plan-record.json').is_file()):
+        bundle_bytes = zip(DELIVERABLE, (graph_bytes, source_contract_bytes, plan_bytes, source_task_bytes))
+        digests = {name: hashlib.sha256(data).hexdigest() for name, data in bundle_bytes}
+        accepted = _accepted_provenance(plan_dir, provenance, digests, source_plan_id, source_intent_id)
+    else:
+        found = reprove(nc_doc, provenance['execution_model'], plan_dir / 'tlc')
+        if found:
+            raise ValueError('The planner deliverable cannot start a factory task: ' + '; '.join(found[:20]))
 
     home = Path(factory_home).expanduser().resolve()
     handoff = home / 'planner_handoff'
     handoff.mkdir(parents=True, exist_ok=True)
     contract_file = handoff / 'contract.json'
     contract_bytes = (json.dumps(contract_doc, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
-    if contract_file.exists() and contract_file.read_bytes() != contract_bytes:
-        raise ValueError('This Factory home already has a different planner handoff contract')
-    contract_file.write_bytes(contract_bytes)
+    _retain_file(contract_file, contract_bytes)
+    _retain_file(handoff / 'plan.json', plan_bytes)
+    _retain_file(handoff / 'graph.json', graph_bytes)
     contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
-    (handoff / 'plan.json').write_text(json.dumps(plan_doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-    (handoff / 'graph.json').write_text(json.dumps(graph, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     envelope = {k: copy.deepcopy(task_doc[k]) for k in TASK_KEYS if k in task_doc}
     envelope.update(task_id=clean_tid, contract_id=str(contract_file.resolve()), plan='plan.json')
     constraints = dict(envelope.get('constraints') or {}, contract_sha256=contract_sha256)
@@ -224,27 +263,32 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     intent_id = source_intent_id or provenance.get('intent_run_id')
     labels.update({k: str(v) for k, v in (('source_plan_id', plan_id), ('source_intent_id', intent_id)) if v})
     envelope['operator_labels'] = labels
-    (handoff / 'task.json').write_text(json.dumps(envelope, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    task_file = handoff / 'task.json'
+    _retain_file(task_file, (json.dumps(envelope, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
 
+    run_id = compute_run_id(home, clean_tid)
     ctrl = Controller(home, grants=list(envelope.get('allowed_effects') or []))
     try:
         seeded = ctrl.init_task(handoff / 'task.json')
         from .contract import load_for_task
         from .run_record import retain_contract
         task = ctrl.store.get_task(seeded)
-        retain_contract(ctrl.store, task, load_for_task(task, task['contract_id']), contract_sha256)
+        receipt = retain_contract(ctrl.store, task, load_for_task(task, task['contract_id']), contract_sha256,
+                                  planner_handoff=dict(accepted, run_id=run_id) if accepted else None)
         work = scheduler.next_work(ctrl.store, seeded)
         from .taskgraph import plan_get
         seeded_graph = plan_get(ctrl.store, seeded)
     finally:
         ctrl.store.close()
-    run_id = compute_run_id(home, seeded)
     meta = dict(schema=HANDOFF, created_at=time.time(), mode=mode, task_id=seeded, run_id=run_id,
                 source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
                 contract_sha256=contract_sha256)
+    if receipt:
+        meta['planner_handoff_receipt'] = receipt['obs_id']
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return dict(run_id=run_id, task_id=seeded, factory_home=str(home), mode=mode, source_plan_id=plan_id,
-                source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance)
+                source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance,
+                **({'planner_handoff_receipt': receipt['obs_id']} if receipt else {}))
 
 
 def preview_draft(brief: dict[str, Any]) -> dict[str, Any]:
@@ -298,13 +342,14 @@ def finalize_node(factory_home: str | Path, task_id: str, *, node_id: str | None
                            problems=ended.get('problems') or [])
             mode, turn_id = 'scheduler-agent', turn['turn_id']
         records = [r for r in scheduler.recorded_finals(store, task_id) if r['node_id'] == node_id]
-        record = records[-1] if records and verdict.get('admitted') else None
-        admitted = (record or {}).get('final')
+        record = records[-1] if records and verdict.get('admitted') else {}
+        admitted = record.get('final')
+        pins = {key: record[key] for key in ('planner_handoff_receipt', 'cc_releases') if key in record}
         return dict(verdict, node_id=node_id, preview_only=False, mode=mode, turn_id=turn_id, brief=brief,
                     preliminary=brief['preliminary'], final=admitted, proposal=final if final is not None else admitted,
-                    diff=(record or {}).get('diff', verdict.get('diff', [])), edits=(record or {}).get('edits'),
+                    diff=record.get('diff', verdict.get('diff', [])), edits=record.get('edits'),
                     bound_ccs=[entry['cc'] for entry in (admitted or {}).get('ccs', [])],
-                    cc_versions=(record or {}).get('cc_versions', {}), rationale=(record or {}).get('rationale'),
-                    by=(record or {}).get('by'), next_work=scheduler.next_work(store, task_id))
+                    cc_versions=record.get('cc_versions', {}), rationale=record.get('rationale'),
+                    by=record.get('by'), next_work=scheduler.next_work(store, task_id), **pins)
     finally:
         ctrl.store.close()

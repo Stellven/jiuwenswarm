@@ -865,7 +865,7 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         run.update(state='failed', error=f'TLC unavailable: {exc}', finished=time.time())
         return run.status
 
-    catalog, _, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
+    catalog, validated_ids, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
     plan_id = run.directory.name
     intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     tid = req.input_id(task_input)
@@ -888,6 +888,10 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
 
+    previous_catalog_sha = record.get('catalog_sha256')
+    requests = record.get('cc_requests') or []
+    pending = next((item for item in reversed(requests)
+                    if item['request_id'] == run.status.get('cc_request_id') and not item.get('fulfilled')), None)
     record['resumed'] = True
     record['catalog_sha256'] = catalog['sha256']
     record['selection_sha256'] = _sha(_canonical(selection))
@@ -928,7 +932,14 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     if selection.get('missing_capabilities'):
         if request_cc is None:
             cc_req = cc_request.build_request(task_input, selection, catalog)
-            _write(run.directory / 'cc_request.json', cc_req)
+            path = run.directory / 'cc_request.json'
+            if (pending and path.is_file()
+                    and pending['missing_capabilities'] == cc_req['missing_capabilities']
+                    and pending['blocked_obligations'] == cc_req['blocked_obligations']):
+                _write(run.directory / 'plan-record.json', record)
+                run.update(state='awaiting_cc', phase=None, error=None)
+                return run.status
+            _write(path, cc_req)
             record.setdefault('cc_requests', []).append({
                 'request_id': cc_req['request_id'],
                 'created_at': cc_req['created_at'],
@@ -977,9 +988,24 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
             return run.status
         effective_cc_root = record.get('cc_root') or effective_cc_root
 
-    if not selection.get('missing_capabilities') and record.get('cc_requests'):
-        record['cc_requests'][-1]['fulfilled'] = True
-        record['cc_requests'][-1]['catalog_sha256'] = catalog['sha256']
+    resolution = selection['cc_resolution']
+    bindings = resolution['part_to_capsule']
+    if pending and set(pending['missing_capabilities']) <= bindings.keys():
+        pending.update(fulfilled=True, catalog_sha256=catalog['sha256'], validated_ccs=validated_ids)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.capability_resolved',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            cc_request_id=pending['request_id'],
+            validated_ccs=validated_ids,
+            previous_catalog_sha256=previous_catalog_sha,
+            new_catalog_sha256=catalog['sha256'],
+            cc_resolution=resolution,
+            remaining_missing=[],
+        )
     _write(run.directory / 'plan-record.json', record)
     start_round = max([int(r.get('round', 0)) for r in (record.get('rounds') or []) if isinstance(r, dict)], default=0) + 1
     end_round = max(start_round + rounds - 1, rounds)

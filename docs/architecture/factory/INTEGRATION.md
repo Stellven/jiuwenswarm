@@ -95,13 +95,22 @@ flowchart LR
 |---|---|---|
 | A planning run: `graph.json` with static checks and the TLC proof, `contract.json`, `plan.json`, `task.json` | All four files are present; the graph is verified; the node contracts pass `node_contract.problems` and `preliminary_problems`; the target is a known profile; a live run has a pinned source commit. Any problem refuses the run, every problem named. | Writes each preliminary node’s final before dispatch (`scheduler_agent.py`), binds capsules, fills slots and preserves or strengthens admitted obligations |
 
-The hand-off requires the planner's node contracts to be preliminary. It stores
-the planning bundle under `FACTORY_HOME/planner_handoff/`, binds the local task
-to the stored contract and records source IDs and proof provenance in
-`metadata.json`. A bare `graph.json` requires the accompanying contract, plan
-and task files. An operator can author a final through the same admission; it is recorded
-`by='operator'`, never as the scheduler agent. The web routes (`/api/factory/scheduler/*`) take a same-origin
-request or a client on the same machine.
+The hand-off requires preliminary node contracts. Start a live task from a
+stored planning run with `jiuwenswarm-factory --home <factory-home> init --planner-run <plan-run>/graph.json`
+or the scheduler's `init` route with a stored `plan_id` and `mode: live`.
+Intake checks the four delivered files against `plan-record.json`, retains the
+operative task contract, and links its receipt from the scheduler final and run record.
+A pasted four-file bundle is re-proven for rehearsal. A bare graph needs the
+companion contract, plan, and task files.
+
+Planner selection and capability requests inform the preliminary contracts.
+The scheduler resolves the eligible releases when it admits a final and pins
+their content at dispatch. The capsule checkers and independent node verifier
+decide acceptance from execution evidence. Scheduler capsule recovery uses a
+qualified release for its exact request and sends the node through finalization
+again. An operator can author a final through the same admission as the
+scheduler agent. Its receipt records `by='operator'`. The web routes
+(`/api/factory/scheduler/*`) take a same-origin request or a client on the same machine.
 
 ## What the stand-ins are for
 

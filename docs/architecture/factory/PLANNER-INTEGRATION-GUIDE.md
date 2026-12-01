@@ -36,7 +36,7 @@ Upstream TaskInput (factory.task-input/1)
   │   - User-facing sole downloadable deliverable: `graph.json`
   │   - Downstream runtime bundle: `task.json` -> `contract.json` + `plan.json`
   ▼
-Downstream Factory Execution (untouched `controller.init_task` -> `scheduler` -> `node_check` -> `lab_manager`)
+Downstream Factory Execution (`scheduler_handoff` -> `controller.init_task` -> `scheduler` -> `node_check` -> `lab_manager`)
 ```
 
 ---
@@ -105,7 +105,7 @@ All mutating `POST` routes enforce same-origin checks (`check_origin`, permittin
 1. `ai_planner.synthesize` checks `tla_check.tools()` (`FACTORY_JAVA` / `java` and `FACTORY_TLA2TOOLS` / `third_party/tlaplus/tla2tools.jar`) *before* invoking any LLM.
 2. Each round (up to `ROUNDS = 3`) calls `ai_planner.codex_invoke` -> `jiuwenswarm.server.runtime.codex_subscription.service.get_service().invoke_governed(prompt, system=SYSTEM, timeout_s=600)` (tool-free, single-turn).
 3. Reply JSON (`factory.plan-ir/1`) is validated by `plan_ir.problems`, compiled by `plan_compile.compile_plan`, checked by `plan_checks.run` (bridged M1 + M2), rendered via `tla_graph.render_graph_tla`, and model-checked in two runs (`safety` + `delivery`) by `tla_check.check_graph_tla`. Failures feed back to the next round.
-4. On pass, `_accept` runs `graph_preview` (`planner.plan_for_task`), writes `contract.json`, `plan.json`, `graph.json` (with `execution_model` and `verification`), `verification.json`, `task.json`, `ir.json`, `derivation.json`, and `plan-record.json`. Downstream execution seeds from `task.json` (`contract.json` + `plan.json`) using standard `controller.init_task` without any `.tla` dependency.
+4. On pass, `_accept` runs `graph_preview` (`planner.plan_for_task`), writes `contract.json`, `plan.json`, `graph.json` (with `execution_model` and `verification`), `verification.json`, `task.json`, `ir.json`, `derivation.json`, and `plan-record.json`. Downstream live intake uses `scheduler_handoff` to verify the stored bundle against `plan-record.json` before seeding the task.
 
 ---
 

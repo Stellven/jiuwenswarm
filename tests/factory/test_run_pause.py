@@ -94,14 +94,14 @@ def test_a_pause_while_jobs_run_stops_without_killing_them(tmp_path, rig):
 
 
 @pytest.fixture
-def graph(store, tmp_path):
+def graph(store, tmp_path, contract_capsules):
     store.create_task(dict(task_id='g', objective='o', contract_id=write_contract(tmp_path, tiny_nodes()), constraints={}))
     seed_plan(store, store.get_task('g'))
     store.advance_decision('g', 0, {'hypothesis': 'h'})
     return store
 
 
-def test_the_scheduler_agent_is_not_started_once_paused(store, tmp_path):
+def test_the_scheduler_agent_is_not_started_once_paused(store, tmp_path, contract_capsules):
     from test_node_finalize import preliminary_nodes
     store.create_task(dict(task_id='pf', objective='o', contract_id=write_contract(tmp_path, preliminary_nodes()),
                            constraints={}))
@@ -156,7 +156,7 @@ def test_hold_on_a_running_node_stops_it_from_closing(graph):
     released = operator_patch(graph, 'g', 'release', 'integrate', 'looked')
     closed = reconcile(graph, 'g', released['rev'], 1)  # released: the job result is recorded (checks still owed)
     node = next(n for n in closed['nodes'] if n['node_id'] == 'integrate')
-    assert node['state'] == 'blocked' and 'needs a passing node check' in node['reason']
+    assert node['state'] == 'blocked' and 'test.build_thing: needs a current passing sign-off' in node['reason']
 
 
 def test_graph_status_script_shows_the_pause_and_pending_notes(graph, monkeypatch, capsys):

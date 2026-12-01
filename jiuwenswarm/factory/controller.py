@@ -460,9 +460,12 @@ class Controller:
         return True
 
     async def _bounded_turn(self, task_id, query, turn, session_id, timeout):
+        return await self._await_turn(task_id, self._turn(task_id, query, turn, session_id), timeout)
+
+    async def _await_turn(self, task_id, worker, timeout):
         """A persisted terminal decision can end a streaming transport promptly."""
         initial_rev = self.store.get_task(task_id)['current_decision_rev']
-        running = asyncio.create_task(self._turn(task_id, query, turn, session_id))
+        running = asyncio.create_task(worker)
         deadline = asyncio.get_running_loop().time() + timeout
         try:
             while True:
@@ -879,7 +882,7 @@ class Controller:
         graph = sched._graph(self.store, task_id)
         node = next(n for n in graph['nodes'] if n['node_id'] == key)
         generation = self._scheduler_generation(graph, node, sched._contracts(self.store, self.store.get_task(task_id)))
-        if reason in {'tries', 'cap', 'budget'}:
+        if reason in {'tries', 'cap', 'budget', sched.MISSING_FINAL_REASON}:
             ended = sched.turn_outcomes(self.store, task_id, key)
             record = dict(node_id=key, mode=mode, reason=reason, check_id=check, generation=generation,
                           last_turn_outcome=ended[-1]['outcome'] if ended else None,
@@ -888,7 +891,7 @@ class Controller:
                              if v['node_id'] == key), None)
             if previous != record:  # the controller can stop between recording the decision and saving its state
                 sched.host_record(self.store, task_id, 'scheduler_gave_up', record, by='controller', module=__name__,
-                                  limitations='The scheduler reached a limit for this node generation.')
+                                  limitations='Why scheduler dispatch stopped for this node generation.')
         # An owner decision or unavailable agent already has its own durable turn outcome.
         state.setdefault('parallel_stuck', {})[key] = reason
         state.setdefault('scheduler_stuck_at', {})[key] = dict(generation=generation, check_id=check)
@@ -934,6 +937,12 @@ class Controller:
             turn = sched.issue_turn(self.store, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
             yield turn['turn_id'], dict(turn=turn['token'], attempt=attempt, timeout=budget, **args)
             outcome = state['scheduler_outcomes'][key]
+            # Only a completed finalize on the still-current brief owes this exact final.
+            if (not check and outcome in {'missing_final', 'admitted', 'revised'}
+                    and sched.brief_view(sched._graph(self.store, task_id), key) == turn['brief_sha256']
+                    and any(i['node_id'] == key for i in sched.next_work(self.store, task_id)['to_finalize'])):
+                self._scheduler_gave_up(task_id, state, key, mode, sched.MISSING_FINAL_REASON, check)
+                return
             if outcome in {'admitted', 'revised'}:
                 self._clear_scheduler_stuck(state, key)
                 tries.pop(tag, None)

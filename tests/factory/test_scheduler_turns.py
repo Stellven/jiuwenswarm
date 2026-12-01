@@ -10,6 +10,7 @@ from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.taskgraph import operator_patch, plan_get
 
 from test_node_finalize import good_final, planned  # noqa: F401
+from test_node_kit_fixtures import contract_capsules  # noqa: F401
 
 
 def outcomes(store, task_id='pf'):
@@ -32,8 +33,8 @@ def test_the_runner_return_code_decides_a_turn_without_a_proposal(planned):
     controller = Controller(store=planned, facade=object(), scheduler=lambda home, task_id, node_id, attempt=1: codes[attempt])
     state = {}
     assert controller._finalize_pending('pf', state) == ['integrate']
-    assert outcomes(planned) == ['timeout', 'transport_error', 'no_proposal']
-    assert state['scheduler_outcomes']['integrate'] == 'no_proposal'
+    assert outcomes(planned) == ['timeout', 'transport_error', 'missing_final']
+    assert state['scheduler_outcomes']['integrate'] == 'missing_final'
 
 
 def test_a_timeout_after_admission_is_reconciled_and_not_retried(planned):
@@ -79,10 +80,10 @@ def test_a_turn_token_is_bound_to_its_node_brief_and_deadline(planned, monkeypat
     assert 'no scheduler turn' in scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'r', turn=forged)['problems'][0]
     late = scheduler.issue_turn(planned, 'pf', 'integrate', 2, deadline_s=600)
     real = scheduler.time.time
-    monkeypatch.setattr(scheduler.time, 'time', lambda: real() + 3600)
-    assert any('deadline' in p for p in scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'r',
-                                                           turn=late['token'])['problems'])
-    monkeypatch.undo()
+    with monkeypatch.context() as clock:
+        clock.setattr(scheduler.time, 'time', lambda: real() + 3600)
+        assert any('deadline' in p for p in scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'r',
+                                                               turn=late['token'])['problems'])
     closed = scheduler.issue_turn(planned, 'pf', 'integrate', 3, deadline_s=600)
     scheduler.close_turn(planned, 'pf', closed['turn_id'], 0)
     assert any('has ended' in p for p in scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'r',
@@ -115,7 +116,7 @@ def test_a_controller_restart_during_a_turn_closes_it_and_a_late_proposal_is_ref
     assert outcomes(planned) == ['interrupted', 'admitted']
 
 
-def test_the_turn_deadline_is_capped_by_the_remaining_budget(store, tmp_path):
+def test_the_turn_deadline_is_capped_by_the_remaining_budget(store, tmp_path, contract_capsules):
     from test_node_contracts import write_contract
     from test_node_finalize import preliminary_nodes
     from jiuwenswarm.factory.taskgraph import seed_plan

@@ -58,22 +58,24 @@ def _write(host, task_id, record):
 
 
 def _record(host, task_id, values):
+    from .scheduler import host_record
     host.get_task(task_id)
-    row = host.append_observation(task_id, dict(
-        kind=KIND, values=values, host_run=dict(by=values['by'], module='jiuwenswarm.factory.run_pause'),
-        limitations='Operator record: pauses or resumes the controller of this task; it changes no evidence.'))
-    return dict(row['values'], obs_id=row['obs_id'])
+    return host_record(host, task_id, KIND, values, by=values['by'], module=__name__,
+                       limitations='Operator record: pauses or resumes the controller of this task; it changes no evidence.')
 
 
-def pause(host, task_id, reason, by='operator', cancel_jobs=False):
+def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=None):
     """Record a pause (once: pausing a paused run returns the pause in force)."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError('Say why the run is paused')
-    now = current(host, task_id)
-    if now:
-        return dict(now, already=True)
-    record = _record(host, task_id, dict(action='pause', reason=reason.strip(), by=by, at=time.time(),
-                                         cancel_jobs=bool(cancel_jobs)))
+    with host._transaction():
+        if condition is not None and not condition():
+            return None
+        now = current(host, task_id)
+        if now:
+            return dict(now, already=True)
+        record = _record(host, task_id, dict(action='pause', reason=reason.strip(), by=by, at=time.time(),
+                                             cancel_jobs=bool(cancel_jobs)))
     _write(host, task_id, record)
     return record
 

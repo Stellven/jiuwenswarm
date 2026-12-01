@@ -37,6 +37,23 @@
         "contract": {
           "$ref": "#/$defs/reference"
         },
+        "planner_handoff": {
+          "type": "object",
+          "required": ["receipt", "run_id", "source_plan_id", "source_intent_id", "contract_sha256", "plan_record_sha256", "outputs"],
+          "properties": {
+            "receipt": {"$ref": "#/$defs/text"},
+            "run_id": {"$ref": "#/$defs/text"},
+            "source_plan_id": {"$ref": "#/$defs/text"},
+            "source_intent_id": {"type": ["string", "null"]},
+            "contract_sha256": {"$ref": "#/$defs/sha"},
+            "plan_record_sha256": {"$ref": "#/$defs/sha"},
+            "outputs": {
+              "type": "object",
+              "required": ["graph.json", "contract.json", "plan.json", "task.json"],
+              "additionalProperties": {"$ref": "#/$defs/sha"}
+            }
+          }
+        },
         "target": {
           "type": [
             "string",
@@ -380,6 +397,9 @@
               "preliminary_digest": {
                 "$ref": "#/$defs/sha"
               },
+              "planner_handoff_receipt": {
+                "$ref": "#/$defs/text"
+              },
               "digest": {
                 "$ref": "#/$defs/sha"
               },
@@ -660,6 +680,7 @@
             "pass",
             "fail",
             "error",
+            "superseded",
             null
           ]
         },
@@ -916,7 +937,8 @@
           "enum": [
             "pass",
             "fail",
-            "error"
+            "error",
+            "superseded"
           ]
         },
         "passed": {

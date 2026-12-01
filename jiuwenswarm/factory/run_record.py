@@ -15,7 +15,7 @@ MEDIA_TYPE = 'application/vnd.factory.run-record+json'
 CONTRACT_KIND = 'release_contract'
 
 
-def retain_contract(store, task, contract, sha256):
+def retain_contract(store, task, contract, sha256, *, planner_handoff=None):
     """Retain the release input for offline export, including before any scheduler turn."""
     task_id = task['task_id']
     data = contract.path.read_bytes()
@@ -25,11 +25,23 @@ def retain_contract(store, task, contract, sha256):
     if sanitize(document) != document:
         raise ValueError('Release contract contains credential material and cannot be retained')
     store.put_artifact(task_id, 'release-contract:' + sha256, data, 'application/json', None)
+    if planner_handoff is not None:
+        return scheduler.host_record(
+            store, task_id, CONTRACT_KIND, dict(sha256=sha256, revision=task['revision'], planner_handoff=planner_handoff),
+            by='scheduler_handoff', module=__name__, limitations='Accepted planner bundle and operative intake contract.')
     if 'contract_sha256' not in task['constraints']:
         # A direct lab task can have a contract id without an intake pin. Record what
         # the lab manager actually sealed, without changing the operator's task.
         scheduler.host_record(store, task_id, CONTRACT_KIND, dict(sha256=sha256, revision=task['revision']),
                               by='lab_manager', module=__name__, limitations='Contract read for this release.')
+
+
+def planner_handoff_receipt(store, task_id):
+    """Return the original host receipt even after an operator revises the task contract."""
+    for obs_id, values, _ in scheduler._host_records(store, task_id, CONTRACT_KIND):
+        if 'planner_handoff' in values:
+            return dict(values['planner_handoff'], receipt=obs_id, contract_sha256=values['sha256'])
+    return None
 
 
 def _contract(store, task):
@@ -322,9 +334,12 @@ def _snapshot(store, task_id):
         except (KeyError, NotFound, TypeError) as exc:
             raise ValueError(f'Cannot read {kind} {obs_id}: {exc}') from exc
 
+    handoff = planner_handoff_receipt(store, task_id)
     for final in scheduler.recorded_finals(store, task_id):
         if digest_of(final['final']) != final['digest']:
             raise ValueError(f'Final contract digest mismatch for {final["node_id"]}')
+        if final.get('planner_handoff_receipt') != (handoff or {}).get('receipt'):
+            raise ValueError(f'Planner handoff receipt mismatch for final {final["digest"]}')
         nodes[final['node_id']]['finals'].append(final)
 
     for entry in graph['history']:
@@ -365,7 +380,8 @@ def _snapshot(store, task_id):
     decisions = [store._decode('decisions', row) for row in store._db.execute(
         'SELECT * FROM decisions WHERE task_id=? ORDER BY rev', (task_id,))]
     return dict(schema=SCHEMA, task=dict(id=task_id, objective=task['objective'], contract=contract,
-                                         target=task['target'], budget=task['budget']),
+                                         target=task['target'], budget=task['budget'],
+                                         **({'planner_handoff': handoff} if handoff else {})),
                 graph=graph, nodes=list(nodes.values()), integration=integration, actions=actions,
                 decisions=decisions, pause_history=pause_history)
 

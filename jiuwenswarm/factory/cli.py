@@ -271,8 +271,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', help='factory home (default FACTORY_HOME or ~/.jiuwenswarm-factory)')
     sub = parser.add_subparsers(dest='command', required=True)
-    init = sub.add_parser('init', help='initialize an operator task JSON')
+    init = sub.add_parser('init', help='initialize an operator task or a stored planner run')
     init.add_argument('task_file')
+    init.add_argument('--planner-run', action='store_true', help='admit the stored planner bundle at graph.json')
     for name in ('run', 'resume', 'status', 'show', 'cancel'):
         command = sub.add_parser(name)
         command.add_argument('task_id')
@@ -490,7 +491,7 @@ def main(argv=None):
             print(json.dumps(dict(run=str(directory), **{k: status.get(k) for k in ('state', 'round', 'nodes', 'cc_request_id', 'missing_capabilities', 'error', 'warnings')}),
                              indent=2, ensure_ascii=False))
             if status['state'] == 'succeeded' and (directory / 'task.json').is_file():
-                print(f'deliverable: {directory / "task.json"} · seed it with: jiuwenswarm-factory init {directory / "task.json"}')
+                print(f'deliverable: {directory / "graph.json"} · seed it with: jiuwenswarm-factory init --planner-run {directory / "graph.json"}')
             raise SystemExit(0 if status['state'] in {'succeeded', 'awaiting_cc'} else 1)
         if args.command == 'resume-plan':
             from .ai_planner import main_resume
@@ -498,7 +499,7 @@ def main(argv=None):
             print(json.dumps(dict(run=str(directory), **{k: status.get(k) for k in ('state', 'round', 'nodes', 'cc_request_id', 'missing_capabilities', 'error', 'warnings')}),
                              indent=2, ensure_ascii=False))
             if status['state'] == 'succeeded' and (directory / 'task.json').is_file():
-                print(f'deliverable: {directory / "task.json"} · seed it with: jiuwenswarm-factory init {directory / "task.json"}')
+                print(f'deliverable: {directory / "graph.json"} · seed it with: jiuwenswarm-factory init --planner-run {directory / "graph.json"}')
             raise SystemExit(0 if status['state'] in {'succeeded', 'awaiting_cc'} else 1)
         if args.command == 'ask':
             task_file, task = ask_task(args, home)
@@ -515,6 +516,14 @@ def main(argv=None):
             result = asyncio.run(controller.run(task_id))
             print(format_status(scrub(result), args.plain, controller._snapshot(task_id)))
             return
+        if args.command == 'init':
+            from pathlib import Path
+            task_file = Path(args.task_file).expanduser()
+            if args.planner_run or (task_file.name == 'task.json' and (task_file.parent / 'plan-record.json').is_file()):
+                from .scheduler_handoff import ingest_graph_for_scheduler
+                graph_file = task_file if args.planner_run else task_file.with_name('graph.json')
+                print(ingest_graph_for_scheduler(graph_file, home, mode='live')['task_id'])
+                return
         controller = Controller(home, grants=getattr(args, 'grant', []))
         if args.command == 'init':
             print(controller.init_task(args.task_file))

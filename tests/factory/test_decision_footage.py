@@ -111,6 +111,9 @@ def test_stage1_and_stage2_causal_footage_across_gap_tlc_repair_and_http_cli(tmp
             )
         )
         assert parked['state'] == 'awaiting_cc'
+        still_parked = asyncio.run(ai_planner.resume(plan_dir, invoke=mock_planner_llm))
+        assert still_parked['state'] == 'awaiting_cc'
+        assert still_parked['cc_request_id'] == parked['cc_request_id']
 
         shutil.copytree(shipped_preloader, cc_root / shipped_preloader.name)
         resumed = asyncio.run(
@@ -134,6 +137,8 @@ def test_stage1_and_stage2_causal_footage_across_gap_tlc_repair_and_http_cli(tmp
         'planner.parked_awaiting_cc',
     ]
     assert 'planner.resumed' in plan_event_names
+    resolved = next(e for e in plan_events if e['event'] == 'planner.capability_resolved')
+    assert resolved['payload']['cc_request_id'] == parked['cc_request_id']
     assert plan_event_names.count('planner.round_evaluated') == 2
     assert plan_event_names[-1] == 'planner.completed'
 

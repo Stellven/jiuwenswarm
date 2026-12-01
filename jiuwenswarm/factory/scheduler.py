@@ -38,10 +38,11 @@ WORKSPACE_EFFECTS = {'none': set(), 'read': {'workspace.read'}, 'write': {'works
 FINAL_KIND, REFUSAL_KIND = 'node_contract_final', 'node_contract_refusal'
 # Host records of the scheduler (written with host_run; an agent cannot write host_run, so readers require it):
 TURN_KIND, TURN_END_KIND = 'scheduler_turn', 'scheduler_turn_outcome'
+MISSING_FINAL_REASON = 'scheduler finished successfully without recording a final'
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
-                 'unavailable', 'host_error')
+                 'unavailable', 'host_error', 'missing_final')
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
@@ -958,7 +959,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
             return 'replan_requested', detail
         if kind == END_KIND:
             return 'ended', dict(detail, reason=v['reason'])
-    graph_node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), {})
+    graph = _graph(host, task_id)
+    graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
     if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
         return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
     if refusals:
@@ -972,6 +974,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
         return 'unavailable', detail
     if returncode not in (None, 0):
         return 'transport_error', detail
+    if returncode == 0 and not revise and issued.get('brief_sha256') == brief_view(graph, node_id):
+        return 'missing_final', dict(detail, reason=MISSING_FINAL_REASON)
     return 'no_proposal', detail
 
 
@@ -1073,6 +1077,7 @@ def _refuse(host, task_id, node, values, now):
 def _attempt_identity(host, task, graph, node, prelim, final, known):
     from .final_binding import release_digest
     from .node_finalize import digest
+    from .run_record import planner_handoff_receipt
     from .scheduler_brief import ccs_root
     inputs = _resolve(host, task, prelim, graph['nodes'], node)
     bound = [entry['cc'] for entry in final['ccs']]
@@ -1080,8 +1085,10 @@ def _attempt_identity(host, task, graph, node, prelim, final, known):
     releases = {cc: known[cc].get('release') or release_digest(ccs_root() / known[cc]['folder']) for cc in bound}
     key = dict(final=digest(final), inputs=inputs, ccs=versions, source=task.get('source'),
                graph_dependencies=node['depends_on'])
+    handoff = planner_handoff_receipt(host, task['task_id'])
     return dict(inputs=inputs, cc_versions=versions, cc_releases=releases,
-                repeat_key=digest(dict(key, releases=releases)), version_key=digest(key))
+                repeat_key=digest(dict(key, releases=releases)), version_key=digest(key),
+                **({'planner_handoff_receipt': handoff['receipt']} if handoff else {}))
 
 
 def _repeated(host, task_id, earlier, identity):

@@ -299,7 +299,7 @@ def test_seam2_shipped_and_standalone_graphs_ingest_and_finalize_cleanly(tmp_pat
         ingested = scheduler_handoff.ingest_graph_for_scheduler(
             plan_dir / 'graph.json',
             home,
-            source_plan_id=f'plan-20261130T000000Z-{label:0<6}'[:27],
+            source_plan_id=plan_dir.name,
         )
         assert ingested['task_id']
         assert 'inspect_engine' in _ids(ingested['next_work']['to_finalize'])

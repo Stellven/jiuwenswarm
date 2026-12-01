@@ -10,26 +10,11 @@ import pytest
 
 from jiuwenswarm.factory import parallel, scheduler, scheduler_actions
 from jiuwenswarm.factory.controller import Controller
-from jiuwenswarm.factory.node_check import working_diff
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import plan_get
 
-from test_parallel_dag import _repo, events, home, make  # noqa: F401 - the home fixture
-
-
-def accept_worktree(store, node, checkout):
-    """What an accepted node check of the worker's change records: the working diff archived by digest."""
-    data = working_diff(checkout)
-    artifact = store.put_artifact('p', f'diff-{node}-{hashlib.sha256(data).hexdigest()[:12]}', data, 'text/x-diff', None)
-    check = store.append_observation('p', dict(kind='node_check', source_artifacts=[artifact['artifact_id']],
-                                               host_run=dict(by='test'), values=dict(
-        node_id=node, output='change', kind='diff', state='finished', passed=True, checkout=str(checkout),
-        diff_sha256=hashlib.sha256(data).hexdigest())))
-    rev = store.get_task('p')['current_decision_rev']
-    store.advance_decision('p', rev, dict(hypothesis=f'{node} done', evidence_ids=[check['obs_id']],
-                                          plan_patch={'update': [dict(node_id=node, state='done',
-                                                                       evidence_ids=[check['obs_id']])]},
-                                          expected_graph_rev=plan_get(store, 'p')['rev']))
+from test_parallel_dag import (_repo, accept_diff, admit_final, bound, events, finalize_runner,
+                               home, make, publish, run)  # noqa: F401 - the home fixture
 
 
 def end_run(store):
@@ -47,32 +32,33 @@ def test_merge_conflict_reaches_the_scheduler_which_reopens_a_predecessor(home):
     checkout = home / 'agent-workspace' / 'src'
     base = _repo(checkout)
     make(controller, [('a', []), ('b', []), ('join', ['a', 'b'])], {'max_nodes': 2, 'worktrees': True},
-         source={'subpath': 'src', 'pre_integration_commit': base})
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
     store = controller.store
     seen = []
 
     async def worker(request):
         query = json.loads(request.params['query'])
         node, path = query.get('node_id'), query.get('checkout')
-        seen.append((node, query.get('worker_brief')))
+        brief = (query.get('node') or {}).get('worker_brief')
+        seen.append((node, brief))
         await asyncio.sleep(0.05)
         if node == 'a':
             from pathlib import Path
             Path(path, 'one.txt').write_text('one from a\n')
-            accept_worktree(store, 'a', path)
+            accept_diff(store, 'a', path)
         elif node == 'b':
             from pathlib import Path
             git(path, 'checkout', '--', '.')
-            if query.get('worker_brief'):  # the scheduler's brief: leave one.txt to a, change two.txt
+            if brief:  # the scheduler's brief: leave one.txt to a, change two.txt
                 Path(path, 'two.txt').write_text('two from b\n')
             else:
                 Path(path, 'one.txt').write_text('one from b\n')
-            accept_worktree(store, 'b', path)
+            accept_diff(store, 'b', path)
         elif node == 'join':
             from pathlib import Path
             assert Path(path, 'one.txt').read_text() == 'one from a\n' and Path(path, 'two.txt').read_text() == 'two from b\n'
             Path(path, 'three.txt').write_text('joined\n')
-            accept_worktree(store, 'join', path)
+            accept_diff(store, 'join', path)
         else:
             end_run(store)
         yield {'event': 'chat.final'}
@@ -81,6 +67,8 @@ def test_merge_conflict_reaches_the_scheduler_which_reopens_a_predecessor(home):
 
     def fake_scheduler(home_dir, task_id, node_id, attempt=1, turn=None, mode='finalize', check_id=None):
         """The scheduler agent's revise turn, in its own process in production: its own store connection."""
+        if mode == 'finalize':
+            return finalize_runner(home_dir, task_id, node_id, turn)
         own = Store(home_dir)
         try:
             candidates = scheduler_actions.failures(own, task_id)
@@ -104,10 +92,10 @@ def test_merge_conflict_reaches_the_scheduler_which_reopens_a_predecessor(home):
 
     controller.scheduler = fake_scheduler
     controller.facade = worker
-    result = asyncio.run(controller.run('p'))
+    result = run(controller)
     assert result['outcome'] == 'report_inconclusive', result
     assert turns == [('join', 'revise', turns[0][2], ['merge'])]
-    assert [o['outcome'] for o in scheduler.turn_outcomes(store, 'p', 'join')] == ['revised']
+    assert [o['outcome'] for o in scheduler.turn_outcomes(store, 'p', 'join')] == ['admitted', 'revised', 'admitted']
     # b ran twice; its second turn carried the scheduler's brief
     b_turns = [brief for node, brief in seen if node == 'b']
     assert len(b_turns) == 2 and b_turns[0] is None and b_turns[1]['what_to_change'].startswith('leave one.txt')
@@ -133,20 +121,16 @@ def test_reopen_is_bounded_by_the_attempt_cap(home):
     controller = Controller(home)
     checkout = home / 'agent-workspace' / 'src'
     base = _repo(checkout)
-    controller.store.create_task(dict(task_id='p', objective='o', budget={'max_turns': 5, 'wall_clock_s': 60},
-                                      constraints={'parallel': {'max_nodes': 2, 'worktrees': True},
-                                                   'scheduler': {'max_node_attempts': 1}},
-                                      allowed_effects=[], source={'subpath': 'src', 'pre_integration_commit': base}))
-    from jiuwenswarm.factory.taskgraph import _apply_patch, _node
+    make(controller, [('a', []), ('b', []), ('join', ['a', 'b'])], {'max_nodes': 2, 'worktrees': True},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff',
+         scheduler_cfg={'max_node_attempts': 1})
     store = controller.store
-    with store._transaction():
-        _apply_patch(store, 'p', {'add': [_node(dict(node_id=k, kind='integrate', title=k, depends_on=d), 0)
-                                          for k, d in [('a', []), ('b', []), ('join', ['a', 'b'])]]}, 0, 0, seed=True,
-                     planner='test')
     for node, text in (('a', 'one from a\n'), ('b', 'one from b\n')):
+        admit_final(store, 'p', node)
         path, _ = parallel.node_worktree(store, 'p', node, checkout, base)
         (path / 'one.txt').write_text(text)
-        accept_worktree(store, node, path)
+        accept_diff(store, node, path)
+    admit_final(store, 'p', 'join')
     _, failure = parallel.node_worktree(store, 'p', 'join', checkout, base)
     item = scheduler_actions.failures(store, 'p')[0]
     assert item['kind'] == 'merge' and item['check_id'] == failure['obs_id'] and item['attempts'] == 1
@@ -205,16 +189,13 @@ def test_operator_notes_reach_the_node_they_target(home):
         got.setdefault(node, []).extend(query.get('operator_notes', []))
         await asyncio.sleep(0.05)
         if node:
-            obs = controller.store.append_observation('p', dict(kind='measurement', values={'node_id': node}))
             rev = controller.store.get_task('p')['current_decision_rev']
-            controller.store.advance_decision('p', rev, dict(
-                hypothesis='done', plan_patch={'update': [dict(node_id=node, state='done', evidence_ids=[obs['obs_id']])]},
-                expected_graph_rev=plan_get(controller.store, 'p')['rev']))
+            bound(node, lambda: publish(controller, node, rev, plan_get(controller.store, 'p')['rev']))
         else:
             end_run(controller.store)
         yield {'event': 'chat.final'}
     controller.facade = worker
-    assert asyncio.run(controller.run('p'))['outcome'] == 'report_inconclusive'
+    assert run(controller)['outcome'] == 'report_inconclusive'
     assert got['b'].count('only for b') == 1 and 'only for b' not in got.get('a', [])
     assert sum(notes.count('for anyone') for notes in got.values()) == 1  # one turn delivers an untargeted note
 
@@ -229,15 +210,16 @@ def test_nodes_that_write_one_shared_checkout_never_run_at_once(home, exclusive,
     base = _repo(home / 'agent-workspace' / 'src')
     make(controller, [('a', []), ('b', [])], dict(max_nodes=2, **({'exclusive': exclusive} if exclusive else {})),
          source={'subpath': 'src', 'pre_integration_commit': base})
+    for node in ('a', 'b'):
+        admit_final(controller.store, 'p', node)
     controller.facade = finishing_facade(controller, delay=0.1)
-    assert asyncio.run(controller.run('p'))['outcome'] == 'report_inconclusive'
+    assert run(controller)['outcome'] == 'report_inconclusive'
     assert max_concurrent(events(controller)) == peak
 
 
 def test_a_node_holds_the_checkout_from_its_start_until_it_is_done(home):
     """A node that takes several turns keeps the shared checkout between them: another writer waits until it is done,
     not just until its first turn ends."""
-    from test_parallel_dag import bound, publish
     controller = Controller(home)
     base = _repo(home / 'agent-workspace' / 'src')
     make(controller, [('a', []), ('b', [])], dict(max_nodes=2), source={'subpath': 'src', 'pre_integration_commit': base})
@@ -257,7 +239,7 @@ def test_a_node_holds_the_checkout_from_its_start_until_it_is_done(home):
             end_run(controller.store)
         yield {'event': 'chat.final'}
     controller.facade = facade
-    assert asyncio.run(controller.run('p'))['outcome'] == 'report_inconclusive'
+    assert run(controller)['outcome'] == 'report_inconclusive'
     first = log[0][0]
     assert log[:2] == [(first, 1), (first, 2)], log  # the other node started only after the first was done
 
@@ -287,7 +269,7 @@ def test_a_join_that_resolved_a_conflict_is_integrated_without_replaying_it(home
     checkout = home / 'agent-workspace' / 'src'
     base = _repo(checkout)
     make(controller, [('a', []), ('b', []), ('join', ['a', 'b']), ('after', ['join'])],
-         {'max_nodes': 2, 'worktrees': True}, source={'subpath': 'src', 'pre_integration_commit': base})
+         {'max_nodes': 2, 'worktrees': True}, source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
     store = controller.store
     a, b = _diff('one\n', 'one from a\n', 'one.txt'), _diff('one\n', 'one from b\n', 'one.txt')
     _accept(store, 'a', a)
@@ -298,7 +280,13 @@ def test_a_join_that_resolved_a_conflict_is_integrated_without_replaying_it(home
         node_id='join', outcome='merged', base=base, stamp='s', commit=base, applied=[dict(node_id='a')],
         unmerged=[dict(node_id='b', diff_sha256=b_sha, problem='does not apply')], resolving='obs-x'),
         by='controller', module='test', limitations='test')
-    _accept(store, 'join', _diff('one from a\n', 'one from a and b\n', 'one.txt'))
+    join_checkout = home / 'join-candidate'
+    git(checkout, 'worktree', 'add', '--detach', str(join_checkout), base)
+    (join_checkout / 'one.txt').write_text('one from a\n')
+    git(join_checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'Merged predecessor a')
+    (join_checkout / 'one.txt').write_text('one from a and b\n')
+    admit_final(store, 'p', 'join')
+    accept_diff(store, 'join', join_checkout)
     plan, _ = parallel.merge_plan(store, 'p', 'after', base)
     assert [p['node_id'] for p in plan] == ['a', 'join']
     path, failure = parallel.node_worktree(store, 'p', 'after', checkout, base, home / 'node-worktrees')

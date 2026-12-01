@@ -9,6 +9,8 @@ import time
 
 import pytest
 
+from test_node_kit_fixtures import contract_capsules  # noqa: F401 - shared pytest fixture
+
 from jiuwenswarm.factory.jobs import Jobs, TERMINAL
 from jiuwenswarm.factory.store import Store
 

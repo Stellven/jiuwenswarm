@@ -33,7 +33,7 @@ def test_scheduler_records_one_give_up(planned, monkeypatch, parallel, mode, rea
         assert scheduler.finalize(planned, task, 'integrate', good_final(), 'first')['admitted']
         fail(planned, task)
     monkeypatch.setattr('jiuwenswarm.factory.controller.configure_agent', lambda *args: None)
-    controller = Controller(store=planned, facade=object(), scheduler=lambda *args: 0)
+    controller = Controller(store=planned, facade=object(), scheduler=lambda *args: None)
     for _ in range(2):
         status = asyncio.run(controller.run(task))
         assert status['outcome'] == 'paused'

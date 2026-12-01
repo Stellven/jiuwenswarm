@@ -93,6 +93,10 @@ class ExecutionError(CheckError):
     """The check could not run (reviewer or verifier infrastructure); retryable, never a verdict."""
 
 
+class SupersededDecision(CheckError):
+    """A node verifier reservation no longer describes the evidence it can judge."""
+
+
 def _sha(data):
     return hashlib.sha256(data if isinstance(data, bytes) else json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -1134,7 +1138,8 @@ def _role_prompt(role, packet):
                    'from this review before closure. A criterion requiring that blocking review is a lifecycle '
                    'requirement fulfilled by issuing your verdict here; no prior receipt for your own verdict '
                    'or subsequent closure is required in the candidate evidence. Evaluate every substantive '
-                   'criterion and the supplied capsule sign-offs independently. '
+                   'criterion and use the supplied capsule sign-offs and host measurements as evidence for your '
+                   'independent node verdict. '
                    'If evidence required by the criteria is missing, do not pass. '
                    'Use null for an issue that applies to the node as a whole.')
     return f'{instruction}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
@@ -1226,9 +1231,44 @@ def _decision_state(host, task_id, node):
                     break
     parts = {c['cc']: results['cc:' + c['cc']] for c in context['check']['ccs'] if 'cc:' + c['cc'] in results}
     verdict = results.get('node')
-    if verdict and verdict['signoffs'] != {cc: row['obs_id'] for cc, row in parts.items()}:
+    if verdict and (verdict['outcome'] == 'superseded' or not _matching_signoffs(verdict, parts)):
         verdict = None
+    if 'node' in running and node_request_superseded(host, task_id, node, latest['node'], parts=parts):
+        del running['node']
     return parts, verdict, running
+
+
+def _matching_signoffs(request, parts):
+    return (all(row['passed'] for row in parts.values())
+            and request['signoffs'] == {cc: row['obs_id'] for cc, row in parts.items()})
+
+
+def node_request_superseded(host, task_id, node, request, *, parts=None):
+    """Compare a node reservation with the sign-offs and candidate it bound."""
+    if request['output'] != 'node' or 'candidates' not in request:
+        return False
+    if 'signoffs' not in request:
+        # Older reservations kept the sign-offs in the result and the prepared packet.
+        packet = next((row for row in reversed(current_checks(host, task_id, node, 'node'))
+                       if row['key'] == request['key'] and 'signoffs' in row), None)
+        if packet is None:
+            path = host.home / 'node-checks' / f'{request["key"]}-{request["seq"]}' / 'request.json'
+            try:
+                packet = json.loads(path.read_text())
+            except (FileNotFoundError, ValueError):
+                return False
+            if not isinstance(packet, dict) or _packet_digest(packet) != request['packet_sha256']:
+                return False
+        request = packet
+    try:
+        if parts is None:
+            parts = signoffs(host, task_id, node)
+        if not _matching_signoffs(request, parts):
+            return True
+        return any(_subject(host, task_id, item['kind'], item['inputs'])[0] != request['candidates'][name]
+                   for name, item in request.get('subjects', {}).items())
+    except (CheckError, OSError, subprocess.CalledProcessError):
+        return False  # An unreadable subject alone does not establish supersession.
 
 
 def signoffs(host, task_id, node):
@@ -1821,7 +1861,10 @@ class NodeChecks:
             last = requests_for(self.store, task_id, node, selector)
             if last and last[-1]['generation'] == req['generation']:
                 current, _ = decisive(self.store, task_id, node, selector)
-                if current is None and (selector == 'node' or last[-1]['key'] == req['key']):
+                stale = selector == 'node' and (
+                    (current and current['outcome'] == 'superseded')
+                    or node_request_superseded(self.store, task_id, node, last[-1]))
+                if current is None and not stale and (selector == 'node' or last[-1]['key'] == req['key']):
                     raise CheckError(f'{selector}: request {last[-1]["seq"]} is already in progress')
                 if current and current['key'] == req['key'] and current['outcome'] != 'error':
                     active_parts, active_verdict, _ = _decision_state(self.store, task_id, node)
@@ -1832,9 +1875,10 @@ class NodeChecks:
                             if problem := _candidate_problem(self.store, task_id, node, measurement):
                                 raise CheckError(problem)
                         return dict(current, cached=True)
-                if selector == 'node' and current and _has_agent_judgment(current) and current['outcome'] != 'error':
+                if selector == 'node' and not stale and current and _has_agent_judgment(current) and current['outcome'] != 'error':
                     raise CheckError('This attempt already has a node verdict; the scheduler must revise the final')
-            req['request_seq'] = self._request(task_id, node_id, selector, req)
+            req['request_seq'] = self._request(task_id, node_id, selector, req,
+                                               expected_seq=last[-1]['seq'] if last else 0)
         if not background:
             return self._decide(req)
         work = self._root() / f'{req["key"]}-{req["request_seq"]}'
@@ -1873,12 +1917,14 @@ class NodeChecks:
                       measurements=[], session_id=None, agent_reply=None)
         artifacts = []
         try:
+            node = self._node(task_id, node_id)
+            if node_request_superseded(self.store, task_id, node, req):
+                raise SupersededDecision('The candidate or its CC sign-offs changed after the node verdict was reserved')
             reviewer = self.reviewer
             if reviewer is None:
                 raise ExecutionError(f'No reviewer configured for {selector}')
             if not req['reviewer'] or reviewer.identity != req['reviewer']:
                 raise ExecutionError('Configured reviewer differs from the reserved reviewer')
-            node = self._node(task_id, node_id)
             task = self.store.get_task(task_id)
             context = require_final(self.store, task_id, node_id, purpose='node checks')
             binding = binding_record(self.store, task_id, node_id, req['binding'])
@@ -1902,7 +1948,10 @@ class NodeChecks:
                     packet['session_id'] = values['session_id']
                     aid = f'node-check-{values["session_id"]}-packet'
                     if selector == 'node':
-                        self.store.put_artifact(task_id, aid, json.dumps(packet).encode(), 'application/json', None)
+                        data = json.dumps(packet).encode()
+                        if len(data) > MAX_NODE_REVIEW_BYTES:
+                            raise ExecutionError(f'Node review exceeds {MAX_NODE_REVIEW_BYTES} bytes with complete evidence')
+                        self.store.put_artifact(task_id, aid, data, 'application/json', None)
                         artifacts.append(aid)
                     else:
                         values['packet_sha256'] = _sha(packet)
@@ -1928,7 +1977,11 @@ class NodeChecks:
             require_binding_current(self.store, task_id, node_id, binding)
             for name, item in req['subjects'].items():
                 if _subject(self.store, task_id, item['kind'], item['inputs'])[0] != req['candidates'][name]:
+                    if selector == 'node':
+                        raise SupersededDecision(f'{name}: candidate changed during review')
                     raise ExecutionError(f'{name}: candidate changed during review')
+        except SupersededDecision as exc:
+            values.update(passed=False, outcome='superseded', reason=str(exc))
         except Exception as exc:  # Record a retryable infrastructure failure with its reason.
             values.update(passed=False, outcome='error', reason=f'{type(exc).__name__}: {exc}')
         return self._record(task_id, node_id, values, artifacts)
@@ -2062,12 +2115,45 @@ class NodeChecks:
             record['content'] = _without_narrative(json.loads(data)) if is_json else data.decode('utf-8')
         return record
 
+    def _node_review_signoff(self, part):
+        from .redact import sanitize
+
+        measurements = []
+        for row in part['measurements']:
+            verifier = row['verifier']
+            call = verifier.get('call')
+            refs = _trace_fields(row.get('refs') or {}, ('evidence_ids', 'artifact_ids'))
+            measurement = dict(output=row['output'], tool=row['entry']['verifier'],
+                               status=row['outcome'], observation=row['obs_id'], refs=refs,
+                               source_artifacts=row['source_artifacts'],
+                               receipt=_trace_fields(verifier, ('call', 'state', 'stage_reached', 'sealed_artifact',
+                                                                'capped_attempt_id')))
+            if row.get('candidate_sha256') is not None:
+                measurement['tool_candidate_sha256'] = row['candidate_sha256']
+            measurement['checks'] = [_trace_fields(check, ('name', 'status', 'stage'))
+                                     for check in verifier.get('checks', [])]
+            if call and re.fullmatch(r'[0-9a-f-]{36}', call):
+                # CCv2 writes this request after admitting the typed inputs, keyed by the
+                # invocation in the measurement. The actor submission can omit host pins.
+                path = self.store.home / 'ccstore' / 'attempts' / call / 'request.json'
+                try:
+                    admitted = json.loads(path.read_bytes())
+                except FileNotFoundError:
+                    pass  # Archived sign-offs may retain only the measurement receipt.
+                else:
+                    if (admitted['release'], admitted['capability']) != (verifier['release'], verifier['capability']):
+                        raise ExecutionError(f'Admitted inputs differ from the measured tool for {call}')
+                    measurement['inputs'] = sanitize(admitted['inputs'])
+            measurements.append(measurement)
+        return dict(release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
+                    measurements=measurements)
+
     def _node_packet(self, task, node, context, req, values, subjects):
         task_id = task['task_id']
         signed = signoffs(self.store, task_id, node)
         if (any(not c['passed'] for c in signed.values()) or
                 {cc: c['obs_id'] for cc, c in signed.items()} != req['signoffs']):
-            raise ExecutionError('A CC sign-off changed after the node verdict was reserved')
+            raise SupersededDecision('A CC sign-off changed after the node verdict was reserved')
         results, linked = {}, {}
         submitted = {r['artifact_id'] for subject in subjects.values()
                      for r in subject.get('records', []) if 'artifact_id' in r}
@@ -2123,7 +2209,7 @@ class NodeChecks:
                     contract={k: final[k] for k in ('node_id', 'objective', 'outputs', 'requirement_ids',
                                                      'node_limits', 'authority_ceiling', 'evidence_obligations') if k in final},
                     artifacts=subjects, artifact_sources=linked, traces=traces, result=dict(host_checks=results, signoffs={
-                        cc: dict(release=c['release'], signoff=c['obs_id']) for cc, c in signed.items()}))
+                        cc: self._node_review_signoff(c) for cc, c in signed.items()}))
 
     def _stage_inputs(self, task, node, document, port, supplied, with_keys=False):
         from .node_contract import node as contract_node
@@ -2413,16 +2499,11 @@ class NodeChecks:
             request['runtime_check_revision'] = provenance
         return self._launch(request, subject, context['background'])
 
-    def _request(self, task_id, node_id, output, request):
+    def _request(self, task_id, node_id, output, request, *, expected_seq=None):
         """Number a new check request of one output, atomically; only the latest request decides closure."""
         host = getattr(self.store, '_store', self.store)
+        retry = 'request_seq' in request
         with host._transaction():
-            if 'candidates' in request:
-                from .final_binding import require_for_node
-                current = self._node(task_id, node_id)
-                context = require_for_node(host, host.get_task(task_id), current, purpose='reserve check')
-                if generation_of(current, context) != request['generation']:
-                    raise CheckError('The node attempt changed before its check could be reserved')
             last = host._db.execute(
                 """SELECT "values" FROM observations WHERE task_id=? AND kind=?
                    AND json_extract("values", '$.node_id')=? AND json_extract("values", '$.output')=?
@@ -2431,18 +2512,40 @@ class NodeChecks:
             digest = _packet_digest(request)
             seq = latest['seq'] + 1 if latest else 1
             verifier = request.get('entry', {}).get('verifier')
-            if 'request_seq' in request:
+            if retry:
                 history = requests_for(host, task_id, {'node_id': node_id}, output, verifier)
                 latest = history[-1] if history else None
                 if latest is None or request['request_seq'] != latest['seq']:
                     return None  # an intervening request superseded this retry
                 if latest.get('packet_sha256') != digest:
                     raise ExecutionError('Cannot retry a packet that differs from its host reservation')
+            if 'candidates' in request:
+                from .final_binding import require_for_node
+                current = self._node(task_id, node_id)
+                context = require_for_node(host, host.get_task(task_id), current, purpose='reserve check')
+                if generation_of(current, context) != request['generation']:
+                    if retry:
+                        return None
+                    raise CheckError('The node attempt changed before its check could be reserved')
+                if expected_seq is not None:
+                    history = requests_for(host, task_id, current, output)
+                    if expected_seq != (history[-1]['seq'] if history else 0):
+                        raise CheckError(f'{output}: another request was reserved; check status before submitting again')
+                if node_request_superseded(host, task_id, current, request):
+                    if retry:
+                        return None
+                    raise CheckError('The candidate or its CC sign-offs changed before reservation; submit a fresh node check')
+                if retry:
+                    from .taskgraph import dispatch_precondition
+                    dispatch_precondition(host, task_id, node_id)
             host._insert('observations', dict(
                 obs_id=f'node-check-request:{node_id}:{output}:{seq}', task_id=task_id, source_artifacts=[],
                 kind=REQUEST_KIND, values=dict(node_id=node_id, output=output, seq=seq, entry_verifier=verifier, key=request.get('key'),
                                                generation=request.get('generation'), binding=request.get('binding'),
-                                               packet_sha256=digest, **({'candidates': request['candidates']} if 'candidates' in request else {})),
+                                               packet_sha256=digest,
+                                               **({'candidates': request['candidates']} if 'candidates' in request else {}),
+                                               **({'signoffs': request['signoffs'], 'subjects': request['subjects']}
+                                                  if output == 'node' and 'subjects' in request else {})),
                 error={}, host_run=dict(by='node_check'), confidence=None,
                 limitations='A node check request; its result decides only while it is the latest request.',
                 created=time.time()))
@@ -2516,11 +2619,29 @@ class NodeChecks:
         return same[-1] if same else None
 
     def _record(self, task_id, node_id, values, artifacts):
-        seq = len(checks_for(self.store, task_id, node_id)) + 1
-        limits = 'Host-recorded candidate measurement, CC sign-off or node verdict for the named node attempt.'
-        row = self.store.append_observation(task_id, dict(
-            obs_id=f'node-check:{node_id}:{values["output"]}:{seq}:{values["key"][:8]}', kind=KIND, values=values,
-            source_artifacts=artifacts, limitations=limits))
+        host = self.store
+        output = values['output']
+        with host._transaction():
+            host.get_task(task_id)
+            checks = checks_for(host, task_id, node_id)
+            if 'subjects' in values:
+                # A restarted controller and a late worker may both finish one reservation.
+                for check in reversed(checks):
+                    if (check['output'] == output and check.get('request_seq') == values['request_seq']
+                            and check['key'] == values['key'] and check['state'] == 'finished'):
+                        return check
+                if output == 'node' and values['outcome'] != 'superseded':
+                    from .scheduler import _graph
+                    node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id), None)
+                    if node and node_request_superseded(host, task_id, node, values):
+                        values = dict(values, passed=False, outcome='superseded',
+                                      reason='The candidate or its CC sign-offs changed during node review')
+            seq = len(checks) + 1
+            row = host._insert('observations', dict(
+                obs_id=f'node-check:{node_id}:{output}:{seq}:{values["key"][:8]}', task_id=task_id,
+                kind=KIND, values=values, source_artifacts=artifacts, error={}, host_run={}, confidence=None,
+                limitations='Host-recorded candidate measurement, CC sign-off or node verdict for the named node attempt.',
+                created=time.time()))
         return dict(row['values'], obs_id=row['obs_id'], source_artifacts=artifacts)
 
     def work(self, work):
