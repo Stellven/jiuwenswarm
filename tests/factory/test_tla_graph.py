@@ -280,8 +280,9 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
         brief = scheduler.finalize_brief(store, handoff['task_id'], 'inspect_engine')
         preliminary = brief['preliminary']
         assert preliminary['ccs'] == []
-        assert set(preliminary['work']['eligible_ccs']) == set(brief['capsules'])
-        assert {'factory.engine_inspector', 'factory.source_workbench'} <= set(brief['capsules'])
+        shortlist = set(preliminary['work']['eligible_ccs'])
+        assert shortlist < set(brief['capsules'])
+        assert {'factory.engine_inspector', 'factory.source_workbench'} <= shortlist
         assert preliminary['slots'][0]['at'] == 'ccs'
 
     # Replay check compares generated contract.json + plan.json
