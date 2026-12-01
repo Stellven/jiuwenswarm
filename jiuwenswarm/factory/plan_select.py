@@ -276,7 +276,7 @@ def merge_options(unit_ids, pairs):
 
 
 def _revision_matches(base, engine):
-    if not engine or not base:
+    if not engine or engine == 'HEAD' or not base:
         return True
     return base == engine or engine.startswith(base) or base.startswith(engine)
 

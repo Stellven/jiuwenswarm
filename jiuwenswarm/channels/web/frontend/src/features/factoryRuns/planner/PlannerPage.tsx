@@ -100,6 +100,10 @@ function formatCount(value: number | null | undefined) {
   return typeof value === 'number' ? value.toLocaleString() : '—';
 }
 
+function planRunHref(id: string, embedded?: boolean): string {
+  return embedded ? factoryHref('planner', id) : plannerHref(id, 'live');
+}
+
 export function PlannerPage({
   plan,
   initialTab,
@@ -558,7 +562,7 @@ function LivePlannerView({
       const { id } = await plannerApi.start(chosen);
       await refreshRuns();
       onPlanStarted?.(id);
-      window.location.hash = plannerHref(id, 'live');
+      window.location.hash = planRunHref(id, embedded);
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));
     } finally {
@@ -576,7 +580,7 @@ function LivePlannerView({
         : await plannerApi.startCustomYaml(upstreamContractYaml ?? '');
       await refreshRuns();
       onPlanStarted?.(id);
-      window.location.hash = plannerHref(id, 'live');
+      window.location.hash = planRunHref(id, embedded);
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));
     } finally {
@@ -591,7 +595,7 @@ function LivePlannerView({
       const { id } = await plannerApi.startCustomYaml(customYaml, upstreamIntentId);
       await refreshRuns();
       onPlanStarted?.(id);
-      window.location.hash = plannerHref(id, 'live');
+      window.location.hash = planRunHref(id, embedded);
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));
     } finally {
@@ -832,7 +836,7 @@ function LivePlannerView({
         <ul className="factory-planner-runs" data-testid="factory-planner-runs">
           {runs.map((run) => (
             <li key={run.id}>
-              <a href={plannerHref(run.id, 'live')} aria-current={run.id === selected ? 'page' : undefined}>
+              <a href={planRunHref(run.id, embedded)} aria-current={run.id === selected ? 'page' : undefined}>
                 <strong>{run.requirements_id ?? run.id}</strong>
                 <span className={`factory-planner-state is-${run.state}`}>{t(`factoryPlanner.state.${run.state}`)}</span>
                 <small>{run.created ? new Date(run.created * 1000).toLocaleString() : run.id}</small>
@@ -983,13 +987,15 @@ function PlanView({
     setDownloadingGraph(true);
     try {
       let jsonText: string | null = null;
-      try {
-        const res = await fetch(plannerApi.graphJsonUrl(detail.id));
-        if (res.ok) {
-          jsonText = await res.text();
+      if (detail.outputs['graph.json']) {
+        try {
+          const res = await fetch(plannerApi.graphJsonUrl(detail.id));
+          if (res.ok) {
+            jsonText = await res.text();
+          }
+        } catch {
+          // Fallback to verified in-memory graph payload if endpoint is unreachable on a stale dev server
         }
-      } catch {
-        // Fallback to verified in-memory graph payload if endpoint is unreachable on a stale dev server
       }
       if (!jsonText && detail.graph) {
         const graphObj = detail.graph as Record<string, unknown>;
@@ -1036,7 +1042,7 @@ function PlanView({
   const caught = detail.rounds.filter((round) => round.problems.length > 0).length;
   const states = (detail.verification?.runs ?? []).reduce((sum, run) => sum + (run.distinct_states ?? 0), 0);
   const hasVerifiedJson = Boolean(detail.outputs['graph.json']);
-  const hasGraphTla = Boolean(detail.outputs['graph.tla'] || detail.graph_tla_info?.present);
+  const hasGraphTla = Boolean(detail.outputs['graph.tla'] && detail.graph_tla_info?.present);
   const hasDeliverable = hasVerifiedJson || hasGraphTla;
   const soleOutputs = useMemo(() => {
     if (detail.outputs['graph.json']) {
@@ -1131,6 +1137,17 @@ function PlanView({
               {t('factoryPlanner.handoff.cta')}
               <ArrowRight size={14} aria-hidden />
             </a>
+            {Boolean(detail.footage_available || detail.outputs['footage.jsonl']) && (
+              <a
+                href={plannerApi.footageUrl(detail.id, 'jsonl')}
+                download={`${detail.id}-footage.jsonl`}
+                className="planner-btn"
+                data-testid="factory-planner-download-footage"
+              >
+                <Download size={14} aria-hidden />
+                Decision Footage
+              </a>
+            )}
           </div>
           {downloadError && <p className="factory-error" role="alert" style={{ width: '100%', marginTop: '6px' }}>{downloadError}</p>}
         </section>
@@ -1491,10 +1508,10 @@ function ComparisonView({ comparison }: { comparison: Comparison }) {
 function RoundView({ plan, round }: { plan: string; round: PlanRound }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
-  const [open, setOpen] = useState<'prompt' | 'reply' | null>(null);
+  const [open, setOpen] = useState<'prompt' | 'reply' | 'tla' | null>(null);
   const [text, setText] = useState<RoundText | null>(null);
   const [error, setError] = useState('');
-  const show = async (name: 'prompt' | 'reply') => {
+  const show = async (name: 'prompt' | 'reply' | 'tla') => {
     if (open === name) {
       setOpen(null);
       return;
@@ -1538,6 +1555,9 @@ function RoundView({ plan, round }: { plan: string; round: PlanRound }) {
         )}
         {round.reply_chars > 0 && (
           <button type="button" onClick={() => void show('reply')} aria-pressed={open === 'reply'}>{t('factoryPlanner.viewReply')}</button>
+        )}
+        {(round.tla_chars ?? 0) > 0 && (
+          <button type="button" onClick={() => void show('tla')} aria-pressed={open === 'tla'}>View Graph.tla</button>
         )}
       </div>
       {open && error && <p className="factory-error">{error}</p>}

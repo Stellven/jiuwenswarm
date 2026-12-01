@@ -112,7 +112,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
         try {
           const { id } = await plannerApi.startFromIntent(intentId);
           setHandoffPlanId(id);
-          window.location.hash = plannerHref(id, 'live');
+          window.location.hash = factoryHref('planner', id);
           return;
         } catch {
           // Fall back to opening Stage 2 pre-populated with the upstream intent
@@ -1014,7 +1014,7 @@ function SchedulerStage({
                       </a>
                     )}
                     {detail.source_plan_id && (
-                      <a href={plannerHref(detail.source_plan_id, 'live')} className="planner-badge is-info">
+                      <a href={factoryHref('planner', detail.source_plan_id)} className="planner-badge is-info">
                         Plan: {detail.source_plan_id}
                       </a>
                     )}

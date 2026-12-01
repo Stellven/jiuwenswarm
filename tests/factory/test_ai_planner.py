@@ -817,10 +817,21 @@ def test_http_awaiting_cc_and_resume_endpoint(tmp_path):
     assert 'cc_request.json' in detail1['outputs']
 
     _write_residency_preloader_cc(cc_root)
-    resp = api.post(f'/api/factory/planner/runs/{plan_id}/resume', json={'cc_root': str(cc_root)})
+    resumed = asyncio.run(ai_planner.resume(run_dir, invoke=fake_inv, cc_root=cc_root))
+    assert resumed['state'] == 'succeeded', resumed
+    round_tla = (run_dir / 'rounds' / '1' / 'tla' / 'Graph.tla').read_text(encoding='utf-8')
+    assert round_tla.isascii(), '6-compose-ttft-features Graph.tla must be 100% pure ASCII'
+    from jiuwenswarm.factory.tla_graph import parse_taskgraph_tla
+    round_parsed = parse_taskgraph_tla(round_tla)
+    assert any('—' in c for n in round_parsed['nodes'] for o in n['outputs'] for c in o.get('criteria', []))
+
+    # Re-park a second run to verify the HTTP POST /resume endpoint returns 202 and resolves CC
+    plan_id_http = 'plan-20261127T000002Z-def456'
+    run_dir_http = runs_root / plan_id_http
+    assert asyncio.run(ai_planner.synthesize(compose, run_dir_http, invoke=fake_inv))['state'] == 'awaiting_cc'
+    resp = api.post(f'/api/factory/planner/runs/{plan_id_http}/resume', json={'cc_root': str(cc_root)})
     assert resp.status_code == 202
-    detail2 = api.get(f'/api/factory/planner/runs/{plan_id}').json()
-    # TestClient may finish or schedule asyncio task cleanly; ensure resume endpoint & state work
+    detail2 = api.get(f'/api/factory/planner/runs/{plan_id_http}').json()
     if detail2['status']['state'] == 'succeeded':
         assert detail2['cc_resolution']['part_to_capsule']['residency-policy'] == 'engine.residency_preloader'
     plan_catalog.reload(None)
@@ -911,6 +922,10 @@ def test_planner_http_detail_returns_verified_json_outputs(tmp_path):
     assert {'contract.json', 'plan.json', 'graph.json', 'verification.json'} <= set(body['outputs'])
     assert 'graph.tla' not in body['outputs']
     assert body['graph_tla_info'] is None
+    assert body['rounds'][0]['tla_chars'] > 0
+    round_tla_resp = api.get(f'/api/factory/planner/runs/{plan_dir.name}/rounds/1/tla')
+    assert round_tla_resp.status_code == 200
+    assert 'MODULE Graph' in round_tla_resp.json()['text']
     assert body['graph']['nodes'] and body['node_contracts']['nodes'] and body['verification']['passed'] is True
     dl = api.get(f'/api/factory/planner/runs/{plan_dir.name}/graph.json')
     assert dl.status_code == 200
@@ -939,6 +954,56 @@ def test_without_tlc_the_planner_refuses_before_calling_the_model(tmp_path, monk
         raise AssertionError('the model was called although nothing could be proven')
     status = asyncio.run(ai_planner.synthesize(standalone_task_input(), tmp_path / 'run', invoke=must_not_be_called))
     assert status['state'] == 'failed' and 'TLC unavailable' in status['error'] and calls == []
+
+
+def test_compiled_deliverables_satisfy_obligation_and_source_pin_invariants(tmp_path):
+    """All compiled step kinds satisfy preliminary_problems + obligation_problems, and task.json records source pin status."""
+    import jsonschema
+    from jiuwenswarm.factory import node_contract, node_finalize
+
+    task_input = standalone_task_input()
+    sel = plan_select.context(task_input)
+    extra_steps = [
+        {'id': 'measure_candidate', 'kind': 'measure', 'objective': 'Measure candidate TTFT.', 'depends_on': ['build_candidate']},
+        {'id': 'decide_keep', 'kind': 'decide', 'objective': 'Decide whether candidate meets gate.', 'depends_on': ['measure_candidate']},
+        {'id': 'write_report', 'kind': 'report', 'objective': 'Summarize evidence across arms.', 'depends_on': ['decide_keep']},
+    ]
+    ir = multi_ir(sel, ['engine.build_expert_weight_cache'], preflight=True, extra_steps=extra_steps)
+    ir['steps'][-1]['depends_on'] = ['build_candidate', 'write_report']
+    doc, plan, _ = plan_compile.compile_plan(ir, sel, task_input)
+    assert plan_checks.run(doc, plan, task_input, plan_catalog.load()) == ([], [])
+    assert node_contract.problems(doc) == []
+    for n in doc['nodes']:
+        assert node_finalize.preliminary_problems(n) == []
+        assert node_contract.obligation_problems(n) == []
+
+    # Verify pinned vs unpinned ('HEAD') source metadata and task.schema.json conformance
+    task_schema = json.loads((REPO / 'jiuwenswarm/factory/schemas/task.schema.json').read_text(encoding='utf-8'))
+
+    async def invoke_ir(prompt, system):
+        return {'text': json.dumps(ir), 'identity': 'deliverable-audit'}
+
+    pinned_dir = tmp_path / 'plan-pinned'
+    st_pinned = asyncio.run(ai_planner.synthesize(task_input, pinned_dir, invoke=invoke_ir))
+    assert st_pinned['state'] == 'succeeded'
+    pinned_task = json.loads((pinned_dir / 'task.json').read_text(encoding='utf-8'))
+    jsonschema.validate(pinned_task, task_schema)
+    assert pinned_task['operator_labels']['source_revision_pinned'] == 'true'
+    assert pinned_task['operator_labels']['source_revision_status'] == 'pinned_sha40'
+    assert (pinned_dir / 'derivation.json').is_file()
+
+    unpinned_input = copy.deepcopy(task_input)
+    unpinned_input['subject']['engine']['revision'] = 'HEAD'
+    unpinned_dir = tmp_path / 'plan-unpinned'
+    st_unpinned = asyncio.run(ai_planner.synthesize(unpinned_input, unpinned_dir, invoke=invoke_ir))
+    assert st_unpinned['state'] == 'succeeded'
+    assert any('not a 40-char commit SHA' in w for w in (st_unpinned.get('warnings') or []))
+    unpinned_task = json.loads((unpinned_dir / 'task.json').read_text(encoding='utf-8'))
+    jsonschema.validate(unpinned_task, task_schema)
+    assert unpinned_task['source']['pre_integration_commit'] == 'HEAD'
+    assert unpinned_task['operator_labels']['source_revision_pinned'] == 'false'
+    assert unpinned_task['operator_labels']['source_revision_status'] == 'unpinned:HEAD'
+    assert unpinned_task['component_cc'] != 'factory.custom'
 
 
 @pytest.mark.skipif(os.environ.get('FACTORY_PLANNER_LIVE') != '1',

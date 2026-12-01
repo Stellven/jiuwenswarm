@@ -351,6 +351,13 @@ def main(argv=None):
     resume_plan = sub.add_parser('resume-plan', help='resume an awaiting_cc planning run after the CC Library lands new capsules')
     resume_plan.add_argument('directory', help='planning run directory in awaiting_cc state')
     resume_plan.add_argument('--cc-root', help='optional extra CC Library directory containing dynamically built CCs')
+    footage_cmd = sub.add_parser('footage', help='inspect or export Stage 1 + Stage 2 Decision Footage for RSI & Lab')
+    footage_cmd.add_argument('target', help='planning or intent run directory (or run ID)')
+    footage_cmd.add_argument('--intent-root', help='override Stage 1 intent root when stitching upstream lineage')
+    footage_cmd.add_argument('--no-upstream', action='store_true', help='do not stitch linked upstream Stage 1 footage')
+    footage_fmt = footage_cmd.add_mutually_exclusive_group()
+    footage_fmt.add_argument('--json', action='store_true', help='print structured factory.footage-bundle/1 JSON')
+    footage_fmt.add_argument('--jsonl', action='store_true', help='print newline-delimited factory.footage/1 JSONL')
     verify_plan = sub.add_parser('verify-plan', help='prove a contract\'s task graph with TLC against the factory execution model')
     verify_plan.add_argument('contract', help='contract id (jiuwenswarm/factory/contracts) or contract JSON path with node contracts')
     verify_plan.add_argument('--requirements', help='also run the static planner checks against an intent.contract/2 YAML file')
@@ -379,6 +386,19 @@ def main(argv=None):
         from .telemetry import show
         show(args.home, args.task_id, args.since, args.json)
         return
+    if args.command == 'footage':
+        from .ai_planner import main_footage
+        try:
+            raise SystemExit(main_footage(
+                args.target,
+                intent_root=args.intent_root,
+                include_upstream=not args.no_upstream,
+                as_json=args.json,
+                as_jsonl=args.jsonl,
+            ))
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(2) from None
     if args.command == 'monitor':
         from .monitor import serve
         serve(args.home, args.bind, args.port)

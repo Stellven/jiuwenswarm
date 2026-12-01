@@ -12,11 +12,11 @@ from pathlib import Path
 import time
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 import yaml
 
-from jiuwenswarm.factory import intent_compiler, requirements as req
+from jiuwenswarm.factory import footage, intent_compiler, requirements as req
 from jiuwenswarm.factory.redact import sanitize
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
 
@@ -124,8 +124,13 @@ class FactoryIntentService:
             'contract_summary': contract_summary,
             'planner_problems': planner_problems,
             'planner_compatible': bool(contract_yaml) and len(planner_problems) == 0,
+            'footage_available': (directory / 'footage.jsonl').is_file(),
             'record': _read_json(directory / 'intent-record.json'),
         })
+
+    def footage(self, intent_id: str) -> dict[str, Any]:
+        directory = self._directory(intent_id)
+        return footage.load_run_footage(directory, include_upstream=False)
 
     def contract_yaml(self, intent_id: str) -> str:
         directory = self._directory(intent_id)
@@ -235,6 +240,17 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
             media_type='application/x-yaml; charset=utf-8',
             headers={'Content-Disposition': 'attachment; filename="contract.yaml"'},
         )
+
+    @app.get(PREFIX + '/runs/{intent_id}/footage')
+    async def intent_footage(intent_id: str, format: str = Query('json')):
+        bundle = await call(service.footage, intent_id)
+        if format == 'jsonl':
+            return Response(
+                content=footage.render_footage_jsonl(bundle),
+                media_type='application/x-ndjson; charset=utf-8',
+                headers={'Content-Disposition': f'attachment; filename="{intent_id}-footage.jsonl"'},
+            )
+        return bundle
 
     @app.post(PREFIX + '/runs', status_code=202)
     async def start(request: Request):

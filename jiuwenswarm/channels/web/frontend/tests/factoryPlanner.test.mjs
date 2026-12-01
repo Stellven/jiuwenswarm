@@ -144,3 +144,31 @@ test('Frontend i18n and Software Factory UI enforce 100% English rendering with 
   assert.doesNotMatch(JSON.stringify(en.factoryPlanner), /[\u4e00-\u9fff]/);
 });
 
+test('Unified Studio and embedded PlannerPage preserve studio routes and guard absent top-level graph.tla', () => {
+  const sfPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'SoftwareFactoryPage.tsx'), 'utf8');
+  const plannerPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'PlannerPage.tsx'), 'utf8');
+
+  // SoftwareFactoryPage never routes live planner runs via plannerHref(..., 'live')
+  assert.doesNotMatch(sfPage, /plannerHref\([^)]*,\s*'live'\)/);
+  assert.match(sfPage, /window\.location\.hash\s*=\s*factoryHref\('planner',\s*id\)/);
+  assert.match(sfPage, /href=\{factoryHref\('planner',\s*detail\.source_plan_id\)\}/);
+
+  // Embedded PlannerPage routes via planRunHref(id, embedded) -> factoryHref('planner', id)
+  assert.match(plannerPage, /function planRunHref\(id:\s*string,\s*embedded\?:\s*boolean\)/);
+  assert.doesNotMatch(plannerPage, /window\.location\.hash\s*=\s*plannerHref\(id,\s*'live'\)/);
+  assert.doesNotMatch(plannerPage, /href=\{plannerHref\(run\.id,\s*'live'\)\}/);
+
+  // Guard GraphTlaInspector against missing top-level graph.tla while exposing per-round Graph.tla & Decision Footage
+  assert.match(plannerPage, /detail\.outputs\['graph\.tla'\]\s*&&\s*detail\.graph_tla_info\?\.present/);
+  assert.match(plannerPage, /show\('tla'\)/);
+  assert.match(plannerPage, /factory-planner-download-footage/);
+
+  // Slash-prefixed studio hashes also resolve cleanly
+  assert.deepEqual(readFactoryEntry('#/software-factory/planner/plan-20261130-xyz'), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    planId: 'plan-20261130-xyz',
+  });
+});
+
+

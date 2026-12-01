@@ -287,3 +287,89 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
     assert {'contract.json', 'plan.json', 'graph.json', 'verification.json', 'task.json'} <= set(body['outputs'])
     assert body['graph']['nodes'] and body['node_contracts']['nodes']
     assert client.get(f'/api/factory/planner/runs/{run_dir.name}/graph.tla').status_code == 404
+
+
+def test_compose_contract_em_dash_and_unicode_render_pure_ascii_for_tla174(tmp_path):
+    """Regression for TLA+ 1.7.4 ASCII SANY lexer: em dashes (U+2014), CJK, emoji, and literal \\uXXXX escapes."""
+    from jiuwenswarm.ccv2 import ccv2
+    from jiuwenswarm.factory import plan_catalog
+
+    compose = req.load(SHIPPED / '6-compose-ttft-features.contract.yaml')
+    o2 = next(o for o in req.obligations_list(compose) if o['id'] == 'O2')
+    assert '—' in o2['statement']
+
+    # Register temporary residency_preloader CC so 6-compose-ttft-features compiles end-to-end
+    cc_root = tmp_path / 'cc_compose'
+    bundle = cc_root / 'residency_preloader'
+    (bundle / 'components' / 'residency_preloader').mkdir(parents=True)
+    (bundle / 'GUIDE.md').write_text('# Preloader\n\nOffline-ranked residency-policy preloading.\n', encoding='utf-8')
+    (bundle / 'METHOD.md').write_text('# Method\n\nPre-generation preloading of N-ranking experts.\n', encoding='utf-8')
+    (bundle / 'ONTOLOGY.yaml').write_text("id: satay.pre\nversion: '0.1'\nslices:\n  s:\n    purpose: preloading\n", encoding='utf-8')
+    (bundle / 'components' / 'residency_preloader' / 'component.yaml').write_text(
+        'kind: builder_spec\nbase:\n  repo: https://github.com/ggml-org/llama.cpp\n'
+        '  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613\n'
+        'change:\n  kind: observability\n  touches: [src/llama-context.cpp]\n'
+        'supported:\n  host:\n    name: dgx-spark-gb10\n    arch: aarch64\n    cuda_arch: sm_121\n'
+        'acceptance:\n  type: performance\nmodifies_region: [M.readiness]\n'
+        'correctness_obligations:\n  - Default-off parity; offline N-ranking preloading.\n',
+        encoding='utf-8',
+    )
+    manifest = bundle / 'cc.yaml'
+    manifest.write_text(
+        "cc: '2'\nid: engine.residency_preloader\nversion: 1.0.0\n"
+        'materials:\n  guide:\n    path: GUIDE.md\n  method:\n    path: METHOD.md\n'
+        '  ontology:\n    path: ONTOLOGY.yaml\n  spec:\n    path: components/residency_preloader/component.yaml\n'
+        "bindings:\n  default:\n    kind: native\n    command: ['{python}', '-c', 'print(1)']\n"
+        'capabilities:\n  verify:\n    does: Verify offline-ranked residency-policy preloader diff.\n'
+        '    takes:\n      checkout: text\n    gives:\n      done: json\n    needs: [python]\n    changes: [workspace.read, process.exec]\n',
+        encoding='utf-8',
+    )
+    ccv2.load(manifest)
+
+    try:
+        catalog = plan_catalog.reload(cc_root)
+        sel = plan_select.context(compose, catalog)
+        ir = {
+            'format': 'factory.plan-ir/1',
+            'preflight': [
+                {'part': 'expert-fetch', 'add': True, 'why': 'predictor portability — sm_87 vs sm_121'},
+                {'part': 'telemetry', 'add': True, 'why': 'recorder portability — sm_87 vs sm_121'},
+            ],
+            'merge': {'option': 'M1', 'why': 'combine three features'},
+            'steps': [
+                {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect checkout.', 'depends_on': []},
+                {'id': 'preflight_fetch', 'kind': 'investigate', 'parts': ['expert-fetch'], 'objective': 'Preflight predictor.', 'depends_on': ['inspect_engine']},
+                {'id': 'preflight_telemetry', 'kind': 'investigate', 'parts': ['telemetry'], 'objective': 'Preflight recorder.', 'depends_on': ['inspect_engine']},
+                {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate preloader.', 'depends_on': ['inspect_engine']},
+                {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate warming.', 'depends_on': ['preflight_fetch']},
+                {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_telemetry']},
+                {'id': 'combine', 'kind': 'merge', 'objective': 'Combine changes.', 'depends_on': ['integrate_residency', 'integrate_fetch', 'integrate_telemetry']},
+                {'id': 'build_candidate', 'kind': 'build', 'objective': 'Package candidate.', 'depends_on': ['combine']},
+                {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.', 'depends_on': ['build_candidate']},
+            ],
+        }
+        tla_text, doc, plan, _ = plan_compile.compile_to_tla(ir, sel, compose, catalog=catalog)
+    finally:
+        plan_catalog.reload(None)
+
+    # Inject tricky Unicode + literal backslash-u collision patterns on top of 6-compose em dashes
+    tricky_unicode = 'Unicode check: em-dash — arrow → CJK 中文 emoji 🚀 literal \\u2014 double \\\\u2014 and \\— end.'
+    doc['nodes'][0]['objective'] = tricky_unicode
+    doc['nodes'][0]['outputs'][0]['criteria'].append(tricky_unicode)
+
+    rendered = tla_graph.render_graph_tla(doc, compose, plan)
+    assert rendered.isascii(), 'Graph.tla must be 100% pure ASCII for TLA+ 1.7.4 SANY'
+    assert '\\\\u2014' in rendered
+    assert '—' not in rendered and '中文' not in rendered and '🚀' not in rendered
+
+    # Verify TLC checks the pure-ASCII Graph.tla cleanly
+    ver = tla_check.check_graph_tla(rendered, tmp_path / 'tlc_ascii_compose')
+    assert ver['passed'] is True, ver
+
+    # Verify 100% lossless round-trip back to UTF-8 strings
+    parsed = parse_taskgraph_tla(rendered)
+    assert parsed['node_contracts'] == doc
+    assert parsed['nodes'][0]['objective'] == tricky_unicode
+    assert tricky_unicode in parsed['nodes'][0]['outputs'][0]['criteria']
+    combine_node = next(n for n in parsed['nodes'] if n['node_id'] == 'combine')
+    assert any('—' in c for c in combine_node['outputs'][0]['criteria'])

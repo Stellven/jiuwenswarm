@@ -27,7 +27,7 @@ import uuid
 
 import yaml
 
-from . import ai_planner, requirements as req
+from . import ai_planner, footage, requirements as req
 
 ROUNDS = 3
 INTENT_ID = re.compile(r'^intent-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$')
@@ -355,10 +355,22 @@ def materialize_preset(
     onto = ontology_root(ontology_dir)
     run = IntentRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
+    intent_id = run.directory.name
     example_dir = onto / 'compiler' / 'examples' / preset_id
 
     if example_dir.is_dir() and (example_dir / 'decision.yaml').is_file():
         run.update(state='running', phase='verify', request_id=preset_id, preset_id=preset_id, started=time.time())
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.request',
+            intent_run_id=intent_id,
+            task_id=preset_id,
+            mode='preset',
+            preset_id=preset_id,
+            source='ontology_example',
+            ontology_dir=str(onto),
+        )
         for fname in ('request.json', 'ground.yaml', 'decision.yaml', 'meta.json'):
             src = example_dir / fname
             if src.is_file():
@@ -373,15 +385,44 @@ def materialize_preset(
         con_p = run.directory / 'contract.yaml'
         if proc.returncode != 0 or not con_p.is_file():
             err = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()[:600]
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.failed',
+                intent_run_id=intent_id,
+                task_id=preset_id,
+                phase='verify',
+                error=f'Preset verify failed: {err}',
+            )
             return run.update(state='failed', phase=None, error=f'Preset verify failed: {err}', finished=time.time())
 
         doc = req.load(con_p)
         probs = req.problems(doc)
+        cid = req.input_id(doc)
+        outputs = {
+            name: _sha((run.directory / name).read_bytes())
+            for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
+            if (run.directory / name).is_file()
+        }
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.completed' if not probs else 'intent.failed',
+            intent_run_id=intent_id,
+            task_id=cid,
+            outcome='accepted' if not probs else 'failed',
+            preset_id=preset_id,
+            contract_id=cid,
+            obligations_count=len(req.obligations_list(doc)),
+            planner_compatible=len(probs) == 0,
+            problems=probs,
+            outputs=outputs,
+        )
         return run.update(
             state='succeeded' if not probs else 'failed',
             phase=None,
             round=1,
-            contract_id=req.input_id(doc),
+            contract_id=cid,
             obligations_count=len(req.obligations_list(doc)),
             findings=0,
             planner_compatible=len(probs) == 0,
@@ -392,6 +433,18 @@ def materialize_preset(
     shipped_map = req.shipped_with_raw()
     if preset_id in shipped_map:
         doc, raw_yaml, _ = shipped_map[preset_id]
+        cid = req.input_id(doc)
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.request',
+            intent_run_id=intent_id,
+            task_id=cid,
+            mode='preset',
+            preset_id=preset_id,
+            source='shipped_contract',
+            ontology_dir=str(onto),
+        )
         con_p = run.directory / 'contract.yaml'
         _write(con_p, raw_yaml if raw_yaml.endswith('\n') else raw_yaml + '\n')
         # Render ontology-free sheet.txt using sheet_core.py!
@@ -430,13 +483,32 @@ def materialize_preset(
             _write(sht_p, fallback_sheet)
         _write(run.directory / 'check.txt', f'Verified shipped contract.yaml ({preset_id}): 0 findings\n')
         probs = req.problems(doc)
+        outputs = {
+            name: _sha((run.directory / name).read_bytes())
+            for name in ('contract.yaml', 'check.txt', 'sheet.txt')
+            if (run.directory / name).is_file()
+        }
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.completed' if not probs else 'intent.failed',
+            intent_run_id=intent_id,
+            task_id=cid,
+            outcome='accepted' if not probs else 'failed',
+            preset_id=preset_id,
+            contract_id=cid,
+            obligations_count=len(req.obligations_list(doc)),
+            planner_compatible=len(probs) == 0,
+            problems=probs,
+            outputs=outputs,
+        )
         return run.update(
             state='succeeded' if not probs else 'failed',
             phase=None,
             round=0,
             preset_id=preset_id,
             request_id=preset_id,
-            contract_id=req.input_id(doc),
+            contract_id=cid,
             obligations_count=len(req.obligations_list(doc)),
             findings=0,
             planner_compatible=len(probs) == 0,
@@ -464,14 +536,34 @@ async def compile_intent(
     invoke = invoke or ai_planner.codex_invoke
     run = IntentRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
+    intent_id = run.directory.name
     run.update(state='running', phase='grounding', rounds=rounds, started=time.time())
+    footage.append_event(
+        run.directory,
+        'intent',
+        'intent.request',
+        intent_run_id=intent_id,
+        task_id=slug,
+        mode='compile',
+        raw_request=text_or_input,
+        slug=slug,
+        target=target,
+        repo=repo,
+        revision=revision,
+        ontology_dir=str(onto),
+        max_rounds=rounds,
+    )
 
     doc_check = await asyncio.to_thread(doctor, ontology_dir=onto, target=target)
     if not doc_check['ready']:
+        err_msg = 'Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or '')
+        footage.append_event(
+            run.directory, 'intent', 'intent.failed', intent_run_id=intent_id, task_id=slug, phase='doctor', error=err_msg,
+        )
         return run.update(
             state='failed',
             phase=None,
-            error='Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or ''),
+            error=err_msg,
             finished=time.time(),
         )
 
@@ -483,6 +575,16 @@ async def compile_intent(
     elif isinstance(text_or_input, str) and text_or_input.strip():
         ground_args.extend(['--text', text_or_input.strip()])
     else:
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.failed',
+            intent_run_id=intent_id,
+            task_id=slug,
+            phase='input_validation',
+            outcome='rejected',
+            error='Intent request text must be non-empty',
+        )
         return run.update(state='rejected', phase=None, error='Intent request text must be non-empty', finished=time.time())
 
     if slug:
@@ -497,16 +599,49 @@ async def compile_intent(
     meta_path = run.directory / 'meta.json'
     if ground_proc.returncode != 0 or not ground_path.is_file():
         err = ((ground_proc.stderr or '') + '\n' + (ground_proc.stdout or '')).strip()[:500]
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.failed',
+            intent_run_id=intent_id,
+            task_id=slug,
+            phase='grounding',
+            error=f'Grounding failed: {err}',
+        )
         return run.update(state='failed', phase=None, error=f'Grounding failed: {err}', finished=time.time())
 
     meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
     request_id = str(meta.get('request_id') or slug or 'intent-request')
     ground_text = ground_path.read_text(encoding='utf-8')
     ground_doc = yaml.safe_load(ground_text) or {}
+    ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
+    footage.append_event(
+        run.directory,
+        'intent',
+        'intent.grounded',
+        intent_run_id=intent_id,
+        task_id=request_id,
+        request_id=request_id,
+        ground_sha256=_sha(ground_text),
+        undecided=ground_open.get('undecided') or ground_doc.get('undecided') or [],
+        needs=ground_open.get('needs') or ground_doc.get('needs') or [],
+        target_defects=ground_open.get('target_defects') or ground_doc.get('target_defects') or [],
+        node_types_menu=ground_doc.get('node_types_menu') or [],
+    )
 
     candidate_types = select_candidate_types(ground_doc)
     inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
     _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+    footage.append_event(
+        run.directory,
+        'intent',
+        'intent.types_inspected',
+        intent_run_id=intent_id,
+        task_id=request_id,
+        reason='initial_selection',
+        inspected_types=list(candidate_types),
+        inspected_yaml_sha256=_sha(inspected_yaml),
+    )
 
     record: dict[str, Any] = {
         'format': 'factory.intent-record/1',
@@ -534,6 +669,28 @@ async def compile_intent(
             _write(folder / 'result.json', {'round': number, 'phase': 'model', 'error': err})
             record['rounds'].append({'round': number, 'phase': 'model', 'error': err})
             _write(run.directory / 'intent-record.json', record)
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.round_evaluated',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                prompt_sha256=_sha(prompt),
+                layer='model',
+                passed=False,
+                error=err,
+            )
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.failed',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                outcome='failed',
+                error=err,
+            )
             return run.update(state='failed', phase=None, error=err, finished=time.time())
 
         reply_text = str(reply.get('text') or '')
@@ -543,10 +700,23 @@ async def compile_intent(
         # Support optional extra node-type lookup before consuming a verification round
         if extra_types:
             merged_types = list(dict.fromkeys([*candidate_types, *extra_types]))
+            newly_added = [t for t in merged_types if t not in candidate_types]
             candidate_types = merged_types
             inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
             _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
             record['inspected_types'] = list(candidate_types)
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.types_inspected',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                reason='model_lookup',
+                newly_added=newly_added,
+                inspected_types=list(candidate_types),
+                inspected_yaml_sha256=_sha(inspected_yaml),
+            )
             prompt2 = build_prompt(ground_text, inspected_yaml, onto=onto, feedback=feedback)
             _write(folder / 'prompt_after_type_lookup.txt', prompt2)
             reply2 = await invoke(prompt2, SYSTEM)
@@ -559,6 +729,20 @@ async def compile_intent(
             _write(folder / 'result.json', {'round': number, 'layer': 'parse', 'passed': False, 'errors': msg})
             record['rounds'].append({'round': number, 'layer': 'parse', 'passed': False, 'errors': msg})
             _write(run.directory / 'intent-record.json', record)
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.round_evaluated',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                prompt_sha256=_sha(prompt),
+                reply_sha256=_sha(reply_text),
+                layer='parse',
+                passed=False,
+                raw_reply=reply_text[:8000],
+                findings=msg,
+            )
             feedback = {'errors': msg, 'previous_yaml': reply_text}
             run.update(last_error=msg)
             continue
@@ -589,6 +773,18 @@ async def compile_intent(
             inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
             _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
             record['inspected_types'] = list(candidate_types)
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.types_inspected',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                reason='auto_scope_parts',
+                newly_added=unseen,
+                inspected_types=list(candidate_types),
+                inspected_yaml_sha256=_sha(inspected_yaml),
+            )
 
         ver_proc = await asyncio.to_thread(
             _run_cli,
@@ -621,6 +817,22 @@ async def compile_intent(
                 'returncode': ver_proc.returncode,
             })
             _write(run.directory / 'intent-record.json', record)
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.round_evaluated',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                prompt_sha256=_sha(prompt),
+                reply_sha256=_sha(reply_text),
+                layer='verify_16_checks',
+                passed=False,
+                decision_yaml=dec_yaml,
+                decision_doc=dec_doc,
+                returncode=ver_proc.returncode,
+                findings=combined_out[:8000],
+            )
             feedback = {'errors': combined_out, 'previous_yaml': dec_yaml}
             run.update(last_error=combined_out[:500])
             continue
@@ -638,15 +850,32 @@ async def compile_intent(
             })
             record['rounds'].append({'round': number, 'layer': 'planner_seam', 'passed': False, 'problems': planner_probs})
             _write(run.directory / 'intent-record.json', record)
+            footage.append_event(
+                run.directory,
+                'intent',
+                'intent.round_evaluated',
+                intent_run_id=intent_id,
+                task_id=request_id,
+                round_num=number,
+                prompt_sha256=_sha(prompt),
+                reply_sha256=_sha(reply_text),
+                layer='planner_seam',
+                passed=False,
+                decision_yaml=dec_yaml,
+                decision_doc=dec_doc,
+                problems=planner_probs,
+                findings=err_msg,
+            )
             feedback = {'errors': err_msg, 'previous_yaml': dec_yaml}
             run.update(last_error=err_msg[:500])
             continue
 
+        contract_sha256 = _sha(con_p.read_bytes())
         _write(folder / 'result.json', {
             'round': number,
             'layer': 'passed',
             'passed': True,
-            'contract_sha256': _sha(con_p.read_bytes()),
+            'contract_sha256': contract_sha256,
             'sheet_lines': len(sht_p.read_text(encoding='utf-8').splitlines()) if sht_p.is_file() else 0,
         })
         record['rounds'].append({'round': number, 'layer': 'passed', 'passed': True})
@@ -657,10 +886,41 @@ async def compile_intent(
             if (run.directory / name).is_file()
         }
         _write(run.directory / 'intent-record.json', record)
+        cid = req.input_id(contract_doc)
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.round_evaluated',
+            intent_run_id=intent_id,
+            task_id=cid,
+            round_num=number,
+            prompt_sha256=_sha(prompt),
+            reply_sha256=_sha(reply_text),
+            layer='passed',
+            passed=True,
+            decision_yaml=dec_yaml,
+            decision_doc=dec_doc,
+            findings=chk_text,
+            contract_sha256=contract_sha256,
+        )
+        footage.append_event(
+            run.directory,
+            'intent',
+            'intent.completed',
+            intent_run_id=intent_id,
+            task_id=cid,
+            round_num=number,
+            outcome='accepted',
+            contract_id=cid,
+            obligations_count=len(req.obligations_list(contract_doc)),
+            planner_compatible=True,
+            contract_sha256=contract_sha256,
+            outputs=record['outputs'],
+        )
         return run.update(
             state='succeeded',
             phase=None,
-            contract_id=req.input_id(contract_doc),
+            contract_id=cid,
             obligations_count=len(req.obligations_list(contract_doc)),
             findings=0,
             planner_compatible=True,
@@ -671,10 +931,21 @@ async def compile_intent(
 
     record['outcome'] = 'failed'
     _write(run.directory / 'intent-record.json', record)
+    fail_err = f'Intent compilation did not pass all 16 checks in {rounds} rounds'
+    footage.append_event(
+        run.directory,
+        'intent',
+        'intent.failed',
+        intent_run_id=intent_id,
+        task_id=request_id,
+        round_num=rounds,
+        outcome='failed',
+        error=fail_err,
+    )
     return run.update(
         state='failed',
         phase=None,
-        error=f'Intent compilation did not pass all 16 checks in {rounds} rounds',
+        error=fail_err,
         finished=time.time(),
     )
 

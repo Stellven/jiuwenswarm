@@ -43,7 +43,7 @@ export function plannerHref(plan?: string, tab?: PlannerTab): string {
 export function readFactoryEntry(hash: string): FactoryEntry | undefined {
   if (!hash || !hash.startsWith('#')) return undefined;
 
-  const studioMatch = /^#factory(?:\/(intent|planner|scheduler)(?:\/([^/?#]+))?)?(?:\?([^#]*))?$/.exec(hash);
+  const studioMatch = /^#\/?(?:software-)?factory(?:\/(intent|planner|scheduler)(?:\/([^/?#]+))?)?(?:\?([^#]*))?$/.exec(hash);
   if (studioMatch) {
     try {
       const stage: FactoryStage = (studioMatch[1] as FactoryStage | undefined) ?? 'intent';
@@ -71,7 +71,7 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
     }
   }
 
-  const legacyPlannerMatch = /^#(?:planner|factory-planner)(?:\/([^/?#]+))?(?:\?([^#]*))?$/.exec(hash);
+  const legacyPlannerMatch = /^#\/?(?:planner|factory-planner)(?:\/([^/?#]+))?(?:\?([^#]*))?$/.exec(hash);
   if (legacyPlannerMatch) {
     try {
       const id = legacyPlannerMatch[1] ? decodeURIComponent(legacyPlannerMatch[1]) : undefined;
