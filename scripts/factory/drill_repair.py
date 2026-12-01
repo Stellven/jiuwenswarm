@@ -26,10 +26,13 @@ import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
-if str(REPO) not in sys.path:
+if (REPO / 'jiuwenswarm').is_dir() and str(REPO) not in sys.path:  # a checkout; else the installed package (an image)
     sys.path.insert(0, str(REPO))
-CAPSULE = REPO / 'jiuwenswarm/factory/ccs/weight_pack_compiler'
-BASE = REPO / 'jiuwenswarm/factory/contracts/muse-2bit-demo-r8.json'  # Muse arms, metrics, requirement ids
+import jiuwenswarm  # noqa: E402
+
+PACKAGE = Path(jiuwenswarm.__file__).resolve().parent
+CAPSULE = PACKAGE / 'factory/ccs/weight_pack_compiler'
+BASE = PACKAGE / 'factory/contracts/muse-2bit-demo-r8.json'  # Muse arms, metrics, requirement ids
 CC = 'weights.build_weight_pack_compiler'
 TARGET = 'iq2_xxs,down=q2_k'
 
