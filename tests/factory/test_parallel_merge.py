@@ -217,3 +217,93 @@ def test_operator_notes_reach_the_node_they_target(home):
     assert asyncio.run(controller.run('p'))['outcome'] == 'report_inconclusive'
     assert got['b'].count('only for b') == 1 and 'only for b' not in got.get('a', [])
     assert sum(notes.count('for anyone') for notes in got.values()) == 1  # one turn delivers an untargeted note
+
+
+@pytest.mark.parametrize('exclusive, peak', [(None, 1), ({'a': ['checkout'], 'b': ['checkout']}, 1),
+                                             ({'a': [], 'b': ['checkout']}, 2)])
+def test_nodes_that_write_one_shared_checkout_never_run_at_once(home, exclusive, peak):
+    """Without per-node worktrees the nodes share one checkout: a node holding it (the proof's exclusive map, or
+    every node when there is no map) waits for the other; a read-only node runs alongside."""
+    from test_parallel_dag import finishing_facade, max_concurrent
+    controller = Controller(home)
+    base = _repo(home / 'agent-workspace' / 'src')
+    make(controller, [('a', []), ('b', [])], dict(max_nodes=2, **({'exclusive': exclusive} if exclusive else {})),
+         source={'subpath': 'src', 'pre_integration_commit': base})
+    controller.facade = finishing_facade(controller, delay=0.1)
+    assert asyncio.run(controller.run('p'))['outcome'] == 'report_inconclusive'
+    assert max_concurrent(events(controller)) == peak
+
+
+def test_a_node_holds_the_checkout_from_its_start_until_it_is_done(home):
+    """A node that takes several turns keeps the shared checkout between them: another writer waits until it is done,
+    not just until its first turn ends."""
+    from test_parallel_dag import bound, publish
+    controller = Controller(home)
+    base = _repo(home / 'agent-workspace' / 'src')
+    make(controller, [('a', []), ('b', [])], dict(max_nodes=2), source={'subpath': 'src', 'pre_integration_commit': base})
+    turns, log = {}, []
+
+    async def facade(request):
+        query = json.loads(request.params['query'])
+        node = query.get('node_id')
+        rev, graph_rev = query['decision_rev'], plan_get(controller.store, 'p')['rev']
+        if node:
+            turns[node] = turns.get(node, 0) + 1
+            log.append((node, turns[node]))
+            await asyncio.sleep(0.05)
+            state = 'running' if turns[node] == 1 else 'done'  # each node needs two turns
+            bound(node, lambda: publish(controller, node, rev, graph_rev, state=state))
+        else:
+            end_run(controller.store)
+        yield {'event': 'chat.final'}
+    controller.facade = facade
+    assert asyncio.run(controller.run('p'))['outcome'] == 'report_inconclusive'
+    first = log[0][0]
+    assert log[:2] == [(first, 1), (first, 2)], log  # the other node started only after the first was done
+
+
+def test_holds_takes_the_checkout_only_where_one_is_shared():
+    task = dict(source={'subpath': 'src'}, constraints={'parallel': {'exclusive': {'a': ['checkout', 'builder']}}})
+    a, b, build = dict(node_id='a'), dict(node_id='b', kind='inspect'), dict(node_id='c', kind='build')
+    shared, own = parallel.holds(task, worktrees=False), parallel.holds(task, worktrees=True)
+    assert shared(a) == {'checkout', 'builder'} and shared(b) == {'checkout'} and shared(build) == {'checkout', 'builder'}
+    assert own(a) == {'builder'} and own(b) == set() and own(build) == {'builder'}
+    assert parallel.holds(dict(task, source=None), worktrees=False)(b) == set()
+    with pytest.raises(ValueError, match='exclusive'):
+        parallel.holds(dict(constraints={'parallel': {'exclusive': {'a': 'checkout'}}}), worktrees=False)
+
+
+def test_max_nodes_never_exceeds_what_the_proof_covers():
+    with pytest.raises(ValueError, match='exceeds the proven max_parallel 2'):
+        parallel.settings(dict(constraints={'parallel': {'max_nodes': 3, 'max_parallel': 2}}))
+    assert parallel.settings(dict(constraints={'parallel': {'max_nodes': 2, 'max_parallel': 2}}))[0] == 2
+
+
+def test_a_join_that_resolved_a_conflict_is_integrated_without_replaying_it(home):
+    """The join's worker resolved b's conflicting diff on top of a's: below the join and in the task's integrated
+    result, b's diff is replaced by the join's, never replayed on top of it."""
+    from test_parallel_dag import _accept, _diff
+    controller = Controller(home)
+    checkout = home / 'agent-workspace' / 'src'
+    base = _repo(checkout)
+    make(controller, [('a', []), ('b', []), ('join', ['a', 'b']), ('after', ['join'])],
+         {'max_nodes': 2, 'worktrees': True}, source={'subpath': 'src', 'pre_integration_commit': base})
+    store = controller.store
+    a, b = _diff('one\n', 'one from a\n', 'one.txt'), _diff('one\n', 'one from b\n', 'one.txt')
+    _accept(store, 'a', a)
+    _accept(store, 'b', b)
+    # What node_worktree records for a join whose revised final resolves the conflict: a applied, b left unmerged.
+    b_sha = hashlib.sha256(b).hexdigest()
+    scheduler.host_record(store, 'p', parallel.MERGE_KIND, dict(
+        node_id='join', outcome='merged', base=base, stamp='s', commit=base, applied=[dict(node_id='a')],
+        unmerged=[dict(node_id='b', diff_sha256=b_sha, problem='does not apply')], resolving='obs-x'),
+        by='controller', module='test', limitations='test')
+    _accept(store, 'join', _diff('one from a\n', 'one from a and b\n', 'one.txt'))
+    plan, _ = parallel.merge_plan(store, 'p', 'after', base)
+    assert [p['node_id'] for p in plan] == ['a', 'join']
+    path, failure = parallel.node_worktree(store, 'p', 'after', checkout, base, home / 'node-worktrees')
+    assert failure is None and (path / 'one.txt').read_text() == 'one from a and b\n'
+    parallel.integrate(store, 'p', checkout, base, home / 'node-worktrees')
+    result = parallel.integration(store, 'p')  # only a result with a commit: the integration did not fail
+    assert result and [x['node_id'] for x in result['applied']] == ['a', 'join']
+    assert git(checkout, 'show', f'{result["commit"]}:one.txt') == 'one from a and b\n'
