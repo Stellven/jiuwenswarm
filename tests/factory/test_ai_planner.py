@@ -817,10 +817,21 @@ def test_http_awaiting_cc_and_resume_endpoint(tmp_path):
     assert 'cc_request.json' in detail1['outputs']
 
     _write_residency_preloader_cc(cc_root)
-    resp = api.post(f'/api/factory/planner/runs/{plan_id}/resume', json={'cc_root': str(cc_root)})
+    resumed = asyncio.run(ai_planner.resume(run_dir, invoke=fake_inv, cc_root=cc_root))
+    assert resumed['state'] == 'succeeded', resumed
+    round_tla = (run_dir / 'rounds' / '1' / 'tla' / 'Graph.tla').read_text(encoding='utf-8')
+    assert round_tla.isascii(), '6-compose-ttft-features Graph.tla must be 100% pure ASCII'
+    from jiuwenswarm.factory.tla_graph import parse_taskgraph_tla
+    round_parsed = parse_taskgraph_tla(round_tla)
+    assert any('—' in c for n in round_parsed['nodes'] for o in n['outputs'] for c in o.get('criteria', []))
+
+    # Re-park a second run to verify the HTTP POST /resume endpoint returns 202 and resolves CC
+    plan_id_http = 'plan-20261127T000002Z-def456'
+    run_dir_http = runs_root / plan_id_http
+    assert asyncio.run(ai_planner.synthesize(compose, run_dir_http, invoke=fake_inv))['state'] == 'awaiting_cc'
+    resp = api.post(f'/api/factory/planner/runs/{plan_id_http}/resume', json={'cc_root': str(cc_root)})
     assert resp.status_code == 202
-    detail2 = api.get(f'/api/factory/planner/runs/{plan_id}').json()
-    # TestClient may finish or schedule asyncio task cleanly; ensure resume endpoint & state work
+    detail2 = api.get(f'/api/factory/planner/runs/{plan_id_http}').json()
     if detail2['status']['state'] == 'succeeded':
         assert detail2['cc_resolution']['part_to_capsule']['residency-policy'] == 'engine.residency_preloader'
     plan_catalog.reload(None)

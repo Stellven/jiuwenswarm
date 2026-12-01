@@ -20,9 +20,56 @@ from typing import Any
 from .tla_check import execution_model
 
 
-def _tla_escape(text: str) -> str:
+_HEX = frozenset('0123456789abcdefABCDEF')
+
+
+def _encode_ascii_armor(text: str) -> str:
+    """Reversibly encode non-ASCII and non-TLA control characters into ASCII ``\\uXXXX`` / ``\\UXXXXXXXX``.
+
+    Any literal ``\\u`` or ``\\U`` already in ``text`` has its backslash encoded as ``\\u005c`` first so
+    ``_decode_ascii_armor`` is a strict collision-free bijection while emitting only valid TLA+ 1.7.4
+    ``\\\\`` escapes inside ``Graph.tla`` strings.
+    """
+    s = str(text)
     out: list[str] = []
-    for ch in str(text):
+    n = len(s)
+    for i, ch in enumerate(s):
+        code = ord(ch)
+        if ch == '\\' and i + 1 < n and s[i + 1] in {'u', 'U'}:
+            out.append('\\u005c')
+        elif (code < 32 and ch not in '\n\t\r\f') or code >= 127:
+            if code <= 0xFFFF:
+                out.append(f'\\u{code:04x}')
+            else:
+                out.append(f'\\U{code:08x}')
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _decode_ascii_armor(text: str) -> str:
+    """Inverse of ``_encode_ascii_armor``."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '\\' and i + 5 < n and text[i + 1] == 'u' and all(c in _HEX for c in text[i + 2:i + 6]):
+            out.append(chr(int(text[i + 2:i + 6], 16)))
+            i += 6
+        elif ch == '\\' and i + 9 < n and text[i + 1] == 'U' and all(c in _HEX for c in text[i + 2:i + 10]):
+            out.append(chr(int(text[i + 2:i + 10], 16)))
+            i += 10
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def _tla_escape(text: str) -> str:
+    armored = _encode_ascii_armor(text)
+    out: list[str] = []
+    for ch in armored:
         if ch == '\\':
             out.append('\\\\')
         elif ch == '"':
@@ -35,8 +82,6 @@ def _tla_escape(text: str) -> str:
             out.append('\\r')
         elif ch == '\f':
             out.append('\\f')
-        elif ord(ch) < 32:
-            out.append(' ')
         else:
             out.append(ch)
     return ''.join(out)
@@ -321,6 +366,8 @@ def render_graph_tla(
         ('__NODE_SPEC__', '(\n' + '\n @@\n'.join(nodespec_entries) + '\n)'),
     ):
         text = text.replace(marker, val, 1)
+    if not text.isascii():
+        raise ValueError('Rendered Graph.tla contains non-ASCII characters; TLA+ 1.7.4 requires pure ASCII')
     return text
 
 
@@ -401,7 +448,7 @@ def _decode_str(raw: str) -> str:
         else:
             out.append(ch)
             i += 1
-    return ''.join(out)
+    return _decode_ascii_armor(''.join(out))
 
 
 class _Parser:
