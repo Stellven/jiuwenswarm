@@ -389,9 +389,9 @@ def problems(document, contract=None, *, roots=None):
                 elif producer not in node.get('predecessors', []):
                     found.append(f'{key}/inputs/{item["name"]}: {producer} must be a predecessor')
         if not node['ccs'] and not (node.get('stage') == 'preliminary'
-                                  and any(slot['at'] == 'ccs' for slot in node.get('slots', []))
-                                  and (node.get('work') or {}).get('eligible_ccs')):
-            found.append(f'{key}/ccs: bind a capsule or declare an eligible capsule binding slot')
+                                  and any(slot['kind'] == 'ccs' and slot['at'] == 'ccs'
+                                          for slot in node.get('slots', []))):
+            found.append(f'{key}/ccs: bind a capsule or declare a preliminary capsule binding slot')
         found.extend(f'{key}: {problem}' for problem in cc_problems(node, roots))
         if known_requirements:
             for requirement in set(node.get('requirement_ids', [])) - known_requirements:
