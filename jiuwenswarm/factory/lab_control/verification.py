@@ -92,12 +92,18 @@ def _aggregate(rows: list[dict]) -> dict[str, float]:
 
 
 def _complete_coverage(report: dict, package: dict) -> list[str]:
-    """Upstream checks named tests; require every requested arm/cell as well."""
+    """Check metric coverage and the sealed raw-repeat minimum for every arm and request."""
     found = []
+    samples = defaultdict(lambda: defaultdict(int))
+    for row in report['results']:
+        samples[(row['test_id'], row['arm'], row['metric'])][row.get('request')] += len(row.get('samples', []))
+    raw_complete = report['outcome'] == 'completed' and package['lab_task'].get('deliverables', {}).get('raw_samples')
+    protocol_repeats = package['contract']['document']['measurement']['protocol']['repeats']
     skipped = {row['test_id'] for row in report['not_run']}
     for test in package['lab_task']['tests']:
         if test['id'] in skipped:
             continue
+        repeats = max(protocol_repeats, test.get('repeats', 1), test.get('compare', {}).get('rounds', 1))
         for arm in test['arms']:
             if 'check' in test and not any(
                     row['test_id'] == test['id'] and row['check'] == test['check']
@@ -105,10 +111,13 @@ def _complete_coverage(report: dict, package: dict) -> list[str]:
                     for row in report['checks']):
                 found.append(f'checks/{test["id"]}/{arm}: missing arm verdict')
             for metric in test.get('measure', []):
-                for request in test.get('requests') or [None]:
-                    if not any(row['test_id'] == test['id'] and row['arm'] == arm and row['metric'] == metric
-                               and (request is None or row.get('request') == request) for row in report['results']):
-                        found.append(f'results/{test["id"]}/{arm}/{metric}/{request}: missing cell')
+                counts = samples[(test['id'], arm, metric)]
+                for request in test.get('requests') or counts.keys() or [None]:
+                    cell = f'results/{test["id"]}/{arm}/{metric}/{request}'
+                    if request not in counts:
+                        found.append(f'{cell}: missing cell')
+                    elif raw_complete and counts[request] < repeats:
+                        found.append(f'{cell}: found {counts[request]} raw samples for {repeats} required repeats')
     return found
 
 
@@ -267,10 +276,23 @@ class ReportVerifier:
             raise ValueError('expected_image_digest must be an immutable SHA-256 image digest')
         request = request.to_dict() if hasattr(request, 'to_dict') else request
         lineage = self.history.get_version(version_id)
-        ingested = manager.report(task_id, request_id)
+        package = manager.mailbox.package(request_id)
+        spark = package['lab_task'].get('extensions', {}).get('spark.agent-v1')
+        if spark is not None:
+            from jiuwenswarm.lab_agent.factory_bridge import native_request_from_package
+            from jiuwenswarm.lab_agent.muk_receiver import collect_spark_report, verified_spark_receipt
+            ingested, message = collect_spark_report(manager, task_id, request_id, spark['budgets']['evidence_bytes'])
+            if ingested.get('valid'):
+                native = native_request_from_package(package, request_id, request['idem_key'])
+                try:
+                    verified_spark_receipt(manager, task_id, native, ingested, message)
+                except (ValueError, KeyError, TypeError) as exc:
+                    ingested = dict(ingested, valid=False, problems=[f'Spark evidence: {exc}'])
+        else:
+            ingested = manager.report(task_id, request_id)
         if ingested.get('report') is None:
             raise ValueError('REPORT_PENDING: no report is available')
-        package = manager.mailbox.package(request_id)  # report() authenticated this sealed package
+        # report() authenticated the sealed package while ingesting its attachments.
         raw_message = json.loads(manager.store.artifact_bytes(task_id, request_id + ':report.json'))
         report = raw_message['body']
         sealed_plan = package['lab_task'].get('extensions', {}).get('factory.lab-control', {})

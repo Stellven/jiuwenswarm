@@ -1,5 +1,136 @@
 # LAB-CONTROL-V04 work and evidence
 
+## Spark Agent connection
+
+On 2026-12-01 the working tree based on `lab-manager-v04@e811ed40b`
+exercised LAB-IF-003 with `LabControl`, the role-authenticated HTTP
+mailbox and the separate Spark Agent service process. The host supplied
+the registered native probe through the optional `spark_plan` argument.
+Only Docker calls were simulated. Two independent requests from one
+coordinator returned nine attachments apiece, matching native custody
+receipts and positive teardown answers. The first valid probe established
+a 23-byte observation with no comparison. The second received
+`screening_pass` using that observation as its historical baseline. Both
+leases returned to `ready`. Separate tests verified a failed smoke test,
+an inconclusive cancelled run and rejection of altered admission data.
+
+The five control suites plus the factory Manager, HTTP, release and
+protocol-schema suites passed all 248 tests. Agent test discovery
+passed 140 of 141 with the operator-only real Docker test skipped.
+The earlier pinned Muk compatibility runner also passed its 12 checks.
+These are local infrastructure results. Cross-host deployment, actual
+Docker execution and paired model acceptance remain open.
+[Reproduce the integration](../../deploy/lab_agent/factory.md#test-the-lab-manager-v04-branch-with-the-spark-agent).
+
+### Verification after the cleanup fixes
+
+The Agent now records a durable fence for a request cancelled or rejected
+before work starts. The Manager releases Spark after it verifies that reply.
+Uncertain cleanup keeps the target quarantined and preserves the original
+failure report. Recovery checks the recorded container IDs and names and
+requires operator confirmation for the held run before the Manager releases it.
+
+The `tests/factory/test_lab*.py` suite passed all 372 tests. Discovery under
+`tests/unit_tests/lab_agent` passed 148 tests and skipped the opt-in real
+Docker test. The six joined tests in that suite exercised the HTTP exchange
+with a separate supervisor process and simulated Docker. Two fresh probes
+each returned nine attachments. All 18 Manager-side files matched their
+reported digests, and both leases returned to `ready`.
+[Joined regression cases](../../tests/unit_tests/lab_agent/test_control_roundtrip.py).
+
+### Browser verification on port 5175
+
+`python -B -m deploy.lab_agent.serve_mailbox_demo --control --port 5175` starts
+the local two-request fixture from this checkout. On 2026-12-01 a Firefox
+click produced eight observed stages and nine verified attachments for each
+request. Both requests returned 23 output bytes. The second received
+`screening_pass` with a zero-byte difference, and the target returned to
+`ready` after each request. Refreshing during and after execution retained the same test ID.
+The browser API regression also checks that concurrent submissions receive
+HTTP 409 and that the public data excludes the fixture credentials. This
+verification used authenticated local HTTP and simulated Docker.
+[Browser regression](../../tests/unit_tests/lab_agent/test_control_browser.py).
+
+A separate local checkout based on `e811ed40b` with the working-tree source
+and fixtures passed 372 factory Lab tests, 149 Agent tests and all 12 pinned
+Muk compatibility checks. Agent discovery skipped the opt-in real-container
+test. Optional benchmark client dependencies and the pinned GSM8K test data
+came from the local verification environment.
+
+### HTTP, container and adapter qualification review
+
+On 2026-12-01 a fresh v0.4 browser test (`403d7ff53f124da2a2f94b9d177a9e7c`)
+completed both CPU probe requests after the delivery and recovery changes.
+The Manager verified nine attachments for each request and released both
+leases. Actual HTTP connected separate local processes. Docker was simulated.
+
+- Missing or damaged sealed evidence causes a visible terminal delivery failure.
+  Temporary SQLite contention during custody acknowledgement retries the same
+  attempt. The original native attempt stays recorded in both cases.
+- Cancellation stays effective after a Docker subprocess closes its output
+  streams. Model containers disable inherited image health checks. Cleanup
+  now persists a rediscovered owned container or network ID before removal,
+  allowing recovery if the removal reply is lost.
+- The ordinary model mailbox projects GSM8K and infer-check native fractions
+  into the factory's `ratio` statistic. The v0.4 verifier rejects a completed
+  raw-sample report that supplies fewer than the prescribed repeats.
+- The v0.4 real-Docker CPU qualification command checks the local immutable
+  image pin and uses the same physical lock as the deployed Agent. The shared
+  lock and leftover-container regressions prevented a second qualification
+  from initializing its journal. [Operator procedure](../../deploy/lab_agent/factory.md#qualify-the-same-v04-requests-with-real-docker).
+
+Factory Lab pytest discovery (`tests/factory/test_lab*.py`) passed 373 tests.
+Agent unittest discovery (`tests/unit_tests/lab_agent`) passed 157 of 158, with
+the opt-in real-container test skipped. The pinned Muk compatibility script
+passed all 15 tests. In a fresh CPython 3.12 ARM64 virtual environment, all 55
+locked client wheels passed hash checks, installed offline and passed `pip
+check`. Six GSM8K and native client tests passed there with controlled model
+responses and the pinned GSM8K split. Local verification logs are under
+`/tmp/lab-verification-iB7fqswt/` on the test host.
+
+The six upstream factory pipeline tests also passed on this host using
+the repository-pinned FastAPI, Starlette and httpx versions, Java, and
+TLC v1.7.4. Two ordinary sealed Muk mailbox exchanges used synthetic model
+responses, native scoring, and real receipt delivery. Infer-check returned
+`1.0/pass`, and deliberately incorrect GSM8K answers returned `0.0/fail`.
+Both Agent receipt hashes matched the Manager's. Their retained local
+evidence is `/tmp/lab-model-http-qualification-734twkJV/results.json`.
+
+The installed Docker client could not access the local daemon as this user.
+The template `spark-lab` account and `spark-agent.service` were absent. Live
+image contents, Docker cleanup on physical Spark, GPU/model execution and
+the private server-to-Spark route require operator qualification. In-flight
+v0.4 Manager leases and queue state are held in memory by the host coordinator.
+
+### Repeated transport, Docker and scoring verification
+
+Two fresh rounds through the ordinary authenticated Muk mailbox exercised
+GSM8K and infer-check with two distinct fixture model manifests and controlled
+model responses. All 16 attempts returned matching receipt hashes. Scoring
+kept a 50% accuracy result intact and applied the requested 50% or 100%
+threshold to produce different verdicts. A TTFT-only llama-benchy case now
+retains its measurement on one-token responses. The changed scorer digest
+requires a newly bound policy approval for future live requests.
+
+The model Docker backend checks the configured image reference, image ID and
+startup command before launch. A failed runtime preflight suppresses
+advertised adapters. Interrupted exports retain partial evidence and identify
+the promised file as missing. The host supervisor retains its journal,
+verified assets and report spool across disposable container attempts.
+
+The Spark collection path verifies downloaded files before passing them to
+Muk’s immutable Store. A damaged local download cache can be repaired from the
+mailbox. A temporary transfer failure can retry the original attempt while
+the Manager holds its lease. These checks cover both native Spark receipt
+collection and v0.4 collection. Control also compares the reported factory
+measurements with the native evidence before they can enter a screening
+baseline. Inconsistent measurements receive invalid, inconclusive feedback.
+Existing historical records stay immutable.
+A separate same-host HTTPS exercise also validated certificate trust, role
+authentication and two completed v0.4 probe exchanges. The production
+server-to-Spark route and real Docker/GPU execution still await qualification.
+The v0.4 Spark plan currently binds only the registered CPU screening probe.
+
 ## Final acceptance — 2026-12-01
 
 **Step 1 is COMPLETE and ACCEPTED under the user's explicit final acceptance

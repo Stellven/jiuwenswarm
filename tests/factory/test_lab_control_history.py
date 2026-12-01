@@ -338,6 +338,21 @@ def test_verifier_detects_missing_candidate_arm_upstream_does_not(loop):
     assert any('missing cell' in problem for problem in verifier.last_problems)
 
 
+def test_screening_requires_all_declared_repeats_for_each_measured_arm(loop):
+    run, history, verifier = loop
+    initial = run()
+    history.pin_baseline('reference', initial['version_id'])
+    def omit_one_candidate_repeat(report):
+        report['results'][1]['samples'].pop()
+
+    feedback = run(baseline='reference', mutate_report=omit_one_candidate_repeat,
+                   mutate_task=lambda task: task['tests'][1].update(repeats=2))
+    assert feedback['report_validity'] == 'invalid'
+    assert feedback['acceptance_verdict'] == 'inconclusive'
+    assert any('speed/C1/client_ttft_ms/p512' in problem and 'repeat' in problem
+               for problem in verifier.last_problems)
+
+
 @pytest.mark.parametrize('failure', ['corrupt_attachment', 'wrong_admission'])
 def test_verifier_delegates_real_digest_and_admission_rejection(loop, failure):
     run, history, verifier = loop

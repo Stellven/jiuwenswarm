@@ -42,9 +42,19 @@ All public facade methods return `ack`, `error_code`, and `detail`.
    it still needs teardown ACK. Editing returned JSON cannot mutate host state.
 5. Agent `lifecycle.consume_directives()` calls a host-provided idempotent executor
    for `teardown_container` / `gc_image`. `complete_cleanup()` verifies the
-   matching ACK before releasing or quarantining the target. Only `infra_failed`
-   quarantines. RSI `candidate_lifecycle()` handles keep/promote/discard; promote
+   matching ACK before releasing the target. A completed teardown with `infra_failed`
+   feedback leaves the target quarantined. RSI `candidate_lifecycle()` handles keep/promote/discard; promote
    requires verified acceptance `pass`.
+
+For the native Spark adapter, an attempt cancelled or rejected before execution
+can return a verified `not_started` teardown answer. If the Agent cannot establish
+cleanup, its run-bound `uncertain` reply makes `complete_cleanup(run_id)` return
+`state='quarantined'`. The target retains that run's lease and its candidate
+image remains protected. The host operator must inspect and reconcile the Spark
+and verify its readiness. The trusted host can then call
+`reconcile_cleanup(run_id, readiness_verified=True, reason=...)` with the inspection
+result. The Manager records a separate reconciliation artifact and releases that
+specific lease. The original failure report and feedback remain available.
 
 ## Policy and evidence
 
@@ -130,3 +140,12 @@ An executor is required for actual container/image deletion; this package never
 starts Docker cleanup implicitly. Offline tests do not constitute a Spark run
 or owner sign-off. No UI, SSH/SFTP layer, production DB decision or remote run
 is included.
+
+## Connected Spark Agent screening fixture
+
+The host can pass `spark_plan` to `LabControl.submit` to seal the native Spark
+execution plan alongside `factory.lab-control`. The registered CPU probe runs
+through the Spark supervisor and reports its observed output bytes over the
+HTTP mailbox. The first observation can be pinned in history for a second
+screening run. Both runs require independent grants, receipts and teardown
+answers. [Run the local integration](../../../deploy/lab_agent/factory.md#test-the-lab-manager-v04-branch-with-the-spark-agent).

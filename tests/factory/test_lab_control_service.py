@@ -5,8 +5,9 @@ import sys
 import pytest
 
 from jiuwenswarm.factory.lab_agent import CommandAdapter, serve
-from jiuwenswarm.factory.lab_control.interfaces import LabFeedback
+from jiuwenswarm.factory.lab_control.interfaces import ControlError, LabFeedback
 from jiuwenswarm.factory.lab_control.lifecycle import consume_directives
+from jiuwenswarm.factory.lab_control.service import _teardown_disposition
 
 from test_lab_control_e2e import code_ready, control_system, dispatch, execute, cleanup, git  # noqa: F401
 from test_lab_control_history import lineage
@@ -143,6 +144,73 @@ def test_unbound_cleanup_ack_never_releases_physical_lease(control_system):
     assert rejected['error_code'] == 'CLEANUP_NOT_ACKNOWLEDGED'
     assert system['registry'].snapshot('spark-team-a')['state'] == 'cleaning'
     assert system['registry'].snapshot('spark-team-b')['state'] == 'ready'
+
+
+@pytest.fixture
+def terminal_spark_teardown():
+    run = dict(request_id='request', package_id='package', terminal_without_report=True,
+               cleanup_directive=dict(idem_key='directive'),
+               feedback=dict(report_validity='invalid', machine_readiness='degraded'),
+               lab_task=dict(extensions={'spark.agent-v1': dict(attempt_id='attempt')}))
+    result = dict(ack=True, cleanup_status='not_started', removed_container_ids=[],
+                  request_id='request', package_id='package', attempt_id='attempt')
+    return run, dict(ack=True, idem_key='directive', action='teardown_container', result=result)
+
+
+def test_spark_plan_without_attempt_cannot_reserve_a_target(control_system):
+    system = control_system
+    code, _, _ = code_ready(system)
+    request = loop_request(proposal_id='missing-attempt', idem_key='missing-attempt', baseline_ref=None,
+                           requested_tests=['speed'], requested_telemetry=[])
+    result = system['control'].submit(code['code_id'], request, lineage=lineage(),
+        arm_subjects=dict(A='base', B='candidate'), subjects={'base': code['source']['subject']},
+        spark_plan={'target': 'spark-team-a'})
+    assert result['error_code'] == 'INVALID_REQUEST' and 'spark_plan/attempt_id' in result['detail']
+    assert system['registry'].pending() == []
+
+
+@pytest.mark.parametrize('changed', [
+    {'attempt_id': 'other'}, {'request_id': 'other'}, {'package_id': 'other'}, {'cleanup_status': 'clean'},
+    {'removed_container_ids': ['existing']}, {'ack': 1},
+])
+def test_terminal_native_cleanup_requires_exact_no_start_proof(terminal_spark_teardown, changed):
+    run, proof = terminal_spark_teardown
+    assert _teardown_disposition(run, proof) == 'clean'
+    proof['result'].update(changed)
+    with pytest.raises(ControlError, match='this exact container teardown'):
+        _teardown_disposition(run, proof)
+
+
+def test_negative_cleanup_answers_are_scoped_and_legacy_infra_failure_can_be_recovered(terminal_spark_teardown):
+    run, proof = terminal_spark_teardown
+    proof['ack'] = proof['result']['ack'] = False
+    proof['result']['cleanup_status'] = 'uncertain'
+    del proof['result']['removed_container_ids']
+    assert _teardown_disposition(run, proof) == 'quarantined'
+    for changed in ({'action': 'gc_image'}, {'idem_key': 'old'}, {'result': {}}, {'result': ['wrong shape']}):
+        with pytest.raises(ControlError):
+            _teardown_disposition(run, dict(proof, **changed))
+    with pytest.raises(ControlError):
+        _teardown_disposition(run, {'ack': False})
+    run['terminal_without_report'] = False
+    run['feedback'] = dict(report_validity='valid', machine_readiness='quarantined', failure_class='infra_failed')
+    assert _teardown_disposition(run, {'ack': False}) == 'quarantined'
+
+
+def test_reported_native_cleanup_requires_attempt_and_verified_manifest(terminal_spark_teardown):
+    run, proof = terminal_spark_teardown
+    run['terminal_without_report'] = False
+    manifest = dict(name='spark-manifest.json', sha256='a' * 64, ingest_ack=True)
+    run['feedback']['artifact_refs'] = [manifest]
+    proof['result'] = dict(ack=True, attempt_id='attempt', manifest_sha256=manifest['sha256'],
+                           removed_container_ids=['b' * 64])
+    assert _teardown_disposition(run, proof) == 'clean'
+    for changed in ({'attempt_id': 'other'}, {'manifest_sha256': 'c' * 64}):
+        with pytest.raises(ControlError):
+            _teardown_disposition(run, dict(proof, result=dict(proof['result'], **changed)))
+    manifest['ingest_ack'] = False
+    with pytest.raises(ControlError):
+        _teardown_disposition(run, proof)
 
 
 def test_discard_during_run_waits_for_teardown_then_emits_gc(control_system):

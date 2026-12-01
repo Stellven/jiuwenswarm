@@ -1,0 +1,6 @@
+{
+  "schema": "spark-agent.ack/1",
+  "attempt_id": "demo-attempt-1",
+  "manifest_sha256": "bc21c3fdd505d7c62ea13362f5efdc75aae7dd5f6cced1ff18701c877557fbd2",
+  "receipt_sha256": "3f94e5d5f3b5fc926220e25dad59b56a5db73b520ab8c7f5603aadf25d695fcc"
+}

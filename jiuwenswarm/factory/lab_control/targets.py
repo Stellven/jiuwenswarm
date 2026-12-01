@@ -172,14 +172,25 @@ class TargetRegistry:
                 raise ValueError('Only an undispatched reservation may be rolled back')
             target.update(state='ready', run_id=None)
 
-    def unlock(self, target_id, *, readiness_verified, reason):
+    def quarantine_cleanup(self, target_id, run_id):
+        """Block scheduling and retain ownership until the exact run is reconciled."""
+        with self._lock:
+            target = self._owned(target_id, run_id)
+            if target['state'] not in {'cleaning', 'quarantined'}:
+                raise ValueError('Only a target awaiting teardown can be quarantined for cleanup')
+            target.update(state='quarantined', failure_class='infra_failed')
+            return dict(target)
+
+    def unlock(self, target_id, *, readiness_verified, reason, run_id=None):
         if readiness_verified is not True or not isinstance(reason, str) or not reason.strip():
             raise ValueError('Unlock requires a successful readiness probe and a recorded reason')
         with self._lock:
             target = self._targets[target_id]
             if target['state'] != 'quarantined':
                 raise ValueError('Only quarantined targets may be unlocked')
-            target.update(state='ready', failure_class='none', unlock_reason=reason)
+            if target['run_id'] != run_id:
+                raise ValueError('Lease owner mismatch during reconciliation')
+            target.update(state='ready', run_id=None, failure_class='none', unlock_reason=reason)
             return dict(target)
 
     def pending(self):

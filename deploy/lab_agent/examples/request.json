@@ -1,0 +1,65 @@
+{
+  "schema": "spark.lab-request/1",
+  "request_id": "demo-request",
+  "attempt_id": "demo-attempt-1",
+  "idempotency_key": "demo-dispatch-1",
+  "target": "offline-fixture",
+  "policy_id": "offline-smoke-1",
+  "policy_sha256": "f946c12bbeb18c9a53b20c8fee395148a4896ee5fa2f00a829a0b37376601dff",
+  "authorization": "offline-fixture-grant",
+  "required_features": [
+    "receipt-ack/1",
+    "owned-docker/1"
+  ],
+  "arms": [
+    {
+      "id": "single",
+      "model": "9be16824ae60153e6d3a38c2bf178e6aa53c6d6acad1a3729cd8e90cbeb54af5",
+      "tokenizer": "3f0f8c1f7974f3dce975abf43806592d3dbdeca5441314323f7a548eb8aca9d9",
+      "chat_template": "291429f901eb68dec4d25252c5fa77518bae3faedf0a3497ef4dc6e3caf6c666",
+      "engine_revision": "ba7edf997592a86b20808ab92d84cf50b84b2985",
+      "engine_image": "fixture.invalid/lab/empty@sha256:26e15f7297d3769319b451ce9dc89ba08305f3d9f71701d939662ba296cfaca4"
+    }
+  ],
+  "cases": [
+    {
+      "id": "example-case",
+      "arm": "single",
+      "adapter": "smoke",
+      "version": "1",
+      "required": true,
+      "config": {
+        "prompt": "Return OK",
+        "expected": "OK",
+        "max_tokens": 4
+      },
+      "metrics": [
+        "latency_s",
+        "input_tokens",
+        "output_tokens"
+      ],
+      "checks": [
+        "exact_text"
+      ],
+      "artifacts": [
+        "response.json"
+      ],
+      "scorer_revision": "1"
+    }
+  ],
+  "budgets": {
+    "queue_s": 60,
+    "staging_s": 10,
+    "startup_s": 15,
+    "case_s": 10,
+    "diagnostic_s": 10,
+    "total_s": 60,
+    "cleanup_s": 5,
+    "transfer_s": 30,
+    "mem_available_floor_bytes": 1073741824,
+    "evidence_bytes": 16777216,
+    "scratch_bytes": 16777216
+  },
+  "contract_sha256": "a3cb5980e971dbd0bea9aa5bb1f11acc43584e731a49d9cd7904a7cc8cf5d676",
+  "package_sha256": "a3a00d91802e1d0d2bb243276c48dab462cf83d765eeb674d74fcb191d064f6e"
+}

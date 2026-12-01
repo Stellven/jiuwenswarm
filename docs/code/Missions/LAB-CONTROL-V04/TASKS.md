@@ -10,3 +10,16 @@ Interface ownership: LAB-IF-001@r1 (Scheduler), LAB-IF-002@r1 (RSI),
 LAB-IF-003@r1 (Agent extension channel); definitions are owned by TASK.md.
 Step 2 deployment, Muse thresholds, final storage and owner sign-off remain
 PENDING_SOURCE. Current progress and verification are in the native tasks file.
+
+The local Spark Agent screening connection now exercises LAB-IF-003 using
+both working-tree components and the existing HTTP mailbox. Its CPU
+infrastructure fixture and limits are recorded in the [verification record](../../../../specs/lab-control-v04/tasks.md#spark-agent-connection).
+LAB-IF-003 also covers terminal requests without native admission and run-bound
+operator recovery after uncertain cleanup.
+The browser entry point runs that same local two-request fixture and displays the
+two receipts, attachment hashes and target states. [Run instructions](../../../../deploy/lab_agent/factory.md#test-the-lab-manager-v04-branch-with-the-spark-agent).
+The same v0.4 probe has an explicit real-Docker qualification command. The
+current verification covers delivery failures, sample completeness and Docker
+cleanup recovery. Physical Docker and cross-host execution remain open.
+
+The additional checks cover a damaged download cache, interrupted delivery, exact container identity, partial exports and metric-specific scoring. [Verification record](../../../../specs/lab-control-v04/tasks.md#repeated-transport-docker-and-scoring-verification).

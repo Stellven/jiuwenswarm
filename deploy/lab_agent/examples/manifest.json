@@ -1,0 +1,16 @@
+{
+  "schema": "spark-agent.manifest/1",
+  "attempt_id": "demo-attempt-1",
+  "artifacts": [
+    {
+      "name": "report.json",
+      "size": 3540,
+      "sha256": "63d6a13613b6459c01806b291d0e6092da180ba4211dadb3f8cbff4b7dfa2cd1"
+    },
+    {
+      "name": "single/example-case/response.json",
+      "size": 208,
+      "sha256": "02bd1c183817acb3e7ff79db96e506915f44ed23a478f517beedbbf0e3ac62a7"
+    }
+  ]
+}

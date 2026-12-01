@@ -1,0 +1,21 @@
+# Operator supplies a digest-pinned Linux ARM64 Python 3.12 / Ubuntu 24.04
+# compatible base with venv, ensurepip and /bin/sleep. See qualification.md.
+ARG CLIENT_BASE
+FROM ${CLIENT_BASE} AS install
+COPY client-arm64-py312.lock /build/requirements.lock
+COPY wheelhouse/ /build/wheels/
+RUN python3 -c "import platform, sys; assert platform.machine() == 'aarch64' and sys.version_info[:2] == (3, 12)" \
+ && python3 -m venv /opt/lab/venv \
+ && /opt/lab/venv/bin/pip --disable-pip-version-check install --no-index --only-binary=:all: --require-hashes --find-links=/build/wheels -r /build/requirements.lock \
+ && /opt/lab/venv/bin/pip check \
+ && /opt/lab/venv/bin/python -c "from importlib.metadata import version; assert version('llama-benchy') == '0.4.0' and version('infer-check') == '0.2.6'; import llama_benchy.progress; import tokenizers"
+
+FROM ${CLIENT_BASE}
+COPY --from=install /opt/lab/venv /opt/lab/venv
+COPY workload_client.py /opt/lab/client.py
+COPY gsm8k.py /opt/lab/gsm8k.py
+ENV PATH="/opt/lab/venv/bin:${PATH}"
+LABEL org.jiuwenswarm.lab.client-version="1" org.jiuwenswarm.lab.infer-check-version="0.2.6" org.jiuwenswarm.lab.gsm8k-version="openai-exact-0shot-1"
+USER 65534:65534
+ENTRYPOINT ["/bin/sleep"]
+CMD ["infinity"]

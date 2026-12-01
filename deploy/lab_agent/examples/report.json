@@ -1,0 +1,145 @@
+{
+  "schema": "spark-agent.report/1",
+  "request_id": "demo-request",
+  "attempt_id": "demo-attempt-1",
+  "target": "offline-fixture",
+  "generation": 1,
+  "request_sha256": "7684756b905f53dd1956ec5eec4aa757a04a1258559c13f22199341134e04eff",
+  "contract_sha256": "a3cb5980e971dbd0bea9aa5bb1f11acc43584e731a49d9cd7904a7cc8cf5d676",
+  "package_sha256": "a3a00d91802e1d0d2bb243276c48dab462cf83d765eeb674d74fcb191d064f6e",
+  "policy_id": "offline-smoke-1",
+  "execution_outcome": "completed",
+  "report_validity": "valid",
+  "acceptance": "pending_manager",
+  "check_outcome": "passed",
+  "policy_sha256": "f946c12bbeb18c9a53b20c8fee395148a4896ee5fa2f00a829a0b37376601dff",
+  "arms": [
+    {
+      "id": "single",
+      "model": "9be16824ae60153e6d3a38c2bf178e6aa53c6d6acad1a3729cd8e90cbeb54af5",
+      "tokenizer": "3f0f8c1f7974f3dce975abf43806592d3dbdeca5441314323f7a548eb8aca9d9",
+      "chat_template": "291429f901eb68dec4d25252c5fa77518bae3faedf0a3497ef4dc6e3caf6c666",
+      "engine_revision": "ba7edf997592a86b20808ab92d84cf50b84b2985",
+      "engine_image": "fixture.invalid/lab/empty@sha256:26e15f7297d3769319b451ce9dc89ba08305f3d9f71701d939662ba296cfaca4"
+    }
+  ],
+  "budgets": {
+    "queue_s": 60,
+    "staging_s": 10,
+    "startup_s": 15,
+    "case_s": 10,
+    "diagnostic_s": 10,
+    "total_s": 60,
+    "cleanup_s": 5,
+    "transfer_s": 30,
+    "mem_available_floor_bytes": 1073741824,
+    "evidence_bytes": 16777216,
+    "scratch_bytes": 16777216
+  },
+  "verified_inputs": {},
+  "cleanup_status": "clean",
+  "machine_readiness": "ready",
+  "cleanup": {
+    "cleanup_status": "clean",
+    "machine_readiness": "ready",
+    "backend": "offline-fixture"
+  },
+  "checks": [
+    {
+      "request_id": "demo-request",
+      "attempt_id": "demo-attempt-1",
+      "case": "example-case",
+      "arm": "single",
+      "phase": "case",
+      "scope": "client request",
+      "source": "smoke",
+      "definition_version": "1",
+      "aggregation": "single",
+      "sampling_window": {
+        "started_utc": "2026-01-01T00:00:00+00:00",
+        "finished_utc": "2026-01-01T00:00:00.125000+00:00"
+      },
+      "comparability": "same_contract_only",
+      "sample_count": 1,
+      "raw_artifact": "single/example-case/response.json",
+      "check": "exact_text",
+      "status": "pass"
+    }
+  ],
+  "observations": [
+    {
+      "request_id": "demo-request",
+      "attempt_id": "demo-attempt-1",
+      "case": "example-case",
+      "arm": "single",
+      "phase": "case",
+      "scope": "client request",
+      "source": "smoke",
+      "definition_version": "1",
+      "aggregation": "single",
+      "sampling_window": {
+        "started_utc": "2026-01-01T00:00:00+00:00",
+        "finished_utc": "2026-01-01T00:00:00.125000+00:00"
+      },
+      "comparability": "same_contract_only",
+      "sample_count": 1,
+      "raw_artifact": "single/example-case/response.json",
+      "metric": "latency_s",
+      "status": "available",
+      "value": 0.125,
+      "unit": "s"
+    },
+    {
+      "request_id": "demo-request",
+      "attempt_id": "demo-attempt-1",
+      "case": "example-case",
+      "arm": "single",
+      "phase": "case",
+      "scope": "client request",
+      "source": "smoke",
+      "definition_version": "1",
+      "aggregation": "single",
+      "sampling_window": {
+        "started_utc": "2026-01-01T00:00:00+00:00",
+        "finished_utc": "2026-01-01T00:00:00.125000+00:00"
+      },
+      "comparability": "same_contract_only",
+      "sample_count": 1,
+      "raw_artifact": "single/example-case/response.json",
+      "metric": "input_tokens",
+      "status": "available",
+      "value": 2,
+      "unit": "tokens"
+    },
+    {
+      "request_id": "demo-request",
+      "attempt_id": "demo-attempt-1",
+      "case": "example-case",
+      "arm": "single",
+      "phase": "case",
+      "scope": "client request",
+      "source": "smoke",
+      "definition_version": "1",
+      "aggregation": "single",
+      "sampling_window": {
+        "started_utc": "2026-01-01T00:00:00+00:00",
+        "finished_utc": "2026-01-01T00:00:00.125000+00:00"
+      },
+      "comparability": "same_contract_only",
+      "sample_count": 1,
+      "raw_artifact": "single/example-case/response.json",
+      "metric": "output_tokens",
+      "status": "available",
+      "value": 1,
+      "unit": "tokens"
+    }
+  ],
+  "runtime": {
+    "backend": "offline-fixture",
+    "measurements": "synthetic"
+  },
+  "missing": [],
+  "problems": [],
+  "reason": null,
+  "finalizing_utc": "2026-01-01T00:00:01+00:00"
+}

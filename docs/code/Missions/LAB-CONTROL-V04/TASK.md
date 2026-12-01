@@ -21,3 +21,30 @@ new network protocol or cross-module host patch in Step 1. Rev1 is provisional
 pending Muk/Saurav field-name and deployment agreement.
 
 Change record: 2026-11-30, initial additive implementation against design v0.4.
+
+2026-12-01 integration follow-up for LAB-IF-003. The host can supply the optional
+`spark_plan` argument to `LabControl.submit` for the Spark Agent. This plan
+enters the sealed task, package identity and submission idempotency check.
+The first connected profile covers the registered single-arm CPU infrastructure
+probe under `fast_screening`. The Agent returns native evidence, the v0.4
+control sidecar and a journal-backed teardown answer. The existing custody
+receipt binds the stored control evidence. [Run the joined fixture](../../../../deploy/lab_agent/factory.md#test-the-lab-manager-v04-branch-with-the-spark-agent).
+
+For LAB-IF-003, an exact teardown question can also receive a verified
+`not_started` answer for a terminal request, or an `uncertain` answer when
+Spark cannot establish cleanup. The latter keeps the run reservation in
+quarantine until the host verifies recovery of that physical target.
+
+The v0.4 browser fixture starts two CPU probe requests and displays selected
+fields from LAB-IF-003. It verifies the Manager's stored attachments and custody
+before publishing the receipt fields to the browser.
+
+The same bounded CPU screening qualification accepts an operator-selected
+real Docker image and the physical supervisor lock. Both execution modes
+verify the Manager's stored attachments. On LAB-IF-003, delivery records a
+terminal failure for missing or damaged sealed output, retries temporary
+journal contention and preserves factory-compatible ratios for native model
+scores. Verification of completed sample reports includes the repeats in the
+sealed plan. The model-score mapping applies to the ordinary factory mailbox.
+
+Spark collection verifies HTTP attachment bytes before immutable registration and can retry an interrupted transfer under the original lease. [Transport and scoring verification](../../../../specs/lab-control-v04/tasks.md#repeated-transport-docker-and-scoring-verification).
