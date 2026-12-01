@@ -6,7 +6,7 @@
 # Builds the factory image for the host architecture (or --arch; another architecture needs binfmt/QEMU),
 # or reuses --image REF, and runs inside it:
 #   toolchain  deploy/factory/smoke_toolchain.sh: java -version, $FACTORY_TLA2TOOLS present, TLC checks a tiny spec, node/npm
-#   scheduler  scripts/factory/smoke_scheduler.py (five scheduler scenarios, fake model)
+#   scheduler  scripts/factory/smoke_scheduler.py (six scheduler scenarios, fake model)
 #   pytest     a fast spot subset of tests/factory (core, delivery, parallel)
 #   delivery   a single-machine loopback: a lab manager and the factory in separate containers with separate
 #              volumes, a synthetic two-shard pack: first send, re-send 0 bytes, one-shard change, corrupt blob refused,

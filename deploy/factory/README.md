@@ -1,6 +1,6 @@
 # Software factory container
 
-One image for the factory controller and core, for **linux/amd64 and linux/arm64**. It holds Python 3.12 (pinned by digest), the factory (`jiuwenswarm/factory`, `jiuwenswarm/ccv2`), its schemas, capsules, labkit and recipes, git, CMake, Ninja, ccache, a C/C++ toolchain, the Docker CLI with the buildx plugin (client only), tini, Node.js 22 with npm (JS checks, frontend builds), a headless Java 17 runtime and `tla2tools.jar` (TLA+ 1.7.4, pinned by SHA-256, at `$FACTORY_TLA2TOOLS`) for the planner's TLC checks. It runs as the non-root user `factory` (uid 10001) under `tini`, with a health check that runs the factory CLI. Heavy ML extras are opt-in (`--build-arg EXTRAS="test ml"`); the default adds only pytest. Agents (scheduler, workers) need the Codex CLI: build the `codex` target for them (below); the factory core and the smoke tests do not.
+One image for the factory controller and core, for **linux/amd64 and linux/arm64**. It holds Python 3.12 (pinned by digest), the factory (`jiuwenswarm/factory`, `jiuwenswarm/ccv2`), its schemas, capsules, labkit and recipes, git, CMake, Ninja, ccache, a C/C++ toolchain, the Docker CLI with the buildx plugin (client only), tini, Node.js 22 with npm (JS checks, frontend builds), a headless Java 17 runtime and `tla2tools.jar` (TLA+ 1.7.4, pinned by SHA-256, at `$FACTORY_TLA2TOOLS`) for the planner's TLC checks. It runs as the non-root user `factory` (uid 10001) under `tini`, with a health check that runs the factory CLI. Heavy ML extras are opt-in (`--build-arg EXTRAS="test ml"`); the default adds only pytest. It runs no agents: the scheduler agent and node workers are JiuwenSwarm agents, so they need the full app and run in the studio image (below), which carries the Codex CLI as `FACTORY_SCHEDULER_CODEX_BIN`.
 
 | Path or variable | Use |
 |---|---|
@@ -33,7 +33,6 @@ Build arguments and targets:
 | `EXTRAS` | `test` (default), `test ml` adds numpy and safetensors |
 | `UID` | the `factory` user id (10001) |
 | `TLA2TOOLS_VERSION`, `TLA2TOOLS_SHA256` | the TLA+ release and the SHA-256 of its `tla2tools.jar` (1.7.4, `936a2620...0e88`); `ADD --checksum` refuses any other bytes. To bump: download the jar from two networks, compare `sha256sum`, change both |
-| `--target codex` | adds the Codex CLI (`CODEX_VERSION`, default 0.172.0; Node.js is in the base) for agent runs; 2.05 GB on disk instead of 1.42 GB |
 
 Every image carries `org.jiuwenswarm.factory=1`, the label `jiuwenswarm-factory cleanup` (`jiuwenswarm/factory/cleanup.py`) uses to find what the factory made.
 
@@ -49,7 +48,7 @@ docker run --rm jiuwenswarm-factory:dev python -m pytest -q -o addopts= --asynci
 ## Smoke test (one command, either architecture)
 
 ```bash
-sh deploy/factory/smoke.sh                 # build for this host, run scheduler + pytest subset + loopback delivery
+sh deploy/factory/smoke.sh                 # build for this host, run toolchain + scheduler + pytest subset + loopback delivery
 sh deploy/factory/smoke.sh --arch arm64    # another architecture (needs binfmt/QEMU on the host)
 sh deploy/factory/smoke.sh --image jiuwenswarm-factory:dev --only scheduler,delivery   # reuse an image, pick steps
 sh deploy/factory/smoke.sh --keep          # leave containers, volumes, image and tokens for inspection
@@ -83,13 +82,13 @@ docker compose -f deploy/factory/compose.yaml --profile studio up -d studio     
 | `wheel` | the project wheel with the built web bundle as package data | any source change |
 | `studio` | the venv (one large stable layer), then the wheel installed on top (a 136 MB layer), the entrypoint | |
 
-Build arguments: `PYPI_INDEX_URL` and `NPM_REGISTRY` (empty: PyPI and npmjs; no mirror is baked in), `STUDIO_EXTRAS` (default `codex`: the pinned Codex App Server binary the web chat signs in with), `UID`, `REVISION`, `SOURCE`. The entrypoint runs a non-interactive `jiuwenswarm-init` once on an empty data volume (default language `zh`; switch in the UI), then `jiuwenswarm-start`. Data lives in the `studio-data` volume (`~/.jiuwenswarm`), the Codex sign-in in `studio-codex` (`~/.jiuwenswarm/subscription/codex-home`); compose passes no keys or tokens as environment values.
+Build arguments: `PYPI_INDEX_URL` and `NPM_REGISTRY` (empty: PyPI and npmjs; no mirror is baked in), `STUDIO_EXTRAS` (default `codex`: the pinned Codex App Server binary the web chat signs in with), `CODEX_VERSION` (default 0.172.0: the Codex CLI the scheduler agent runs on, set as `FACTORY_SCHEDULER_CODEX_BIN`), `UID`, `REVISION`, `SOURCE`. The entrypoint runs a non-interactive `jiuwenswarm-init` once on an empty data volume (default language `zh`; switch in the UI), then `jiuwenswarm-start`. Data lives in the `studio-data` volume (`~/.jiuwenswarm`), the Codex sign-in in `studio-codex` (`~/.jiuwenswarm/subscription/codex-home`); compose passes no keys or tokens as environment values.
 
-Compared with `Dockerfile.claw` it drops: the Tsinghua/npmmirror mirrors, the CJK fonts (`fonts-noto-cjk`, `fonts-wqy-microhei`; the browser renders the UI, the server draws no text), NodeSource Node.js and `npm@latest` in the runtime (Node is only in the build stage), the frontend `node_modules` and the source tree in the final image, `cairosvg`/`svglib`/`reportlab` (not in `pyproject.toml`), `curl`/`net-tools`/`pkg-config`. Playwright browsers were never installed. It runs from the installed wheel (package mode), as `studio` (uid 10001), under tini, with a health check on port 5175.
+Compared with `Dockerfile.claw` it drops: the Tsinghua/npmmirror mirrors, the CJK fonts (`fonts-noto-cjk`, `fonts-wqy-microhei`; the browser renders the UI, the server draws no text), NodeSource Node.js and `npm@latest` (the runtime has the pinned Node 22 image's `node` and `npm`, for the Codex CLI), the frontend `node_modules` and the source tree in the final image, `cairosvg`/`svglib`/`reportlab` (not in `pyproject.toml`), `curl`/`net-tools`/`pkg-config`. Playwright browsers were never installed. It runs from the installed wheel (package mode), as `studio` (uid 10001), under tini, with a health check on port 5175.
 
 **What the app imports at startup** (2026-11-30, `PYTHONPROFILEIMPORTTIME=1` across all four processes, 60 s after start, no model configured): imported: `lark_oapi` (Feishu channel, the largest), `telegram`, `discord`, `slack_bolt`, `dingtalk_stream`, `google.genai`, `pandas`, `pymilvus`, `numpy`, `mcp`/`fastmcp`, `opentelemetry.sdk`, `a2ui`. Not imported: `chromadb`, `faiss`, `google.adk`, `playwright`, `transformers`, `torch`, `matplotlib`, `onnxruntime`, `sqlite_vec`, `tree_sitter`, `kubernetes`, `pyoxigraph`, `skillnet_ai`. Of those, jiuwenswarm itself imports `playwright` (share-image export, two skills), `sqlite_vec` (agent memory) and `skillnet_ai` (skill manager) lazily; `chromadb`, `faiss`, `google.adk` and `tree_sitter` are imported nowhere in `jiuwenswarm/` (some arrive through openjiuwen). Candidates for an optional extra, largest first: `playwright` (135 MB), `transformers` (98 MB, an openjiuwen dependency), `chromadb` (52 MB plus `onnxruntime` 48 MB), `faiss-cpu` (18 MB), `google-adk`. Moving them needs a `pyproject.toml`/`uv.lock` change and a check that every lazy import fails soft; this image keeps them. The biggest single item is the Codex binary (315 MB, `codex` extra).
 
-`pyproject.toml` does not list `rfc8785`, which the gateway imports at startup (`gateway/.../capsule_catalog.py` -> `jiuwenswarm.ccv2`): a plain `pip install .` crashes the gateway with `ModuleNotFoundError: No module named 'rfc8785'`. The studio image installs `deploy/factory/requirements.txt` on top of the lock until `pyproject.toml` lists it.
+**The factory runs in the studio.** The scheduler agent and node workers are JiuwenSwarm agents, so they run here, not in the factory image. The runtime stage therefore carries, before the dependency venv: Java 17 and the pinned `tla2tools.jar` (`$FACTORY_TLA2TOOLS`) for the planner's TLC check, the C/C++ toolchain with CMake, Ninja and ccache for node builds, the Docker CLI with buildx (client only) for lab builds, and the Codex CLI (`CODEX_VERSION`) as `FACTORY_SCHEDULER_CODEX_BIN`. The wheel carries the factory's run-time data (`SCHEDULER.md`, `scheduler_ccs/`, `tla/`, `requirements/`, `ccv2/schemas/`; `tests/factory/test_package_data.py` checks it). The scheduler agent and the node checks' Codex reviewer use the operator's Codex sign-in: `~/.codex`, else the app's own (the `studio-codex` volume).
 
 ## Two machines: factory here, lab manager on the lab
 
@@ -138,12 +137,12 @@ docker compose -f deploy/factory/compose.yaml exec factory python -m jiuwenswarm
 | Build context | about 16 MB | same |
 | Build, first / warm (source unchanged) | 46 s / 8 s | 33 s / 5 s |
 | Image | 904 MiB on disk | 937 MB on disk, 226 MB content (compressed); source layer 15 MB |
-| `codex` target | 58 s build, 1.77 GB on disk, 461 MB content, `codex-cli 0.172.0` | not built |
+| `codex` target (history: removed, agents run in the studio image) | 58 s build, 1.77 GB on disk, 461 MB content, `codex-cli 0.172.0` | not built |
 | Scheduler smoke (5 scenarios) | 13 s | 6 s |
 | pytest spot subset (97 tests) | 27 s | 15 s |
 | Loopback delivery + admission | 13 s (transfers 0.6 s) | 7 s (0.44 s) |
 | Whole warm run | about 61 s | 33 s |
-| After Java + TLA+ + Node in the base (revision `7bda97e5d`+) | not measured | build 45 s without layer cache / 5 s warm; 1.42 GB on disk, 352 MB content; `codex` target 25 s, 2.05 GB / 534 MB; smoke toolchain 1 s, scheduler 6 s, pytest 15 s, delivery 7 s, all PASS |
+| After Java + TLA+ + Node in the base (revision `7bda97e5d`+) | not measured | build 45 s without layer cache / 5 s warm; 1.42 GB on disk, 352 MB content; `codex` target (history) 25 s, 2.05 GB / 534 MB; smoke toolchain 1 s, scheduler 6 s, pytest 15 s, delivery 7 s, all PASS |
 | Studio image (`Dockerfile.studio`) | not measured | 100 s without layer cache (uv and npm download caches warm), 5 s warm, 15 s after a Python edit; 2.87 GB on disk, 676 MB content (venv layer 1.8 GB, app wheel layer 136 MB); all four services up and port 5175 answering 3 s after start, about 0.9 GiB resident |
 | Objects left with the smoke label afterwards | 0 containers, 0 images, 0 volumes, 0 networks | same |
 

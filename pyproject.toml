@@ -176,6 +176,14 @@ jiuwenswarm = [
     "factory/contracts/*.json",
     "factory/contracts/*.md",
     "factory/monitor.html",
+    # Read at run time by the scheduler agent, the planner's TLC check and the factory views.
+    "factory/SCHEDULER.md",
+    "factory/scheduler_ccs/**/*",
+    "factory/tla/*",
+    "factory/requirements/*",
+    "factory/views/**/*",
+    "factory/demo/**/*",
+    "ccv2/schemas/*.json",
     "channels/web/frontend/dist/**/*",
     "channels/web/frontend/dist/*",
     # Frozen Node22 TUI output and the complete pruned, locked npm tree.
