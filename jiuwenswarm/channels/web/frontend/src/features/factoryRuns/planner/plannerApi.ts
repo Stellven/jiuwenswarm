@@ -251,7 +251,37 @@ export type PlanDetail = {
   record: JsonRecord | null;
   verification: (JsonRecord & { runs: TlcRun[]; execution_model: ExecutionModel }) | null;
   graph_tla_info?: GraphTlaInfo | null;
+  footage_available?: boolean;
   outputs: Record<string, string>;
+};
+
+export type FootageEvent = {
+  schema: string;
+  seq: number;
+  ts: number;
+  stage: 'intent' | 'planner';
+  stream?: 'intent' | 'planner';
+  event: string;
+  intent_run_id?: string | null;
+  planner_run_id?: string | null;
+  task_id?: string | null;
+  round?: number | null;
+  payload: JsonRecord;
+};
+
+export type FootageBundle = {
+  schema: string;
+  run_id: string;
+  stage: 'intent' | 'planner';
+  intent_run_id?: string | null;
+  planner_run_id?: string | null;
+  task_id?: string | null;
+  footage_sha256?: string | null;
+  upstream_footage_sha256?: string | null;
+  counts: { intent_events: number; planner_events: number; total_events: number };
+  upstream_events: FootageEvent[];
+  events: FootageEvent[];
+  timeline: FootageEvent[];
 };
 export type RoundText = { text: string; truncated: boolean; size: number };
 
@@ -507,6 +537,10 @@ export const plannerApi = {
   ablationReportUrl: () => `${getApiBase()}/api/factory/planner/ablation/report.html`,
   graphJsonUrl: (id: string) => `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/graph.json`,
   graphTlaUrl: (id: string) => `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/graph.tla`,
+  footageUrl: (id: string, format: 'json' | 'jsonl' = 'jsonl') =>
+    `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/footage?format=${encodeURIComponent(format)}`,
+  footage: (id: string, includeUpstream = true) =>
+    request<FootageBundle>(`/runs/${encodeURIComponent(id)}/footage?include_upstream=${includeUpstream ? 'true' : 'false'}`),
   graphTlaText: async (id: string): Promise<string> => {
     const response = await fetch(`${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/graph.tla`);
     if (!response.ok) {

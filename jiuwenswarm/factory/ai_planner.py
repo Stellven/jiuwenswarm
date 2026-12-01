@@ -19,17 +19,20 @@ Only a graph that passes both layers and the ``init`` gate is emitted as verifie
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
+import copy
 import hashlib
 import inspect
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
-from . import cc_request, node_contract, plan_catalog, plan_checks, plan_compile, plan_ir, plan_select, tla_check, tla_graph
+from . import cc_request, footage, node_contract, plan_catalog, plan_checks, plan_compile, plan_ir, plan_select, tla_check, tla_graph
 from . import requirements as req
 
 PLANNER = plan_compile.PLANNER
@@ -209,6 +212,19 @@ async def _handle_capability_gaps(
         'fulfilled': False,
     }
     record.setdefault('cc_requests', []).append(req_entry)
+    plan_id = run.directory.name
+    intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
+    tid = req.input_id(task_input)
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.capability_gap',
+        intent_run_id=intent_id,
+        planner_run_id=plan_id,
+        task_id=tid,
+        source='model_escalation' if model_gaps else 'host_selection',
+        cc_request=cc_req,
+    )
 
     handler = request_cc if request_cc is not None else cc_request.default_request_cc
     try:
@@ -221,6 +237,18 @@ async def _handle_capability_gaps(
         record['outcome'] = 'awaiting_cc'
         _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
         _write(run.directory / 'plan-record.json', record)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.parked_awaiting_cc',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            cc_request_id=cc_req['request_id'],
+            missing_capabilities=list(cc_req['missing_capabilities']),
+            blocked_obligations=list(cc_req['blocked_obligations']),
+            response=req_entry['response'],
+        )
         run.update(
             state='awaiting_cc',
             phase=None,
@@ -240,6 +268,18 @@ async def _handle_capability_gaps(
         record['outcome'] = 'awaiting_cc'
         _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
         _write(run.directory / 'plan-record.json', record)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.parked_awaiting_cc',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            cc_request_id=cc_req['request_id'],
+            missing_capabilities=list(cc_req['missing_capabilities']),
+            blocked_obligations=list(cc_req['blocked_obligations']),
+            validation_problems=val_problems,
+        )
         run.update(
             state='awaiting_cc',
             phase=None,
@@ -265,6 +305,20 @@ async def _handle_capability_gaps(
         run.update(cc_root=req_entry['cc_root'])
     record['catalog_sha256'] = new_catalog['sha256']
     record['selection_sha256'] = _sha(_canonical(new_selection))
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.capability_resolved',
+        intent_run_id=intent_id,
+        planner_run_id=plan_id,
+        task_id=tid,
+        cc_request_id=cc_req['request_id'],
+        validated_ccs=validated_ids,
+        previous_catalog_sha256=catalog['sha256'],
+        new_catalog_sha256=new_catalog['sha256'],
+        cc_resolution=new_selection['cc_resolution'],
+        remaining_missing=new_selection.get('missing_capabilities', []),
+    )
 
     if new_selection.get('missing_capabilities'):
         # Remaining capability gap after partial build -> update request & park cleanly
@@ -301,6 +355,20 @@ async def _run_synthesis_rounds(
     start_round: int = 1,
 ):
     feedback = None
+    plan_id = run.directory.name
+    intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
+    tid = req.input_id(task_input)
+    previous_ir: dict | None = None
+    if start_round > 1 and (run.directory / 'rounds').is_dir():
+        for prior in sorted((run.directory / 'rounds').iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 0):
+            if prior.name.isdigit() and int(prior.name) < start_round and (prior / 'ir.json').is_file():
+                try:
+                    loaded_ir = json.loads((prior / 'ir.json').read_text(encoding='utf-8'))
+                    if isinstance(loaded_ir, dict):
+                        previous_ir = loaded_ir
+                except ValueError:
+                    pass
+
     for number in range(start_round, rounds + 1):
         prompt = build_prompt(task_input, selection, feedback, catalog=catalog)
         folder = run.round_dir(number)
@@ -315,6 +383,31 @@ async def _run_synthesis_rounds(
             record['rounds'].append(entry)
             _write(folder / 'result.json', dict(error=reason))
             _write(run.directory / 'plan-record.json', record)
+            footage.append_event(
+                run.directory,
+                'planner',
+                'planner.round_evaluated',
+                intent_run_id=intent_id,
+                planner_run_id=plan_id,
+                task_id=tid,
+                round_num=number,
+                prompt_sha256=entry['prompt_sha256'],
+                layer='model',
+                passed=False,
+                error=reason,
+            )
+            footage.append_event(
+                run.directory,
+                'planner',
+                'planner.terminated',
+                intent_run_id=intent_id,
+                planner_run_id=plan_id,
+                task_id=tid,
+                round_num=number,
+                outcome='failed',
+                state='failed',
+                error=f'Model call failed: {reason}',
+            )
             run.update(state='failed', phase=None, error=f'Model call failed: {reason}', finished=time.time())
             return run.status
         _write(folder / 'reply.txt', reply['text'])
@@ -335,6 +428,25 @@ async def _run_synthesis_rounds(
                 record['rounds'].append(entry)
                 _write(folder / 'ir.json', ir)
                 _write(folder / 'result.json', dict(layer='missing_capabilities', problems=[], warnings=[], nodes=0, verification=None))
+                footage.append_event(
+                    run.directory,
+                    'planner',
+                    'planner.round_evaluated',
+                    intent_run_id=intent_id,
+                    planner_run_id=plan_id,
+                    task_id=tid,
+                    round_num=number,
+                    prompt_sha256=entry['prompt_sha256'],
+                    reply_sha256=entry['reply_sha256'],
+                    model=reply.get('identity'),
+                    layer='missing_capabilities',
+                    passed=False,
+                    proposed_ir=ir,
+                    repair_diff=footage.diff_plan_ir(previous_ir, ir),
+                    problems=[],
+                    warnings=[],
+                )
+                previous_ir = copy.deepcopy(ir)
                 catalog, selection, parked = await _handle_capability_gaps(
                     run, task_input, selection, catalog, record,
                     request_cc=request_cc, cc_root=cc_root, model_gaps=ir['missing_capabilities'],
@@ -355,6 +467,37 @@ async def _run_synthesis_rounds(
                 _write(folder / 'ir.json', ir)
                 _write(folder / 'result.json', dict(layer='unrealizable', problems=[reason], warnings=[], nodes=0, verification=None))
                 _write(run.directory / 'plan-record.json', record)
+                footage.append_event(
+                    run.directory,
+                    'planner',
+                    'planner.round_evaluated',
+                    intent_run_id=intent_id,
+                    planner_run_id=plan_id,
+                    task_id=tid,
+                    round_num=number,
+                    prompt_sha256=entry['prompt_sha256'],
+                    reply_sha256=entry['reply_sha256'],
+                    model=reply.get('identity'),
+                    layer='unrealizable',
+                    passed=False,
+                    proposed_ir=ir,
+                    repair_diff=footage.diff_plan_ir(previous_ir, ir),
+                    problems=[reason],
+                    warnings=[],
+                )
+                footage.append_event(
+                    run.directory,
+                    'planner',
+                    'planner.terminated',
+                    intent_run_id=intent_id,
+                    planner_run_id=plan_id,
+                    task_id=tid,
+                    round_num=number,
+                    outcome='rejected',
+                    state='rejected',
+                    error=f'unrealizable_requirement: {reason}',
+                    problems=[reason],
+                )
                 run.update(state='rejected', phase=None, error=f'unrealizable_requirement: {reason}', finished=time.time())
                 return run.status
         elif problem:
@@ -365,6 +508,18 @@ async def _run_synthesis_rounds(
                 layer, problems, warnings, verification, compiled = await asyncio.to_thread(
                     evaluate, ir, task_input, selection, catalog, folder / 'tla')
             except tla_check.TlaUnavailable as exc:
+                footage.append_event(
+                    run.directory,
+                    'planner',
+                    'planner.terminated',
+                    intent_run_id=intent_id,
+                    planner_run_id=plan_id,
+                    task_id=tid,
+                    round_num=number,
+                    outcome='failed',
+                    state='failed',
+                    error=f'TLC unavailable: {exc}',
+                )
                 run.update(state='failed', phase=None, error=f'TLC unavailable: {exc}', finished=time.time())
                 return run.status
         result = dict(layer=layer, problems=problems, warnings=warnings,
@@ -377,19 +532,92 @@ async def _run_synthesis_rounds(
         if ir is not None:
             _write(folder / 'ir.json', ir)
         _write(run.directory / 'plan-record.json', record)
+        repair_diff = footage.diff_plan_ir(previous_ir, ir) if isinstance(ir, dict) else None
+        round_tla_sha = footage.sha256_file(folder / 'tla' / 'Graph.tla')
+        tlc_detail = (
+            dict(
+                passed=verification['passed'],
+                graph_tla_sha256=round_tla_sha,
+                spec_sha256=verification.get('spec_sha256'),
+                execution_model=verification.get('execution_model'),
+                runs=verification.get('runs', []),
+            )
+            if verification
+            else None
+        )
         if not problems:
             try:
+                footage.append_event(
+                    run.directory,
+                    'planner',
+                    'planner.round_evaluated',
+                    intent_run_id=intent_id,
+                    planner_run_id=plan_id,
+                    task_id=tid,
+                    round_num=number,
+                    prompt_sha256=entry['prompt_sha256'],
+                    reply_sha256=entry['reply_sha256'],
+                    model=reply.get('identity'),
+                    layer=layer,
+                    passed=True,
+                    nodes=result['nodes'],
+                    proposed_ir=ir,
+                    repair_diff=repair_diff,
+                    problems=[],
+                    warnings=list(warnings),
+                    tlc=tlc_detail,
+                )
+                if isinstance(ir, dict):
+                    previous_ir = copy.deepcopy(ir)
                 return _accept(run, task_input, ir, compiled, warnings, record, verification)
             except ValueError as exc:
                 problems = [f'jiuwenswarm-factory init would refuse this graph: {exc}']
+                layer = 'init'
                 entry.update(layer='init', problems=problems)
                 _write(folder / 'result.json', dict(result, layer='init', problems=problems))
                 _write(run.directory / 'plan-record.json', record)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.round_evaluated',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            round_num=number,
+            prompt_sha256=entry['prompt_sha256'],
+            reply_sha256=entry['reply_sha256'],
+            model=reply.get('identity'),
+            layer=layer,
+            passed=False,
+            nodes=result['nodes'],
+            proposed_ir=ir,
+            raw_reply_preview=reply['text'][:4000] if ir is None else None,
+            repair_diff=repair_diff,
+            problems=list(problems),
+            warnings=list(warnings),
+            tlc=tlc_detail,
+        )
+        if isinstance(ir, dict):
+            previous_ir = copy.deepcopy(ir)
         feedback = dict(problems=problems, reply=reply['text'])
         run.update(last_problems=problems)
-    run.update(state='failed', phase=None, error=f'No plan passed the checks in {rounds} rounds', finished=time.time())
+    fail_err = f'No plan passed the checks in {rounds} rounds'
+    run.update(state='failed', phase=None, error=fail_err, finished=time.time())
     record['outcome'] = 'failed'
     _write(run.directory / 'plan-record.json', record)
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.terminated',
+        intent_run_id=intent_id,
+        planner_run_id=plan_id,
+        task_id=tid,
+        round_num=rounds,
+        outcome='failed',
+        state='failed',
+        error=fail_err,
+        problems=run.status.get('last_problems') or [],
+    )
     return run.status
 
 
@@ -407,14 +635,37 @@ async def synthesize(
     invoke = invoke or codex_invoke
     run = PlanningRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
+    plan_id = run.directory.name
     _write(run.directory / 'task_input.yaml', req.dump_yaml(task_input))
     found = req.problems(task_input)
     if found:
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.terminated',
+            intent_run_id=intent_run_id,
+            planner_run_id=plan_id,
+            outcome='rejected',
+            state='rejected',
+            error='Invalid TaskInput',
+            problems=found,
+        )
         run.update(state='rejected', error='Invalid TaskInput', problems=found, finished=time.time())
         return run.status
     try:
         _, jar = tla_check.tools()
     except tla_check.TlaUnavailable as exc:
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.terminated',
+            intent_run_id=intent_run_id,
+            planner_run_id=plan_id,
+            task_id=req.input_id(task_input),
+            outcome='failed',
+            state='failed',
+            error=f'TLC unavailable: {exc}',
+        )
         run.update(state='failed', error=f'TLC unavailable: {exc}', finished=time.time())
         return run.status
 
@@ -424,21 +675,69 @@ async def synthesize(
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
     tid = req.input_id(task_input)
+    tla_meta = dict(spec_sha256=_sha(tla_check.SPEC.read_bytes()), tla2tools_sha256=_sha(Path(jar).read_bytes()))
+    task_sha = _sha(_canonical(task_input))
+    sel_sha = _sha(_canonical(selection))
+
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.started',
+        intent_run_id=intent_run_id,
+        planner_run_id=plan_id,
+        task_id=tid,
+        task_input_sha256=task_sha,
+        task_summary=req.summary_metadata(task_input),
+        catalog_sha256=catalog['sha256'],
+        capsules_count=len(catalog['capsules']),
+        tla=tla_meta,
+        cc_root=cc_root_str,
+        max_rounds=rounds,
+    )
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.selection',
+        intent_run_id=intent_run_id,
+        planner_run_id=plan_id,
+        task_id=tid,
+        selection_sha256=sel_sha,
+        candidates=selection['candidates'],
+        rejected=selection['rejected'],
+        risks=selection['risks'],
+        interference=selection['interference'],
+        merge_options=selection['merge_options'],
+        cc_resolution=selection['cc_resolution'],
+        missing_capabilities=selection.get('missing_capabilities', []),
+        unrealizable=selection.get('unrealizable', []),
+    )
 
     if selection['unrealizable']:
-        run.update(state='rejected', error='unrealizable_requirement: ' + '; '.join(selection['unrealizable']),
-                   finished=time.time())
+        unr_err = 'unrealizable_requirement: ' + '; '.join(selection['unrealizable'])
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.terminated',
+            intent_run_id=intent_run_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            outcome='rejected',
+            state='rejected',
+            error=unr_err,
+            problems=list(selection['unrealizable']),
+        )
+        run.update(state='rejected', error=unr_err, finished=time.time())
         return run.status
 
     record = dict(
         format='factory.plan-record/1',
         planner=PLANNER,
-        task_input=dict(id=tid, sha256=_sha(_canonical(task_input))),
+        task_input=dict(id=tid, sha256=task_sha),
         **({'intent_run_id': intent_run_id} if intent_run_id else {}),
         catalog_sha256=catalog['sha256'],
-        selection_sha256=_sha(_canonical(selection)),
+        selection_sha256=sel_sha,
         **({'cc_root': cc_root_str} if cc_root_str else {}),
-        tla=dict(spec_sha256=_sha(tla_check.SPEC.read_bytes()), tla2tools_sha256=_sha(Path(jar).read_bytes())),
+        tla=tla_meta,
         rounds=[],
     )
     run.update(
@@ -488,7 +787,21 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         return run.status
 
     catalog, _, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
+    plan_id = run.directory.name
+    intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
+    tid = req.input_id(task_input)
     if val_problems:
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.resumed',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            cc_root=effective_cc_root,
+            outcome='validation_failed',
+            validation_problems=val_problems,
+        )
         run.update(state='awaiting_cc', phase=None, error='CC validation problems: ' + '; '.join(val_problems))
         return run.status
 
@@ -500,6 +813,19 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     record['catalog_sha256'] = catalog['sha256']
     record['selection_sha256'] = _sha(_canonical(selection))
     record.setdefault('tla', dict(spec_sha256=_sha(tla_check.SPEC.read_bytes()), tla2tools_sha256=_sha(Path(jar).read_bytes())))
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.resumed',
+        intent_run_id=intent_id,
+        planner_run_id=plan_id,
+        task_id=tid,
+        cc_root=str(Path(effective_cc_root).resolve()) if effective_cc_root else None,
+        catalog_sha256=catalog['sha256'],
+        selection_sha256=record['selection_sha256'],
+        cc_resolution=selection['cc_resolution'],
+        missing_capabilities=selection.get('missing_capabilities', []),
+    )
 
     if selection.get('missing_capabilities'):
         if request_cc is None:
@@ -507,6 +833,16 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
             _write(run.directory / 'cc_request.json', cc_req)
             record['outcome'] = 'awaiting_cc'
             _write(run.directory / 'plan-record.json', record)
+            footage.append_event(
+                run.directory,
+                'planner',
+                'planner.capability_gap',
+                intent_run_id=intent_id,
+                planner_run_id=plan_id,
+                task_id=tid,
+                source='resume_check',
+                cc_request=cc_req,
+            )
             run.update(
                 state='awaiting_cc',
                 phase=None,
@@ -668,6 +1004,31 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification):
         aux_outputs=aux_outputs,
     )
     _write(run.directory / 'plan-record.json', record)
+    winning_round = record['rounds'][-1]['round'] if record.get('rounds') else None
+    graph_tla_sha = (
+        footage.sha256_file(run.round_dir(winning_round) / 'tla' / 'Graph.tla')
+        if winning_round is not None
+        else None
+    )
+    footage.append_event(
+        run.directory,
+        'planner',
+        'planner.completed',
+        intent_run_id=record.get('intent_run_id') or run.status.get('intent_run_id'),
+        planner_run_id=run.directory.name,
+        task_id=req.input_id(task_input),
+        round_num=winning_round,
+        outcome='accepted',
+        steps=record['steps'],
+        nodes=record['nodes'],
+        warnings=effective_warnings,
+        derivation=compiled['derivation'],
+        cc_resolution=compiled.get('cc_resolution'),
+        execution_model=graph['execution_model'],
+        graph_tla_sha256=graph_tla_sha,
+        outputs=outputs,
+        aux_outputs=aux_outputs,
+    )
     run.update(state='succeeded', phase=None, warnings=effective_warnings, nodes=record['nodes'], finished=time.time())
     return run.status
 
@@ -763,3 +1124,64 @@ def main_resume(directory, home=None, *, cc_root=None):
             await get_service().transport.close()
     status = asyncio.run(go())
     return run_dir, status
+
+
+def _resolve_footage_target(target: str | Path) -> Path:
+    cand = Path(target).expanduser()
+    if cand.is_dir():
+        return cand.resolve()
+    from . import intent_compiler
+    for base in (default_root(), intent_compiler.default_root()):
+        sub = (base / str(target)).resolve()
+        if sub.parent == base and sub.is_dir():
+            return sub
+    raise ValueError(f'Run directory not found: {target}')
+
+
+def main_footage(
+    target: str | Path,
+    *,
+    intent_root: str | Path | None = None,
+    include_upstream: bool = True,
+    as_json: bool = False,
+    as_jsonl: bool = False,
+) -> int:
+    run_dir = _resolve_footage_target(target)
+    bundle = footage.load_run_footage(run_dir, intent_root=intent_root, include_upstream=include_upstream)
+    if as_jsonl:
+        sys.stdout.write(footage.render_footage_jsonl(bundle))
+    elif as_json:
+        print(json.dumps(bundle, indent=2, ensure_ascii=False))
+    else:
+        print(footage.format_footage_text(bundle))
+    return 0
+
+
+def main_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Formal TaskGraph Planner & Decision Footage CLI')
+    sub = parser.add_subparsers(dest='command', required=True)
+    ft = sub.add_parser('footage', help='inspect or export Stage 1 + Stage 2 Decision Footage for a run')
+    ft.add_argument('target', help='planning/intent run directory or run ID')
+    ft.add_argument('--intent-root', help='override Stage 1 intent root when stitching upstream lineage')
+    ft.add_argument('--no-upstream', action='store_true', help='do not include linked Stage 1 intent footage')
+    fmt = ft.add_mutually_exclusive_group()
+    fmt.add_argument('--json', action='store_true', help='emit structured factory.footage-bundle/1 JSON')
+    fmt.add_argument('--jsonl', action='store_true', help='emit newline-delimited factory.footage/1 JSONL')
+    args = parser.parse_args(argv)
+    if args.command == 'footage':
+        try:
+            return main_footage(
+                args.target,
+                intent_root=args.intent_root,
+                include_upstream=not args.no_upstream,
+                as_json=args.json,
+                as_jsonl=args.jsonl,
+            )
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main_cli())

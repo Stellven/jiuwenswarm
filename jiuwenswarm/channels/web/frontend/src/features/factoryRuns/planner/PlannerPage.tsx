@@ -1137,6 +1137,17 @@ function PlanView({
               {t('factoryPlanner.handoff.cta')}
               <ArrowRight size={14} aria-hidden />
             </a>
+            {Boolean(detail.footage_available || detail.outputs['footage.jsonl']) && (
+              <a
+                href={plannerApi.footageUrl(detail.id, 'jsonl')}
+                download={`${detail.id}-footage.jsonl`}
+                className="planner-btn"
+                data-testid="factory-planner-download-footage"
+              >
+                <Download size={14} aria-hidden />
+                Decision Footage
+              </a>
+            )}
           </div>
           {downloadError && <p className="factory-error" role="alert" style={{ width: '100%', marginTop: '6px' }}>{downloadError}</p>}
         </section>

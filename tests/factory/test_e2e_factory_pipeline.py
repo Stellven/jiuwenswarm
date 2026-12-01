@@ -258,6 +258,15 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
     assert fin['admitted'] is True
     assert 'inspect_engine' in _ids(fin['next_work']['runnable'])
 
+    # Verify causal Stage 1 + Stage 2 Decision Footage was recorded for RSI & Lab
+    from jiuwenswarm.factory import footage
+    assert (intent_dir / 'footage.jsonl').is_file()
+    assert (plan_dir / 'footage.jsonl').is_file()
+    intent_evs = [e['event'] for e in footage.read_footage(intent_dir)]
+    plan_evs = [e['event'] for e in footage.read_footage(plan_dir)]
+    assert {'intent.request', 'intent.grounded', 'intent.round_evaluated', 'intent.completed'} <= set(intent_evs)
+    assert {'planner.started', 'planner.selection', 'planner.capability_gap', 'planner.capability_resolved', 'planner.round_evaluated', 'planner.completed'} <= set(plan_evs)
+
 
 def test_seam2_scheduler_handoff_fails_closed_on_unverified_graph(tmp_path: Path):
     base_graph = {

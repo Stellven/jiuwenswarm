@@ -279,7 +279,7 @@ def _execute_tlc_runs(directory, model, module_name, cfg_builder, *, java, jar, 
             if violation is None:
                 tail = '\n'.join(output.strip().splitlines()[-20:])
                 raise RuntimeError(f'TLC failed without a verdict on the {name} check:\n{tail}')
-            entry.update(passed=False, violation={k: violation[k] for k in ('property', 'kind', 'sentence')})
+            entry.update(passed=False, violation={k: violation[k] for k in ('property', 'kind', 'sentence', 'causes', 'trace')})
             problems.append(violation['sentence'])
         runs.append(entry)
         if problems:

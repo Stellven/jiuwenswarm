@@ -16,10 +16,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from jiuwenswarm.factory import ai_planner, requirements as req, tla_graph
+from jiuwenswarm.factory import ai_planner, footage, requirements as req, tla_graph
 from jiuwenswarm.factory.redact import sanitize
 
 PREFIX = '/api/factory/planner'
@@ -215,7 +215,7 @@ class FactoryPlannerService:
             name: str(directory / name)
             for name in (
                 'contract.json', 'plan.json', 'graph.json', 'verification.json',
-                'task.json', 'ir.json', 'derivation.json', 'cc_resolution.json', 'cc_request.json',
+                'task.json', 'ir.json', 'derivation.json', 'cc_resolution.json', 'cc_request.json', 'footage.jsonl',
             )
             if (directory / name).is_file()
         }
@@ -244,7 +244,12 @@ class FactoryPlannerService:
                  if (f / 'ir.json').is_file()), None),
             derivation=_read_json(directory / 'derivation.json'),
             graph_tla_info=graph_tla_info,
+            footage_available=(directory / 'footage.jsonl').is_file(),
             outputs=outputs))
+
+    def footage(self, plan_id: str, include_upstream: bool = True) -> dict:
+        directory = self._directory(plan_id)
+        return footage.load_run_footage(directory, intent_root=self.intent_root, include_upstream=include_upstream)
 
     def graph_tla(self, plan_id):
         tla_path = self._directory(plan_id) / 'graph.tla'
@@ -559,6 +564,21 @@ def attach_planner_routes(app: FastAPI, *, service=None):
     @app.get(PREFIX + '/runs/{plan_id}/rounds/{number}/{name}')
     async def round_file(plan_id: str, number: int, name: str):
         return await call(service.round_file, plan_id, number, name)
+
+    @app.get(PREFIX + '/runs/{plan_id}/footage')
+    async def plan_footage(
+        plan_id: str,
+        include_upstream: bool = Query(True),
+        format: str = Query('json'),
+    ):
+        bundle = await call(service.footage, plan_id, include_upstream)
+        if format == 'jsonl':
+            return Response(
+                content=footage.render_footage_jsonl(bundle),
+                media_type='application/x-ndjson; charset=utf-8',
+                headers={'Content-Disposition': f'attachment; filename="{plan_id}-footage.jsonl"'},
+            )
+        return bundle
 
     @app.post(PREFIX + '/runs', status_code=202)
     async def start(request: Request):

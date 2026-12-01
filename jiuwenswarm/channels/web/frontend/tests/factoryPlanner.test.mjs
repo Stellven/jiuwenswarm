@@ -158,9 +158,10 @@ test('Unified Studio and embedded PlannerPage preserve studio routes and guard a
   assert.doesNotMatch(plannerPage, /window\.location\.hash\s*=\s*plannerHref\(id,\s*'live'\)/);
   assert.doesNotMatch(plannerPage, /href=\{plannerHref\(run\.id,\s*'live'\)\}/);
 
-  // Guard GraphTlaInspector against missing top-level graph.tla while exposing per-round Graph.tla
+  // Guard GraphTlaInspector against missing top-level graph.tla while exposing per-round Graph.tla & Decision Footage
   assert.match(plannerPage, /detail\.outputs\['graph\.tla'\]\s*&&\s*detail\.graph_tla_info\?\.present/);
   assert.match(plannerPage, /show\('tla'\)/);
+  assert.match(plannerPage, /factory-planner-download-footage/);
 
   // Slash-prefixed studio hashes also resolve cleanly
   assert.deepEqual(readFactoryEntry('#/software-factory/planner/plan-20261130-xyz'), {
