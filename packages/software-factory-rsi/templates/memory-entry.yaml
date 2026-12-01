@@ -1,0 +1,39 @@
+# One RSI memory entry per root cause, with every attempt made against it. Append only; section 9.
+# Aggregate results only; no hidden case identities.
+id: mem/<cause-class>/<short-name>
+cause_class: <implementation|harness|upstream_input|binding_composition|verifier|missing_cc>   # fixed by section 3
+target: {kind: <cc|verifier|planner|rsi_skill|rsi_code|policy>, name: <name>}
+root_cause: <one statement of the recurring cause>
+aliases: [<other wording of the same cause>, ...]
+status: <hypothesis|referee_confirmed|advisory|contradicted>
+opened_by: <opp/...>
+supersedes: <mem/... or null>       # a correction or a reviewed merge is a new record
+
+attempts:                           # in order; never edited or removed
+  - ledger_ref: led/...
+    change: <what was changed, one sentence>
+    rationale: <why it should address this cause>
+    prediction:                     # written by RSI before the lab runs; rejected if written after
+      registered_at: <UTC>
+      will_fix: [<failure signature visible in the shared telemetry>, ...]
+      must_not_break: [<success habit>, ...]
+    outcome:                        # copied from the Lab's and the referee's output; never written by RSI
+      source_refs: [<evidence bundle>, <qualification>]
+      reached: <critic_review|liveness|evaluation|fresh_runs|live>
+      result: <critic_rejected|invalid|no_improvement|qualified|promoted|rolled_back|retired>
+      fixed: <count or null>        # null is not 0
+      missed: <count or null>
+      unpredicted_regressions: <count or null>
+      pass_rate_change: <fraction or null>
+      guards_held: <true|false|null>
+    provenance:                     # stamped by the controller
+      cc: <name@version or null>
+      verifier: <version>
+      planner: <version>
+      library_workflow: <name@version or null>
+      rsi_skills: <improver_ref>
+      rsi_code: <version>
+      policy_version: <version>
+      model: <id>
+      machine: <id>
+      telemetry_window: {from: <UTC>, to: <UTC>}
