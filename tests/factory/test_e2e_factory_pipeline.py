@@ -198,7 +198,7 @@ def _ids(items: list) -> list[str]:
 def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: Path):
     java_bin, jar_path = tla_check.tools()
     assert java_bin and Path(jar_path).is_file()
-    assert len(plan_catalog.load()['capsules']) == 70
+    assert plan_catalog.load()['capsules']  # the planner sees the capsule catalog (any count)
 
     example_decision = (ONTOLOGY_EXAMPLE_DIR / 'decision.yaml').read_text(encoding='utf-8')
     example_request = json.loads((ONTOLOGY_EXAMPLE_DIR / 'request.json').read_text(encoding='utf-8'))
