@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = 'gpt-6.2-astra'  # the strongest model this setup has (Codex 0.171 on the Spark); override with
 # FACTORY_SCHEDULER_MODEL when a stronger one is available.
 TURN_TIMEOUT_S = 900
+UNAVAILABLE = 69  # EX_UNAVAILABLE: no Codex binary or sign-in; the turn never started
 CAPSULES = Path(__file__).with_name('scheduler_ccs')
 
 
@@ -62,6 +63,58 @@ def profile(home, task_id):
     return Path(home).resolve() / 'scheduler-agent' / task_id
 
 
+LOGIN_ENV = 'FACTORY_SCHEDULER_LOGIN'  # the sign-in file the host resolved, handed to the agent process
+
+
+def login_sources(home, task_id=None):
+    """Where the operator's Codex sign-in may be, in order: this task's agent profile (copied before), the file the
+    host handed over (FACTORY_SCHEDULER_LOGIN), the factory home's agent data, the Codex CLI's own (``~/.codex``),
+    and the JiuwenSwarm app's (the web UI's sign-in, ``<data dir>/subscription/codex-home``) last."""
+    found = []
+    if task_id:
+        found.append(profile(home, task_id) / 'data/subscription/codex-home/auth.json')
+    if os.environ.get(LOGIN_ENV):
+        found.append(Path(os.environ[LOGIN_ENV]).expanduser())
+    data = Path(os.environ.get('JIUWENSWARM_DATA_DIR') or Path.home() / '.jiuwenswarm').expanduser()
+    found += [Path(home).resolve() / 'agent-data/subscription/codex-home/auth.json', Path.home() / '.codex/auth.json',
+              data / 'subscription/codex-home/auth.json']
+    return found
+
+
+def operator_login():
+    """The operator's Codex sign-in outside any factory home: the Codex CLI's own, else the app's; or None."""
+    data = Path(os.environ.get('JIUWENSWARM_DATA_DIR') or Path.home() / '.jiuwenswarm').expanduser()
+    return next((path for path in (Path.home() / '.codex/auth.json', data / 'subscription/codex-home/auth.json')
+                 if path.is_file()), None)
+
+
+def login(home, task_id=None):
+    """The first sign-in file that exists, or None."""
+    return next((path for path in login_sources(home, task_id) if path.is_file()), None)
+
+
+def unavailable(home, task_id=None):
+    """Why a scheduler turn cannot start on this machine right now ([] when it can): the Codex binary and the
+    operator's Codex sign-in, as the agent process will find them. Checked before a turn so a missing setup fails
+    at once, not after the deadline."""
+    found = []
+    override = os.environ.get('FACTORY_SCHEDULER_CODEX_BIN')
+    if override:
+        if not Path(override).expanduser().is_file():
+            found.append(f'FACTORY_SCHEDULER_CODEX_BIN names no file ({override})')
+    else:
+        try:
+            from importlib.metadata import version
+            from codex_cli_bin import bundled_codex_path
+            if version('openai-codex-cli-bin') != '0.163.0' or not Path(bundled_codex_path()).is_file():
+                found.append('the bundled Codex binary is not the pinned 0.163.0; set FACTORY_SCHEDULER_CODEX_BIN')
+        except Exception:  # noqa: BLE001 - not installed
+            found.append('no Codex binary: install openai-codex-cli-bin or set FACTORY_SCHEDULER_CODEX_BIN')
+    if login(home, task_id) is None:
+        found.append('no Codex sign-in on this machine (run `codex login`)')
+    return found
+
+
 def configure(home, task_id):
     """This agent's own JiuwenSwarm profile and MCP configuration for one task; returns the MCP file."""
     home = Path(home).resolve()
@@ -70,16 +123,14 @@ def configure(home, task_id):
     for directory in (base, workspace, data, base / 'ccstore'):
         directory.mkdir(parents=True, exist_ok=True)
     auth = data / 'subscription' / 'codex-home' / 'auth.json'
-    if not auth.is_file():  # the operator's Codex login, shared read-only by copy
-        for source in (home / 'agent-data/subscription/codex-home/auth.json', Path.home() / '.codex/auth.json'):
-            if source.is_file():
-                auth.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                # Created private (0600) before any credential byte is written.
-                fd = os.open(auth, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, 'wb') as out, open(source, 'rb') as src:
-                    shutil.copyfileobj(src, out)
-                os.chmod(auth, 0o600)
-                break
+    source = None if auth.is_file() else login(home)  # the operator's Codex login, shared read-only by copy
+    if source is not None:
+        auth.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Created private (0600) before any credential byte is written.
+        fd = os.open(auth, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as out, open(source, 'rb') as src:
+            shutil.copyfileobj(src, out)
+        os.chmod(auth, 0o600)
     args = ['-m', 'jiuwenswarm.ccv2.agent_mcp', '--ccs', str(CAPSULES), '--store', str(base / 'ccstore'),
             '--workspace', str(workspace), '--grant', 'process.exec']
     env = {'FACTORY_HOME': str(home), 'FACTORY_TASK_ID': task_id, 'FACTORY_WORKSPACE': str(workspace),
@@ -194,7 +245,11 @@ def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None
     """Run one scheduler turn in its own process (own profile, transport and MCP server).
 
     ``turn``: the host-issued turn token; ``timeout``: the run's remaining budget, which caps the deadline.
-    Returns the process return code (124 on timeout)."""
+    Returns the process return code (124 on timeout; UNAVAILABLE at once when Codex or its sign-in is missing)."""
+    missing = unavailable(home, task_id)
+    if missing:
+        print('scheduler agent not available: ' + '; '.join(missing), file=sys.stderr)
+        return UNAVAILABLE
     turn_s, process_s = turn_seconds(timeout)
     argv = [sys.executable, '-m', 'jiuwenswarm.factory.scheduler_agent', '--home', str(home), '--task', task_id,
             '--node', node_id, '--attempt', str(attempt), '--timeout', str(turn_s), '--mode', mode]
@@ -203,6 +258,8 @@ def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None
     env = {k: v for k, v in os.environ.items() if not k.startswith('JIUWENSWARM_') and k != 'FACTORY_SCHEDULER_TURN'}
     if turn:
         env['FACTORY_SCHEDULER_TURN'] = turn
+    # The child drops JIUWENSWARM_* (its own transport settings), so it gets the sign-in this check found by path.
+    env[LOGIN_ENV] = str(login(home, task_id))
     env['PYTHONPATH'] = os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))]))
     try:
         return subprocess.run(argv, env=env, timeout=process_s).returncode

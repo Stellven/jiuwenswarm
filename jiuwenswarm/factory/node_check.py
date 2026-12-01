@@ -749,7 +749,15 @@ class CodexReviewer:
         self.identity = 'codex-exec' + (f':{model}' if model else '')
 
     def __call__(self, prompt):
-        with tempfile.TemporaryDirectory(prefix='factory-review-') as empty:
+        env = _clean_env()
+        with tempfile.TemporaryDirectory(prefix='factory-review-') as empty, \
+                tempfile.TemporaryDirectory(prefix='factory-review-home-') as private:
+            login = None if env.get('CODEX_HOME') else _codex_login()
+            if login is not None and login != Path.home() / '.codex/auth.json':
+                # The sign-in is the app's: a private copy outside the reviewer's sandbox, removed afterwards.
+                os.chmod(private, 0o700)
+                shutil.copyfile(login, Path(private) / 'auth.json')
+                env['CODEX_HOME'] = private
             schema, reply = Path(empty) / '.schema.json', Path(empty) / '.reply.json'
             schema.write_text(json.dumps(REVIEW_SCHEMA))
             argv = [self.codex, 'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-C', empty,
@@ -757,7 +765,7 @@ class CodexReviewer:
             if self.model:
                 argv += ['-m', self.model]
             done = subprocess.run(argv + ['-'], input=prompt, capture_output=True, text=True, encoding='utf-8',
-                                  timeout=self.timeout, cwd=empty, env=_clean_env())
+                                  timeout=self.timeout, cwd=empty, env=env)
             if done.returncode:
                 raise ExecutionError(f'codex exec exited {done.returncode}: {done.stderr.strip()[-300:]}')
             return reply.read_text(encoding='utf-8') if reply.exists() else done.stdout
@@ -787,9 +795,14 @@ def default_reviewer():
         if not os.environ.get('FACTORY_REVIEW_MODEL'):
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL')
         return OpenAIReviewer(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL'], os.environ['FACTORY_REVIEW_MODEL'], timeout)
-    if shutil.which('codex'):
+    if shutil.which('codex') and (os.environ.get('CODEX_HOME') or _codex_login() is not None):
         return CodexReviewer(os.environ.get('FACTORY_REVIEW_MODEL'), timeout)
     return None
+
+
+def _codex_login():
+    from .scheduler_agent import operator_login
+    return operator_login()
 
 
 # ---- running a check --------------------------------------------------------------------

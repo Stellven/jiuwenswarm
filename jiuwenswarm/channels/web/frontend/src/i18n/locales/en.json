@@ -5328,7 +5328,7 @@
       "noVerifiedPlans": "No succeeded Planner runs yet — run Stage 2 or upload a verified graph.json below.",
       "initBtn": "Initialize Scheduler Run",
       "initializing": "Initializing…",
-      "uploadGraph": "Or Paste / Upload Verified graph.json",
+      "uploadGraph": "Or Paste a Planning Run (graph, contract, plan, task)",
       "initCustomBtn": "Ingest Custom graph.json",
       "history": "Scheduled Factory Runs",
       "empty": "No scheduled runs yet. Send a verified graph.json from Stage 2 to initialize.",

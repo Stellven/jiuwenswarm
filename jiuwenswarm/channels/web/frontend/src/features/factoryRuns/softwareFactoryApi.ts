@@ -179,9 +179,10 @@ export type ScheduledRunDetail = {
 export type FinalizeNodeResponse = {
   node_id: string;
   admitted: boolean;
+  validated?: boolean;
   preview_only: boolean;
   brief: JsonRecord;
-  proposal: JsonRecord;
+  proposal: JsonRecord | null;
   final_record?: JsonRecord | null;
   diff?: DiffEntry[];
   edits?: JsonRecord | null;

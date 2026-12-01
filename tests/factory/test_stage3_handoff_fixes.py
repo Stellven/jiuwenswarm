@@ -1,0 +1,256 @@
+"""Stage 3 hand-off, after review of PR #19.
+
+- A planning run pasted as one JSON object is proven again with TLC and starts a rehearsal; a bare graph is refused
+  naming what is missing; a tampered proof claim is refused.
+- The planner writes preliminary node contracts with judges and the proof's parallel bounds; the hand-off checks
+  them and adds nothing.
+- Preview checks the planner's contract with its eligible capsules bound, without admitting it.
+- Without the scheduler agent, finalize and start fail at once (HTTP 503), and the agent's turn returns at once.
+- The cross-site guard: same origin, a trusted reverse proxy, or (no Origin) this machine only.
+- A short commit is pinned to the full commit it resolves to when the owned checkout is set up.
+
+Needs Java 11+ and FACTORY_TLA2TOOLS (the planner's TLC check), like test_e2e_factory_pipeline.py."""
+import asyncio
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+import pytest
+
+from jiuwenswarm.factory import ai_planner, requirements as req, scheduler, scheduler_agent, scheduler_handoff, tla_check
+from jiuwenswarm.factory.controller import Controller
+from jiuwenswarm.gateway.channel_manager.web import factory_scheduler_http as http
+
+from test_e2e_factory_pipeline import MUSE_CONTRACT, MUSE_DECOUPLED_IR
+
+
+def _tlc_ready():
+    try:
+        tla_check.tools()
+        return True
+    except tla_check.TlaUnavailable:
+        return False
+
+
+needs_tlc = pytest.mark.skipif(not _tlc_ready(), reason='the planner needs Java 11+ and FACTORY_TLA2TOOLS')
+
+
+@pytest.fixture(scope='module')
+def plan_dir(tmp_path_factory):
+    if not _tlc_ready():
+        pytest.skip('the planner needs Java 11+ and FACTORY_TLA2TOOLS')
+
+    async def invoke(_prompt, _system):
+        return {'text': json.dumps(MUSE_DECOUPLED_IR)}
+
+    directory = tmp_path_factory.mktemp('plan')
+    status = asyncio.run(ai_planner.synthesize(req.load(MUSE_CONTRACT), directory, invoke=invoke))
+    assert status['state'] == 'succeeded', status
+    return directory
+
+
+def bundle(plan_dir):
+    return {name: json.loads((plan_dir / f'{name}.json').read_text(encoding='utf-8'))
+            for name in ('graph', 'contract', 'plan', 'task')}
+
+
+def copy_run(plan_dir, target, **task_changes):
+    """A copy of the planning run directory with task.json changed (a stored run, not a paste)."""
+    shutil.copytree(plan_dir, target)
+    task = json.loads((target / 'task.json').read_text(encoding='utf-8'))
+    for key, value in task_changes.items():
+        task[key] = value
+    (target / 'task.json').write_text(json.dumps(task), encoding='utf-8')
+    return target / 'graph.json'
+
+
+def test_the_planner_writes_preliminary_contracts_with_judges_and_the_proofs_bounds(plan_dir):
+    from jiuwenswarm.factory import node_contract
+    contract = json.loads((plan_dir / 'contract.json').read_text(encoding='utf-8'))
+    nodes = node_contract.from_contract(contract)['nodes']
+    assert all(n['stage'] == 'preliminary' for n in nodes)
+    assert all(any(s['at'] == 'work.bound_ccs' for s in n['slots']) for n in nodes)
+    assert all(n['work']['eligible_ccs'] for n in nodes if n['kind'] in ('inspect', 'integrate'))
+    assert [p for n in nodes for p in node_contract.obligation_problems(n)] == []  # every judged output has a judge
+    proven = json.loads((plan_dir / 'graph.json').read_text(encoding='utf-8'))['execution_model']
+    parallel = json.loads((plan_dir / 'task.json').read_text(encoding='utf-8'))['constraints']['parallel']
+    assert parallel == dict(max_parallel=proven['max_parallel'], exclusive=proven['exclusive'])
+
+
+def test_a_pasted_planning_run_is_proven_again_and_starts_a_rehearsal(plan_dir, tmp_path):
+    started = scheduler_handoff.ingest_graph_for_scheduler(bundle(plan_dir), tmp_path / 'home')
+    assert 'inspect_engine' in [n['node_id'] for n in started['next_work']['to_finalize']]
+    assert (tmp_path / 'home' / 'planner_upload' / 'tlc').is_dir()  # TLC ran here on the pasted contract
+    with pytest.raises(ValueError, match='rehearsal only'):
+        scheduler_handoff.ingest_graph_for_scheduler(bundle(plan_dir), tmp_path / 'live', mode='live')
+    with pytest.raises(ValueError, match='missing contract.json, plan.json, task.json'):
+        scheduler_handoff.ingest_graph_for_scheduler(bundle(plan_dir)['graph'], tmp_path / 'bare')
+    partial = bundle(plan_dir)
+    del partial['task']
+    with pytest.raises(ValueError, match='missing task.json'):
+        scheduler_handoff.ingest_graph_for_scheduler(partial, tmp_path / 'partial')
+    lying = bundle(plan_dir)  # claims an exclusive map the contract does not imply; task.json agrees with the claim
+    lying['graph']['execution_model']['exclusive'] = {k: [] for k in lying['graph']['execution_model']['exclusive']}
+    lying['task']['constraints']['parallel']['exclusive'] = lying['graph']['execution_model']['exclusive']
+    with pytest.raises(ValueError, match='not what TLC derives'):
+        scheduler_handoff.ingest_graph_for_scheduler(lying, tmp_path / 'lying')
+
+
+def test_the_hand_off_refuses_parallel_bounds_beyond_the_proof(plan_dir, tmp_path):
+    task = json.loads((plan_dir / 'task.json').read_text(encoding='utf-8'))
+    proven = task['constraints']['parallel']['max_parallel']
+    wide = dict(task['constraints'], parallel=dict(task['constraints']['parallel'], max_nodes=proven + 1))
+    with pytest.raises(ValueError, match=f'the proof covers at most {proven}'):
+        scheduler_handoff.ingest_graph_for_scheduler(copy_run(plan_dir, tmp_path / 'wide', constraints=wide),
+                                                     tmp_path / 'h1')
+    other = dict(task['constraints'], parallel=dict(task['constraints']['parallel'], exclusive={}))
+    with pytest.raises(ValueError, match='exclusive differs'):
+        scheduler_handoff.ingest_graph_for_scheduler(copy_run(plan_dir, tmp_path / 'other', constraints=other),
+                                                     tmp_path / 'h2')
+
+
+def test_a_planner_contract_that_is_not_preliminary_is_refused_not_patched(plan_dir, tmp_path):
+    from jiuwenswarm.factory import node_contract
+    run = tmp_path / 'final'
+    copy_run(plan_dir, run)
+    contract = json.loads((run / 'contract.json').read_text(encoding='utf-8'))
+    contract['extensions'][node_contract.EXTENSION]['nodes'][0].pop('stage', None)
+    (run / 'contract.json').write_text(json.dumps(contract), encoding='utf-8')
+    with pytest.raises(ValueError, match='a planned node contract is'):
+        scheduler_handoff.ingest_graph_for_scheduler(run / 'graph.json', tmp_path / 'home')
+
+
+def test_a_live_run_takes_a_commit_hash_but_not_a_moving_ref(plan_dir, tmp_path):
+    task = json.loads((plan_dir / 'task.json').read_text(encoding='utf-8'))
+    for revision, ok in (('9048bad', True), ('9048bad8d6e3a0f9f1726e238e451181c7e02613', True), ('HEAD', False)):
+        source = dict(task.get('source') or {}, subpath='src', pre_integration_commit=revision)
+        graph = copy_run(plan_dir, tmp_path / f'run-{revision}', source=source)
+        if ok:
+            scheduler_handoff.ingest_graph_for_scheduler(graph, tmp_path / revision, mode='live')
+        else:
+            with pytest.raises(ValueError, match='not a commit'):
+                scheduler_handoff.ingest_graph_for_scheduler(graph, tmp_path / revision, mode='live')
+
+
+def test_the_owned_checkout_pins_a_short_commit_to_the_full_one(tmp_path):
+    checkout = tmp_path / 'agent-workspace' / 'src'
+    checkout.mkdir(parents=True)
+    git = lambda *a: subprocess.run(['git', '-C', str(checkout), *a], check=True, capture_output=True, text=True)
+    git('init', '-q')
+    (checkout / 'a.txt').write_text('a\n')
+    git('add', '-A')
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base')
+    full = git('rev-parse', 'HEAD').stdout.strip()
+    controller = Controller(tmp_path)
+    try:
+        source = dict(subpath='src', pre_integration_commit=full[:9])
+        controller._init_owned_source(source)
+        assert source['pre_integration_commit'] == full
+        for wrong in ('HEAD', '0' * 9):
+            with pytest.raises(ValueError, match='differs from task'):
+                controller._init_owned_source(dict(subpath='src', pre_integration_commit=wrong))
+    finally:
+        controller.store.close()
+
+
+def test_preview_checks_the_planner_contract_and_admits_nothing(plan_dir, tmp_path):
+    started = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', tmp_path / 'home')
+    task_id = started['task_id']
+    shown = scheduler_handoff.finalize_node(tmp_path / 'home', task_id, node_id='inspect_engine', preview_only=True)
+    assert shown['validated'] is True and shown['admitted'] is False, shown.get('problems')
+    assert shown['proposal']['work']['bound_ccs']
+    assert shown['proposal']['verifiers'] == shown['preliminary']['verifiers']  # the planner's judges, as written
+    with Controller(tmp_path / 'home').store as store:
+        assert scheduler.recorded_finals(store, task_id) == []
+        assert 'inspect_engine' in [n['node_id'] for n in scheduler.next_work(store, task_id)['to_finalize']]
+
+
+def test_without_the_scheduler_agent_finalize_and_start_fail_at_once(plan_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler_agent, 'unavailable', lambda home, task_id=None: ['no Codex sign-in on this machine'])
+    app = FastAPI()
+    service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
+                                                                             planner_root=tmp_path / 'planner'))
+    origin = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
+        assert made.status_code == 201, made.text
+        run_id = made.json()['run_id']
+        refused = client.post(f'/api/factory/scheduler/runs/{run_id}/finalize', json={'node_id': 'inspect_engine'},
+                              headers=origin)
+        assert refused.status_code == 503
+        assert refused.json()['detail']['problems'] == ['no Codex sign-in on this machine']
+        assert client.post(f'/api/factory/scheduler/runs/{run_id}/start', headers=origin).status_code == 503
+        preview = client.post(f'/api/factory/scheduler/runs/{run_id}/finalize',
+                              json={'node_id': 'inspect_engine', 'preview_only': True}, headers=origin)
+        assert preview.status_code == 200 and preview.json()['validated'] is True
+        bare = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)['graph']}, headers=origin)
+        assert bare.status_code == 422
+    assert service.scheduler_runner is None
+    assert len(list((tmp_path / 'sched').iterdir())) == 1  # the refused hand-off left nothing behind
+    # The agent's own entry point returns at once with its own exit code, which closes the turn as unavailable.
+    assert scheduler_agent.run_subprocess(tmp_path, 'task', 'node') == scheduler_agent.UNAVAILABLE
+
+
+def test_scheduler_agent_finds_the_sign_in_the_agent_process_will_use(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv('JIUWENSWARM_DATA_DIR', raising=False)
+    monkeypatch.delenv(scheduler_agent.LOGIN_ENV, raising=False)
+    monkeypatch.setenv('FACTORY_SCHEDULER_CODEX_BIN', str(tmp_path / 'no-codex'))
+    home = tmp_path / 'factory'
+    found = scheduler_agent.unavailable(home)
+    assert any('FACTORY_SCHEDULER_CODEX_BIN' in p for p in found) and any('sign-in' in p for p in found)
+    (tmp_path / 'no-codex').write_text('#!/bin/sh\n')
+    app = tmp_path / '.jiuwenswarm/subscription/codex-home/auth.json'  # the app's (web UI) sign-in counts, last
+    app.parent.mkdir(parents=True)
+    app.write_text('{"app": 1}')
+    assert scheduler_agent.unavailable(home) == [] and scheduler_agent.login(home) == app
+    cli = tmp_path / '.codex/auth.json'  # the Codex CLI's own sign-in comes first
+    cli.parent.mkdir()
+    cli.write_text('{"cli": 1}')
+    assert scheduler_agent.login(home) == cli
+    copied = scheduler_agent.profile(home, 'task') / 'data/subscription/codex-home/auth.json'  # a task's copy first
+    copied.parent.mkdir(parents=True)
+    copied.write_text('{"copy": 1}')
+    assert scheduler_agent.login(home, 'task') == copied
+    monkeypatch.setenv(scheduler_agent.LOGIN_ENV, str(app))  # what the host hands the agent process wins next
+    assert scheduler_agent.login(home) == app
+
+
+def request(origin=None, host='factory.internal:19000', client='127.0.0.1', forwarded=None):
+    headers = {'host': host, **({'origin': origin} if origin else {}),
+               **({'x-forwarded-host': forwarded} if forwarded else {})}
+    return SimpleNamespace(headers=headers, client=SimpleNamespace(host=client))
+
+
+@pytest.mark.parametrize('case, ok', [
+    (dict(origin='http://factory.internal:19000'), True),                       # same origin
+    (dict(), True),                                                              # no Origin, from this machine
+    (dict(client='::ffff:127.0.0.1'), True),                                     # ... over a dual-stack socket
+    (dict(client='10.0.0.7'), False),                                            # no Origin, from the network
+    (dict(origin='https://studio.example', forwarded='studio.example'), True),   # a reverse proxy on this machine
+    (dict(origin='https://studio.example', forwarded='studio.example', client='10.0.0.7'), False),  # anyone else
+    (dict(origin='https://evil.example'), False),
+    (dict(origin='null'), False),
+    (dict(origin='http://localhost:5175', host='127.0.0.1:19000'), True),       # the local dev proxy
+    (dict(origin='http://localhost:8000', host='127.0.0.1:19000'), False),      # another local page
+])
+def test_cross_site_guard(case, ok, monkeypatch):
+    monkeypatch.delenv('FACTORY_TRUSTED_PROXIES', raising=False)
+    monkeypatch.delenv('FACTORY_TRUSTED_ORIGINS', raising=False)
+    if ok:
+        http.check_origin(request(**case))
+    else:
+        with pytest.raises(HTTPException):
+            http.check_origin(request(**case))
+
+
+def test_cross_site_guard_trusts_named_proxies_and_origins(monkeypatch):
+    monkeypatch.setenv('FACTORY_TRUSTED_PROXIES', '10.0.0.7')
+    http.check_origin(request(origin='https://studio.example', forwarded='studio.example', client='10.0.0.7'))
+    http.check_origin(request(client='10.0.0.7'))
+    monkeypatch.setenv('FACTORY_TRUSTED_ORIGINS', 'https://ops.example/')
+    http.check_origin(request(origin='https://ops.example', client='10.0.0.9'))

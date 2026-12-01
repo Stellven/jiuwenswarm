@@ -279,8 +279,13 @@ class Controller:
         if not checkout.is_relative_to(workspace) or not checkout.is_dir():
             raise ValueError('Existing isolated source checkout required')
         result = subprocess.run(['git','-C',str(checkout),'rev-parse','HEAD'],capture_output=True,text=True,check=True)
-        if result.stdout.strip() != source['pre_integration_commit']:
+        # The task may name the commit by a unique prefix: it is pinned as the full commit it resolves to here.
+        pinned = subprocess.run(['git', '-C', str(checkout), 'rev-parse', '--verify', '--quiet',
+                                 str(source['pre_integration_commit']) + '^{commit}'], capture_output=True, text=True)
+        if (pinned.returncode or not re.fullmatch(r'[0-9a-f]{7,40}', str(source['pre_integration_commit']))
+                or result.stdout.strip() != pinned.stdout.strip()):
             raise ValueError('Owned source revision differs from task')
+        source['pre_integration_commit'] = pinned.stdout.strip()
         if subprocess.run(['git','-C',str(checkout),'status','--porcelain','--untracked-files=all'],capture_output=True,text=True,check=True).stdout:
             raise ValueError('Initial source must be clean')
 
@@ -613,6 +618,12 @@ class Controller:
             try:
                 # Also reconciles on ordinary run, making restart safe by default.
                 self._reconcile(task_id)
+                if self.scheduler is None:  # the scheduler agent (Codex) finalizes nodes: stop now if it cannot run
+                    from . import scheduler as _sched
+                    from .scheduler_agent import unavailable
+                    if _sched.next_work(self.store, task_id).get('to_finalize') and (missing := unavailable(self.home, task_id)):
+                        state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
+                        return self._finish(task_id, state, 'paused')
                 from .parallel import settings
                 cap, per_node, worktrees = settings(task)
                 if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
@@ -820,7 +831,7 @@ class Controller:
                 if not pending(key):
                     tries.pop(key, None)
                     break
-                if ended['outcome'] == 'owner_decision_needed':
+                if ended['outcome'] in ('owner_decision_needed', 'unavailable'):
                     stuck.append(key)
                     break
             else:
@@ -887,7 +898,7 @@ class Controller:
                 ended = sched.close_turn(self.store, task_id, turn['turn_id'], code)
                 outcomes[key] = ended['outcome']
                 self._scheduler_requests(task_id)
-                if ended['outcome'] in {'revised', 'cc_requested', 'replan_requested', 'owner_decision_needed'}:
+                if ended['outcome'] in {'revised', 'cc_requested', 'replan_requested', 'owner_decision_needed', 'unavailable'}:
                     break
             had.append(key)
         self._save(task_id, state)
