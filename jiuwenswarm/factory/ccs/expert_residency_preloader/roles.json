@@ -1,0 +1,21 @@
+{
+  "capabilities": {
+    "check_ranking": "tool",
+    "verify": "tool"
+  },
+  "format": "factory-roles/1",
+  "materials": {
+    "expert_residency_preloader": "component",
+    "gate_sample": "reference",
+    "gate_verifier": "reference",
+    "guide": "skill",
+    "method": "method",
+    "ontology": "reference",
+    "ranking_loader_sample": "reference",
+    "ranking_verifier": "reference",
+    "source_map": "reference",
+    "spark_profile": "method",
+    "validation": "reference",
+    "verifier": "reference"
+  }
+}

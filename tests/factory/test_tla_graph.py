@@ -247,17 +247,22 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
     rec = json.loads((run_dir / 'plan-record.json').read_text(encoding='utf-8'))
     assert {'contract.json', 'plan.json', 'graph.json', 'verification.json', 'task.json'} == set(rec['outputs'])
 
-    # Direct controller.init_task(task.json) -> contract.json + plan.json -> scheduler.next_work!
+    # Direct controller.init_task(task.json) -> preliminary contract.json + plan.json -> finalize -> runnable!
+    from jiuwenswarm.factory import scheduler_handoff
     ctrl = controller.Controller(tmp_path / 'factory-home')
     try:
         tid = ctrl.init_task(run_dir / 'task.json')
         work = scheduler.next_work(ctrl.store, tid)
         assert work['schema'] == 'factory.next-work/1'
-        assert [r['node_id'] for r in work['runnable']] == ['inspect_engine']
+        assert [r['node_id'] for r in work['to_finalize']] == ['inspect_engine']
+        assert work['runnable'] == []
         assert 'preflight_cache' in work['waiting']
-        assert work['runnable'][0]['limits_left']['turns'] == 10
     finally:
         ctrl.store.close()
+    fin = scheduler_handoff.finalize_node(tmp_path / 'factory-home', tid, node_id='inspect_engine')
+    assert fin['admitted'] is True
+    assert [r['node_id'] for r in fin['next_work']['runnable']] == ['inspect_engine']
+    assert fin['next_work']['runnable'][0]['limits_left']['turns'] == 10
 
     # Replay check compares generated contract.json + plan.json
     verdicts = ai_planner.replay(run_dir)

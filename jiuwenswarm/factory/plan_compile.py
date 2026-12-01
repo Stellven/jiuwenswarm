@@ -136,11 +136,13 @@ def _expand_merge_steps(steps: list[dict], ir: dict, units: dict, cap_to_unit: d
             for cid in s.get('capsules') or []:
                 if cid in cap_to_unit and cap_to_unit[cid] in diffs:
                     unit_to_integrate[cap_to_unit[cid]] = s['id']
-    if len(unit_to_integrate) < 2:
+    if len(unit_to_integrate) < 2 or not (set(diffs) <= set(unit_to_integrate)):
         return steps
 
     combine_step = merge_steps[0]
     existing_ids = {s['id'] for s in steps}
+    integrate_ids = set(unit_to_integrate.values())
+    extra_combine_deps = [d for d in (combine_step.get('depends_on') or []) if d not in integrate_ids]
     expanded: list[dict] = []
     for mst in stages:
         mid = mst['id']
@@ -148,6 +150,10 @@ def _expand_merge_steps(steps: list[dict], ir: dict, units: dict, cap_to_unit: d
             return steps
         deps = [unit_to_integrate.get(m, m) for m in mst['members']]
         is_final = mid == 'combine'
+        if is_final:
+            for extra in extra_combine_deps:
+                if extra not in deps:
+                    deps.append(extra)
         expanded.append(dict(
             combine_step if is_final else {},
             id=mid,
@@ -192,6 +198,13 @@ def _toposort_with_priority(steps: list[dict], priority: list[list[str]], cap_to
             done.add(sid)
             del pending[sid]
     return ordered, eff_deps
+
+
+def _judged(output: dict) -> dict:
+    """Verifier entry for an output without a capsule verifier: diff/evidence outputs with criteria get blocking review."""
+    if output.get('kind') in {'diff', 'evidence'} and output.get('criteria'):
+        return dict(output=output['name'], review=True)
+    return dict(output=output['name'])
 
 
 def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
@@ -278,13 +291,15 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
            f"mode={cc_resolution['selection_mode']}, resolved={[r['part'] + '->' + r['capsule'] for r in cc_resolution['part_resolutions']]}")
     derive('steps', 'autonomous_topology', f'{len(ordered_steps)} steps: ' + ' -> '.join(s['id'] for s in ordered_steps))
 
-    def authority(key, step_key, capability=None, ws_override=None):
+    def authority(key, step_key, capability=None, ws_override=None, extra_capabilities=()):
         effects = {'process.exec'}
         workspace = ws_override or WORKSPACE[step_key]
         effects |= {'workspace.read'} if workspace in {'read', 'write'} else set()
         effects |= {'workspace.write'} if workspace == 'write' else set()
-        if capability:
-            effects |= set(plan_catalog.capability(catalog, capability)['changes'])
+        for cap_name in [*( [capability] if capability else [] ), *extra_capabilities]:
+            cap_rec = plan_catalog.capability(catalog, cap_name) if cap_name else None
+            if cap_rec:
+                effects |= set(cap_rec['changes'])
         if effects - allowed:
             problems.append(f'infeasible_authority: step {key} needs {sorted(effects - allowed)}, '
                             f'which the task does not allow')
@@ -310,14 +325,28 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         if extra and outputs:
             outputs[0]['criteria'] = (outputs[0].get('criteria', []) + [_clip(c) for c in extra])[:MAX_CRITERIA]
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
+        verifier_caps = [v['verifier'] for v in verifiers if isinstance(v, dict) and v.get('verifier')]
+        dedup_helpful = list(dict.fromkeys(helpful))[:12]
+        eligible = [c for c in dict.fromkeys(helpful) if c in capsules][:24]
+        if not eligible and 'factory.source_workbench' in capsules:
+            eligible = ['factory.source_workbench']
         entry = dict(
-            node_id=key, kind=kind, objective=_clip(objective)[:300],
+            node_id=key, kind=kind, stage='preliminary', objective=_clip(objective)[:300],
             requirement_ids=sorted(set(requirement_ids)),
             predecessors=list(dict.fromkeys(predecessors)), inputs=inputs, outputs=outputs,
             evidence_obligations=evidence, node_limits=limits(key, step_key, step_limits),
-            authority_ceiling=authority(key, step_key, capability, ws_override=ws_override),
-            work=dict(helpful_ccs=list(dict.fromkeys(helpful)), **({'capability': capability} if capability else {})),
+            authority_ceiling=authority(key, step_key, capability, ws_override=ws_override, extra_capabilities=verifier_caps),
+            work=dict(
+                helpful_ccs=dedup_helpful,
+                **({'eligible_ccs': eligible} if eligible else {}),
+                **({'capability': capability} if capability else {}),
+            ),
             verifiers=verifiers, hands_to='',
+            slots=[dict(
+                id='bind', at='work.bound_ccs', kind='ccs',
+                **{'from': 'work.eligible_ccs, the capsule catalog and what failed before for this node.'},
+            )],
+            briefing=dict(summary=_clip(objective)[:300]),
         )
         if not entry['predecessors']:
             entry.pop('predecessors')
@@ -369,6 +398,9 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     pairs_map = {frozenset((p['a'], p['b'])): p for p in interference(unit_components(units, catalog))}
     merge_ids = [s['id'] for s in ordered_steps if s['kind'] == 'merge']
     ancestors: dict[str, set[str]] = {}
+    for st in ordered_steps:
+        p = list(eff_deps[st['id']])
+        ancestors[st['id']] = set(p) | {a for dep in p for a in ancestors.get(dep, ())}
 
     def _pull_inputs(consumer_kind: str, preds: list[str], *, preferred_kinds: tuple[str, ...] | None = None,
                      all_matching: bool = False, skip_ports: set[str] | None = None) -> list[dict]:
@@ -423,7 +455,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'preflight', step['objective'], preds, inputs, outputs,
-                [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs], [],
+                [_judged(o) for o in outputs], [],
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             if unit_lbl in preflight:
@@ -443,7 +475,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
-                [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs], desc_ids,
+                [_judged(o) for o in outputs], desc_ids,
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             node_by_id[sid] = entry
@@ -469,11 +501,15 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 verifiers.append(dict(output=name, verifier=cid + '.verify',
                                       stage='fixture' if has_pack_v else 'native CC execution', review=True))
                 if has_pack_v:
+                    pack_name = 'converted_pack' if sum(
+                        1 for c in diff_caps
+                        if capsules[c]['component'].get('change_kind') == 'converter' and 'verify_pack' in capsules[c]['verifiers']
+                    ) == 1 else f'converted_pack_{idx + 1}'
                     pack_criteria = [_clip(c['statement']) for c in matched_ac] or [
                         f'Converted weight pack passes {cid}.verify_pack and lists per-file sha256 and tensor census.'
                     ]
-                    outputs.append(dict(name='converted_pack', kind='evidence', criteria=pack_criteria[:MAX_CRITERIA]))
-                    verifiers.append(dict(output='converted_pack', verifier=cid + '.verify_pack',
+                    outputs.append(dict(name=pack_name, kind='evidence', criteria=pack_criteria[:MAX_CRITERIA]))
+                    verifiers.append(dict(output=pack_name, verifier=cid + '.verify_pack',
                                           stage='native CC execution', review=True))
                 if cid in cap_to_unit:
                     covered.append(cap_to_unit[cid])
@@ -486,7 +522,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                          criteria=[_clip(step['objective'])])
                     for o in (raw_outs or [{}])
                 ]
-                verifiers = [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs]
+                verifiers = [_judged(o) for o in outputs]
             cap_ver = (diff_caps[0] + '.verify') if diff_caps else None
             diff_units_covered[sid] = sorted(set(covered))
             entry = node(
@@ -578,7 +614,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         dict(name='image', kind='image', required=False,
                              criteria=['Optional: a factory-built image of the final build with its build receipt.']),
                     ]
-                verifiers = [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs]
+                verifiers = [_judged(o) for o in outputs]
                 entry = node(
                     sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
                     build_reqs, scaps + HELPFUL['build'],
@@ -659,12 +695,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         ]
         verifiers = []
         for idx, o in enumerate(outputs):
-            ventry: dict = {'output': o['name']}
             if idx == 0 and verifier_cap and o['kind'] in {'diff', 'evidence'}:
-                ventry['verifier'] = verifier_cap
-            if o['kind'] in {'diff', 'evidence'}:
-                ventry['review'] = True
-            verifiers.append(ventry)
+                verifiers.append({'output': o['name'], 'verifier': verifier_cap, 'review': True})
+            else:
+                verifiers.append(_judged(o))
 
         for cid in scaps:
             if cid in selected_reasons:

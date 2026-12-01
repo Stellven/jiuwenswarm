@@ -1,0 +1,131 @@
+cc: '2'
+id: engine.build_expert_residency_preloader
+version: 1.0.0
+materials:
+  guide:
+    path: GUIDE.md
+  method:
+    path: METHOD.md
+  spark_profile:
+    path: SPARK-PROFILE.md
+  ontology:
+    path: ONTOLOGY.yaml
+  source_map:
+    path: SOURCE-MAP.md
+  validation:
+    path: VALIDATION.md
+  expert_residency_preloader:
+    path: components/expert_residency_preloader/component.yaml
+  gate_sample:
+    path: samples/preload_gate.cpp
+  ranking_loader_sample:
+    path: samples/ranking_loader.cpp
+  gate_verifier:
+    path: helpers/verify_gate.py
+  ranking_verifier:
+    path: helpers/verify_ranking.py
+  verifier:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  check_ranking:
+    does: Validate an offline expert-frequency N-ranking payload and compute bounded pre-generation cache slot preloading and ahead-of-need warming headroom without loading the model.
+    takes:
+      ranking: json
+      layers:
+        kind: json
+        optional: true
+      experts_per_layer:
+        kind: json
+        optional: true
+      cache_slots:
+        kind: json
+        optional: true
+      max_preload_share:
+        kind: json
+        optional: true
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks: json
+      plan: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  verify:
+    does: Check a candidate residency-policy expert preloader diff for allowed source scope, independent default-off LLAMA_EXPERT_PRELOAD gate parity, activation/stats INFO markers, offline N-ranking loader validation, and cache-slot arbitration with expert-fetch warming.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned llama.cpp Git checkout.
+      diff_path:
+        kind: text
+        optional: true
+        description: Optional patch file against checkout; omit to inspect working tree changes against HEAD.
+      env_gate:
+        kind: text
+        optional: true
+        description: Environment switch gating offline preloading (default LLAMA_EXPERT_PRELOAD).
+      ranking_path:
+        kind: text
+        optional: true
+        description: Optional offline N-ranking JSON file to validate alongside the candidate diff.
+      markers:
+        kind: json
+        optional: true
+        description: Additional required INFO marker substrings.
+        schema:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+    gives:
+      done:
+        kind: json
+        description: True iff every mandatory static scope, gate, N-ranking, marker, and slot-arbitration check passed.
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required:
+            - name
+            - status
+            - stage
+            - detail
+            properties:
+              name:
+                type: string
+              status:
+                enum:
+                - pass
+                - fail
+                - skipped
+                - inconclusive
+                - info
+              stage:
+                enum:
+                - native CC execution
+                - compile
+              detail:
+                type: string
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec

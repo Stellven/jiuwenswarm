@@ -277,10 +277,36 @@ def test_single_capsule_compiles_without_merge_and_seeds(store, tmp_path):
     assert len(seeded['nodes']) == 4 and seeded['history'][0]['planner'] == ai_planner.PLANNER
 
 
-def test_official_compose_ttft_contract_end_to_end(store, tmp_path):
-    """6-compose-ttft-features escalates residency-policy gap to cc_request.json -> awaiting_cc,
-    reloads once CCv2 preloader lands, compiles decoupled Plan IR, passes M1+M2+TLC, and seeds."""
+def _ccs_without_preloader(tmp_path: Path) -> Path:
+    """Create a symlinked CC root omitting ``expert_residency_preloader`` to exercise ``awaiting_cc`` -> ``resume``."""
+    base = tmp_path / 'ccs_without_preloader'
+    base.mkdir(parents=True, exist_ok=True)
+    for item in plan_catalog.CCS.iterdir():
+        if item.name == 'expert_residency_preloader':
+            continue
+        dest = base / item.name
+        if not dest.exists():
+            dest.symlink_to(item.resolve())
+    return base
+
+
+def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch):
+    """6-compose-ttft-features resolves out-of-the-box with shipped expert_residency_preloader, AND
+    escalates residency-policy gap to cc_request.json -> awaiting_cc -> resume when preloader is absent."""
     compose = req.load(COMPOSE_INPUT)
+
+    # 0. Shipped 71-CC library resolves all 3 parts of 6-compose-ttft-features with zero gaps
+    shipped_sel = plan_select.context(compose, plan_catalog.reload(None))
+    assert shipped_sel['missing_capabilities'] == []
+    assert shipped_sel['cc_resolution']['part_to_capsule'] == {
+        'residency-policy': 'engine.build_expert_residency_preloader',
+        'expert-fetch': 'routing.build_expert_demand_predictor',
+        'telemetry': 'observability.build_runtime_event_recorder',
+    }
+
+    # Exercise the awaiting_cc -> resume lifecycle against a pre-preloader catalog
+    monkeypatch.setattr(plan_catalog, 'CCS', _ccs_without_preloader(tmp_path))
+    plan_catalog.reload(None)
     sel_gap = plan_select.context(compose)
     # Expert-fetch & telemetry resolve automatically from catalog; residency-policy requires offline preloading
     assert sel_gap['cc_resolution']['part_to_capsule'] == {
@@ -773,10 +799,12 @@ def test_model_missing_capabilities_escalates_and_catalog_reloads(tmp_path, monk
     ]
 
 
-def test_http_awaiting_cc_and_resume_endpoint(tmp_path):
+def test_http_awaiting_cc_and_resume_endpoint(tmp_path, monkeypatch):
     """HTTP detail exposes cc_request + cc_resolution, and POST .../resume completes awaiting_cc runs."""
     from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService, attach_planner_routes
 
+    monkeypatch.setattr(plan_catalog, 'CCS', _ccs_without_preloader(tmp_path))
+    plan_catalog.reload(None)
     compose = req.load(COMPOSE_INPUT)
     runs_root = tmp_path / 'runs'
     cc_root = tmp_path / 'http_cc_root'
@@ -843,7 +871,12 @@ def test_planner_http_boundaries(tmp_path, monkeypatch):
     attach_planner_routes(app, service=FactoryPlannerService(tmp_path / 'runs'))
     api = TestClient(app)
     listing = api.get('/api/factory/planner/requirements').json()
-    assert [r['id'] for r in listing['requirements']] == ['6-compose-ttft-features', 'muse-q2-ttft-v2', 'star-deepseek-v2']
+    assert [r['id'] for r in listing['requirements']] == [
+        '6-compose-ttft-features',
+        'muse-nvfp4-preload',
+        'muse-q2-ttft-v2',
+        'star-deepseek-v2',
+    ]
     assert all(r['problems'] == [] for r in listing['requirements'])
     assert all(r['schema'] == 'intent.contract/2' and r['raw_yaml'] for r in listing['requirements'])
     assert 'tlc' in listing['environment']

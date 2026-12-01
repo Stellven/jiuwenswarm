@@ -176,10 +176,19 @@ def _ids(items: list) -> list[str]:
     return [x['node_id'] if isinstance(x, dict) else str(x) for x in items]
 
 
-def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: Path):
+def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: Path, monkeypatch):
     java_bin, jar_path = tla_check.tools()
     assert java_bin and Path(jar_path).is_file()
-    assert len(plan_catalog.load()['capsules']) == 70
+    assert len(plan_catalog.reload(None)['capsules']) >= 71
+
+    # Simulate pre-preloader catalog so request_cc overlay creation is exercised end-to-end
+    base_ccs = tmp_path / 'ccs_without_preloader'
+    base_ccs.mkdir()
+    for item in plan_catalog.CCS.iterdir():
+        if item.name != 'expert_residency_preloader':
+            (base_ccs / item.name).symlink_to(item.resolve())
+    monkeypatch.setattr(plan_catalog, 'CCS', base_ccs)
+    plan_catalog.reload(None)
 
     example_decision = (ONTOLOGY_EXAMPLE_DIR / 'decision.yaml').read_text(encoding='utf-8')
     example_request = json.loads((ONTOLOGY_EXAMPLE_DIR / 'request.json').read_text(encoding='utf-8'))

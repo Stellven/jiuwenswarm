@@ -163,8 +163,14 @@ def build_m1_inputs(
     known_req_ids = list(known.get('checks', {}).keys()) + list(known.get('metrics', []))
     known_req_set = set(known_req_ids)
 
-    used_nids: set[str] = set()
+    used_nids: set[str] = {'planner', 'intention_compiler', 'intent_compiler'}
     nid_map = {n['node_id']: _unique_slug(n['node_id'], used_nids, prefix='n', max_len=31) for n in nodes}
+
+    out_port_map: dict[tuple[str, str], str] = {}
+    for n in nodes:
+        used_ports_for_node: set[str] = set()
+        for out in n.get('outputs') or []:
+            out_port_map[(n['node_id'], out['name'])] = _unique_slug(out['name'], used_ports_for_node, prefix='out', max_len=31)
 
     consumed_nodes = {
         i['from'].partition('.')[0]
@@ -356,7 +362,7 @@ def build_m1_inputs(
                     'accepted_ref': None,
                     'future': {
                         'producer_node': nid_map.get(prod_raw, _slug(prod_raw, prefix='n', max_len=31)),
-                        'port': _slug(prod_port, prefix='out', max_len=31),
+                        'port': out_port_map.get((prod_raw, prod_port), _slug(prod_port, prefix='out', max_len=31)),
                         'artifact_type': art_type,
                     },
                 })
@@ -369,7 +375,7 @@ def build_m1_inputs(
 
         used_out_ports: set[str] = set()
         for out in node.get('outputs') or []:
-            oname = _unique_slug(out['name'], used_out_ports, prefix='out', max_len=31)
+            oname = out_port_map.get((raw_nid, out['name'])) or _unique_slug(out['name'], used_out_ports, prefix='out', max_len=31)
             okind = _slug(out.get('kind') or 'evidence', prefix='art', max_len=31)
             oreq = bool(out.get('required', True))
             m1_outputs.append({'name': oname, 'artifact_type': okind, 'required': oreq})
@@ -473,7 +479,7 @@ def build_m1_inputs(
         'policy_ref': {'id': 'plan_policy.json', 'sha256': _sha(policy)},
         'plan_source': 'planned',
         'nodes': m1_nodes,
-        'coverage': coverage_entries[:60],
+        'coverage': coverage_entries,
         'topic_hints': [],
         'limits': {'time_s': agg_time, 'model_calls': agg_calls, 'memory_mb': agg_mem},
         'notes': f'Bridged M1 verification of {input_id(task_input) or "task"}',

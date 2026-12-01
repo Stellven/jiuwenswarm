@@ -150,7 +150,14 @@ def unit_name(capsule_id):
     """Short unique step name of a capsule (e.g. engine.build_expert_weight_cache -> cache)."""
     if capsule_id in _UNIT_OVERRIDES:
         return _UNIT_OVERRIDES[capsule_id]
-    return capsule_id.rsplit('.', 1)[-1].removeprefix('build_').rsplit('_', 1)[-1]
+    leaf = capsule_id.rsplit('.', 1)[-1].removeprefix('build_')
+    tail = leaf.rsplit('_', 1)[-1]
+    cleaned = re.sub(r'[^a-z0-9_]', '_', tail.lower()).strip('_')
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = re.sub(r'[^a-z0-9_]', '_', leaf.lower()).strip('_')
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = 'u_' + (cleaned or 'cap')
+    return cleaned[:20]
 
 
 def _hardware(spec, target):
@@ -434,6 +441,8 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
 
         core_part_toks = _tokens(pname_low.replace('-', ' ')) - GENERIC_PART_WORDS
         domain_syns = set(_PART_DOMAIN_SYNONYMS.get(pname_low, set()))
+        if pname_low == 'residency-policy' and not need_preload:
+            domain_syns -= {'preload', 'preloader', 'preloaded', 'ranking'}
         feature_toks = _tokens(' '.join([
             str(pchange.get('form_added') or cterm.get('form_added') or ''),
             str(pspec.get('why') or ''),
@@ -469,6 +478,9 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
             elif need_preload and not prof['offline_preload']:
                 capable = False
                 insufficient_reason = _nearest_insufficiency(cap, prof, pname, need_preload=need_preload, rejected_reason=None)
+            elif pname_low == 'residency-policy' and not need_preload and prof['offline_preload']:
+                capable = False
+                insufficient_reason = 'Implements offline N-ranking pre-generation preloading; task requests demand-only residency cache without N-ranking.'
             elif not is_known_part and not (core_part_toks & prof['head_tokens']):
                 capable = False
                 insufficient_reason = _nearest_insufficiency(cap, prof, pname, need_preload=need_preload, rejected_reason=None)
@@ -485,6 +497,8 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
                     score += 0.5
                 if need_preload and prof['offline_preload']:
                     score += 5.0
+                elif not need_preload and prof['offline_preload']:
+                    score -= 4.0
                 if by_cap_cand[cid]['features']['hardware']['match'] is True:
                     score += 0.25
                 if score > best_score:
@@ -610,12 +624,27 @@ def context(task_input, catalog=None):
     rejected_by_cap: dict[str, dict] = {}
     all_capsules = sorted(catalog['capsules'].values(), key=lambda c: c['id'])
     specs = {c['id']: (_component_spec(c) if c['builder'] else {}) for c in all_capsules}
+    profiles = {c['id']: _capsule_profile(c, specs[c['id']]) for c in all_capsules}
+    need_ids = {str(n.get('id') or '').lower() for n in open_data.get('needs', [])}
+    task_mentions_preload = (
+        'n-ranking' in need_ids
+        or any(
+            w in query_text.lower()
+            for w in ('preload', 'preloading', 'preloaded', 'preloader', 'n-ranking', 'offline ranking', 'offline-ranked')
+        )
+    )
 
     for capsule in all_capsules:
         cid = capsule['id']
         if not capsule['realizable']:
             continue
         spec = specs[cid]
+        if profiles[cid]['offline_preload'] and not task_mentions_preload:
+            rej = dict(capsule=cid, rule='H5',
+                       reason='requires offline N-ranking calibration input not present in task')
+            rejected.append(rej)
+            rejected_by_cap[cid] = rej
+            continue
         base = (spec.get('base') or {}).get('commit')
         if not _revision_matches(base, rev):
             rej = dict(capsule=cid, rule='H2',
@@ -634,6 +663,22 @@ def context(task_input, catalog=None):
         candidates.append(_candidate(capsule, spec, query_text, target, must_include=False))
 
     candidates.sort(key=lambda c: (-c['features']['name_match'], c['capsule']))
+    used_units: set[str] = set()
+    for cand in sorted(candidates, key=lambda c: c['capsule']):
+        base = cand['unit']
+        uid = base
+        if uid in used_units:
+            leaf = re.sub(r'[^a-z0-9_]', '_', cand['capsule'].rsplit('.', 1)[-1].removeprefix('build_').lower()).strip('_')
+            if leaf and leaf[0].isalpha() and leaf[:20] not in used_units:
+                uid = leaf[:20]
+            else:
+                idx = 2
+                while uid in used_units:
+                    suffix = f'_{idx}'
+                    uid = base[:20 - len(suffix)] + suffix
+                    idx += 1
+        used_units.add(uid)
+        cand['unit'] = uid
     unrealizable = _policy_contradictions(task_input, allowed, changed_parts, obligations)
     cc_resolution = resolve_task_ccs(task_input, catalog, candidates, rejected_by_cap)
 

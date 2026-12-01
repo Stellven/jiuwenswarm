@@ -215,26 +215,31 @@ def build_request(
     }
 
 
-def _extract_bundle_dirs(result: Any, cc_root: Path | None) -> list[Path]:
+def _extract_bundle_dirs(result: Any, cc_root: Path | None) -> tuple[list[Path], list[str]]:
     """Collect candidate CC bundle directories returned by ``request_cc`` or present under ``cc_root``."""
     dirs: list[Path] = []
+    missing_paths: list[str] = []
+
+    def _add_candidate(val: Any) -> None:
+        if not isinstance(val, (str, os.PathLike)):
+            return
+        p = Path(val).expanduser()
+        cand = p.parent if p.name == 'cc.yaml' else p
+        if (cand / 'cc.yaml').is_file():
+            dirs.append(cand)
+        else:
+            missing_paths.append(str(val))
+
     if isinstance(result, (str, os.PathLike)):
-        p = Path(result)
-        if p.is_file() and p.name == 'cc.yaml':
-            dirs.append(p.parent)
-        elif p.is_dir():
-            dirs.append(p)
+        _add_candidate(result)
     elif isinstance(result, dict):
         for key in ('cc_path', 'bundle_path', 'bundle_dir', 'path'):
-            val = result.get(key)
-            if isinstance(val, (str, os.PathLike)):
-                p = Path(val)
-                dirs.append(p.parent if p.is_file() and p.name == 'cc.yaml' else p)
-        for key in ('bundle_paths', 'bundles', 'cc_paths'):
-            for val in (result.get(key) or []):
-                if isinstance(val, (str, os.PathLike)):
-                    p = Path(val)
-                    dirs.append(p.parent if p.is_file() and p.name == 'cc.yaml' else p)
+            _add_candidate(result.get(key))
+        for key in ('bundle_paths', 'bundles', 'cc_paths', 'manifests'):
+            raw_list = result.get(key)
+            if isinstance(raw_list, list):
+                for val in raw_list:
+                    _add_candidate(val)
     if cc_root is not None and Path(cc_root).is_dir():
         for manifest in sorted(Path(cc_root).glob('*/cc.yaml')):
             if manifest.parent not in dirs:
@@ -246,7 +251,7 @@ def _extract_bundle_dirs(result: Any, cc_root: Path | None) -> list[Path]:
         if rd not in seen and (rd / 'cc.yaml').is_file():
             seen.add(rd)
             unique.append(rd)
-    return unique
+    return unique, missing_paths
 
 
 def is_pending_response(result: Any) -> bool:
@@ -271,8 +276,8 @@ def validate_and_reload(
     if effective_root is None and isinstance(result, dict) and result.get('cc_root'):
         effective_root = Path(result['cc_root'])
     root_path = Path(effective_root).resolve() if effective_root is not None else None
-    bundle_dirs = _extract_bundle_dirs(result, root_path)
-    problems: list[str] = []
+    bundle_dirs, missing_paths = _extract_bundle_dirs(result, root_path)
+    problems: list[str] = [f'CC bundle path does not contain cc.yaml: {p}' for p in missing_paths]
     validated_ids: list[str] = []
 
     for bdir in bundle_dirs:
@@ -283,24 +288,40 @@ def validate_and_reload(
         except (CCError, ValueError, OSError) as exc:
             problems.append(f'ccv2.load({manifest}) failed: {exc}')
 
-    if root_path is None and bundle_dirs:
-        root_path = bundle_dirs[0].parent
+    reload_roots: list[Path] = []
+    if root_path is not None:
+        reload_roots.append(root_path)
+    for bdir in bundle_dirs:
+        if bdir.parent not in reload_roots:
+            reload_roots.append(bdir.parent)
 
-    catalog = plan_catalog.reload(root_path)
+    catalog = plan_catalog.reload(reload_roots if reload_roots else None)
     prev_ids = set((previous_catalog or {}).get('capsules', {}).keys())
 
+    explicit_ids: list[str] = []
     if isinstance(result, dict) and result.get('cc_id'):
         cid = str(result['cc_id'])
+        explicit_ids.append(cid)
         if cid not in validated_ids:
             validated_ids.append(cid)
-    if not validated_ids:
+
+    # When resuming with result=None (no active CC builder payload), only verify cc.yaml
+    # integrity for overlay bundles; do not fail built-in or helper capsules for realizable=False.
+    if result is None and previous_catalog is None:
+        for cid in validated_ids:
+            if cid not in catalog['capsules']:
+                problems.append(f'CC {cid!r} not visible in reloaded catalog')
+        return catalog, validated_ids, problems
+
+    if not validated_ids and previous_catalog is not None:
         validated_ids = sorted(set(catalog['capsules']) - prev_ids)
 
+    check_realizable = set(explicit_ids) | (set(validated_ids) - prev_ids if previous_catalog is not None else set(validated_ids))
     for cid in validated_ids:
         entry = catalog['capsules'].get(cid)
         if not entry:
             problems.append(f'CC {cid!r} not visible in reloaded catalog')
-        elif not entry.get('realizable'):
+        elif cid in check_realizable and not entry.get('realizable'):
             problems.append(f'CC {cid!r} loaded but realizable=False (needs builder_spec component.yaml + verify)')
 
     return catalog, validated_ids, problems
@@ -310,18 +331,29 @@ def default_request_cc(cc_request: dict[str, Any], cc_root: Path | str | None = 
     """Default CC Library bridge: dispatch to configured endpoint if set, otherwise queue as pending."""
     cmd = os.environ.get('FACTORY_CC_BUILDER_CMD', '').strip()
     if cmd:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            input=json.dumps(cc_request),
-            capture_output=True,
-            text=True,
-            env={**os.environ, **({'FACTORY_CC_ROOT': str(cc_root)} if cc_root else {})},
-            check=False,
-        )
+        timeout_s = max(1, int(os.environ.get('FACTORY_CC_BUILDER_TIMEOUT_S', '300')))
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                input=json.dumps(cc_request),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                env={**os.environ, **({'FACTORY_CC_ROOT': str(cc_root)} if cc_root else {})},
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                'status': 'pending',
+                'request_id': cc_request['request_id'],
+                'error': f'FACTORY_CC_BUILDER_CMD timed out after {timeout_s}s',
+            }
         if proc.returncode == 0 and proc.stdout.strip():
             try:
-                return json.loads(proc.stdout)
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict):
+                    return parsed
             except ValueError:
                 pass
         return {
@@ -341,7 +373,14 @@ def default_request_cc(cc_request: dict[str, Any], cc_root: Path | str | None = 
         )
         try:
             with urllib.request.urlopen(request, timeout=30) as resp:
-                return json.loads(resp.read().decode('utf-8'))
+                parsed = json.loads(resp.read().decode('utf-8'))
+                if isinstance(parsed, dict):
+                    return parsed
+                return {
+                    'status': 'pending',
+                    'request_id': cc_request['request_id'],
+                    'error': 'CC builder endpoint returned non-object JSON payload',
+                }
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             return {
                 'status': 'pending',
