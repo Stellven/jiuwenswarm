@@ -32,6 +32,8 @@ const runs = await adapter.readRuns({ finished_only: true, visibility: 'developm
 
 The host supplies the development run IDs and can set `python` to a specific interpreter. `readRuns` checks the Factory outcome and returns one record per finished factory run. It exposes the evidence trace and an explicit gap for metric/baseline/environment mapping. Running the adapter alone confers no readiness or promotion authority.
 
+Pass the run ID, request ID and a result's `report_pointer` to [`adapter.lookupMeasurement`](../diagnosis/README.md) for prior findings about the measured metric.
+
 ## Join records owned by the Lab
 
 Pass an optional asynchronous `lookupLabTrials(key)` function to the JavaScript adapter. It can read the Lab's existing endpoint, report export, or SQLite index. RSI calls it once per traced request with a sealed release. Return an empty array for a successful lookup with no trials. Throw on a lookup failure.

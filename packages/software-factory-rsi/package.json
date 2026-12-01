@@ -10,6 +10,7 @@
   "scripts": {
     "test": "node --test rsi/tests/*.test.js",
     "verify:policy": "node scripts/verify-policy.mjs",
+    "diagnose:measurement": "node integrations/m2/diagnose.mjs",
     "rsi": "node rsi/cli/index.js"
   }
 }

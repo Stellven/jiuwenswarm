@@ -1,7 +1,9 @@
 """Offline compatibility tests using the real M2 Factory and Lab Manager writers (Linux)."""
 import hashlib
+import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -95,6 +97,28 @@ class M2TraceTest(unittest.TestCase):
             self.trace()
         with self.assertRaisesRegex(ValueError, 'resolve uniquely'):
             trace_run(self.home, self.run_id)
+
+    def test_diagnosis_cli_from_factory_report_to_cited_finding(self):
+        rid = self.send()
+        self.measure(rid)
+        packet = json.loads(subprocess.check_output([
+            'node', str(HERE / 'diagnose.mjs'), '--home', str(self.home), '--origin-home', self.origin,
+            '--run-id', self.run_id, '--request-id', rid, '--result', '/body/results/0', '--python', sys.executable,
+        ]))
+        measurement = packet['measurement']
+        self.assertEqual(measurement['admitted_release_digest'], self.sha)
+        ref = measurement['report_artifact']
+        raw = (self.home / ref['location']).read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), ref['sha256'])
+        cell = json.loads(raw)['body']['results'][0]
+        self.assertEqual(measurement['result'], dict(cell, report_pointer='/body/results/0'))
+
+        manifest = json.loads((HERE.parent / 'diagnosis/data/runs.json').read_text())
+        finding = next(r for r in packet['corpus'] if r['id'] == 'run-muse-dual-iq2xxs-155')
+        source = next(s for s in manifest['sources'] if s['id'] == finding['source_id'])
+        self.assertEqual(finding['source'], source)
+        self.assertTrue(finding['locator'] and finding['limitations'])
+        self.assertTrue(any(m['unit'] == 's' for m in finding['measurements']))
 
     def test_wrong_admission_remains_invalid(self):
         rid = self.send()
