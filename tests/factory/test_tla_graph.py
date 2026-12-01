@@ -287,3 +287,13 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
     assert {'contract.json', 'plan.json', 'graph.json', 'verification.json', 'task.json'} <= set(body['outputs'])
     assert body['graph']['nodes'] and body['node_contracts']['nodes']
     assert client.get(f'/api/factory/planner/runs/{run_dir.name}/graph.tla').status_code == 404
+
+
+def test_tla_strings_are_ascii_and_read_back_exactly():
+    """The stable TLA+ parser (tla2tools 1.7.4) rejects non-ASCII string literals: any other character is written as
+    <U+XXXX> (a literal "<U+" too) and the zero-JVM parser reads the original text back."""
+    from jiuwenswarm.factory.tla_graph import _decode_str, _fmt_str
+    for text in ('plain', 'em — dash, “quotes”, 中文', 'literal <U+2014> and <U+', 'bell \x07'):
+        written = _fmt_str(text)
+        assert written.isascii(), written
+        assert _decode_str(written) == text

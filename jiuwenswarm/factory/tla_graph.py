@@ -20,10 +20,18 @@ from typing import Any
 from .tla_check import execution_model
 
 
+# TLA+ string literals are ASCII: the stable SANY parser (tla2tools 1.7.4) rejects any other character. Any other
+# character is written <U+XXXX> (and a literal "<U+" as <U+003C>U+), which _decode_str turns back: lossless.
+_CODEPOINT = re.compile(r'<U\+([0-9A-F]{4,6})>')
+
+
 def _tla_escape(text: str) -> str:
     out: list[str] = []
-    for ch in str(text):
-        if ch == '\\':
+    text = str(text)
+    for index, ch in enumerate(text):
+        if ch == '<' and text.startswith('<U+', index):
+            out.append('<U+003C>')  # a literal "<U+" must not read back as an encoded character
+        elif ch == '\\':
             out.append('\\\\')
         elif ch == '"':
             out.append('\\"')
@@ -35,8 +43,8 @@ def _tla_escape(text: str) -> str:
             out.append('\\r')
         elif ch == '\f':
             out.append('\\f')
-        elif ord(ch) < 32:
-            out.append(' ')
+        elif ord(ch) < 32 or ord(ch) > 126:
+            out.append(f'<U+{ord(ch):04X}>')
         else:
             out.append(ch)
     return ''.join(out)
@@ -401,7 +409,7 @@ def _decode_str(raw: str) -> str:
         else:
             out.append(ch)
             i += 1
-    return ''.join(out)
+    return _CODEPOINT.sub(lambda m: chr(int(m.group(1), 16)), ''.join(out))
 
 
 class _Parser:
