@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_weight_pack_compiler
-version: 2.2.1
+version: 2.3.1
 materials:
   guide:
     path: GUIDE.md
@@ -148,7 +148,7 @@ capabilities:
   verify_recipe:
     does: Gate a pack recipe before any conversion against the caller's target and the source headers (never
       the recipe's own claims) - recipe target equal to the requested target, the recipe's tensor table equal to
-      the source headers, source sha256 present, routed experts changed from their source type to the target,
+      the source headers, live source SHA-256 verified, routed experts changed from their source type to the target,
       every other tensor at its source header type, GB10 kernel types only, whole-block rows, imatrix named below
       3.5 bpw, --allow-requantize present, the argv replayed through a model of stock type selection realizing
       every target, byte estimate consistent and the temporary peak inside the disk grant.

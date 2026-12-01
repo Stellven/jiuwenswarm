@@ -3,7 +3,8 @@
     "cancel": "tool",
     "result": "tool",
     "status": "tool",
-    "submit": "tool"
+    "submit": "tool",
+    "verify_build": "tool"
   },
   "format": "factory-roles/1",
   "materials": {

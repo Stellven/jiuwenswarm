@@ -1,0 +1,157 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "muse_nvfp4_reader/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "1179eed18b32783b2473462743ce2ca41b959754d6bd6703460a2b45d84600db",
+      "from_commit": "8f40ab9cf20ca3731d31f86f8d81c7cfd413feff",
+      "to_version": "1.3.2",
+      "to_release": "54f7b17f5222af818bbff25d51dad0bf269b88cef94fb29d914748b4e7c5a5f3",
+      "changed_files": [
+        "cc.yaml",
+        "helpers/checkout.py",
+        "helpers/nvfp4_compare.py",
+        "helpers/pack_census.py",
+        "helpers/scale_inventory.py",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        "1.3.0",
+        "1.3.1"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live.",
+      "retired_reason": "The source pin reads mutable state and the capability did not declare a fresh verdict.",
+      "retired_capabilities": [
+        "inspect_scale_layout"
+      ]
+    },
+    {
+      "path": "expert_scale_wiring/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "6ae1ad14cb446d17aacc2ebda62c14201b9861ebd4472912ae8e2530ac927936",
+      "from_commit": "8f40ab9cf20ca3731d31f86f8d81c7cfd413feff",
+      "to_version": "1.3.0",
+      "to_release": "265dd5e68fd759b2e1d538f36bf2a2ce11c6b153ecdebcb496d66a522a64300b",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "helpers/checkout.py",
+        "helpers/kld_compare.py",
+        "helpers/slice_compare.py",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live."
+    },
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "from_version": "2.2.1",
+      "from_release": "e0e25d7809f55a5268e66a8930dbee95adcfc7e0c3597bc05c34acf1ee5a3aef",
+      "from_commit": "1dd8d25a723671c00a2611891039f58be9e14de2",
+      "to_version": "2.3.1",
+      "to_release": "52894e9b0e22555e5ece516bd8d71b0d0a4539e31411cf8cc8cd7629f35dadf1",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "helpers/recipe.py",
+        "helpers/recipe_check.py"
+      ],
+      "unrecorded_versions": [
+        "2.3.0"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live."
+    },
+    {
+      "path": "prefill_batch_sizing/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "1c0fc4fb7a31196b35aa057ca27ee8a9709c9c2e6bd522b08c1c989f3301e987",
+      "from_commit": "8f40ab9cf20ca3731d31f86f8d81c7cfd413feff",
+      "to_version": "1.5.0",
+      "to_release": "a8381698f0e121c8ae19acf7030095f8c9feb324a56a11c7b9e9f7f212b3df0e",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py",
+        "tests/test_prefill_batch_capabilities.py"
+      ],
+      "unrecorded_versions": [
+        "1.4.0"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live."
+    },
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "5209bd4a944fd3c924112938d24e9d3168c0ae5b407b167e9988d5f581c70fb1",
+      "from_commit": "8fc83b9eac85e138be362ab69271f114ab773650",
+      "to_version": "1.2.1",
+      "to_release": "18f96fd8c7f85232ecf57e6983a09c0906b0a1d6e0e7f4bf57fdb8359c363149",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json",
+        "verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.2.0"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live.",
+      "retired_reason": "The source pin reads mutable state and the capability did not declare a fresh verdict.",
+      "retired_capabilities": [
+        "verify_source"
+      ]
+    },
+    {
+      "path": "source_workbench/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "48a026859765378071e3a0a3484ffe8f465676d8e715684e26976d8ebb3ce1ba",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.1",
+      "to_release": "9d81eea908d71322164d0929ad15fdd45ff5eed00edae60cc32f41b923e2eedf",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json",
+        "verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.1.0"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live."
+    },
+    {
+      "path": "capped_runner/cc.yaml",
+      "from_version": "1.5.0",
+      "from_release": "021a130c6ed6f907abca5b2a09b0937dafa03d261fc1b2f2c394a0a82ed128b2",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.7.0",
+      "to_release": "fe3d40a00dd6bf2d7503d0e43eae9cd20bc79fe807369c5d4e2e5a11aa1c83bd",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json",
+        "verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.6.0"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live."
+    },
+    {
+      "path": "builder/cc.yaml",
+      "from_version": "1.1.3",
+      "from_release": "472477c7cffafe32c94cc71b673d60d38ba43f2f3051ca2f7373c888418fe7ef",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.3.0",
+      "to_release": "ad439457d67d417a6e1f23c9fb618dede1805ae97d5ab27a4bd909170e1fd311",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json",
+        "verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.2.0"
+      ],
+      "reason": "Muse capsule verifiers check their stated goals against the producing attempts and source bytes; source-pin verdicts are declared live."
+    }
+  ]
+}

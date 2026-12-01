@@ -11,7 +11,9 @@ import pytest
 HERE = Path(__file__).resolve().parent
 RUN = HERE.parent / 'run.py'
 FIX = HERE / 'fixtures'
-ROWS = json.loads((FIX / 'rows.json').read_text())
+RECORDED = json.loads((FIX / 'rows.json').read_text())
+# The historical file has no third candidate response for p2048. Exercise the paired two-repeat run.
+ROWS = {arm: [r for r in RECORDED[arm] if r['repeat'] < 2] for arm in ('baseline', 'candidate')}
 # Selected lines from Nov 25 lab/B.stderr.log and lab/Bub.stderr.log and the Nov 26 historical
 # mixed-pack load at graph-v4/runs/fd07412594dd4491864b5fddfbf37b2f/server.log.
 MIXED_DEFAULT = FIX / 'measured-mixed-default.server.log'
@@ -63,6 +65,11 @@ def test_plan_refuses_a_baseline_at_a_smaller_context(tmp_path):
     status = {c['name']: c for c in out['checks']}
     assert not out['done'] and status['baseline_context']['status'] == 'fail'
     assert planned(tmp_path, n_ctx=4096)['done']
+
+
+def test_unpaired_historical_repetition_fails(tmp_path):
+    out = verified(tmp_path, baseline_rows=RECORDED['baseline'], candidate_rows=RECORDED['candidate'])
+    assert not out['done'] and "('p2048', 'warm', 2)" in str(out['not_done_because'])
 
 
 def test_real_probe_passes(tmp_path):

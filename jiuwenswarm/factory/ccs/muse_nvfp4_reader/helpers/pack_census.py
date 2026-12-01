@@ -259,9 +259,7 @@ def verify_pack(pack_path, source_index, inventory=None, quantized_layers=None, 
                         src = ck.meta(name)["dtype"]
                     except (OSError, ValueError, KeyError) as exc:
                         why = f" (header unread: {exc})"
-                # with the checkpoint header the dtype is known and must be kept; without it any float type
-                # passes (the output type then follows --outtype)
-                ok_type = row["type"] == src.lower() if src else row["type"] in FLOATS
+                ok_type = src is not None and row["type"] == src.lower()
                 if not ok_type or base + ".scale" in T:
                     kept_bad.append(f"{base}.weight={row['type']} (checkpoint {src or 'dtype unknown'}{why}), "
                                     f".scale {'present' if base + '.scale' in T else 'absent'}")

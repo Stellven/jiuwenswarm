@@ -15,6 +15,7 @@ Nothing is written inside the checkout. Pass absolute paths.
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -109,10 +110,10 @@ def calibrate(pre_reader):
 
 
 def build(src, build_dir, jobs, log):
-    """CPU Release build of the targets. Returns (ok, detail); ok None when cmake is missing."""
+    """CPU Release build of the targets. Return (ok, detail) for completed commands."""
     cmake = shutil.which("cmake")
     if not cmake:
-        return None, "cmake not found"
+        raise FileNotFoundError(2, "required for the CPU build", "cmake")
     gen = ["-G", "Ninja"] if shutil.which("ninja") else []
     configure = [cmake, "-S", str(src), "-B", str(build_dir), *gen, "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=OFF",
                  "-DGGML_NATIVE=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_CURL=OFF",
@@ -125,9 +126,9 @@ def build(src, build_dir, jobs, log):
             if proc.returncode:
                 tail = Path(log).read_bytes()[-1500:].decode(errors="replace")
                 return False, f"{Path(step[0]).name} {step[1]} exited {proc.returncode}: {tail}"
-    missing = [t for t in TARGETS if not (build_dir / "bin" / t).is_file()]
+    missing = [t for t in TARGETS if not os.access(build_dir / "bin" / t, os.X_OK)]
     if missing:
-        return False, f"built, but {missing} not in {build_dir / 'bin'}"
+        raise FileNotFoundError(2, f"build did not produce {missing}", missing[0])
     return True, str(build_dir / "bin")
 
 
@@ -199,6 +200,15 @@ def tiny_packs(inputs):
     return {k: Path(inputs["tiny_dir"]) / inputs.get(k, v) for k, v in PACKS.items()} if inputs.get("tiny_dir") else None
 
 
+def stock_control(measured, limit):
+    value = measured.get("mean_kld")
+    distinguishes = isinstance(value, (int, float)) and (math.isnan(value) or value > limit)
+    ok = measured.get("rc") == 0 and distinguishes
+    return check("stock_control", "pass" if ok else "fail",
+                 f"stock comparison exited {measured.get('rc')}, mean KLD {value}; "
+                 f"the control must distinguish unwired stock from the reference at {limit}", RUNTIME)
+
+
 def runtime(inputs, checkout, head, work, src, require):
     """Stock build or stock_bin, then the four runtime acceptance checks (packs already judged). Returns checks."""
     missing = "fail" if require == RUNTIME else "skipped"
@@ -217,8 +227,6 @@ def runtime(inputs, checkout, head, work, src, require):
     stock = inputs.get("stock_bin")
     if stock:
         stock = Path(stock)
-        if not (stock / "llama-simple").is_file():
-            return checks + [check("stock_bin", "fail", f"{stock}/llama-simple missing", STATIC)]
     else:
         root = Path(inputs["work_dir"]) if inputs.get("work_dir") else work
         stock_dir = root / f"stock-{head[:12]}"
@@ -226,10 +234,14 @@ def runtime(inputs, checkout, head, work, src, require):
             stock_src = co.export_tree(checkout, stock_dir / "src", base=head)
             ok, detail = build(stock_src, stock_dir / "build", jobs, stock_dir / "build.log")
             if not ok:
-                return checks + [check("stock_build", "fail" if ok is False or require == RUNTIME else "skipped",
+                return checks + [check("stock_build", "fail",
                                        detail, COMPILE)]
         stock = stock_dir / "build" / "bin"
-        checks.append(check("stock_build", "info", f"stock {head[:12]} at {stock}", COMPILE))
+    for tool in ("llama-simple", "llama-perplexity"):
+        if not os.access(stock / tool, os.X_OK):
+            return [dict(check("stock_build", "fail", f"stock executable unavailable: {stock / tool}", COMPILE),
+                         missing_tool=tool)]
+    checks.append(check("stock_build", "pass", f"stock parity and KLD executables available at {stock}", COMPILE))
 
     acceptance = []
     rc_c, out_c, err_c, note = simple(cand_bin, packs["bf16_pack"], capped, cap)
@@ -270,8 +282,7 @@ def runtime(inputs, checkout, head, work, src, require):
     if base is not None:
         ctl, _ = kld(str(Path(stock) / "llama-perplexity"), packs["ref_pack"], packs["nvfp4_pack"], text,
                      work / "kld-stock", threads=jobs, prefix=prefix, base=base)
-        checks.append(check("stock_control", "info", f"stock graph on the same NVFP4 pack: mean KLD {ctl.get('mean_kld')}, "
-                            f"PPL(Q) {ctl.get('ppl_q')} (scales ignored: expected NaN or far above the limit)", RUNTIME))
+        checks.append(stock_control(ctl, limit))
     return checks + acceptance
 
 
@@ -290,6 +301,10 @@ def do_verify(inputs):
                                   inputs.get("carried_diff"))
         files, post, pre = change["files"], change["post"], change["pre"]
         static_checks = static(files, post, pre)
+    except FileNotFoundError as exc:
+        if exc.filename == "git":
+            return result([dict(check("patch_input", "fail", str(exc), STATIC), missing_tool="git")], require)
+        raise
     except (KeyError, OSError, ValueError) as exc:
         return result([check("patch_input", "fail", f"{type(exc).__name__}: {exc}", STATIC)], require)
     checkout, head = change["checkout"], change["head"]
@@ -319,12 +334,19 @@ def do_verify(inputs):
     work = Path(tempfile.mkdtemp(prefix="scale-wiring-verify-", dir=owned))
     try:
         src = co.export_tree(checkout, work / "cand-src", post={**change["carried_post"], **post}, base=head)
-        ok, detail = build(src, work / "cand-build", int(inputs.get("jobs", 8)), work / "cand-build.log")
-        compile_status = {True: "pass", False: "fail", None: "fail" if require in (COMPILE, RUNTIME) else "skipped"}[ok]
-        checks.append(check("compile", compile_status, detail, COMPILE))
+        try:
+            ok, detail = build(src, work / "cand-build", int(inputs.get("jobs", 8)), work / "cand-build.log")
+        except FileNotFoundError as exc:
+            return result([*checks, dict(check("compile", "fail", str(exc), COMPILE), missing_tool=exc.filename)], require)
+        checks.append(check("compile", "pass" if ok else "fail", detail, COMPILE))
         if not ok:
             return result(checks + [check("runtime_acceptance", "skipped", "no candidate build", RUNTIME)], require)
-        rt = runtime(inputs, checkout, head, work, src, require)
+        try:
+            rt = runtime(inputs, checkout, head, work, src, require)
+        except FileNotFoundError as exc:
+            if exc.filename == "systemd-run" or Path(exc.filename).name in TARGETS:
+                return result([*checks, dict(check("runtime_tool", "fail", str(exc), RUNTIME), missing_tool=exc.filename)], require)
+            raise
         acceptance = set(ACCEPTANCE)
         ran = {c["name"] for c in rt if c["name"] in acceptance and c["status"] in ("pass", "fail")}
         if ran != acceptance:

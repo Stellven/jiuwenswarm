@@ -9,6 +9,7 @@
     "read": "tool",
     "write": "tool",
     "edit": "tool",
-    "localcommit": "tool"
+    "localcommit": "tool",
+    "verify_change": "tool"
   }
 }

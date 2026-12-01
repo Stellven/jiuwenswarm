@@ -1,7 +1,8 @@
 {
   "capabilities": {
     "plan": "tool",
-    "verify": "tool"
+    "verify": "tool",
+    "verify_capped": "tool"
   },
   "format": "factory-roles/1",
   "materials": {

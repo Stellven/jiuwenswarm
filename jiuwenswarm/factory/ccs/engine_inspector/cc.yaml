@@ -1,13 +1,24 @@
 cc: '2'
 id: factory.engine_inspector
-version: 1.1.2
+version: 1.2.1
 bindings:
+  verifier:
+    kind: native
+    command: ['{python}', '{bundle}/verify.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  verify_source:
+    guarantees: [fresh_verdict]
+    using: verifier
+    does: Inspect the owned checkout and require a clean HEAD matching the cited revision and the pinned stock commit.
+    takes: {commit: text, expected_commit: text}
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read, process.exec]
   inspect:
     does: Inspect an authorized source checkout, host and optional local image; publish
       evidence.

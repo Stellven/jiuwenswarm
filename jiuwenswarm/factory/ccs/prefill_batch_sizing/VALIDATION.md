@@ -13,7 +13,7 @@ Stages, weakest first: `native CC execution` (the plan document and the arithmet
 | moe_cache_applied | runtime | measured cache differs from the plan by more than the permitted slot-rounding margin |
 | budget_filled | runtime | measured device buffers plus headroom and the 2 GiB tolerance fall below the budget |
 | estimate_safe | runtime | measured buffers exceed the plan's estimate by more than 2% |
-| output_agreement:<request> | runtime | no baseline row, or outputs differ within the first `min_agree_chars` characters |
+| output_agreement:<request> | runtime | baseline and candidate request/state/repetition keys differ, a prompt lacks cold or warm rows, or outputs differ within the first `min_agree_chars` characters |
 
 `verify` is done only at runtime acceptance with no failure. `plan` is done when the baseline log is at (at
 least) the target context (`baseline_context`) and its estimate fits the budget (`fits_budget`).

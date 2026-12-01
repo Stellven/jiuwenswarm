@@ -24,10 +24,7 @@ def parse(text):
     for key, pattern in FIELDS.items():
         m = re.search(pattern, text, re.MULTILINE)
         if m:
-            try:
-                out[key] = float(m.group(1))
-            except ValueError:
-                out[key] = float("nan")
+            out[key] = float(m.group(1))
     return out
 
 

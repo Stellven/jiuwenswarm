@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.size_prefill_batch
-version: 1.3.1
+version: 1.5.0
 materials:
   method:
     path: METHOD.md
@@ -164,7 +164,7 @@ capabilities:
       device_budget_mib: $budget
       baseline_rows:
         kind: json
-        description: Lab rows (request, output_sha256, text_head) at the default batch, or a path to them.
+        description: Lab rows at the default batch, with request, measured prompt_tokens (prompt_n from capped serve), output_sha256 and text_head, or a path to them.
       candidate_rows:
         kind: json
         description: Lab rows of the same requests with the planned batch, or a path to them.
@@ -190,7 +190,7 @@ capabilities:
         description: Shortest common output prefix accepted when outputs are not byte-identical (default 64).
         schema:
           type: integer
-          minimum: 0
+          minimum: 1
     gives:
       done: $done
       checks: $checks
@@ -203,3 +203,25 @@ capabilities:
     - python
     changes:
     - workspace.read
+  verify_capped:
+    does: Check a plan against the retained baseline and candidate serve attempts, their launch arguments, logs and rows.
+    takes:
+      plan: text
+      node_id: text
+      attempt_keys: json
+      evidence_ids: json
+      device_budget_mib: $budget
+      prompt_tokens: $prompts
+      fill_moe_cache_headroom_mib: {kind: json, optional: true}
+      min_agree_chars: {kind: json, optional: true}
+    gives:
+      done: $done
+      checks: $checks
+      stage_reached: $stage_reached
+      not_done_because: $not_done_because
+      measured:
+        kind: json
+        optional: true
+        description: The device buffers, n_batch and n_ubatch the server printed.
+    needs: [python]
+    changes: [workspace.read]

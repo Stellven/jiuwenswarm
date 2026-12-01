@@ -14,7 +14,7 @@ base (default HEAD) with git, exports trees with `git archive` into `work_dir` a
 | --- | --- | --- |
 | `fixture` | `fixture_calibration` | Always: `good.diff` passes and each planted fault fails its rule on this base (`inconclusive` when the fixtures do not apply, i.e. the base is not stock 9048bad8: then only runtime acceptance carries the verdict). |
 | `native CC execution` | static rules; tiny-pack preconditions | Always (stdlib + git); the tiny packs are judged before any build. |
-| `compile` | `compile` (candidate), `stock_build` (info) | Unless a static gate failed, the tiny packs are unusable or `build: false`. Needs cmake and a C++ toolchain (missing: `compile` fails when compile or runtime is required). |
+| `compile` | `compile` (candidate), `stock_build` (executable presence) | Unless a static gate failed, the tiny packs are unusable or `build: false`. Needs cmake and a C++ toolchain (missing: `compile` fails when compile or runtime is required). |
 | `runtime acceptance` | `scale_free_parity`, `nvfp4_kld`, `no_nan`, `expert_slice` | With `tiny_dir` (missing: `runtime_acceptance` fails when required). Reached **only when all four ran and passed**; if any could not run, the others are demoted to `info`. |
 
 Only the change under review is judged. If the checkout also holds the reader node's uncommitted converter change
@@ -44,7 +44,7 @@ without a build toolchain) the node cannot pass. With a stock build cached in `w
 | `nvfp4_kld` | Mean KLD of the NVFP4 pack vs the dequantized reference above `kld_max` (default 0.005), or the run fails. |
 | `no_nan` | KLD or PPL(Q) not finite. |
 | `expert_slice` | For the first quantized layer, any of `ffn_moe_gate`, `ffn_moe_up`, `ffn_moe_down`, `ffn_moe_out` differs from the reference by more than `slice_tol` (default 0.05) in max abs diff / max abs reference over the printed values. |
-| `stock_control` | `info` only: the stock graph on the same NVFP4 pack (NaN at 9048bad8). |
+| `stock_control` | The stock run fails, lacks a numeric KLD, or meets the candidate threshold on the scaled pack. Stock at 9048bad8 produces NaN. |
 
 Why `expert_slice`: Muse RMS-normalizes each expert's output (`ffn_post_exp_norm`) before weighting, so a per-expert
 factor on up or down nearly cancels before the logits. On the Spark the planted faults below kept KLD at

@@ -8,6 +8,9 @@
     "start": "tool",
     "status": "tool",
     "cancel": "tool",
-    "machine": "tool"
+    "machine": "tool",
+    "verify_run": "tool",
+    "verify_fixture": "tool",
+    "verify_build": "tool"
   }
 }

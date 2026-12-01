@@ -13,8 +13,8 @@ never stands in for a pass.
 | `target_given` | No `target` input (required; a call without it is refused as `verification_input`). |
 | `recipe_format` | Not `factory.pack-recipe/1`, or `source`, `target`, `tensors`, `argv` or `estimate` is missing. |
 | `target_matches` | The recipe's target differs from the requested `target`. |
-| `source_digests` | A source file has no sha256 (a header digest is not enough to name the source pack). |
-| `source_matches_recipe` | The source headers (`pack_manifest`, required) differ from the recipe in tensor names, types, shapes or file sizes. |
+| `source_digests` | A source file lacks a SHA-256 or the composite digest differs from the ordered file digests. |
+| `source_matches_recipe` | The source members, paths, sizes, digests or tensor table differ. The verifier streams each live source shard and compares its SHA-256 with the recipe and any supplied manifest. |
 | `expert_targets` | A routed expert weight does not target the requested type, is already that type in the source headers (pinning experts to their source type is not a requantization), or none was found. |
 | `non_expert_kept` | Any other tensor's target differs from its type in the source headers (not the recipe's claim). |
 | `gb10_kernel_types` | A converted type is outside the admitted GB10 list: q2_k q3_k q4_k q5_k q6_k q8_0 q4_0 q4_1 q5_0 q5_1 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_xs iq4_nl mxfp4 nvfp4 f16 bf16 f32 (all have stock CUDA kernels at 9048bad8). |
@@ -24,7 +24,7 @@ never stands in for a pass.
 | `argv_scope` | The full-run argv carries `--prune-layers`, `--dry-run`, `--pure` or `--leave-output-tensor`. |
 | `argv_realizes_targets` | Replaying the argv through the verifier's own model of stock type selection (`helpers/stock_quantize.py`) gives any tensor a type other than its recipe target, or leaves a quantizable tensor unpinned. |
 | `argv_input_is_source`, `argv_output_not_source` | The argv reads another pack or would overwrite a source file. |
-| `imatrix_named` | Target below 3.5 bpw and no imatrix with sha256 in the recipe, or `--imatrix` names a different file. |
+| `imatrix_named` | Target below 3.5 bpw and no imatrix with sha256 in the recipe, or `--imatrix` names a different file. The digest is checked against the actual matrix bytes. |
 | `estimate_consistent` | The recipe's data bytes differ from the recomputation from ggml block sizes, or its header allowance is implausible. |
 | `disk_grant` | The temporary peak exceeds the grant, or is below the output size. Skipped when no grant is given. |
 
