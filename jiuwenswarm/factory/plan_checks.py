@@ -98,6 +98,9 @@ def catalog_closure(nodes, catalog):
         for capsule in work.get('helpful_ccs', []):
             if capsule not in catalog['capsules']:
                 found.append(f'{key}/work/helpful_ccs: no capsule {capsule} in the catalog')
+        for capsule in work.get('eligible_ccs', []):
+            if capsule not in catalog['capsules']:
+                found.append(f'{key}/work/eligible_ccs: no capsule {capsule} in the catalog')
         for verifier in node['verifiers']:
             name = verifier.get('verifier')
             if name and not is_verifier(catalog, name):
@@ -127,6 +130,13 @@ def authority(nodes, task_input, catalog):
         needed = set((capability(catalog, cap) or {}).get('changes', [])) if cap else set()
         if needed - effects:
             found.append(f'{key}/work/capability: {cap} changes {sorted(needed - effects)}, beyond the step\'s ceiling')
+        for verifier in node.get('verifiers') or []:
+            vname = verifier.get('verifier')
+            if not vname:
+                continue
+            v_needed = set((capability(catalog, vname) or {}).get('changes', []))
+            if v_needed - effects:
+                found.append(f'{key}/verifiers/{verifier["output"]}: {vname} changes {sorted(v_needed - effects)}, beyond the step\'s ceiling')
     return found
 
 
@@ -154,15 +164,18 @@ def join_before_build(nodes):
     sinks = [k for k, n in nodes.items()
              if n['kind'] == 'build' and any(o['kind'] in SHIPPED_KINDS for o in n['outputs'])] \
         or [k for k, n in nodes.items() if n['kind'] == 'deliver']
+    candidate_sinks = [s for s in sinks if any(s in below[d] for d in diffs)] or sinks
     for index, u in enumerate(diffs):
         for v in diffs[index + 1:]:
             if v in below[u] or u in below[v]:
                 continue
-            joined = any(n['kind'] == 'integrate' and {u, v} <= lineage[k] and all(sink in below[k] for sink in sinks)
-                         for k, n in nodes.items())
+            joined = any(
+                n['kind'] == 'integrate' and {u, v} <= lineage[k] and all(sink in below[k] for sink in candidate_sinks)
+                for k, n in nodes.items()
+            )
             if not joined:
                 found.append(f'{u} and {v} change code independently; add an integrate step that takes both '
-                             f'changes as inputs and precedes {", ".join(sinks)}')
+                             f'changes as inputs and precedes {", ".join(candidate_sinks)}')
     return found
 
 
@@ -220,19 +233,61 @@ def budget(nodes, task_input):
     return warnings
 
 
+def _plan_topology_problems(plan) -> list[str]:
+    """Guard malformed or cyclic ``plan.nodes[*].depends_on`` before calling ``planner.check_plan``."""
+    if not isinstance(plan, dict) or not isinstance(plan.get('nodes'), list):
+        return []
+    found: list[str] = []
+    deps_by_node: dict[str, set[str]] = {}
+    seen = {item['node_id'] for item in plan['nodes'] if isinstance(item, dict) and isinstance(item.get('node_id'), str)}
+    for item in plan['nodes']:
+        if not isinstance(item, dict):
+            continue
+        nid = item.get('node_id')
+        nc = item.get('node_contract', nid)
+        if not isinstance(nid, str) or not isinstance(nc, str):
+            found.append(f'{nid!r}: node_id and node_contract must be strings')
+            continue
+        depends = item.get('depends_on', [])
+        if not isinstance(depends, list) or any(not isinstance(d, str) or d not in seen for d in depends):
+            found.append(f'{nid}/depends_on: every entry must be a planned node string')
+            continue
+        if nid in depends:
+            found.append(f'{nid}/depends_on: node cannot depend on itself')
+            continue
+        deps_by_node[nid] = set(depends)
+    if not found and deps_by_node:
+        pending = {nid: set(deps) for nid, deps in deps_by_node.items()}
+        done: set[str] = set()
+        while pending:
+            ready = [nid for nid, deps in pending.items() if deps <= done]
+            if not ready:
+                found.append(f'plan depends_on contains a cycle: {", ".join(sorted(pending))}')
+                break
+            for nid in ready:
+                done.add(nid)
+                del pending[nid]
+    return found
+
+
 def run_detailed(document, plan, task_input, catalog, contract=None):
     """Run legacy M1 ``binding.plan_checks`` (bridged) + M2 8-rule checks, returning full audit details."""
     from .m1_verifier_bridge import run_m1_plan_checks
     from .node_contract import obligation_problems, problems as structure
+    from .node_finalize import preliminary_problems
     from .planner import check_plan
     from .requirements import contract_ids, contract_of, ids
     check_contract = contract or contract_of(task_input)
     found = structure(document, check_contract)
     if found:
         return dict(problems=found, warnings=[], m1_bridge=None)
-    if contract is None:
-        for n in document['nodes']:
+    for n in document['nodes']:
+        found += preliminary_problems(n)
+        if contract is None or n.get('stage') == 'preliminary':
             found += obligation_problems(n)
+    topo_probs = _plan_topology_problems(plan)
+    if topo_probs:
+        return dict(problems=found + topo_probs, warnings=[], m1_bridge=None)
     found += check_plan(plan, document)
     m1_bridge = run_m1_plan_checks(document, plan, task_input, catalog, contract=check_contract)
     found += m1_bridge['problems']

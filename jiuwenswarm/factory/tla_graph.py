@@ -111,10 +111,15 @@ def _fmt_val(value: Any, indent: int = 0) -> str:
         return '<<\n' + inner + '\n' + pad + '>>'
     if isinstance(value, dict):
         if not value:
-            return '[ ]'
+            # TLA+ has no empty record literal (`[]` is the temporal Always operator);
+            # represent an empty map as an empty sequence `<<>>` and decode it back to `{}`.
+            return '<<>>'
         parts = []
         for k, v in value.items():
-            parts.append(' ' * (indent + 2) + f'{k} |-> {_fmt_val(v, indent + 2)}')
+            key_str = str(k)
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key_str):
+                raise ValueError(f'Invalid TLA+ record field name: {key_str!r}')
+            parts.append(' ' * (indent + 2) + f'{key_str} |-> {_fmt_val(v, indent + 2)}')
         if len(parts) <= 3 and all('\n' not in p for p in parts) and sum(len(p) for p in parts) < 72:
             return '[' + ', '.join(p.strip() for p in parts) + ']'
         return '[\n' + ',\n'.join(parts) + '\n' + pad + ']'
@@ -157,11 +162,12 @@ def _build_node_spec_record(node: dict, out_kinds: dict[tuple[str, str], str]) -
 
     verifiers_list = []
     for ver in node.get('verifiers', []):
+        raw_rev = ver.get('review', False)
         verifiers_list.append({
             'output': ver['output'],
             'verifier': ver.get('verifier') or '',
             'stage': ver.get('stage') or '',
-            'review': bool(ver.get('review', False)),
+            'review': raw_rev if isinstance(raw_rev, str) and raw_rev else bool(raw_rev),
         })
 
     auth = node.get('authority_ceiling') or {}
@@ -174,6 +180,13 @@ def _build_node_spec_record(node: dict, out_kinds: dict[tuple[str, str], str]) -
         'requirement_ids': list(node.get('requirement_ids', [])),
         'capability': work.get('capability') or '',
         'helpful_ccs': list(work.get('helpful_ccs', [])),
+        'eligible_ccs': list(work.get('eligible_ccs', [])),
+        'stage': node.get('stage') or '',
+        'slots': [
+            {'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s['from']}
+            for s in node.get('slots', [])
+        ],
+        'briefing': (node.get('briefing') or {}).get('summary') or '',
         'inputs': inputs_list,
         'outputs': outputs_list,
         'verifiers': verifiers_list,
@@ -331,15 +344,30 @@ def render_graph_tla(
     out_kinds = _output_kind_map(document)
     from . import requirements as req
     ti = task_input or {}
-    task_id = str(req.input_id(ti) or 'task') if ti else 'task'
-    objective = str(req.objective_text(ti) or 'Compiled inference engine task graph') if ti else 'Compiled inference engine task graph'
-    allowed_effects = (
-        set(req.constraints_info(ti)['allowed_effects'] or ['workspace.read', 'workspace.write', 'process.exec'])
-        if ti else {'workspace.read', 'workspace.write', 'process.exec'}
-    )
-    if not ti:
-        for n in nodes:
-            allowed_effects.update((n.get('authority_ceiling') or {}).get('effects') or [])
+    if ti.get('format') == 'factory.contract/2':
+        task_id = str(ti.get('contract_id') or 'task')
+        objective = str(((ti.get('goal') or {}).get('summary')) or 'Compiled inference engine task graph')
+        env_effects = (ti.get('authority_envelope') or {}).get('allowed_effects')
+        if env_effects is not None:
+            allowed_effects = set(env_effects)
+        else:
+            allowed_effects = {'workspace.read', 'workspace.write', 'process.exec'}
+            for n in nodes:
+                allowed_effects.update((n.get('authority_ceiling') or {}).get('effects') or [])
+    else:
+        task_id = str(req.input_id(ti) or 'task') if ti else 'task'
+        objective = str(req.objective_text(ti) or 'Compiled inference engine task graph') if ti else 'Compiled inference engine task graph'
+        if ti:
+            raw_ec = ti.get('execution_constraints')
+            if isinstance(raw_ec, dict) and 'allowed_effects' in raw_ec and raw_ec['allowed_effects'] is not None:
+                allowed_effects = set(req.constraints_info(ti)['allowed_effects'])
+            else:
+                allowed_effects = set(req.constraints_info(ti)['allowed_effects'] or ['workspace.read', 'workspace.write', 'process.exec'])
+        else:
+            allowed_effects = {'workspace.read', 'workspace.write', 'process.exec'}
+        if not ti:
+            for n in nodes:
+                allowed_effects.update((n.get('authority_ceiling') or {}).get('effects') or [])
     planner_name = (plan or {}).get('planner') or 'factory.ai_planner'
 
     node_ids = [n['node_id'] for n in nodes]
@@ -351,21 +379,21 @@ def render_graph_tla(
     spec_map = {n['node_id']: _build_node_spec_record(n, out_kinds) for n in nodes}
     nodespec_entries = [f'    {_fmt_str(nid)} :> {_fmt_val(spec_map[nid], 4)}' for nid in node_ids]
 
-    text = _GRAPH_TEMPLATE
-    for marker, val in (
-        ('__TASK_ID__', _fmt_str(task_id)),
-        ('__OBJECTIVE__', _fmt_str(objective)),
-        ('__PLANNER_NAME__', _fmt_str(planner_name)),
-        ('__ALLOWED_EFFECTS__', _fmt_val(allowed_effects)),
-        ('__NODES__', _fmt_val(set(node_ids))),
-        ('__DELIVER__', _fmt_str(model['deliver'])),
-        ('__MAX_PARALLEL__', str(int(model['max_parallel']))),
-        ('__PREDS__', _fn(model['preds'], lambda ps: _fmt_val(set(ps)))),
-        ('__LIMIT__', _fn(model['limits'], lambda lim: str(int(lim)))),
-        ('__EXCLUSIVE__', _fn(model['exclusive'], lambda ex: _fmt_val(set(ex)))),
-        ('__NODE_SPEC__', '(\n' + '\n @@\n'.join(nodespec_entries) + '\n)'),
-    ):
-        text = text.replace(marker, val, 1)
+    replacements = {
+        '__TASK_ID__': _fmt_str(task_id),
+        '__OBJECTIVE__': _fmt_str(objective),
+        '__PLANNER_NAME__': _fmt_str(planner_name),
+        '__ALLOWED_EFFECTS__': _fmt_val(allowed_effects),
+        '__NODES__': _fmt_val(set(node_ids)),
+        '__DELIVER__': _fmt_str(model['deliver']),
+        '__MAX_PARALLEL__': str(int(model['max_parallel'])),
+        '__PREDS__': _fn(model['preds'], lambda ps: _fmt_val(set(ps))),
+        '__LIMIT__': _fn(model['limits'], lambda lim: str(int(lim))),
+        '__EXCLUSIVE__': _fn(model['exclusive'], lambda ex: _fmt_val(set(ex))),
+        '__NODE_SPEC__': '(\n' + '\n @@\n'.join(nodespec_entries) + '\n)',
+    }
+    pattern = re.compile('|'.join(re.escape(k) for k in replacements))
+    text = pattern.sub(lambda m: replacements[m.group(0)], _GRAPH_TEMPLATE)
     if not text.isascii():
         raise ValueError('Rendered Graph.tla contains non-ASCII characters; TLA+ 1.7.4 requires pure ASCII')
     return text
@@ -632,6 +660,8 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
     nc_nodes: list[dict] = []
     plan_nodes: list[dict] = []
     for nid in ordered_ids:
+        if nid not in raw_specs or not isinstance(raw_specs[nid], dict):
+            raise TlaParseError(f'Graph.tla NodeSpec missing specification for node {nid!r}')
         spec = raw_specs[nid]
         nc_inputs = [
             {
@@ -657,15 +687,21 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
                 ventry['verifier'] = ver['verifier']
             if ver.get('stage'):
                 ventry['stage'] = ver['stage']
-            if ver.get('review'):
+            raw_rev = ver.get('review')
+            if isinstance(raw_rev, str) and raw_rev:
+                ventry['review'] = raw_rev
+            elif raw_rev is True:
                 ventry['review'] = True
             nc_verifiers.append(ventry)
 
         auth = spec.get('authority') or {}
-        limits = spec.get('node_limits') or {}
+        raw_limits = spec.get('node_limits')
+        limits = raw_limits if isinstance(raw_limits, dict) else {}
         work: dict[str, Any] = {}
         if spec.get('helpful_ccs'):
             work['helpful_ccs'] = list(spec['helpful_ccs'])
+        if spec.get('eligible_ccs'):
+            work['eligible_ccs'] = list(spec['eligible_ccs'])
         if spec.get('capability'):
             work['capability'] = spec['capability']
 
@@ -683,7 +719,7 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
             'node_limits': {k: int(v) for k, v in limits.items()},
             'hands_to': spec.get('hands_to', 'lab_manager'),
         }
-        pred_list = list(spec.get('predecessors') or preds_map.get(nid, []))
+        pred_list = list(spec['predecessors']) if 'predecessors' in spec else list(preds_map.get(nid, []))
         plan_dep_list = list(preds_map.get(nid, [])) or list(pred_list)
         if pred_list:
             nc_entry['predecessors'] = pred_list
@@ -693,6 +729,15 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
             nc_entry['evidence_obligations'] = list(spec['evidence_obligations'])
         if work:
             nc_entry['work'] = work
+        if spec.get('stage'):
+            nc_entry['stage'] = spec['stage']
+        if spec.get('slots'):
+            nc_entry['slots'] = [
+                {'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s['from']}
+                for s in spec['slots']
+            ]
+        if spec.get('briefing'):
+            nc_entry['briefing'] = {'summary': spec['briefing']}
         nc_nodes.append(nc_entry)
         plan_nodes.append({
             'node_id': nid,

@@ -13,13 +13,19 @@ import re
 
 import yaml
 
-from . import contract_v2
+from . import contract_v2, targets
 
 FORMAT = 'intent.contract/2'
 FORMATS = frozenset({FORMAT})
 LEGACY_FORMATS = frozenset({'factory.task-input/1', 'factory.requirements/1'})
 SCHEMA = Path(__file__).with_name('schemas') / 'intent-contract-2.schema.json'
 SHIPPED = Path(__file__).with_name('requirements')
+PINNED_COMMIT_SHA = re.compile(r'^[0-9a-fA-F]{40}$')
+
+
+def is_pinned_commit_sha(raw: str | None) -> bool:
+    """True iff ``raw`` is an immutable 40-character hexadecimal Git commit SHA."""
+    return bool(isinstance(raw, str) and PINNED_COMMIT_SHA.fullmatch(raw.strip()))
 
 _BETTER_MAP = {
     'lower_is_better': 'lower',
@@ -131,7 +137,7 @@ def target_info(document):
     else:
         sm = ''
 
-    memory_gb = machine.get('memory_gb')
+    memory_gb = _safe_memory_gb(machine.get('memory_gb'))
     pools = platform.get('allocatable_pools') if isinstance(platform.get('allocatable_pools'), list) else []
     if memory_gb is None and pools:
         first_pool = pools[0] if isinstance(pools[0], dict) else {}
@@ -269,6 +275,49 @@ def summary_metadata(document):
     }
 
 
+def _safe_contract_text(text: str, fallback: str = 'value') -> str:
+    """Normalize text for ``factory.contract/2`` projection (non-empty and free of host paths)."""
+    cleaned = contract_v2.HOST_PATH.sub('<host-path>', str(text or '')).strip()
+    return cleaned or fallback
+
+
+def _safe_arm_id(raw: str, idx: int) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9+._-]+', '_', str(raw or '').strip()).strip('_+.-')
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f'arm_{idx + 1}'
+    return cleaned[:64]
+
+
+def _safe_metric_id(raw: str, idx: int) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(raw or '').strip()).strip('_.-')
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f'metric_{idx + 1}'
+    return cleaned[:128]
+
+
+def _safe_positive_int(raw, default: int = 1) -> int:
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return max(1, raw)
+    m = re.search(r'\d+', str(raw or ''))
+    if m:
+        return max(1, int(m.group(0)))
+    return default
+
+
+def _safe_memory_gb(raw) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if raw > 0 else None
+    m = re.search(r'\d+(?:\.\d+)?', str(raw))
+    if m:
+        val = float(m.group(0))
+        return val if val > 0 else None
+    return None
+
+
 def _arm_role(arm: dict, index: int, total: int) -> str:
     explicit = str(arm.get('role') or '').strip()
     if explicit in {'baseline', 'reference', 'yardstick', 'candidate', 'combined'}:
@@ -312,16 +361,23 @@ def to_contract(document):
 
     arms_in = meas['arms']
     arms_out = []
+    arm_id_map = {}
+    used_arm_ids = set()
     ref_arm_id = None
     for idx, arm in enumerate(arms_in):
-        aid = str(arm['id'])
+        raw_aid = str(arm['id'])
+        aid = _safe_arm_id(raw_aid, idx)
+        while aid in used_arm_ids:
+            aid = f'{aid[:58]}_{idx + 1}'
+        used_arm_ids.add(aid)
+        arm_id_map[raw_aid] = aid
         role = _arm_role(arm, idx, len(arms_in))
         if role in {'reference', 'baseline'} and ref_arm_id is None:
             ref_arm_id = aid
         entry = {
             'id': aid,
             'role': role,
-            'summary': str(arm.get('is') or arm.get('settings') or aid)[:500] or aid,
+            'summary': _safe_contract_text(str(arm.get('is') or arm.get('settings') or aid)[:500], aid),
         }
         if role in {'candidate', 'combined'} and ref_arm_id and ref_arm_id != aid:
             entry['from'] = ref_arm_id
@@ -331,16 +387,19 @@ def to_contract(document):
     default_applies = non_ref_arms[:1] or ([arms_out[0]['id']] if arms_out else [])
 
     metrics_out = {}
-    for mid, spec in meas['observed'].items():
+    for idx, (raw_mid, spec) in enumerate(meas['observed'].items()):
+        mid = _safe_metric_id(raw_mid, idx)
+        while mid in metrics_out:
+            mid = f'{mid[:120]}_{idx + 1}'
         defn = spec.get('definition') if isinstance(spec.get('definition'), dict) else {}
-        unit = str(spec.get('unit') or defn.get('unit') or defn.get('reported_unit') or 'value').strip() or 'value'
+        unit = _safe_contract_text(str(spec.get('unit') or defn.get('unit') or defn.get('reported_unit') or 'value'), 'value')
         better = _BETTER_MAP.get(str(spec.get('polarity') or 'none'), 'none')
         how = str(spec.get('quantity') or mid)
         if defn.get('timing_start') or defn.get('timing_end'):
             how = f"{how}: {defn.get('timing_start', '')} -> {defn.get('timing_end', '')}".strip(' :->')
         elif defn.get('pool'):
             how = f"{how} on {defn['pool']}"
-        metrics_out[mid] = {'unit': unit, 'better': better, 'how': how or mid}
+        metrics_out[mid] = {'unit': unit, 'better': better, 'how': _safe_contract_text(how, mid)}
 
     if not metrics_out:
         metrics_out['primary_metric'] = {'unit': 'value', 'better': 'none', 'how': 'Measured task outcome'}
@@ -353,47 +412,58 @@ def to_contract(document):
     checks_out = []
     valid_arm_set = {a['id'] for a in arms_out}
     for ob in obs:
-        raw_arms = [str(a) for a in (ob.get('arms') or []) if str(a) in valid_arm_set]
-        applies_to = raw_arms or default_applies or ['candidate']
+        raw_arms = [arm_id_map.get(str(a), str(a)) for a in (ob.get('arms') or [])]
+        matched_arms = [a for a in raw_arms if a in valid_arm_set]
+        applies_to = matched_arms or default_applies or ['candidate']
         checks_out.append({
             'id': str(ob['id']),
-            'does': str(ob['statement']).strip() or str(ob['id']),
+            'does': _safe_contract_text(str(ob['statement']), str(ob['id'])),
             'applies_to': applies_to,
         })
 
-    covers = [f"{p.get('node_type')} ({p.get('role')})" for p in (changed + relied_on) if p.get('node_type')]
+    safe_obj = _safe_contract_text(obj, cid)
+    covers = [_safe_contract_text(f"{p.get('node_type')} ({p.get('role')})", 'scope') for p in (changed + relied_on) if p.get('node_type')]
     if not covers:
-        covers = [obj[:300]]
+        covers = [safe_obj[:300]]
 
     raw_ckpt = model['checkpoint'] or model['manifest'] or model['name']
     safe_file = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_ckpt.rsplit('/', 1)[-1]).strip('_') or 'model.safetensors'
 
-    workload_def = meas['workload'].get('definition') or 'Run contract measurement workload.'
+    non_empty_notes = [_safe_contract_text(n, '') for n in ec['operational_notes'] if str(n or '').strip()]
+    non_empty_notes = [n for n in non_empty_notes if n]
+    workload_def = _safe_contract_text(str(meas['workload'].get('definition') or 'Run contract measurement workload.'), 'Run contract measurement workload.')
+    engine_fields = {
+        k: _safe_contract_text(v, '')
+        for k, v in (('name', engine['name']), ('source', engine['source']), ('revision', engine['revision']))
+        if v
+    }
+    engine_fields = {k: v for k, v in engine_fields.items() if v}
+    safe_target_requires = {k: _safe_contract_text(v, str(k)) for k, v in target_requires.items()}
     contract = {
         'schema': contract_v2.SCHEMA_ID,
         'contract_id': cid,
-        'version': int(document.get('contract', {}).get('version') or 1),
-        'title': obj[:200],
-        'purpose': obj,
+        'version': _safe_positive_int((document.get('contract') or {}).get('version'), 1),
+        'title': safe_obj[:200],
+        'purpose': safe_obj,
         'scope': {
             'covers': covers,
-            'excludes': ec['operational_notes'][:1] or ['Only the scoped engine components and contract checks.'],
+            'excludes': non_empty_notes[:1] or ['Only the scoped engine components and contract checks.'],
         },
         'target': {
             'profile': target['profile'],
-            'requires': target_requires,
+            'requires': safe_target_requires,
         },
         'subject': {
-            'engine': {k: v for k, v in (('name', engine['name']), ('source', engine['source']), ('revision', engine['revision'])) if v},
+            'engine': engine_fields or {'name': 'llama.cpp'},
             'model': {
-                'name': model['name'],
+                'name': _safe_contract_text(model['name'], 'target-model'),
                 'files': [{'name': safe_file, 'size': 0, 'sha256': None}],
             },
         },
         'workload': {
             'tool': 'bench',
             'argv': [],
-            'requests': [{'id': 'workload_main', 'params': {'definition': str(workload_def)[:400]}}],
+            'requests': [{'id': 'workload_main', 'params': {'definition': workload_def[:400]}}],
         },
         'arms': arms_out,
         'measurement': {
@@ -402,27 +472,28 @@ def to_contract(document):
             'protocol': {
                 'repeats': 1,
                 'order': 'ABBA' if len(arms_out) >= 2 else 'sequential',
-                'notes': '; '.join(str(x) for x in meas['held_equal'][:3]) or 'Projected from intent.contract/2 measurement.',
+                'notes': _safe_contract_text('; '.join(str(x) for x in meas['held_equal'][:3]), 'Projected from intent.contract/2 measurement.'),
             },
         },
         'correctness': {
             'equivalence': 'approximate',
             'checks': checks_out,
         },
-        'acceptance': {'rules': [obj]},
+        'acceptance': {'rules': [safe_obj]},
         'execution': {
             'by': 'lab_agent',
             'notes': 'Planned from intent.contract/2 YAML; executable downstream contract envelope.',
         },
         'provenance': {
-            'notes': [f'Derived from {FORMAT} ({cid}).'],
+            'notes': [_safe_contract_text(f'Derived from {FORMAT} ({cid}).', 'Derived from intent.contract/2.')],
         },
     }
     if ref_arm_id:
         contract['correctness']['reference'] = {'arm': ref_arm_id}
-    if target.get('memory_gb'):
+    mem_gb = _safe_memory_gb(target.get('memory_gb'))
+    if mem_gb:
         contract['limits'] = {
-            'memory_bytes': max(1, int(float(target['memory_gb']) * 1_000_000_000)),
+            'memory_bytes': max(1, int(mem_gb * 1_000_000_000)),
             'wall_clock_s': max(1, int(ec['budget']['wall_clock_s'])),
         }
     return contract
@@ -506,6 +577,14 @@ def problems(document):
         if aid in seen_arms:
             found.append(f'measurement/arms/{aid}: duplicate arm id')
         seen_arms.add(aid)
+
+    tinfo = target_info(document)
+    if tinfo['profile'] not in targets.PROFILES:
+        supported = ', '.join(sorted(targets.PROFILES))
+        found.append(
+            f"subject/machine: unsupported target hardware profile {tinfo['profile']!r} "
+            f"(derived from {tinfo['name']!r}); supported factory profiles are [{supported}]"
+        )
 
     return found
 

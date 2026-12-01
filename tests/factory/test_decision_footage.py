@@ -64,6 +64,13 @@ def _write_preloader_cc(cc_root: Path) -> Path:
 
 def test_stage1_and_stage2_causal_footage_across_gap_tlc_repair_and_http_cli(tmp_path: Path, capsys, monkeypatch):
     """End-to-end footage trace: Intent reject->repair -> Planner gap->resume->TLC counterexample->repair->verified."""
+    base_ccs = tmp_path / 'ccs_without_preloader'
+    base_ccs.mkdir()
+    for item in plan_catalog.CCS.iterdir():
+        if item.name != 'expert_residency_preloader':
+            (base_ccs / item.name).symlink_to(item.resolve())
+    monkeypatch.setattr(plan_catalog, 'CCS', base_ccs)
+    plan_catalog.reload(None)
     intent_root = tmp_path / 'intents'
     planner_root = tmp_path / 'plans'
     cc_root = tmp_path / 'cc_overlay'
