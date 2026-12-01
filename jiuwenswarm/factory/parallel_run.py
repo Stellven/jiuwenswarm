@@ -240,6 +240,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             error = 'RUNTIME_TIMEOUT'
         _event(c, task_id, event='node.end', node=key, turn=turn)
         if error == 'ACTOR_UNAVAILABLE':
+            info['gen'] += 1
+            info['needs_context'] = True
             state['operator_notes_delivered'] = sorted(set(state['operator_notes_delivered']) - claimed_notes)
             c._save(task_id, state)
             return

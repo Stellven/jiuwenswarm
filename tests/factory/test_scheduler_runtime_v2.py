@@ -447,6 +447,7 @@ def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch,
         assert any(a['kind'] == run_pause.ACTOR_UNAVAILABLE for a in run_record(store, task_id)['actions'])
 
         async def interrupted_after_output(request):
+            assert json.loads(request.params['query'])['instructions']
             yield dict(event_type='chat.delta', content='I inspected the input')
             yield dict(event_type='chat.error', code='TURN_FAILED', error='TURN_FAILED')
             yield dict(is_complete=True)
