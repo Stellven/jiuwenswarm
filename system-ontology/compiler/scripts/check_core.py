@@ -355,6 +355,44 @@ def main():
     if c.get('execution_constraints') != (_exp_ec or None):
         bad('SOURCE', '/execution_constraints', 'execution_constraints must match request constraints/notes exactly')
 
+    _exp_ws_res = req.get('workspace_resources') or None
+    if c.get('workspace_resources') != _exp_ws_res:
+        bad('SOURCE', '/workspace_resources', 'workspace_resources does not match request.json')
+
+    _req_cd = _exp_ws_res.get('code_dir') if isinstance(_exp_ws_res, dict) else None
+    if _req_cd:
+        _exp_lw = {'resource_id': _req_cd['id'], 'dirty': bool(_req_cd.get('dirty', False))}
+        if 'changed_files_count' in _req_cd:
+            _exp_lw['changed_files_count'] = int(_req_cd['changed_files_count'])
+    else:
+        _exp_lw = None
+    if c['subject']['engine'].get('local_workspace') != _exp_lw:
+        bad('SOURCE', '/subject/engine/local_workspace', 'local_workspace does not match request workspace_resources.code_dir')
+    _desc_st = str(c['subject']['engine'].get('description_status', ''))
+    if _req_cd and _req_cd.get('dirty'):
+        if '+ local uncommitted changes' not in _desc_st:
+            bad('SOURCE', '/subject/engine/description_status', 'dirty local code_dir must note "+ local uncommitted changes" in description_status')
+    elif '+ local uncommitted changes' in _desc_st:
+        bad('SOURCE', '/subject/engine/description_status', 'description_status notes uncommitted changes without a dirty code_dir')
+
+    _req_provided = {}
+    if isinstance(_exp_ws_res, dict):
+        for _ds in _exp_ws_res.get('datasets') or []:
+            if _ds.get('satisfies_need'):
+                _req_provided[_ds['satisfies_need']] = _ds['id']
+    for _idx, _n in enumerate(c['open']['needs']):
+        _nid = _n['id']
+        _pbr = _n.get('provided_by_resource')
+        if _pbr is not None:
+            if _req_provided.get(_nid) != _pbr:
+                bad('SOURCE', f'/open/needs/{_idx}/provided_by_resource', f'provided_by_resource "{_pbr}" does not match any request dataset with satisfies_need == {_nid}')
+            if _n.get('met') is not True:
+                bad('SOURCE', f'/open/needs/{_idx}/met', f'need {_nid} with provided_by_resource "{_pbr}" must have met: true')
+        elif _nid in _req_provided:
+            bad('SOURCE', f'/open/needs/{_idx}', f'need {_nid} is satisfied by request dataset "{_req_provided[_nid]}" and must set met: true and provided_by_resource')
+        elif _n.get('met') is True and _nid != 'N-baseline':
+            bad('SOURCE', f'/open/needs/{_idx}/met', f'need {_nid} claims met: true without a backing provided_by_resource')
+
     rests = c['objective'].get('rests_on')
     if rests:
         mid = rests['mechanism']
@@ -868,6 +906,8 @@ def main():
         if (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
             continue
         for rule in checks['forbidden_in_a_contract']:
+            if rule['id'] == 'link' and path == '/workspace_resources/code_dir/origin_url':
+                continue
             hit = re.search(rule['pattern'], cleaned)
             if hit:
                 bad('FORBIDDEN', path, f'holds {rule["what"]}: "{hit.group(0).strip()}"')

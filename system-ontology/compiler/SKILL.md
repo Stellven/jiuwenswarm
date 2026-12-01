@@ -1,6 +1,6 @@
 ---
 name: compile-intent
-description: Compile a natural-language request, factory.task-input/1 JSON, or legacy planner JSON against the pinned System Ontology into a self-contained, planner-ready Contract IR (`intent.contract/2`) and human review sheet. Stateless, zero LLM SDK dependency; deterministic scripts handle grounding, assembly, and 16-check verification while the agent focuses strictly on semantic engineering decisions.
+description: Compile a structured intent.task-input/1 task directory (with optional documents, datasets, and local code_dir), natural-language request, factory.task-input/1 JSON, or legacy planner JSON against the pinned System Ontology into a self-contained, planner-ready Contract IR (`intent.contract/2`) and human review sheet. Stateless, zero LLM SDK dependency; deterministic scripts handle preflight, grounding, assembly, and independent verification while the agent focuses strictly on semantic engineering decisions.
 ---
 
 # Compile Intent to Contract IR (`intent.contract/2`)
@@ -25,13 +25,36 @@ You do **not** hand-copy ontology hashes, model profiles, platform specs, target
 Invoke from the repository root with `python -B system-ontology/compiler/intent_compile.py ...` (or `python -B compiler/intent_compile.py ...` from inside `system-ontology/`).
 
 ### Step 1 — Ground the request
-Run once (accepts `--input <file.json>` for `factory.task-input/1` or native JSON, OR `--text "<plain English request>"`):
+Run once (accepts `--task-dir <dir>` with `task.json` matching `references/task-input.schema.json`, `--input <file.json>` for `intent.task-input/1` / `factory.task-input/1` / native JSON, OR `--text "<plain English request>"`; optionally attach resources with repeatable `--doc`, `--dataset`, and `--code-dir`):
 ```bash
-python -B system-ontology/compiler/intent_compile.py ground --input <request.json> --out-dir <work-dir>
+python -B system-ontology/compiler/intent_compile.py ground --task-dir <task-dir> --out-dir <work-dir>
 # or:
-python -B system-ontology/compiler/intent_compile.py ground --text "<request>" --id <slug> --out-dir <work-dir>
+python -B system-ontology/compiler/intent_compile.py ground --input <request.json> --out-dir <work-dir>
+# or with ad-hoc attachments:
+python -B system-ontology/compiler/intent_compile.py ground --text "<request>" --id <slug> --revision <sha> \
+  --doc design-note:design_spec=note.md --dataset ds-ranking:calibration_ranking:N-ranking=rank.json \
+  --code-dir patched:patched_engine=/path/to/repo --out-dir <work-dir>
 ```
-Read `<work-dir>/ground.yaml` (and `references/checks.yaml` + `references/decision.schema.json` if not yet in context). Notice any `[WARN]` printed (e.g. model mismatch between request and pinned target).
+- **Deterministic preflight:** Validates `intent.task-input/1` (requiring either `anchors.engine.revision`+`repository` OR `code_dir`), auto-discovers `<task-dir>/docs/*` and `<task-dir>/datasets/*` when `resources` is omitted, extracts document text (`.txt`, `.md`, `.pdf`) in two tiers under `user_resources` (see below), validates dataset formats (`.jsonl`, `.json`, `.csv`, `.txt`), inspects `code_dir` git/manifest state, and keeps raw host paths strictly in `<work-dir>/meta.json` (`resource_bindings`) — **zero host paths** in `request.json`, `ground.yaml`, or `contract.yaml`.
+- Read `<work-dir>/ground.yaml` (and `references/checks.yaml` + `references/decision.schema.json` if not yet in context). Notice any `[WARN]` printed (e.g. model mismatch or partial `quality_eval` subset scope warning).
+
+#### Documents: Tier 0 inline vs Tier 1 chunked
+- **Tier 0 (`tier: inline`, `needs_digest: false`):** a short document (at most 3,000 chars, 6,000 chars inline per task) is inlined losslessly in `ground.yaml`. Read it there; nothing else to do.
+- **Tier 1 (`tier: chunked`, `needs_digest: true`):** a longer document is split into coarse chunks (`C1`, `C2`, ... about 10,000 chars each, by PDF pages or Markdown headings) in `<work-dir>/extracted_docs/<doc_id>.chunks.json`. `ground.yaml` keeps only a `preview`, the `chunks_index` (locator, size, `hard_signal_count`) and any `skipped_tail` (a `paper`'s trailing References / Bibliography / Acknowledgments, left out of the chunks and listed explicitly with its `char_range`; still readable with `read-doc --offset <char_range start>`).
+- **Read on demand** (works for both tiers):
+  ```bash
+  python -B system-ontology/compiler/intent_compile.py read-doc --work-dir <work-dir> <doc_id>                # chunk index (or full inline text)
+  python -B system-ontology/compiler/intent_compile.py read-doc --work-dir <work-dir> <doc_id> --chunk C1,C2  # exact chunk text
+  python -B system-ontology/compiler/intent_compile.py read-doc --work-dir <work-dir> <doc_id> --offset 0 --limit 4000
+  ```
+- **Optional digest for Tier 1:** either read the chunks yourself, or fan out one lightweight extractor subagent per chunk (at most 3–4 at a time). Each writes an `intent.resource-digest/1` file (`references/resource-digest.schema.json`) using the document's `digest_template`: `spec_constraints` (`design_spec` / `policy_note` / `benchmark_spec`: hard constraints, numeric bounds, policy decisions, preconditions, affected components) or `paper_method` (`paper` / `reference`: method claims, preconditions, eval protocol, limitations). Every item carries a `verbatim_quote` (8–300 chars) copied from its chunk, and its `chunk_id` must be listed in `chunks_covered`; a wrong `template` or an unlisted `chunk_id` fails as `[DIGEST-SCHEMA]`. Then validate all digests in one call:
+  ```bash
+  python -B system-ontology/compiler/intent_compile.py check-digest --work-dir <work-dir> --digest <digest.yaml> [<digest2.yaml> ...]
+  ```
+  `[UNANCHORED_QUOTE]` (exit `1`) means the quote is not literally in the claimed chunk: **drop that item**, and `read-doc` the chunk if the point matters. `[WARN] UNCOVERED_HARD_SIGNALS` names a chunk with explicit bounds or normative phrases and no verified item: inspect it with `read-doc --chunk`. Do **not** build retry loops around failed quotes.
+- **Ingestion guard:** `verify` exits `1` with `[INGESTION_GUARD]` while any Tier 1 document has neither a passing `check-digest` (which writes `extracted_docs/<doc_id>.receipt.json`) nor every chunk read through `read-doc --chunk` / `--offset` (recorded in `<doc_id>.read.json`) for the current `ground` snapshot; re-running `ground` on a changed document invalidates both.
+- `verify --strict-docs` also fails while a digested document still has unread `UNCOVERED_HARD_SIGNALS` chunks; `--allow-undigested-docs` is a debug-only bypass.
+- `document_type_hints` lists node types whose names occur in the full document texts (both tiers); treat it as a recall aid for Step 2, not a decision.
 
 ### Step 2 — Inspect ONLY candidate node types
 From `node_types_menu` in `ground.yaml`, pick the 2–8 candidate node types relevant to the request and inspect their exact definitions:
@@ -82,7 +105,7 @@ Pick the `objective.kind` (`references/checks.yaml`) whose owed result matches t
   - Map each `on-*` arm 1-to-1 to its changed node type in the positive clause (before `;`/`without`/`while`) of its `settings`/activation statement;
   - Check each `on-*` arm with an activation `bound` vs `"off"`, AND include all solo + `"on"` arms in relative guards (`c-mem`, `c-context`, `c-quality`) and `output_level`;
   - Never cite a new `telemetry` recorder as the instrument on arms where telemetry is OFF (split external wall-clock timers from recorder-only breakdown).
-- **Auto-attached items (do not hand-copy):** `verify` automatically attaches canonical `N-baseline`, `N-desc` (when stale), `N-inst-c-peak`, `N-mech-*`, target `U-*` items, and verbatim `must`-rule `review` opinions for every `changed`/`relied_on` part (plus `MUST-DECLARED` on `means: open`). Only declare request-specific inputs/instruments/premises (e.g. `N-ranking`, `N-model-files`, `N-cache-in-build`) in `extra_needs` and contract/request undecided items in `extra_undecided`.
+- **Auto-attached items & workspace resources (do not hand-copy):** `verify` automatically attaches canonical `N-baseline`, `N-desc` (when stale), `N-inst-c-peak`, `N-mech-*`, target `U-*` items, verbatim `must`-rule `review` opinions for every `changed`/`relied_on` part (plus `MUST-DECLARED` on `means: open`), top-level `workspace_resources`, and `subject.engine.local_workspace` (noting `+ local uncommitted changes` when `code_dir` is dirty). When `ground.yaml` lists a need in `provided_needs` (from a validated dataset with `satisfies_need`, e.g. `N-ranking`), `verify` automatically marks that need `met: true` with `provided_by_resource: <id>` in `contract.yaml`. Only declare request-specific inputs/instruments/premises (e.g. `N-ranking`, `N-model-files`, `N-cache-in-build`) in `extra_needs` and contract/request undecided items in `extra_undecided`.
 - **Report obligations:** `form: report` MUST use `verdict.none` (measurement reports) or `verdict.opinion` (`judged_by: review`), never `verdict.rule`.
 - **Factory constraints & proposals:** `constraints` and `notes` from the request are passed automatically into top-level `execution_constraints` (never turn them into engine obligations). Put concrete mappings for undefined legacy fields (`required_outputs`, `catalog`, `only_requested_outputs`) in `proposals`.
 - **YAML 1.1 & Forbidden detail:** Always quote `"off"` and `"on"` (and flow strings with commas). Never write CLI flags (`--...`), source/script/model filenames (`*.cpp`, `*.py`, `*.gguf`), host paths, non-repo URLs, or `file.cpp:123` lines.

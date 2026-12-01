@@ -1,0 +1,457 @@
+grounding_format: intent.ground/1
+request:
+  origin: 'normalized from intent.task-input/1 (task_id: muse-nvfp4-task-input-demo)'
+  description: 'Add optional startup preloading of top-frequency MoE experts from an offline ranking table into the GPU expert cache for Muse-Spark-Open-816B-A42B-NVFP4 on NVIDIA DGX Spark to reduce cold-start and steady-state TTFT while keeping off-mode parity and non-regression on memory, context, and quality. Desired outcomes: Default off; off-mode output matches reference; Startup preloading honors the doc-preload-note fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) with evictable residency under runtime pressure; Non-regression on memory, context, and quality'
+  target: {model: Meta Muse Spark Open, hardware: NVIDIA DGX Spark}
+  source: {repository: 'https://github.com/ggml-org/llama.cpp', revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613}
+  kind_hint: change
+  desired_outcomes: [Default off; off-mode output matches reference, Startup preloading honors the doc-preload-note fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) with evictable residency under runtime pressure, 'Non-regression on memory, context, and quality']
+  constraints:
+    allowed_effects: [workspace.read, workspace.write, process.exec]
+    budget: {max_turns: 200, wall_clock_s: 21600}
+  notes: [Work only in task-owned checkout; lab agent runs all DGX Spark executions., Smoke fixtures are labeled is_smoke_fixture and must not be reported as full DGX Spark delivery measurements.]
+  workspace_resources:
+    documents:
+    - {id: doc-preload-note, role: design_spec, format: md, sha256: d6ecbde2d91ff556ccda166f48e7a6ab5f880f8078bfa799f0e744ce393521b6, size_bytes: 2519, char_count: 2517, note: Startup expert preload fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) and evictable-under-pressure residency policy}
+    - {id: doc-nvfp4-brief, role: paper, format: pdf, sha256: 4c5eaea3998d29bd7b7b838956c08dc623c03ef2402e15988a0c0599a00da3d9, size_bytes: 2037, char_count: 1356, page_count: 1, note: One-page technical brief on Muse-Spark-Open-816B-A42B-NVFP4 startup preloading constraints on NVIDIA DGX Spark}
+    datasets:
+    - {id: ds-speed-prompts, role: speed_prompts, format: txt, sha256: ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7, size_bytes: 480, record_count: 3, is_smoke_fixture: true, note: Three-prompt synthetic smoke fixture formatted for Spark measurement prompt runs}
+    - id: ds-gsm8k-smoke
+      role: quality_eval
+      format: jsonl
+      sha256: 26bfb63733bfb1e7ddb7ed3d87f06e33bbea9712d9276cb1e46cac35b934186f
+      size_bytes: 1135
+      record_count: 3
+      keys_preview: [id, split, is_smoke_fixture, question, answer, expected_answer]
+      is_smoke_fixture: true
+      scope_note: Partial/smoke subset (3 records); does not substitute for full target c-quality taskset delivery verification.
+      note: Three-record GSM8K smoke subset intentionally below 20 records to demonstrate partial-subset scope honesty
+    - id: ds-ranking
+      role: calibration_ranking
+      format: json
+      sha256: d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea
+      size_bytes: 1282
+      record_count: 7
+      top_level_type: object
+      keys_preview: [format, is_smoke_fixture, fixture_notice, model, hardware_target, calibration_note, layers]
+      satisfies_need: N-ranking
+      is_smoke_fixture: true
+      note: Clearly labeled synthetic smoke offline MoE expert frequency ranking table satisfying N-ranking
+warnings: ['QUALITY DATASET SUBSET (ds-gsm8k-smoke): only 3 record(s) supplied vs full target c-quality.taskset (GSM8K (5-shot, 50 questions, at most 256 output tokens); RULER niah_single_2 and qa_hotpot at 4K and 16K; a determinism test (3 questions, 3...); treat as smoke/partial subset only.']
+user_resources:
+  documents:
+  - id: doc-preload-note
+    role: design_spec
+    char_count: 2517
+    tier: inline
+    truncated: false
+    needs_digest: false
+    sections: ['S1: Startup MoE Expert Preload Design Note (Muse-Spark-Open-816B-A42B-NVFP4 on DGX Spark)', 'S2: 1. Purpose', 'S3: 2. Startup Fill Cap Policy (Settles `U-preload-policy`)', 'S4: 3. Off-Mode Parity and Telemetry Separation']
+    text: '# Startup MoE Expert Preload Design Note (Muse-Spark-Open-816B-A42B-NVFP4 on DGX Spark)
+
+
+      - **Document ID:** `doc-preload-note`
+
+      - **Applies to:** `llama.cpp @ 9048bad8d6e3a0f9f1726e238e451181c7e02613` on `NVIDIA DGX Spark`
+
+      - **Model:** `Muse-Spark-Open-816B-A42B-NVFP4` (816B total / 42B active MoE, NVFP4 weights exceeding unified `mem0` allocatable headroom — misfit `M1`)
+
+
+      ## 1. Purpose
+
+
+      When `Muse-Spark-Open-816B-A42B-NVFP4` starts with an empty GPU expert cache, the first prefill requests incur synchronous host-to-GPU transfers for hot MoE experts, inflating cold-start TTFT and early steady-state TTFT. Startup preloading seeds the GPU expert cache from an offline per-layer expert frequency ranking table (`N-ranking`) prior to admitting the first request.
+
+
+      ## 2. Startup Fill Cap Policy (Settles `U-preload-policy`)
+
+
+      1. **Startup fill cap (`<= 80%`):** Startup preloading MUST fill **at most 80% of the configured GPU expert cache budget**, and the total GPU expert cache budget plus static dense weights, KV state, and working buffers MUST remain within **80% of allocatable `mem0` headroom** after static model allocations so at least 20% cache slot capacity remains free at request admission for runtime-routed cold experts and transient spikes.
+
+      2. **Deterministic ranking order:** Within each MoE layer, experts are admitted in strictly descending offline frequency rank until either the per-layer share of the 80% startup fill cap or the available ranking table entries are exhausted.
+
+      3. **Evictable under pressure (no permanent pinning):** Startup-preloaded experts MUST remain **evictable** under the existing runtime recency-frequency (`residency-policy`) aging and eviction rules. Preloaded entries receive an initial warm residency counter equal to one normal access hit rather than a pinned lock, ensuring workload shifts can evict cold preloaded experts without shrinking effective cache capacity or regressing peak memory (`c-mem`) or offered context (`c-context`).
+
+
+      ## 3. Off-Mode Parity and Telemetry Separation
+
+
+      - **Default off:** Startup preloading defaults to **off**. When switched off, no startup ranking file is loaded, zero experts are preloaded before request admission, and runtime recency-frequency management and outputs match the unchanged pinned `llama.cpp` reference arm.
+
+      - **Startup vs. request timing:** Startup preload duration is recorded separately from cold-start first-request TTFT so server readiness overhead is transparent alongside first-request latency improvement.
+
+      '
+  - id: doc-nvfp4-brief
+    role: paper
+    char_count: 1356
+    page_count: 1
+    tier: inline
+    truncated: false
+    needs_digest: false
+    sections: [p.1]
+    text: "Muse-Spark-Open-816B-A42B-NVFP4 on NVIDIA DGX Spark: Startup Preloading Brief\nDocument ID: doc-nvfp4-brief | Target: spec/muse-spark-open-on-dgx-spark/target\nEngine Pin: llama.cpp @ 9048bad8d6e3a0f9f1726e238e451181c7e02613\n1. Hardware and Memory Misfit Context (M1)\nNVIDIA DGX Spark provides unified memory (mem0) whose allocatable capacity is far\nsmaller than the full NVFP4 MoE weight footprint of Muse-Spark-Open-816B-A42B-NVFP4.\nBecause inactive MoE experts must reside in host/backing storage and stream on demand,\ncold-start and early steady-state TTFT are dominated by expert cache misses.\n2. Startup Expert Preloading Constraints\n- Preload only top-frequency MoE experts from an offline per-layer ranking table (N-ranking).\n- Enforce the doc-preload-note fill cap: at most 80% of configured GPU expert cache budget\n  and within allocatable mem0 headroom, leaving at least 20% for runtime miss admission.\n- Preloaded experts remain evictable under runtime recency-frequency pressure (no hard lock).\n- Default off: off-mode must preserve reference parity and zero preloaded residency.\n3. Verification Scope Honesty\nCold-start TTFT and steady-state c-ttft must improve over arm reference without regressing\nc-mem, c-context, or c-quality. Smoke fixtures validate compilation and wiring only and\nnever substitute for full DGX Spark delivery benchmarks."
+  datasets:
+  - id: ds-speed-prompts
+    role: speed_prompts
+    format: txt
+    record_count: 3
+    is_smoke_fixture: true
+    preview: [Explain how unified memory bandwidth and host-to-GPU expert transfer latency affect time-to-first-token for sparse mixture-of-experts models on a single workstation., Summarize the trade-offs between startup expert cache preloading and dynamic recency-frequency eviction when total model weights exceed allocatable GPU memory.]
+  - id: ds-gsm8k-smoke
+    role: quality_eval
+    format: jsonl
+    record_count: 3
+    keys_preview: [id, split, is_smoke_fixture, question, answer, expected_answer]
+    is_smoke_fixture: true
+    scope_note: Partial/smoke subset (3 records); does not substitute for full target c-quality taskset delivery verification.
+    preview: ['{"id": "gsm8k-smoke-001", "split": "smoke_subset", "is_smoke_fixture": true, "question": "A workstation runs 4 benchmark prompts in 12 seconds each and 2 warm-up prompts in 9 seconds each. How many total seconds does the run take?", "answer": "Benchmark prompts take 4 * 12 = 48 seconds. Warm-up prom...', '{"id": "gsm8k-smoke-002", "split": "smoke_subset", "is_smoke_fixture": true, "question": "An expert cache holds 40 slots. Startup preloading fills 75% of the slots before the first request. How many slots remain free for dynamic misses?", "answer": "Preloaded slots are 40 * 75 / 100 = 30 slots. Free...']
+  - id: ds-ranking
+    role: calibration_ranking
+    format: json
+    record_count: 7
+    top_level_type: object
+    keys_preview: [format, is_smoke_fixture, fixture_notice, model, hardware_target, calibration_note, layers]
+    satisfies_need: N-ranking
+    is_smoke_fixture: true
+    preview: ['{"format": "moe-expert-frequency-ranking/1", "is_smoke_fixture": true, "fixture_notice": "SYNTHETIC SMOKE FIXTURE ONLY - not measured from a real DGX Spark calibration run.", "model": "Muse-Spark-Open-816B-A42B-NVFP4", "hardware_target": "NVIDIA DGX Spark", "calibration_note": "Synthetic per-layer top-frequency expert ranking for Intent Compiler resource-binding and N-ranking satisfaction smoke te...']
+document_type_hints:
+- node_type: expert-cache
+  doc_ids: [doc-preload-note, doc-nvfp4-brief]
+  match_count: 6
+- node_type: residency-policy
+  doc_ids: [doc-preload-note, doc-nvfp4-brief]
+  match_count: 3
+- node_type: telemetry
+  doc_ids: [doc-preload-note]
+  match_count: 1
+provided_needs:
+  N-ranking: {resource_id: ds-ranking, sha256: d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea, role: calibration_ranking}
+pins: {request_sha256: 076e0d7806c1da434857d86efe43ac4e20910cb56128ab41009bd0d0d4af8576, target_spec: spec/muse-spark-open-on-dgx-spark/target, target_sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c, target_checked: 'cannot be finalised (blocking 7, non-blocking 8)', node_types_draft: '0.9', node_types_sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
+subject:
+  engine: {name: llama.cpp, repository: 'https://github.com/ggml-org/llama.cpp', revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, stored_inventory_revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, inventory_matches_pinned: true, canonical_stale_need_id: null}
+  model:
+    id: model/muse-spark-open
+    title: Meta Muse Spark Open (816B parameters in total, 42B active per token)
+    checkpoint: {value: Muse-Spark-Open-816B-A42B-NVFP4, resolution: required, source: 'team message, 2026-11-25'}
+    note: 'The project''s LLM baseline since 2026-11-25 (team message: Muse-Spark-Open-816B-A42B-NVFP4). The NVFP4 files are not on the DGX Spark, and the project has not run them. Structure figures are from Meta''s model card (https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B) and release post (https://research.meta.ai/blog/muse-spark-open), read 2026-11-10. config.json needs a login and was not read. On 2026-11-19 the headers of the model files that are on the DGX Spark were read (a third party''s conversion to GGUF, about 2 bits per expert weight): they give the parameter count of every tensor and the attention dimensions, and the sizes below are those counts at 4 bits. The published files themselves were not read. The card mentions no draft head, no always-on shared expert and no state other than attention; the files have none either.'
+  machine: {hardware: hw/dgx-spark, environment: env/dgx-spark-measured-20261119, hardware_title: NVIDIA DGX Spark (128 GB configuration)}
+  misfits:
+  - id: M1
+    what:
+      data: expert_weights
+      size: {value: 399.43, unit: GB, unit_basis: decimal, status: derived, at_bits_per_weight: 4}
+      selected: {pick: 8, out_of: 256, per: token per layer}
+    does_not_fit:
+      pool: mem0
+      kind: unified_ram
+      used_directly_by: [cpu0, gpu0]
+      allocatable: {value: 127.25, unit: GB, unit_basis: decimal, status: measured}
+    ratio: 3.14
+target:
+  requirements:
+  - id: c-mem
+    quantity: memory_budget
+    kind: pass_fail
+    unit: GB
+    pool: mem0
+    accounting_boundary: 'Everything the engine''s container holds in the unified pool at any moment: allocations of the process on CPU and GPU, and page cache attributable to the files it reads. The operating system and other processes are outside.'
+    candidates:
+    - {value: 128, unit: GB, unit_basis: decimal, pool: mem0, source: 'kickoff page: the target, a working set of 128 GB of unified memory'}
+    - {value: 80, unit: GB, unit_basis: decimal, pool: mem0, source: 'kickoff page: the reference configuration of Strata on DGX Spark, 80 GB of unified memory'}
+    source: kickoff page; bench owner, 2026-11-19
+    note: 'The kickoff page names three figures. Its target is a working set of 128 GB of unified memory. 80 GB is the reference configuration of Strata on this machine. 12 GB is a feasibility target, which the bench proposes to read as the GPU working set. Until 2026-11-19 this file took 80 GB as the budget; the bench owner pointed out that this does not match the page. The machine reports 130.6 GB in all and about 127 GB allocatable, so a budget of 128 GB as written is more than it can give. What the bench measured for its baseline: a GPU working set of 21.6 GiB, and a peak resident size of about 107 GiB, most of it the mapped weight files. Which figure is the budget, and by which accounting, is the project''s to say.'
+    _quantity_role: budget
+    _polarity: lower_is_better
+    _absolute_relation: at_most
+    _canonical_undecided_id: U-c-mem
+  - {id: c-context, quantity: context_length, kind: pass_fail, value: UNSET, unit: tokens, note: 'The model allows about 1,000,000 tokens. The attention state for the offered context is taken from the same memory as the expert cache. The bench starts its server with a context of 20,480 tokens and has tested prompts of about 16,000 tokens with 128 output tokens; it says this is its own setting and not a requirement on the engine (bench owner, 2026-11-19).', _quantity_role: budget, _polarity: higher_is_better, _absolute_relation: at_least, _canonical_undecided_id: U-c-context}
+  - {id: c-quality, quantity: quality_score, kind: pass_fail, status: proposed, baseline: 'llama.cpp with the Unsloth UD-IQ2_XXS conversion (about 226 GB, pinned by hash), the published tokenizer, temperature 0 (greedy), seed 1234. Set on 2026-11-16.', comparison: 'The bench''s tool can compare in two ways: a task score that drops by no more than the noise between two runs of the same configuration, and token probabilities by top-1 agreement and KL divergence with a lowest agreement that can be set. It does not compare token by token for identity. Which rule decides a pass is not set.', taskset: 'GSM8K (5-shot, 50 questions, at most 256 output tokens); RULER niah_single_2 and qa_hotpot at 4K and 16K; a determinism test (3 questions, 3 runs each, 64 tokens); token probabilities (20 prompts, 64 tokens each).', threshold: UNSET, source: 'bench owner, 2026-11-19. Until then this file named the published reference implementation with the NVFP4 weights as the baseline, which is not what is run. This baseline is the bench''s run of the UD-IQ2_XXS conversion; since 2026-11-25 the project''s baseline model is NVFP4, and the quality baseline has not been set again for it.', _quantity_role: measurement, _polarity: higher_is_better, _absolute_relation: at_least, _canonical_undecided_id: U-c-quality}
+  - {id: c-ttft, quantity: ttft, kind: report, status: proposed, timing_start: The engine admits the request. Model load is excluded., timing_end: The first output token is produced by the engine., workload: 'Speed: a prompt of about 2,000 tokens after 0, 4,000 or 16,000 tokens of earlier context, 128 output tokens; one request at a time; new prompts only (prompt cache off; the measured share of reused prefix is 0.8%); up to 6 warm-up requests, discarded.', source: 'bench owner, 2026-11-19', note: 'The bench records two figures: one timed by the client and one timed by the engine, which is this definition. Model load is recorded apart. Cold start is recorded apart as well: the first request is 2.44 times slower, and the server is ready 132 s after start.', _quantity_role: measurement, _polarity: lower_is_better, _absolute_relation: at_most, _canonical_undecided_id: null}
+  - {id: c-decode, quantity: decode_rate, kind: report, status: proposed, includes_first_token: false, workload: 'Speed: a prompt of about 2,000 tokens after 0, 4,000 or 16,000 tokens of earlier context, 128 output tokens; one request at a time; new prompts only (prompt cache off; the measured share of reused prefix is 0.8%); up to 6 warm-up requests, discarded.', source: 'bench owner, 2026-11-19', note: 'The bench takes the engine''s own timing, apart from the prompt. Whether the first token is counted in it was not checked in the runtime''s source.', _quantity_role: measurement, _polarity: higher_is_better, _absolute_relation: at_least, _canonical_undecided_id: null}
+  - {id: c-peak, quantity: peak_memory, kind: report, status: proposed, pool: mem0, accounting_boundary: The same boundary as c-mem., workload: 'The peak over every phase of the whole bench run, not a load of its own.', source: 'bench owner, 2026-11-19', note: 'What the bench records: the GPU working set (21.6 GiB), the process''s resident size per phase (highest about 107 GiB, most of it mapped weight files, split into anonymous, shared and file-mapped), and the lowest available memory of the machine. Not covered: figures at container level (the baseline does not run in a container) and page cache that the process has not mapped. Its unit is GiB. The figure this requirement defines has not been computed.', _quantity_role: measurement, _polarity: lower_is_better, _absolute_relation: at_most, _canonical_undecided_id: null}
+  allowed_transformations: UNSET
+  equivalence_floor: null
+  workload: {value: 'Fixed values, not distributions. Speed: a prompt of about 2,000 tokens after 0, 4,000 or 16,000 tokens of earlier context, 128 output tokens; one request at a time; new prompts only (prompt cache off; the measured share of reused prefix is 0.8%); up to 6 warm-up requests, discarded. No workload with several turns of one conversation. Quality: the task set of c-quality.', status: proposed, source: 'bench owner, 2026-11-19'}
+  delivery:
+    model_checkpoint: {value: Muse-Spark-Open-816B-A42B-NVFP4, resolution: required, source: 'team message, 2026-11-25'}
+    deliverables:
+    - {item: reproducible_container, resolution: required}
+    - {item: clean_rebuild, resolution: required}
+    - {item: benchmark_report, resolution: required}
+    - {item: replayable_run_artifacts, resolution: required}
+  canonical_target_undecided:
+  - id: U-streaming
+    in: the target
+    about: [interface.streaming]
+    says: [not given]
+    owner: the project
+  - id: U-c-context
+    in: the target
+    about: [contract.requirements.c-context, contract.requirements.c-context.value]
+    says: [not given, 'The engine holds attention state for this many tokens, so it is priced against the memory budget.']
+    owner: the project and the bench owner
+  - id: U-c-quality
+    in: the target
+    about: [contract.requirements.c-quality.threshold]
+    says: [not given]
+    owner: the project and the bench owner
+  - id: U-allowed
+    in: the target
+    about: [contract.allowed_transformations]
+    says: [not given]
+    owner: the project
+  - id: U-c-mem
+    in: the target
+    about: [contract.requirements.c-mem, contract.requirements.c-mem.candidates.0]
+    says: ['one requirement has 2 candidates (128 GB, 80 GB); none is chosen yet', 'the budget 128 GB exceeds the allocatable capacity of mem0, 127.2 GB']
+    owner: the project
+  auto_detected_target_defects:
+  - {about: contract.requirements.c-quality.baseline, quote: 'bench owner, 2026-11-19. Until then this file named the published reference implementation with the NVFP4 weights as the baseline, which is not what is run. This baseline is the bench''s run of the UD-IQ2_XXS conversion; since 2026-11-25 the project''s baseline model is NVFP4, and the quality baseline has not been set again for it.', says: c-quality.baseline references a different checkpoint/conversion than delivery.model_checkpoint (Muse-Spark-Open-816B-A42B-NVFP4)., owner: the project and the bench owner}
+  - {about: contract.requirements.c-quality.comparison, quote: 'The bench''s tool can compare in two ways: a task score that drops by no more than the noise between two runs of the same configuration, and token probabilities by top-1 agreement and KL divergence with a lowest agreement that can be set. It does not compare token by token for identity. Which rule decides a pass is not set.', says: c-quality.comparison leaves the pass/fail comparison rule unsettled., owner: the project and the bench owner}
+  - {about: contract.requirements.c-decode.note, quote: 'The bench takes the engine''s own timing, apart from the prompt. Whether the first token is counted in it was not checked in the runtime''s source.', says: c-decode definition (e.g. includes_first_token=False) has not been verified in the runtime source., owner: the bench owner}
+  - {about: contract.requirements.c-peak.note, quote: The figure this requirement defines has not been computed., says: 'c-peak lacks a working measurement instrument today (What the bench records: the GPU working set (21.6 GiB), the process''s resident size per phase (highest about 107 GiB, most of it mapped weig). Any obligation observing c-peak must wait on N-inst-c-peak.', owner: the bench owner, implies_instrument_need: N-inst-c-peak}
+  - {about: contract.requirements.c-peak.note, quote: Its unit is GiB., says: c-peak is recorded in GiB while c-mem is stated in decimal GB (~7.4% difference); normalize units before comparing., owner: the bench owner}
+mechanisms:
+- id: mech/draft-then-verify
+  on_this_target: does not apply
+  summary: A cheap draft operation guesses the next few tokens, the full model verifies the whole window in one pass, and only the accepted prefix is committed
+  equivalence: {level: bit_exact, relative_to: greedy decoding one token at a time, holds_when: 'Greedy sampling, with a verify kernel that is equivalent token by token. Of the five engines only Strata claims this; ds4 states that its batched verification is not bit_exact; NInfer and HyperQwen are distribution_exact under random sampling'}
+  unknown_preconditions:
+  - {text: There is a measured value of the draft acceptance rate, property: draft_acceptance_rate, canonical_need_id: N-mech-draft-acceptance-rate, how_to_measure: null}
+  observation_points: [drafts_offered, drafts_accepted, verify_time, commit_time]
+- id: mech/hot-expert-residency
+  on_this_target: candidate, evidence needed
+  summary: When the weights of the selected objects do not fit in the fast place, keep only the often-used ones there and leave the rest in the slow place
+  equivalence: bit_exact
+  unknown_preconditions:
+  - {text: The objects are not selected equally often, property: selection_frequency_skew, canonical_need_id: N-mech-selection-frequency-skew, how_to_measure: 'Run the model on the target workload, record which objects the routing of each layer selects each time, and count how often each object is used. Strata has a switch that writes out the routing record (STRATA_ROUTE_DUMP); ds4 and NInfer use a table of often-used objects counted offline'}
+  observation_points: [cache_hit_count, cache_miss_count, swap_time]
+- id: mech/low-bit-expert-quantization
+  on_this_target: candidate, evidence needed
+  summary: Requantize only the weights of the selected objects to fewer bits and keep the rest at higher precision
+  equivalence: {level: approximate, relative_to: the original precision of the chosen checkpoint, holds_when: changes the output in every case}
+  unknown_preconditions:
+  - {text: There is a measured result under the quality standard of this task, property: quality_under_low_bit_experts, canonical_need_id: N-mech-quality-under-low-bit-experts, how_to_measure: 'On the quality baseline and task set of the task, compare the results at the original precision with those after low-bit quantization'}
+  observation_points: []
+- id: mech/route-tail-skip
+  on_this_target: candidate, evidence needed
+  summary: A selected object that is not in the fast memory pool is not computed when its selection rank is low across the whole window; its contribution is counted as zero
+  equivalence: approximate
+  unknown_preconditions:
+  - {text: There is a measured result under the quality standard of this task, property: quality_under_tail_skip, canonical_need_id: N-mech-quality-under-tail-skip, how_to_measure: null}
+  observation_points: [tail_skipped_count]
+- id: mech/work-based-prefill-split
+  on_this_target: does not apply
+  summary: During prefill, objects that are not kept in the fast memory pool and handle very few tokens go to the compute unit that can read their weights in place; the rest go in batches to the fast compute unit
+  equivalence: numeric
+  unknown_preconditions:
+  - {text: There are measured times for each of the two kinds of compute unit to process one object, property: per_object_time_by_unit, canonical_need_id: N-mech-per-object-time-by-unit, how_to_measure: null}
+  observation_points: [per_object_time_cpu, per_object_time_gpu, tokens_per_object]
+evidence_screening:
+  comparable_count: 0
+  canonical_baseline_need_id: N-baseline
+  same_engine_and_machine:
+  - evidence: evidence/cache-16g
+    revision: ba3c05f
+    model: 'UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)'
+    verifies: []
+    fails: [revision, model, requirement, settings]
+  - evidence: evidence/cache-48g
+    revision: ba3c05f
+    model: 'UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)'
+    verifies: []
+    fails: [revision, model, requirement, settings]
+  - evidence: evidence/control
+    revision: ba3c05f
+    model: 'UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)'
+    verifies: []
+    fails: [revision, model, requirement, settings]
+  - evidence: evidence/control-9048bad8-20261125
+    revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+    model: 'UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)'
+    verifies: []
+    fails: [model, requirement, settings]
+node_types_menu:
+- id: model-conversion
+  group: preparation
+  summary: 'Offline, obtain, pin and record the published model and produce the files this engine reads: weights in the engine''s layout and precision where conversion is offline, and any derived pieces such as a reduced draft head or a corrected chat template.'
+  needed_when: The engine does not read the published files as they are, or it needs pieces derived from them.
+  in_engine: [checkpoint-converter, weight-quantizer]
+- id: calibration
+  group: preparation
+  summary: Measure the model or the machine offline, at startup, or during an opt-in profiling run, and record results that other nodes take as fixed input.
+  in_engine: [importance-calibrator]
+- id: model-loading
+  group: startup
+  summary: At startup, and again whenever released weights are restored, open the model's files, check they are something this engine can run, and make the weights every token uses readable by the computation.
+  in_engine: [model-file-reader, weight-placer]
+- id: memory-planning
+  group: startup
+  summary: At startup, divide the memory budget among resident weights, per-sequence state, working space, reserves and caches, and refuse to start when the minimum does not fit.
+  in_engine: [memory-fit-planner, compute-memory-planner]
+- id: graph-capture
+  group: startup
+  summary: 'Prepare the computation for fast repeated execution: compile kernels, warm up, and record execution graphs for the step shapes the engine will run.'
+  needed_when: The device benefits from pre-recorded or pre-compiled work, or first-use compilation would stall a request.
+  in_engine: [decode-driver, op-kernels]
+- id: layer-compute
+  group: computation
+  summary: 'Compute what the model defines: embedding, attention of every kind the model has, recurrent layers, feed-forward blocks, expert selection and the selected experts, and the projection to the vocabulary.'
+  in_engine: [graph-builder, op-kernels]
+- id: device-backend
+  group: computation
+  summary: 'Drive a device for a step''s work: submit it, report results and retirement in order, and choose the kernel variant for the device and step shape where the computation does not.'
+  in_engine: [remote-device-rpc, backend-scheduler, op-kernels]
+- id: secondary-compute
+  group: computation
+  summary: Compute a share of a layer's work on a second device, from weights it can read where they lie or that are prepared for it ahead of the layer.
+  needed_when: A second device can compute something sooner than moving its inputs to the main device, or has spare capacity the main device lacks.
+  in_engine: [backend-scheduler]
+- id: model-edit
+  group: computation
+  summary: Apply a deliberate, optional change to the model's computation at run time, such as adding or removing a direction in its activations.
+  needed_when: The engine offers run-time changes to the model's behaviour.
+  in_engine: [adapter-overlay]
+- id: step-execution
+  group: computation
+  summary: 'Carry one planned step through the model: a decode step, a verify block or a prompt chunk, for one sequence or for several sharing the step.'
+  in_engine: [batch-splitter, decode-driver]
+- {id: prompt-reading, group: computation, summary: 'Read a prompt in chunks, faster than token by token, and leave behind the state generation continues from.', needed_when: The engine reads prompts by a path of its own. Engines that put prompt chunks and decode rows in the same step have no separate node.}
+- id: media-preparation
+  group: computation
+  summary: Fetch, decode and prepare input that is not text (images, video, documents) into the form the model's encoder takes.
+  needed_when: The engine serves input other than text.
+  in_engine: [multimodal-encoder]
+- id: modality-encoding
+  group: computation
+  summary: Run the model's encoder for input that is not text and produce the embeddings the model takes in its place.
+  needed_when: The model accepts input other than text and the engine serves it.
+  in_engine: [multimodal-encoder]
+- {id: expert-source, group: selective-weights, summary: Keep every selectively used weight obtainable for the whole run from the slow place where all of them are held., needed_when: 'The model selects a few of many weight blocks per token, and they do not all sit in the memory the computation reads.'}
+- id: expert-cache
+  group: selective-weights
+  summary: Hold as many selectively used weights in fast memory as its budget allows, and answer for any of them whether it is there and where.
+  needed_when: Not all selectively used weights fit in fast memory, or a copy in fast memory is faster to compute from.
+  in_engine: [moe-expert-cache]
+- id: residency-policy
+  group: selective-weights
+  summary: 'Decide which selectively used weights, or other blocks read back from slower storage into a bounded fast cache, are kept in fast memory: at startup from a ranking, or while running from use or from the size of the coming work.'
+  needed_when: There is a cache of selectively used weights.
+  in_engine: [moe-expert-cache]
+- id: expert-fetch
+  group: selective-weights
+  summary: Bring absent selectively used weights into fast memory, in an order the computation that follows can rely on.
+  needed_when: There is a cache of selectively used weights.
+  in_engine: [host-expert-streamer]
+- id: expert-dispatch
+  group: selective-weights
+  summary: 'For each layer of each step, decide how every selected block gets computed: from fast memory, after a fetch, by another device, or not at all.'
+  needed_when: Selected blocks can be in more than one place or computed by more than one device.
+  in_engine: [moe-expert-cache]
+- id: row-source
+  group: selective-weights
+  summary: Serve the rows of a large table that each token needs, without holding the whole table in fast memory.
+  needed_when: The model has a table too large to hold whole in fast memory, of which each token reads a few rows.
+  in_engine: [lazy-table-reader]
+- {id: storage-reader, group: selective-weights, summary: 'Run the engine''s reads from storage for every node that needs them, so that reads the current step depends on go ahead of reads made ahead of need.', needed_when: Several kinds of data are read from the same storage while the engine runs.}
+- id: positional-state-store
+  group: sequence-state
+  summary: Hold the state a model keeps per position (attention keys and values, and any compressed or indexed form of them), in the format chosen for storage. This covers the served model and any secondary model, such as a draft model, that keeps state per position.
+  in_engine: [kv-cache, sparse-attention-cache]
+- id: recurrent-state-store
+  group: sequence-state
+  summary: 'Hold state that is fixed in size and overwritten as the sequence advances, with what is needed to go back: snapshots, a second copy, one slot per proposed position, or a commit deferred until acceptance is known.'
+  needed_when: The model has state that cannot be cut back to an earlier position, such as recurrent or convolution state.
+  in_engine: [recurrent-state-store]
+- id: state-pool
+  group: sequence-state
+  summary: 'Own the memory that sequences'' state shares: lay it out in pages, hand pages out and take them back, track who owns each, compact, and let shared pages be read by several sequences.'
+  needed_when: Several sequences are in the engine at once and share one backing memory for state.
+  in_engine: [kv-cache]
+- id: state-tiering
+  group: sequence-state
+  summary: Move per-sequence state out of fast memory to a slower place and back, so that more sequences or longer contexts fit, or so that state evicted from fast memory is restored instead of recomputed.
+  needed_when: State in fast memory exceeds what fits, for long contexts or many sequences.
+  in_engine: [prompt-cache]
+- id: prefix-reuse
+  group: sequence-state
+  summary: Find stored state that a new or resumed request can continue from, and make the sequence hold exactly that state.
+  in_engine: [slot-scheduler, continuous-batcher, prompt-cache]
+- id: session-persistence
+  group: sequence-state
+  summary: Write a sequence's whole state to a file and read it back, on request or when a store of reusable state asks for it.
+  needed_when: The engine offers saving and restoring sessions.
+  in_engine: [state-persistence]
+- id: draft-proposal
+  group: speculation
+  summary: Cheaply propose the next few tokens, and when needed their probabilities, for the full model to check.
+  needed_when: 'A cheap source of proposals exists: a draft head of the model, a separate small model, or repetition in the text.'
+  in_engine: [drafter]
+- {id: draft-policy, group: speculation, summary: 'Decide each round whether to draft, from which source, and how many proposed tokens are sent for checking.', needed_when: The amount of drafting is adjusted while running.}
+- id: draft-verification
+  group: speculation
+  summary: Decide how many proposed tokens the full model accepts, and see that every kind of state comes to reflect exactly that prefix, by committing it or by giving each state's owner the accepted count.
+  needed_when: Tokens are proposed ahead.
+  in_engine: [draft-verifier, draft-rollback]
+- id: sampling
+  group: token-output
+  summary: Turn each position's logits into one token by a chain of steps, with the settings that apply at that position.
+  in_engine: [sampler-chain, backend-sampler]
+- id: output-constraint
+  group: token-output
+  summary: 'Restrict or force which tokens may come next, from a rule outside the model: a grammar, a tool-call format, a budget.'
+  needed_when: The service offers constrained output, or a format that must be enforced.
+  in_engine: [chat-template-renderer, grammar-constraint, reasoning-budget]
+- id: output-interpretation
+  group: token-output
+  summary: 'Turn produced tokens into what is returned: text, the split between reasoning, answer and tool calls, and the decision where the output stops.'
+  in_engine: [tokenizer, output-message-parser, reasoning-budget, request-slot]
+- id: request-front
+  group: serving
+  summary: Accept requests over the protocols offered, hold the connection, and return results.
+  in_engine: [http-front, stream-replay-buffer]
+- id: prompt-preparation
+  group: serving
+  summary: Turn a request's messages, tools and settings into the exact prompt tokens.
+  in_engine: [tokenizer, chat-template-renderer]
+- id: step-scheduler
+  group: serving
+  summary: 'Run the engine''s loop: decide each cycle what the next step contains, which sequences join it, and what waits.'
+  in_engine: [continuous-batcher]
+- id: sequence-lifecycle
+  group: serving
+  summary: 'Own each sequence''s life in the engine: admit it, give it a place, keep the record of the tokens whose state is live, pause and resume it, and release it.'
+  in_engine: [task-queue, slot-scheduler, request-slot]
+- id: replica-routing
+  group: serving
+  summary: Present several independent copies of the engine as one, and choose which copy serves each request.
+  needed_when: Several whole copies of the engine run side by side.
+  in_engine: [model-router]
+- id: engine-supervision
+  group: serving
+  summary: Start the engine in order, run its process loop and the transport to the serving side, notice when it stalls or fails, and report it, restart it, or stop it with every request ended.
+  in_engine: [task-queue, model-router]
+- id: scoring
+  group: serving
+  summary: Compute the model's probabilities for given text or given options, without generating.
+  needed_when: The service offers scoring.
+  in_engine: [decision-scorer]
+- id: model-partitioning
+  group: multi-device
+  summary: Decide how one model is split over several devices or machines, and keep the parts in step.
+  needed_when: The model is spread over more than one device or machine.
+  in_engine: [weight-placer, tensor-split-device, backend-scheduler]
+- id: device-communication
+  group: multi-device
+  summary: Move activations and partial results between the devices or machines a model is split over.
+  needed_when: The model is spread over more than one device or machine.
+  in_engine: [tensor-split-device, remote-device-rpc]
+- id: configuration
+  group: operations
+  summary: Turn the operator's choices and the machine's facts into one validated set of settings, and refuse combinations the engine does not support or that are known to give wrong output.
+  in_engine: [backend-registry]
+- {id: resource-governing, group: operations, summary: 'While the engine runs, keep its use of memory or power within limits: admit or refuse what is asked for, and take back from holders in a fixed order when the limit tightens.', needed_when: 'What the engine may use changes while it runs: the system reclaims memory, sequences come and go, or power is limited.'}
+- id: telemetry
+  group: operations
+  summary: Record what the run chose and what it did, in a form that can be attached to the requirements the engine is judged on.
+  in_engine: [telemetry]

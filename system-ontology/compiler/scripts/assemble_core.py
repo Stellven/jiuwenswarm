@@ -236,19 +236,29 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     model_obj = ws.objects[target['given']['model']]
     hw = ws.objects[target['given']['hardware']]
     env_obj = ws.objects.get(target['given'].get('environment'))
+    ws_res = req.get('workspace_resources') or None
+    code_dir = ws_res.get('code_dir') if isinstance(ws_res, dict) else None
     desc_status = (
         f'described at pinned revision ({inv_rev[:8]})' if inv_fresh
         else (f'stale (stored description is at {inv_rev[:8]}, pinned is {revision[:8]})' if inv_rev else 'no stored engine description')
     )
+    if code_dir and code_dir.get('dirty'):
+        desc_status = f'{desc_status} + local uncommitted changes'
+    engine_sec = {
+        'name': engine_name,
+        'repository': req['source']['repository'],
+        'revision': revision,
+        'description_status': desc_status,
+    }
+    if code_dir:
+        lw = {'resource_id': code_dir['id'], 'dirty': bool(code_dir.get('dirty', False))}
+        if 'changed_files_count' in code_dir:
+            lw['changed_files_count'] = int(code_dir['changed_files_count'])
+        engine_sec['local_workspace'] = lw
     model_prof = extract_model_profile(model_obj)
     tb = extract_target_boundary(target)
     subject = {
-        'engine': {
-            'name': engine_name,
-            'repository': req['source']['repository'],
-            'revision': revision,
-            'description_status': desc_status,
-        },
+        'engine': engine_sec,
         'model': {
             'name': req['target']['model'],
             'description': target['given']['model'],
@@ -551,6 +561,21 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         else:
             unresolved.append(f'undecided item {uid}')
 
+    provided_by = {}
+    if isinstance(ws_res, dict):
+        for ds in ws_res.get('datasets') or []:
+            sn = ds.get('satisfies_need')
+            if sn:
+                provided_by[sn] = ds
+                auto_needs.setdefault(sn, {
+                    'id': sn,
+                    'need': 'input',
+                    'says': f'Provided by workspace dataset {ds["id"]} (role: {ds["role"]}, sha256: {ds["sha256"][:12]}).',
+                    'met': True,
+                    'provided_by_resource': ds['id'],
+                    'settled_by': f'workspace resource {ds["id"]}',
+                })
+
     all_needs = dict(auto_needs)
     for nid, n_obj in extra_n.items():
         merged = dict(all_needs.get(nid, {}))
@@ -559,7 +584,11 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     final_n = []
     for nid in sorted(ref_n):
         if nid in all_needs:
-            final_n.append(all_needs[nid])
+            n_item = dict(all_needs[nid])
+            if nid in provided_by:
+                n_item['met'] = True
+                n_item['provided_by_resource'] = provided_by[nid]['id']
+            final_n.append(n_item)
         else:
             unresolved.append(f'need {nid}')
 
@@ -583,6 +612,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         'basis': basis,
         'objective': objective,
         'subject': subject,
+        **({'workspace_resources': ws_res} if ws_res else {}),
         'scope': scope,
         **({'proposals': dec['proposals']} if dec.get('proposals') else {}),
         'obligations': obligations,

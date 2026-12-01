@@ -1,0 +1,108 @@
+{
+  "origin": "normalized from intent.task-input/1 (task_id: muse-nvfp4-task-input-demo)",
+  "description": "Add optional startup preloading of top-frequency MoE experts from an offline ranking table into the GPU expert cache for Muse-Spark-Open-816B-A42B-NVFP4 on NVIDIA DGX Spark to reduce cold-start and steady-state TTFT while keeping off-mode parity and non-regression on memory, context, and quality. Desired outcomes: Default off; off-mode output matches reference; Startup preloading honors the doc-preload-note fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) with evictable residency under runtime pressure; Non-regression on memory, context, and quality",
+  "target": {
+    "model": "Meta Muse Spark Open",
+    "hardware": "NVIDIA DGX Spark"
+  },
+  "source": {
+    "repository": "https://github.com/ggml-org/llama.cpp",
+    "revision": "9048bad8d6e3a0f9f1726e238e451181c7e02613"
+  },
+  "kind_hint": "change",
+  "desired_outcomes": [
+    "Default off; off-mode output matches reference",
+    "Startup preloading honors the doc-preload-note fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) with evictable residency under runtime pressure",
+    "Non-regression on memory, context, and quality"
+  ],
+  "constraints": {
+    "allowed_effects": [
+      "workspace.read",
+      "workspace.write",
+      "process.exec"
+    ],
+    "budget": {
+      "max_turns": 200,
+      "wall_clock_s": 21600
+    }
+  },
+  "notes": [
+    "Work only in task-owned checkout; lab agent runs all DGX Spark executions.",
+    "Smoke fixtures are labeled is_smoke_fixture and must not be reported as full DGX Spark delivery measurements."
+  ],
+  "workspace_resources": {
+    "documents": [
+      {
+        "id": "doc-preload-note",
+        "role": "design_spec",
+        "format": "md",
+        "sha256": "d6ecbde2d91ff556ccda166f48e7a6ab5f880f8078bfa799f0e744ce393521b6",
+        "size_bytes": 2519,
+        "char_count": 2517,
+        "note": "Startup expert preload fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) and evictable-under-pressure residency policy"
+      },
+      {
+        "id": "doc-nvfp4-brief",
+        "role": "paper",
+        "format": "pdf",
+        "sha256": "4c5eaea3998d29bd7b7b838956c08dc623c03ef2402e15988a0c0599a00da3d9",
+        "size_bytes": 2037,
+        "char_count": 1356,
+        "page_count": 1,
+        "note": "One-page technical brief on Muse-Spark-Open-816B-A42B-NVFP4 startup preloading constraints on NVIDIA DGX Spark"
+      }
+    ],
+    "datasets": [
+      {
+        "id": "ds-speed-prompts",
+        "role": "speed_prompts",
+        "format": "txt",
+        "sha256": "ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7",
+        "size_bytes": 480,
+        "record_count": 3,
+        "is_smoke_fixture": true,
+        "note": "Three-prompt synthetic smoke fixture formatted for Spark measurement prompt runs"
+      },
+      {
+        "id": "ds-gsm8k-smoke",
+        "role": "quality_eval",
+        "format": "jsonl",
+        "sha256": "26bfb63733bfb1e7ddb7ed3d87f06e33bbea9712d9276cb1e46cac35b934186f",
+        "size_bytes": 1135,
+        "record_count": 3,
+        "keys_preview": [
+          "id",
+          "split",
+          "is_smoke_fixture",
+          "question",
+          "answer",
+          "expected_answer"
+        ],
+        "is_smoke_fixture": true,
+        "scope_note": "Partial/smoke subset (3 records); does not substitute for full target c-quality taskset delivery verification.",
+        "note": "Three-record GSM8K smoke subset intentionally below 20 records to demonstrate partial-subset scope honesty"
+      },
+      {
+        "id": "ds-ranking",
+        "role": "calibration_ranking",
+        "format": "json",
+        "sha256": "d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea",
+        "size_bytes": 1282,
+        "record_count": 7,
+        "top_level_type": "object",
+        "keys_preview": [
+          "format",
+          "is_smoke_fixture",
+          "fixture_notice",
+          "model",
+          "hardware_target",
+          "calibration_note",
+          "layers"
+        ],
+        "satisfies_need": "N-ranking",
+        "is_smoke_fixture": true,
+        "note": "Clearly labeled synthetic smoke offline MoE expert frequency ranking table satisfying N-ranking"
+      }
+    ]
+  }
+}

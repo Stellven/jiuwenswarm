@@ -158,6 +158,6 @@ tautological_settings_patterns:
 forbidden_in_a_contract:
   - {id: option,      what: a command-line option,      pattern: '(?:^|[\s("''`])--[a-z][a-z0-9]*(?:-[a-z0-9]+)*\b|(?:^|[\s("''`])-[a-z]{1,4}\s+\d'}
   - {id: source_file, what: a source/script/model file, pattern: '\b[\w/-]+\.(?:c|cc|cpp|cu|h|hpp|py|sh|cmake|gguf|safetensors)(?![\w-])'}
-  - {id: host_path,   what: a host path,                pattern: '(?:~|/home|/mnt|/usr|/tmp|[A-Za-z]:\\)[/\\][\w.-]+'}
+  - {id: host_path,   what: a host path,                pattern: '(?:(?:~|/home|/mnt|/usr|/tmp)[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:[/\\])[\w.-]+'}
   - {id: link,        what: a non-repo URL,             pattern: 'https?://\S+'}
   - {id: source_line, what: a source line reference,    pattern: '\b\w+\.\w{1,4}:\d+'}

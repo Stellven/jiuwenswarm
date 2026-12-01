@@ -1,0 +1,272 @@
+CONTRACT muse-nvfp4-task-input-demo v1 (draft) | kind: change | review: none run
+Request: "Add optional startup preloading of top-frequency MoE experts from an offline ranking table into the GPU
+expert cache for Muse-Spark-Open-816B-A42B-NVFP4 on NVIDIA DGX Spark to reduce cold-start and steady-state TTFT
+while keeping off-mode parity and non-regression on memory, context, and quality. Desired outcomes: Default off;
+off-mode output matches reference; Startup preloading honors the doc-preload-note fill cap (at most 80 percent of
+GPU expert cache budget and allocatable mem0 headroom) with evictable residency under runtime pressure; Non-
+regression on memory, context, and quality"
+Target: spec/muse-spark-open-on-dgx-spark/target (cannot be finalised (blocking 7, non-blocking 8))
+
+1. OBJECTIVE & SUBJECT
+  Engine: llama.cpp @ 9048bad8d6e3 (described at pinned revision (9048bad8))
+  Model: model/muse-spark-open (checkpoint: Muse-Spark-Open-816B-A42B-NVFP4) | Machine: hw/dgx-spark, env/dgx-
+  spark-measured-20261119
+  Model profile: layers=62 | ctx=1000000 | kv=253952 B (46w @ 2048) | weights: expert_weights=399.43 GB decimal,
+  shared_weights=8.91 GB decimal, token_embedding=0.83 GB decimal, output_head_weights=0.83 GB decimal
+  Platform: arch=arm64 | cpu=20 | gpu=NVIDIA GB10 (Blackwell) | cuda=13.0 | unified=True | pools:
+  mem0(unified_ram)=127.25 GB decimal
+  Bandwidth: mem0_nominal=273 GB/s, ssd0-to-mem0_read_bandwidth=4.338 GB/s, ssd0-to-
+  mem0_scattered_read_bandwidth=4.773 GB/s
+  Storage: ssd0_reported=2014.6 GB (decimal)
+  Target boundary: form=service, packaging=container, interface=text->text, streaming=UNSET
+  Misfit M1: expert_weights = 399.43 GB (derived) vs mem0 allocatable 127.25 GB (3.14x)
+  Mechanism: mech/hot-expert-residency (candidate, evidence needed); unknown: The objects are not selected equally
+  often (N-mech-selection-frequency-skew)
+  Boundary (not improve): The request names a specific change (optional startup preloading of top-frequency MoE
+  experts from an offline ranking table into the GPU expert cache, governed by doc-preload-note) rather than
+  leaving optimization means open; TTFT reduction is verified relative to arm reference.
+
+2. WORKSPACE RESOURCES (logical IDs & digests only; zero host paths)
+  [doc] doc-preload-note | role=design_spec | md | sha256=d6ecbde2d91f | 2519 B (2517 chars) - Startup expert
+  preload fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) and evictable-
+  under-pressure residency policy
+  [doc] doc-nvfp4-brief | role=paper | pdf | sha256=4c5eaea3998d | 2037 B (1p, 1356 chars) - One-page technical
+  brief on Muse-Spark-Open-816B-A42B-NVFP4 startup preloading constraints on NVIDIA DGX Spark
+  [dataset] ds-speed-prompts | role=speed_prompts | txt | sha256=ded2528b33e8 | 480 B | records=3, smoke_fixture
+  [dataset] ds-gsm8k-smoke | role=quality_eval | jsonl | sha256=26bfb63733bf | 1135 B | records=3, smoke_fixture
+      Scope note: Partial/smoke subset (3 records); does not substitute for full target c-quality taskset delivery
+      verification.
+  [dataset] ds-ranking | role=calibration_ranking | json | sha256=d40f5a9d3c6e | 1282 B | records=7,
+  smoke_fixture, satisfies=N-ranking
+
+3. SCOPE ON ENGINE (node types from draft 0.9, embedded in contract)
+  Means: named; acted_through: derived from engine description at pinned revision (9048bad8)
+  [changed] residency-policy | in_engine: moe-expert-cache | adds: form_added=a preloaded list, takes=a ranking
+  made offline, takes_from_need=N-ranking, gives=what enters and what leaves, owns_state=the ranking | stays:
+  forms=['adjusted while running from use counts'], choices=['how use counts age, so that recent use outweighs old
+  use']
+      (Decide which selectively used weights, or other blocks read back from slower storage into a bounded fast
+      cache, are kept in fast memory: at startup from a ranking, or while running from use or from the size of the
+      coming work.)
+  [relied_on] expert-cache | in_engine: moe-expert-cache
+      (Hold as many selectively used weights in fast memory as its budget allows, and answer for any of them
+      whether it is there and where.)
+  [relied_on] expert-fetch | in_engine: host-expert-streamer
+      (Bring absent selectively used weights into fast memory, in an order the computation that follows can rely
+      on.)
+  [relied_on] model-loading | in_engine: model-file-reader, weight-placer
+      (At startup, and again whenever released weights are restored, open the model's files, check they are
+      something this engine can run, and make the weights every token uses readable by the computation.)
+  [relied_on] memory-planning | in_engine: memory-fit-planner, compute-memory-planner
+      (At startup, divide the memory budget among resident weights, per-sequence state, working space, reserves
+      and caches, and refuse to start when the minimum does not fit.)
+  [relied_on] configuration | in_engine: backend-registry
+      (Turn the operator's choices and the machine's facts into one validated set of settings, and refuse
+      combinations the engine does not support or that are known to give wrong output.)
+  [acted_through] expert-dispatch | in_engine: moe-expert-cache
+      (For each layer of each step, decide how every selected block gets computed: from fast memory, after a
+      fetch, by another device, or not at all.)
+  [acted_through] layer-compute | in_engine: graph-builder, op-kernels
+      (Compute what the model defines: embedding, attention of every kind the model has, recurrent layers, feed-
+      forward blocks, expert selection and the selected experts, and the projection to the vocabulary.)
+  [acted_through] telemetry | in_engine: telemetry
+      (Record what the run chose and what it did, in a form that can be attached to the requirements the engine is
+      judged on.)
+
+4. OBLIGATIONS (grouped by planner execution order & form)
+  O1 (provide [deliverable=source_change]): Provide the source change against the pinned llama.cpp revision adding
+  optional startup preloading of top-frequency MoE experts from an offline ranking table into the GPU expert cache
+  (default off, <= 80 percent fill cap, evictable under pressure per doc-preload-note).
+     -> EXECUTABLE TODAY (instrument: git apply, target compiler toolchain, and engine unit test suite)
+     Rule: Patch applies cleanly to the pinned revision, compiles cleanly for DGX Spark, enforces the doc-preload-
+     note fill cap and evictable policy, and passes existing engine unit tests.
+  O2 (provide [deliverable=build]): Build the changed llama.cpp engine for DGX Spark from the pinned revision plus
+  O1 and record an immutable build digest.
+     -> RULE READY AFTER DEPS (instrument: DGX Spark build toolchain and engine version probe; depends_on O1)
+     Rule: Runnable engine binary starts on DGX Spark, reports its pinned revision and build flags, and records an
+     immutable build digest.
+  O3 (provide [deliverable=evidence]): Collect comparable ontology evidence files for arms reference and off
+  covering all observed target requirements.
+     -> RULE READY AFTER DEPS (instrument: ontology validator and bench harness; depends_on O2, N-model-files,
+     N-inst-c-peak)
+     Rule: Evidence files for arms reference and off pass ontology validation, record resolved_settings and build
+     digests, and populate every observed requirement on the full target workload (not smoke fixtures alone).
+  O4 (provide [deliverable=evidence]): Collect a comparable ontology evidence file for arm on with startup expert
+  preloading enabled using the offline ranking table covering all observed target requirements.
+     -> RULE READY AFTER DEPS (instrument: ontology validator and bench harness; depends_on O2, N-model-files,
+     N-ranking, N-inst-c-peak)
+     Rule: Evidence file for arm on passes ontology validation, records resolved_settings (including ranking table
+     digest and <= 80 percent fill cap) and build digest, and populates every observed requirement on the full
+     target workload.
+  O5 (invariant): With startup preloading switched off, arm off produces output matching arm reference (bit-exact
+  when reference is deterministic, otherwise within reference repeatability spread).
+     -> RULE READY AFTER DEPS (instrument: bench deterministic output comparator; depends_on O3, N-baseline)
+     Rule: Arm off outputs match arm reference bit-for-bit if repeated reference runs are bit-exact, or stay
+     within measured reference repeatability spread otherwise.
+  O6 (bound [holds, absolute]): With startup preloading switched on, the GPU expert cache is populated at startup
+  from the offline ranking table within the doc-preload-note 80 percent fill cap and evictable policy prior to
+  admitting the first request, separating arm on from arm off.
+     -> RULE READY AFTER DEPS (instrument: engine startup residency counter and expert-cache hit/miss telemetry;
+     depends_on O3, O4, N-ranking)
+     Rule: Before first request admission, arm on reports non-zero GPU expert cache residency populated from top-
+     ranked entries of the offline ranking table at or below 80 percent of cache budget and evictable under
+     runtime pressure, while arm off reports zero preloaded experts.
+  O7 (bound [below_ref, relative_to_ref]): Arm on reduces steady-state c-ttft relative to arm reference on the
+  target speed workload.
+     -> RULE READY AFTER DEPS (instrument: bench engine-timed TTFT harness; depends_on O3, O4, N-baseline, N-mech-
+     selection-frequency-skew)
+     Rule: Arm on steady-state c-ttft is strictly lower than arm reference beyond measured reference repeatability
+     spread.
+  O8 (bound [below_ref, relative_to_ref]): Arm on reduces cold-start first-request TTFT relative to arm reference
+  while reporting model startup and preload duration separately.
+     -> RULE READY AFTER DEPS (instrument: bench cold-start first-request TTFT timer; depends_on O3, O4,
+     N-baseline, N-mech-selection-frequency-skew)
+     Rule: Arm on cold-start first-request TTFT is strictly lower than arm reference beyond measured reference
+     repeatability spread.
+  O9 (bound [no_worse_than_ref, relative_to_ref]): Startup expert preloading does not regress peak container
+  unified memory (c-mem) relative to arm reference.
+     -> RULE READY AFTER DEPS (instrument: compliant container-level c-peak memory accounting tool (N-inst-c-
+     peak); depends_on O3, O4, N-baseline, N-inst-c-peak)
+     Rule: Normalized decimal GB peak container unified memory on arms on and off does not exceed arm reference
+     beyond repeatability spread.
+  O10 (bound [no_worse_than_ref, relative_to_ref]): Startup expert preloading does not regress offered context
+  length (c-context) relative to arm reference.
+     -> RULE READY AFTER DEPS (instrument: engine startup configuration probe and context completion runner;
+     depends_on O3, O4, N-baseline)
+     Rule: Offered c-context on arms on and off is at least that of arm reference under identical memory budget.
+  O11 (bound [no_worse_than_ref, relative_to_ref]): Startup expert preloading does not regress output quality
+  (c-quality) relative to arm reference on the full target c-quality taskset (smoke dataset ds-gsm8k-smoke is only
+  a 3-record smoke subset).
+     -> WITHHELD on U-c-quality (the project and the bench owner) -> until then report; depends_on O3, O4,
+     N-baseline
+     Rule once decided: Arms on and off show no quality regression relative to arm reference on the full c-quality
+     taskset under the decided comparison rule and threshold.
+  O12 (invariant): Output equivalence between arm on and arm reference stays within the equivalence floor implied
+  by the target's allowed transformations.
+     -> WITHHELD on U-allowed (the project) -> until then report; depends_on O3, O4, N-baseline
+     Levels (from pinned revision (9048bad8)): can_reach=[bit_exact, numeric, approximate]; through=[expert-cache,
+     expert-dispatch, expert-fetch, layer-compute, telemetry]
+     Rule once decided: Observed output equivalence between arm on and arm reference satisfies the equivalence
+     floor implied by contract.allowed_transformations.
+  O13 (report): Report observed c-decode throughput across arms on, off, and reference.
+     -> REPORT ONLY; depends_on O3, O4
+  O14 (report): Report observed c-peak unified memory across all benchmark phases (in both raw GiB and normalized
+  decimal GB) for arms on, off, and reference.
+     -> REPORT ONLY; depends_on O3, O4, N-inst-c-peak
+  O15 (report): A change of contents never makes a block unavailable to a computation already started.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+  O16 (report): Every reader of a block is ordered after the arrival of all its bytes, by completion or by the
+  ordering of the stream.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+  O17 (report): A slot is not overwritten while a computation may still read it.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+  O18 (report): A fetch a computation depends on is complete before that computation starts. Best-effort warming
+  carries no such obligation.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+  O19 (report): A file whose declared shape the kernels cannot run is refused, not loaded.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+  O20 (report): A computed plan that exceeds a hard limit is corrected or refused before the engine serves.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+  O21 (report): A combination known to give wrong output is not run by default: it is refused, or one member is
+  replaced by a safe setting. An operator's override is explicit.
+     -> REVIEW OPINION by engine code reviewer; depends_on O1
+
+5. ARMS, WORKLOAD & OBSERVED DEFINITIONS
+  Workload (proposed): Fixed values, not distributions. Speed: a prompt of about 2,000 tokens after 0, 4,000 or
+  16,000 tokens of earlier context, 128 output tokens; one request at a time; new prompts only (prompt cache off;
+  the measured share of reused prefix is 0.8%); up to 6 warm-up requests, discarded. No workload with several
+  turns of one conversation. Quality: the task set of c-quality.
+  Arms: reference (settings: Unchanged llama.cpp at the pinned revision with GPU expert cache enabled at an
+  explicitly recorded fixed size (final memory and context budgets remain open under U-c-mem and U-c-context) and
+  no startup expert preloading.); off (settings: Changed llama.cpp with startup expert preloading switched off
+  (default) and identical GPU expert cache size, context length, placement, and greedy sampling settings as arm
+  reference.); on (settings: Changed llama.cpp with startup expert preloading switched on using the offline
+  ranking table from N-ranking (provided by ds-ranking), following doc-preload-note policy (startup fill cap at
+  most 80 percent of GPU expert cache budget within allocatable mem0 headroom, evictable under runtime recency-
+  frequency pressure, no permanent pinning) and all other settings identical to arms reference and off.)
+  Held equal: model checkpoint (Muse-Spark-Open-816B-A42B-NVFP4) and engine-readable prepared model files; target
+  machine hardware and software environment (NVIDIA DGX Spark); GPU expert cache budget, offered context length,
+  batch limits, and greedy sampling settings (temperature 0, fixed seed); target workload prompts, single-request
+  concurrency, prompt cache off, and warm-up count
+  Recorded settings: configuration: startup preloading enable switch (off vs on), startup fill cap (<= 80 percent
+  per doc-preload-note), and offline ranking table digest; memory-planning: GPU expert cache budget and configured
+  context length; model-loading: layer placement and memory-mapping mode; residency-policy: count of startup-
+  preloaded experts per layer, evictable warm-counter seeding, and runtime eviction aging parameters
+  Reference evidence: none comparable (4 stored run(s) on llama.cpp/hw/dgx-spark: 0 comparable (fail model,
+  requirement, revision, settings; stored models: UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)))
+  Observed c-mem (memory_budget, pass_fail, lower_is_better) | state: candidates=['128 GB (decimal)', '80 GB
+  (decimal)']
+      pool: mem0
+      unit: GB
+      accounting_boundary: Everything the engine's container holds in the unified pool at any moment: allocations
+      of the process on CPU and GPU, and page cache attributable to the files it reads. The operating system and
+      other processes are outside.
+      unit_basis: decimal
+  Observed c-context (context_length, pass_fail, higher_is_better) | state: value=UNSET, unit=tokens
+      unit: tokens
+  Observed c-quality (quality_score, pass_fail, higher_is_better) | state: undecided=U-c-quality
+      baseline: llama.cpp with the Unsloth UD-IQ2_XXS conversion (about 226 GB, pinned by hash), the published
+      tokenizer, temperature 0 (greedy), seed 1234. Set on 2026-11-16.
+      taskset: GSM8K (5-shot, 50 questions, at most 256 output tokens); RULER niah_single_2 and qa_hotpot at 4K
+      and 16K; a determinism test (3 questions, 3 runs each, 64 tokens); token probabilities (20 prompts, 64
+      tokens each).
+      comparison: The bench's tool can compare in two ways: a task score that drops by no more than the noise
+      between two runs of the same configuration, and token probabilities by top-1 agreement and KL divergence
+      with a lowest agreement that can be set. It does not compare token by token for identity. Which rule decides
+      a pass is not set.
+  Observed c-ttft (ttft, report, lower_is_better)
+      timing_start: The engine admits the request. Model load is excluded.
+      timing_end: The first output token is produced by the engine.
+  Observed c-decode (decode_rate, report, higher_is_better)
+      includes_first_token: False
+  Observed c-peak (peak_memory, report, lower_is_better)
+      pool: mem0
+      accounting_boundary: The same boundary as c-mem.
+      reported_unit: GiB
+      workload: The peak over every phase of the whole bench run, not a load of its own.
+
+6. FACTORY EXECUTION CONSTRAINTS (separate from engine obligations)
+  Allowed effects: workspace.read, workspace.write, process.exec
+  Budget: max_turns=200, wall_clock_s=21600
+  Note: Work only in task-owned checkout; lab agent runs all DGX Spark executions.
+  Note: Smoke fixtures are labeled is_smoke_fixture and must not be reported as full DGX Spark delivery
+  measurements.
+
+7. OPEN NEEDS, UNDECIDED ITEMS & TARGET DEFECTS
+  N-baseline [evidence, met=False]: Comparable baseline evidence for reference arm on model/muse-spark-open at
+  9048bad8 with matching settings (including two-run repeatability spread). -> settled by: a characterize contract
+  on this subject with matching reference settings
+  N-inst-c-peak [instrument, met=False]: Measurement instrument computing c-peak as the target defines it
+  (currently not computed). -> settled by: adding compliant c-peak accounting to the bench measurement tool
+  N-mech-selection-frequency-skew [evidence, met=False]: Unknown precondition of mech/hot-expert-residency: "The
+  objects are not selected equally often" (no measured statement of selection_frequency_skew; an experiment is
+  needed). -> settled by: a characterize run producing a workload profile for selection_frequency_skew
+  N-model-files [input, met=False]: Published Muse-Spark-Open-816B-A42B-NVFP4 checkpoint files and engine-readable
+  prepared model files on DGX Spark (currently absent from the machine). -> settled by: obtaining the pinned Muse-
+  Spark-Open-816B-A42B-NVFP4 checkpoint and converting it to engine-readable files on DGX Spark
+  N-ranking [input, met=True, provided_by=ds-ranking]: Offline per-layer MoE expert selection frequency ranking
+  table for Muse-Spark-Open-816B-A42B-NVFP4 (synthetic smoke fixture supplied via workspace dataset ds-ranking;
+  replace with full DGX Spark calibration ranking for production delivery). -> settled by: workspace dataset ds-
+  ranking (smoke fixture) or an offline calibration run over the full target workload
+  U-allowed [the target, owner=the project]: not given
+  U-c-context [the target, owner=the project and the bench owner]: not given / The engine holds attention state
+  for this many tokens, so it is priced against the memory budget.
+  U-c-mem [the target, owner=the project]: one requirement has 2 candidates (128 GB, 80 GB); none is chosen yet /
+  the budget 128 GB exceeds the allocatable capacity of mem0, 127.2 GB
+  U-c-quality [the target, owner=the project and the bench owner]: not given
+  TARGET DEFECT (contract.requirements.c-quality.baseline, owner=the project and the bench owner):
+  c-quality.baseline references a different checkpoint/conversion than delivery.model_checkpoint (Muse-Spark-
+  Open-816B-A42B-NVFP4).
+  TARGET DEFECT (contract.requirements.c-quality.comparison, owner=the project and the bench owner):
+  c-quality.comparison leaves the pass/fail comparison rule unsettled.
+  TARGET DEFECT (contract.requirements.c-decode.note, owner=the bench owner): c-decode definition (e.g.
+  includes_first_token=False) has not been verified in the runtime source.
+  TARGET DEFECT (contract.requirements.c-peak.note, owner=the bench owner): c-peak lacks a working measurement
+  instrument today (What the bench records: the GPU working set (21.6 GiB), the process's resident size per phase
+  (highest about 107 GiB, most of it mapped weig). Any obligation observing c-peak must wait on N-inst-c-peak.
+  TARGET DEFECT (contract.requirements.c-peak.note, owner=the bench owner): c-peak is recorded in GiB while c-mem
+  is stated in decimal GB (~7.4% difference); normalize units before comparing.
+
+READINESS TODAY: 21 obligations | executable_now=1 (O1) | rule_waiting=9 | review_opinion=7 | withheld=2 |
+report_only=2
+PLANNER CAN START TODAY (0 unmet deps): O1
