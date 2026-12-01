@@ -1,0 +1,9 @@
+node_modules/
+coverage/
+.rsi/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.tmp
+test-output.txt
+__pycache__/

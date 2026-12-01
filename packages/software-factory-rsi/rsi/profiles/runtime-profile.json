@@ -1,0 +1,172 @@
+{
+  "profile": "starter",
+  "status": "proposed",
+  "applies_to": [
+    "cc",
+    "verifier",
+    "planner"
+  ],
+  "autonomy": {
+    "start_level": "A0",
+    "suggested_ceiling": "A2",
+    "a2_needs_sound_diagnoses": 3,
+    "a3_needs_clean_admissions": 3,
+    "a4_needs_clean_promotions": 3,
+    "a4_allowed_effect_classes": [
+      "pure",
+      "read_only",
+      "idempotent",
+      "compensable"
+    ]
+  },
+  "onboarding": {
+    "inspection_wall_minutes": 60,
+    "refresh_wall_minutes": 15,
+    "max_files": 2000,
+    "max_file_bytes": 262144,
+    "max_total_bytes": 16777216,
+    "max_findings": 500,
+    "max_quote_chars": 500,
+    "excluded_directories": [
+      ".git",
+      ".rsi",
+      "node_modules",
+      ".venv",
+      "venv",
+      "__pycache__",
+      ".aws",
+      ".ssh"
+    ],
+    "text_extensions": [
+      ".md",
+      ".txt",
+      ".json",
+      ".yaml",
+      ".yml",
+      ".toml",
+      ".js",
+      ".mjs",
+      ".ts",
+      ".py",
+      ".rs",
+      ".go",
+      ".java",
+      ".cs",
+      ".sh",
+      ".ps1"
+    ]
+  },
+  "opportunity": {
+    "min_runs": 3,
+    "min_distinct_tasks": 2,
+    "headroom_minimum": 0.1,
+    "verifier_request_first": true
+  },
+  "verifier": {
+    "memory_entries_to_open": 3,
+    "loosening_evidence_multiplier": 2,
+    "loosening_needs_human": true
+  },
+  "planner": {
+    "bad_added_workflows": 3,
+    "within_first_uses": 5
+  },
+  "policy_amendment": {
+    "min_memory_entries": 5,
+    "cooling_off_sessions": 10,
+    "watch_sessions": 10,
+    "needs_human": true
+  },
+  "diagnosis": {
+    "min_competing_causes": 2
+  },
+  "experiment": {
+    "missing_limit": 0.1,
+    "invalid_reruns": 1,
+    "speed_repeats": 3,
+    "paired_blocks_min": 3,
+    "run_size": {
+      "pilot": "smoke",
+      "engine_experiment": "standard",
+      "qualify_or_promote": "full"
+    }
+  },
+  "critic": {
+    "max_repairs": 5
+  },
+  "component_qualification": {
+    "primary": "passed_test_count",
+    "secondary": "paired_time_at_equal_counts",
+    "pass_count_repeats": {
+      "deterministic": 1,
+      "model_backed": 3
+    },
+    "paired_rounds": 7,
+    "warmup_batches": 5,
+    "alpha": 0.05,
+    "min_pass_rate_gain": 0.05,
+    "min_timing_gain": 0.1,
+    "noise_multiplier": 2,
+    "max_no_progress": 3
+  },
+  "cost_for_gain": {
+    "measure": "median_total_tokens",
+    "allowance": 0.1,
+    "extra_cost_per_additional_pass": 0.25
+  },
+  "guards": {
+    "valid_output_rate_max_drop": 0.03,
+    "no_output_rate_max_rise": 0.02,
+    "new_undeclared_behavior": 0,
+    "engine_key_features": [
+      "F1",
+      "F2",
+      "F3",
+      "F4",
+      "F7"
+    ]
+  },
+  "factory_confirmation": {
+    "min_fresh_tasks": 3,
+    "hardened_verifier_probe": true
+  },
+  "ledger": {
+    "unmeasured_failures_shown": 4,
+    "stall_window_sessions": 3,
+    "retirement_window_sessions": 4
+  },
+  "improver": {
+    "budget_share": 0.2,
+    "min_recurring_sessions": 5,
+    "min_closed_opportunities": 10,
+    "max_concurrent_campaigns": 1,
+    "probation_sessions": 5
+  },
+  "memory": {
+    "retrieval": "by_cause_class_and_target",
+    "evidence_status": "referee_confirmed"
+  },
+  "required_from_people": [
+    "budget (templates/budget.yaml)",
+    "hidden inputs and the replay set, held by the custodian",
+    "mutable paths per object, set by the CC author (may_change)",
+    "the engine key feature limits taken from the contract"
+  ],
+  "workflow": {
+    "max_cycles": 100
+  },
+  "trace_summary": {
+    "max_chars": 12000
+  },
+  "attestation": {
+    "maxAgeMs": null,
+    "clockSkewMs": null
+  },
+  "open_decisions": {
+    "scoring_extensions": "unresolved",
+    "cost_rate_units": "unresolved",
+    "metrics_switch_scored_runs": "unresolved",
+    "diagnostic_image_authority": null
+  },
+  "runtime_defaults_status": "proposed; resource bounds only, never measurements"
+}

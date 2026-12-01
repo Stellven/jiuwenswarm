@@ -1,0 +1,54 @@
+# One reusable change to one object.
+id: chg/<short-name>/<n>
+opportunity_ref: opp/...
+memory_entry_ref: mem/...           # the RSI memory entry this attempt is recorded under; section 9
+policy_version: <version>           # the policy version in force; section 10
+evidence_refs: [<bundle>, ...]
+
+target:
+  kind: <cc|verifier|planner|rsi_skill|rsi_code|removal|new_cc_request|input_contract_change>
+  parent_ref: <exact version>
+  mutable_paths: [<path>, ...]      # inside evolution.may_change; cc only
+  frozen_contract_ref: <interface that must not change>
+
+change:
+  statement: <what changes, stated without naming the task that exposed it>
+  part: <skill|tool|mcp|declaration|check|planner_skill|plan_policy|library_workflow>
+  policy_clause: <for rsi_skill and rsi_code: the clause of this policy the change carries out; section 8>
+  verifier_direction: <for verifier: tightening|loosening; loosening needs a human's approval; section 5>
+  diff_ref: <ref>
+  knowledge_writeback: <hypothesis id, if the lesson is about engines in general>
+
+expected:
+  factory_effect: <e.g. fewer attempts per node; higher accepted-improvement rate>
+  engine_effect: <quantity and direction>
+predictions:                        # registered in RSI memory before the lab runs; scored after evaluation; recorded in the ledger
+  takes_effect_when: <condition>
+  affected: [<run or task, visible only>, ...]
+  preserves: [<success habit and why it still holds>, ...]
+  transfers_because: <why it should hold on unseen tasks>
+  regression_risk: <where it could hurt>
+disproved_if: [<result>, ...]
+guards: [{quantity: <id>, limit: <value>}]
+
+critic_review:                      # filled by the critic, before any evaluation
+  deterministic_check: <pass|reject>
+  critic_verdict: <pass|reject>
+  reject_class: <null or one of the six>
+  repairs_used: <0-5>
+
+evaluation:
+  cc: session per 06, then fresh factory runs
+  verifier: labelled outputs, both directions, then fresh factory runs
+  planner: fresh factory runs only
+  rsi_skill, rsi_code: replay, then paired sessions, then probation; section 8
+
+human_approval:                     # for a verifier change that loosens it, and for every input contract change
+  approved_by: <human or null>
+  approved_at: <UTC or null>
+
+rollback: <parent version kept admitted until the watch window ends>
+
+# For new_cc_request: step, inputs, outputs, traces, affected quantity, acceptance checks.
+# For input_contract_change: contract item, text before and after, designs tried, limiting constraint, nearest feasible value,
+# memory entries. Needs critic_review and human_approval; applies to later runs only.

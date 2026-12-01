@@ -1,0 +1,15 @@
+# What the Verifier sends RSI. The Verifier does not wait for the answer; section 2.
+id: diag/<short-name>/<n>
+requested_by: <verifier name@version>
+requested_at: <UTC>
+
+symptom: <what the Verifier keeps seeing, as a quantity where it can be>
+runs: [<run_id>, ...]               # where it was seen; one run is enough for a request
+verdicts: [<pass|fail per run>]
+question: <what the Verifier needs to know>
+
+# Filled by RSI:
+opportunity_ref: <opp/... opened with trigger verifier_requested>
+diagnosis_ref: <the diagnosis record returned to the Verifier>
+outcome: <START|NO_ATTEMPT|NEEDS_REVIEW>
+answered_at: <UTC>
