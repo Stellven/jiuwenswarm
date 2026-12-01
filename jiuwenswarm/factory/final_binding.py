@@ -48,6 +48,8 @@ import json
 from pathlib import Path
 import time
 
+import yaml
+
 FINAL_KIND = 'node_contract_final'
 BINDING_KIND = 'node_dispatch_binding'
 BINDING_FORMAT = 'factory.dispatch-binding/1'
@@ -178,42 +180,53 @@ def release_digest(folder):
     from jiuwenswarm.ccv2.ccv2 import load, release_manifest_bytes, sha, tree_files
     try:
         return sha(release_manifest_bytes(load(Path(folder) / 'cc.yaml'), tree_files(folder)))
-    except Exception:  # noqa: BLE001 - a malformed declaration still has content; pin its bytes
-        rows = []
-        for path in sorted(Path(folder).rglob('*')):
-            if path.is_file() and '__pycache__' not in path.parts:
-                rows.append([path.relative_to(folder).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()])
-        return _sha(rows)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f'Cannot compute the release of {folder} from cc.yaml and its files: {exc}') from exc
 
 
 def _capsules(final, check):
     from .node_check import outputs_of
-    ccs = list(((final or {}).get('work') or {}).get('bound_ccs') or [])
+    work = (final or {}).get('work') or {}
+    ccs = list(work.get('bound_ccs') or [])
+    if work.get('capability'):
+        ccs.append(work['capability'].rpartition('.')[0])
     for entry in outputs_of(check) if isinstance(check, dict) else []:
         if entry.get('verifier'):
             ccs.append(entry['verifier'].rpartition('.')[0])
     return list(dict.fromkeys(c for c in ccs if isinstance(c, str) and c))
 
 
-def _releases(ccs, ccs_roots=None, folders=None):
-    from .node_check import CheckError, capsule_folder
+def _releases(store, ccs, ccs_roots=None, pins=None):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from .node_check import capsule_folder
+    host = Host(store.home / 'ccstore')
     out = {}
     for cc in ccs:
-        folder = (folders or {}).get(cc)
-        if folder is None and folders is None:
-            try:
-                folder = str(capsule_folder(cc, ccs_roots))
-            except CheckError:
-                folder = None
-        if folder is None or not Path(folder).is_dir():
-            out[cc] = dict(folder=folder, release=None)
-            continue
+        pin = None
         try:
-            import yaml
-            version = str((yaml.safe_load((Path(folder) / 'cc.yaml').read_text(encoding='utf-8')) or {}).get('version', ''))
-        except Exception:  # noqa: BLE001
-            version = None
-        out[cc] = dict(folder=folder, release=release_digest(folder), version=version)
+            if pins is None:
+                folder = str(capsule_folder(cc, ccs_roots).absolute())
+                release = host.prepare(folder)
+            else:
+                record = pins.get(cc) or {}
+                pin = record.get('release')
+                if not pin or not record.get('folder'):
+                    raise ValueError('no usable dispatch pin')
+                folder, release = record['folder'], pin
+                try:
+                    Path(folder).lstat()
+                except FileNotFoundError:
+                    pass  # the sealed release is sufficient after the source is removed
+                else:
+                    found = release_digest(folder)
+                    if found != pin:
+                        raise ValueError(f'found {found}')
+            declaration, _ = host.release(release)
+            if declaration['id'] != cc:
+                raise ValueError(f'found capsule {declaration["id"]} in release {release}')
+            out[cc] = dict(folder=folder, release=release, version=declaration['version'])
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            raise ValueError(f'capsule {cc} content: pinned {pin}, found invalid or missing release: {exc}') from exc
     return out
 
 
@@ -221,10 +234,11 @@ def output_digest(check):
     """The identity of an accepted output: what its passing check pinned (diff, head, records, host findings)."""
     verifier = check.get('verifier') or {}
     return _sha({k: check.get(k) for k in ('kind', 'diff_sha256', 'head', 'found', 'refs', 'inputs_sha256')}
-                | dict(sealed=verifier.get('sealed_artifact'), release=verifier.get('release')))
+                | dict(sealed=verifier.get('sealed_artifact'), release=verifier.get('release'))
+                | ({'file_digests': check['file_digests']} if check.get('file_digests') else {}))
 
 
-def _bind(store, task_id, node_id, *, ccs_roots=None, folders=None):
+def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     from .contract import load_for_task
     from .node_check import CheckError, accepted_output, effective_spec, outputs_of
     host, task, graph, node = _context(store, task_id, node_id)
@@ -276,8 +290,8 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, folders=None):
                    generation=found.get('generation'), reopen=node.get('checks_after'), dependencies=dependencies,
                    inputs=inputs, source=dict(digest=_sha(task.get('source'))) if task.get('source') is not None else None,
                    contract_sha256=constraints.get('contract_sha256'),
-                   releases=_releases(_capsules(found.get('final'), found.get('check') or node.get('check')),
-                                      ccs_roots, folders))
+                   releases=_releases(host, _capsules(found.get('final'), found.get('check') or node.get('check')),
+                                      ccs_roots, pins))
     binding['digest'] = _sha(binding)
     return binding
 
@@ -289,11 +303,11 @@ def dispatch_binding(store, task_id, node_id, *, ccs_roots=None):
 
 def require_binding_current(store, task_id, node_id, binding):
     """ValueError when any identity in ``binding`` changed since it was frozen (see the module doc)."""
-    if not isinstance(binding, dict) or binding.get('format') != BINDING_FORMAT or binding.get('node_id') != node_id:
+    if (not isinstance(binding, dict) or binding.get('format') != BINDING_FORMAT
+            or binding.get('node_id') != node_id or not isinstance(binding.get('releases'), dict)):
         raise ValueError(f'Node {node_id}: not a dispatch binding of this node')
-    folders = {cc: row.get('folder') for cc, row in (binding.get('releases') or {}).items()}
     try:
-        now = _bind(store, task_id, node_id, folders=folders)
+        now = _bind(store, task_id, node_id, pins=binding['releases'])
     except ValueError as exc:
         raise ValueError(f'Node {node_id}: the dispatch binding is no longer current: {exc}') from None
     changed = []
@@ -311,7 +325,7 @@ def require_binding_current(store, task_id, node_id, binding):
     for cc in sorted(set(binding.get('releases') or {}) | set(now['releases'])):
         was, is_ = (binding.get('releases') or {}).get(cc) or {}, now['releases'].get(cc) or {}
         if was.get('release') != is_.get('release'):
-            changed.append(f'capsule {cc} content')
+            changed.append(f'capsule {cc} content: pinned {was.get("release")}, found {is_.get("release")}')
     if changed:
         raise ValueError(f'Node {node_id}: the dispatch binding is no longer current; changed: ' + ', '.join(changed))
 

@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from jiuwenswarm.factory import final_binding, node_check, node_contract, scheduler
+from jiuwenswarm.factory.scheduler_brief import ccs_root
 from jiuwenswarm.factory.node_check import CheckError, NodeChecks
 from jiuwenswarm.factory.taskgraph import operator_patch, plan_get, plan_patch, seed_plan
 
@@ -68,8 +69,14 @@ capabilities:
     needs: [python]
     changes: [process.exec]
 '''
-PACK_VERIFY = ('import json, sys\njson.load(sys.stdin)\nprint(json.dumps(dict(outcome="ok", outputs=dict(done=True, '
-               'checks=[dict(name="census", status="pass", stage="native CC execution", detail="")]))))\n')
+PACK_VERIFY = """import json, sys
+from pathlib import Path
+
+pack = Path(json.load(sys.stdin)["inputs"]["pack"])
+size = len(pack.read_bytes())
+row = dict(name="census", status="pass" if size else "fail", stage="native CC execution", detail=f"{size} bytes")
+print(json.dumps(dict(outcome="ok", outputs=dict(done=bool(size), checks=[row]))))
+"""
 
 
 @pytest.fixture
@@ -115,7 +122,7 @@ def update(store, task_id, **change):
 def prelim(store, tmp_path, ccs, checkout):
     """integrate (preliminary: the scheduler binds a capsule and fills a tolerance) -> build -> deliver."""
     new_task(store, tmp_path, 'pf', preliminary_nodes())
-    return store, NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs]), checkout
+    return store, NodeChecks(store, reviewer=Reviewer(PASS), ccs_roots=[ccs, ccs_root()]), checkout
 
 
 # ---- item 1: the admitted final at check start, running and done ------------------------------------------------
@@ -139,7 +146,8 @@ def test_the_node_closes_only_with_a_check_derived_from_its_final(prelim):
     final = final_binding.current_final(store, 'pf', 'integrate')
     assert final['digest'] == admitted['digest'] and final['check'] == node_contract.check_spec(good_final())
     assert final['check'] != node_contract.check_spec(preliminary_nodes()['nodes'][0])  # stricter: a tolerance and a criterion
-    update(store, 'pf', node_id='integrate', state='running')  # allowed now
+    final_binding.freeze_binding(store, 'pf', 'integrate', ccs_roots=checks.ccs_roots)
+    update(store, 'pf', node_id='integrate', state='running')
     (checkout / 'a.c').write_text('int a = 1;\n')
     result = checks.start('pf', 'integrate', checkout=checkout, background=False)
     assert result['passed'] and result['generation']['final'] == admitted['digest'] and result['binding']
@@ -285,7 +293,7 @@ def test_a_checkout_changed_after_its_pass_cannot_close(store, tmp_path, ccs, ch
 def test_a_patch_is_not_credited_to_a_checkout_only_verifier(store, ccs, checkout, tmp_path):
     store.advance_decision('t', 0, {'hypothesis': 'h'})
     plan_patch(store, 't', {'add': [dict(node_id='n', kind='integrate', title='x',
-                                         check=dict(verifier='test.checkout_only.verify'))]}, 0, 1)
+                                         check=dict(verifier='test.checkout_only.verify', stage='native CC execution'))]}, 0, 1)
     patch = tmp_path / 'change.diff'
     patch.write_text('--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-int a;\n+int a = 9;\n')
     with pytest.raises(CheckError, match='reads the checkout, not a patch'):
@@ -323,32 +331,50 @@ def test_an_image_must_come_from_this_node_or_an_upstream_build(store):
 
 # ---- item 6: verifier inputs ----------------------------------------------------------------------------------
 @pytest.fixture
-def pack_node(store, ccs):
+def pack_node(store, ccs, tmp_path):
     store.advance_decision('t', 0, {'hypothesis': 'h'})
     plan_patch(store, 't', {'add': [dict(node_id='p', kind='measure', title='pack',
                                          check={'outputs': [dict(name='pack', kind='evidence',
-                                                                 verifier='test.pack_thing.verify')]})]}, 0, 1)
-    record = store.append_observation('t', dict(kind='measurement', values=dict(node_id='p', pack='/packs/a.gguf')))
-    return store, NodeChecks(store, ccs_roots=[ccs]), record['obs_id']
+                                                                 verifier='test.pack_thing.verify',
+                                                                 stage='native CC execution')]})]}, 0, 1)
+    pack = tmp_path / 'a.gguf'
+    pack.write_bytes(b'candidate pack')
+    record = store.append_observation('t', dict(kind='measurement', values=dict(node_id='p', pack=str(pack))))
+    return store, NodeChecks(store, ccs_roots=[ccs]), record['obs_id'], pack
 
 
 def test_a_declared_subject_input_is_accepted_and_recorded(pack_node):
-    store, checks, cited = pack_node
-    result = checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': '/packs/a.gguf'},
+    store, checks, cited, pack = pack_node
+    result = checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': str(pack)},
                           background=False)
-    assert result['passed'] and result['inputs_sha256'] == node_check._sha({'pack': '/packs/a.gguf'})
-    assert node_check.checks_for(store, 't', 'p')[-1]['subject_inputs'] == ['pack']
+    assert result['passed'] and result['inputs_sha256'] == node_check._sha({'pack': str(pack)})
+    row, = node_check.checks_for(store, 't', 'p')
+    assert row['subject_inputs'] == ['pack']
+    assert row['file_digests'][str(pack)] == node_check._sha(pack.read_bytes())
+
+
+def test_a_changed_pack_is_checked_against_its_new_bytes(pack_node):
+    store, checks, cited, pack = pack_node
+    inputs = dict(refs={'evidence_ids': [cited]}, verifier_inputs={'pack': str(pack)}, background=False)
+    first = checks.start('t', 'p', **inputs)
+    assert first['passed']
+    pack.write_bytes(b'')
+    second = checks.start('t', 'p', **inputs)
+    assert second['outcome'] == 'fail' and first['check_id'] != second['check_id']
+    assert second['verifier']['checks'][0]['detail'] == '0 bytes'
 
 
 def test_another_pack_or_a_policy_switch_is_refused(pack_node):
-    store, checks, cited = pack_node
+    store, checks, cited, pack = pack_node
+    other = pack.with_name('other.gguf')
+    other.write_bytes(b'other pack')
     with pytest.raises(CheckError, match='not among the cited records'):
-        checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': '/packs/b.gguf'}, background=False)
+        checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': str(other)}, background=False)
     with pytest.raises(CheckError, match='tolerance is an optional \\(policy\\) input'):
-        checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': '/packs/a.gguf', 'tolerance': 9},
+        checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': str(pack), 'tolerance': 9},
                      background=False)
     with pytest.raises(CheckError, match='skip is not an input'):
-        checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': '/packs/a.gguf', 'skip': True},
+        checks.start('t', 'p', refs={'evidence_ids': [cited]}, verifier_inputs={'pack': str(pack), 'skip': True},
                      background=False)
 
 
@@ -360,16 +386,17 @@ def test_criteria_judged_only_by_an_advisory_review_or_record_existence_are_unco
     found = node_contract.obligation_problems(node)
     assert any('no mandatory decision' in f for f in found)
     assert node_contract.obligation_problems(node, host_checked={'r'}) == []  # a named host check judges it
-    node['verifiers'] = [dict(output='r', verifier='a.b.verify', review='advisory')]
+    node['verifiers'] = [dict(output='r', verifier='test.pack_thing.verify', stage='native CC execution', review='advisory')]
     assert node_contract.obligation_problems(node) == []
-    node['verifiers'] = [dict(output='r', verifier='a.b.verify')]
+    del node['verifiers'][0]['review']
     assert any('semantic_assessment needs an independent review' in f for f in node_contract.obligation_problems(node))
 
 
 def test_a_skipped_mandatory_row_below_a_higher_pass_fails_closure():
     context = dict(final=dict(node_id='n', evidence_obligations=['mandatory_checks'],
-                              outputs=[dict(name='o', kind='evidence')], verifiers=[dict(output='o', verifier='a.b.verify')]))
-    spec = {'outputs': [dict(name='o', kind='evidence', verifier='a.b.verify')]}
+                              outputs=[dict(name='o', kind='evidence')],
+                              verifiers=[dict(output='o', verifier='a.b.verify', stage='compile')]))
+    spec = node_contract.check_spec(context['final'])
     rows = [dict(name='compiles', status='pass', stage='compile'), dict(name='fixture', status='skipped', stage='fixture')]
     check = dict(kind='evidence', verifier=dict(stage_reached='compile', checks=rows, call='c1'))
     assert any('fixture' in f for f in node_check.obligation_results(context, spec, {'o': check}))

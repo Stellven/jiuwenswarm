@@ -25,7 +25,8 @@ def v1():
     integrate['hands_to'] = 'port'
     port = dict(node_id='port', kind='integrate', objective='Port the cache.', predecessors=['integrate'],
                 outputs=[dict(name='change', kind='diff')],
-                verifiers=[dict(output='change', verifier='test.build_thing.verify', review=True)], hands_to='build')
+                verifiers=[dict(output='change', verifier='test.build_thing.verify', stage='native CC execution',
+                                review=True)], hands_to='build')
     build.update(predecessors=['port'], inputs=[])
     return dict(format='factory.node-contracts/1', nodes=[integrate, port, build, deliver])
 
@@ -124,6 +125,17 @@ def test_revise_cancels_adds_and_rewires_in_one_revision(live):
     again = operator_revise(store, 'rv', 'again')
     assert not again['applied'] and again['changes'] == [] and plan_get(store, 'rv')['rev'] == admitted['graph_rev']
     assert 'nothing to change' in format_revise(again)
+
+
+def test_revise_refuses_a_missing_verifier_stage(live):
+    store, path = live
+    graph = plan_get(store, 'rv')
+    revised = v1()
+    del revised['nodes'][1]['verifiers'][0]['stage']
+    write(path, revised)
+    with pytest.raises(ValueError, match='port/verifiers/change: a capsule verifier requires a stage'):
+        operator_revise(store, 'rv', 'change port verification')
+    assert plan_get(store, 'rv') == graph
 
 
 def test_revise_refuses_and_changes_nothing(live):

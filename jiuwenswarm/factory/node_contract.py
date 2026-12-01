@@ -15,13 +15,28 @@ This module only reads and checks them. ``planner.py`` turns them into a task gr
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 from pathlib import Path
 
 EXTENSION = 'factory.node-contracts'
 FORMAT = 'factory.node-contracts/1'
+# Capsule evidence ladder, weakest first.
+STAGES = ('fixture', 'native CC execution', 'compile', 'runtime acceptance', 'hardware measurement')
 SCHEMA = Path(__file__).with_name('schemas') / 'node-contract-1.schema.json'
 _validator = None
+# contract.load_for_task validates the enclosing format-2 contract, which calls problems() here.
+# Reading a persisted task may defer only the verifier stage check until its node is selected.
+_reading_task = ContextVar('reading_node_contracts', default=False)
+
+
+def verifier_stage_problem(verifier):
+    stage = verifier.get('stage')
+    if stage is not None and (stage not in STAGES or not verifier.get('verifier')):
+        return f'a stage needs a verifier capability and is one of: {", ".join(STAGES)}'
+    if verifier.get('verifier') and not stage:
+        return f'a capsule verifier requires a stage ({verifier["verifier"]})'
+    return None
 
 
 def _schema_problems(document):
@@ -103,8 +118,9 @@ def problems(document, contract=None):
                 found.append(f'{key}/outputs/{output["name"]}: a required output needs a verifier')
         for verifier in node['verifiers']:
             kind = next((o['kind'] for o in node['outputs'] if o['name'] == verifier['output']), None)
-            if verifier.get('stage') and not verifier.get('verifier'):
-                found.append(f'{key}/verifiers/{verifier["output"]}: a stage needs a verifier capability')
+            stage_problem = verifier_stage_problem(verifier)
+            if stage_problem and (verifier.get('stage') is not None or not _reading_task.get()):
+                found.append(f'{key}/verifiers/{verifier["output"]}: {stage_problem}')
             if verifier.get('seal') and (kind != 'evidence' or not verifier.get('verifier')):
                 found.append(f'{key}/verifiers/{verifier["output"]}: sealing needs an evidence verifier')
             if verifier.get('inputs') and not verifier.get('verifier'):
@@ -183,7 +199,11 @@ def from_contract(contract):
 def for_task(task):
     """The node contracts of a task's contract (validated), or None when it has none."""
     from .contract import load_for_task
-    contract = load_for_task(task, task['contract_id'])
+    token = _reading_task.set(True)
+    try:
+        contract = load_for_task(task, task['contract_id'])
+    finally:
+        _reading_task.reset(token)
     document = from_contract(contract)
     if document is None:
         return None
@@ -192,15 +212,22 @@ def for_task(task):
         expected = (task.get('constraints') or {}).get('contract_sha256')
         if expected != file_sha256(contract.path):
             raise ValueError('Staged release requires the unchanged task-pinned contract')
-    found = problems(document, contract)
-    if found:
-        raise ValueError(f'Contract {task["contract_id"]} node contracts are invalid: ' + '; '.join(found[:8]))
+    # Format-2 validation above already checked the entire document. Older container formats
+    # do not run the format-2 validator, so validate their extension explicitly.
+    if contract.get('schema') != 'factory.contract/2':
+        found = problems(document, contract)
+        if found:
+            raise ValueError(f'Contract {task["contract_id"]} node contracts are invalid: ' + '; '.join(found[:8]))
     return document
 
 
 def node(document, node_id):
     for item in (document or {}).get('nodes', []):
         if item['node_id'] == node_id:
+            for verifier in item['verifiers']:
+                problem = verifier_stage_problem(verifier)
+                if problem:
+                    raise ValueError(f'Node {node_id}, output {verifier["output"]}: {problem}')
             return item
     return None
 

@@ -4,11 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from jiuwenswarm.factory import final_binding, scheduler
+from jiuwenswarm.factory import final_binding, node_check, scheduler
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.node_finalize import draft_final
+from jiuwenswarm.factory.scheduler_brief import ccs_root
 from jiuwenswarm.factory.taskgraph import plan_get, plan_patch, seed_plan
 
+from test_node_check_binding import ccs
 from test_node_contracts import tiny_nodes, write_contract
 from test_node_finalize import CC, good_final, planned, preliminary_nodes  # noqa: F401
 
@@ -72,16 +74,22 @@ def test_an_uncontracted_task_keeps_task_level_jobs(store):
         pass
 
 
-def test_dispatch_freezes_one_binding_and_rechecks_it(planned, monkeypatch):
+def test_dispatch_freezes_one_binding_and_rechecks_it(planned, ccs, monkeypatch):
+    # The scheduler discovers capsules at dispatch. Include the test verifier in its catalog.
+    lookup = node_check.capsule_folder
+    monkeypatch.setattr(node_check, 'capsule_folder', lambda cc, roots: lookup(cc, [ccs, ccs_root()]))
     scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'tolerance from the noise')
     for key in ('a', 'b'):
         with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'integrate', 'idem_key': key}):
             pass
     rows = planned._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=?',
                                ('pf', 'node_dispatch_binding')).fetchall()
-    assert len(rows) == 1 and json.loads(rows[0][0])['node_id'] == 'integrate'
+    assert len(rows) == 1
+    binding = json.loads(rows[0][0])
+    assert binding['node_id'] == 'integrate'
+    assert binding['releases']['test.build_thing']['release'] == final_binding.release_digest(ccs / 'thing')
     assert any(i['node_id'] == 'integrate' for i in scheduler.next_work(planned, 'pf')['runnable'])
-    monkeypatch.setattr(final_binding, 'release_digest', lambda folder: 'drifted-content')  # same version, new bytes
+    (ccs / 'thing/METHOD.md').write_text('A changed verifier method.')
     with pytest.raises(ValueError, match='no longer current'):
         with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'integrate', 'idem_key': 'c'}):
             pass
