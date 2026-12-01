@@ -18,6 +18,7 @@ import subprocess
 import time
 import uuid
 
+from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import Store, TASK_INPUTS
 
@@ -374,12 +375,13 @@ class Controller:
                     self.jobs.status(attempt['attempt_id'])
 
     def _remaining(self, task, state):
-        remaining = {'turns': max(0, task['budget']['max_turns'] - state['turns']),
+        charged = state['turns'] - len(unworked_turns(self.store, task['task_id']))
+        remaining = {'turns': max(0, task['budget']['max_turns'] - charged),
                      'wall_clock_s': max(0, task['budget']['wall_clock_s'] - self._active(state))}
         owner_id = task.get('constraints', {}).get('campaign_budget_owner')
         if owner_id:
             owner = self.store.get_task(owner_id)
-            turns = state['turns']
+            turns = charged
             for row in self.store._db.execute('SELECT task_id,constraints FROM tasks'):
                 if row['task_id'] == task['task_id']:
                     continue
@@ -387,7 +389,7 @@ class Controller:
                 if row['task_id'] == owner_id or constraints.get('campaign_budget_owner') == owner_id:
                     path = self._state_path(row['task_id'])
                     if path.exists():
-                        turns += json.loads(path.read_text()).get('turns',0)
+                        turns += json.loads(path.read_text()).get('turns', 0) - len(unworked_turns(self.store, row['task_id']))
             remaining['turns'] = min(remaining['turns'],max(0,owner['budget']['max_turns']-turns))
             remaining['wall_clock_s'] = min(remaining['wall_clock_s'],
                 max(0,owner['budget']['wall_clock_s']-(self.clock()-owner['created'])))
@@ -485,7 +487,7 @@ class Controller:
                 except asyncio.CancelledError:
                     pass
 
-    async def _turn(self, task_id, query, turn, session_id=None):
+    async def _turn(self, task_id, query, turn, session_id=None, *, node_id=None):
         from jiuwenswarm.common.schema.agent import AgentRequest
         from jiuwenswarm.common.schema.message import ReqMethod
         stream = self.facade
@@ -507,6 +509,15 @@ class Controller:
         started = self.clock()
         calls, tokens, pending_tools = {}, None, {}
         outcome, turn_error = 'error', None
+        produced_work, error_detail = False, ''
+        from .parallel import node_signature
+
+        def evidence_signature():
+            if node_id is not None:
+                return node_signature(self.store, task_id, node_id)
+            return self.store.get_task(task_id)['evidence_cursor']
+
+        initial_signature = evidence_signature()
         os.environ['FACTORY_TURN'] = str(turn)
         # MCP may outlive a turn; native entrypoints also read the durable reservation.
         try:
@@ -520,6 +531,8 @@ class Controller:
                     payload = payload if isinstance(payload, dict) else {'raw': str(payload)}
                     emit(payload)
                     kind = payload.get('event_type', payload.get('event'))
+                    if kind and kind not in {'chat.error', 'error'}:
+                        produced_work = True
                     if kind == 'chat.tool_call':
                         tool = payload.get('tool_call', {})
                         name = tool.get('name', 'unknown')
@@ -576,12 +589,21 @@ class Controller:
                     if kind in {'chat.error', 'error'}:
                         outcome = 'stream_error'
                         self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
+                        error_detail = str(scrub(payload.get('detail') or payload.get('message') or payload.get('error') or turn_error))[:500]
                 emit({'event': 'turn.end', 'turn': turn})
                 outcome = 'ok' if outcome != 'stream_error' else 'error'
         finally:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
+        if (turn_error == 'TURN_FAILED' and not produced_work and not (tokens or {}).get('output_tokens')
+                and evidence_signature() == initial_signature):
+            from .run_pause import pause
+            reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
+            pause(self.store, task_id, reason, by='controller',
+                  unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
+                                code=turn_error, detail=error_detail))
+            return 'ACTOR_UNAVAILABLE'
         return turn_error  # this turn's own error (parallel turns share last_turn_error)
 
     def _finish(self, task_id, state, outcome):
@@ -734,7 +756,7 @@ class Controller:
                     if work['runnable']:
                         from .parallel_run import serial_node_turn
                         await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
-                        if state['idle_turns'] >= STALL_TURNS:
+                        if state.get('idle_turns', 0) >= STALL_TURNS:
                             state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without node progress'
                             return self._finish(task_id, state, 'partial')
                         continue
@@ -748,11 +770,13 @@ class Controller:
                     self._save(task_id, state)
                     self.last_turn_error = None
                     try:
-                        await self._bounded_turn(task_id, query, state['turns'],
+                        error = await self._bounded_turn(task_id, query, state['turns'],
                             f"{task_id}-s{state['session_gen']}" if state.get('session_gen') else None,
                             remaining['wall_clock_s'])
                     except asyncio.TimeoutError:
                         return self._finish(task_id, state, 'partial')
+                    if error == 'ACTOR_UNAVAILABLE':
+                        continue
                     if self.last_turn_error in SESSION_ERRORS:
                         # The agent session cannot continue (an interrupted or timed-out turn marks it so); every
                         # further turn in it fails at once. Start a new session with the full context, as a restart
@@ -1161,7 +1185,7 @@ class Controller:
                     evaluations=data['evaluations'], readiness={'decision_published': latest is not None,
                         'jobs_idle': not any(a['state'] in ACTIVE | {'unknown'} for a in data['attempts']),
                         'evaluations_present': bool(data['evaluations'])},
-                    budget_used={'turns': state['turns'], 'wall_clock_s': self._active(state)},
+                    budget_used={'turns': state['turns'] - len(unworked_turns(self.store, task_id)), 'wall_clock_s': self._active(state)},
                     pending_attempts=state.get('pending_attempts', []), pending_questions=state.get('pending_questions', []),
                     stop_reason=state.get('stop_reason'),
                     **({'scheduler_end_record': state['scheduler_end_record']} if state.get('scheduler_end_record') else {}),

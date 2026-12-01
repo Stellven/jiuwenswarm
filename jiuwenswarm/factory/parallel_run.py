@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+from .run_pause import unworked_turns
+
 TASK_SESSION = '@task'
 ACTOR_INSTRUCTIONS = """# Factory node actor
 
@@ -96,7 +98,7 @@ def node_message(c, task, state, item, checkout, first, notes=()):
 async def _worker_turn(c, task_id, node_id, query, turn, session_id, checkout):
     """One worker turn: in process when a stream is injected (tests), else a node-bound worker subprocess."""
     if c.facade is not None:
-        return await c._turn(task_id, query, turn, session_id)
+        return await c._turn(task_id, query, turn, session_id, node_id=node_id)
     import sys
     payload = json.dumps(dict(home=str(c.home), task_id=task_id, node_id=node_id, query=query, turn=turn,
                               session_id=session_id, grants=c.grants, cwd=str(checkout) if checkout else None))
@@ -155,6 +157,8 @@ async def serial_node_turn(c, task, state, item, timeout):
         error = await c._await_turn(task_id, worker, max(1, timeout))
     except asyncio.TimeoutError:
         error = 'RUNTIME_TIMEOUT'
+    if error == 'ACTOR_UNAVAILABLE':
+        return
     info['missing_decision'] = c.store.get_task(task_id)['current_decision_rev'] == decision_rev
     if legacy_notes:
         state.pop('operator_notes', None)
@@ -221,8 +225,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         state['turns'] += 1
         turn = state['turns']
         notes = node_notes(c, task_id, state, key)  # claimed now so a sibling turn does not get them too
-        state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', []))
-                                                   | {n['note_id'] for n in notes})
+        previous_notes = set(state.get('operator_notes_delivered', []))
+        claimed_notes = {n['note_id'] for n in notes} - previous_notes
+        state['operator_notes_delivered'] = sorted(previous_notes | claimed_notes)
         c._save(task_id, state)
         before = node_signature(host, task_id, key)
         query = node_message(c, task, state, item, checkout, first, notes)
@@ -234,6 +239,10 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         except asyncio.TimeoutError:
             error = 'RUNTIME_TIMEOUT'
         _event(c, task_id, event='node.end', node=key, turn=turn)
+        if error == 'ACTOR_UNAVAILABLE':
+            state['operator_notes_delivered'] = sorted(set(state['operator_notes_delivered']) - claimed_notes)
+            c._save(task_id, state)
+            return
         if error in SESSION_ERRORS:
             info['gen'] += 1
             info['needs_context'] = True
@@ -258,6 +267,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         except asyncio.TimeoutError:
             error = 'RUNTIME_TIMEOUT'
         _event(c, task_id, event='task.end', turn=state['turns'])
+        if error == 'ACTOR_UNAVAILABLE':
+            return
         if error in SESSION_ERRORS:
             info['gen'] += 1
             state['needs_context'] = True
@@ -396,7 +407,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     continue
                 elif info.get('final') == [item['final_contract'], item.get('generation')] and info.get('idle', 0) >= STALL_TURNS:
                     blocked[key] = f'stalled: {STALL_TURNS} consecutive turns changed nothing on it'
-                elif per_node is not None and info.get('turns', 0) >= per_node:
+                elif per_node is not None and info.get('turns', 0) - len(unworked_turns(host, task_id, key)) >= per_node:
                     blocked[key] = f'used its {per_node} node turns'
                 elif node_attempts_active(host, task_id, key, ACTIVE) or task_jobs:
                     continue

@@ -63,9 +63,12 @@ def format_status(value, plain=False, evidence=None):
 def readonly_status(data, *, home=None):
     """Build status from a snapshot, reading the operator inbox when a factory home is supplied."""
     from .story import ACTIVE
+    from .run_pause import ACTOR_UNAVAILABLE
     import time
     task = data['tasks'][0]
     state = data['_meta'].get('controller_state', {})
+    unworked = {row['values']['turn'] for row in data.get('observations', [])
+                if row.get('kind') == ACTOR_UNAVAILABLE and row.get('host_run')}
     latest = max(data.get('decisions', []), key=lambda d: d['rev'], default=None)
     active = [a for a in data.get('attempts', []) if a['state'] in ACTIVE]
     return dict(task_id=task['task_id'], objective=task['objective'],
@@ -74,7 +77,7 @@ def readonly_status(data, *, home=None):
                            for a in data.get('artifacts', [])], evaluations=data.get('evaluations', []),
                 readiness=dict(decision_published=latest is not None, jobs_idle=not active,
                                evaluations_present=bool(data.get('evaluations'))),
-                budget_used=dict(turns=state.get('turns', 0), wall_clock_s=state['active_s'] if 'active_s' in state else max(0,
+                budget_used=dict(turns=state.get('turns', 0) - len(unworked), wall_clock_s=state['active_s'] if 'active_s' in state else max(0,
                     (state.get('finished') or time.time()) - state['started']) if state.get('started') is not None else 0),
                 pending_attempts=state.get('pending_attempts', []), pending_questions=state.get('pending_questions', []),
                 stop_reason=state.get('stop_reason'), **_operator_view(data, state, home))

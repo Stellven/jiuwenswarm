@@ -548,17 +548,19 @@ def _run_budget(host, task):
     if state is None:
         return 'no run yet'
     now = time.time()
-    left = _remaining_budget(task['budget'], state['turns'], _active_seconds(state, now))
+    from .run_pause import unworked_turns
+    charged = state['turns'] - len(unworked_turns(host, task_id))
+    left = _remaining_budget(task['budget'], charged, _active_seconds(state, now))
     owner_id = task['constraints'].get('campaign_budget_owner')
     if owner_id:
         owner = host.get_task(owner_id)
-        turns = state['turns']
+        turns = charged
         for other_id, constraints in host._db.execute('SELECT task_id, constraints FROM tasks WHERE task_id != ?',
                                                        (task_id,)):
             if other_id == owner_id or json.loads(constraints).get('campaign_budget_owner') == owner_id:
                 other = _run_state(host.home, other_id)
                 if other is not None:
-                    turns += other['turns']
+                    turns += other['turns'] - len(unworked_turns(host, other_id))
         campaign = _remaining_budget(owner['budget'], turns, now - owner['created'])
         left = {key: min(left[key], campaign[key]) for key in left}
     return left

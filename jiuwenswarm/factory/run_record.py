@@ -297,7 +297,7 @@ def _snapshot(store, task_id):
                scheduler_actions.REVISION_KIND: 'revisions', 'scheduler_gave_up': 'scheduler_gave_up'}
     actions, pause_history = [], []
     integration = None
-    kinds = (*buckets, run_pause.KIND, scheduler.REFUSAL_KIND, node_check.KIND, parallel.INTEGRATION_KIND,
+    kinds = (*buckets, run_pause.KIND, run_pause.ACTOR_UNAVAILABLE, scheduler.REFUSAL_KIND, node_check.KIND, parallel.INTEGRATION_KIND,
              scheduler_actions.MERGE_REOPEN_KIND, scheduler_actions.END_KIND, scheduler_actions.FIX_TURN_KIND,
              'capsule_check', 'node_verdict', 'node_check', 'scheduler_check_stale')
     # Decode the selected observations at this snapshot, preserving the host_run boundary.

@@ -407,3 +407,53 @@ def test_as_written_declaration_still_gets_a_stricter_scheduler_final(tmp_path):
         contract_path.write_bytes(contract_path.read_bytes() + b'\n')
         with pytest.raises(ValueError, match='pinned task contract changed'):
             final_binding.require_binding_current(store, task_id, key, binding)
+
+
+@pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
+def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch, parallel):
+    from jiuwenswarm.factory import run_pause
+    from jiuwenswarm.factory.cli import readonly_status
+
+    key, task_id = 'inspect', 'provider'
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key], parallel=parallel)
+        store._db.execute('UPDATE tasks SET budget=? WHERE task_id=?',
+                          (json.dumps(dict(max_turns=1, wall_clock_s=600)), task_id))
+        final = proposal(key, 'final')
+        assert scheduler.finalize(store, task_id, key, final, 'Inspect the source')['admitted']
+        evidence = store.append_observation(task_id, dict(values=dict(node_id=key, text='candidate')))
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=1))
+        assert not decide(checks, task_id, key, 'cc:' + CC, evidence['obs_id'])['passed']
+
+        async def unavailable(request):
+            assert json.loads(request.params['query'])['node']['capsule_repairs']['used'] == 0
+            # Concurrent evidence from a different node cannot charge this repair turn.
+            store.append_observation(task_id, dict(values=dict(node_id='sibling', text='progress')))
+            # Exact error-only stream from the DGX four-node run. The provider supplies no more detail.
+            yield dict(event_type='chat.error', code='TURN_FAILED', error='TURN_FAILED')
+            yield dict(is_complete=True)
+
+        ctrl = Controller(store=store, grants=['process.exec'], facade=unavailable)
+        result = asyncio.run(ctrl.run(task_id))
+        assert result['outcome'] == 'paused' and 'TURN_FAILED' in result['stop_reason']
+        assert result['budget_used']['turns'] == 0
+        assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 0
+        dump = store.dump(task_id)
+        dump['_meta'] = dict(controller_state=ctrl._load(task_id))
+        assert readonly_status(dump)['budget_used']['turns'] == 0
+        assert scheduler.finalize_brief(store, task_id, key)['budget_left']['turns'] == 1
+        assert run_pause.unworked_turns(store, task_id, key) == {1}
+        assert any(a['kind'] == run_pause.ACTOR_UNAVAILABLE for a in run_record(store, task_id)['actions'])
+
+        async def interrupted_after_output(request):
+            yield dict(event_type='chat.delta', content='I inspected the input')
+            yield dict(event_type='chat.error', code='TURN_FAILED', error='TURN_FAILED')
+            yield dict(is_complete=True)
+
+        ctrl.lift_pause(task_id, 'actor service available')
+        ctrl.facade = interrupted_after_output
+        result = asyncio.run(ctrl.run(task_id))
+        assert result['outcome'] == 'partial' and result['budget_used']['turns'] == 1
+        assert run_pause.unworked_turns(store, task_id, key) == {1}
+        assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 1

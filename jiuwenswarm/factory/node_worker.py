@@ -42,7 +42,7 @@ async def _run(request):
         if node is not None:
             _share_login(home / 'agent-data', data)
         try:
-            return await controller._turn(request['task_id'], request['query'], request['turn'], request['session_id'])
+            return await controller._turn(request['task_id'], request['query'], request['turn'], request['session_id'], node_id=node)
         finally:
             from jiuwenswarm.server.runtime.codex_subscription.service import get_service
             await get_service().transport.close()

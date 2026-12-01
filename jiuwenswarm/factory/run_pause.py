@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 KIND = 'operator_pause'
+ACTOR_UNAVAILABLE = 'actor_turn_unavailable'
 FILE = 'PAUSE.md'
 
 
@@ -64,13 +65,24 @@ def _record(host, task_id, values):
                        limitations='Operator record: pauses or resumes the controller of this task; it changes no evidence.')
 
 
-def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=None):
+def unworked_turns(host, task_id, node_id=None):
+    """Durable transport failures keep their turn identities without charging actor work."""
+    from .scheduler import _host_records
+    return {v['turn'] for _, v, _ in _host_records(host, task_id, ACTOR_UNAVAILABLE)
+            if node_id is None or v.get('node_id') == node_id}
+
+
+def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=None, unworked=None):
     """Record a pause (once: pausing a paused run returns the pause in force)."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError('Say why the run is paused')
     with host._transaction():
         if condition is not None and not condition():
             return None
+        if unworked is not None:
+            from .scheduler import host_record
+            host_record(host, task_id, ACTOR_UNAVAILABLE, unworked, by='controller', module=__name__,
+                        limitations='The actor stream failed before producing work. Its turn reservation is uncharged.')
         now = current(host, task_id)
         if now:
             return dict(now, already=True)

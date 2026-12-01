@@ -109,7 +109,9 @@ def fix_progress(host, task_id, node, final):
 
     from .scheduler import attempt_generation
     generation = attempt_generation(host, task_id, node)
-    used = sum(v['node_id'] == node['node_id'] and v['generation'] == generation
+    from .run_pause import unworked_turns
+    unworked = unworked_turns(host, task_id, node['node_id'])
+    used = sum(v['turn'] not in unworked and v['node_id'] == node['node_id'] and v['generation'] == generation
                and v['final_digest'] == node.get('final_contract')
                for _, v, _ in _records(host, task_id, FIX_TURN_KIND))
     limit = final.get('node_limits', {}).get('fix_turns', DEFAULT_FIX_TURNS)
