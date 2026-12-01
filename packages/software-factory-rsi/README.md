@@ -21,6 +21,8 @@ node packages/software-factory-rsi/rsi/cli/index.js run --workspace ../rsi-works
 
 Each `run` invokes a bounded loop. Without a factory adapter, a budgeted run reports the missing `read_runs` capability. A host can supply capabilities programmatically through the [CLI entry point](rsi/cli/index.js) or use the [public module](rsi/index.js) directly.
 
+The optional [M2 observation adapter](integrations/m2/README.md) looks up a Factory run by its UI ID and follows the sealed release, Lab Manager reports, trials and evidence. It can also join a Lab-owned read-only lookup.
+
 ## Policy and compatibility
 
 The [scope policy](01-scope.md) defines CC, verifier, and Planner targets. A library workflow belongs to the Planner. Historical workflow target records keep their original digests and map to the Planner in investigation memory. The [starter profile](profiles/starter-profile.yaml) supplies proposed values. The [runtime profile](rsi/profiles/runtime-profile.json) adds execution limits. New CLI workspaces pin the version 2 loop skills. Existing workspaces retain their baseline and historical session references.
