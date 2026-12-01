@@ -441,7 +441,7 @@ def dispatch_precondition(store, task_id, node_id):
         raise ValueError('Dispatch dependencies not done: ' + ', '.join(unfinished))
     if 'check' in node:
         from .node_check import validate_node_check
-        validate_node_check(node_id, node['check'])
+        validate_node_check(node.get('node_contract') or node_id, node['check'])
     host = _host(store, task_id)
     constraints = host.get_task(task_id).get('constraints') or {}
     checkpoint = constraints.get('dispatch_checkpoint')
@@ -472,9 +472,11 @@ def _apply_patch(host, task_id, patch, expected_graph_rev, decision_rev, *, read
     patch = json.loads(encoded(patch))
     nodes = {n['node_id']: n for n in graph['nodes']}
     before = {key: dict(node) for key, node in nodes.items()}
-    _apply(nodes, patch, decision_rev, host.get_task(task_id).get('component_cc'), operator=operator, scheduler=scheduler)
+    from .node_contract import dispatched_catalog
     from .planner import contract_gate
-    contract_gate(host, task_id, nodes)  # contracted work stays covered, with its checks
+    with dispatched_catalog(host, task_id):
+        _apply(nodes, patch, decision_rev, host.get_task(task_id).get('component_cc'), operator=operator, scheduler=scheduler)
+        contract_gate(host, task_id, nodes)  # contracted work stays covered, with its checks
     if not seed and not operator and not scheduler:  # a checked node is done only with its latest passing node check
         from .node_check import gate
         gate(host, task_id, before, nodes)

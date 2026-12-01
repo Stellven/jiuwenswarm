@@ -196,7 +196,7 @@ def validate_spec(spec, node_id='check'):
 def validate_node_check(node_id, spec):
     """Recheck the selected node's persisted spec under the current execution contract."""
     try:
-        validate_spec(spec)
+        validate_spec(spec, node_id=node_id)
     except ValueError as exc:
         raise CheckError(f'Node {node_id}: {exc}') from exc
 
@@ -1684,7 +1684,7 @@ class NodeChecks:
             spec = effective_spec(task, node)
         if not spec:
             raise CheckError(f'Node {node["node_id"]} has no check; plan it from a node contract or add one')
-        validate_node_check(node['node_id'], spec)
+        validate_node_check(node.get('node_contract') or node['node_id'], spec)
         entries = selectable_entries(spec)
         if output is None and len(entries) == 1:
             return next(iter(entries.values()))

@@ -204,19 +204,35 @@ _catalog = ContextVar('node_contract_catalog', default=None)
 
 
 @contextmanager
-def dispatched_catalog(host, task_id, roots=None):
+def dispatched_catalog(host, task_id, roots=None, *, candidate=None):
     """Resolve each dispatched node against its sealed releases during a host operation."""
     from .final_binding import BINDING_KIND
     from jiuwenswarm.ccv2.ccv2 import Host
+    from .scheduler import FINAL_KIND
+    from .scheduler_actions import CC_RESOLVED_KIND
     outer = _catalog.get()
-    if outer and outer[:2] == (host.home, task_id):
+    if not candidate and outer and outer[:2] == (host.home, task_id):
         yield
         return
-    pins = {}
-    for row, in host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? '
-                                 'AND host_run != ? ORDER BY rowid', (task_id, BINDING_KIND, '{}')):
-        binding = json.loads(row)
-        pins[binding['node_contract']] = binding['releases']
+    pins, selected = {}, {}
+    for kind, raw in host._db.execute(
+            'SELECT kind, "values" FROM observations WHERE task_id=? AND (kind=? OR '
+            '(kind IN (?,?) AND host_run != ?)) ORDER BY rowid',
+            (task_id, FINAL_KIND, BINDING_KIND, CC_RESOLVED_KIND, '{}')):
+        record = json.loads(raw)
+        if kind == BINDING_KIND:
+            pins[record['node_contract']] = record['releases']
+        elif kind == CC_RESOLVED_KIND and 'selected' in record:
+            release = record['selected']
+            selected.setdefault(record['node_id'], {})[release['cc']] = release
+        elif kind == FINAL_KIND:
+            # Newly admitted finals can be checked by the graph before their first dispatch.
+            for cc, release in selected.get(record['node_id'], {}).items():
+                if record.get('cc_releases', {}).get(cc) == release['release']:
+                    pins.setdefault(record['node_contract'], {})[cc] = release
+    if candidate:
+        name, replacements = candidate
+        pins.setdefault(name, {}).update(replacements)
     token = _catalog.set((host.home, task_id, Host(host.home / 'ccstore') if pins else None, pins, roots))
     try:
         yield

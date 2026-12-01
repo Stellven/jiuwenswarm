@@ -783,7 +783,8 @@ def assess_proposal(host, task, document, prelim, final, rationale, worker_brief
     from .scheduler_actions import worker_brief_problems
     try:
         selected = selected_catalog(host, task['task_id'], node_id)
-        with dispatched_catalog(host, task['task_id'], capsule_roots(selected)):
+        with dispatched_catalog(host, task['task_id'], capsule_roots(selected),
+                                candidate=(prelim['node_id'], selected) if selected else None):
             found = shape_problems(final)
         if not isinstance(rationale, str) or not rationale.strip():
             found.append('A final node contract needs a rationale')
@@ -796,7 +797,8 @@ def assess_proposal(host, task, document, prelim, final, rationale, worker_brief
         owner, _, cap = work_cap.rpartition('.')
         if owner in selected and cap not in selected[owner]['capabilities']:
             return [f'{work_cap} is outside the qualified actor capabilities'], 'refused', known
-        with dispatched_catalog(host, task['task_id'], capsule_roots(selected)):
+        with dispatched_catalog(host, task['task_id'], capsule_roots(selected),
+                                candidate=(prelim['node_id'], selected) if selected else None):
             found = proposal_problems(load_for_task(task, task['contract_id']) if document else None,
                                       document, prelim, final, known, task,
                                       planner_advice=planner_binding_advice(host, task, prelim))

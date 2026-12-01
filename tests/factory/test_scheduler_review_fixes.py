@@ -1,4 +1,5 @@
 """Regression cases for interrupted and reopened scheduler work."""
+import copy
 import json
 import shutil
 import subprocess
@@ -42,6 +43,12 @@ def profile_task(store, tmp_path, request):
         manifest = candidate / 'cc.yaml'
         declaration = yaml.safe_load(manifest.read_text())
         declaration['version'] = f'{prefix}.{int(patch) + revision}'
+        if revision == 1:
+            declaration['capabilities']['check_profile'] = copy.deepcopy(declaration['capabilities']['check'])
+            roles_path = candidate / 'roles.json'
+            roles = json.loads(roles_path.read_text())
+            roles['capabilities']['check_profile'] = dict(roles['capabilities']['check'])
+            roles_path.write_text(json.dumps(roles))
         manifest.write_text(yaml.safe_dump(declaration, sort_keys=False))
         (candidate / 'METHOD.md').write_text(f'Fixture repair {revision}: apply the explicit prefill setting.')
         policies.append(dict(id=f'repair-{revision}', release=host.prepare(candidate), capabilities=['apply'],
@@ -152,6 +159,26 @@ def test_only_a_qualified_new_version_can_refinalize_an_unchanged_contract(profi
     reject_profile(store)
     repeated = actions.revise_final(store, 'rv', 'integrate', final, 'Identical attempt')
     assert not repeated['admitted'] and any('repeats a final' in p for p in repeated['problems'])
+
+
+def test_new_checker_is_qualified_only_for_the_reopened_dispatch(profile_task, monkeypatch):
+    from jiuwenswarm.factory.node_contract import dispatched_catalog
+    from jiuwenswarm.factory.node_finalize import shape_problems
+    store, final, original, policies = profile_task
+    monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
+    request_id, evidence_id = request_repair(store)
+    selected = register_repair(store, request_id, evidence_id, policies[1])
+    actions.poll_cc_requests(store, 'rv')
+    run_pause.resume(store, 'rv', 'Use the selected release')
+    final['ccs'][0]['checker']['tools'].append(dict(tool=PROFILE_CC + '.check_profile', outputs=['profile']))
+    with dispatched_catalog(store, 'rv'):
+        assert any('checker-only' in issue for issue in shape_problems(final))
+    preview = scheduler.preview_proposal(store, 'rv', 'integrate', final, 'Use new checker')
+    assert preview['validated'], preview
+    result = scheduler.finalize(store, 'rv', 'integrate', final, 'Use new checker')
+    assert result['admitted'], result
+    assert scheduler.bind_dispatch(store, 'rv', node(store))['releases'][PROFILE_CC]['release'] == selected['release']
+    assert 'check_profile' not in Host(store.home / 'ccstore').release(original)[0]['capabilities']
 
 
 def diff_candidate(tmp_path):
