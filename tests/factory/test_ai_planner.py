@@ -956,6 +956,56 @@ def test_without_tlc_the_planner_refuses_before_calling_the_model(tmp_path, monk
     assert status['state'] == 'failed' and 'TLC unavailable' in status['error'] and calls == []
 
 
+def test_compiled_deliverables_satisfy_obligation_and_source_pin_invariants(tmp_path):
+    """All compiled step kinds satisfy preliminary_problems + obligation_problems, and task.json records source pin status."""
+    import jsonschema
+    from jiuwenswarm.factory import node_contract, node_finalize
+
+    task_input = standalone_task_input()
+    sel = plan_select.context(task_input)
+    extra_steps = [
+        {'id': 'measure_candidate', 'kind': 'measure', 'objective': 'Measure candidate TTFT.', 'depends_on': ['build_candidate']},
+        {'id': 'decide_keep', 'kind': 'decide', 'objective': 'Decide whether candidate meets gate.', 'depends_on': ['measure_candidate']},
+        {'id': 'write_report', 'kind': 'report', 'objective': 'Summarize evidence across arms.', 'depends_on': ['decide_keep']},
+    ]
+    ir = multi_ir(sel, ['engine.build_expert_weight_cache'], preflight=True, extra_steps=extra_steps)
+    ir['steps'][-1]['depends_on'] = ['build_candidate', 'write_report']
+    doc, plan, _ = plan_compile.compile_plan(ir, sel, task_input)
+    assert plan_checks.run(doc, plan, task_input, plan_catalog.load()) == ([], [])
+    assert node_contract.problems(doc) == []
+    for n in doc['nodes']:
+        assert node_finalize.preliminary_problems(n) == []
+        assert node_contract.obligation_problems(n) == []
+
+    # Verify pinned vs unpinned ('HEAD') source metadata and task.schema.json conformance
+    task_schema = json.loads((REPO / 'jiuwenswarm/factory/schemas/task.schema.json').read_text(encoding='utf-8'))
+
+    async def invoke_ir(prompt, system):
+        return {'text': json.dumps(ir), 'identity': 'deliverable-audit'}
+
+    pinned_dir = tmp_path / 'plan-pinned'
+    st_pinned = asyncio.run(ai_planner.synthesize(task_input, pinned_dir, invoke=invoke_ir))
+    assert st_pinned['state'] == 'succeeded'
+    pinned_task = json.loads((pinned_dir / 'task.json').read_text(encoding='utf-8'))
+    jsonschema.validate(pinned_task, task_schema)
+    assert pinned_task['operator_labels']['source_revision_pinned'] == 'true'
+    assert pinned_task['operator_labels']['source_revision_status'] == 'pinned_sha40'
+    assert (pinned_dir / 'derivation.json').is_file()
+
+    unpinned_input = copy.deepcopy(task_input)
+    unpinned_input['subject']['engine']['revision'] = 'HEAD'
+    unpinned_dir = tmp_path / 'plan-unpinned'
+    st_unpinned = asyncio.run(ai_planner.synthesize(unpinned_input, unpinned_dir, invoke=invoke_ir))
+    assert st_unpinned['state'] == 'succeeded'
+    assert any('not a 40-char commit SHA' in w for w in (st_unpinned.get('warnings') or []))
+    unpinned_task = json.loads((unpinned_dir / 'task.json').read_text(encoding='utf-8'))
+    jsonschema.validate(unpinned_task, task_schema)
+    assert unpinned_task['source']['pre_integration_commit'] == 'HEAD'
+    assert unpinned_task['operator_labels']['source_revision_pinned'] == 'false'
+    assert unpinned_task['operator_labels']['source_revision_status'] == 'unpinned:HEAD'
+    assert unpinned_task['component_cc'] != 'factory.custom'
+
+
 @pytest.mark.skipif(os.environ.get('FACTORY_PLANNER_LIVE') != '1',
                     reason='live: set FACTORY_PLANNER_LIVE=1 with a signed-in Codex subscription and TLC installed')
 def test_live_codex_plans_star_deepseek_v2(tmp_path):

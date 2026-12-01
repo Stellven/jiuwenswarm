@@ -223,13 +223,16 @@ def budget(nodes, task_input):
 def run_detailed(document, plan, task_input, catalog, contract=None):
     """Run legacy M1 ``binding.plan_checks`` (bridged) + M2 8-rule checks, returning full audit details."""
     from .m1_verifier_bridge import run_m1_plan_checks
-    from .node_contract import problems as structure
+    from .node_contract import obligation_problems, problems as structure
     from .planner import check_plan
     from .requirements import contract_ids, contract_of, ids
     check_contract = contract or contract_of(task_input)
     found = structure(document, check_contract)
     if found:
         return dict(problems=found, warnings=[], m1_bridge=None)
+    if contract is None:
+        for n in document['nodes']:
+            found += obligation_problems(n)
     found += check_plan(plan, document)
     m1_bridge = run_m1_plan_checks(document, plan, task_input, catalog, contract=check_contract)
     found += m1_bridge['problems']

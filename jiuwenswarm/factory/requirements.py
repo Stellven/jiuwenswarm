@@ -116,6 +116,8 @@ def target_info(document):
 
     if 'dgx-spark' in hw_hint or 'dgx spark' in hw_hint or 'gb10' in hw_hint:
         profile = 'spark-gb10'
+    elif 'jetson' in hw_hint or 'orin' in hw_hint:
+        profile = 'jetson-orin'
     elif hardware:
         profile = _slug_profile(hardware.rsplit('/', 1)[-1])
     else:

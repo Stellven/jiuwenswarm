@@ -423,7 +423,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'preflight', step['objective'], preds, inputs, outputs,
-                [dict(output=o['name'], review=True) for o in outputs], [],
+                [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs], [],
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             if unit_lbl in preflight:
@@ -443,7 +443,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
-                [dict(output=o['name']) for o in outputs], desc_ids,
+                [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs], desc_ids,
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             node_by_id[sid] = entry
@@ -486,7 +486,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                          criteria=[_clip(step['objective'])])
                     for o in (raw_outs or [{}])
                 ]
-                verifiers = [dict(output=o['name'], review=True) for o in outputs]
+                verifiers = [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs]
             cap_ver = (diff_caps[0] + '.verify') if diff_caps else None
             diff_units_covered[sid] = sorted(set(covered))
             entry = node(
@@ -578,7 +578,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         dict(name='image', kind='image', required=False,
                              criteria=['Optional: a factory-built image of the final build with its build receipt.']),
                     ]
-                verifiers = [dict(output=o['name']) for o in outputs]
+                verifiers = [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs]
                 entry = node(
                     sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
                     build_reqs, scaps + HELPFUL['build'],
@@ -662,8 +662,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             ventry: dict = {'output': o['name']}
             if idx == 0 and verifier_cap and o['kind'] in {'diff', 'evidence'}:
                 ventry['verifier'] = verifier_cap
-            if skind in {'investigate', 'decide', 'tune', 'accept', 'measure'}:
-                ventry['review'] = bool(skind in {'investigate', 'decide', 'tune', 'accept'} or verifier_cap)
+            if o['kind'] in {'diff', 'evidence'}:
+                ventry['review'] = True
             verifiers.append(ventry)
 
         for cid in scaps:

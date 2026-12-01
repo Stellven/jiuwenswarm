@@ -536,18 +536,39 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     )
 
 
+def _source_commit_info(engine: dict) -> tuple[str, bool]:
+    """Return ``(resolved_revision, is_pinned_sha40)`` for ``subject.engine.revision``."""
+    raw_rev = str(engine.get('revision') or '').strip()
+    resolved = raw_rev or 'HEAD'
+    is_pinned = bool(re.fullmatch(r'[0-9a-f]{40}', resolved))
+    return resolved, is_pinned
+
+
 def _task_bundle(task_input, compiled, contract_path, plan_path):
     """Build a downstream ``task.json`` envelope pointing at verified ``contract.json`` + ``plan.json``."""
     first_cap = next(
         ((n.get('work') or {}).get('capability', '')
          for n in compiled['node_contracts']['nodes']
          if (n.get('work') or {}).get('capability')),
-        'factory.custom',
+        '',
     )
-    comp_cc = first_cap.rsplit('.', 1)[0] if '.' in first_cap else first_cap
+    if first_cap:
+        comp_cc = first_cap.rsplit('.', 1)[0] if '.' in first_cap else first_cap
+    else:
+        comp_cc = next(
+            (c for n in compiled['node_contracts']['nodes'] for c in ((n.get('work') or {}).get('helpful_ccs') or []) if c),
+            'factory.source_workbench',
+        )
     engine = req.engine_info(task_input)
     target = req.target_info(task_input)
     ec = req.constraints_info(task_input)
+    resolved_rev, is_pinned = _source_commit_info(engine)
+    operator_labels = dict(
+        planner=PLANNER,
+        source_revision_pinned='true' if is_pinned else 'false',
+        source_revision_status='pinned_sha40' if is_pinned else f'unpinned:{resolved_rev}',
+        **({'source_repository': str(engine['repository'])} if engine.get('repository') else {}),
+    )
     return dict(
         task_id=req.input_id(task_input),
         objective=req.objective_text(task_input),
@@ -561,12 +582,21 @@ def _task_bundle(task_input, compiled, contract_path, plan_path):
         component_cc=comp_cc,
         source=dict(
             subpath=engine['name'] or 'llama.cpp',
-            pre_integration_commit=engine['revision'] or 'HEAD',
+            pre_integration_commit=resolved_rev,
         ),
+        operator_labels=operator_labels,
     )
 
 
 def _accept(run, task_input, ir, compiled, warnings, record, verification):
+    engine = req.engine_info(task_input)
+    resolved_rev, is_pinned = _source_commit_info(engine)
+    effective_warnings = list(warnings)
+    if not is_pinned:
+        effective_warnings.append(
+            f'subject.engine.revision is {resolved_rev!r} (not a 40-char commit SHA); '
+            'rehearsal works, but live execution requires pinning a 40-char pre_integration_commit.'
+        )
     base_contract = req.contract_of(task_input)
     contract = dict(
         base_contract,
@@ -604,7 +634,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification):
     if record.get('intent_run_id'):
         graph['intent_run_id'] = record['intent_run_id']
     graph['verification'] = dict(
-        static_checks=dict(passed=True, warnings=list(warnings)),
+        static_checks=dict(passed=True, warnings=effective_warnings),
         tlc=dict(
             passed=bool(verification.get('passed', True)),
             runs=exec_model['proven'],
@@ -624,15 +654,21 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification):
         name: _sha((run.directory / name).read_bytes())
         for name in ('contract.json', 'plan.json', 'graph.json', 'verification.json', 'task.json')
     }
+    aux_outputs = {
+        name: _sha((run.directory / name).read_bytes())
+        for name in ('derivation.json', 'ir.json', 'cc_resolution.json')
+        if (run.directory / name).is_file()
+    }
     record.update(
         outcome='accepted',
         steps=[n['node_id'] for n in compiled['node_contracts']['nodes']],
-        warnings=warnings,
+        warnings=effective_warnings,
         nodes=len(compiled['node_contracts']['nodes']),
         outputs=outputs,
+        aux_outputs=aux_outputs,
     )
     _write(run.directory / 'plan-record.json', record)
-    run.update(state='succeeded', phase=None, warnings=warnings, nodes=record['nodes'], finished=time.time())
+    run.update(state='succeeded', phase=None, warnings=effective_warnings, nodes=record['nodes'], finished=time.time())
     return run.status
 
 
