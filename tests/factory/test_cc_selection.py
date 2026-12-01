@@ -199,3 +199,64 @@ def test_scheduler_request_holds_then_resolves_factory_registration(intake, monk
     assert binding['final_digest'] == admitted['digest']
     assert binding['releases'][CC]['release'] == release
     assert scheduler.actor_kits(store, binding)[CC]['capabilities'] == ['apply']
+
+
+def test_qualified_operator_request_policy_is_immutable_and_scoped(intake):
+    store, original, release = intake
+    first = request(store, original)
+    second = request(store, original)
+    with pytest.raises(TypeError, match='trusted'):
+        cc_selection.admit_policy(store.scoped('task'), 'task', first, release, ['apply'], [UNIT], [])
+    with pytest.raises(ValueError, match='exceeds task effects'):
+        cc_selection.admit_policy(store, 'task', first, release, ['apply'], [UNIT], ['process.exec'])
+    pinned = cc_selection.admit_policy(store, 'task', first, release, ['apply'], [UNIT], [])
+    assert cc_selection.admit_policy(store, 'task', first, release, ['apply'], [UNIT], []) == pinned
+    with pytest.raises(ValueError, match='different operator'):
+        cc_selection.admit_policy(store, 'task', first, release, ['apply'], ['new-unit'], [])
+    verification = verify(store, release)
+    with pytest.raises(ValueError, match='different request'):
+        cc_selection.register(store, 'task', second, pinned, [verification])
+    with pytest.raises(ValueError, match='exceeds policy'):
+        cc_selection.register(store, 'task', first, pinned, [verification])
+
+
+def test_inspector_registration_rechecks_real_bytes(tmp_path):
+    import hashlib
+    from jiuwenswarm.factory.release import engine_section
+    from test_lab_release import EXECUTABLE, oci_layout
+    home = tmp_path / 'home'
+    task, node = 'inspect-task', 'inspect'
+    caps = ['measure_executable']
+    units = ['executable-measurement-v1']
+    effects = ['process.exec', 'workspace.read']
+    with Store(home) as store:
+        store.create_task(dict(task_id=task, objective='Measure executable', allowed_effects=effects))
+        layout = oci_layout(home / 'agent-workspace' / 'image')
+        pin = dict(path='/opt/llamacpp/llama-server', sha256=hashlib.sha256(EXECUTABLE).hexdigest())
+        engine, _ = engine_section(layout, 'linux/arm64', executable=pin)
+        store.put_artifact(task, 'args', json.dumps(dict(engine=dict(oci_layout=str(layout),
+            platform='linux/arm64', executable=pin))).encode(), 'application/json', None)
+        provenance = store.append_observation(task, dict(kind='operator_input', host_run={'by': 'operator'},
+            values=dict(node_id=node, provenance=dict(image=engine)), source_artifacts=['args']))
+        evidence = store.append_observation(task, dict(values=dict(node_id=node,
+            provenance_id=provenance['obs_id'], release_args_id='args')))
+        req = scheduler.host_record(store, task, 'cc_request', dict(node_id=node, kind='new',
+            target={'cc':'factory.engine_inspector'}, capability='measure_executable'),
+            by='scheduler', module='scheduler_actions', limitations='Unit test')['obs_id']
+        host = Host(home / 'ccstore')
+        release = host.prepare(qualification.MEASURE_DIR)
+        policy = cc_selection.admit_policy(store, task, req, release, caps, units, effects)
+        verification = qualification.verify_unit(store, task, release, units[0], evidence['obs_id'])
+        assert verification['verification']['observed']['sha256'] == pin['sha256']
+        registered = cc_selection.register(store, task, req, policy, [verification['observation_id']])
+        assert cc_selection.resolve(store, task, req) == registered
+        blob = layout / 'blobs' / 'sha256' / engine['layers'][0]['digest'][7:]
+        data = blob.read_bytes()
+        blob.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with pytest.raises(ValueError, match='independent check'):
+            cc_selection.resolve(store, task, req)
+        candidate = tmp_path / 'altered'
+        shutil.copytree(qualification.MEASURE_DIR, candidate)
+        (candidate / 'measure.py').write_text('raise AssertionError("untrusted release must never run")')
+        with pytest.raises(ValueError, match='shipped inspector'):
+            qualification.inspect_package(store, host.prepare(candidate))

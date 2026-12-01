@@ -5,7 +5,7 @@ import time
 
 from jiuwenswarm.ccv2.ccv2 import Host, ID
 
-from .cc_qualification import evaluate_admission
+from .cc_qualification import POLICY_PROVENANCE, REQUEST_POLICY_PREFIX, evaluate_admission
 from .cc_roles import release_kit
 from .store import NotFound, Store
 
@@ -33,8 +33,36 @@ def _registration(store, task_id, request_id):
     return record
 
 
-def _candidate(store, task_id, request, policy_id, verification_ids):
-    proof = evaluate_admission(store, task_id, policy_id, verification_ids)
+def admit_policy(store: Store, task_id, request_id, release, capabilities, required_units, allowed_effects):
+    """Operator admission for a release first created after task initialization."""
+    if not isinstance(store, Store):
+        raise TypeError('Release policy admission requires the trusted Factory store')
+    request = _request(store, task_id, request_id)
+    declaration, _ = Host(store.home / 'ccstore').release(release)
+    if declaration['id'] != request['target']['cc']:
+        raise ValueError('Release policy must target the requested capsule')
+    if set(allowed_effects) - set(store.get_task(task_id)['allowed_effects']):
+        raise ValueError('Release policy exceeds task effects')
+    policy_id = REQUEST_POLICY_PREFIX + request_id
+    policy = dict(id=policy_id, release=release, capabilities=capabilities,
+                  required_units=required_units, allowed_effects=allowed_effects)
+    values = dict(request_id=request_id, target=declaration['id'], policy=policy)
+    with store._transaction():
+        try:
+            record = store.read(task_id, policy_id)
+        except NotFound:
+            store._insert('observations', dict(obs_id=policy_id, task_id=task_id, kind='operator_input',
+                source_artifacts=[], values=values, error={}, host_run=POLICY_PROVENANCE, confidence=None,
+                limitations='Scoped release admission for one scheduler request; grants remain unchanged.',
+                created=time.time()))
+        else:
+            if record.get('host_run') != POLICY_PROVENANCE or record['values'] != values:
+                raise ValueError('Request already has a different operator release policy')
+    return policy_id
+
+
+def _candidate(store, task_id, request_id, request, policy_id, verification_ids):
+    proof = evaluate_admission(store, task_id, policy_id, verification_ids, request_id=request_id)
     if proof['verdict'] != 'eligible':
         raise ValueError(f'CC qualification blocked: {"; ".join(proof["reasons"])}')
     cc = proof['identity']['package_id']
@@ -68,7 +96,7 @@ def register(store: Store, task_id, request_id, policy_id, verification_ids):
         raise TypeError('Capsule registration requires the trusted Factory store')
     with store._transaction():
         request = _request(store, task_id, request_id)
-        result, bundle = _candidate(store, task_id, request, policy_id, verification_ids)
+        result, bundle = _candidate(store, task_id, request_id, request, policy_id, verification_ids)
         record = _registration(store, task_id, request_id)
         if record:
             if record['values'] != result:
@@ -89,7 +117,7 @@ def resolve(store: Store, task_id, request_id):
     if record is None:
         return None
     proof = record['values']['qualification']
-    current, bundle = _candidate(store, task_id, request, proof['policy_id'], proof['verification_ids'])
+    current, bundle = _candidate(store, task_id, request_id, request, proof['policy_id'], proof['verification_ids'])
     if current != record['values']:
         raise ValueError(f'{request_id}: capsule registration no longer matches its qualification')
     return dict(current, folder=str(bundle), registration=record['obs_id'])
