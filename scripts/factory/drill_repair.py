@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 if (REPO / 'jiuwenswarm').is_dir() and str(REPO) not in sys.path:  # a checkout; else the installed package (an image)
@@ -97,16 +98,9 @@ def fake_final(prelim):
     return final
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--live', action='store_true', help='run the real scheduler agent (Codex) for steps 1 and 3')
-    parser.add_argument('--keep', action='store_true')
-    args = parser.parse_args(argv)
-    scratch = Path(tempfile.mkdtemp(prefix='factory-drill-'))
-    os.environ['FACTORY_HOME'] = str(scratch / 'factory')
-    os.environ['JOBQ_DIR'] = str(scratch / 'jobq')
-    sys.path.insert(0, str(CAPSULE / 'tests'))
-    import wpc_gguf_fixture as fx
+def run_drill(scratch, *, live=False):
+    """Exercise the verifier and repair turn in a fresh scratch directory; return the observed outcome."""
+    from jiuwenswarm.factory.ccs.weight_pack_compiler.tests import wpc_gguf_fixture as fx
     from jiuwenswarm.factory import scheduler, scheduler_actions
     from jiuwenswarm.factory.controller import Controller
     from jiuwenswarm.factory.node_check import NodeChecks
@@ -119,8 +113,14 @@ def main(argv=None):
     def show(title, value):
         print(f'\n--- {title}\n' + json.dumps(value, indent=1, ensure_ascii=False, default=str)[:4000])
 
-    ok = True
-    try:
+    home = scratch / 'factory'
+    if live:
+        from jiuwenswarm.factory.scheduler_agent import unavailable
+        problems = unavailable(home, 'drill')
+        if problems:
+            raise RuntimeError('; '.join(problems))
+
+    with patch.dict(os.environ, FACTORY_HOME=str(home), JOBQ_DIR=str(scratch / 'jobq')), Store(home) as store:
         (scratch / 'pack').mkdir()
         src = fx.make_source(scratch / 'pack')
         imatrix = scratch / 'imatrix.gguf'
@@ -130,7 +130,6 @@ def main(argv=None):
         contract = scratch / 'contract.json'
         contract.write_text(json.dumps(document), encoding='utf-8')
         task = 'drill'
-        store = Store(scratch / 'factory')
         store.create_task(dict(task_id=task, objective='repair drill', contract_id=str(contract),
                                constraints={'scheduler': {'max_node_attempts': 3}},
                                budget={'max_turns': 20, 'wall_clock_s': 3600}))
@@ -152,15 +151,29 @@ def main(argv=None):
         prelim = node_contracts()['nodes'][0]
         show('preliminary contract (planner)', {k: prelim[k] for k in ('work', 'verifiers', 'outputs', 'slots')})
 
+        def fake_scheduler(home, task_id, node_id, attempt=1, turn=None, mode='finalize', check_id=None, **_):
+            with Store(home) as own:
+                if mode == 'finalize':
+                    result = scheduler.finalize(own, task_id, node_id, fake_final(prelim), 'bind the compiler', turn=turn)
+                elif mode == 'revise':
+                    current = scheduler.recorded_finals(own, task_id)[-1]['final']
+                    revised = json.loads(json.dumps(current))
+                    revised['outputs'][0]['criteria'].append('The recipe target equals the contract target exactly.')
+                    result = scheduler_actions.revise_final(own, task_id, node_id, revised, 'pin the target in the brief', dict(
+                        what_failed='the recipe targeted q1_0; the contract pins iq2_xxs,down=q2_k',
+                        what_to_change='plan with target iq2_xxs,down=q2_k', evidence_ids=[check_id]), turn=turn)
+                else:
+                    raise ValueError(f'Unexpected scheduler mode {mode}')
+                if not result['admitted']:
+                    raise RuntimeError(f'{mode} refused: {result["problems"]}')
+            return 0
+
         # 1. finalize
-        if args.live:
-            held = Controller(store=store, facade=object())._finalize_pending(task, {})
-        else:
-            def fake(home, task_id, node_id, attempt=1, turn=None, **_):
-                with Store(home) as own:
-                    scheduler.finalize(own, task_id, node_id, fake_final(prelim), 'bind the compiler', turn=turn)
-                return 0
-            held = Controller(store=store, facade=object(), scheduler=fake)._finalize_pending(task, {})
+        controller = Controller(store=store, facade=object(), scheduler=None if live else fake_scheduler)
+        state = controller._load(task)
+        state['started'] = state['tick'] = controller.clock()
+        state['active_s'] = 0
+        held = controller._finalize_pending(task, state)
         finals = scheduler.recorded_finals(store, task)
         print(f'\n[1] finalize: held={held} turns={[o["outcome"] for o in scheduler.turn_outcomes(store, task)]}')
         assert finals, 'no final admitted'
@@ -192,19 +205,7 @@ def main(argv=None):
         update(store, task, node_id='plan_recipe', state='failed', reason='node check failed')
 
         # 3. scheduler repair
-        if args.live:
-            had = Controller(store=store, facade=object())._revise_failed(task, {})
-        else:
-            def fake_revise(home, task_id, node_id, attempt=1, turn=None, mode='revise', check_id=None, **_):
-                with Store(home) as own:
-                    current = scheduler.recorded_finals(own, task_id)[-1]['final']
-                    revised = json.loads(json.dumps(current))
-                    revised['outputs'][0]['criteria'].append('The recipe target equals the contract target exactly.')
-                    scheduler_actions.revise_final(own, task_id, node_id, revised, 'pin the target in the brief', dict(
-                        what_failed='the recipe targeted q1_0; the contract pins iq2_xxs,down=q2_k',
-                        what_to_change='plan with target iq2_xxs,down=q2_k', evidence_ids=[check_id]), turn=turn)
-                return 0
-            had = Controller(store=store, facade=object(), scheduler=fake_revise)._revise_failed(task, {})
+        had = controller._revise_failed(task, state)
         revs = scheduler_actions.revisions(store, task, 'plan_recipe')
         print(f'\n[3] revise: nodes={had} turns={[o["outcome"] for o in scheduler.turn_outcomes(store, task)]}')
         assert revs, 'the scheduler did not revise'
@@ -221,15 +222,26 @@ def main(argv=None):
         assert good['passed'] and good['generation']['final'] == item['final_contract']
         update(store, task, node_id='plan_recipe', state='done', evidence_ids=[good['obs_id']])
         print('\nDRILL PASSED')
-    except AssertionError as exc:
-        ok = False
-        print(f'\nDRILL FAILED: {exc}')
+        return dict(failed_check=bad['obs_id'], passed_check=good['obs_id'], revision=revs[-1]['revision'])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--live', action='store_true', help='run the real scheduler agent (Codex) for steps 1 and 3')
+    parser.add_argument('--keep', action='store_true')
+    args = parser.parse_args(argv)
+    scratch = Path(tempfile.mkdtemp(prefix='factory-drill-'))
+    try:
+        run_drill(scratch, live=args.live)
+    except (AssertionError, RuntimeError) as error:
+        print(f'\nDRILL FAILED: {error}')
+        return 1
     finally:
         if args.keep:
             print(f'scratch kept: {scratch}')
         else:
-            shutil.rmtree(scratch, ignore_errors=True)
-    return 0 if ok else 1
+            shutil.rmtree(scratch)
+    return 0
 
 
 if __name__ == '__main__':

@@ -16,6 +16,10 @@
 !tests/factory/
 # Smoke scripts that run inside the image (deploy/factory/smoke.sh).
 !scripts/factory/smoke_*.py
+# Offline demo entry point and the scripts it invokes.
+!scripts/factory/demos.py
+!scripts/factory/drill_repair.py
+!scripts/factory/make_muse_2bit_demo_r8.py
 # Contract inputs named by repo_path.
 !ops/spark/prompts/
 **/__pycache__/

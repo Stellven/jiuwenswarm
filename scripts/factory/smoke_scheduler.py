@@ -10,8 +10,11 @@ step log and exits 0 only when every step behaved as expected.
                                     revision 2 with a worker brief; the rerun passes and the node closes
   3. seams                          a cc_request holds the node (no CC factory: recorded); a replan_request pauses
                                     the run (no replanner: recorded)
-  4. parallel                       max_nodes=2: two independent nodes overlap; a cross-node submission is refused
-  5. parallel + preliminary         max_nodes=2: the scheduler finalizes two preliminary nodes in overlapping turns;
+  4. check retry                    a reviewer outage recovers under the same final
+  5. operator capsule dispatch      the run pauses on the requested capsule id
+  6. settings revision              changing an admitted block size lets the same buffer pass its check
+  7. parallel                       max_nodes=2: two independent nodes overlap; a cross-node submission is refused
+  8. parallel + preliminary         max_nodes=2: the scheduler finalizes two preliminary nodes in overlapping turns;
                                     each worker starts only under its own admitted final
   (+) the real example contract muse-2bit-demo-r8 initializes and briefs the scheduler
 
@@ -21,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -37,13 +41,22 @@ MUSE_TASK = REPO / 'jiuwenswarm/factory/tasks/muse-2bit-demo-r8.json'
 CC = 'factory.evidence'  # a real catalog capsule; the scheduler binds from the factory catalog
 
 # ---- fixtures (copied from tests/factory: test_node_contracts, test_node_finalize, test_node_check*) ------------
-VERIFY = '''import json, subprocess, sys
+VERIFY = '''import json, re, subprocess, sys
 packet = json.load(sys.stdin)
 inputs = packet["inputs"]
 diff = open(inputs["diff_path"]).read() if inputs.get("diff_path") else subprocess.run(
-    ["git", "-C", inputs["checkout"], "diff", "HEAD"], capture_output=True, text=True).stdout
+    ["git", "-C", inputs["checkout"], "diff", "HEAD"], check=True, capture_output=True, text=True).stdout
 ok = "BAD" not in diff
 checks = [dict(name="no_bad_marker", status="pass" if ok else "fail", stage="native CC execution", detail="")]
+if "block_bytes" in inputs:
+    match = re.search(r"^\\+int buffer_bytes = (\\d+);", diff, re.MULTILINE)
+    if not match:
+        raise ValueError("The candidate diff must declare buffer_bytes")
+    size = int(match.group(1))
+    aligned = size % inputs["block_bytes"] == 0
+    checks.append(dict(name="whole_blocks", status="pass" if aligned else "fail", stage="native CC execution",
+                       detail=f'{size} bytes with {inputs["block_bytes"]}-byte blocks'))
+    ok = ok and aligned
 print(json.dumps(dict(outcome="ok", outputs=dict(done=ok, checks=checks))))
 '''
 THING = '''cc: '2'
@@ -64,6 +77,7 @@ capabilities:
       diff_path: {kind: text, optional: true}
       expect_range: {kind: json, optional: true}
       tolerance: {kind: json, optional: true}
+      block_bytes: {kind: json, optional: true}
     gives:
       done: json
       checks: json
@@ -215,6 +229,11 @@ def make_ccs(root):
     return root / 'ccs'
 
 
+def check_roots(ccs):
+    from jiuwenswarm.factory.scheduler_brief import ccs_root
+    return [ccs, ccs_root()]
+
+
 def make_checkout(path):
     path.mkdir(parents=True)
     git(path.parent, 'init', '-q', str(path))
@@ -256,7 +275,7 @@ def finalize_dispatch_pass(store, scratch, ccs):
     task = 's1'
     new_task(store, scratch, task, preliminary_nodes())
     checkout = make_checkout(scratch / 'checkout-s1')
-    checks = NodeChecks(store, reviewer=Reviewer(), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=Reviewer(), ccs_roots=check_roots(ccs))
 
     work = scheduler.next_work(store, task)
     expect([i['node_id'] for i in work['to_finalize']] == ['integrate'] and not work['runnable'],
@@ -295,6 +314,7 @@ def finalize_dispatch_pass(store, scratch, ccs):
     item = next(i for i in scheduler.next_work(store, task)['runnable'] if i['node_id'] == 'integrate')
     expect(item['final_contract'] == good['digest'] and item['bound_ccs'] == [CC],
            f'node is runnable under its final, bound capsules {item["bound_ccs"]}')
+    final_binding.freeze_binding(store, task, 'integrate', ccs_roots=checks.ccs_roots)
     with scheduler.admitted(store, task, 'builder.submit', {'node_id': 'integrate', 'idem_key': 'k'}):
         pass
     binding = final_binding.current_final(store, task, 'integrate')
@@ -309,20 +329,22 @@ def finalize_dispatch_pass(store, scratch, ccs):
 
 @scenario('verifier fail -> scheduler revise -> pass')
 def fail_revise_pass(store, scratch, ccs):
-    from jiuwenswarm.factory import scheduler, scheduler_actions
+    from jiuwenswarm.factory import final_binding, scheduler, scheduler_actions
     from jiuwenswarm.factory.controller import Controller
     from jiuwenswarm.factory.node_check import NodeChecks
     task = 's2'
     new_task(store, scratch, task, preliminary_nodes(), constraints={'scheduler': {'max_node_attempts': 3}})
     checkout = make_checkout(scratch / 'checkout-s2')
-    checks = NodeChecks(store, reviewer=Reviewer(), ccs_roots=[ccs])
+    checks = NodeChecks(store, reviewer=Reviewer(), ccs_roots=check_roots(ccs))
     first = scheduler.finalize(store, task, 'integrate', good_final(), 'first final')
     expect(first['admitted'], f'first final admitted (revision 1, digest {first["digest"][:12]})')
 
+    first_binding = final_binding.freeze_binding(store, task, 'integrate', ccs_roots=checks.ccs_roots)
     update(store, task, node_id='integrate', state='running')
     (checkout / 'a.c').write_text('int a = 1; /* BAD */\n')
     failed = checks.start(task, 'integrate', checkout=checkout, background=False)
-    expect(not failed['passed'], f'node check {failed["obs_id"]} failed (fake verifier: no_bad_marker)')
+    expect(failed['outcome'] == 'fail' and failed['generation']['final'] == first['digest']
+           and failed['binding'] == first_binding['digest'], f'node check {failed["obs_id"]} failed (fake verifier: no_bad_marker)')
     update(store, task, node_id='integrate', state='failed', reason='node check failed')
     expect([f['node_id'] for f in scheduler_actions.failures(store, task)] == ['integrate'],
            'the failed node is a revise candidate')
@@ -353,10 +375,12 @@ def fail_revise_pass(store, scratch, ccs):
     expect(item['worker_brief']['revision'] == 2 and 'remove the marker' in item['worker_brief']['what_to_change'],
            f'next_work hands the worker the brief: "{item["worker_brief"]["what_to_change"]}"')
 
+    revised_binding = final_binding.freeze_binding(store, task, 'integrate', ccs_roots=checks.ccs_roots)
     update(store, task, node_id='integrate', state='running')
     (checkout / 'a.c').write_text('int a = 1;\n')
     passed = checks.start(task, 'integrate', checkout=checkout, background=False)
-    expect(passed['passed'] and passed['generation']['final'] == item['final_contract'],
+    expect(passed['passed'] and passed['generation']['final'] == item['final_contract']
+           and passed['binding'] == revised_binding['digest'] != first_binding['digest'],
            f'rerun check {passed["obs_id"]} passed under revision 2')
     update(store, task, node_id='integrate', state='done', evidence_ids=[passed['obs_id']])
     expect(node_of(store, task, 'integrate')['state'] == 'done', 'node "integrate" closed (done)')
@@ -408,6 +432,88 @@ def seams(store, scratch, ccs):
            'no replanner configured -> request surfaced to REPLAN.md')
     expect(scheduler_actions.run_replans(store, 's3rp') == [] and run_pause.current(store, 's3rp'),
            'surfaced once; the run stays paused for the operator')
+
+
+@scenario('errored check -> retry under the same final -> pass')
+def check_error_retry(store, scratch, ccs):
+    from jiuwenswarm.factory import scheduler, scheduler_actions
+    from jiuwenswarm.factory.node_check import NodeChecks, checks_for
+    from unittest.mock import patch
+    task, key = 'retry-check', 'integrate'
+    new_task(store, scratch, task, preliminary_nodes())
+    first = scheduler.finalize(store, task, key, good_final(), 'select verifier settings')
+    checkout = make_checkout(scratch / 'retry-checkout')
+    (checkout / 'a.c').write_text('int a = 1;\n')
+    script = scratch / 'local_reviewer.py'
+    script.write_text('raise SystemExit("fixture reviewer offline")\n')
+    with patch.dict(os.environ, FACTORY_REVIEW_CMD=shlex.join([sys.executable, str(script)])):
+        result = NodeChecks(store, ccs_roots=check_roots(ccs)).start(task, key, checkout=checkout, background=False)
+        expect(result['outcome'] == 'error' and 'fixture reviewer offline' in result['reason'],
+               'reviewer outage recorded on the original check')
+        script.write_text(f'print({Reviewer()(None)!r})\n')
+        deadline = time.monotonic() + 30
+        while scheduler_actions.retry_check_errors(store, task)[0]:
+            if time.monotonic() >= deadline:
+                raise Failed('timed out waiting for the retried node check')
+            time.sleep(0.1)
+    finished = [r for r in checks_for(store, task, key) if r['state'] == 'finished']
+    expect([r['outcome'] for r in finished] == ['error', 'pass'] and len({r['key'] for r in finished}) == 1
+           and {r['generation']['final'] for r in finished} == {first['digest']}
+           and not scheduler_actions.revisions(store, task, key), 'same check passed on retry with zero revisions')
+
+
+@scenario('capsule request -> operator dispatch -> run pauses')
+def operator_capsule_pause(store, scratch, ccs):
+    from jiuwenswarm.factory import scheduler, scheduler_actions
+    from jiuwenswarm.factory.controller import Controller
+    from jiuwenswarm.factory.final_binding import current_final
+    task, key, target = 'operator-capsule', 'integrate', 'test.buffer_check'
+    new_task(store, scratch, task, preliminary_nodes())
+    first = scheduler.finalize(store, task, key, good_final(), 'bind verifier')
+    request = scheduler_actions.request_cc(store, task, key, dict(
+        kind='new', target=dict(cc=target), capability='check buffer sizes', why='need a size check',
+        evidence_ids=[current_final(store, task, key)['record_id']]))
+    expect(first['admitted'] and request['admitted'], 'named capsule request admitted')
+    status = asyncio.run(Controller(store=store, facade=object(), scheduler=lambda *args: 0).run(task))
+    dispatch, = scheduler._host_records(store, task, 'cc_request_dispatch')
+    expect(status['outcome'] == 'paused' and f'awaiting capsule {target}' in status['stop_reason']
+           and dispatch[1]['request_id'] == request['request_id'] and dispatch[1]['target'] == 'operator',
+           'run paused immediately and recorded delivery to CC_REQUESTS.md')
+
+
+@scenario('failed buffer check -> revise block size -> rerun passes')
+def revise_setting(store, scratch, ccs):
+    from jiuwenswarm.factory import final_binding, scheduler, scheduler_actions
+    from jiuwenswarm.factory.controller import Controller
+    from jiuwenswarm.factory.node_check import NodeChecks
+    task, key = 'revise-setting', 'integrate'
+    document = preliminary_nodes()
+    document['nodes'][0]['slots'].append(dict(id='block_size', at='verifiers.change.inputs.block_bytes',
+                                               kind='integer', within=[16, 64], **{'from': 'buffer alignment'}))
+    new_task(store, scratch, task, document)
+    checkout = make_checkout(scratch / 'buffer-checkout')
+    (checkout / 'a.c').write_text('int buffer_bytes = 96;\n')
+    final = good_final()
+    final['verifiers'][0]['inputs']['block_bytes'] = 64
+    first = scheduler.finalize(store, task, key, final, 'try 64-byte blocks')
+    checks = NodeChecks(store, ccs_roots=check_roots(ccs), reviewer=Reviewer())
+    failed = checks.start(task, key, checkout=checkout, background=False)
+    expect(failed['outcome'] == 'fail' and failed['generation']['final'] == first['digest'],
+           '96-byte buffer failed the whole-block check at 64 bytes')
+
+    def revise(home, task_id, node_id, turn, **kwargs):
+        final['verifiers'][0]['inputs']['block_bytes'] = 32
+        result = scheduler_actions.revise_final(store, task_id, node_id, final, '96 bytes fits three 32-byte blocks',
+                                                turn=turn)
+        expect(result['admitted'], f'32-byte blocks: {result.get("problems", "admitted")}')
+        return 0
+    Controller(store=store, facade=object(), scheduler=revise)._revise_failed(task, {})
+    passed = checks.start(task, key, checkout=checkout, background=False)
+    binding = final_binding.frozen_binding(store, task, key)
+    expect(outcomes(store, task) == ['revised'] and passed['outcome'] == 'pass'
+           and passed['diff_sha256'] == failed['diff_sha256'] and passed['inputs_sha256'] != failed['inputs_sha256']
+           and passed['generation']['final'] == binding['final_digest'] != first['digest'],
+           'same buffer passed the same verifier with the revised block size and a new dispatch binding')
 
 
 @scenario('parallel: two independent nodes overlap; cross-node submission refused')
@@ -635,6 +741,9 @@ def main(argv=None):
                 finalize_dispatch_pass(store, scratch, ccs)
                 fail_revise_pass(store, scratch, ccs)
                 seams(store, scratch, ccs)
+                check_error_retry(store, scratch, ccs)
+                operator_capsule_pause(store, scratch, ccs)
+                revise_setting(store, scratch, ccs)
             parallel_nodes(scratch)
             parallel_preliminary(scratch)
             muse_example(scratch)

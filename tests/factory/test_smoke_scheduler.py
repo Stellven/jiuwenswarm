@@ -1,4 +1,6 @@
 """Runs scripts/factory/smoke_scheduler.py in process: every scenario must pass. Fake runners only; no model calls."""
+import ast
+from collections import Counter
 import importlib.util
 from pathlib import Path
 
@@ -13,4 +15,9 @@ def test_scheduler_smoke_passes(capsys):
     out = capsys.readouterr().out
     print(out)
     assert code == 0, out
-    assert len(module.RESULTS) == 6 and all(ok for _, ok in module.RESULTS), out
+    # Compare against the declarations so a scenario omitted from main also fails.
+    declared = [decorator.args[0].value for fn in ast.parse(SCRIPT.read_text()).body
+                if isinstance(fn, ast.FunctionDef) for decorator in fn.decorator_list
+                if isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == 'scenario']
+    assert declared and Counter(module.RESULTS) == Counter((title, True) for title in declared), out

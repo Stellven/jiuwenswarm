@@ -1,0 +1,8 @@
+| Demo | What it proves | How to run from the checkout | Mode | Measured result |
+|---|---|---|---|---|
+| Scheduler | All six scenarios exercise finalization, dispatch, revision, pause and replan requests, parallel nodes, and the Muse scheduler brief. | `python scripts/factory/demos.py --only scheduler` | Offline | PASS · 8.65 s |
+| Repair drill | A real capsule verifier rejects the scripted worker’s recipe. The fake scheduler revises the contract and the corrected recipe passes. | `python scripts/factory/demos.py --only repair` | Offline | PASS · 3.69 s |
+| Muse revision 8 | The pinned inputs match their digests and the committed contract, task and plan match the generator byte for byte. | `python scripts/factory/demos.py --only muse` | Offline | PASS · 0.06 s |
+| Delivery loopback | The HTTP mailbox receives a full pack, reuses it on resend, accepts a one-shard update and refuses corrupt bytes. The lab verifies and admits all three releases. | `python scripts/factory/demos.py --only delivery` | Offline | PASS · 0.87 s |
+| Pack resend | The first send moves both shards. A resend moves zero bytes, a metadata edit moves only the changed headers, and an interrupted upload resumes from its acknowledged offset. The lab verifies each release. | `python scripts/factory/demos.py --only pack-resend` | Offline | PASS · 1.43 s |
+| Live repair drill | A signed-in Codex scheduler finalizes the contract and issues the repair brief. The worker uses the same synthetic pack and real verifier as the offline drill. | `python scripts/factory/demos.py --live --only repair-live` | Live | Live run unmeasured. Missing-sign-in failure covered by pytest. |

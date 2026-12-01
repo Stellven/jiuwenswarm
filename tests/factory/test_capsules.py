@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 import sys
+from xml.etree import ElementTree
 
 import jsonschema
 import pytest
@@ -32,17 +33,46 @@ def test_declarations_and_materials(name):
 
 
 SELF_TESTED = sorted(path.name for path in CCS.iterdir()
-                     if any(path.glob('test_*.py')) or any(path.glob('tests/test_*.py')))
+                     if any(path.glob('test_*.py')) or (path / 'tests').is_dir())
+
+
+def run_capsule_suite(folder, tmp_path):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT), TMPDIR=str(tmp_path))
+    report = tmp_path / 'capsule-suite.xml'
+    command = [sys.executable, '-m', 'pytest', '-q', '-rs', '-p', 'no:cacheprovider', '-o', 'addopts=',
+               f'--junitxml={report}', '--rootdir', '.', '.']
+    process = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True, timeout=300)
+    assert process.returncode != pytest.ExitCode.NO_TESTS_COLLECTED, f'{folder.name} collected zero tests\n{process.stdout}'
+    assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-2000:]
+    assert ElementTree.parse(report).find('.//testcase') is not None, f'{folder.name} collected zero tests'
+    return '\n'.join(line for line in process.stdout.splitlines() if line.startswith('SKIPPED '))
 
 
 @pytest.mark.parametrize('name', SELF_TESTED)
-def test_capsule_self_tests_pass(name, tmp_path):
+def test_capsule_self_tests_pass(name, tmp_path, capsys):
     """Each capsule's own helper/verifier tests run from the capsule directory and pass."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT), TMPDIR=str(tmp_path))
-    process = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-o', 'addopts=',
-                              '--rootdir', '.', '.'], cwd=CCS / name, env=env, capture_output=True, text=True,
-                             timeout=300)
-    assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-2000:]
+    skips = run_capsule_suite(CCS / name, tmp_path)
+    if skips:
+        with capsys.disabled():
+            print(f'\n{name}\n{skips}', flush=True)
+
+
+def test_capsule_suite_reports_skip_reason(tmp_path):
+    suite = tmp_path / 'skipping'
+    suite.mkdir()
+    (suite / 'test_tool.py').write_text("import pytest\ndef test_tool(): pytest.skip('needs g++')\n")
+    assert 'needs g++' in run_capsule_suite(suite, tmp_path)
+
+
+@pytest.mark.parametrize('override_exit_code', [False, True])
+def test_capsule_suite_requires_collected_tests(tmp_path, override_exit_code):
+    suite = tmp_path / 'empty'
+    suite.mkdir()
+    (suite / 'test_empty.py').touch()
+    if override_exit_code:
+        (suite / 'conftest.py').write_text('def pytest_sessionfinish(session): session.exitstatus = 0\n')
+    with pytest.raises(AssertionError, match='empty collected zero tests'):
+        run_capsule_suite(suite, tmp_path)
 
 
 @pytest.fixture

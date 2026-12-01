@@ -28,6 +28,7 @@ no model, no engine, no source tree:
 Both print PASS/FAIL lines and exit 1 on any failure. The loopback works in a fresh directory under
 FACTORY_HOME and removes it on exit (also on SIGTERM/SIGHUP/SIGINT) unless --keep.
 """
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ import signal
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import NotFound, Store
@@ -110,19 +112,20 @@ def terminate_on_signals():
             signal.signal(sig, stop)
 
 
-def loopback(keep):
+def loopback(keep=False, *, mailbox=None):
     from jiuwenswarm.factory import release as rel
     from jiuwenswarm.factory.lab_http import RemoteError
     check = Checks()
     base = Path(os.environ.get('FACTORY_HOME') or tempfile.gettempdir())
     base.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix='factory-scratch-loopback-', dir=base))
-    os.environ['FACTORY_LAB_CACHE'] = str(scratch / 'lab-cache')
     shard = int(float(os.environ.get('SMOKE_SHARD_MIB', '2')) * (1 << 20))
     started = time.monotonic()
+    resources = ExitStack()
     try:
-        store = Store(scratch / 'factory')
-        manager = LabManager(store)
+        store = resources.enter_context(Store(scratch / 'factory'))
+        with patch.dict(os.environ, FACTORY_LAB_CACHE=str(scratch / 'lab-cache')):
+            manager = LabManager(store, mailbox=mailbox)
         check(manager.route == 'mailbox' and str(manager.mailbox.root).startswith('http'),
               'the factory reaches the lab manager over HTTP only', manager.mailbox.root)
         store.create_task(dict(task_id=LOOP_TASK, objective='loopback delivery smoke', contract_id=CONTRACT))
@@ -192,6 +195,7 @@ def loopback(keep):
         traceback.print_exc()
         check(False, f'loopback raised {type(error).__name__}', str(error)[:200])
     finally:
+        resources.close()
         if keep:
             print(f'kept {scratch}')
         else:
