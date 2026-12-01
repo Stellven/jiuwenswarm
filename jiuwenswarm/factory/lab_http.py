@@ -492,6 +492,7 @@ class RemoteMailbox:
             connection.close()
 
     def _upload(self, kind, request_id, sha, size, source, name, progress=None):
+        from .pack_parts import open_source
         failures, sent = 0, 0
         while True:
             try:
@@ -499,7 +500,7 @@ class RemoteMailbox:
                 if complete is not None:
                     return sent
                 hasher = hashlib.sha256()
-                with Path(source).open('rb') as stream:
+                with open_source(source) as stream:
                     # Hash the prefix the server already holds so the whole file is checked once.
                     left = offset
                     while left:

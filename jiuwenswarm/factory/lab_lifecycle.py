@@ -232,7 +232,10 @@ class OwnedContainerGuard:
 
     @property
     def labels(self):
-        return {'factory.lab.owner': 'spark-lab-v1', 'factory.lab.nonce': self.intent['nonce'],
+        if getattr(self, '_ownership', None) is None:
+            from .cleanup import docker_labels       # cleanup ownership labels (cleanup.py)
+            self._ownership = docker_labels()
+        return {**self._ownership, 'factory.lab.owner': 'spark-lab-v1', 'factory.lab.nonce': self.intent['nonce'],
                 'factory.lab.role': self.kind}
 
     def __enter__(self):

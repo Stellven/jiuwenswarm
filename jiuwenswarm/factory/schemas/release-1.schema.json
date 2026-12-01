@@ -494,6 +494,23 @@
             "source"
           ],
           "description": "What the blob is for."
+        },
+        "parts": {
+          "type": "array",
+          "description": "A GGUF shard as two blobs (header, then tensor data); the lab installs the shard only when their concatenation hashes to sha256.",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "sha256", "size", "offset"],
+            "properties": {
+              "role": {"enum": ["gguf-header", "gguf-data"]},
+              "sha256": {"$ref": "#/$defs/sha256"},
+              "size": {"type": "integer", "minimum": 0},
+              "offset": {"type": "integer", "minimum": 0}
+            }
+          }
         }
       }
     },

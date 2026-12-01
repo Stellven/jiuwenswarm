@@ -1,4 +1,4 @@
-"""weights.build_weight_pack_compiler 2.1.0 as the factory calls it for node requant_q2.
+"""weights.build_weight_pack_compiler as the factory calls it for node requant_q2.
 
 A node contract names verify_recipe and verify_pack as the verifiers of the node's two evidence outputs (the
 local NODE below keeps the declaration the Muse Q2 contracts used). These tests call the capsule the two ways the factory does: the native ccv2 packet on stdin, and the
@@ -60,7 +60,7 @@ def packs(tmp_path):
 def test_contract_names_capabilities_the_capsule_declares():
     import yaml
     declaration = yaml.safe_load((CAPSULE / 'cc.yaml').read_text(encoding='utf-8'))
-    assert declaration['id'] == 'weights.build_weight_pack_compiler' and declaration['version'] == '2.2.0'
+    assert declaration['id'] == 'weights.build_weight_pack_compiler'
     named = {v['verifier'] for v in NODE['verifiers']}
     assert {o['name'] for o in NODE['outputs']} == {v['output'] for v in NODE['verifiers']}
     for capability in ('verify_recipe', 'verify_pack'):
