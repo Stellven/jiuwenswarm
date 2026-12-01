@@ -25,7 +25,7 @@ from jiuwenswarm.factory.redact import sanitize
 PREFIX = '/api/factory/planner'
 MAX_BODY = 64 * 1024
 MAX_TEXT = 256 * 1024
-ROUND_FILES = {'prompt': 'prompt.txt', 'reply': 'reply.txt'}
+ROUND_FILES = {'prompt': 'prompt.txt', 'reply': 'reply.txt', 'tla': 'tla/Graph.tla'}
 CODEX_AUTH_HOSTS = frozenset({'auth.openai.com', 'auth0.openai.com', 'auth.chatgpt.com'})
 
 
@@ -189,12 +189,14 @@ class FactoryPlannerService:
         for folder in sorted((directory / 'rounds').glob('*'), key=lambda p: int(p.name) if p.name.isdigit() else 0):
             result = _read_json(folder / 'result.json')
             reply = folder / 'reply.txt'
+            round_tla = folder / 'tla' / 'Graph.tla'
             rounds.append(dict(round=int(folder.name), finished=result is not None, layer=(result or {}).get('layer'),
                                problems=(result or {}).get('problems', []), warnings=(result or {}).get('warnings', []),
                                verification=(result or {}).get('verification'),
                                error=(result or {}).get('error'), nodes=(result or {}).get('nodes'),
                                prompt_chars=(folder / 'prompt.txt').stat().st_size if (folder / 'prompt.txt').is_file() else 0,
-                               reply_chars=reply.stat().st_size if reply.is_file() else 0))
+                               reply_chars=reply.stat().st_size if reply.is_file() else 0,
+                               tla_chars=round_tla.stat().st_size if round_tla.is_file() else 0))
         tla_path = directory / 'graph.tla'
         graph_tla_info = None
         parsed_tla = None

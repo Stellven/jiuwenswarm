@@ -922,6 +922,10 @@ def test_planner_http_detail_returns_verified_json_outputs(tmp_path):
     assert {'contract.json', 'plan.json', 'graph.json', 'verification.json'} <= set(body['outputs'])
     assert 'graph.tla' not in body['outputs']
     assert body['graph_tla_info'] is None
+    assert body['rounds'][0]['tla_chars'] > 0
+    round_tla_resp = api.get(f'/api/factory/planner/runs/{plan_dir.name}/rounds/1/tla')
+    assert round_tla_resp.status_code == 200
+    assert 'MODULE Graph' in round_tla_resp.json()['text']
     assert body['graph']['nodes'] and body['node_contracts']['nodes'] and body['verification']['passed'] is True
     dl = api.get(f'/api/factory/planner/runs/{plan_dir.name}/graph.json')
     assert dl.status_code == 200

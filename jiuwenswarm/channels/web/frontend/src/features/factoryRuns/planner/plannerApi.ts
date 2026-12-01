@@ -162,6 +162,7 @@ export type PlanRound = {
   nodes?: number | null;
   prompt_chars: number;
   reply_chars: number;
+  tla_chars?: number;
 };
 export type ComparisonRow = {
   reference: string;
@@ -513,7 +514,7 @@ export const plannerApi = {
     }
     return response.text();
   },
-  roundText: (id: string, round: number, name: 'prompt' | 'reply') =>
+  roundText: (id: string, round: number, name: 'prompt' | 'reply' | 'tla') =>
     request<RoundText>(`/runs/${encodeURIComponent(id)}/rounds/${round}/${name}`),
   start: (requirementsId: string) =>
     request<{ id: string }>('/runs', {
