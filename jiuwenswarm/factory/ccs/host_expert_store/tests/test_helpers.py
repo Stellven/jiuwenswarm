@@ -15,7 +15,7 @@ GOOD_STATS = "hits=40 misses=12 evictions=4 advised_bytes=8388608 peak_bytes=419
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"

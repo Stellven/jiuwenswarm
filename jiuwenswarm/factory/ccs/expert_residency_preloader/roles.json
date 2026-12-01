@@ -1,21 +1,67 @@
 {
   "capabilities": {
-    "check_ranking": "tool",
-    "verify": "tool"
+    "check_ranking": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "expert_residency_preloader": "component",
-    "gate_sample": "reference",
-    "gate_verifier": "reference",
-    "guide": "skill",
-    "method": "method",
-    "ontology": "reference",
-    "ranking_loader_sample": "reference",
-    "ranking_verifier": "reference",
-    "source_map": "reference",
-    "spark_profile": "method",
-    "validation": "reference",
-    "verifier": "reference"
+    "expert_residency_preloader": {
+      "for": "both",
+      "kind": "component"
+    },
+    "gate_sample": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "gate_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "ranking_loader_sample": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "ranking_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "spark_profile": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "verifier": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

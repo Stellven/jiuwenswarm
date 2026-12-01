@@ -1,11 +1,27 @@
 # Validation and gate rules
 
-The verifier half is `verify`. It returns `{"done": bool, "checks": [{name, status, stage, detail}],
+## CC checker sign-off
+
+**Job:** Apply the gate, up and down global scales to the corresponding routed NVFP4 experts while retaining the scale-free graph path.
+
+**Rules:**
+
+1. Require the verify receipt for this candidate to meet the requested stage and the scope and wiring gates below. Inspect the bindings by tensor name and expert selection.
+2. For runtime sign-off require the scale-bearing expert_slice comparison for gate, up, down and output plus nvfp4_kld, no_nan and scale_free_parity. These four rows must describe runs of the candidate build.
+
+**Planted faults:**
+
+- Swap the gate and up scale bindings. Rule 2 checks the individual intermediates even when final logits stay close.
+- Change a protected kernel file. The protected_paths row catches the scope violation.
+
+**Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
+
+The capsule checker is `verify`. It returns `{"done": bool, "checks": [{name, status, stage, detail}],
 "stage_reached", "not_done_because"}`; `done` is false whenever a check fails, when `require_stage` (default
 `runtime acceptance`) was not reached, when a check that stage needs was `skipped` (compile, runtime), and when an
 `inconclusive` check (an uncalibrated `fixture_calibration`) was not settled by a passing runtime acceptance stage.
 The factory host (`node_check.assess`) then fails the output. A gate is a check that fails closed. `skipped`,
-`info` and `inconclusive` never stand in for a pass. The verifier never writes inside the checkout: it reads the
+`info` and `inconclusive` never stand in for a pass. The capsule checker never writes inside the checkout: it reads the
 base (default HEAD) with git, exports trees with `git archive` into `work_dir` and builds there.
 
 ## Evidence stages (`node_check.STAGES`)
@@ -52,7 +68,7 @@ factor on up or down nearly cancels before the logits. On the Spark the planted 
 
 ## Planted faults
 
-`tests/fixtures/*.diff` are diffs against stock `src/models/muse-spark.cpp` (verifier fixtures, never actor
+`tests/fixtures/*.diff` are diffs against stock `src/models/muse-spark.cpp` (capsule checker fixtures, never actor
 material). `good.diff` is the spike's graph change.
 
 | Fixture | Static | Runtime (with `runtime_even_if_static_fails`) |
@@ -69,3 +85,8 @@ python -m pytest jiuwenswarm/factory/ccs/expert_scale_wiring/tests -o addopts=""
 
 The runtime checks run a 4-layer, 16-expert random model on CPU. They do not establish CUDA numerics on GB10
 (MMQ activation path), the real pack's coherence, or speed; those are the base-engine smoke and later nodes.
+
+**Additional capsule check.** `parity_pack_scale_free` also rejects an NVFP4 weight
+with its scale tensor missing in the parity pack. The checker agent binds the scaled and
+scale-free fixtures to the recorded build and confirms specialist slices and the stock control
+for a runtime claim.

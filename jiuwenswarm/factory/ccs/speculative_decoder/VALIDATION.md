@@ -36,7 +36,7 @@ For a builder run, replace the two inputs with the absolute paths to the owned G
 authored diff. Supply a diff whose preimage matches that checkout. Omit `diff_path` to check staged, unstaged
 and nonignored untracked edits relative to HEAD. Optional `env_gate` must equal `LLAMA_SPEC_DEPTH_CONTROL`. Optional `markers` is
 a JSON array of additional required INFO prefixes. Check `outputs.done` and each check in the receipt. The host
-can successfully execute the verifier and return `done: false`.
+can successfully execute the capsule checks and return `done: false`.
 
 ## Evidence ladder
 
@@ -48,9 +48,9 @@ can successfully execute the verifier and return `done: false`.
 | Activation, stats, bypass, fallback and exact greedy stdout comparison | **runtime acceptance**. Run the built engine in the authorized real shell with `-lv 4` and the frozen configuration. |
 | Paired measurements on the target | **hardware measurement**. Required for speed claims. |
 
-## What the verifier cannot see
+## Source checks that need follow-up evidence
 
-The verifier reads added lines. It does not verify the supplied checkout's commit pin; check the pin before
+The capsule checker reads added lines. It does not verify the supplied checkout's commit pin; check the pin before
 beginning. It cannot establish:
 
 - whether the chosen depth wins on the real model, which needs a measurement of verify cost against batch width;
@@ -75,7 +75,7 @@ PYTHONPYCACHEPREFIX="$STATE/pycache" "$PY" -m py_compile "$CC"/helpers/*.py
 ## Version 1.0.0 results
 
 - **Fixture**. 26 tests passed on the DGX Spark with g++ 13.3, including the compile branch of the syntax probe. On a host without g++ the compile tests skip and the suite still passes. The tests cover the good diff as a native packet, protected paths, a commented and a missing marker, a stats line missing a field, a gate that enables by default, a gate without the literal 1, an env_gate other than the capsule's, an inapplicable diff, the three gate-silence cases, a missing header and a syntax error, and a working-tree check, plus the helper CLIs and the domain replay helper.
-- **Native CC execution**. The verifier ran `good.diff` against the clean pinned stock checkout, read only, and returned `done: true`: allowed paths, protected paths, `git apply --check`, default-off gate, activation markers, stats fields and gate-unset silence passed. This is a fixture result, not a built candidate.
+- **Native CC execution**. The capsule checker ran `good.diff` against the clean pinned stock checkout, read only, and returned `done: true`: allowed paths, protected paths, `git apply --check`, default-off gate, activation markers, stats fields and gate-unset silence passed. This is a fixture result, not a built candidate.
 - **Compile**. All 4 C++ samples passed `g++ -std=c++17 -fsyntax-only` and the helpers and `run.py` passed `py_compile`, on the Spark against a scratch copy.
 - Verified 17 source anchors at the pinned stock commit with grep, one line number per anchor in `SOURCE-MAP.md`.
-- No configured engine build, candidate implementation, runtime activation, parity run or hardware measurement was performed in this revision. The capsule was authored as a method and a verifier; its builder completion criteria in `METHOD.md` are all still open.
+- No configured engine build, candidate implementation, runtime activation, parity run or hardware measurement was performed in this revision. The capsule was authored as a method and a capsule checker; its builder completion criteria in `METHOD.md` are all still open.

@@ -2,18 +2,48 @@ cc: '2'
 id: factory.lab_lifecycle
 version: 1.0.1
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   method:
     path: RECOVERY.md
   roles:
     path: roles.json
     media_type: application/json
 capabilities:
+  check:
+    does: Match the result to the attempt, terminal evaluation and retained evidence of this task.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - status
+          - recover
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   status:
     does: Read owned Strata lifecycle and evidence state through host reconciliation.
     takes:

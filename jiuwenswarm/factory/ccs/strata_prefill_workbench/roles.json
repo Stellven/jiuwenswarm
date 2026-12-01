@@ -1,33 +1,119 @@
 {
   "capabilities": {
-    "ablation": "tool",
-    "apply": "tool",
-    "collect": "tool",
-    "design": "tool",
-    "diagnose": "tool",
-    "execute": "tool",
-    "followup": "tool",
-    "inspect": "tool",
-    "loop_status": "tool",
-    "publish": "tool",
-    "qualify_profile": "tool",
-    "query": "tool",
-    "read": "tool",
-    "result": "tool",
-    "select": "tool",
-    "status": "tool",
-    "stop": "tool",
-    "submit": "tool",
-    "test_scope": "tool",
-    "verify": "tool",
-    "verify_profile": "tool"
+    "ablation": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "apply": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "collect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "design": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "diagnose": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "execute": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "followup": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "loop_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "publish": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "qualify_profile": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "query": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "read": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "select": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "stop": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "test_scope": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_profile": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "integration": "skill",
-    "job_verification": "reference",
-    "method": "method",
-    "verification_units": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "integration": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "job_verification": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

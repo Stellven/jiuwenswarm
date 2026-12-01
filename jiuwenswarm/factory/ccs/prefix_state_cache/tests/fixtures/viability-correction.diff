@@ -1,0 +1,168 @@
+Test fixture only. Apply on top of the November 23 viability patch, never to a product build.
+The positive control injects a host-owned admission interface; the stock pin supplies no shared ledger.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index cb2ac3e53..432c3bafe 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -369,6 +369,7 @@ struct server_slot {
+             prompt_cache.states.pop_back();
+             return false;
+         }
++        if (prompt_cache.prefix_active()) { ++prompt_cache.ledger->saves; }
+
+         return true;
+     }
+@@ -1609,7 +1610,11 @@ private:
+         }
+
+         if (server_prefix_present()) {
+-            prefix_ledger = std::make_unique<server_prefix_ledger>(params_base, n_ctx);
++            try {
++                prefix_ledger = std::make_unique<server_prefix_ledger>(params_base, n_ctx);
++            } catch (const std::exception & e) {
++                LOG_INF("prefix_state_cache: inactive (%s)\n", e.what());
++            }
+         }
+
+         if (params_base.cache_ram_mib != 0) {
+@@ -1837,7 +1842,14 @@ private:
+         slot.prompt_save(*prompt_cache);
+
+         if (prompt_cache->prefix_active()) {
+-            prompt_cache->current_identity = prefix_ledger->identity(construct_lora_list(task.set_lora));
++            try {
++                prompt_cache->current_identity = prefix_ledger->identity(construct_lora_list(task.set_lora));
++            } catch (const std::exception & e) {
++                prompt_cache->states.clear();
++                prefix_ledger->failed(e.what());
++                slot.prompt_clear();
++                return;
++            }
+         }
+         if (!slot.prompt_load(*prompt_cache, task.tokens)) {
+             slot.prompt_clear();
+diff --git a/tools/server/server-prefix-ledger.cpp b/tools/server/server-prefix-ledger.cpp
+index 322928412..659b19b22 100644
+--- a/tools/server/server-prefix-ledger.cpp
++++ b/tools/server/server-prefix-ledger.cpp
+@@ -47,25 +47,7 @@ server_prefix_ledger::server_prefix_ledger(const common_params & params, size_t
+     } else if (params.cache_ram_mib == 0) {
+         reason = "cache disabled";
+     } else {
+-        size_t free_bytes = 0, total_bytes = 0;
+-        auto dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+-        if (dev) {
+-            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+-        }
+-        // The CPU backend reports total RAM as free on POSIX at this pin.
+-#ifdef __linux__
+-        std::ifstream meminfo("/proc/meminfo");
+-        std::string key, unit;
+-        size_t kib;
+-        while (meminfo >> key >> kib >> unit) {
+-            if (key == "MemAvailable:") {
+-                free_bytes = std::min(free_bytes, kib * 1024);
+-                break;
+-            }
+-        }
+-#endif
+-        const size_t headroom = 4ull * 1024 * 1024 * 1024;
+-        const size_t admitted = free_bytes > headroom ? free_bytes - headroom : 0;
++        const size_t admitted = prefix_granted_bytes ? prefix_granted_bytes() : 0;
+         int64_t requested_mib = params.cache_ram_mib;
+         if (!params.cache_ram_explicit) {
+             requested_mib = 2048;
+@@ -106,9 +88,9 @@ uint64_t server_prefix_ledger::identity(const std::vector<common_adapter_lora_in
+     return hash;
+ }
+
+-void server_prefix_ledger::failed() {
++void server_prefix_ledger::failed(const char * reason) {
+     if (!allocation_failed) {
+-        LOG_INF("prefix_state_cache: inactive (allocation failed)\n");
++        LOG_INF("prefix_state_cache: inactive (%s)\n", reason);
+         allocation_failed = true;
+     }
+     active = false;
+diff --git a/tools/server/server-prefix-ledger.h b/tools/server/server-prefix-ledger.h
+index d3cb56b00..ee5226971 100644
+--- a/tools/server/server-prefix-ledger.h
++++ b/tools/server/server-prefix-ledger.h
+@@ -4,6 +4,8 @@
+ #include <cstddef>
+ #include <cstdint>
+
++// The test host owns the already reserved cache grant for this lifetime.
++inline size_t (*prefix_granted_bytes)() noexcept = nullptr;
+ bool server_prefix_enabled();
+ bool server_prefix_present();
+
+@@ -19,5 +21,5 @@ struct server_prefix_ledger {
+     size_t saves = 0, hits = 0, misses = 0, evictions = 0, tokens_reused = 0, peak_bytes = 0;
+
+     uint64_t identity(const std::vector<common_adapter_lora_info> & adapters) const;
+-    void failed();
++    void failed(const char * reason);
+ };
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 06efaae23..e03b64ab0 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -144,7 +144,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+
+         limit_size = std::max<size_t>(1, 0.4*size());
+-        if (prefix) ledger->failed();
++        if (prefix) {
++            states.clear();
++            ledger->failed("allocation failed");
++        }
+
+         SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+
+@@ -167,7 +170,6 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     if (prefix) {
+         states.back().identity = current_identity;
+         states.back().last_use = ++ledger->clock;
+-        ++ledger->saves;
+         ledger->peak_bytes = std::max(ledger->peak_bytes, size());
+     }
+     return &states.back();
+@@ -220,6 +222,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             if (n != size) {
+                 SRV_ERR("failed to restore state with size %zu\n", size);
+
++                if (prefix) {
++                    states.clear();
++                    ledger->failed("restore failed");
++                }
+                 return false;
+             }
+
+@@ -240,6 +246,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 if (n != size) {
+                     SRV_WRN("failed to restore state with size %zu\n", size);
+
++                    if (prefix) {
++                        states.clear();
++                        ledger->failed("restore failed");
++                    }
+                     return false;
+                 }
+
+@@ -259,7 +269,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+
+         if (prefix) {
+             it_best->last_use = ++ledger->clock;
+-            prompt = it_best->prompt.clone();
++            try {
++                prompt = it_best->prompt.clone();
++            } catch (const std::exception &) {
++                states.clear();
++                ledger->failed("allocation failed");
++                return false; // caller clears the partially restored slot
++            }
+             prompt.prefix_restored = true;
+         } else {
+             prompt = std::move(it_best->prompt);

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 
 def identity(microbatch, layer):
@@ -62,9 +63,17 @@ def main():
     parser.add_argument('trace', type=Path, help='Recorder JSONL file')
     parser.add_argument('manifest', type=Path, help='Independent JSON list of [microbatch, layer] pairs')
     parser.add_argument('--expect-loss', action='store_true', help='Require positive accounted loss')
+    parser.add_argument('--stats-log', type=Path, help='Compare the engine exit counters with the trace')
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.trace, expected_keys(args.manifest), args.expect_loss)))
+        counts = check(args.trace, expected_keys(args.manifest), args.expect_loss)
+        if args.stats_log is not None:
+            stats = re.findall(r'\bruntime_event_recorder: stats events=(\d+) lost=(\d+) bytes=(\d+)\s*$',
+                               args.stats_log.read_text(), re.MULTILINE)
+            if len(stats) != 1 or tuple(map(int, stats[0][:2])) != (counts['written'], counts['lost']):
+                raise ValueError('exit_loss_accounting: expected one exit stats line matching written and lost events')
+            counts['exit_loss_accounting'] = True
+        print(json.dumps(counts))
     except (OSError, ValueError) as error:
         parser.exit(1, f'{error}\n')
 

@@ -6,10 +6,12 @@ from pathlib import Path
 import re
 
 LOAD_MODE = re.compile(r"\bload_tensors:.*?\(load_mode = ([^)]+)\)")
+OUTCOMES = {"hits", "misses", "bytes_useful_at_consumption", "wasted_bytes", "lead_ns_total", "lead_samples"}
 
 
-def inspect(lines, name):
+def inspect(lines, name, require_outcomes=False):
     counts = dict.fromkeys(("active", "inactive", "stats"), 0)
+    outcomes = []
     modes = []
     pattern = re.compile(rf"(?<![\w.]){re.escape(name)}:\s*(active|inactive|stats)(?=\s|$)")
     for line in lines:
@@ -19,7 +21,18 @@ def inspect(lines, name):
         marker = pattern.search(line)
         if marker:
             counts[marker[1]] += 1
-    return {"markers": counts, "load_modes": modes}
+            if require_outcomes and marker[1] == "stats":
+                outcomes.append(re.findall(r"\b(\w+)=(\S+)", line[marker.end():]))
+    report = {"markers": counts, "load_modes": modes}
+    if require_outcomes:
+        pairs = outcomes[0] if len(outcomes) == 1 else []
+        fields = {key: value for key, value in pairs if key in OUTCOMES}
+        report["prediction_outcomes"] = (
+            len(pairs) == len(dict(pairs)) and fields.keys() == OUTCOMES
+            and all(re.fullmatch(r"[0-9]+", value) for value in fields.values())
+            and int(fields["hits"]) + int(fields["misses"]) > 0
+        )
+    return report
 
 
 def main():
@@ -28,6 +41,7 @@ def main():
     parser.add_argument("--name", default="expert_demand_predictor", help="marker prefix")
     parser.add_argument("--require-active", action="store_true", help="require one active line")
     parser.add_argument("--require-mmap", action="store_true", help="require effective load mode mmap")
+    parser.add_argument("--require-outcomes", action="store_true", help="require measured prediction outcomes")
     parser.add_argument("--expect-silent", action="store_true",
                         help="Fail if any line contains the component's marker prefix")
     args = parser.parse_args()
@@ -43,13 +57,14 @@ def main():
             return 1
     try:
         with args.log.open(encoding="utf-8", errors="replace") as log:
-            result = inspect(log, args.name)
+            result = inspect(log, args.name, args.require_outcomes)
     except OSError as error:
         parser.error(str(error))
     print(json.dumps(result))
     return int(
         (args.require_active and result["markers"]["active"] != 1)
         or (args.require_mmap and result["load_modes"] != ["mmap"])
+        or (args.require_outcomes and not result["prediction_outcomes"])
     )
 
 

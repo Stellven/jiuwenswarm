@@ -1,11 +1,27 @@
 # Validation and gate rules
 
-The verifier half is `verify`. Like every CC v2 native capability it answers one JSON line
+## CC checker sign-off
+
+**Job:** Fill the selected experts' eligible mmap ranges after routing and before their matmuls, within the byte budget.
+
+**Rules:**
+
+1. Require the candidate's verify receipt to satisfy the applicable gates and stage below. Check the router hook, cache read-only query and budget against the actual delta.
+2. For runtime evidence require marker_only_with_gate and fill_stats: one enabled marker, positive calls and selections, and positive reads and bytes with resident skipping disabled. Check the parity and budget rows for the same build.
+
+**Planted faults:**
+
+- Turn the feature on by default. The gate_default_off or marker_only_with_gate row catches it.
+- Ignore the per-ubatch byte budget. The budget_knob and budget_bounds_reads rows check its declaration and effect.
+
+**Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
+
+The capsule checker is `verify`. Like every CC v2 native capability it answers one JSON line
 `{"outcome": "ok", "outputs": {...}}` (or `{"outcome": "error", "error": {...}}`); the outputs are `{"done": bool, "checks": [{name, status, stage, detail}],
 "stage_reached", "not_done_because"}`; `done` is false whenever a check fails, when `require_stage` (default
 `runtime acceptance`) was not reached, when a check that stage needs was `skipped` (compile, runtime), and when
 an `inconclusive` check (an unrecognized static form, an uncalibrated `fixture_calibration`) was not settled by
-a passing runtime acceptance stage. `skipped`, `info` and `inconclusive` never stand in for a pass. The verifier
+a passing runtime acceptance stage. `skipped`, `info` and `inconclusive` never stand in for a pass. The capsule checker
 never writes inside the checkout: it reads the base (default HEAD) with git, exports trees with `git archive`
 into `work_dir` and builds there. It checks that the method was followed and the build is correct (correctness,
 engagement, parity); it never measures speed.
@@ -102,3 +118,8 @@ runtime column was measured for the v1 fixtures with `runtime_even_if_static_fai
 - The static rules are heuristics: an unusual but correct spelling can be `inconclusive` (runtime decides), and
   a determined author can hide a write or a default-on gate from regexes; the runtime parity and marker checks
   are the backstop.
+
+**Additional capsule check.** The `fill_stats` row fails on read errors in either enabled
+arm. A gate-set read error hidden by a clean read-all arm is a planted fault. The checker agent binds
+fixture identity and records to the candidate, exercising gate-unset silence and stock parity for
+runtime claims.

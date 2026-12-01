@@ -65,21 +65,28 @@ def verify_pack(source_first, pack_first, budget_extra_bytes=None, expect_disabl
     src_paths, pack_paths = shard_paths(source_first), shard_paths(pack_first)
     src, _ = load(src_paths)
     pack, meta = load(pack_paths)
-    banked = [int(x) for x in meta.get("expert_precision.banked_layers", [])] if isinstance(
-        meta.get("expert_precision.banked_layers"), list) else []
+    banked = meta.get("expert_precision.banked_layers")
     stats = {"banked_layers": 0, "hot_experts": 0, "cold_experts": 0}
 
     if expect_disabled or "expert_precision.version" not in meta:
         same = [sha256_file(a) == sha256_file(b) for a, b in zip(src_paths, pack_paths)] if len(src_paths) == len(pack_paths) else [False]
-        record("stock_fallback", all(same) and "expert_precision.version" not in meta,
-               "pack files equal the stock files" if all(same) else "pack differs from the stock files")
+        stock_meta = not any(key.startswith("expert_precision.") for key in meta)
+        record("stock_fallback", all(same) and stock_meta,
+               f"byte-identical stock shards={all(same)}, stock-format metadata={stock_meta}")
         return {"done": all(c["status"] == "pass" for c in checks), "checks": checks, "stats": stats}
 
-    record("pack_format", meta.get("expert_precision.version") == 1 and bool(banked),
-           f"version={meta.get('expert_precision.version')} banked_layers={len(banked)}")
     groups = expert_tensors(list(src.values()))
+    zeros = meta.get("expert_precision.zero_slots")
     hot_type = meta.get("expert_precision.hot_type")
-    zeros = int(meta.get("expert_precision.zero_slots", 0))
+    format_ok = (meta.get("expert_precision.version") == 1 and type(zeros) is int and zeros > 0
+                 and isinstance(hot_type, str) and bool(hot_type) and isinstance(banked, list) and bool(banked)
+                 and all(type(layer) is int and layer in groups for layer in banked)
+                 and len(set(banked)) == len(banked))
+    record("pack_format", format_ok,
+           f"version={meta.get('expert_precision.version')}, zero_slots={zeros!r}, hot_type={hot_type!r}, "
+           f"banked_layers={banked!r} (distinct source expert layers required)")
+    if not format_ok:
+        return {"done": False, "checks": checks, "stats": stats}
     donor = load(shard_paths(donor_first))[0] if donor_first else None
 
     map_problems, size_problems, cold_problems, hot_problems = [], [], [], []
@@ -87,7 +94,7 @@ def verify_pack(source_first, pack_first, budget_extra_bytes=None, expect_disabl
     for layer in banked:
         map_name = MAP_TENSOR.format(layer=layer)
         mt = pack.get(map_name)
-        if mt is None or mt["type"] != "i32" or mt["shape"][0] != 2:
+        if mt is None or mt["type"] != "i32" or len(mt["shape"]) != 2 or mt["shape"][0] != 2:
             map_problems.append(f"layer {layer}: map tensor missing or not i32 [2, n_expert]")
             continue
         consumed.add(map_name)

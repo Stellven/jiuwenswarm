@@ -1,21 +1,71 @@
 {
   "capabilities": {
-    "pack": "tool",
-    "plan": "tool",
-    "verify": "tool"
+    "pack": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "plan": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "guide": "skill",
-    "header_reader": "reference",
-    "helpers": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "pack_planner": "reference",
-    "pack_verifier": "reference",
-    "pack_writer": "reference",
-    "source_map": "reference",
-    "validation": "reference",
-    "verifier": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "header_reader": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "helpers": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "pack_planner": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "pack_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "pack_writer": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "verifier": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

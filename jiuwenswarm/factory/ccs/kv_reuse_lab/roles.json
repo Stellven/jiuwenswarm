@@ -1,22 +1,75 @@
 {
   "capabilities": {
-    "allocator": "tool",
-    "estimate": "tool",
-    "plan": "tool",
-    "prefix": "tool",
-    "verify": "tool",
-    "verify_factory_stage": "tool",
-    "verify_pins": "tool",
-    "verify_cpu_fixture": "tool"
+    "allocator": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "estimate": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "plan": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "prefix": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_cpu_fixture": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_factory_stage": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_pins": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "examples": "reference",
-    "fixture": "reference",
-    "method": "method",
-    "skill": "skill",
-    "sources": "reference",
-    "verification_units": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "examples": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "fixture": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

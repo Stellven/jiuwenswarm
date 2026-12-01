@@ -1,28 +1,99 @@
 {
   "capabilities": {
-    "verify": "tool"
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "churn_verifier": "reference",
-    "gate_verifier": "reference",
-    "guide": "skill",
-    "helper_markers": "reference",
-    "helper_parity": "reference",
-    "helper_plan": "reference",
-    "helpers": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "profile_placement": "method",
-    "sample_budget": "reference",
-    "sample_gate": "reference",
-    "sample_json": "reference",
-    "sample_markers": "reference",
-    "source_map": "reference",
-    "spark_profile": "method",
-    "task": "reference",
-    "tier_placement": "method",
-    "validation": "reference",
-    "weight_placement_planner": "component"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "churn_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "gate_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "helper_markers": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "helper_parity": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "helper_plan": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "helpers": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "profile_placement": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sample_budget": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_gate": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_json": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_markers": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "spark_profile": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "task": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "tier_placement": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "weight_placement_planner": {
+      "for": "both",
+      "kind": "component"
+    }
   }
 }

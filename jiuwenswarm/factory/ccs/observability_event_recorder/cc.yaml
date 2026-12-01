@@ -2,6 +2,8 @@ cc: '2'
 id: observability.build_runtime_event_recorder
 version: 1.1.7
 materials:
+  checker:
+    path: CHECKER.md
   projected_rows:
     path: PROJECTED-ROWS.md
   spark_profile:

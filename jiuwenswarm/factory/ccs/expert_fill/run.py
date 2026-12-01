@@ -269,14 +269,14 @@ def stats_problems(s1, s2):
             problems.append(f"{label}: gpu_cached={s['gpu_cached']} on a CPU build (there is no GPU MoE cache)")
         if s["gpu_cached"] + s["unmapped"] > s["selected"]:
             problems.append(f"{label}: gpu_cached + unmapped > selected ({s})")
+        if s["read_errors"]:
+            problems.append(f"{label}: read_errors={s['read_errors']}")
     if s2["calls"] <= 0 or s2["reads"] <= 0 or s2["bytes_read"] <= 0:
         problems.append(f"read-all: calls={s2['calls']} reads={s2['reads']} bytes_read={s2['bytes_read']} "
                         "(the read pool never read)")
     if s2["host_resident_bytes"]:
         problems.append(f"read-all: host_resident_bytes={s2['host_resident_bytes']} with the resident skip off "
                         "(nothing is probed, so nothing can be counted resident)")
-    if s2["read_errors"]:
-        problems.append(f"read-all: read_errors={s2['read_errors']}")
     return problems
 
 

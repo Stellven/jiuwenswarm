@@ -2,18 +2,48 @@ cc: '2'
 id: factory.standard_benchmark
 version: 1.0.1
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   roles:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reconcile benchmark completion and process order with the owned attempt and hash-checked retained
+      evidence.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - result
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   submit:
     does: Submit the operator-frozen ARC correctness and pg512/tg128 native speed
       comparison. Never edits questions, policy, source pins, arm profiles or order.

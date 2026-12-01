@@ -181,10 +181,10 @@ def pack_inputs(inputs, packs):
                                 f"all three packs match {Path(inputs['tiny_packs_manifest']).name}", STATIC))
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             checks.append(check("tiny_packs_pinned", "fail", f"tiny_packs_manifest unreadable: {exc}", STATIC))
-    scales, _ = pack_census(packs["bf16_pack"])
-    checks.append(check("parity_pack_scale_free", "fail" if scales else "pass",
-                        f"{packs['bf16_pack'].name} has .scale tensors {scales[:4]}: not a scale-free pack" if scales
-                        else f"{packs['bf16_pack'].name}: no expert .scale tensor", STATIC))
+    scales, quantized = pack_census(packs["bf16_pack"])
+    checks.append(check("parity_pack_scale_free", "fail" if scales or quantized else "pass",
+                        f"{packs['bf16_pack'].name}: {len(scales)} expert .scale tensors and "
+                        f"{len(quantized)} NVFP4 weights (both must be absent)", STATIC))
     scales, nvfp4 = pack_census(packs["nvfp4_pack"])
     checks.append(check("numerics_pack_scaled", "pass" if scales and nvfp4 else "fail",
                         f"{packs['nvfp4_pack'].name}: {len(nvfp4)} NVFP4 tensors, {len(scales)} expert .scale tensors", STATIC))

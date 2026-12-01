@@ -1,28 +1,95 @@
 {
   "capabilities": {
-    "inspect_scale_layout": "tool",
-    "scale_inventory": "tool",
-    "verify": "tool",
-    "verify_pack": "tool"
+    "inspect_scale_layout": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "scale_inventory": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_pack": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "checkpoint_reader": "component",
-    "converter_verifier": "reference",
-    "guide": "skill",
-    "helper_make_tiny_packs": "reference",
-    "helper_scale_inventory": "reference",
-    "helper_time_one_expert": "reference",
-    "helper_tiny_checkpoint": "reference",
-    "helpers": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "pack_verifier": "reference",
-    "runtime_verifier": "reference",
-    "sample_lazy_expert_tensor": "reference",
-    "sample_range_header": "reference",
-    "sample_split_stacked": "reference",
-    "source_map": "reference",
-    "validation": "method"
+    "checkpoint_reader": {
+      "for": "both",
+      "kind": "component"
+    },
+    "converter_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "helper_make_tiny_packs": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "helper_scale_inventory": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "helper_time_one_expert": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "helper_tiny_checkpoint": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "helpers": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "pack_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "runtime_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "sample_lazy_expert_tensor": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_range_header": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_split_stacked": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "method"
+    }
   }
 }

@@ -2,18 +2,47 @@ cc: '2'
 id: factory.methodology_hypothesis
 version: 1.0.1
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   roles:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Match the hypothesis and its scoped source digests to the immutable proposal.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - propose
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   propose:
     does: Record an agent-authored unmeasured hypothesis linked to scoped evidence;
       does not fetch citations or execute experiments.

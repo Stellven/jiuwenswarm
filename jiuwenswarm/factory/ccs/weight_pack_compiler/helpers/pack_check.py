@@ -1,4 +1,4 @@
-"""Verifier for a written pack: shards, census against the recipe or source, carried `.scale` bytes, size.
+"""Capsule checks for a written pack: shards, source census, carried `.scale` bytes and size.
 
 Fails closed: an unreadable shard or header, a missing source pack, target or byte range is a failing check,
 never a skip. The requested target and byte range come from the caller (the contract) and every tensor type is
@@ -100,6 +100,10 @@ def verify_pack(pack_path, recipe, source_pack, expect_bytes_range, target, hash
             or f"same {len(out)} tensor names and shapes as the {basis}")
 
     if source is not None:
+        architecture = source["metadata"].get("general.architecture")
+        actual = pack["metadata"].get("general.architecture")
+        add("architecture_preserved", isinstance(architecture, str) and bool(architecture) and actual == architecture,
+            f"source architecture {architecture!r}, pack architecture {actual!r}")
         scales = [n for n in source["tensors"] if carried(n)]
         absent = [n for n in scales if n not in out]
         add("scale_tensors_present", not absent, f"dropped: {absent[:10]}" if absent

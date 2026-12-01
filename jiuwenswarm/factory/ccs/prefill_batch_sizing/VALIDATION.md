@@ -1,5 +1,23 @@
 # Validation of engine.size_prefill_batch
 
+## CC checker sign-off
+
+**Job:** Produce a feasible prefill batch plan and confirm its settings and output agreement on the retained capped runs.
+
+**Rules:**
+
+1. Recompute the plan's single-ubatch prompt coverage and logical batch constraint from its prompt lengths, batch and ubatch sizes.
+2. For the applied plan require the candidate server's n_batch and n_ubatch, measured buffers and cache allocation to satisfy the rows below. Match baseline and candidate requests by state and repetition and check their output prefix.
+3. For `verify_capped`, match the two distinct host serve observations to their successful baseline and candidate attempts, retained server logs and output hashes. The plan reference must match the baseline load and the candidate command must apply only the planned overrides.
+
+**Planted faults:**
+
+- Leave the server at the old batch size after changing the plan. The batch_applied row fails.
+- Compare cold candidate output to a warm baseline row. The output_agreement row checks the pairing.
+- Cite the same successful attempt for both arms. Rule 3 checks the observation and attempt identities.
+
+**Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
+
 Stages, weakest first: `native CC execution` (the plan document and the arithmetic), `runtime acceptance`
 (what a real capped server load printed and what it generated).
 
@@ -30,5 +48,9 @@ Planted faults (tests/test_prefill_batch_capabilities.py, real Spark logs and ro
 batch; budget below the measured buffers; a prompt longer than the micro-batch; outputs diverging before the
 required prefix; a log without the compute buffer line; a missing baseline row; a malformed plan. All fail.
 
-Not seen by the verifier: speed (the lab measures it), output quality beyond the common prefix, and host
+Outside the capsule checks: speed (the lab measures it), output quality beyond the common prefix, and host
 memory (the lab samples the cgroup peak).
+
+**Additional capsule check.** `context_applied` rejects a candidate with the intended
+batch sizes but the wrong startup context. The checker agent binds the capped evidence to the
+same model, build and prompt set, and retains baseline output agreement and buffer evidence.

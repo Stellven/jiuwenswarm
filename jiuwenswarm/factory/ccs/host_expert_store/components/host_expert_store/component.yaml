@@ -12,18 +12,13 @@ change:
     - src/llama-host-expert-store.h
     - src/llama-mmap.cpp
     - src/llama-mmap.h
-  kind: observability
-supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
-  models: MoE checkpoints mapped with `-lm mmap` whose experts are read through the scheduler's selected-expert copy.
-  dtype: any
 configuration:
   env:
     LLAMA_HOST_EXPERT_STORE: '1'
     LLAMA_HOST_EXPERT_STORE_MIB: '1024'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Set LLAMA_HOST_EXPERT_STORE_MIB to request a budget; the effective budget is clamped to ledger admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Set LLAMA_HOST_EXPERT_STORE_MIB to request a budget; the effective budget is clamped to ledger admission. Target DGX Spark, Grace aarch64 and GB10 sm_121. MoE checkpoints mapped with `-lm mmap` whose experts are read through the scheduler's selected-expert copy.
 engagement_checks:
   - 'INFO on first eligible use: host_expert_store: active budget_mib=<n> policy=<n>'
   - 'INFO on bypass or failure: host_expert_store: inactive (<reason>)'

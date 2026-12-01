@@ -36,7 +36,7 @@ def main():
     parser.add_argument("--name", required=True, help="component name before the colon")
     parser.add_argument("--expect-active", action="store_true",
                         help="require one active and one stats line, with zero inactive lines")
-    parser.add_argument("--load-mode", help="require this last reported loader mode")
+    parser.add_argument("--load-mode", help="require the final mode and every non-none loader mode to match")
     parser.add_argument("--expect-silent", action="store_true",
                         help="Fail if any line contains the component's marker prefix")
     args = parser.parse_args()
@@ -54,10 +54,15 @@ def main():
         summary = summarize(args.log, args.name)
     except OSError as error:
         parser.exit(1, f"{error}\n")
+    if args.load_mode is not None:
+        summary["effective_load_mode_matches"] = (
+            summary["effective_load_mode"] == args.load_mode
+            and set(summary["load_modes"]) <= {"none", args.load_mode}
+        )
     print(json.dumps(summary, sort_keys=True))
     if args.expect_active and not is_active(summary):
         return 1
-    if args.load_mode is not None and summary["effective_load_mode"] != args.load_mode:
+    if args.load_mode is not None and not summary["effective_load_mode_matches"]:
         return 1
     return 0
 

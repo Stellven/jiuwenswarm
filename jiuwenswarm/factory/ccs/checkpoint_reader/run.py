@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from helpers.verify_candidate import inspect_patch
 from helpers.verify_churn import signature_changes
 from helpers.verify_gate import gate_silence, read_source
 
@@ -312,6 +313,7 @@ def verify(inputs):
                 record("gate_unset_silence", *gate_silence(
                     patch, lambda path: read_source(scratch, path), env_gate, MARKER_PREFIX
                 ))
+                inspect_patch(scratch, checkout, patch, new_paths, record)
                 syntax_check(scratch, checkout, new_paths, record)
         except (OSError, ValueError) as exc:
             record("new_files_syntax", "fail", str(exc))

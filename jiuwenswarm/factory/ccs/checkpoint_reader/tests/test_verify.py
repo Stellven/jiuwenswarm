@@ -25,7 +25,7 @@ GOOD_GATE = 'gate != nullptr && std::strcmp(gate, "1") == 0'
 
 class VerifyTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=HERE)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.checkout = Path(tmp.name)
         for name, text in ((PROTECTED, "int stock_protected;\n"), (EXISTING, "int stock_existing;\n")):

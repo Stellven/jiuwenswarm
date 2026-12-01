@@ -7,6 +7,23 @@ import re
 
 
 MARKER_KINDS = ("active", "inactive", "layout", "stats")
+LAYOUT = re.compile(r": layout length=(\d+) cached_prefix=(\d+) begin=(\d+) end=(\d+) max_rows=(\d+)$")
+STATS = re.compile(r": stats decisions=0 rows=0 bypasses=[1-9]\d*$")
+
+
+def covers_suffix(rows, length, cached):
+    if not 0 <= cached < length or not rows:
+        return False
+    cursor = cached
+    for row in rows:
+        match = LAYOUT.search(row["text"])
+        if not match:
+            return False
+        total, prefix, begin, end, limit = map(int, match.groups())
+        if (total, prefix) != (length, cached) or begin != cursor or not 0 < end - begin <= limit:
+            return False
+        cursor = end
+    return cursor == length
 
 
 def main():
@@ -15,6 +32,10 @@ def main():
     parser.add_argument("--name", required=True, help="Component name before the colon")
     parser.add_argument("--require", action="append", choices=MARKER_KINDS, default=[])
     parser.add_argument("--load-mode", help="Require all tensor-load records to report this mode")
+    parser.add_argument("--layout", type=int, nargs=2, metavar=("PROMPT_ROWS", "CACHED_ROWS"),
+                        help="Check one request's exact uncached suffix against independently counted rows")
+    parser.add_argument("--expect-bypass", action="store_true",
+                        help="Require a multi-slot control to bypass with zero mapped rows")
     parser.add_argument("--expect-silent", action="store_true",
                         help="Fail if any line contains the component's marker prefix")
     args = parser.parse_args()
@@ -46,9 +67,17 @@ def main():
     effective_modes = list(dict.fromkeys(modes))
     missing = [kind for kind in args.require if not lines[kind]]
     mode_matches = args.load_mode is None or effective_modes == [args.load_mode]
+    rules = {}
+    if args.layout is not None:
+        rules["uncached_row_coverage"] = covers_suffix(lines["layout"], *args.layout)
+    if args.expect_bypass:
+        rules["multislot_stock_bypass"] = (
+            bool(lines["inactive"]) and not lines["active"] and not lines["layout"]
+            and len(lines["stats"]) == 1 and bool(STATS.search(lines["stats"][0]["text"]))
+        )
     print(json.dumps({"markers": lines, "load_modes": effective_modes,
-                      "missing": missing, "load_mode_matches": mode_matches}, indent=2))
-    return int(bool(missing) or not mode_matches)
+                      "missing": missing, "load_mode_matches": mode_matches, **rules}, indent=2))
+    return int(bool(missing) or not mode_matches or not all(rules.values()))
 
 
 if __name__ == "__main__":

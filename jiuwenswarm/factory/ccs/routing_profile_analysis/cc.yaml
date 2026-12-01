@@ -2,6 +2,8 @@ cc: '2'
 id: analysis.expert_routing_profile
 version: 1.5.2
 materials:
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   source_map:

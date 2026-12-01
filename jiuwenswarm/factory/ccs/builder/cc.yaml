@@ -2,6 +2,8 @@ cc: '2'
 id: factory.builder
 version: 1.3.0
 materials:
+  checker:
+    path: CHECKER.md
   methodology:
     path: JOB.md
   verification_units:

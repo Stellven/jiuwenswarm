@@ -2,6 +2,8 @@ cc: '2'
 id: factory.spark_gap_analysis
 version: 1.8.4
 materials:
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   source_map:

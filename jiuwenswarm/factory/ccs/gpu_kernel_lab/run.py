@@ -2,6 +2,20 @@ import json,sys
 from pathlib import Path
 from components import implementation
 CAPABILITIES = ['evaluate', 'benchmark']
+
+
+def check_reference(inputs):
+    expected = implementation.evaluate(inputs['request'])
+    # JSON equality preserves types such as the reported route count and boolean flags.
+    actual = json.dumps(inputs['product'], sort_keys=True, allow_nan=False)
+    passed = actual == json.dumps(expected, sort_keys=True, allow_nan=False)
+    return {'done': passed, 'checks': [{
+        'name': 'fp64_route_replay', 'stage': 'native CC execution', 'status': 'pass' if passed else 'fail',
+        'detail': 'The CPU result matches the routed FP64 reference.' if passed else
+                  'The CPU result differs from the FP64 reference for the supplied ordered routes and gates.',
+    }]}
+
+
 def dispatch(capability,data):
     if capability not in CAPABILITIES: raise ValueError('unknown capability')
     if not isinstance(data,dict): raise ValueError('request must be object')
@@ -24,6 +38,8 @@ if __name__=='__main__':
             from components.candidate import verify_candidate
 
             outputs = verify_candidate(**p['inputs'])
+        elif p['capability'] == 'check_reference':
+            outputs = check_reference(p['inputs'])
         else:
             outputs = {'result': dispatch(p['capability'], p['inputs']['request'])}
         reply={'outcome':'ok','outputs':outputs}

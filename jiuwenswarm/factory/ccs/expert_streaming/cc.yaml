@@ -2,6 +2,8 @@ cc: '2'
 id: engine.expert_streaming
 version: 2.2.1
 materials:
+  checker:
+    path: CHECKER.md
   guide:
     path: STREAMING.md
   method:
@@ -215,6 +217,8 @@ capabilities:
       image: json
       env: json
     gives:
+      done: {kind: json, schema: {type: boolean}}
+      checks: json
       requested: json
       effective: json
       mismatches: json

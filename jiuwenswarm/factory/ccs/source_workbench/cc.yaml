@@ -2,6 +2,8 @@ cc: '2'
 id: factory.source_workbench
 version: 1.1.1
 materials:
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   verification:

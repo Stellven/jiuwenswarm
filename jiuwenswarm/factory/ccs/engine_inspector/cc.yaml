@@ -107,6 +107,8 @@ capabilities:
     changes:
     - process.exec
 materials:
+  checker:
+    path: CHECKER.md
   roles:
     path: roles.json
     media_type: application/json

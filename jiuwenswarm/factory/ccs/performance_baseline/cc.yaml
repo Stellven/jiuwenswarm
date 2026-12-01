@@ -2,6 +2,8 @@ cc: '2'
 id: engine.performance_baseline
 version: 1.1.1
 materials:
+  checker:
+    path: CHECKER.md
   component:
     path: COMPONENT.json
   skill:

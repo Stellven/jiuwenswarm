@@ -2,6 +2,8 @@ cc: '2'
 id: routing.build_expert_demand_predictor
 version: 1.2.4
 materials:
+  checker:
+    path: CHECKER.md
   spark_profile:
     path: SPARK-PROFILE.md
   guide:

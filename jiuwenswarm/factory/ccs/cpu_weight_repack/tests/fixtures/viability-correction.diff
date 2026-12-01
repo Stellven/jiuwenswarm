@@ -1,0 +1,185 @@
+Test fixture only. Apply on top of the November 23 viability patch, never to a product build.
+The positive control injects a host-owned admission interface; the stock pin supplies no shared ledger.
+
+diff --git a/ggml/src/ggml-cpu/repack-iq2-xxs.cpp b/ggml/src/ggml-cpu/repack-iq2-xxs.cpp
+index d31214d48..d92ae5935 100644
+--- a/ggml/src/ggml-cpu/repack-iq2-xxs.cpp
++++ b/ggml/src/ggml-cpu/repack-iq2-xxs.cpp
+@@ -23,14 +23,8 @@ const gate_state & gate_value() {
+     return result;
+ }
+
+-struct buffer_record {
+-    size_t charge = 0;
+-    void (*free_buffer)(ggml_backend_buffer_t) = nullptr;
+-};
+-
+ struct repack_state {
+     std::mutex mutex;
+-    std::unordered_map<ggml_backend_buffer_t, buffer_record> buffers;
+     size_t cap = 0, used = 0, tensors = 0, bytes = 0, fallback = 0, failures = 0;
+     bool active = false, reported = false;
+
+@@ -43,20 +37,7 @@ struct repack_state {
+             unsigned long long mib = std::strtoull(value, &end, 10);
+             requested = errno || end == value || *end || *value == '-' || mib > (SIZE_MAX >> 20) ? 0 : size_t(mib) << 20;
+         }
+-        size_t available = 0, total = 0;
+-        ggml_backend_dev_memory(ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0), &available, &total);
+-#if defined(_SC_AVPHYS_PAGES)
+-        // The stock CPU query reports total RAM as free on POSIX.
+-        const long free_pages = sysconf(_SC_AVPHYS_PAGES);
+-        const long page_size = sysconf(_SC_PAGESIZE);
+-        if (free_pages > 0 && page_size > 0 && size_t(free_pages) <= SIZE_MAX / size_t(page_size)) {
+-            available = std::min(available, size_t(free_pages) * size_t(page_size));
+-        } else {
+-            available = 0;
+-        }
+-#endif
+-        const size_t headroom = size_t(4) << 30;
+-        cap = std::min(requested, available > headroom ? available - headroom : 0);
++        cap = iq2_reserved_placement ? std::min(requested, iq2_reserved_placement->cap_bytes) : 0;
+     }
+
+     void report() {
+@@ -105,7 +86,7 @@ class iq2_traits : public ggml::cpu::tensor_traits {
+         for (int64_t i3 = 0; i3 < op->ne[3]; ++i3) {
+             for (int64_t i2 = 0; i2 < op->ne[2]; ++i2) {
+                 for (int64_t i1 = 0; i1 < op->ne[1]; ++i1) {
+-                    int64_t e = 0;
++                    int64_t e = expert ? 0 : i2 / (b->ne[2] / a->ne[2]);
+                     if (expert) {
+                         e = *(const int32_t *) ((const char *) ids->data + i1 * ids->nb[0] + i2 * ids->nb[1]);
+                         GGML_ASSERT(e >= -1 && e < a->ne[2]);
+@@ -133,19 +114,6 @@ class iq2_traits : public ggml::cpu::tensor_traits {
+     }
+ };
+
+-void free_buffer(ggml_backend_buffer_t buffer) {
+-    auto & s = state();
+-    void (*original)(ggml_backend_buffer_t);
+-    {
+-        std::lock_guard<std::mutex> lock(s.mutex);
+-        const auto record = s.buffers.at(buffer);
+-        original = record.free_buffer;
+-        s.used -= record.charge;
+-        s.buffers.erase(buffer);
+-        if (s.buffers.empty() && (s.tensors || s.fallback)) { s.report(); }
+-    }
+-    if (original) { original(buffer); }
+-}
+ } // namespace
+
+ bool iq2_repack_present() { return gate_value().value != nullptr; }
+@@ -156,7 +124,8 @@ bool iq2_repack_enabled() {
+ void iq2_repack_observe() { if (iq2_repack_present()) { (void) state(); } }
+
+ const ggml::cpu::tensor_traits * iq2_repack_traits(const ggml_tensor * t) {
+-    if (!iq2_repack_enabled()) { return nullptr; }
++    if (!iq2_repack_enabled() || !iq2_reserved_placement ||
++        ggml_nbytes(t) > state().cap || !iq2_reserved_placement->owns_extent(t)) { return nullptr; }
+     if (t->type != GGML_TYPE_IQ2_XXS || t->ne[0] > std::numeric_limits<int>::max()) { return nullptr; }
+     if (!(ggml_cpu_has_neon() || ggml_cpu_has_avx2()) || !ggml_is_contiguous(t) ||
+         (ggml_n_dims(t) != 2 && ggml_n_dims(t) != 3) || t->ne[1] % 4 || t->ne[0] % QK_K) {
+@@ -166,30 +135,6 @@ const ggml::cpu::tensor_traits * iq2_repack_traits(const ggml_tensor * t) {
+     return &traits;
+ }
+
+-void iq2_repack_track_buffer(ggml_backend_buffer_t buffer) {
+-    auto & s = state();
+-    std::lock_guard<std::mutex> lock(s.mutex);
+-    if (s.buffers.empty() && s.reported) {
+-        s.used = s.tensors = s.bytes = s.fallback = s.failures = 0;
+-        s.active = s.reported = false;
+-    }
+-    s.buffers.emplace(buffer, buffer_record{0, buffer->iface.free_buffer});
+-    buffer->iface.free_buffer = free_buffer;
+-}
+-
+-void iq2_repack_init(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+-    auto & s = state();
+-    std::lock_guard<std::mutex> lock(s.mutex);
+-    size_t bytes = ggml_nbytes(tensor);
+-    if (bytes > s.cap - s.used) {
+-        ++s.fallback;
+-        tensor->extra = nullptr;
+-        return;
+-    }
+-    s.used += bytes;
+-    s.buffers.at(buffer).charge += bytes;
+-}
+-
+ void iq2_repack_pack(const block_iq2_xxs * rows[4], block_iq2_xxsx4 & out, int chunk) {
+     GGML_ASSERT(chunk == 4 || chunk == 8);
+     for (int r = 0; r < 4; ++r) {
+@@ -237,7 +182,13 @@ void iq2_repack_upload(ggml_tensor * t, const void * data) {
+     auto & s = state();
+     std::lock_guard<std::mutex> lock(s.mutex);
+     s.failures += failed;
+-    GGML_ASSERT(!failed);
++    if (failed) {
++        std::memcpy(t->data, data, ggml_nbytes(t));
++        t->extra = nullptr;
++        ++s.fallback;
++        GGML_LOG_INFO("cpu_weight_repack: inactive (pack self-check failed)\n");
++        return;
++    }
+     ++s.tensors;
+     s.bytes += ggml_nbytes(t);
+     if (!s.active) {
+diff --git a/ggml/src/ggml-cpu/repack-iq2-xxs.h b/ggml/src/ggml-cpu/repack-iq2-xxs.h
+index 1858c4720..b05927241 100644
+--- a/ggml/src/ggml-cpu/repack-iq2-xxs.h
++++ b/ggml/src/ggml-cpu/repack-iq2-xxs.h
+@@ -9,11 +9,14 @@ struct block_iq2_xxsx4 {
+ static_assert(sizeof(block_iq2_xxsx4) == 4 * sizeof(block_iq2_xxs), "invalid IQ2_XXS layout");
+
+ bool iq2_repack_enabled();
++struct iq2_placement {
++    size_t cap_bytes;
++    bool (*owns_extent)(const ggml_tensor *) noexcept;
++};
++inline const iq2_placement * iq2_reserved_placement = nullptr;
+ bool iq2_repack_present();
+ const ggml::cpu::tensor_traits * iq2_repack_traits(const ggml_tensor * tensor);
+-void iq2_repack_init(ggml_backend_buffer_t buffer, ggml_tensor * tensor);
+ void iq2_repack_upload(ggml_tensor * tensor, const void * data);
+-void iq2_repack_track_buffer(ggml_backend_buffer_t buffer);
+ void iq2_repack_observe();
+ void iq2_repack_pack(const block_iq2_xxs * rows[4], block_iq2_xxsx4 & out, int interleave);
+ void iq2_repack_unpack(const block_iq2_xxsx4 & in, int row, block_iq2_xxs & out, int interleave);
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6b24d9ef2..5d6036813 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5153,10 +5153,6 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+ static enum ggml_status ggml_backend_cpu_repack_buffer_init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
+     tensor->extra = (void *) const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(tensor));
+
+-    if (tensor->type == GGML_TYPE_IQ2_XXS && tensor->extra) {
+-        iq2_repack_init(buffer, tensor);
+-    }
+-
+     GGML_UNUSED(buffer);
+     return GGML_STATUS_SUCCESS;
+ }
+@@ -5191,10 +5187,6 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
+         return nullptr;
+     }
+
+-    if (iq2_repack_present()) {
+-        iq2_repack_track_buffer(buffer);
+-    }
+-
+     buffer->buft              = buft;
+     buffer->iface.init_tensor = ggml_backend_cpu_repack_buffer_init_tensor;
+     buffer->iface.set_tensor  = ggml_backend_cpu_repack_buffer_set_tensor;
+@@ -5220,7 +5212,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+             if (!weights->buffer || weights->buffer->buft != ggml_backend_cpu_repack_buffer_type()) { return false; }
+             // The loader attaches one zero-size probe buffer to all sources.
+             const bool probe = activation->buffer == weights->buffer && ggml_backend_buffer_get_size(weights->buffer) == 0;
+-            return activation->type == GGML_TYPE_F32 && activation->nb[0] == sizeof(float) &&
++            return (probe || weights->extra) && activation->type == GGML_TYPE_F32 && activation->nb[0] == sizeof(float) &&
+                 (!activation->buffer || probe || ggml_backend_buft_is_host(activation->buffer->buft));
+         }
+         if (    op->op == GGML_OP_MUL_MAT &&

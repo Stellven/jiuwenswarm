@@ -2,6 +2,8 @@ cc: '2'
 id: engine.kv_reuse_lab
 version: 2.0.1
 materials:
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   skill:

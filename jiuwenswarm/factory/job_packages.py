@@ -47,6 +47,11 @@ INTEGRATION = {
     **{'build_' + name: 'builder.' + name for name in ('submit','status','cancel','result')},
     **{'lab_' + name: 'lab.' + name for name in ('submit','status','cancel','result','ab_submit','ab_status','ab_result')},
 }
+CAPSULE_CHECK_ROWS = {
+    'inspector.verify_effective_config': ('effective_config', 'The configuration probe succeeded and retained engine lines.'),
+    'prefill_workbench.verify_profile': ('prefill_chunk_request', 'The static profile requests the specified chunk.'),
+    'throughput_workbench.verify_profile': ('single_throughput_setting', 'The candidate matches the bounded single-setting change.'),
+}
 ROUTES = {
     'engine.strata_throughput_workbench': {
         'inspect_evidence': 'lab_evidence.inspect',
@@ -236,6 +241,16 @@ def main(package_id, *, verification_material='job_verification'):
                 raise ValueError('Invalid API result envelope')
             if result.get('outcome') == 'ok' and route in {'evidence.read','evidence.publish'}:
                 result['outputs'] = {'record': result['outputs']}
+            if result.get('outcome') == 'ok' and route in CAPSULE_CHECK_ROWS:
+                name, detail = CAPSULE_CHECK_ROWS[route]
+                outputs = result['outputs']
+                # The backend already compared the requested and effective values. A probe
+                # without any engine lines cannot carry a capsule check, even if it exited.
+                passed = route != 'inspector.verify_effective_config' or bool(outputs['engine_lines'])
+                outputs.update(done=passed, checks=[dict(
+                    name=name, stage='native CC execution', status='pass' if passed else 'fail',
+                    detail=detail if passed else 'The configuration probe returned no engine lines.',
+                )])
     except subprocess.TimeoutExpired:
         result = {'outcome':'error','error':{'code':'TIMEOUT','message':'Job capability API deadline exceeded'}}
     except (ValueError, KeyError, TypeError):

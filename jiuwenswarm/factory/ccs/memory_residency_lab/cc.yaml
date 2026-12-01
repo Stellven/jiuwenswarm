@@ -2,6 +2,8 @@ cc: '2'
 id: engine.memory_residency_lab
 version: 1.0.3
 materials:
+  checker:
+    path: CHECKER.md
   guide:
     path: SKILL.md
   method:

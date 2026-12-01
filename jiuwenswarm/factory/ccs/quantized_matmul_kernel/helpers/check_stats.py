@@ -30,6 +30,10 @@ def problems(row, expect, admitted):
         holds = row[left] <= other if operator == "<=" else row[left] == other
         if not holds:
             issues.append(f"rule failed: {left} {operator} {right} ({row[left]} vs {other})")
+    if sum(row[k] for k in ("vector_path", "tile_path", "fallback_path")) != row["calls"]:
+        issues.append("path totals differ from calls")
+    if expect == "unchanged" and (row["calls"] <= 0 or row["switch_changed"] != 0):
+        issues.append("no-change control requires submissions and zero changed decisions")
     if expect == "engaged":
         issues += [f"{field} is zero, so the component did not engage" for field in ENGAGE if row[field] <= 0]
     if expect == "idle":
@@ -44,7 +48,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--name", default="quantized_matmul_kernel")
-    parser.add_argument("--expect", choices=("any", "engaged", "idle"), default="any")
+    parser.add_argument("--expect", choices=("any", "engaged", "idle", "unchanged"), default="any")
     parser.add_argument("--admitted-bytes", type=int, default=None,
                         help="Budget the component was admitted; bounds the budget field")
     args = parser.parse_args()

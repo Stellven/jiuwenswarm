@@ -2,6 +2,8 @@ cc: '2'
 id: engine.build_expert_weight_cache
 version: 1.5.2
 materials:
+  checker:
+    path: CHECKER.md
   direct_seed:
     path: DIRECT-SEED.md
   prefill_hits:

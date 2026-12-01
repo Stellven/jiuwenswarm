@@ -40,16 +40,17 @@ def admit_n_ctx(layers, requested_n_ctx, admitted_bytes, n_seq_max=1, kv_unified
     """
     per_cell = bytes_per_cell(layers, type_k, type_v)
 
-    def total(n_ctx):
-        if kv_unified:
-            return per_cell * pad(n_ctx)
-        return per_cell * pad(n_ctx // n_seq_max) * n_seq_max
-
-    n = pad(requested_n_ctx) if kv_unified else pad(requested_n_ctx // n_seq_max) * n_seq_max
-    step = PAD if kv_unified else PAD * n_seq_max
-    while n > 0 and total(n) > admitted_bytes:
-        n -= step
-    return max(n, 0), total(n) if n else 0
+    if requested_n_ctx < 0 or admitted_bytes < 0 or n_seq_max < 1:
+        raise ValueError("invalid context, grant or stream count")
+    normalized = pad(requested_n_ctx)
+    step = PAD
+    if not kv_unified:
+        normalized = pad(normalized // n_seq_max) * n_seq_max
+        step *= n_seq_max
+    if not per_cell:
+        return 0, 0
+    cells = min(normalized, admitted_bytes // per_cell) // step * step
+    return cells, cells * per_cell
 
 
 def main():

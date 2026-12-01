@@ -4,12 +4,11 @@ Build admission and reuse-aware eviction for the server's prefix state cache in 
 `9048bad8d6e3a0f9f1726e238e451181c7e02613`. Stock keeps up to `--cache-ram` MiB (default 8192) of saved sequence state so
 a repeated prefix resumes instead of re-prefilling. On a DGX Spark that cap is host memory drawn from the same pool as the
 streamed weights, and eviction drops the oldest insertion, even when it is the entry every request hits. For a model larger
-than memory, re-prefilling a long prompt means streaming every expert again, so a kept prefix is worth far more than on
+than memory, re-prefilling a long prompt means potentially repeating routed-expert reads, so a kept prefix is worth far more than on
 a resident model. The component clamps the cap to admitted bytes, evicts the least recently reused entry, guards reuse by
-a state identity, and counts saves, hits and reused tokens. It does not change what a state contains or how it is
-restored.
+a state identity, and counts saves, hits and reused tokens. Preserve the serialization format and gate the change to snapshot retention.
 
-## Zero footprint when off
+## Gate-unset behavior
 
 When `LLAMA_PREFIX_STATE_CACHE` is unset, use the stock path after one cached `getenv` check. Do zero component work beyond that
 check: no allocation, no lock, no counter read or write, no extra log call. Emit zero lines with the `prefix_state_cache:`
@@ -42,7 +41,7 @@ contract settings.
 | Field | chosen_by_cc | Reason |
 | --- | --- | --- |
 | Requested cap | The `--cache-ram` value; when it is unset, `LLAMA_PREFIX_STATE_CACHE_MIB`, default 2048 | Bounds an opt-in experiment below the stock 8 GiB. |
-| Effective cap | Minimum of the requested cap and ledger-admitted host bytes; without a ledger, `ggml_backend_dev_memory` free bytes minus a 4 GiB headroom. `--cache-ram -1` (no limit) is replaced by the admitted cap | The cap comes from admission, not from the request. Zero admitted bytes means `inactive (no capacity)` and the stock cache. |
+| Effective cap | Minimum of the requested cap and ledger-admitted host bytes; bound capacity using MemAvailable and remaining cgroup bytes, with headroom as described in METHOD. `--cache-ram -1` (no limit) is replaced by the admitted cap | The cap comes from admission, not from the request. Zero admitted bytes disables optional retention. Stock may still use its configured cache; the grant bounds component-owned snapshots. |
 | Replacement | Least recently reused entry first (insertion counts as a use); the entry being saved is never its own victim | A hit entry survives; replay is deterministic. |
 | Keep floor | Stock rule kept: do not reuse an entry when `f_keep < 0.25` | Avoids trashing a long entry for a short match. |
 | Identity | A hash of model path, adapter list with scales, KV cache types and context size, stored with each entry; reuse requires equality | A state saved under different settings must never resume. |
@@ -62,9 +61,21 @@ contract settings.
 1. Confirm the checkout pin and inspect its current diff. Use [SOURCE-MAP.md](SOURCE-MAP.md) to trace the cache construction, `alloc`, `load` and the slot-side `prompt_save` and `prompt_load`. If admission or reuse-aware eviction already exists in the owned tree, revise it in place.
 2. Put the admission arithmetic, the identity hash and the counters in `tools/server/server-prefix-ledger.{h,cpp}`. State is one per cache. Keep `server_prompt_cache` additive: new fields next to `limit_size`.
 3. At construction compute the effective cap from the ledger with the documented fallback and set `limit_size` to it. Replace `-1` (no limit) with the admitted cap. With the gate unset construct the stock cache exactly.
-4. In `alloc`, behind the cached gate, replace `states.pop_front()` with removal of the least recently reused entry, and store the identity with each state. In `load`, skip entries whose identity differs and count hit, miss and reused tokens.
-5. Update the last-use stamp on every hit and on insertion. Keep the stock contained-prompt and obsolete-entry handling unchanged.
+4. In `alloc`, behind the cached gate, replace `states.pop_front()` with removal of the least recently reused entry, and store the identity with each state. In `load`, skip entries whose identity differs and defer hit and token accounting until final slot reconciliation.
+5. Update the last-use stamp on every hit and on insertion. Scope containment and obsolete-entry removal to the same identity.
 6. Emit the first-use decision and the stats line only when the gate is set. Count `peak_bytes` as the largest total of cached state bytes the cache held.
+
+## Integration rules
+
+- Stock restore clears byte vectors, moves the prompt and erases its entry. For reuse-aware eviction retain complete target/draft snapshots behind the gate; clone slot metadata, refresh recency and apply identity to lookup, containment and obsolete removal. Include adapters/scales, model and effective cache settings. Cover alloc and update byte/token evictions, pinned live slots and an oversize save.
+
+- Publish a save only after complete serialization. On allocation, clone, save or partial restore failure, discard incomplete state, clear the affected slot, and purge retained entries before stock lookup can bypass identity filtering. Keep the stock shrink-limit reaction. Inject failure after saving two distinct identities, then issue the other identity again.
+
+- Bound retained state, including draft, checkpoints and transient copies, before allocation. Never encode a refused grant as zero limit, which means unlimited to stock. Preserve explicit zero and decision-model defaults, make -1 finite, distinguish an absent setting via cache_ram_explicit. Enclose ledger construction and all new failure-prone work in the recovery boundary.
+
+- Count saves at publication, hits and reused tokens at final n_past after checkpoint fallback and the final-token logits adjustment. Exercise competition with a live slot, cancellation and draft restore. Compare actual resumed logits with fresh prefill. The retained-entry replay accepts observed resumed lengths; it does not execute serialization or stock FIFO's consuming restore.
+
+Put optional, fallible work behind a no-throw boundary at its engine entry, including construction, helper calls, container growth and cleanup. Check null and status returns. Roll back partial state and charges, report the reason once and resume the stock path. Keep stock input errors observable. Inject failures at the component operation and verify continued stock output and usable state.
 
 ## Runtime pitfalls
 
@@ -77,78 +88,6 @@ contract settings.
 
 [Samples](samples/) illustrate the gate, the INFO lines and the component's core arithmetic.
 [Helpers](helpers/README.md) cover log checks, output comparison and a replay of the core logic.
-
-## Node contract
-
-Use this snippet in a task's node contract. The verifier checks the `diff` output up to the named stage and an
-independent reviewer judges it against the criteria, reading this capsule's method, validation and guide.
-
-```json
-{
- "node_id": "integrate_prefix_state_cache",
- "kind": "integrate",
- "objective": "Add the prefix state cache to the owned checkout by following its builder capsule, off by default.",
- "requirement_ids": [
-  "gate_unset_parity",
-  "gate_set_activation"
- ],
- "predecessors": [
-  "inspect_engine"
- ],
- "inputs": [
-  {
-   "name": "engine_map",
-   "from": "inspect_engine.engine_map"
-  }
- ],
- "outputs": [
-  {
-   "name": "change",
-   "kind": "diff",
-   "criteria": [
-    "With its switch unset, the engine behaves exactly like stock: the cache is constructed with the stock limit, evicts the oldest entry, computes no identity or counter and prints no prefix_state_cache line, with identical output.",
-    "With its switch set, it prints prefix_state_cache active and a stats line with positive hits and tokens_reused on a repeated-prefix workload, and peak_bytes never exceeds the admitted cap.",
-    "The cap comes from ledger admission with a fallback, `--cache-ram -1` is not left unbounded, an entry reused recently is not evicted before an entry never reused, and a state saved under another identity is never resumed.",
-    "Only the allowed files change, state serialization is untouched, and the diff applies to the pinned checkout."
-   ]
-  }
- ],
- "evidence_obligations": [
-  "captured_input_and_output",
-  "mandatory_checks",
-  "semantic_assessment"
- ],
- "node_limits": {
-  "turns": 40,
-  "build_attempts": 0
- },
- "authority_ceiling": {
-  "effects": [
-   "workspace.read",
-   "workspace.write",
-   "process.exec"
-  ],
-  "workspace": "write"
- },
- "work": {
-  "helpful_ccs": [
-   "memory.build_prefix_state_cache",
-   "factory.integration_skill",
-   "factory.source_workbench"
-  ],
-  "capability": "memory.build_prefix_state_cache.verify"
- },
- "verifiers": [
-  {
-   "output": "change",
-   "verifier": "memory.build_prefix_state_cache.verify",
-   "stage": "native CC execution",
-   "review": true
-  }
- ],
- "hands_to": "combine"
-}
-```
 
 ## Done
 

@@ -20,7 +20,7 @@ Capture the log at `-lv 4` through orderly exit. `check_markers.py` lists the ac
 the effective load modes. `--require-active` requires one active line and no inactive line, `--require-mmap` adds
 the sole-mode check. `check_stats.py` requires one stats line carrying every field in
 `kv_bytes, n_ctx_requested, n_ctx_admitted, pos_peak, seq_releases, slot_failures`, applies the arithmetic rules in its `RULES` list and, with `--expect engaged`,
-requires `kv_bytes, pos_peak` to be positive. Use `--expect idle` for a run that should not engage.
+requires `kv_bytes, pos_peak` to be positive. Use `--expect idle` for a stock fallback. Require one inactive decision and the restored request. Stock allocation bytes may be positive.
 
 ## Prove the gate-unset arm
 
@@ -42,5 +42,5 @@ Computes bytes per cell as the sum over layers of the K and V row sizes (`ggml_r
 context, and the largest context padded to 256 that fits the admitted bytes (per sequence, rounded as stock does, when the
 cache is not unified and `--no-unified` and `--n-seq-max` are given). It prints `n_ctx_requested`, `n_ctx_admitted` and `kv_bytes`, and exits
 1 when nothing fits. Use per-layer widths from the model (`n_embd_k_gqa`, `n_embd_v_gqa`); a layer with no V cache passes 0. The result is
-an estimate for a plain cache: compare it with the `KV buffer size` lines of a real load and record the difference for windowed
+an estimate for a plain cache: compare it with the live memory object’s allocation breakdown and record the difference for windowed
 and compressed models.

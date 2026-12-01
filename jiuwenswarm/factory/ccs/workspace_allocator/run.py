@@ -1,4 +1,5 @@
 """Static verification of a workspace allocator builder diff."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from helpers.workspace_budget import check_budget, parse_compute_buffers
+from helpers.capsule_checks import check_safety
 from helpers.verify_churn import signature_changes
 from helpers.verify_gate import gate_silence, read_source
 
@@ -240,6 +243,29 @@ def syntax_check(scratch, checkout, paths, record):
         record("new_files_syntax", "pass", detail, "compile")
 
 
+def check_unset_capture(capture, patch):
+    """Verify the supplied bytes; the capsule checker checks their run receipts and source trace."""
+    if capture["diff_sha256"] != hashlib.sha256(patch).hexdigest():
+        raise ValueError("gate-unset evidence names a different candidate diff")
+    stock, unset, log = (Path(capture[key]) for key in ("stock_output", "unset_output", "unset_log"))
+    if not all(path.is_file() and path.stat().st_size for path in (stock, unset, log)):
+        raise ValueError("gate-unset evidence requires three nonempty regular files")
+    if stock.samefile(unset) or stock.samefile(log) or unset.samefile(log):
+        raise ValueError("gate-unset evidence requires distinct runs, nonempty output and a nonempty log")
+    with stock.open("rb") as baseline, unset.open("rb") as candidate:
+        while chunk := baseline.read(1024 * 1024):
+            if chunk != candidate.read(len(chunk)):
+                raise ValueError(f"{unset}: gate-unset output differs from stock")
+        if candidate.read(1):
+            raise ValueError(f"{unset}: gate-unset output is longer than stock")
+    prefix = re.compile(rb"(?<![\w.])" + re.escape(MARKER_PREFIX.encode()))
+    with log.open("rb") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if prefix.search(line):
+                raise ValueError(f"{log}:{line_number}: component marker in gate-unset log")
+    return "Stock and unset output bytes match; gate-unset log is silent."
+
+
 def verify(inputs):
     checks = []
 
@@ -312,22 +338,40 @@ def verify(inputs):
                 record("gate_unset_silence", *gate_silence(
                     patch, lambda path: read_source(scratch, path), env_gate, MARKER_PREFIX
                 ))
+                check_safety(scratch, patch, record)
                 syntax_check(scratch, checkout, new_paths, record)
         except (OSError, ValueError) as exc:
             record("new_files_syntax", "fail", str(exc))
     else:
         record("new_files_syntax", "skipped", "Requires an applicable patch within the allowlist")
-    done = all(check["status"] != "fail" and "missing_tool" not in check for check in checks)
+    unresolved = any(row["status"] == "inconclusive" for row in checks)
+    if "unset_capture" in inputs:
+        try:
+            detail = check_unset_capture(inputs["unset_capture"], patch)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            record("gate_unset_parity", "fail", str(exc))
+        else:
+            record("gate_unset_parity", "pass", detail)
+            unresolved = False
+    done = not unresolved and all(row["status"] != "fail" and "missing_tool" not in row for row in checks)
     return {"done": done, "checks": checks}
 
 
 def main():
     packet = json.load(sys.stdin)
-    if packet.get("capability") != "verify":
-        print(json.dumps({"outcome": "error", "error": {
-            "code": "INVALID_INPUT", "message": "Expected the verify capability"}}))
+    try:
+        capability = packet["capability"]
+        inputs = packet["inputs"]
+        if capability == "verify":
+            outputs = verify(inputs)
+        elif capability == "compare_budget":
+            outputs = check_budget(parse_compute_buffers(inputs["log"]), inputs["budget_bytes"])
+        else:
+            raise ValueError(f"Unknown capability {capability!r}")
+    except (KeyError, TypeError, ValueError) as exc:
+        print(json.dumps({"outcome": "error", "error": {"code": "INVALID_INPUT", "message": str(exc)}}))
         return
-    print(json.dumps({"outcome": "ok", "outputs": verify(packet["inputs"])}))
+    print(json.dumps({"outcome": "ok", "outputs": outputs}))
 
 
 if __name__ == "__main__":

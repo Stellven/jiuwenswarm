@@ -2,6 +2,8 @@ cc: '2'
 id: factory.capped_runner
 version: 1.7.0
 materials:
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   verification:

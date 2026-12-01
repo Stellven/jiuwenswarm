@@ -1,31 +1,111 @@
 {
   "capabilities": {
-    "build_cancel": "tool",
-    "build_result": "tool",
-    "build_status": "tool",
-    "build_submit": "tool",
-    "evidence_publish": "tool",
-    "evidence_query": "tool",
-    "evidence_read": "tool",
-    "inspect": "tool",
-    "inspect_strata": "tool",
-    "lab_ab_result": "tool",
-    "lab_ab_status": "tool",
-    "lab_ab_submit": "tool",
-    "lab_cancel": "tool",
-    "lab_result": "tool",
-    "lab_status": "tool",
-    "lab_submit": "tool",
-    "preflight": "tool",
-    "verify": "tool",
-    "verify_effective_config": "tool"
+    "build_cancel": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "evidence_publish": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "evidence_query": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "evidence_read": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect_strata": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_ab_result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_ab_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_ab_submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_cancel": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "preflight": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_effective_config": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "integrate": "skill",
-    "integration_job": "skill",
-    "job_verification": "reference",
-    "preflight": "skill",
-    "repair": "skill"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "integrate": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "integration_job": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "job_verification": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "preflight": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "repair": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

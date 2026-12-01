@@ -2,6 +2,10 @@ cc: '2'
 id: factory.evidence
 version: 1.2.0
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   skill:
     path: SKILL.md
   verification:
@@ -10,12 +14,39 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Check a read, query or graph revision against the authorized task store.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - read
+          - query
+          - plan_get
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   plan_get:
     does: Read a replayable work graph, ready frontier, blocked reasons and revision
       history. Proposed work is a suggestion.

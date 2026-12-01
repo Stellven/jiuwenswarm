@@ -25,7 +25,7 @@ GOOD_GATE = 'gate != nullptr && std::strcmp(gate, "1") == 0'
 
 class VerifyTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=HERE)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.checkout = Path(tmp.name)
         for name, text in ((PROTECTED, "int stock_protected;\n"), (EXISTING, "int stock_existing;\n")):
@@ -136,7 +136,7 @@ class VerifyTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 out = verify(self.inputs(f"gate-silence-{kind}.diff"))
                 checks = {item["name"]: item for item in out["checks"]}
-                self.assertEqual(out["done"], shutil.which("g++") is not None, checks)
+                self.assertEqual(out["done"], expected == "pass" and shutil.which("g++") is not None, checks)
                 self.assertEqual(checks["gate_unset_silence"]["status"], expected, checks)
                 if kind == "negative":
                     self.assertIn("No preceding local", checks["gate_unset_silence"]["detail"])

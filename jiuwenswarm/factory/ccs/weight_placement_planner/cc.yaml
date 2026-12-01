@@ -2,6 +2,8 @@ cc: '2'
 id: placement.build_weight_placement_planner
 version: 1.2.4
 materials:
+  checker:
+    path: CHECKER.md
   tier_placement:
     path: TIER-PLACEMENT.md
   profile_placement:

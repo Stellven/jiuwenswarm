@@ -7,9 +7,9 @@ from pathlib import Path
 class DepthController:
     """Choose the draft depth that maximizes expected accepted tokens per unit of verification cost.
 
-    Expected accepted tokens of a depth-d draft with per-position acceptance a is a + a^2 + ... + a^d. One verify
+    Expected committed tokens include one guaranteed target token plus a + a^2 + ... + a^d. One verify
     batch of d drafted tokens costs 1 + marginal_cost * d relative to a single decode step. The acceptance estimate is
-    an exponential average of the observed accepted / drafted fraction.
+    a heuristic exponential average of the observed accepted / drafted fraction.
     """
 
     def __init__(self, d_min=1, d_max=8, marginal_cost=0.25, alpha=0.3, initial_acceptance=0.6):
@@ -22,7 +22,7 @@ class DepthController:
 
     def expected(self, depth):
         a = self.acceptance
-        return sum(a ** i for i in range(1, depth + 1))
+        return 1 + sum(a ** i for i in range(1, depth + 1))
 
     def depth(self):
         best, best_value = self.d_min, -1.0

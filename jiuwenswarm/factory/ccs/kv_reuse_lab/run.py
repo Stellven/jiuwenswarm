@@ -21,11 +21,12 @@ def run(capability, inputs):
         import cpu_fixture
 
         result = cpu_fixture.verify(inputs['evidence'])
-        checks = [dict(name=f'{mode}_cache_log', stage='fixture', status='pass',
+        checks = [dict(name=f'{mode}_cache_log', stage='fixture',
+                       status='fail' if mode == 'configured' and row['cached_tokens'] == 0 else 'pass',
                        detail=f"Checked the recorded {mode} request logs against the shared prefix "
                               f"of {result['shared_prefix_tokens']} tokens; observed {row['cached_tokens']} reused tokens.")
                   for mode, row in result['configurations'].items()]
-        return {'done': True, 'checks': checks, 'result': result}
+        return {'done': all(row['status'] == 'pass' for row in checks), 'checks': checks, 'result': result}
     if capability in FACTORY_CHECKS:
         name, detail = FACTORY_CHECKS[capability]
         result = getattr(prefix_store, capability)(**inputs)

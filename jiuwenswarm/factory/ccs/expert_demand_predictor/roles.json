@@ -1,29 +1,103 @@
 {
   "capabilities": {
-    "verify": "tool"
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "check_markers": "reference",
-    "churn_verifier": "reference",
-    "expert_demand_prediction": "component",
-    "gate_verifier": "reference",
-    "guide": "skill",
-    "helpers": "reference",
-    "method": "method",
-    "native_bank_prefetch": "method",
-    "decode_bank_prefetch": "method",
-    "ontology": "reference",
-    "parity_template": "reference",
-    "replay_score": "reference",
-    "sample_env_gate": "reference",
-    "sample_frequency_rank": "reference",
-    "sample_info_markers": "reference",
-    "sample_outcome_counts": "reference",
-    "source_map": "reference",
-    "spark_profile": "method",
-    "synthetic_trace": "reference",
-    "task": "reference",
-    "validation": "reference"
+    "check_markers": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "churn_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "decode_bank_prefetch": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "expert_demand_prediction": {
+      "for": "both",
+      "kind": "component"
+    },
+    "gate_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "helpers": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "native_bank_prefetch": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "parity_template": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "replay_score": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sample_env_gate": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_frequency_rank": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_info_markers": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_outcome_counts": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "spark_profile": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "synthetic_trace": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "task": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

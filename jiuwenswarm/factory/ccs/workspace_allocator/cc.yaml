@@ -2,6 +2,10 @@ cc: '2'
 id: memory.build_workspace_allocator
 version: 1.0.2
 materials:
+  checker:
+    path: CHECKER.md
+  safety_checks:
+    path: helpers/capsule_checks.py
   guide:
     path: GUIDE.md
   method:
@@ -50,9 +54,22 @@ bindings:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  compare_budget:
+    does: Compare a single reservation log against a workspace budget at its displayed precision.
+    takes:
+      log: {kind: text, description: Stock compute-buffer lines for one reservation.}
+      budget_bytes: {kind: json, schema: {type: integer, minimum: 0}}
+    gives:
+      total_bytes: {kind: json}
+      upper_bytes: {kind: json}
+      lower_bytes: {kind: json}
+      budget_bytes: {kind: json}
+      within_budget: {kind: json}
+    needs: [python]
+    changes: [process.exec]
   verify:
     does: Check a candidate workspace allocator diff for applicability, source scope, gate and log signatures,
-      and C++ syntax of new files.
+      capsule safety rules and C++ syntax of new files.
     takes:
       checkout:
         kind: text
@@ -61,6 +78,18 @@ capabilities:
         kind: text
         optional: true
         description: Patch against the supplied checkout; omit to check working changes against HEAD.
+      unset_capture:
+        kind: json
+        optional: true
+        description: Gate-unset run evidence for an inconclusive local gate scan. The checker traces call paths and validates the matching run receipts.
+        schema:
+          type: object
+          required: [diff_sha256, stock_output, unset_output, unset_log]
+          properties:
+            diff_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+            stock_output: {type: string}
+            unset_output: {type: string}
+            unset_log: {type: string}
       env_gate:
         kind: text
         optional: true

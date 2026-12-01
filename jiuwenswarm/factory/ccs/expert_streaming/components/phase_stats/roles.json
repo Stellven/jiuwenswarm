@@ -1,8 +1,27 @@
 {
-  "capabilities": {},
-  "format": "factory-roles/1",
+  "capabilities": {
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "patch_16": "component"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "patch_16": {
+      "for": "both",
+      "kind": "component"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

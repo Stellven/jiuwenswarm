@@ -11,18 +11,13 @@ change:
     - ggml/src/ggml-cpu/repack-iq2-xxs.h
     - ggml/src/ggml-cpu/repack.cpp
     - ggml/src/ggml-cpu/repack.h
-  kind: observability
-supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
-  models: IQ2_XXS MoE checkpoints whose expert tensors run on the CPU lane.
-  dtype: any
 configuration:
   env:
     LLAMA_CPU_REPACK_IQ2_XXS: '1'
     LLAMA_CPU_REPACK_IQ2_XXS_MIB: '4096'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Set LLAMA_CPU_REPACK_IQ2_XXS_MIB to request a cap; the effective cap is clamped to ledger admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Set LLAMA_CPU_REPACK_IQ2_XXS_MIB to request a cap; the effective cap is clamped to ledger admission. Target DGX Spark, Grace aarch64 and GB10 sm_121. IQ2_XXS MoE checkpoints whose expert tensors run on the CPU lane.
 engagement_checks:
   - 'INFO on first eligible use: cpu_weight_repack: active formats=<n> interleave=<n> cap_mib=<n>'
   - 'INFO on bypass or failure: cpu_weight_repack: inactive (<reason>)'

@@ -2,6 +2,8 @@ cc: '2'
 id: engine.serving_scheduler_lab
 version: 1.0.2
 materials:
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   skill:

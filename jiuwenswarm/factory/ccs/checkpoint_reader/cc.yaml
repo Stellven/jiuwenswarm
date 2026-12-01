@@ -40,6 +40,10 @@ materials:
     path: helpers/verify_gate.py
   churn_verifier:
     path: helpers/verify_churn.py
+  checker:
+    path: CHECKER.md
+  candidate_checks:
+    path: helpers/verify_candidate.py
   roles:
     path: roles.json
     media_type: application/json
@@ -51,8 +55,8 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   verify:
-    does: Check a candidate checkpoint reader diff for applicability, source scope, gate and log signatures,
-      and C++ syntax of new files.
+    does: Check diff scope, applicability, gate and logging behavior, allocation recovery,
+      capsule-specific invariants and syntax of supported new units. Return staged findings.
     takes:
       checkout:
         kind: text

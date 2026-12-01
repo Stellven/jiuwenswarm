@@ -2,6 +2,8 @@ cc: '2'
 id: tool.expert_precision_pack
 version: 1.0.0
 materials:
+  checker:
+    path: CHECKER.md
   guide:
     path: GUIDE.md
   method:

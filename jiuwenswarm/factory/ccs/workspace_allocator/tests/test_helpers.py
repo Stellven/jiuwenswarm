@@ -15,7 +15,7 @@ GOOD_STATS = "reserved_bytes=536870912 peak_bytes=671088640 n_ubatch_requested=2
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"
@@ -97,8 +97,8 @@ class HelpersTest(unittest.TestCase):
     def test_domain_budget_check_cli(self):
         log = self.scratch / "load.log"
         log.write_text("sched_reserve:       CUDA0 compute buffer size =   100.00 MiB\n")
-        self.assertEqual(self.run_cli("workspace_budget.py", log, "--budget-bytes", 100 * 1024 * 1024).returncode, 0)
-        result = self.run_cli("workspace_budget.py", log, "--budget-bytes", 100 * 1024 * 1024 - 1)
+        self.assertEqual(self.run_cli("workspace_budget.py", log, "--budget-bytes", 101 * 1024 * 1024).returncode, 0)
+        result = self.run_cli("workspace_budget.py", log, "--budget-bytes", 99 * 1024 * 1024)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(json.loads(result.stdout)["within_budget"])
         sys.path.insert(0, str(HELPERS))

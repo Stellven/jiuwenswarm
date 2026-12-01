@@ -2,6 +2,8 @@ cc: '2'
 id: factory.components.inflight_join
 version: 1.0.1
 materials:
+  checker:
+    path: CHECKER.md
   component:
     path: component.yaml
   patch_11:
@@ -9,3 +11,17 @@ materials:
   roles:
     path: roles.json
     media_type: application/json
+bindings:
+  default:
+    kind: native
+    command: ['{python}', '-m', 'jiuwenswarm.factory.ccs.expert_streaming.component_checker']
+capabilities:
+  verify:
+    does: Check the sealed patch digests and, when supplied, matched stock and enabled run evidence.
+    takes:
+      evidence: {kind: json, optional: true}
+    gives:
+      done: {kind: json, schema: {type: boolean}}
+      checks: json
+    needs: [python]
+    changes: [process.exec]

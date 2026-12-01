@@ -39,9 +39,8 @@ def main():
             errors.append("expected an active mmap run without an inactive transition")
         if not all(counters[field] > 0 for field in ("reuses", "bytes_copied_saved")):
             errors.append("expected positive reuse and avoided upload bytes")
-    elif (not report["inactive"] or report["active"] or
-          counters["reuses"] or counters["bytes_copied_saved"]):
-        errors.append("expected inactive bypass with zero reuse and savings")
+    elif not report["inactive"] or report["active"] or any(counters[field] for field in FIELDS):
+        errors.append("stock_bypass: expected an inactive run with zero cache work")
     print(json.dumps({"counters": counters, "errors": errors}, indent=2))
     return int(bool(errors))
 

@@ -1,13 +1,59 @@
 {
-  "format": "factory-roles/1",
-  "capabilities": {"inventory": "tool", "verify_inventory": "tool", "profile": "tool", "verify_profile": "tool"},
+  "capabilities": {
+    "inventory": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "profile": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_inventory": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_profile": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "source_map": "reference",
-    "pinned_sources": "reference",
-    "helper": "reference",
-    "tests": "reference",
-    "checksums": "reference",
-    "analysis": "reference"
+    "analysis": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "checksums": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "pinned_sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "tests": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

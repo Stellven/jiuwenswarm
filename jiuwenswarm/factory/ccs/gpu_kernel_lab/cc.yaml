@@ -2,6 +2,8 @@ cc: '2'
 id: engine.gpu_kernel_lab
 version: 1.1.2
 materials:
+  checker:
+    path: CHECKER.md
   guide:
     path: SKILL.md
   method:
@@ -29,6 +31,16 @@ bindings:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check_reference:
+    does: Recompute the complete CPU FP64 result for the supplied inputs, preserving repeated route choices.
+    takes:
+      request: json
+      product: json
+    gives:
+      done: {kind: json, schema: {type: boolean}}
+      checks: json
+    needs: [python]
+    changes: [process.exec]
   evaluate:
     does: Compare route-preserving batched expert matrix-vector output to FP64 CPU
       oracle.

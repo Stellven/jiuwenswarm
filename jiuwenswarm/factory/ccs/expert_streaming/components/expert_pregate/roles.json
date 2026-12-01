@@ -1,10 +1,35 @@
 {
-  "capabilities": {},
-  "format": "factory-roles/1",
+  "capabilities": {
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "patch_06": "component",
-    "patch_07": "component",
-    "patch_08": "component"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "patch_06": {
+      "for": "both",
+      "kind": "component"
+    },
+    "patch_07": {
+      "for": "both",
+      "kind": "component"
+    },
+    "patch_08": {
+      "for": "both",
+      "kind": "component"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

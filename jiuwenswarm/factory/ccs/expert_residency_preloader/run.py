@@ -122,15 +122,21 @@ def _materialize_and_check_syntax(checkout: Path, patch: bytes, touched: set[str
         if not cxx:
             return "skipped", STATIC_STAGE, "No host C++ compiler found for -fsyntax-only check"
 
+        missing_includes = []
         for cpp_file in new_cpp_files:
-            # Standalone preload files that only depend on standard headers compile directly with -fsyntax-only
             text = cpp_file.read_text(encoding="utf-8", errors="replace")
-            if '#include "llama-' in text and not (scratch / "src" / "llama-context.h").is_file():
+            includes = re.findall(r'^\s*#\s*include\s*"([^"]+)"', text, re.MULTILINE)
+            missing = [name for name in includes
+                       if name.startswith("llama-") and not (cpp_file.parent / name).is_file()]
+            if missing:
+                missing_includes.append(f"{cpp_file.name}: {', '.join(missing)}")
                 continue
             cmd = [cxx, "-std=c++17", "-fsyntax-only", "-I", str(scratch / "src"), "-x", "c++", str(cpp_file)]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
                 return "fail", COMPILE_STAGE, f"{cpp_file.name}: {(proc.stderr or proc.stdout).strip()[:300]}"
+        if missing_includes:
+            return "skipped", STATIC_STAGE, "Standalone syntax check needs checkout headers for " + "; ".join(missing_includes)
         return "pass", COMPILE_STAGE, f"Verified C++17 syntax on {[p.name for p in new_cpp_files]}"
 
 

@@ -1,17 +1,67 @@
 {
   "capabilities": {
-    "benchmark": "tool",
-    "evaluate": "tool",
-    "trace_dispatch": "tool",
-    "verify_candidate": "tool"
+    "benchmark": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "check_reference": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "evaluate": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "trace_dispatch": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_candidate": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "examples": "reference",
-    "guide": "skill",
-    "method": "method",
-    "sources": "reference",
-    "verification": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "examples": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "muse_dispatch_fixture": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "muse_dispatch_input_pins": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

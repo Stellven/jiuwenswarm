@@ -2,18 +2,47 @@ cc: '2'
 id: factory.lab_manager
 version: 1.1.0
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   method:
     path: LAB-MANAGER.md
   roles:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Check the returned lab report against its retained evidence, including each cited file digest.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - report
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   source_bundle:
     does: Bundle a checkout in your workspace as the diff from a base commit the lab can fetch
       (any repository, branch or fork), with a lab build recipe and source dependencies. The

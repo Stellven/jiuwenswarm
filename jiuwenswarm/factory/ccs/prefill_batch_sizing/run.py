@@ -286,6 +286,9 @@ def verify(inputs):
     checks.append(check('batch_covers_ubatch', 'pass' if doc['batch'] >= doc['ubatch'] else 'fail',
                         f"-b {doc['batch']} -ub {doc['ubatch']}", NATIVE))
     log = parse_log(_text(inputs['server_log'], 'server_log'))
+    context = doc['reference']['n_ctx']
+    checks.append(check('context_applied', 'pass' if type(context) is int and context > 0 and log['n_ctx'] == context else 'fail',
+                        f"server n_ctx {log['n_ctx']} vs plan {context}", RUNTIME))
     applied = log['n_ubatch'] == doc['ubatch'] and log['n_batch'] == doc['batch']
     checks.append(check('batch_applied', 'pass' if applied else 'fail',
                         f"server n_batch {log['n_batch']} n_ubatch {log['n_ubatch']} vs plan {doc['batch']}/{doc['ubatch']}", RUNTIME))

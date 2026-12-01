@@ -1,46 +1,171 @@
 {
   "capabilities": {
-    "applicability": "tool",
-    "build_cancel": "tool",
-    "build_result": "tool",
-    "build_status": "tool",
-    "build_submit": "tool",
-    "engagement": "tool",
-    "evidence_publish": "tool",
-    "evidence_query": "tool",
-    "evidence_read": "tool",
-    "inspect": "tool",
-    "inspect_strata": "tool",
-    "lab_ab_result": "tool",
-    "lab_ab_status": "tool",
-    "lab_ab_submit": "tool",
-    "lab_cancel": "tool",
-    "lab_result": "tool",
-    "lab_status": "tool",
-    "lab_submit": "tool",
-    "preflight": "tool",
-    "verify": "tool",
-    "verify_effective_config": "tool"
+    "applicability": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_cancel": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "build_submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "engagement": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "evidence_publish": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "evidence_query": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "evidence_read": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect_strata": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_ab_result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_ab_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_ab_submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_cancel": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "lab_submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "preflight": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_effective_config": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "ab_method": "method",
-    "expert_fill": "component",
-    "expert_pregate": "component",
-    "expert_readiness": "component",
-    "guide": "skill",
-    "inflight_join": "component",
-    "integrate": "skill",
-    "integration_job": "skill",
-    "job_verification": "reference",
-    "method": "method",
-    "mmap_advice": "component",
-    "ontology": "reference",
-    "phase_stats": "component",
-    "preflight": "skill",
-    "repair": "skill",
-    "router_prefetch": "component",
-    "source_map": "reference",
-    "thread_names": "component"
+    "ab_method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "expert_fill": {
+      "for": "both",
+      "kind": "component"
+    },
+    "expert_pregate": {
+      "for": "both",
+      "kind": "component"
+    },
+    "expert_readiness": {
+      "for": "both",
+      "kind": "component"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "inflight_join": {
+      "for": "both",
+      "kind": "component"
+    },
+    "integrate": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "integration_job": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "job_verification": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "mmap_advice": {
+      "for": "both",
+      "kind": "component"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "phase_stats": {
+      "for": "both",
+      "kind": "component"
+    },
+    "preflight": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "repair": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "router_prefetch": {
+      "for": "both",
+      "kind": "component"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "thread_names": {
+      "for": "both",
+      "kind": "component"
+    }
   }
 }

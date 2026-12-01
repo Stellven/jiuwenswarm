@@ -1,7 +1,27 @@
 {
-  "capabilities": {},
-  "format": "factory-roles/1",
+  "capabilities": {
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
   "materials": {
-    "methodology": "method"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "methodology": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

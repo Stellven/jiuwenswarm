@@ -1,22 +1,107 @@
 {
-  "format": "factory-roles/1",
   "capabilities": {
-    "rank_trace": "tool", "analyze": "tool", "verify": "tool", "compare": "tool", "verify_transfer": "tool",
-    "time_copies": "tool", "verify_copy_timing": "tool",
-    "estimate_residency": "tool", "verify_residency": "tool"
+    "analyze": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "compare": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "estimate_residency": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "rank_trace": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "time_copies": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_copy_timing": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_residency": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_transfer": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "source_map": "reference",
-    "helper": "reference",
-    "transfer_helper": "reference",
-    "copy_timing_helper": "reference",
-    "residency_helper": "reference",
-    "tests": "reference",
-    "transfer_tests": "reference",
-    "copy_timing_tests": "reference",
-    "residency_tests": "reference",
-    "checksums": "reference",
-    "analysis": "reference"
+    "analysis": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "checksums": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "copy_timing_helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "copy_timing_tests": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "pack_reader_helper": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "residency_helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "residency_tests": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "tests": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "trace_rank_helper": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "transfer_helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "transfer_tests": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

@@ -6,12 +6,12 @@ commands and outputs with the task.
 | Order | Stage | Check |
 | --- | --- | --- |
 | 1 | fixture | Run the capsule's unittest suite. Exercise a good diff, a commented and a missing INFO marker, a stats line that omits a field, a protected-path edit, an inapplicable diff, a gate that enables by default and a gate without the literal `1`. Run `helpers/validate_ranges.py` on a synthetic GGUF: a clean directory, a truncated shard, an overlap and an alias. Replay the candidate's range index against it and compare every `range_of` and `expert_range` result with the helper's arithmetic. |
-| 2 | native CC execution | Call `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the build hook reads no tensor data, that hard problems throw only before the first consumer read, and that the stats line is printed once per load. |
+| 2 | native CC execution | The CC checker runs `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the build hook reads no tensor data, that hard problems throw only before the first consumer read, and that the stats line is printed once per load. |
 | 3 | compile | Review the verifier's best-effort `g++ -fsyntax-only` result for new sources and headers. Then compile every changed translation unit under the configured engine build and link a runnable binary. The loader is compiled into every tool; a single signature change shows up as a link error in `llama-quantize` and the server. |
 | 4 | runtime acceptance | Within one frozen configuration compare plain stock, patched gate unset and patched gate set via byte-identical greedy stdout, with `-lv 4`. Require one active line, one stats line, `tensors` equal to the model's tensor count and `bytes_indexed` equal to the sum of tensor sizes from `validate_ranges.py`. Run a deliberately truncated copy of a small model and confirm the load fails with a named tensor before decoding. Run once with `-lm mmap` and once with `-lm none` and confirm identical counts. |
-| 5 | hardware measurement | Not a speed component. If authorized, record model load wall time with the gate unset and set under the same frozen workload and report the difference, including zero. The index must add no page-cache reads: compare major faults during load. |
+| 5 | hardware measurement | Not a speed component. If authorized, record model load wall time with the gate unset and set under the same frozen workload and report the difference, including zero. The index must add no page-cache reads: trace reads and minor and major faults over the indexing interval. Confirm that no instruction touches tensor payloads; a zero major-fault count alone cannot show this. |
 
-Use the [CC v2 Host command](VALIDATION.md) for a receipt. The equivalent native stdin packet is
+The checker retains the host receipt or captures the native JSON reply from stdout. The host packet reserves output_dir for artifact ports. This tool declares JSON outputs; redirect stdout to verify.json for a standalone receipt. The equivalent native stdin packet is
 `{"capability":"verify","inputs":{"checkout":"/owned/llama.cpp","diff_path":"/owned/candidate.diff"}}`.
 Relative patch paths resolve from the native process working directory. Omitting
 `diff_path` checks staged, unstaged and nonignored untracked edits against HEAD.
@@ -52,20 +52,38 @@ difference, including a null or negative one:
 
 - Stock loader with the same `-lm` and `--check-tensors` setting. `--check-tensors` reads all tensor bytes; the index must not.
 - Load wall time and major page faults during load, gate unset against gate set, on the same model and load mode.
-- A truncated and an overlapping copy of a small GGUF: stock fails late or reads wrong bytes, the index fails early with the tensor name.
+- A truncated and an overlapping copy of a small GGUF: record the stock parser or loader rejection before the optional index exists. Exercise index-specific rejection on direct metadata fixtures.
 
 Match model, prompt, seed, request length, placement, load mode and every flag above between arms. Change only
 `LLAMA_CHECKPOINT_INDEX`. Require the engagement counters in the stats line to be positive on a workload that should engage the
 component before reading any timing.
 
-## Resource admission
+## Resource admission and recovery
 
-The index charges `sizeof(entry) * tensors` to the host ledger and is admitted when that is below 1 MiB; it never charges tensor bytes. If the reservation fails the component logs `inactive (index allocation failed)` and the stock loader continues. `check_stats.py` has no admitted-bytes bound because the index holds no budgeted bytes; reviewers confirm instead that nothing reads tensor data.
+On the 128 GB unified-memory Spark, bound host admission by the smaller of Linux
+`MemAvailable` and remaining cgroup bytes. Resolve the process's actual cgroup and every
+finite ancestor limit, subtract current usage at that level, and floor at zero. Treat
+`max` as unlimited only at that level. Preserve headroom (4 GiB on this pin) and account
+for outstanding weights, KV and compute reservations once. Missing or invalid required
+measurements disable the optional path with a reason. The backend free-memory query on
+this pin returns total RAM. A snapshot can bound a request; only a shared debit held for
+the allocation lifetime reserves capacity.
+
+Put optional, fallible work behind a no-throw boundary at its engine entry, including construction, helper calls, container growth and cleanup. Check null and status returns. Roll back partial state and charges, report the reason once and resume the stock path. Keep stock input errors observable. Inject failures at the component operation and verify continued stock output and usable state.
+
+## Implementation and evidence
+
+1. Build the directory after shard metadata is complete. Pin each shard's identity and alignment, borrow names only within loader lifetime, check offsets and extents without overflowing, and publish the immutable index atomically. Read metadata only. Compare every tensor and expert extent with an independent directory reader, including the last down-projection block and a delayed lookup across retirement.
+
+2. Distinguish the producer of each rejection. The stock GGUF parser enforces sequential padded offsets, known types and unique names. The loader rejects truncation before the index hook. Exercise aliases, unknown sizes, overlap and misalignment separately with in-memory metadata where appropriate. Stock failures need no component marker. Logical duplication in the loader differs from aliased GGUF offsets.
+
+3. Obtain a real shared metadata reservation before constructing the index or growing any container. Include owner, shard alignment storage, actual vector capacities and transient growth below 1 MiB. Return the debit on all exits. With no ledger on stock, report inactive and retain stock loading. Inject a refused grant and a targeted allocation failure with fitting disabled in every arm.
+
+4. For expert slices verify contiguous 3D layout, positive count, exact divisibility and agreement with nb[2]. Reject invalid IDs. done_getting_tensors precedes mapping and load_all_data. Its stats describe directory construction. Check successful model loading separately.
 
 ## Gates
 
-Plain-English pass and fail conditions for a node check and a release gate. Each is checkable from the diff, the
-logs or the counters.
+Keep evidence for these component obligations with the candidate. The CC checker signs off the part at the stage the node requests.
 
 **Pass** when all of these hold:
 

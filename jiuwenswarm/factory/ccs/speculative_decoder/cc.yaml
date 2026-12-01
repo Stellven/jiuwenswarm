@@ -2,6 +2,10 @@ cc: '2'
 id: decode.build_speculative_decoder
 version: 1.0.2
 materials:
+  checker:
+    path: CHECKER.md
+  safety_checks:
+    path: helpers/capsule_checks.py
   guide:
     path: GUIDE.md
   method:
@@ -50,9 +54,20 @@ bindings:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  replay:
+    does: Replay adaptive draft depths on a synthetic acceptance trace.
+    takes:
+      trace: {kind: json, schema: {type: array, items: {type: number, minimum: 0, maximum: 1}}}
+      d_max: {kind: json, schema: {type: integer, minimum: 1}}
+      marginal_cost: {kind: json, schema: {type: number, minimum: 0}}
+    gives:
+      depths: {kind: json}
+      stats: {kind: json}
+    needs: [python]
+    changes: [process.exec]
   verify:
     does: Check a candidate speculative decoder diff for applicability, source scope, gate and log signatures,
-      and C++ syntax of new files.
+      capsule safety rules and C++ syntax of new files.
     takes:
       checkout:
         kind: text
@@ -61,6 +76,18 @@ capabilities:
         kind: text
         optional: true
         description: Patch against the supplied checkout; omit to check working changes against HEAD.
+      unset_capture:
+        kind: json
+        optional: true
+        description: Gate-unset run evidence for an inconclusive local gate scan. The checker traces call paths and validates the matching run receipts.
+        schema:
+          type: object
+          required: [diff_sha256, stock_output, unset_output, unset_log]
+          properties:
+            diff_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+            stock_output: {type: string}
+            unset_output: {type: string}
+            unset_log: {type: string}
       env_gate:
         kind: text
         optional: true

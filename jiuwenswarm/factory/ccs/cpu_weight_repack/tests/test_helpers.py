@@ -15,7 +15,7 @@ GOOD_STATS = "tensors=24 bytes_in=402653184 bytes_out=402653184 fallback_tensors
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"
