@@ -235,7 +235,7 @@ def test_catalog_factory_capsules(tmp_path):
         'submit', 'status', 'cancel', 'result', 'ab_submit', 'ab_status', 'ab_result', 'intake', 'check',
     }
     assert set(by_id['factory.lab_manager']['capabilities']) == {
-        'source_bundle', 'draft_task', 'compose', 'send', 'status', 'cancel', 'ask', 'reply', 'report', 'check',
+        'source_bundle', 'release', 'draft_task', 'compose', 'send', 'status', 'cancel', 'ask', 'reply', 'report', 'check',
     }
     assert set(by_id['factory.node_check']['capabilities']) == {'start', 'status'}
     assert set(by_id['factory.evidence']['capabilities']) == {
