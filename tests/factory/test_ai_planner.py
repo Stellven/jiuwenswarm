@@ -519,6 +519,24 @@ def test_loosened_limits_are_refused():
         plan_compile.compile_plan(ir, sel, task_input)
 
 
+def test_every_compiled_capsule_verifier_requires_a_stage():
+    from jiuwenswarm.factory.node_check import STAGES
+
+    muse = req.load(MUSE_INPUT)
+    selection = plan_select.context(muse)
+    check_candidate = dict(id='check_candidate', kind='accept', objective='Check candidate fixture evidence.',
+                           depends_on=['build_candidate'], capsules=['engine.gpu_kernel_lab'])
+    ir = multi_ir(selection, ['weights.build_muse_nvfp4_reader', 'weights.build_weight_pack_compiler'],
+                  extra_steps=[check_candidate])
+    document, _, _ = plan_compile.compile_plan(ir, selection, muse)
+    for node in document['nodes']:
+        for entry in node['verifiers']:
+            if 'verifier' in entry:
+                assert entry.get('stage') in STAGES, (node['node_id'], entry)
+    entry, = nodes_of(document)['check_candidate']['verifiers']
+    assert (entry['verifier'], entry['stage']) == ('engine.gpu_kernel_lab.verify_candidate', 'native CC execution')
+
+
 def test_parse_reply():
     for text, msg in [
         ('I would plan five integrations.', 'no JSON object'),

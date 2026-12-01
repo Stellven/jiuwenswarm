@@ -676,7 +676,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         for idx, o in enumerate(outputs):
             ventry: dict = {'output': o['name']}
             if idx == 0 and verifier_cap and o['kind'] in {'diff', 'evidence'}:
-                ventry['verifier'] = verifier_cap
+                ventry.update(verifier=verifier_cap, stage='native CC execution')
             if o['kind'] in {'diff', 'evidence'}:
                 ventry['review'] = True
             verifiers.append(ventry)
