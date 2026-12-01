@@ -2174,7 +2174,10 @@ class NodeChecks:
                     pass  # Archived sign-offs may retain only the measurement receipt.
                 else:
                     if (admitted['release'], admitted['capability']) != (verifier['release'], verifier['capability']):
-                        raise ExecutionError(f'Admitted inputs differ from the measured tool for {call}')
+                        raise ExecutionError(
+                            f"Capsule {verifier['cc']} call {call}: admitted {admitted['capability']} "
+                            f"at {admitted['release']}, measured {verifier['capability']} at {verifier['release']}"
+                        )
                     measurement['inputs'] = sanitize(admitted['inputs'])
             measurements.append(measurement)
         return dict(release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
