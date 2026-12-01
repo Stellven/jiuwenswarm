@@ -33,12 +33,12 @@ ALLOWED = {
 }
 CPP = {".cc", ".cpp", ".cxx", ".h", ".hpp"}
 INCLUDE_DIRS = ("include", "src", "common", "ggml/include", "ggml/src", "vendor", ".")
-MISSING_INCLUDE = re.compile(r"fatal error: (.*?): No such file or directory")
 COMMENT_OR_LITERAL = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
 
 
 def command(cwd, *args, data=None):
-    return subprocess.run(args, cwd=cwd, input=data, capture_output=True, check=False)
+    return subprocess.run(args, cwd=cwd, input=data, capture_output=True, check=False,
+                          env={**os.environ, "LC_ALL": "C"})
 
 
 def diagnostic(process):
@@ -183,11 +183,31 @@ def info_markers(additions):
     return literals
 
 
+# Classify the driver diagnostic separately from preprocessor include failures.
+def missing_compiler_tool(stderr):
+    match = re.search(
+        r"^[^:\n]+: (?:fatal )?error: (?:cannot execute ['‘]([^'’\n]+)['’]: "
+        r"(?:exec\w*: )?No such file or directory|cannot find ['‘]([^'’\n]+)['’])$",
+        stderr, re.MULTILINE,
+    )
+    return Path(match[1] or match[2]).name if match else None
+
+
+def missing_include(stderr):
+    errors = [line for line in stderr.splitlines() if "error:" in line]
+    if len(errors) == 1:
+        return re.fullmatch(r".+:\d+:\d+: fatal error: (.+): No such file or directory", errors[0])
+    return None
+
+
 def syntax_checks(root, scratch, paths, report):
     units = [path for path, is_new in paths.items() if is_new and Path(path).suffix in CPP]
+    if not units:
+        report("new_cpp_syntax", "skipped", "No new C++ files.", "compile")
+        return
     compiler = shutil.which("g++")
-    if not units or compiler is None:
-        report("new_cpp_syntax", "skipped", "No new C++ files." if not units else "g++ unavailable.", "compile")
+    if compiler is None:
+        report("new_cpp_syntax", "skipped", "C++ syntax checking requires g++.", "compile", missing_tool="g++")
         return
     dirs = [str(base / directory) for base in (scratch, root) for directory in INCLUDE_DIRS]
     flags = [flag for directory in dirs for flag in ("-I", directory)]
@@ -198,7 +218,11 @@ def syntax_checks(root, scratch, paths, report):
         result = command(scratch, compiler, "-std=c++17", "-fsyntax-only", *flags,
                          "-x", "c++", "-" if source else str(scratch / name), data=source)
         detail = diagnostic(result)
-        missing = MISSING_INCLUDE.search(result.stderr.decode(errors="replace"))
+        stderr = result.stderr.decode(errors="replace")
+        if result.returncode and (tool := missing_compiler_tool(stderr)):
+            report(f"new_cpp_syntax:{name}", "skipped", detail, "compile", missing_tool=tool)
+            return
+        missing = missing_include(stderr)
         status = "pass" if result.returncode == 0 else "skipped" if missing else "fail"
         report(f"new_cpp_syntax:{name}", status, detail if status != "pass" else "", "compile")
 
@@ -206,11 +230,19 @@ def syntax_checks(root, scratch, paths, report):
 def verify(inputs):
     checks = []
 
-    def report(name, status, detail="", stage=STAGE):
-        checks.append(dict(name=name, status=status, stage=stage, detail=detail))
+    def report(name, status, detail="", stage=STAGE, *, missing_tool=None):
+        row = dict(name=name, status=status, stage=stage, detail=detail)
+        if missing_tool is not None:
+            row["missing_tool"] = missing_tool
+        checks.append(row)
 
     def output():
-        return {"checks": checks, "done": not any(check["status"] == "fail" for check in checks)}
+        done = all(check["status"] != "fail" and "missing_tool" not in check for check in checks)
+        return {"checks": checks, "done": done}
+
+    if shutil.which("git") is None:
+        report("git_checkout", "skipped", "Git is required to inspect the checkout.", missing_tool="git")
+        return output()
 
     try:
         root = Path(inputs["checkout"]).resolve(strict=True)

@@ -6,14 +6,30 @@
       "runner": "pytest",
       "target": "tests/factory/test_experiment_methods.py",
       "scope": "advisory scope selection and existing capability routing",
-      "auto_execute_on_import": false
+      "auto_execute_on_import": false,
+      "files_sha256": {
+        "tests/factory/test_experiment_methods.py": "17619dbab2c1afcf5db4f16edd31037483a181523fce93185a5cded3b4e4c00a",
+        "tests/__init__.py": "bcc7792f259b344cb18e9a069bdcc1fd103aaf7436a9f23c935d0707ab6002ca",
+        "tests/conftest.py": "e335de54163b1f87d2a2499395efd854b9e122e0013cbdcb3dfb73e039d786ca",
+        "tests/benchmark_case_assets.py": "d0221e7651571fb3a56e95e3182dded6031f1ab414c11006433508cb02c69ee1",
+        "tests/factory/conftest.py": "76e88379d1dc6cf665edcd708a6ab2601c5374a956eb99026865cd19de068a39",
+        "pytest.ini": "adbd1ec07fb648100ffacb8f24794b62cb8538beb1fe3ed6e3028fa13564b602"
+      }
     },
     {
       "id": "lab-analysis-job-workflow",
       "runner": "pytest",
       "target": "tests/factory/test_lab_analysis_job_package.py",
       "scope": "Native Host.call evidence inquiry, analysis, pure candidate transforms and saved next input; scoped refusal and effect boundary. Synthetic CPU-only fixtures, no engine execution.",
-      "auto_execute_on_import": false
+      "auto_execute_on_import": false,
+      "files_sha256": {
+        "tests/factory/test_lab_analysis_job_package.py": "82b55477047bd54ced467416536e1414a25aa0629fbfed3aaa1bfa45dd141d67",
+        "tests/__init__.py": "bcc7792f259b344cb18e9a069bdcc1fd103aaf7436a9f23c935d0707ab6002ca",
+        "tests/conftest.py": "e335de54163b1f87d2a2499395efd854b9e122e0013cbdcb3dfb73e039d786ca",
+        "tests/benchmark_case_assets.py": "d0221e7651571fb3a56e95e3182dded6031f1ab414c11006433508cb02c69ee1",
+        "tests/factory/conftest.py": "76e88379d1dc6cf665edcd708a6ab2601c5374a956eb99026865cd19de068a39",
+        "pytest.ini": "adbd1ec07fb648100ffacb8f24794b62cb8538beb1fe3ed6e3028fa13564b602"
+      }
     }
   ],
   "qualification_note": "Development checks establish their stated scopes only. Supported prefill policy assessment is separate; no blanket package, GPU, correctness or speed certification."

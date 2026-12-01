@@ -19,6 +19,7 @@
     "lab_status": "tool",
     "lab_submit": "tool",
     "preflight": "tool",
+    "verify": "tool",
     "verify_effective_config": "tool"
   },
   "format": "factory-roles/1",

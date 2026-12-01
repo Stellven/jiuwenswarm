@@ -24,7 +24,8 @@
     "select": "tool",
     "status": "tool",
     "stop": "tool",
-    "test_scope": "tool"
+    "test_scope": "tool",
+    "verify": "tool"
   },
   "format": "factory-roles/1",
   "materials": {

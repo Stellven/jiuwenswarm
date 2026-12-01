@@ -6,7 +6,15 @@
       "runner": "pytest",
       "target": "tests/factory/test_integration_job_packages.py",
       "scope": "Actual CC Host entrypoints, task/effect boundaries and retained evidence. Build/lab execution uses explicitly labeled fake seams; no runtime performance qualification.",
-      "auto_execute_on_import": false
+      "auto_execute_on_import": false,
+      "files_sha256": {
+        "tests/factory/test_integration_job_packages.py": "7b8aee09552c42114a58d7e36135205c309581b01606c0c28cb40af9a33c9786",
+        "tests/__init__.py": "bcc7792f259b344cb18e9a069bdcc1fd103aaf7436a9f23c935d0707ab6002ca",
+        "tests/conftest.py": "e335de54163b1f87d2a2499395efd854b9e122e0013cbdcb3dfb73e039d786ca",
+        "tests/benchmark_case_assets.py": "d0221e7651571fb3a56e95e3182dded6031f1ab414c11006433508cb02c69ee1",
+        "tests/factory/conftest.py": "76e88379d1dc6cf665edcd708a6ab2601c5374a956eb99026865cd19de068a39",
+        "pytest.ini": "adbd1ec07fb648100ffacb8f24794b62cb8538beb1fe3ed6e3028fa13564b602"
+      }
     }
   ],
   "qualification_note": "Development verification only; no arbitrary execution on import, package-wide certification or scientific acceptance."

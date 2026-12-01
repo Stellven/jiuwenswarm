@@ -1,6 +1,6 @@
 cc: '2'
 id: observability.build_runtime_event_recorder
-version: 1.1.5
+version: 1.1.7
 materials:
   projected_rows:
     path: PROJECTED-ROWS.md
@@ -50,7 +50,7 @@ bindings:
 capabilities:
   verify:
     does: Check a proposed recorder diff without changing the checkout or running
-      the engine. The done flag covers this static checklist.
+      the engine. A missing required tool blocks completion.
     takes:
       checkout:
         kind: text

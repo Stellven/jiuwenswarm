@@ -51,12 +51,16 @@ GATE_READER = re.compile(
 NEW_UNIT_SUFFIXES = {'.cpp', '.h'}
 
 
-def record(name, status, detail, stage=STAGE):
-    return {'name': name, 'status': status, 'detail': detail, 'stage': stage}
+def record(name, status, detail, stage=STAGE, *, missing_tool=None):
+    row = {'name': name, 'status': status, 'detail': detail, 'stage': stage}
+    if missing_tool is not None:
+        row['missing_tool'] = missing_tool
+    return row
 
 
 def result(checks):
-    return {'checks': checks, 'done': all(check['status'] != 'fail' for check in checks)}
+    done = all(check['status'] != 'fail' and 'missing_tool' not in check for check in checks)
+    return {'checks': checks, 'done': done}
 
 
 def git(checkout, *args, data=None, env=None):
@@ -171,12 +175,29 @@ def patch_overlay(checkout, diff, scratch, paths):
     return overlay
 
 
+# Classify the driver diagnostic separately from preprocessor include failures.
+def missing_compiler_tool(stderr):
+    match = re.search(
+        r"^[^:\n]+: (?:fatal )?error: (?:cannot execute ['‘]([^'’\n]+)['’]: "
+        r"(?:exec\w*: )?No such file or directory|cannot find ['‘]([^'’\n]+)['’])$",
+        stderr, re.MULTILINE,
+    )
+    return Path(match[1] or match[2]).name if match else None
+
+
+def missing_include(stderr):
+    errors = [line for line in stderr.splitlines() if "error:" in line]
+    if len(errors) == 1:
+        return re.fullmatch(r".+:\d+:\d+: fatal error: (.+): No such file or directory", errors[0])
+    return None
+
+
 def syntax_checks(checkout, postimage, paths):
     if not paths:
         return [record('syntax', 'skipped', 'No new C++ file to check', 'compile')]
     compiler = shutil.which('g++')
     if compiler is None:
-        return [record('syntax', 'skipped', 'g++ is unavailable', 'compile')]
+        return [record('syntax', 'skipped', 'C++ syntax checking requires g++.', 'compile', missing_tool='g++')]
     includes = (
         postimage / 'src', postimage / 'include', postimage / 'ggml/include',
         checkout / 'src', checkout / 'include', checkout / 'ggml/include',
@@ -192,7 +213,10 @@ def syntax_checks(checkout, postimage, paths):
             env=dict(GIT_ENV, LC_ALL='C'), check=False,
         )
         detail = process.stderr.strip()
-        missing = re.search(r'fatal error: ([^\n]+): No such file or directory', detail)
+        if process.returncode and (tool := missing_compiler_tool(detail)):
+            checks.append(record('syntax:' + path, 'skipped', detail, 'compile', missing_tool=tool))
+            return checks
+        missing = missing_include(detail)
         if missing and missing[1] in {'build-info.h', 'ggml-config.h', 'llama-config.h'}:
             status = 'skipped'
         else:
@@ -203,6 +227,9 @@ def syntax_checks(checkout, postimage, paths):
 
 def verify(inputs, scratch_dir=None):
     checks = []
+    if shutil.which('git') is None:
+        return result([record('git_checkout', 'skipped', 'Git is required to inspect the checkout.', missing_tool='git')])
+
     try:
         checkout = existing_root(inputs['checkout'])
         from_tree = 'diff_path' not in inputs

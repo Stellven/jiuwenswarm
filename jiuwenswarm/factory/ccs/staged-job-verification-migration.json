@@ -1,0 +1,91 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_streaming/cc.yaml",
+      "from_version": "2.1.2",
+      "from_release": "a459bd3e0a91aeaf606667998e4d2e3d50c2d7f8cb8b4e121c5144b122b8e870",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "2.2.1",
+      "to_release": "0f8bdf3e0f01c5818281eb9f34b705667c14071ff6468f76b5b8ad8d03472b6a",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        "2.2.0"
+      ],
+      "reason": "The job-package verifier checks the declared pytest targets against their sealed digests and reports one staged fixture row per unit, with missing_tool for an absent pytest."
+    },
+    {
+      "path": "integration_skill/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "48a241cf2d14d58e7780d4fe3e32a3546a30481282f20ec320247649d5539ebb",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.2.1",
+      "to_release": "9dc08d67ec00b122b6fbcd9adbef4db6b739f27a794cf8bd76b4ebc19412589c",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        "1.2.0"
+      ],
+      "reason": "The job-package verifier checks the declared pytest targets against their sealed digests and reports one staged fixture row per unit, with missing_tool for an absent pytest."
+    },
+    {
+      "path": "strata_prefill_workbench/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "99a6ac9c5c397bba0efe68f502061f18503b27904f51d2cecee56d7319985f9d",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.2.1",
+      "to_release": "59dd2a469e1bf91fc2bdd4c035cabec4f74c400055cf08413216a87a5646784f",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        "1.2.0"
+      ],
+      "reason": "The job-package verifier checks the declared pytest targets against their sealed digests and reports one staged fixture row per unit, with missing_tool for an absent pytest."
+    },
+    {
+      "path": "strata_throughput_workbench/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "924a88b0dba07dab9b5997ff935e9ce34367ded4470ca9b8302d55c870853fbf",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.2.1",
+      "to_release": "9588b22f52bd92794471d376f85abff77a1780755778cf5a5c4b1172e1e2e393",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        "1.2.0"
+      ],
+      "reason": "The job-package verifier checks the declared pytest targets against their sealed digests and reports one staged fixture row per unit, with missing_tool for an absent pytest."
+    },
+    {
+      "path": "inference_lab/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "1b879f89aadedbffcee5079d596d99a686d12593235d6479179d5685b87f6f2d",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.3.1",
+      "to_release": "c59b488887734f5529c7c1710b0d1e3eb5d1184b8e9bd58b500be4cbe181987d",
+      "changed_files": [
+        "VERIFICATION-UNITS.json",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        "1.3.0"
+      ],
+      "reason": "The job-package verifier checks the declared pytest targets against their sealed digests and reports one staged fixture row per unit, with missing_tool for an absent pytest."
+    }
+  ]
+}

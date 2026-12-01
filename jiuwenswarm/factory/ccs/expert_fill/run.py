@@ -70,6 +70,9 @@ def result(checks, require=None):
     failed = [c["name"] for c in checks if c["status"] == "fail"]
     if failed:
         why.append(f"failed: {failed}")
+    for row in checks:
+        if "missing_tool" in row:
+            why.append(f"{row['name']} requires {row['missing_tool']}: {row['detail']}")
     reached = stage_reached(checks)
     if require:
         need = LADDER.index(require)
@@ -109,11 +112,11 @@ def calibrate(pre_reader):
     return check("fixture_calibration", "pass", outcomes, FIXTURE)
 
 
-def build(src, build_dir, jobs, log):
-    """CPU Release build of the targets. Returns (ok, detail); ok None when cmake is missing."""
+def build(src, build_dir, jobs, log, cap, name):
+    """Build both CPU targets and report the compile result at its source."""
     cmake = shutil.which("cmake")
     if not cmake:
-        return None, "cmake not found"
+        return dict(check(name, "skipped", "cmake is not on PATH", COMPILE), missing_tool="cmake")
     gen = ["-G", "Ninja"] if shutil.which("ninja") else []
     configure = [cmake, "-S", str(src), "-B", str(build_dir), *gen, "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=OFF",
                  "-DGGML_NATIVE=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_CURL=OFF",
@@ -121,15 +124,20 @@ def build(src, build_dir, jobs, log):
     steps = [configure, [cmake, "--build", str(build_dir), "--target", *TARGETS, "-j", str(jobs)]]
     with open(log, "wb") as handle:
         for step in steps:
-            command, _ = co.capped(step, None)
-            proc = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, timeout=3600)
+            try:
+                command, _ = co.capped(step, cap)
+                proc = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, timeout=3600)
+            except FileNotFoundError as exc:
+                if exc.filename != "systemd-run":
+                    raise
+                return dict(check(name, "skipped", str(exc), COMPILE), missing_tool="systemd-run")
             if proc.returncode:
                 tail = Path(log).read_bytes()[-1500:].decode(errors="replace")
-                return False, f"{Path(step[0]).name} {step[1]} exited {proc.returncode}: {tail}"
+                return check(name, "fail", f"{Path(step[0]).name} {step[1]} exited {proc.returncode}: {tail}", COMPILE)
     missing = [t for t in TARGETS if not (build_dir / "bin" / t).is_file()]
     if missing:
-        return False, f"built, but {missing} not in {build_dir / 'bin'}"
-    return True, str(build_dir / "bin")
+        return check(name, "fail", f"built, but {missing} not in {build_dir / 'bin'}", COMPILE)
+    return check(name, "pass", str(build_dir / "bin"), COMPILE)
 
 
 def finite(value):
@@ -139,7 +147,7 @@ def finite(value):
         return False
 
 
-def runtime(inputs, checkout, head, work, src, require):
+def runtime(inputs, checkout, head, work, src, require, cap):
     """Stock build (or stock_bin), then the acceptance runs and the optional GPU stage. Returns checks."""
     missing = "fail" if require == RUNTIME else "skipped"
     if not inputs.get("tiny_dir"):
@@ -147,7 +155,6 @@ def runtime(inputs, checkout, head, work, src, require):
     pack = Path(inputs["tiny_dir"]) / inputs.get("pack", DEFAULT_PACK)
     if not pack.is_file():
         return [check("tiny_pack_present", "fail", f"{pack} missing", RUNTIME)]
-    cap = inputs.get("mem_cap", "16G")
     jobs = int(inputs.get("jobs", 8))
     cand = work / "cand-build" / "bin"
     checks = []
@@ -162,10 +169,9 @@ def runtime(inputs, checkout, head, work, src, require):
         stock_dir = root / f"stock-fill-{head[:12]}"
         if not all((stock_dir / "build" / "bin" / t).is_file() for t in TARGETS):
             stock_src = co.export_tree(checkout, stock_dir / "src", base=head)
-            ok, detail = build(stock_src, stock_dir / "build", jobs, stock_dir / "build.log")
-            if not ok:
-                return [check("stock_build", "fail" if ok is False or require == RUNTIME else "skipped", detail,
-                              COMPILE)]
+            row = build(stock_src, stock_dir / "build", jobs, stock_dir / "build.log", cap, "stock_build")
+            if row["status"] != "pass":
+                return [row]
         stock = stock_dir / "build" / "bin"
         checks.append(check("stock_build", "info", f"stock {head[:12]} at {stock}", COMPILE))
 
@@ -338,6 +344,9 @@ def required_stage(inputs):
 def do_verify(inputs):
     checks = []
     require = required_stage(inputs)
+    if shutil.which("git") is None:
+        row = check("git_checkout", "skipped", "Git is required to inspect the checkout.", STATIC)
+        return result([dict(row, missing_tool="git")], require)
     try:
         change = co.review_change(inputs["checkout"], inputs.get("diff_path"), inputs.get("base"),
                                   inputs.get("carried_diff"))
@@ -362,12 +371,20 @@ def do_verify(inputs):
     work = Path(tempfile.mkdtemp(prefix="expert-fill-verify-", dir=owned))
     try:
         src = co.export_tree(checkout, work / "cand-src", post={**change["carried_post"], **post}, base=head)
-        ok, detail = build(src, work / "cand-build", int(inputs.get("jobs", 8)), work / "cand-build.log")
-        status = {True: "pass", False: "fail", None: "fail" if require in (COMPILE, RUNTIME) else "skipped"}[ok]
-        checks.append(check("compile", status, detail, COMPILE))
-        if not ok:
+        cap = inputs.get("mem_cap", "16G")
+        row = build(src, work / "cand-build", int(inputs.get("jobs", 8)), work / "cand-build.log", cap, "compile")
+        checks.append(row)
+        if row["status"] != "pass":
             return result(checks + [check("runtime_acceptance", "skipped", "no candidate build", RUNTIME)], require)
-        rt = runtime(inputs, checkout, head, work, src, require)
+        try:
+            rt = runtime(inputs, checkout, head, work, src, require, cap)
+        except FileNotFoundError as exc:
+            if exc.filename != "systemd-run":
+                raise
+            row = check("runtime_acceptance", "skipped", str(exc), RUNTIME)
+            return result(checks + [dict(row, missing_tool="systemd-run")], require)
+        if any("missing_tool" in row for row in rt):
+            return result(checks + rt, require)
         ran = {c["name"] for c in rt if c["name"] in ACCEPTANCE and c["status"] in ("pass", "fail")}
         if ran != set(ACCEPTANCE):
             for c in rt:

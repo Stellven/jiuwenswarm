@@ -19,6 +19,7 @@
     "stop": "tool",
     "submit": "tool",
     "test_scope": "tool",
+    "verify": "tool",
     "verify_profile": "tool"
   },
   "format": "factory-roles/1",

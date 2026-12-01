@@ -1,6 +1,6 @@
 cc: '2'
 id: placement.build_weight_placement_planner
-version: 1.2.2
+version: 1.2.4
 materials:
   tier_placement:
     path: TIER-PLACEMENT.md
@@ -54,7 +54,7 @@ bindings:
 capabilities:
   verify:
     does: Statically check a proposed placement planner diff or the checkout's uncommitted
-      changes against HEAD. The done flag covers the required static checks.
+      changes against HEAD. A missing required tool blocks completion.
     takes:
       checkout:
         kind: text

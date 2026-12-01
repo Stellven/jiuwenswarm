@@ -183,11 +183,32 @@ def materialize(scratch, checkout, paths, patch, from_head):
     return new_paths
 
 
-def syntax_check(scratch, checkout, paths):
-    compiler = shutil.which("g++")
+# Classify the driver diagnostic separately from preprocessor include failures.
+def missing_compiler_tool(stderr):
+    match = re.search(
+        r"^[^:\n]+: (?:fatal )?error: (?:cannot execute ['‘]([^'’\n]+)['’]: "
+        r"(?:exec\w*: )?No such file or directory|cannot find ['‘]([^'’\n]+)['’])$",
+        stderr, re.MULTILINE,
+    )
+    return Path(match[1] or match[2]).name if match else None
+
+
+def missing_include(stderr):
+    errors = [line for line in stderr.splitlines() if "error:" in line]
+    if len(errors) == 1:
+        return re.fullmatch(r".+:\d+:\d+: fatal error: (.+): No such file or directory", errors[0])
+    return None
+
+
+def syntax_check(scratch, checkout, paths, record):
     units = [name for name in paths if Path(name).suffix in SYNTAX_SUFFIXES]
-    if not units or not compiler:
-        return "skipped", "No new C++ units or headers" if not units else "g++ unavailable"
+    if not units:
+        record("new_files_syntax", "skipped", "No new C++ units or headers")
+        return
+    compiler = shutil.which("g++")
+    if compiler is None:
+        record("new_files_syntax", "skipped", "C++ syntax checking requires g++.", missing_tool="g++")
+        return
 
     includes = [scratch / "src", *(scratch / name for name in INCLUDE_DIRS[1:]),
                 *(checkout / name for name in INCLUDE_DIRS)]
@@ -200,24 +221,39 @@ def syntax_check(scratch, checkout, paths):
         if name.endswith(".cpp"):
             cmd = [compiler, *options, str(scratch / name)]
             source = None
-        result = subprocess.run(cmd, cwd=scratch, input=source, text=True, capture_output=True)
+        result = subprocess.run(cmd, cwd=scratch, input=source, text=True, capture_output=True,
+                                env={**os.environ, "LC_ALL": "C"}, errors="replace")
         if result.returncode == 0:
             passed.append(name)
-        elif re.search(r"fatal error: .+: No such file or directory", result.stderr):
+        elif tool := missing_compiler_tool(result.stderr):
+            detail = {"passed": passed, "missing_headers": skips, "errors": failures, "tool_error": result.stderr.strip()}
+            record("new_files_syntax", "fail" if failures else "skipped", detail, missing_tool=tool)
+            return
+        elif missing_include(result.stderr):
             skips.append(f"{name}: {result.stderr.strip()}")
         else:
             failures.append(f"{name}: {result.stderr.strip()}")
     detail = {"passed": passed, "missing_headers": skips, "errors": failures}
     if failures:
-        return "fail", detail
-    return ("skipped" if skips else "pass"), detail
+        record("new_files_syntax", "fail", detail, "compile")
+    elif skips:
+        record("new_files_syntax", "skipped", detail)
+    else:
+        record("new_files_syntax", "pass", detail, "compile")
 
 
 def verify(inputs):
     checks = []
 
-    def record(name, status, detail, stage=STATIC):
-        checks.append(dict(name=name, status=status, detail=detail, stage=stage))
+    def record(name, status, detail, stage=STATIC, *, missing_tool=None):
+        row = dict(name=name, status=status, detail=detail, stage=stage)
+        if missing_tool is not None:
+            row["missing_tool"] = missing_tool
+        checks.append(row)
+
+    if shutil.which("git") is None:
+        record("git_checkout", "skipped", "Git is required to inspect the checkout.", missing_tool="git")
+        return {"done": False, "checks": checks}
 
     try:
         checkout = Path(inputs["checkout"]).expanduser().resolve()
@@ -278,14 +314,13 @@ def verify(inputs):
                 record("gate_unset_silence", *gate_silence(
                     patch, lambda path: read_source(scratch, path), env_gate, MARKER_PREFIX
                 ))
-                status, detail = syntax_check(scratch, checkout, new_paths)
+                syntax_check(scratch, checkout, new_paths, record)
         except (OSError, ValueError) as exc:
-            status, detail = "fail", str(exc)
+            record("new_files_syntax", "fail", str(exc))
     else:
-        status, detail = "skipped", "Requires an applicable patch within the allowlist"
-    # A skipped probe has no compiler evidence.
-    record("new_files_syntax", status, detail, STATIC if status == "skipped" else "compile")
-    return {"done": all(check["status"] != "fail" for check in checks), "checks": checks}
+        record("new_files_syntax", "skipped", "Requires an applicable patch within the allowlist")
+    done = all(check["status"] != "fail" and "missing_tool" not in check for check in checks)
+    return {"done": done, "checks": checks}
 
 
 def main():

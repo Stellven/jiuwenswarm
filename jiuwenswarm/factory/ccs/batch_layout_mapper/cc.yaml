@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_batch_layout_mapper
-version: 1.1.5
+version: 1.1.7
 materials:
   alora_state:
     path: ALORA-STATE.md
@@ -50,7 +50,7 @@ bindings:
 capabilities:
   verify:
     does: Check a proposed llama.cpp diff for applicability, scope, default-off gating,
-      log markers and new-file syntax when available.
+      log markers and new-file syntax. A missing required tool blocks completion.
     takes:
       checkout: text
       diff_path:

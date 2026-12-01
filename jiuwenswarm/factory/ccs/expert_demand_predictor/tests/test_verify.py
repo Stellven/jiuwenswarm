@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import call, patch
 
 CAPSULE = Path(__file__).resolve().parents[1]
 FIXTURES = CAPSULE / "tests/fixtures"
@@ -41,6 +42,55 @@ class VerifyTests(unittest.TestCase):
         result = verify(inputs)
         return result["done"], {check["name"]: check for check in result["checks"]}
 
+    def verify_with_path(self, path):
+        packet = {"capability": "verify", "inputs": {
+            "checkout": str(self.checkout), "diff_path": str(FIXTURES / "good.diff"),
+        }}
+        child = subprocess.run(
+            [sys.executable, "-B", str(CAPSULE / "run.py")], input=json.dumps(packet),
+            env={**os.environ, "PATH": str(path)}, text=True, capture_output=True, check=True,
+        )
+        reply = json.loads(child.stdout)
+        self.assertEqual(reply["outcome"], "ok")
+        return reply["outputs"]
+
+    def test_missing_compiler(self):
+        tools = self.checkout / "tools-on-path"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        output = self.verify_with_path(tools)
+        missing = [row for row in output["checks"] if "missing_tool" in row]
+        self.assertEqual([row["missing_tool"] for row in missing], ["g++"], output)
+        self.assertEqual(missing[0]["status"], "skipped")
+        self.assertEqual(missing[0]["stage"], "compile")
+        self.assertTrue(missing[0]["detail"].strip())
+        self.assertFalse(output["done"])
+        self.assertTrue(any(row["stage"] == "native CC execution" and row["status"] == "pass"
+                            for row in output["checks"]))
+        self.assertFalse(any(row["stage"] == "compile" and row["status"] == "pass"
+                             for row in output["checks"]))
+
+    def test_missing_git(self):
+        tools = self.checkout / "empty-path"
+        tools.mkdir()
+        output = self.verify_with_path(tools)
+        self.assertFalse(output["done"])
+        self.assertEqual(len(output["checks"]), 1, output)
+        row = output["checks"][0]
+        self.assertEqual(row["missing_tool"], "git")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(row["detail"].strip())
+
+    def test_server_only_change_does_not_need_compiler(self):
+        server = "tools/server/server-context.cpp"
+        (self.checkout / server).parent.mkdir(parents=True)
+        (self.checkout / server).write_text("int server;\n")
+        with patch("shutil.which", wraps=shutil.which) as lookup:
+            _, checks = self.check_fixture()
+        self.assertNotIn(call("g++"), lookup.call_args_list)
+        self.assertEqual(checks[f"cxx_syntax:{server}"]["status"], "skipped")
+
     def test_verifier_rejects_marker_in_unset_branch(self):
         code = (FIXTURES / "gate-silence-positive.diff").read_text()
         branch = '+    if (!value) {\n+        LLAMA_LOG_INFO("expert_demand_predictor: unexpected");\n+        return;\n+    }\n'
@@ -62,7 +112,7 @@ class VerifyTests(unittest.TestCase):
                 fixture = f"gate-silence-{kind}.diff"
                 done, checks = self.check_fixture(fixture)
                 done, checks = done, checks
-                self.assertTrue(done, checks)
+                self.assertEqual(done, shutil.which("g++") is not None, checks)
                 self.assertEqual(checks["gate_unset_silence"]["status"], expected, checks)
                 if kind == "negative":
                     self.assertIn("No preceding local", checks["gate_unset_silence"]["detail"])
@@ -80,13 +130,14 @@ class VerifyTests(unittest.TestCase):
         finding = checks["high_churn_signatures"]
         self.assertEqual(finding["status"], "info")
         self.assertIn("src/llama-context.cpp: fixture_copy", finding["detail"])
-        self.assertTrue(out["done"], checks)
+        self.assertEqual(out["done"], shutil.which("g++") is not None, checks)
 
     def test_good_diff_and_syntax(self):
         done, checks = self.check_fixture("good.diff")
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         self.assertEqual(checks["apply_check"]["stage"], "native CC execution")
-        syntax = checks["cxx_syntax:src/llama-expert-predict.cpp"]
+        key = "cxx_syntax:src/llama-expert-predict.cpp" if shutil.which("g++") else "cxx_syntax"
+        syntax = checks[key]
         self.assertEqual(syntax["status"], "pass" if shutil.which("g++") else "skipped")
         self.assertEqual(syntax["stage"], "compile")
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -108,7 +159,7 @@ class VerifyTests(unittest.TestCase):
         server.parent.mkdir(parents=True)
         server.write_text("int prefill_request_id = -1;\n")
         done, checks = self.check_fixture()
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         if shutil.which("g++"):
             self.assertEqual(checks["cxx_syntax:tools/server/server-context.cpp"]["status"], "skipped")
 
@@ -129,7 +180,7 @@ class VerifyTests(unittest.TestCase):
         self.git("add", str(path))
         before = self.git("status", "--porcelain")
         done, checks = self.check_fixture()
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         self.assertEqual(checks["apply_check"]["status"], "pass")
         self.assertEqual(self.git("status", "--porcelain"), before)
 

@@ -53,7 +53,7 @@ def job(tmp_path, monkeypatch):
 def test_actual_host_prefill_job_evidence_method_component_qualification_chain(job):
     host, release, home, contract, call = job
     declaration = host.describe(release)
-    assert declaration['version'] == '1.1.1'
+    assert declaration['version'] == '1.2.1'
     from jiuwenswarm.ccv2.roles import read_roles
     roles = read_roles(declaration, PACKAGE)
     assert roles['materials']['component'] == 'component'

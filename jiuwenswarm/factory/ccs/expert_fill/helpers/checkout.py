@@ -127,23 +127,17 @@ def export_tree(checkout, dest, paths=(), post=None, base="HEAD"):
     return dest
 
 
-_CAP = {}
-
-
 def capped(command, mem_cap="16G", nice=10):
-    """Prefix a command with nice and, on Linux with a user systemd, a cgroup memory cap (no swap).
-    Returns (command, note). Never loads anything uncapped silently: the note says when no cap applies."""
-    if os.name != "posix":
-        return list(command), "no cgroup cap on this platform"
+    """Run in a user scope whenever a cap is requested. Scope creation gates child execution."""
     prefix = []
-    if mem_cap and str(mem_cap).lower() != "none":
-        if "ok" not in _CAP:
-            probe = shutil.which("systemd-run") and subprocess.run(
-                ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=64M", "true"], capture_output=True)
-            _CAP["ok"] = bool(probe) and probe.returncode == 0
-        if _CAP["ok"]:
-            prefix = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={mem_cap}", "-p", "MemorySwapMax=0"]
-    note = f"cgroup MemoryMax={mem_cap}" if prefix else "systemd-run --user unavailable: ran without a cgroup cap"
+    note = "no memory cap requested"
+    if mem_cap is not None and str(mem_cap).lower() != "none":
+        if not isinstance(mem_cap, str) or not mem_cap.strip():
+            raise ValueError("mem_cap must be a memory limit or 'none'")
+        if not shutil.which("systemd-run"):
+            raise FileNotFoundError(2, "required for the requested memory cap", "systemd-run")
+        prefix = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={mem_cap}", "-p", "MemorySwapMax=0"]
+        note = f"cgroup MemoryMax={mem_cap}"
     if nice and shutil.which("nice"):
         prefix += ["nice", "-n", str(nice)]
     return prefix + list(command), note
