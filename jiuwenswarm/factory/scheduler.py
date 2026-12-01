@@ -1201,7 +1201,8 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                                  and r['preliminary_digest'] == prelim_digest), None)
                 if previous:
                     try:
-                        found = check_revision(prelim, previous['final'], final, known_ccs=set(known))
+                        found = check_revision(prelim, previous['final'], final, known_ccs=set(known),
+                                               planner_advice=planner_binding_advice(host, task, prelim))
                     except Exception as exc:  # match the host-error handling of the preliminary comparison
                         found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
             if not found:

@@ -140,7 +140,22 @@ def pinned_release(manager, contract_path, manifest, pack_root, layout, executab
 
 
 def live_inference(agent, request_id, admission, output, arm, request):
-    """Run the admitted image and pack in an isolated, capped container and post measured evidence."""
+    """Run a contract-declared smoke request and post the lab report."""
+    contract = agent.mailbox.package(request_id)['contract']['document']
+    spec, = [row for row in contract['workload']['requests'] if row['id'] == request]
+    result = measure_live_inference(agent, request_id, admission, output, arm,
+                                    contract['inputs'][spec['input']]['sha256'],
+                                    spec['expect']['rendered_prompt_tokens'], spec['params'])
+    report = dict(outcome='completed', summary='Generated text with the admitted quantized pack and measured prefill.',
+                  results=[dict(test_id='prefill', arm=arm, request=request, metric='prompt_tokens_per_second',
+                                value=result['response']['timings']['prompt_per_second'], unit='tokens/s')],
+                  checks=[dict(test_id='tokens', arm=arm, check='server_token_count', verdict='pass',
+                               detail=f"Model processed {result['response']['timings']['prompt_n']} prompt tokens")])
+    agent.report(request_id, report, {'inference.json': output / 'inference.json', 'server.log': output / 'server.log'})
+
+
+def measure_live_inference(agent, request_id, admission, output, arm, prompt_sha, expected_tokens, params):
+    """Run one digest-bound workload with the admitted image, pack and resource guards."""
     from jiuwenswarm.factory import capped_run, release
     from jiuwenswarm.factory.ccs.prefill_batch_sizing.run import parse_log
     from jiuwenswarm.factory.contract import atomic_json
@@ -149,7 +164,6 @@ def live_inference(agent, request_id, admission, output, arm, request):
         raise ValueError('Inference requires an admission for this request')
     package = agent.mailbox.package(request_id)
     document = package['release']['document']
-    contract = package['contract']['document']
     spec, engine = document['launch']['arms'][arm], document['engine']
     limits = spec['limits']
     if limits['swap_bytes'] != 0 or not all(limits[k] > 0 for k in ('memory_bytes', 'device_budget_mib', 'gpus')):
@@ -157,9 +171,6 @@ def live_inference(agent, request_id, admission, output, arm, request):
     mount, = spec['mounts']
     if mount['role'] != 'pack' or not mount['readonly']:
         raise ValueError('Live inference requires one read-only pack mount')
-    request_spec, = [row for row in contract['workload']['requests'] if row['id'] == request]
-    expected_tokens = request_spec['expect']['rendered_prompt_tokens']
-    prompt_sha = contract['inputs'][request_spec['input']]['sha256']
     asset, = [row for row in admission['workload'] if row['sha256'] == prompt_sha]
     store = agent.blob_store()
     prompt = store.path(asset['sha256']).read_text(encoding='utf-8')
@@ -249,7 +260,6 @@ def live_inference(agent, request_id, admission, output, arm, request):
         device = observed['device_mib']
         if not all(device.get(key, 0) > 0 for key in ('model', 'kv', 'compute')) or sum(device.values()) > limits['device_budget_mib']:
             raise ValueError(f'Missing device buffers or over budget: {device}')
-        params = request_spec['params']
         rendered = call('/apply-template', dict(messages=[dict(role='user', content=prompt)],
                                                 chat_template_kwargs=params['chat_template_kwargs']), 30)['prompt']
         tokens = call('/tokenize', dict(content=rendered, add_special=True, parse_special=True), 30)['tokens']
@@ -272,12 +282,7 @@ def live_inference(agent, request_id, admission, output, arm, request):
                 subprocess.run(['docker', 'logs', name], stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=30)
         finally:
             subprocess.run(['docker', 'rm', '-f', name], capture_output=True, check=True, timeout=30)
-    report = dict(outcome='completed', summary='Generated text with the admitted quantized pack and measured prefill.',
-                  results=[dict(test_id='prefill', arm=arm, request=request, metric='prompt_tokens_per_second',
-                                value=rate, unit='tokens/s')],
-                  checks=[dict(test_id='tokens', arm=arm, check='server_token_count', verdict='pass',
-                               detail=f'Model processed {expected_tokens} prompt tokens')])
-    agent.report(request_id, report, {'inference.json': output / 'inference.json', 'server.log': log})
+    return result
 
 
 def live_delivery(config_path, output):

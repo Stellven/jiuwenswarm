@@ -25,7 +25,7 @@ contract, never weaker.
   [low, high] range, or ``{"value": <number or range>, "unit": "<unit>"}``. A bound may declare
   the unit (``{"direction": "lower", "unit": "ms"}``); the unit and the value's form never change.
   ``inside``: the range may only narrow; ``lower``: the value may only go down; ``higher``: only up.
-  Endpoints are allowed. New verifier inputs come only through a slot.
+  Endpoints are allowed. Hand-authored contracts use slots for new checker inputs. Native planner advice permits the scheduler to pin additional declared checker inputs.
 * node_limits never exceed the preliminary values; limits may be added. Workspace access only narrows.
 * Every slot is filled, within its declared range, and the final contract declares no slots. A
   criteria slot needs at least one criterion that is not already in the preliminary contract.
@@ -367,12 +367,12 @@ def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
     return _compare(prelim, final, known_ccs, planner_advice=planner_advice)
 
 
-def check_revision(prelim, previous, final, *, known_ccs):
+def check_revision(prelim, previous, final, *, known_ccs, planner_advice=False):
     """Check prior commitments after the proposed final passed preliminary admission."""
     before = dict(previous, stage=PRELIMINARY)
     if 'bounds' in prelim:
         before['bounds'] = prelim['bounds']
-    return _compare(before, final, known_ccs, revising=True)
+    return _compare(before, final, known_ccs, planner_advice=planner_advice, revising=True)
 
 
 def _texts(values):

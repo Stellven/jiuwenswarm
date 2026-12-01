@@ -190,7 +190,7 @@ def retained_checks(previous, proposed, node_id, *, planner_advice=False, revisi
                 problems.extend(_direction_problems(path, bounds[path], value, new_inputs[key]))
             elif not same(value, new_inputs[key]):
                 problems.append(f'{path}: pinned input must stay unchanged')
-        if previous.get('stage') == 'preliminary':
+        if previous.get('stage') == 'preliminary' and not planner_advice:
             for key in sorted(new_inputs.keys() - old_inputs.keys()):
                 path = checker_input_path(tool, output, key)
                 if path not in slots:
@@ -266,12 +266,25 @@ def cc_problems(node, roots=None):
                 if owner != cc or roles['capabilities'].get(name, {}).get('for') != 'checker':
                     found.append(f'{tool} must be a checker-only capability of {cc}')
                     continue
+                takes = decl['capabilities'][name].get('takes', {})
                 pinned = row.get('inputs', {}).keys()
                 if pinned & {'checkout', 'diff_path'}:
                     found.append(f'{tool}: checkout and diff_path are set by the host')
-                unknown = pinned - decl['capabilities'][name].get('takes', {}).keys()
+                unknown = pinned - takes.keys()
                 if unknown:
                     found.append(f'{tool}: unknown pinned checker inputs {sorted(unknown)}')
+                if pinned:
+                    from jsonschema import Draft202012Validator
+                    from jiuwenswarm.ccv2.ccv2 import port
+                    for key in sorted(pinned & takes.keys()):
+                        value = row['inputs'][key]
+                        spec = port(takes[key], decl.get('defs', {}))
+                        if spec['kind'] == 'text' and not isinstance(value, str):
+                            found.append(f'{tool}.{key}: expected text')
+                        if 'schema' in spec:
+                            error = next(Draft202012Validator(spec['schema']).iter_errors(value), None)
+                            if error:
+                                found.append(f'{tool}.{key}: {error.message}')
                 for output in row['outputs']:
                     if output not in bound_outputs:
                         found.append(f'{tool}: {output} is not a bound output of {cc}')

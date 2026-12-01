@@ -10,6 +10,12 @@ evidence needed to fill them. The draft final is a starting point. Keep every ou
 criterion, requirement ID, predecessor obligation, and authority limit. Fill each
 slot with a concrete value grounded in the cited evidence. Keep or tighten bounded
 inputs and keep node limits within the declared ceilings.
+On native planner handoffs, bind declared checker inputs in the final using
+the task's evidence and operator receipts. A planner binding slot permits
+these pins even when it names no individual tool inputs. Leave the candidate
+subject for the actor to supply. The host preserves earlier pins, stage floors,
+and authority ceilings across reopened nodes and revisions.
+
 
 Bind the capsules you need as ccs entries. The native planner handoff's capsule
 shortlist and tool-free suggestions in a binding slot are advice. Consider other

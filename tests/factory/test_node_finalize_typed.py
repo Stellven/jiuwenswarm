@@ -72,7 +72,7 @@ def _measure():
 
 
 @pytest.mark.parametrize('key,value,ok', [
-    ('margin_pts', 5, True), ('margin_pts', 4, True), ('margin_pts', 0, True), ('margin_pts', 4.5, True),
+    ('margin_pts', 5, True), ('margin_pts', 4, True), ('margin_pts', 0, False), ('margin_pts', 0.001, True), ('margin_pts', 4.5, True),
     ('margin_pts', 5.0001, False), ('margin_pts', 6, False), ('margin_pts', [4, 5], False), ('margin_pts', True, False),
     ('margin_pts', {'value': 4, 'unit': 'pts'}, False),
     ('min_letter_mass', 0.5, True), ('min_letter_mass', 0.9, True), ('min_letter_mass', 0.4999, False),

@@ -215,3 +215,35 @@ def test_scheduler_replaces_discretionary_checker_and_requires_fresh_signoffs(
         assert accepted['passed'] and accepted['signoffs'] == {ALTERNATE: part['obs_id']}
         closed = close(store, part, accepted)
         assert next(n for n in closed['nodes'] if n['node_id'] == NODE)['state'] == 'done'
+
+
+def test_native_retained_pack_final_can_pin_evidence_after_reopening(tmp_path):
+    # The four-node Spark handoff plan-20261201T175741Z-ebdb1f supplied only a CC binding slot.
+    from copy import deepcopy
+    from pathlib import Path
+    from jiuwenswarm.factory.node_check import CheckError, pin_inputs
+
+    preliminary = json.loads((Path(__file__).with_name('fixtures') / 'native_report_retained_pack.json').read_text())
+    previous = node_finalize.draft_final(preliminary)
+    final = deepcopy(previous)
+    pins = dict(recipe=str(tmp_path / 'quantization-recipe.json'),
+                retained=dict(path=str(tmp_path / 'retained-pack-proof.json'),
+                              sha256='12198e948f9640c0c22e86f3b321fb8ab2fdc0f1fe06fc258c48ef94da5942e8'),
+                expect_bytes_range=[267217592800, 267217592800], target='iq2_xxs,down=q2_k')
+    row = final['ccs'][0]['checker']['tools'][0]
+    row['inputs'] = pins
+    known = {final['ccs'][0]['cc']}
+    assert not node_finalize.check_final(preliminary, final, known_ccs=known, planner_advice=True)
+    assert not node_finalize.check_revision(preliminary, previous, final, known_ccs=known, planner_advice=True)
+    assert any('only through a slot' in p for p in node_finalize.check_final(preliminary, final, known_ccs=known))
+    assert pin_inputs(dict(row, name='release_evidence'), {'pack': 'shard01'}) == dict(pins, pack='shard01')
+    with pytest.raises(CheckError, match='contract pins'):
+        pin_inputs(dict(row, name='release_evidence'), {'target': 'different'})
+    for key, value in [('retained', dict(path='elsewhere', sha256='x')), ('recipe', [])]:
+        invalid = deepcopy(final)
+        invalid['ccs'][0]['checker']['tools'][0]['inputs'][key] = value
+        assert any(key in p for p in node_finalize.check_final(preliminary, invalid, known_ccs=known, planner_advice=True))
+    weakened = deepcopy(final)
+    del weakened['ccs'][0]['checker']['tools'][0]['inputs']['retained']
+    assert any('pinned input dropped' in p for p in node_finalize.check_revision(
+        preliminary, final, weakened, known_ccs=known, planner_advice=True))

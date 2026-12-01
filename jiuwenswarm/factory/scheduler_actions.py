@@ -545,7 +545,8 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
     """Admit or refuse revision n+1 of a node's final contract after a failed check (see the module doc)."""
     from .node_contract import check_spec
     from .node_finalize import EDITS_FORMAT, check_revision, diff, digest, edits
-    from .scheduler import FINAL_KIND, _refuse, _attempt_identity, _repeated, assess_proposal, recorded_finals
+    from .scheduler import (FINAL_KIND, _refuse, _attempt_identity, _repeated, assess_proposal,
+                            planner_binding_advice, recorded_finals)
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
         store._check(task_id, write=True)
@@ -585,7 +586,8 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
         previous = next(r for r in reversed(earlier) if r['node_id'] == node_id and r['digest'] == node['final_contract'])
         if not found:
             try:
-                found = check_revision(prelim, previous['final'], final, known_ccs=set(known))
+                found = check_revision(prelim, previous['final'], final, known_ccs=set(known),
+                                       planner_advice=planner_binding_advice(host, task, prelim))
             except Exception as exc:  # match the host-error handling of the preliminary comparison
                 found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
             else:
