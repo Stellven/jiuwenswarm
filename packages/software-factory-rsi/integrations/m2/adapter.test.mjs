@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createM2ObservationAdapter } from './index.js';
 import { observe } from '../../rsi/workflow/evidence.js';
+import { digest as recordDigest } from '../../rsi/records/index.js';
 
 const digest = s => createHash('sha256').update(s).digest('hex');
 function canonical(v) {
@@ -15,7 +16,7 @@ function canonical(v) {
   return Object.fromEntries(Object.keys(v).sort().map(k => [k, canonical(v[k])]));
 }
 
-function fixture(t) {
+function fixture(t, results) {
   const home = mkdtempSync(join(tmpdir(), 'rsi-m2-test-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const db = new DatabaseSync(join(home, 'factory.sqlite'));
@@ -50,6 +51,18 @@ function fixture(t) {
     idem_key: 'first', release_digest: releaseDigest };
   db.prepare("INSERT INTO observations VALUES ('task',?,'lab_request',?,?,'{}')")
     .run(requestId + ':request', JSON.stringify(request), JSON.stringify(['lab-package:' + packageId]));
+  if (results) {
+    const reportId = requestId + ':report.json';
+    const receipt = { decision: 'admitted', request_id: requestId, package_id: packageId,
+      release_digest: releaseDigest, contract_sha256: pkg.contract.sha256 };
+    const body = { schema: 'factory.lab-report/1', request_id: requestId, package_id: packageId,
+      contract: pkg.contract, lab_task_id: 'lab', lab: 'test-lab', outcome: 'partial', admission: receipt,
+      results, limits: [], checks: [], not_run: [{ test_id: 'accuracy', reason: 'interrupted' }], files: [] };
+    put(reportId, { schema: 'factory.lab-message/1', type: 'report', sender: 'lab', request_id: requestId, body, files: [] });
+    const values = { ...body, valid: true, release_digest: releaseDigest };
+    db.prepare("INSERT INTO observations VALUES ('task',?,'lab_report',?,?,'{}')")
+      .run(requestId + ':report', JSON.stringify(values), JSON.stringify([reportId]));
+  }
   db.close();
   const id = digest('/original/factory\0task').slice(0, 24);
   const options = { factoryHome: home, originHome: '/original/factory', developmentRunIds: [id],
@@ -66,12 +79,74 @@ test('scoped readRuns reaches the workflow only for finished Factory runs', asyn
   const runs = await adapter.readRuns(query);
   assert.deepEqual(runs.map(r => r.id), [id]);
   assert.equal(runs[0].trace.requests[0].report_status, 'no_ingested_report');
+  await assert.rejects(adapter.lookupMeasurement({ runId: id, requestId: runs[0].trace.requests[0].request_id,
+    reportPointer: '/body/results/0' }), /requires a valid ingested report/);
   const observed = observe(runs, { opportunity: { min_runs: 2, min_distinct_tasks: 2 } });
   assert.equal(observed.opportunities.length, 0);
   assert.equal(observed.unavailable[0].run, id);
   mkdirSync(join(home, 'sessions'));
   writeFileSync(join(home, 'sessions/task.state.json'), '{"outcome":null}');
   assert.deepEqual(await adapter.readRuns(query), []);
+});
+
+test('a partial M2 report cell retrieves cited corpus findings and preserves an unmatched measurement', async t => {
+  const results = [
+    { arm: 'C3', test_id: 'timing', request: 'p512', metric: 'client_ttft_ms', unit: 'ms', samples: [2, 3] },
+    { arm: 'C3', test_id: 'timing', metric: 'zyxunrecorded', unit: 'ms', value: 0 },
+  ];
+  const { id, key, home, options } = fixture(t, results);
+  const adapter = createM2ObservationAdapter(options);
+  const selector = { runId: id, requestId: key.request_id, reportPointer: '/body/results/0' };
+  const { measurement, corpus, memory } = await adapter.lookupMeasurement(selector);
+  assert.equal(measurement.factory_run_id, id);
+  assert.equal(measurement.admitted_release_digest, key.release_digest);
+  assert.equal(measurement.outcome, 'partial');
+  const bytes = readFileSync(join(home, measurement.report_artifact.location));
+  assert.equal(digest(bytes), measurement.report_artifact.sha256);
+  assert.deepEqual(JSON.parse(bytes).body.results[0], results[0]);
+  assert.deepEqual(measurement.result, { ...results[0], report_pointer: selector.reportPointer });
+  assert.deepEqual(memory, []);
+  assert.ok(corpus.length > 0 && corpus.length <= 3);
+  const sourceManifest = JSON.parse(readFileSync(new URL('../diagnosis/data/runs.json', import.meta.url), 'utf8'));
+  const prior = corpus.find(r => r.id === 'run-muse-dual-iq2xxs-155');
+  assert.deepEqual(prior.measurements, sourceManifest.records.find(r => r.id === prior.id).measurements);
+  assert.deepEqual(prior.source, sourceManifest.sources.find(s => s.id === prior.source_id));
+  assert.ok(prior.workload && prior.limitations && prior.locator && prior.source.sha256);
+  const unmatched = await adapter.lookupMeasurement({ ...selector, reportPointer: '/body/results/1' });
+  assert.deepEqual(unmatched.corpus, []);
+  assert.equal(unmatched.measurement.result.value, 0);
+  await assert.rejects(adapter.lookupMeasurement({ ...selector, reportPointer: '/body/results/2' }), /pointer is absent/);
+  await assert.rejects(adapter.lookupMeasurement({ ...selector, requestId: 'other' }), /request is absent/);
+  await assert.rejects(adapter.lookupMeasurement({ ...selector, runId: '0'.repeat(24) }), /outside configured/);
+  const unavailable = createM2ObservationAdapter({ ...options, corpusPath: join(home, 'missing.sqlite') });
+  await assert.rejects(unavailable.lookupMeasurement(selector), /unable to open database/);
+});
+
+test('journal lookup returns cited public evidence from a different development run', async t => {
+  const { id, key, options } = fixture(t, [{ metric: 'decode_ms_per_token', arm: 'A', unit: 'ms/token', value: 5 }]);
+  const prior = 'b'.repeat(24);
+  const records = new Map();
+  const entries = [];
+  for (const [label, run, visibility, type] of [
+    ['prior', prior, 'development', 'public_change_context'], ['current', id, 'development', 'public_candidate'],
+    ['hidden', prior, 'held_out', 'public_candidate'], ['private', prior, 'development', 'private_review'],
+    ['unbound', null, 'development', 'public_candidate'],
+  ]) {
+    const record = { id: label, kind: 'artifact', visibility, payload: {
+      artifact_type: type, content: { factory_run_id: run, observation: 'Decode slowed after warmup' },
+    } };
+    records.set(label, record);
+    entries.push({ id: 'intake/' + label, evidenceRefs: [{ id: label, sha256: recordDigest(record) }], reason: 'decode' });
+  }
+  const journal = { controller: { readMemoryIntake(role) { assert.equal(role, 'proposer'); return entries; } },
+    store: { resolve(ref) { return records.get(ref.id); } } };
+  const adapter = createM2ObservationAdapter({ ...options, journal });
+  const selector = { runId: id, requestId: key.request_id, reportPointer: '/body/results/0' };
+  const { memory } = await adapter.lookupMeasurement(selector);
+  assert.deepEqual(memory.map(row => row.evidence_ref), entries[0].evidenceRefs);
+  assert.equal(memory[0].source_run_id, prior);
+  records.get('prior').payload.content.observation = 'rewritten';
+  await assert.rejects(adapter.lookupMeasurement(selector), /identity mismatch/);
 });
 
 test('independent Lab records join only on run, release and request, retaining failed trials', async t => {

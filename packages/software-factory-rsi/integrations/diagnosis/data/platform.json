@@ -1,0 +1,492 @@
+{
+  "sources": [
+    {
+      "id": "plat-license",
+      "title": "llama.cpp MIT license",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/LICENSE",
+      "path": "sources/platform/LICENSE",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+      "evidence_form": "license"
+    },
+    {
+      "id": "plat-muse-graph-src",
+      "title": "llama.cpp Muse Spark model implementation",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/src/models/muse-spark.cpp",
+      "path": "sources/platform/src_models_muse-spark.cpp",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "e1019a52a82c9c710b9bf80577c63804a108389c13253b9e6a8ec7406507c708",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-muse-conversion-src",
+      "title": "llama.cpp Muse Spark GGUF conversion",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/conversion/muse_spark.py",
+      "path": "sources/platform/conversion_muse_spark.py",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "7516994b7e3d54c5f945db6bac4c102e66b8da48c863d7156e82acdae34a551d",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-arch-src",
+      "title": "llama.cpp architecture and tensor registry",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/src/llama-arch.cpp",
+      "path": "sources/platform/src_llama-arch.cpp",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "072f738f9b4e6b8eb9d153d9a43fec5af43a64000d06cc495acff677bc1af1e2",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-model-src",
+      "title": "llama.cpp model dispatch and backend layer placement",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/src/llama-model.cpp",
+      "path": "sources/platform/src_llama-model.cpp",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "6204377d890644b09ec7bb8d60934bdfb4fa46ca114a7a68e894f2e3b086f217",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-loader-src",
+      "title": "llama.cpp GGUF and tensor buffer loader",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/src/llama-model-loader.cpp",
+      "path": "sources/platform/src_llama-model-loader.cpp",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "7975d83406627e405d36876472495c6111696e70db66c65a629d6213ec54fc04",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-quant-src",
+      "title": "llama.cpp quantization policy",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/src/llama-quant.cpp",
+      "path": "sources/platform/src_llama-quant.cpp",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "66fa2a0865207e81f69dbb69c81bd0bbc3c5d76fac78769a6b042a030e99dc04",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-cuda-src",
+      "title": "GGML CUDA allocation and memory reporting",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/ggml/src/ggml-cuda/ggml-cuda.cu",
+      "path": "sources/platform/ggml_src_ggml-cuda_ggml-cuda.cu",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "572e5facba2c6b2ce2f7c6a4c43566d5a719d6e984f7265f1895410cc82d31ec",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-rpc-src",
+      "title": "GGML remote backend implementation",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/ggml/src/ggml-rpc/ggml-rpc.cpp",
+      "path": "sources/platform/ggml_src_ggml-rpc_ggml-rpc.cpp",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "583cf1ee149c5b94c215eca07a293564d1b755427b57b1a7846f0328e724eacd",
+      "evidence_form": "implementation_source"
+    },
+    {
+      "id": "plat-rpc-doc",
+      "title": "llama.cpp RPC backend documentation",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/tools/rpc/README.md",
+      "path": "sources/platform/tools_rpc_README.md",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "0a0defd60fac434baa467375ee7c3c12f952d6685cda6a9b5e91b6edbb67d20a",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-bench-doc",
+      "title": "llama-bench documentation",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/ba3c05f71da85cd0439e84ba42b0478b24d5db16/tools/llama-bench/README.md",
+      "path": "sources/platform/tools_llama-bench_README.md",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "full",
+      "sha256": "147d63dc5a1b257dd776a62f1da56dd85da5ae6556616de4e94b2dc0b7fdb49b",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-landing-pr",
+      "title": "llama.cpp PR #30616: add Muse Spark Open",
+      "url": "https://github.com/ggml-org/llama.cpp/pull/30616",
+      "path": "sources/platform/upstream-pr-30616-excerpt.json",
+      "revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "capture": "excerpt",
+      "sha256": "2ed64affd052de74ea2704f3b0f00aa230e5744bbfaceb049a5b0831b9a5ec4d",
+      "evidence_form": "maintainer_report"
+    },
+    {
+      "id": "plat-nv-hardware",
+      "title": "NVIDIA DGX Spark User Guide: Hardware Overview",
+      "url": "https://docs.nvidia.com/dgx/dgx-spark/hardware.html",
+      "path": "sources/platform/nvidia-hardware.html",
+      "revision": null,
+      "capture": "full",
+      "sha256": "a0ec76a97e19324ac72ab23de78c84066bfcc3801052c2a06252c4077080f7d2",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-nv-network",
+      "title": "NVIDIA DGX Spark User Guide: ConnectX-7 Networking",
+      "url": "https://docs.nvidia.com/dgx/dgx-spark/spark-clustering.html",
+      "path": "sources/platform/nvidia-connectx.html",
+      "revision": null,
+      "capture": "full",
+      "sha256": "d9d08b465bbd5bc5db38e5da065be725f8b314d1095ee944b2acdcbb39c5cdec",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-nv-nsight",
+      "title": "NVIDIA DGX Spark User Guide: NVIDIA Nsight",
+      "url": "https://docs.nvidia.com/dgx/dgx-spark/nsight.html",
+      "path": "sources/platform/nvidia-nsight.html",
+      "revision": null,
+      "capture": "full",
+      "sha256": "bfddc646018ed4d2abcb085665173cf4666d0a112e6104b41f59b5d3f57c57dc",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-nv-opt",
+      "title": "NVIDIA DGX Spark Porting Guide: Optimization for DGX Spark",
+      "url": "https://docs.nvidia.com/dgx/dgx-spark-porting-guide/1.0.0/optimization.html",
+      "path": "sources/platform/nvidia-optimization.html",
+      "revision": "1.0.0",
+      "capture": "full",
+      "sha256": "5801a45c0fdc1f3dfe936475648267856f8d4389188d4f510767961d8f41663d",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-nv-known",
+      "title": "NVIDIA DGX Spark User Guide: Known Issues",
+      "url": "https://docs.nvidia.com/dgx/dgx-spark/known-issues.html",
+      "path": "sources/platform/nvidia-known-issues.html",
+      "revision": null,
+      "capture": "full",
+      "sha256": "5488c35827e937d8ba82c0e774723691529d746eccfc26725dc2de59a8f7ef94",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-nv-cuda",
+      "title": "NVIDIA DGX Spark Porting Guide: CUDA",
+      "url": "https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/porting/cuda.html",
+      "path": "sources/platform/nvidia-cuda.html",
+      "revision": null,
+      "capture": "full",
+      "sha256": "126e70f682d1811ac936809c49def57cc2851fa4aa0e3b081aa0f9f246399361",
+      "evidence_form": "technical_documentation"
+    },
+    {
+      "id": "plat-nv-nsys-cli",
+      "title": "NVIDIA Nsight Systems User Guide: Profiling and Statistics CLI Examples",
+      "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html",
+      "path": "sources/platform/nvidia-nsight-cli-excerpt.html",
+      "revision": null,
+      "capture": "excerpt",
+      "sha256": "5dd02c038b0de54db960a7ea29867f8de7f35b143ca2aac594da031eb7b28c89",
+      "evidence_form": "technical_documentation"
+    }
+  ],
+  "records": [
+    {
+      "id": "plat-upstream-muse-support",
+      "source_id": "plat-landing-pr",
+      "kind": "implementation",
+      "title": "Upstream Muse Spark Open support",
+      "finding": "PR #30616 merged October 15, 2026 at ba3c05f71da85cd0439e84ba42b0478b24d5db16 and added text, vision, and audio support. The model's text path is latent-space MoE with an 8192-wide residual stream, a 4096-wide expert space, and 8 of 256 experts selected via sigmoid routing with correction bias.",
+      "locator": "merge_commit_sha, merged_at, body > Overview",
+      "limitations": "The PR author reports validation on Mac Studio M3 Ultra and RTX PRO 6000. Use separate evidence for DGX Spark runs or the revisions used in them.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-gguf-architecture-id",
+      "source_id": "plat-arch-src",
+      "kind": "implementation",
+      "title": "GGUF architecture and tensor names",
+      "finding": "The registry maps LLM_ARCH_MUSE_SPARK to muse-spark, defines names for the attention gate, latent projections, and expert tensors, and identifies MUL_MAT_ID as the operation associated with the expert up, gate, and down tensors.",
+      "locator": "src/llama-arch.cpp lines 80, 497–517, 849, 1012–1014, 1094–1095",
+      "limitations": "Tensor operation metadata informs placement. Effective execution and timing depend on the available backends, the tensor types, and the runtime graph.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-muse-model-dispatch",
+      "source_id": "plat-model-src",
+      "kind": "implementation",
+      "title": "Architecture dispatch and Muse tensor construction",
+      "finding": "The model factory instantiates llama_model_muse_spark for LLM_ARCH_MUSE_SPARK. The common loading path calls the selected model's load_arch_tensors after it establishes placement.",
+      "locator": "src/llama-model.cpp lines 191–192 and 1685–1699",
+      "limitations": "Scope is architecture dispatch and model construction for the pinned upstream revision.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-muse-gguf-hparams",
+      "source_id": "plat-muse-graph-src",
+      "kind": "implementation",
+      "title": "Muse Spark GGUF metadata and expert tensor layout",
+      "finding": "The model loader reads sliding-window and RoPE metadata, norm and logit parameters, latent width, and gating parameters. It declares separate expert gate, up, and down tensors in latent space and declares the router projection in residual space.",
+      "locator": "llama_model_muse_spark::load_arch_hparams and ::load_arch_tensors, lines 3–76",
+      "limitations": "Widths and expert counts come from the GGUF metadata. This file defines how llama.cpp consumes them.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-muse-attention-graph",
+      "source_id": "plat-muse-graph-src",
+      "kind": "implementation",
+      "title": "Muse Spark sliding and global attention graph",
+      "finding": "The graph determines RoPE use from the sliding-window layer flag, builds the mixed sliding/global KV input, normalizes Q and K, multiplies the attention output by a sigmoid gate, and projects back to the residual stream.",
+      "locator": "llama_model_muse_spark::graph, lines 86–156",
+      "limitations": "The graph defines operations. Kernel dispatch, traffic, and latency are runtime observations.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-muse-expert-graph",
+      "source_id": "plat-muse-graph-src",
+      "kind": "implementation",
+      "title": "Muse Spark latent-space expert graph",
+      "finding": "The expert path projects down into latent space and applies a pre-expert norm. The router reads the full residual stream and passes logits, correction bias, and gating metadata into build_moe_ffn. Expert output is normalized and projected back into the residual stream.",
+      "locator": "llama_model_muse_spark::graph, lines 171–210",
+      "limitations": "Backend placement may change across quantizations, buffer overrides, and device configurations.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-muse-gguf-conversion",
+      "source_id": "plat-muse-conversion-src",
+      "kind": "implementation",
+      "title": "Hugging Face to GGUF metadata and tensor conversion",
+      "finding": "The converter writes the sliding-window value and layer pattern, sliding-layer RoPE theta, latent size, and sigmoid routing. It rearranges Q/K weight layouts for GGML and writes residual mixing tensors.",
+      "locator": "MuseSparkModel.set_gguf_parameters and .modify_tensors, lines 51–143",
+      "limitations": "The converter describes the upstream mapping. Check the actual GGUF metadata and quantization for third-party artifacts.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-gguf-shard-loading",
+      "source_id": "plat-loader-src",
+      "kind": "implementation",
+      "title": "Split GGUF file discovery",
+      "finding": "The loader opens the first shard, reads architecture and split metadata, requires split index zero for the entry file, discovers or validates the other shard paths, and builds a unified tensor index.",
+      "locator": "llama_model_loader constructor, src/llama-model-loader.cpp lines 560–671",
+      "limitations": "GGUF file sharding is a file layout detail. Device placement is configured in the backend layer assignment and tensor buffer selection paths.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-layer-placement",
+      "source_id": "plat-model-src",
+      "kind": "implementation",
+      "title": "Default CPU and accelerator layer placement",
+      "finding": "The common model loader keeps the input layer on CPU. It assigns the selected offload layers across configured devices using normalized split points derived from either reported free memory or the explicit tensor split. The output layer also passes through the same placement function.",
+      "locator": "llama_model::load_tensors, src/llama-model.cpp lines 1618–1681",
+      "limitations": "The code describes layer assignment. Effective tensor buffer selection also depends on support checks, binding overrides, and split mode.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-buffer-override",
+      "source_id": "plat-loader-src",
+      "kind": "implementation",
+      "title": "Tensor buffer override matching",
+      "finding": "Tensor buffer overrides use regex search on the tensor name and stop after the first match. A CPU override selects a supported CPU buffer type. Unmatched tensors use the layer's compatible buffer list.",
+      "locator": "llama_model_loader::create_tensor, src/llama-model-loader.cpp lines 1233–1278",
+      "limitations": "A buffer assignment changes data placement. Establish actual operation placement and throughput from runtime logs or traces.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-quantization-guard",
+      "source_id": "plat-quant-src",
+      "kind": "implementation",
+      "title": "Muse Spark quantization floor for latent projections and attention gate",
+      "finding": "When a selected quantized type for a Muse Spark latent projection or attention gate uses fewer bits per weight than Q8_0, the upstream quantizer changes that tensor to Q8_0.",
+      "locator": "src/llama-quant.cpp lines 501–512",
+      "limitations": "Applies to this upstream quantizer path. Third-party GGUFs may have a different per-tensor mixture.",
+      "model": "Muse Spark Open",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-cuda-uma-allocation",
+      "source_id": "plat-cuda-src",
+      "kind": "implementation",
+      "title": "CUDA managed allocation and Linux UMA accounting",
+      "finding": "The CUDA backend selects cudaMallocManaged with GGML_CUDA_ENABLE_UNIFIED_MEMORY enabled and cudaMalloc otherwise. On Linux CUDA, device free-memory reporting may substitute the available host memory estimate when the device reports as integrated or the flag is enabled.",
+      "locator": "ggml/src/ggml-cuda/ggml-cuda.cu lines 155–158, 185–213, and 5326–5364",
+      "limitations": "Backend allocation policy is separate from the GB10 physical memory layout. The estimate can vary with current host allocations and the pinned CUDA backend revision.",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "hardware": "DGX Spark GB10"
+    },
+    {
+      "id": "plat-rpc-tensor-load",
+      "source_id": "plat-rpc-src",
+      "kind": "implementation",
+      "title": "Remote memory reporting and tensor upload",
+      "finding": "The RPC device queries its peer for device memory. The tensor-set path can query a hash cache and skip the payload on a hit, or serialize and send the tensor on a miss.",
+      "locator": "ggml_backend_rpc_buffer_set_tensor, lines 848–873, and ggml_backend_rpc_device_get_memory, lines 2845–2849",
+      "limitations": "Cache hits can change model-loading time. Steady-state prefill and decode use different request paths.",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16"
+    },
+    {
+      "id": "plat-rpc-transport",
+      "source_id": "plat-rpc-doc",
+      "kind": "diagnostic",
+      "title": "RPC transport negotiation and logs",
+      "finding": "The pinned RPC backend negotiates RDMA when both peers support it and otherwise uses TCP. GGML_RPC_DEBUG exposes handshake and compute events, per-command traces, or timings and byte counts, depending on the selected level.",
+      "locator": "tools/rpc/README.md, RDMA transport and Troubleshooting, lines 98–122",
+      "limitations": "Transport depends on the build, endpoint interface, and peer capabilities. A ConnectX-7 link alone does not establish which transport the RPC session negotiated.",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "hardware": "DGX Spark GB10",
+      "symptom": "Low distributed throughput or uncertain RPC transport"
+    },
+    {
+      "id": "plat-llama-bench-phases",
+      "source_id": "plat-bench-doc",
+      "kind": "diagnostic",
+      "title": "Separate prefill and decode benchmarks",
+      "finding": "llama-bench can isolate prompt processing (-p), generation (-n), or a combined workload (-pg), test at a specified prefilled context depth (-d), repeat each configuration (-r), and emit machine-readable results with JSON or JSONL output.",
+      "locator": "tools/llama-bench/README.md lines 22–66 and 86–103",
+      "limitations": "The tool measures model execution without tokenization and sampling. Use serving timings for end-to-end latency.",
+      "engine": "llama.cpp",
+      "engine_revision": "ba3c05f71da85cd0439e84ba42b0478b24d5db16",
+      "workload": "Prompt processing, text generation, and combined inference"
+    },
+    {
+      "id": "plat-gb10-platform",
+      "source_id": "plat-nv-hardware",
+      "kind": "specification",
+      "title": "GB10 memory, CPU, and GPU specifications",
+      "finding": "The documented 128 GB DGX Spark configuration integrates a Blackwell GPU and a 20-core Arm CPU sharing 128 GB of LPDDR5x over a 256-bit interface. NVIDIA lists 273 GB/s of memory bandwidth and up to 1 PFLOP of FP4 compute with sparsity.",
+      "locator": "Hardware Overview > System Overview > Component Specifications and Performance Specifications > Compute Performance",
+      "limitations": "These are per-node product specifications. Effective application bandwidth, remaining free memory, and throughput depend on the workload and configuration.",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "measurements": [
+        {
+          "metric": "unified_system_memory_capacity",
+          "value": 128,
+          "unit": "GB"
+        },
+        {
+          "metric": "memory_interface_width",
+          "value": 256,
+          "unit": "bit"
+        },
+        {
+          "metric": "memory_bandwidth_spec",
+          "value": 273,
+          "unit": "GB/s"
+        },
+        {
+          "metric": "arm_cpu_cores",
+          "value": 20,
+          "unit": "cores"
+        },
+        {
+          "metric": "peak_sparse_fp4_compute",
+          "value": 1,
+          "unit": "PFLOP/s"
+        }
+      ]
+    },
+    {
+      "id": "plat-gb10-connectx",
+      "source_id": "plat-nv-network",
+      "kind": "specification",
+      "title": "ConnectX-7 link rate and topology",
+      "finding": "Each DGX Spark has two ConnectX-7 QSFP Ethernet ports rated up to 200 Gb/s each. The NIC connects to the SoC through two independent PCIe Gen 5 x4 links.",
+      "locator": "The QSFP Ports and Cables and Understand the ConnectX-7 Network",
+      "limitations": "Rate depends on the link and cable. Application throughput requires a transport measurement and depends on topology and configuration.",
+      "hardware": "DGX Spark GB10",
+      "measurements": [
+        {
+          "metric": "connectx_link_rate_per_port_max",
+          "value": 200,
+          "unit": "Gb/s"
+        },
+        {
+          "metric": "connectx_qsfp_ports",
+          "value": 2,
+          "unit": "ports"
+        }
+      ]
+    },
+    {
+      "id": "plat-gb10-gpudirect",
+      "source_id": "plat-nv-cuda",
+      "kind": "diagnostic",
+      "title": "GPUDirect RDMA support on GB10",
+      "finding": "NVIDIA documents that DGX Spark lacks GPUDirect RDMA for standard device allocations and describes a Linux RDMA fallback based on registering host allocations from cudaHostAlloc with ibv_reg_mr.",
+      "locator": "CUDA > GPUDirect RDMA",
+      "limitations": "RoCE host-buffer transport is a separate capability. Determine runtime behavior from the application, build, and transport logs.",
+      "hardware": "DGX Spark GB10",
+      "symptom": "Confusion between RPC RDMA and direct NIC access to device allocations"
+    },
+    {
+      "id": "plat-gb10-memory-diagnostics",
+      "source_id": "plat-nv-known",
+      "kind": "diagnostic",
+      "title": "Interpret shared-memory counters on GB10",
+      "finding": "NVIDIA documents that nvidia-smi can report Memory-Usage: Not Supported in its device summary on the iGPU. It also documents that cudaMemGetInfo can understate allocatable memory because it excludes potential reclamation through swap.",
+      "locator": "Known Issues > nvidia-smi reports Memory-Usage: Not Supported and Guidance for reporting memory resources with unified memory architecture",
+      "limitations": "Shared physical memory, reclaimable memory, and the budget for resident model weights, KV cache, and runtime buffers are distinct quantities.",
+      "hardware": "DGX Spark GB10",
+      "symptom": "GPU memory summary is unavailable or allocation headroom estimates disagree"
+    },
+    {
+      "id": "plat-gb10-nsight-tool-selection",
+      "source_id": "plat-nv-nsight",
+      "kind": "diagnostic",
+      "title": "Separate system timeline from kernel profiling",
+      "finding": "Nsight Systems traces CPU, GPU, and system activity across an application run. Nsight Compute provides CUDA kernel profiling, memory metrics, and guided reports.",
+      "locator": "NVIDIA Nsight > Overview",
+      "limitations": "Tool support and available capture metrics depend on the installed versions and platform. Confirm findings against the relevant runtime and workload.",
+      "hardware": "DGX Spark GB10",
+      "symptom": "GPU idle gaps, low utilization, or unexplained kernel cost"
+    },
+    {
+      "id": "plat-gb10-remote-profiling",
+      "source_id": "plat-nv-opt",
+      "kind": "diagnostic",
+      "title": "Profile a DGX Spark application over SSH",
+      "finding": "The porting guide documents Nsight Systems SSH targets for remote timeline collection and also describes Linux perf for investigating CPU hotspots.",
+      "locator": "Optimization for DGX Spark > Profiling > Nsight Systems and perf",
+      "limitations": "Distributed application diagnosis benefits from a trace of each participating process and host. Trace and hardware-counter availability depend on permissions and tooling.",
+      "hardware": "DGX Spark GB10",
+      "symptom": "Unclear CPU versus GPU contribution on head or RPC worker"
+    },
+    {
+      "id": "plat-nsys-cli-reports",
+      "source_id": "plat-nv-nsys-cli",
+      "kind": "diagnostic",
+      "title": "Capture a CUDA timeline and summarize the report",
+      "finding": "The Nsight Systems CLI guide illustrates a bounded CUDA/NVTX capture with nsys profile and summaries for GPU kernels and CUDA APIs with nsys stats. A profile produces an .nsys-rep file that can also be exported to SQLite.",
+      "locator": "Example Single Command Lines > Limited trace only run, and Example Stats Command Sequences > Generate multiple reports",
+      "limitations": "The examples show capture mechanics. Compare timing with the original unprofiled workload when interpreting overhead.",
+      "hardware": "DGX Spark GB10",
+      "workload": "CUDA inference profiling",
+      "symptom": "Need to attribute elapsed time to GPU kernels, CUDA API calls, or idle intervals"
+    }
+  ]
+}

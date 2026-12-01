@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { lookupTracedMeasurement } from '../diagnosis/index.js';
 
 const run = promisify(execFile);
 const reader = fileURLToPath(new URL('./trace.py', import.meta.url));
@@ -35,7 +36,7 @@ async function attachLabTrials(trace, lookup) {
 
 /** Supply these read capabilities to RSI for an explicitly scoped set of development runs. */
 export function createM2ObservationAdapter({
-  factoryHome, developmentRunIds, originHome, verifyFiles = false, lookupLabTrials,
+  factoryHome, developmentRunIds, originHome, verifyFiles = false, lookupLabTrials, corpusPath, journal,
   python = process.platform === 'win32' ? 'python' : 'python3',
 }) {
   if (!factoryHome || !Array.isArray(developmentRunIds) ||
@@ -43,13 +44,16 @@ export function createM2ObservationAdapter({
     throw new TypeError('A Factory home and explicit development run IDs are required');
   }
   const scope = new Set(developmentRunIds);
-  async function readTrace(id) {
+  async function readFactoryTrace(id) {
     if (!scope.has(id)) throw new Error('Run outside configured development scope');
     const args = ['-I', '-B', reader, '--home', factoryHome, '--run-id', id];
     if (originHome) args.push('--origin-home', originHome);
     if (verifyFiles) args.push('--verify-files');
     const { stdout } = await run(python, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
-    const trace = JSON.parse(stdout);
+    return JSON.parse(stdout);
+  }
+  async function readTrace(id) {
+    const trace = await readFactoryTrace(id);
     if (lookupLabTrials) await attachLabTrials(trace, lookupLabTrials);
     return trace;
   }
@@ -65,5 +69,9 @@ export function createM2ObservationAdapter({
     }
     return runs;
   }
-  return { readTrace, readRuns };
+  async function lookupMeasurement(selector) {
+    const trace = await readFactoryTrace(selector.runId);
+    return lookupTracedMeasurement(trace, selector, { python, corpusPath, journal });
+  }
+  return { readTrace, readRuns, lookupMeasurement };
 }
