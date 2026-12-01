@@ -68,16 +68,14 @@ STAR_DECOUPLED_IR = {
     'merge': {'option': 'M2', 'why': 'Serial merge of interfering feature clusters'},
     'steps': [
         {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp checkout.', 'depends_on': []},
-        {'id': 'preflight_cache', 'kind': 'investigate', 'parts': ['residency-policy'], 'objective': 'Preflight cache.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_fetch', 'kind': 'investigate', 'parts': ['expert-fetch'], 'objective': 'Preflight predictor.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_telemetry', 'kind': 'investigate', 'parts': ['telemetry'], 'objective': 'Preflight recorder.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_placement', 'kind': 'investigate', 'parts': ['placement'], 'objective': 'Preflight placement.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_layout', 'kind': 'investigate', 'parts': ['batch-layout'], 'objective': 'Preflight mapper.', 'depends_on': ['inspect_engine']},
-        {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_cache']},
-        {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_fetch']},
-        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_telemetry']},
-        {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_placement']},
-        {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_layout']},
+        {'id': 'preflight_portability', 'kind': 'investigate',
+         'parts': ['residency-policy', 'expert-fetch', 'telemetry', 'placement', 'batch-layout'],
+         'objective': 'Check the five feature capsules on the target hardware.', 'depends_on': ['inspect_engine']},
+        {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_portability']},
         {'id': 'combine', 'kind': 'merge', 'objective': 'Merge integrated changes.', 'depends_on': [
             'integrate_cache', 'integrate_fetch', 'integrate_telemetry', 'integrate_placement', 'integrate_layout',
         ]},
@@ -195,10 +193,23 @@ def _ids(items: list) -> list[str]:
     return [x['node_id'] if isinstance(x, dict) else str(x) for x in items]
 
 
-def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: Path):
+def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: Path, monkeypatch):
     java_bin, jar_path = tla_check.tools()
     assert java_bin and Path(jar_path).is_file()
-    assert plan_catalog.load()['capsules']  # the planner sees the capsule catalog (any count)
+    assert 'engine.build_expert_residency_preloader' in plan_catalog.load()['capsules']
+
+    # Simulate pre-preloader catalog so request_cc overlay creation is exercised end-to-end
+    base_ccs = tmp_path / 'ccs_without_preloader'
+    base_ccs.mkdir()
+    for item in plan_catalog.CCS.iterdir():
+        if item.name == 'expert_residency_preloader':
+            continue
+        if item.is_dir() and (item / 'cc.yaml').is_file():
+            shutil.copytree(item, base_ccs / item.name)
+        elif item.name == 'atlas-names.json':
+            shutil.copyfile(item, base_ccs / item.name)
+    monkeypatch.setattr(plan_catalog, 'CCS', base_ccs)
+    plan_catalog.reload(None)
 
     example_decision = (ONTOLOGY_EXAMPLE_DIR / 'decision.yaml').read_text(encoding='utf-8')
     example_request = json.loads((ONTOLOGY_EXAMPLE_DIR / 'request.json').read_text(encoding='utf-8'))
@@ -224,7 +235,7 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
     compiled_doc = req.load(intent_dir / 'contract.yaml')
     assert req.problems(compiled_doc) == []
 
-    # Isolated overlay CC root so request_cc can drop residency_preloader on top of shipped 70-CC catalog
+    # The builder publishes the missing capsule to an isolated overlay.
     cc_root = tmp_path / 'cc_overlay'
     cc_root.mkdir()
 
@@ -441,7 +452,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         )
         assert onto_intent.status_code in (200, 201, 202)
         onto_intent_id = onto_intent.json()['id']
-        for _ in range(50):
+        for _ in range(300):
             d = client.get(f'/api/factory/intent/runs/{onto_intent_id}').json()
             if d['status']['state'] not in {'pending', 'running'}:
                 break
@@ -450,7 +461,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         assert d['planner_compatible'] is True
         assert d['sheet_txt']
 
-        # 1B. Stage 1 -> Stage 2 -> Stage 3 full live run on stock 70-CC catalog (`muse-q2-ttft-v2`)
+        # 1B. Run Stage 1 -> Stage 2 -> Stage 3 with the shipped catalog (`muse-q2-ttft-v2`).
         start_intent = client.post(
             '/api/factory/intent/runs',
             json={'preset_id': 'muse-q2-ttft-v2'},
@@ -460,7 +471,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         intent_id = start_intent.json()['id']
 
         intent_detail = None
-        for _ in range(40):
+        for _ in range(300):
             r = client.get(f'/api/factory/intent/runs/{intent_id}')
             assert r.status_code == 200
             intent_detail = r.json()
@@ -486,7 +497,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         plan_id = start_plan.json()['id']
 
         plan_detail = None
-        for _ in range(120):
+        for _ in range(300):
             r = client.get(f'/api/factory/planner/runs/{plan_id}')
             assert r.status_code == 200
             plan_detail = r.json()

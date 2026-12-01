@@ -1422,7 +1422,8 @@ function portFromEnv(name: string, fallback: number): number {
   return Number.isInteger(value) && value > 0 && value <= 65535 ? value : fallback
 }
 
-const frontendPort = portFromEnv('FRONTEND_PORT', 5173)
+// 5175 is the sole local web host port (see AGENTS.md); container images override via FRONTEND_PORT=5173.
+const frontendPort = portFromEnv('FRONTEND_PORT', 5175)
 const webPort = portFromEnv('WEB_PORT', 19000)
 const webTarget = `http://127.0.0.1:${webPort}`
 // In Vite development, reuse the Python OAuth receiver instead of maintaining

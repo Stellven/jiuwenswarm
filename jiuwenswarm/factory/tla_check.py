@@ -77,8 +77,8 @@ def _sha(path):
 
 def execution_model(document, *, max_parallel=None, attempts=None):
     """The execution contract for one graph: what the scheduler must keep for the proof to hold."""
-    max_parallel = max_parallel or MAX_PARALLEL
-    attempts = attempts or ATTEMPTS
+    max_parallel = MAX_PARALLEL if max_parallel is None else max_parallel
+    attempts = ATTEMPTS if attempts is None else attempts
     nodes = document['nodes']
     limits, exclusive = {}, {}
     for node in nodes:
@@ -91,17 +91,25 @@ def execution_model(document, *, max_parallel=None, attempts=None):
         if node['kind'] == 'build':
             held.add('builder')
         exclusive[node['node_id']] = sorted(held)
+    delivers = [n['node_id'] for n in nodes if n.get('kind') == 'deliver']
+    if not delivers:
+        raise ValueError('TaskGraph has no deliver node')
     return dict(max_parallel=max_parallel, default_attempts=attempts, limits=limits, exclusive=exclusive,
-                deliver=next(n['node_id'] for n in nodes if n['kind'] == 'deliver'),
+                deliver=delivers[0],
                 preds={n['node_id']: sorted(n.get('predecessors', [])) for n in nodes})
 
 
+def _tla_str(value):
+    from .tla_graph import _tla_escape
+    return f'"{_tla_escape(str(value))}"'
+
+
 def _set(values):
-    return '{' + ', '.join(f'"{v}"' for v in values) + '}'
+    return '{' + ', '.join(_tla_str(v) for v in values) + '}'
 
 
 def _function(mapping, render):
-    return '(' + ' @@ '.join(f'"{key}" :> {render(value)}' for key, value in mapping.items()) + ')'
+    return '(' + ' @@ '.join(f'{_tla_str(key)} :> {render(value)}' for key, value in mapping.items()) + ')'
 
 
 def plan_module(model):
@@ -111,7 +119,7 @@ def plan_module(model):
         'EXTENDS TaskGraphExec, TLC',
         f'PlanNodes == {_set(model["preds"])}',
         f'PlanPreds == {_function(model["preds"], _set)}',
-        f'PlanDeliver == "{model["deliver"]}"',
+        f'PlanDeliver == {_tla_str(model["deliver"])}',
         f'PlanLimit == {_function(model["limits"], str)}',
         f'PlanExclusive == {_function(model["exclusive"], _set)}',
         '====', ''])
@@ -137,16 +145,26 @@ def config(model, cooperative, invariants=INVARIANTS, properties=()):
 
 _STATE = re.compile(r'^State (\d+): <([^>]*)>')
 _ENTRY = re.compile(r'(\w+) \|-> ("[a-z]+"|\d+)')
+_FN_ENTRY = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:>\s*("[a-z]+"|\d+)')
 
 
 def _variables(block):
     """{'st': {node: phase}, 'att': {node: n}} from one printed TLC state."""
     values = {}
     for name in ('st', 'att'):
-        # Node maps print as records: [a |-> "waiting", b |-> 1]; values never contain brackets.
+        # Identifier-keyed maps print as records: [a |-> "waiting", b |-> 1];
+        # hyphenated / non-identifier keys print as functions: ("a-b" :> "waiting" @@ ...).
         match = re.search(r'/\\ ' + name + r' = (\[[^\]]*\])', block)
         if match:
             values[name] = {k: v.strip('"') if v.startswith('"') else int(v) for k, v in _ENTRY.findall(match.group(1))}
+            continue
+        fn_match = re.search(r'/\\ ' + name + r' = \((.*?)\)(?=\n(?:/\\ |[^ /]|\s*\Z)|\Z)', block, re.S)
+        if fn_match:
+            from .tla_graph import _decode_str
+            values[name] = {
+                _decode_str('"' + k + '"'): (v.strip('"') if v.startswith('"') else int(v))
+                for k, v in _FN_ENTRY.findall(fn_match.group(1))
+            }
     return values
 
 
@@ -158,11 +176,17 @@ def parse_trace(output):
         if match:
             current = dict(state=int(match.group(1)), action=match.group(2).split(' ')[0], text='')
             states.append(current)
+        elif 'is violated by the initial state:' in line:
+            current = dict(state=1, action='Initial', text='')
+            states.append(current)
         elif line.startswith('Back to state') and current is not None:
             states.append(dict(state=-1, action='loop', text=line))
             current = None
         elif current is not None:
-            current['text'] += line + '\n'
+            if line.startswith('Finished in ') or re.match(r'^[\d,]+ states generated', line):
+                current = None
+            else:
+                current['text'] += line + '\n'
     for state in states:
         state.update(_variables(state.pop('text', '')))
     return states
@@ -181,7 +205,7 @@ def blocked(state, model):
         if unfinished:
             continue  # waiting on others is a consequence, not a cause
         limit = model['limits'].get(node)
-        if att.get(node, 0) >= limit:
+        if limit is not None and att.get(node, 0) >= limit:
             reasons.append(f'{node} cannot start: it has used {att.get(node, 0)} of {limit} allowed attempts'
                            + (' (its attempt limit is 0)' if limit == 0 else ''))
         elif set(model['exclusive'].get(node, [])) & held:
@@ -249,11 +273,12 @@ def _violation(output, model):
 def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None):
     java, jar = tools()
     started = time.time()
+    effective_timeout = TIMEOUT_S if timeout is None else timeout
     try:
         result = subprocess.run(
-            [java, '-XX:+UseParallelGC', '-cp', str(jar), 'tlc2.TLC', '-workers', 'auto', '-cleanup',
+            [java, '-Xmx4g', '-XX:+UseParallelGC', '-cp', str(jar), 'tlc2.TLC', '-workers', 'auto', '-cleanup',
              '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module],
-            cwd=directory, capture_output=True, text=True, timeout=timeout or TIMEOUT_S, check=False)
+            cwd=directory, capture_output=True, text=True, timeout=effective_timeout, check=False)
         output, timed_out = result.stdout + result.stderr, False
     except subprocess.TimeoutExpired as exc:
         parts = [p.decode('utf-8', 'replace') if isinstance(p, bytes) else (p or '') for p in (exc.stdout, exc.stderr)]
@@ -303,7 +328,43 @@ def check_graph_tla(tla_source_or_path, directory, *, max_parallel=None, attempt
     parsed = parse_taskgraph_tla(text)
     model = dict(parsed['execution_model'])
     if max_parallel is not None or attempts is not None:
-        model = execution_model(parsed['node_contracts'], max_parallel=max_parallel, attempts=attempts)
+        from .tla_graph import render_graph_tla
+        orig_limits = dict(parsed['execution_model'].get('limits') or {})
+        eff_parallel = model.get('max_parallel') if max_parallel is None else max_parallel
+        if attempts is not None:
+            model = execution_model(parsed['node_contracts'], max_parallel=eff_parallel, attempts=attempts)
+        else:
+            # Preserve every node's original Limit from the parsed Graph.tla when only max_parallel is overridden.
+            nodes = parsed['node_contracts']['nodes']
+            non_build_limits = [orig_limits[n['node_id']] for n in nodes if n.get('kind') != 'build' and n['node_id'] in orig_limits]
+            inferred_default = min(non_build_limits) if non_build_limits else model.get('default_attempts', ATTEMPTS)
+            model = execution_model(parsed['node_contracts'], max_parallel=eff_parallel, attempts=inferred_default)
+            for nid, lim in orig_limits.items():
+                if nid in model['limits']:
+                    model['limits'][nid] = lim
+        if parsed['execution_model'].get('exclusive'):
+            model['exclusive'] = {
+                nid: sorted(parsed['execution_model']['exclusive'].get(nid, model['exclusive'][nid]))
+                for nid in model['exclusive']
+            }
+        stub_input = {
+            'contract': {'id': parsed.get('task_id') or 'task'},
+            'objective': {'request': parsed.get('objective') or 'Compiled inference engine task graph'},
+            'execution_constraints': {'allowed_effects': list(parsed.get('allowed_effects') or [])},
+        }
+        text = render_graph_tla(
+            parsed['node_contracts'],
+            stub_input,
+            parsed.get('plan'),
+            max_parallel=model['max_parallel'],
+            attempts=model['default_attempts'],
+            exclusive_override=model['exclusive'],
+        )
+        if attempts is None and orig_limits:
+            from .tla_graph import _fmt_str
+            limit_entries = [f'    {_fmt_str(nid)} :> {int(model["limits"][nid])}' for nid in model['limits']]
+            limit_block = 'Limit == (\n' + '\n @@\n'.join(limit_entries) + '\n)'
+            text = re.sub(r'Limit == \(\n.*?\n\)', lambda _m: limit_block, text, count=1, flags=re.S)
     graph_file = directory / 'Graph.tla'
     graph_file.write_text(text, encoding='utf-8')
     return _execute_tlc_runs(

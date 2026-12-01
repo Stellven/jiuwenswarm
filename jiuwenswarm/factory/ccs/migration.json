@@ -462,6 +462,12 @@
       "old_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38",
       "new_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38",
       "initial_canonical_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38"
+    },
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "old_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7",
+      "new_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7",
+      "initial_canonical_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7"
     }
   ],
   "new_packages": [

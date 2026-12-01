@@ -51,7 +51,8 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [autoChain, setAutoChain] = useState(false);
-  const [capsulesCount, setCapsulesCount] = useState<number>(70);
+  const [capsulesCount, setCapsulesCount] = useState<number | null>(null);
+  const catalogLabel = capsulesCount ? `${capsulesCount}-CC` : 'CC';
 
   useEffect(() => {
     if (i18n.resolvedLanguage !== 'en') {
@@ -184,7 +185,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
             <span className="sf-stage-num">{handoffPlanSucceeded ? '✓' : t('softwareFactory.stages.planner.num')}</span>
             <span className="sf-stage-copy">
               <strong>{t('softwareFactory.stages.planner.title')}</strong>
-              <small>{t('softwareFactory.stages.planner.subtitle')}</small>
+              <small>{t('softwareFactory.stages.planner.subtitle', { catalogLabel })}</small>
             </span>
           </button>
 
@@ -221,7 +222,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
             className={`sf-util-btn ${activeUtility === 'capsules' ? 'is-active' : ''}`}
             data-testid="sf-util-capsules"
           >
-            {t('softwareFactory.views.capsules')} ({capsulesCount})
+            {t('softwareFactory.views.capsules')}{capsulesCount !== null ? ` (${capsulesCount})` : ''}
           </a>
           <a
             href={plannerHref(handoffPlanId, 'ablation')}
@@ -884,7 +885,9 @@ function SchedulerStage({
           <div>
             <h1 style={{ fontSize: 18, margin: 0 }}>{t('softwareFactory.scheduler.title')}</h1>
             <p className="factory-muted" style={{ marginTop: 4, fontSize: 12.5 }}>
-              {t('softwareFactory.scheduler.description')}
+              {t('softwareFactory.scheduler.description', {
+                catalogLabel: capsules.length > 0 ? `${capsules.length}-CC` : 'CC',
+              })}
             </p>
           </div>
           <button

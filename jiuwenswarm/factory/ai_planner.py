@@ -49,14 +49,14 @@ contracts, proves static checks and internal 2-pass TLC, and outputs verified st
 Reply with one JSON object (a factory.plan-ir/1) and nothing else."""
 
 RULES = """How to decide (Task-Driven Decoupled Planning):
-1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using scope.parts and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json.
+1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead).
 2. Capability gap escalation: if any changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: When selection.missing_capabilities is empty and every changed part is already resolved in selection.cc_resolution.part_to_capsule, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notes—handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
-3. preflight: one {"part" (or "unit"), "add", "why"} for every resolved part/unit whose bound capsule has a hardware risk in selection.risks. add=true requires adding a corresponding preflight_<unit_or_part> step (kind="investigate" or "inspect", parts=["<part>"], depends_on=["inspect_engine"]) before that part's integrate step.
-4. merge: {"option", "why"} choosing one of M1/M2/M3 when >=2 code-diff units are active; omit when 0 or 1. Heavy shared files favour M2.
+3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every resolved part/unit whose bound capsule has a hardware risk in selection.risks. When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
+4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units are active (never pick an option absent from selection.merge_options); omit when 0 or 1. Declare a single combine step (id="combine", kind="merge") depending on the integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
 5. priority (optional): [[part_or_unit_a, part_or_unit_b], ...] to order one integration before another.
-6. steps: non-empty ordered list of TaskGraph steps defining how the task executes end-to-end. Each step has {"id", "kind", "objective", "depends_on"} plus optional {"parts", "needs", "feature", "limits", "criteria", "outputs", "workspace"} (and optional explicit "capsules" only when overriding specific helper CCs):
+6. steps: concise ordered list of AT MOST 16 TaskGraph steps total (keeping total node turns within the task's max_turns budget and TLC state exploration fast). Each step has {"id", "kind", "objective", "depends_on"} plus optional {"parts", "needs", "feature", "limits", "criteria", "outputs", "workspace"} (and optional explicit "capsules" only when overriding specific helper CCs):
    - kind must be one of inspect, investigate, integrate, merge, build, measure, decide, tune, accept, report, deliver.
-   - Typical structure: inspect (inspect_engine) -> optional preflight_<part/unit> -> integrate (with parts=[...]) / tool build -> merge (combine) when >=2 diff units -> packaging build (build_candidate) -> optional measure/accept/tune -> terminal leaf deliver (kind="deliver", exactly one).
+   - Typical structure (6-13 steps): inspect_engine -> consolidated preflight_portability (when risks exist) -> one integrate_<part> step per changed part (plus tool build step if a converter tool CC is resolved) -> combine (kind="merge") when >=2 diff units -> single packaging build_candidate (do NOT add separate build_reference or build_instruments steps; factory.lab_manager owns stock reference arms and lab runtime execution) -> at most 1-2 post-build measure/accept steps (or direct handoff when lab runs all measurements) -> terminal leaf deliver (kind="deliver", exactly one).
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults."""
 
@@ -164,6 +164,20 @@ class PlanningRun:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.status = dict(state='pending', round=0, rounds=ROUNDS, created=time.time())
+
+    @classmethod
+    def load(cls, directory):
+        """Load an existing ``status.json`` when present so updates never wipe prior metadata."""
+        run = cls(directory)
+        status_path = run.directory / 'status.json'
+        if status_path.is_file():
+            try:
+                existing = json.loads(status_path.read_text(encoding='utf-8'))
+                if isinstance(existing, dict):
+                    run.status = existing
+            except (OSError, ValueError):
+                pass
+        return run
 
     def update(self, **changes):
         self.status.update(changes, updated=time.time())
@@ -294,11 +308,22 @@ async def _handle_capability_gaps(
     new_selection = plan_select.context(task_input, new_catalog)
     _write(run.directory / 'selection.json', new_selection)
     _write(run.directory / 'cc_resolution.json', new_selection['cc_resolution'])
+    builtin_root = str(plan_catalog.CCS.resolve())
+    overlay_roots = [r for r in (new_catalog.get('roots') or []) if str(Path(r).resolve()) != builtin_root]
+    resolved_cc_root = (
+        str(Path(cc_root).resolve())
+        if cc_root
+        else (
+            str(Path(resp['cc_root']).resolve())
+            if isinstance(resp, dict) and resp.get('cc_root')
+            else (overlay_roots[-1] if overlay_roots else None)
+        )
+    )
     req_entry.update(
         fulfilled=True,
         validated_ccs=validated_ids,
         catalog_sha256=new_catalog['sha256'],
-        cc_root=str(Path(cc_root).resolve()) if cc_root else (resp.get('cc_root') if isinstance(resp, dict) else None),
+        cc_root=resolved_cc_root,
     )
     if req_entry.get('cc_root'):
         record['cc_root'] = req_entry['cc_root']
@@ -324,11 +349,30 @@ async def _handle_capability_gaps(
         # Remaining capability gap after partial build -> update request & park cleanly
         rem_req = cc_request.build_request(task_input, new_selection, new_catalog)
         _write(req_path, rem_req)
+        record.setdefault('cc_requests', []).append({
+            'request_id': rem_req['request_id'],
+            'created_at': rem_req['created_at'],
+            'missing_capabilities': list(rem_req['missing_capabilities']),
+            'blocked_obligations': list(rem_req['blocked_obligations']),
+            'fulfilled': False,
+        })
         record['outcome'] = 'awaiting_cc'
         _write(run.directory / 'plan-record.json', record)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.parked_awaiting_cc',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            cc_request_id=rem_req['request_id'],
+            missing_capabilities=list(rem_req['missing_capabilities']),
+            blocked_obligations=list(rem_req['blocked_obligations']),
+        )
         run.update(
             state='awaiting_cc',
             phase=None,
+            error=None,
             cc_request_id=rem_req['request_id'],
             cc_request_path=str(req_path),
             missing_capabilities=list(rem_req['missing_capabilities']),
@@ -377,6 +421,8 @@ async def _run_synthesis_rounds(
         entry = dict(round=number, prompt_sha256=_sha(prompt), started=time.time())
         try:
             reply = await invoke(prompt, SYSTEM)
+            if not isinstance(reply, dict) or not isinstance(reply.get('text'), str):
+                raise ValueError('Model reply must be a dict with a string "text" field')
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
             entry.update(finished=time.time(), error=reason)
@@ -449,10 +495,11 @@ async def _run_synthesis_rounds(
                 previous_ir = copy.deepcopy(ir)
                 catalog, selection, parked = await _handle_capability_gaps(
                     run, task_input, selection, catalog, record,
-                    request_cc=request_cc, cc_root=cc_root, model_gaps=ir['missing_capabilities'],
+                    request_cc=request_cc, cc_root=record.get('cc_root') or cc_root, model_gaps=ir['missing_capabilities'],
                 )
                 if parked:
                     return run.status
+                cc_root = record.get('cc_root') or cc_root
                 feedback = None
                 continue
         elif not problem and isinstance(ir, dict) and 'unrealizable' in ir:
@@ -522,6 +569,28 @@ async def _run_synthesis_rounds(
                 )
                 run.update(state='failed', phase=None, error=f'TLC unavailable: {exc}', finished=time.time())
                 return run.status
+            except (RuntimeError, ValueError) as exc:
+                reason = str(exc) or type(exc).__name__
+                entry.update(finished=time.time(), reply_sha256=_sha(reply['text']), usage=reply.get('usage'),
+                             layer='tla', error=reason)
+                record['rounds'].append(entry)
+                record['outcome'] = 'failed'
+                _write(folder / 'result.json', dict(layer='tla', error=reason, problems=[reason], warnings=[], nodes=0, verification=None))
+                _write(run.directory / 'plan-record.json', record)
+                footage.append_event(
+                    run.directory,
+                    'planner',
+                    'planner.terminated',
+                    intent_run_id=intent_id,
+                    planner_run_id=plan_id,
+                    task_id=tid,
+                    round_num=number,
+                    outcome='failed',
+                    state='failed',
+                    error=reason,
+                )
+                run.update(state='failed', phase=None, error=reason[:400], finished=time.time())
+                return run.status
         result = dict(layer=layer, problems=problems, warnings=warnings,
                       nodes=len(compiled['node_contracts']['nodes']) if compiled else 0,
                       verification=_verification_summary(verification))
@@ -530,7 +599,7 @@ async def _run_synthesis_rounds(
         record['rounds'].append(entry)
         _write(folder / 'result.json', result)
         if ir is not None:
-            _write(folder / 'ir.json', ir)
+            _write(folder / 'ir.json', compiled.get('resolved_ir', ir) if isinstance(compiled, dict) else ir)
         _write(run.directory / 'plan-record.json', record)
         repair_diff = footage.diff_plan_ir(previous_ir, ir) if isinstance(ir, dict) else None
         round_tla_sha = footage.sha256_file(folder / 'tla' / 'Graph.tla')
@@ -547,10 +616,7 @@ async def _run_synthesis_rounds(
         )
         if not problems:
             try:
-                footage.append_event(
-                    run.directory,
-                    'planner',
-                    'planner.round_evaluated',
+                round_eval_event = dict(
                     intent_run_id=intent_id,
                     planner_run_id=plan_id,
                     task_id=tid,
@@ -569,7 +635,16 @@ async def _run_synthesis_rounds(
                 )
                 if isinstance(ir, dict):
                     previous_ir = copy.deepcopy(ir)
-                return _accept(run, task_input, ir, compiled, warnings, record, verification)
+                return _accept(
+                    run,
+                    task_input,
+                    ir,
+                    compiled,
+                    warnings,
+                    record,
+                    verification,
+                    round_evaluated_event=round_eval_event,
+                )
             except ValueError as exc:
                 problems = [f'jiuwenswarm-factory init would refuse this graph: {exc}']
                 layer = 'init'
@@ -670,7 +745,7 @@ async def synthesize(
         return run.status
 
     cc_root_str = str(Path(cc_root).resolve()) if cc_root else None
-    catalog = plan_catalog.load(cc_root)
+    catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
     selection = plan_select.context(task_input, catalog)
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
@@ -743,6 +818,7 @@ async def synthesize(
     run.update(
         state='running',
         requirements_id=tid,
+        rounds=rounds,
         started=time.time(),
         **({'cc_root': cc_root_str} if cc_root_str else {}),
         **({'intent_run_id': intent_run_id} if intent_run_id else {}),
@@ -758,17 +834,16 @@ async def synthesize(
 
     return await _run_synthesis_rounds(
         run, task_input, selection, catalog, record,
-        invoke=invoke, request_cc=request_cc, cc_root=cc_root, rounds=rounds, start_round=1,
+        invoke=invoke, request_cc=request_cc, cc_root=record.get('cc_root') or cc_root, rounds=rounds, start_round=1,
     )
 
 
 async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS):
     """Resume an ``awaiting_cc`` planning run after the CC Library builds the missing CC."""
     invoke = invoke or codex_invoke
-    run = PlanningRun(directory)
-    status_path = run.directory / 'status.json'
-    if status_path.is_file():
-        run.status = json.loads(status_path.read_text(encoding='utf-8'))
+    run = PlanningRun.load(directory)
+    if run.status.get('state') in {'succeeded', 'rejected'}:
+        raise ValueError(f'Cannot resume planning run in terminal state {run.status.get("state")!r}')
     record_path = run.directory / 'plan-record.json'
     record = json.loads(record_path.read_text(encoding='utf-8')) if record_path.is_file() else dict(
         format='factory.plan-record/1', planner=PLANNER, rounds=[],
@@ -827,10 +902,36 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         missing_capabilities=selection.get('missing_capabilities', []),
     )
 
+    if selection['unrealizable']:
+        unr_err = 'unrealizable_requirement: ' + '; '.join(selection['unrealizable'])
+        record['outcome'] = 'rejected'
+        _write(run.directory / 'plan-record.json', record)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.terminated',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            outcome='rejected',
+            state='rejected',
+            error=unr_err,
+            problems=list(selection['unrealizable']),
+        )
+        run.update(state='rejected', phase=None, error=unr_err, finished=time.time())
+        return run.status
+
     if selection.get('missing_capabilities'):
         if request_cc is None:
             cc_req = cc_request.build_request(task_input, selection, catalog)
             _write(run.directory / 'cc_request.json', cc_req)
+            record.setdefault('cc_requests', []).append({
+                'request_id': cc_req['request_id'],
+                'created_at': cc_req['created_at'],
+                'missing_capabilities': list(cc_req['missing_capabilities']),
+                'blocked_obligations': list(cc_req['blocked_obligations']),
+                'fulfilled': False,
+            })
             record['outcome'] = 'awaiting_cc'
             _write(run.directory / 'plan-record.json', record)
             footage.append_event(
@@ -843,9 +944,21 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
                 source='resume_check',
                 cc_request=cc_req,
             )
+            footage.append_event(
+                run.directory,
+                'planner',
+                'planner.parked_awaiting_cc',
+                intent_run_id=intent_id,
+                planner_run_id=plan_id,
+                task_id=tid,
+                cc_request_id=cc_req['request_id'],
+                missing_capabilities=list(cc_req['missing_capabilities']),
+                blocked_obligations=list(cc_req['blocked_obligations']),
+            )
             run.update(
                 state='awaiting_cc',
                 phase=None,
+                error=None,
                 cc_request_id=cc_req['request_id'],
                 cc_request_path=str(run.directory / 'cc_request.json'),
                 missing_capabilities=list(cc_req['missing_capabilities']),
@@ -858,14 +971,15 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         )
         if parked:
             return run.status
+        effective_cc_root = record.get('cc_root') or effective_cc_root
 
     if not selection.get('missing_capabilities') and record.get('cc_requests'):
         record['cc_requests'][-1]['fulfilled'] = True
         record['cc_requests'][-1]['catalog_sha256'] = catalog['sha256']
     _write(run.directory / 'plan-record.json', record)
-    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[])
     start_round = max([int(r.get('round', 0)) for r in (record.get('rounds') or []) if isinstance(r, dict)], default=0) + 1
     end_round = max(start_round + rounds - 1, rounds)
+    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[], rounds=end_round)
     return await _run_synthesis_rounds(
         run, task_input, selection, catalog, record,
         invoke=invoke, request_cc=request_cc, cc_root=effective_cc_root, rounds=end_round, start_round=start_round,
@@ -875,16 +989,13 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
 def _source_commit_info(engine: dict) -> tuple[str, bool]:
     """Return ``(resolved_revision, is_pinned_sha40)`` for ``subject.engine.revision``."""
     raw_rev = str(engine.get('revision') or '').strip()
-    resolved = raw_rev or 'HEAD'
-    is_pinned = bool(re.fullmatch(r'[0-9a-f]{40}', resolved))
-    return resolved, is_pinned
-
+    if req.is_pinned_commit_sha(raw_rev):
+        return raw_rev.lower(), True
+    return (raw_rev or 'HEAD'), False
 
 
 def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None):
-    """Build a downstream ``task.json`` envelope pointing at verified ``contract.json`` + ``plan.json``. The run keeps
-    what the TLC proof assumed (``constraints.parallel``): at most ``max_parallel`` nodes at once and the exclusive
-    resources each node holds; how many nodes actually run at once (``max_nodes``) stays the operator's choice."""
+    """Build the scheduler's task envelope, including the parallelism and resources assumed by TLC."""
     first_cap = next(
         ((n.get('work') or {}).get('capability', '')
          for n in compiled['node_contracts']['nodes']
@@ -895,7 +1006,12 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         comp_cc = first_cap.rsplit('.', 1)[0] if '.' in first_cap else first_cap
     else:
         comp_cc = next(
-            (c for n in compiled['node_contracts']['nodes'] for c in ((n.get('work') or {}).get('helpful_ccs') or []) if c),
+            (
+                c
+                for n in compiled['node_contracts']['nodes']
+                for c in ((n.get('work') or {}).get('eligible_ccs') or (n.get('work') or {}).get('helpful_ccs') or [])
+                if c
+            ),
             'factory.source_workbench',
         )
     engine = req.engine_info(task_input)
@@ -908,12 +1024,16 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         source_revision_status='pinned_sha40' if is_pinned else f'unpinned:{resolved_rev}',
         **({'source_repository': str(engine['repository'])} if engine.get('repository') else {}),
     )
+    constraints: dict = dict(owned_checkout_only=True)
+    if isinstance(execution_model, dict) and 'max_parallel' in execution_model and 'exclusive' in execution_model:
+        constraints['parallel'] = dict(
+            max_parallel=int(execution_model['max_parallel']),
+            exclusive=dict(execution_model['exclusive']),
+        )
     return dict(
         task_id=req.input_id(task_input),
         objective=req.objective_text(task_input),
-        constraints=dict(owned_checkout_only=True, **({'parallel': dict(
-            max_parallel=int(execution_model['max_parallel']), exclusive=execution_model['exclusive'])}
-            if execution_model else {})),
+        constraints=constraints,
         allowed_effects=list(ec['allowed_effects']),
         target=target['profile'],
         budget=dict(ec['budget']),
@@ -929,7 +1049,21 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
     )
 
 
-def _accept(run, task_input, ir, compiled, warnings, record, verification):
+def deliverable_bundle(directory: str | Path) -> dict:
+    """Load the verified 4-file Stage 2 -> Stage 3 deliverable bundle ``{graph, contract, plan, task}``."""
+    root = Path(directory).expanduser().resolve()
+    names = {'graph': 'graph.json', 'contract': 'contract.json', 'plan': 'plan.json', 'task': 'task.json'}
+    missing = [fname for fname in names.values() if not (root / fname).is_file()]
+    if missing:
+        raise ValueError(f'Planner deliverable bundle incomplete in {root}: missing {missing}')
+    return {
+        'schema': 'factory.planner-bundle/1',
+        'planner_run_id': root.name,
+        **{key: json.loads((root / fname).read_text(encoding='utf-8')) for key, fname in names.items()},
+    }
+
+
+def _accept(run, task_input, ir, compiled, warnings, record, verification, *, round_evaluated_event=None):
     engine = req.engine_info(task_input)
     resolved_rev, is_pinned = _source_commit_info(engine)
     effective_warnings = list(warnings)
@@ -961,6 +1095,9 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification):
         plan_path.unlink(missing_ok=True)
         raise
 
+    if round_evaluated_event is not None:
+        footage.append_event(run.directory, 'planner', 'planner.round_evaluated', **round_evaluated_event)
+
     exec_model = dict(
         verification['execution_model'],
         proven=[
@@ -984,7 +1121,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification):
     )
     _write(graph_path, graph)
     _write(verification_path, verification)
-    _write(task_path, _task_bundle(task_input, compiled, contract_path, plan_path, verification['execution_model']))
+    _write(task_path, _task_bundle(task_input, compiled, contract_path, plan_path, verification.get('execution_model')))
     norm_ir = compiled.get('resolved_ir', ir) if isinstance(compiled, dict) else ir
     _write(run.directory / 'ir.json', norm_ir)
     _write(run.directory / 'derivation.json', compiled['derivation'])
@@ -1048,7 +1185,13 @@ def replay(directory):
     catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
     selection = plan_select.context(task_input, catalog)
     verdicts = []
-    for folder in sorted((directory / 'rounds').iterdir(), key=lambda p: int(p.name)):
+    rounds_root = directory / 'rounds'
+    round_dirs = (
+        sorted((p for p in rounds_root.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name))
+        if rounds_root.is_dir()
+        else []
+    )
+    for folder in round_dirs:
         if not (folder / 'reply.txt').is_file():
             continue
         ir, problem = parse_reply((folder / 'reply.txt').read_text(encoding='utf-8'))
@@ -1084,10 +1227,12 @@ def runs(root):
         for folder in root.iterdir():
             if PLAN_ID.fullmatch(folder.name) and (folder / 'status.json').is_file():
                 try:
-                    found.append(dict(id=folder.name, **json.loads((folder / 'status.json').read_text(encoding='utf-8'))))
-                except ValueError:
+                    data = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
                     continue
-    return sorted(found, key=lambda r: r.get('created', 0), reverse=True)
+                if isinstance(data, dict):
+                    found.append({**data, 'id': folder.name})
+    return sorted(found, key=lambda r: r.get('created') or 0, reverse=True)
 
 
 def default_root():

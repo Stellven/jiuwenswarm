@@ -131,6 +131,12 @@ export type PlanStatus = {
   started?: number;
   finished?: number;
   problems?: string[];
+  last_problems?: string[];
+  cc_root?: string | null;
+  cc_request_id?: string | null;
+  cc_request_path?: string | null;
+  missing_capabilities?: string[];
+  blocked_obligations?: string[];
 };
 export type PlanSummary = PlanStatus & { id: string };
 export type TlcRun = {
@@ -154,7 +160,7 @@ export type RoundVerification = { passed: boolean; runs: TlcRun[]; execution_mod
 export type PlanRound = {
   round: number;
   finished: boolean;
-  layer: 'ir' | 'parse' | 'static' | 'tla' | 'init' | 'passed' | null;
+  layer: 'ir' | 'parse' | 'static' | 'tla' | 'init' | 'passed' | 'missing_capabilities' | 'unrealizable' | null;
   problems: string[];
   warnings: string[];
   verification: RoundVerification;
@@ -230,11 +236,24 @@ export type PlanIr = {
   selected_capsules?: Array<{ capsule: string; why: string }>;
   unrealizable?: { why: string };
   units?: Array<{ id: string; capsules: string[] }>;
-  preflight?: Array<{ unit: string; add: boolean; why: string }>;
+  preflight?: Array<{ unit?: string; part?: string; add: boolean; why: string }>;
   merge?: { option: string; why: string };
   priority?: string[][];
   criteria?: Record<string, string[]>;
   limits?: Record<string, Record<string, number>>;
+};
+export type CcRequestGap = {
+  part: string;
+  requested_feature?: string;
+  required_behavior?: string;
+  obligations?: Array<{ id: string; form?: string; statement?: string }>;
+};
+export type CcRequestDocument = {
+  schema?: string;
+  request_id?: string;
+  missing_capabilities?: string[];
+  blocked_obligations?: string[];
+  gaps?: CcRequestGap[];
 };
 export type PlanDetail = {
   selection: Selection | null;
@@ -243,13 +262,16 @@ export type PlanDetail = {
   id: string;
   status: PlanStatus;
   requirements: TaskInputDocument | null;
+  raw_yaml?: string | null;
   rounds: PlanRound[];
   graph: JsonRecord | null;
   plan: JsonRecord | null;
   node_contracts: JsonRecord | null;
   comparison: Comparison | null;
   record: JsonRecord | null;
-  verification: (JsonRecord & { runs: TlcRun[]; execution_model: ExecutionModel }) | null;
+  cc_request?: CcRequestDocument | null;
+  cc_resolution?: JsonRecord | null;
+  verification: (JsonRecord & { passed?: boolean; spec_sha256?: string; runs: TlcRun[]; execution_model: ExecutionModel }) | null;
   graph_tla_info?: GraphTlaInfo | null;
   footage_available?: boolean;
   outputs: Record<string, string>;
@@ -536,6 +558,7 @@ export const plannerApi = {
   detail: (id: string) => request<PlanDetail>(`/runs/${encodeURIComponent(id)}`),
   ablationReportUrl: () => `${getApiBase()}/api/factory/planner/ablation/report.html`,
   graphJsonUrl: (id: string) => `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/graph.json`,
+  bundleJsonUrl: (id: string) => `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/bundle.json`,
   graphTlaUrl: (id: string) => `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/graph.tla`,
   footageUrl: (id: string, format: 'json' | 'jsonl' = 'jsonl') =>
     `${getApiBase()}/api/factory/planner/runs/${encodeURIComponent(id)}/footage?format=${encodeURIComponent(format)}`,
@@ -570,5 +593,11 @@ export const plannerApi = {
         contract_yaml: contractYaml,
         ...(intentRunId ? { intent_run_id: intentRunId } : {}),
       }),
+    }),
+  resume: (id: string, ccRoot?: string) =>
+    request<{ id: string }>(`/runs/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(ccRoot ? { cc_root: ccRoot } : {}),
     }),
 };

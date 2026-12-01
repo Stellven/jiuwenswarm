@@ -87,10 +87,12 @@ class FactoryIntentService:
         directory = self._directory(intent_id)
         status = self._status(intent_id, _read_json(directory / 'status.json') or {})
         rounds = []
-        for folder in sorted(
-            (directory / 'rounds').glob('*'),
-            key=lambda p: int(p.name) if p.name.isdigit() else 0,
-        ):
+        rounds_root = directory / 'rounds'
+        round_dirs = sorted(
+            (p for p in rounds_root.iterdir() if p.is_dir() and p.name.isdigit()),
+            key=lambda p: int(p.name),
+        ) if rounds_root.is_dir() else []
+        for folder in round_dirs:
             res = _read_json(folder / 'result.json') or {}
             rounds.append({
                 'round': int(folder.name),
