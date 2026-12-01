@@ -312,6 +312,7 @@ class MailboxServer(ThreadingHTTPServer):
         if not any(tokens.values()):
             raise ValueError('The lab mailbox server needs at least one token')
         self.mailbox, self.tokens, self.max_file, self.log = mailbox, tokens, max_file, log
+        mailbox.background = True  # shard assembly never runs inside a request (Mailbox.assemble_shards)
         self.post_lock = threading.Lock()
         self._locks, self._locks_guard = {}, threading.Lock()
         super().__init__(address, _Handler)

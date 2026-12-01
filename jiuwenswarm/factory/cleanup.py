@@ -837,7 +837,7 @@ def _pins(command, raw):
             if args.release:
                 from .release import blobs
                 document = json.loads(Path(args.release).read_text())
-                digests += [row['sha256'] for row in blobs(document.get('document', document))]
+                digests += [row['sha256'] for row in blobs(document.get('document', document), parts=True)]  # shard parts too
             print(store.pin(args.name, digests, args.view, args.note))
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)

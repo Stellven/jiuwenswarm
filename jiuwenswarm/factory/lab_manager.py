@@ -448,7 +448,7 @@ class LabManager:
 
     # ---- releases ---------------------------------------------------------------------
     def release(self, task_id, source_artifact=None, pack_manifest=None, pack_files=(), pack_root=None,
-                engine=None, launch=None, workload=(), regenerate=None, contract_id=None, shard_parts=False):
+                engine=None, launch=None, workload=(), regenerate=None, contract_id=None, shard_parts=True):
         """Seal a ``factory.release/1`` from factory results; return its digest and size.
 
         ``source_artifact`` is a stored source bundle (``source_bundle``). The pack comes from a
@@ -458,8 +458,9 @@ class LabManager:
         ``platform``, ``profile``, ``executable`` {path, sha256} and ``repository``.
         ``launch`` maps arms to {argv, env, mounts, limits}. Local paths stay in the factory:
         the release names content only, and the paths are kept in a private source map.
-        ``shard_parts`` seals every GGUF shard with its header and data parts (pack_parts.py), so a later
-        release whose shards differ only in metadata moves only the header parts.
+        ``shard_parts`` (default on) seals every GGUF shard with its header and data parts (pack_parts.py), so
+        a later release whose shards differ only in metadata moves only the header parts, and a dropped transfer
+        resumes per part. It reads each shard once more while sealing; ``False`` skips that.
         """
         from . import release as rel
         task = self.store.get_task(task_id)
@@ -549,9 +550,19 @@ class LabManager:
         started = _time.monotonic()
         moved = push(self.mailbox, request_id, items)
         if lacking:
-            still = self.mailbox.blobs_missing(request_id, [dict(sha256=s, size=partable[s]['size']) for s in lacking])
+            # The lab installs a shard once its parts hash to it, off its request threads: poll until every shard
+            # is in, allowing time to read and write each one (ASSEMBLY_BYTES_S) and a floor for small packs.
+            wanted = [dict(sha256=s, size=partable[s]['size']) for s in lacking]
+            deadline = _time.monotonic() + ASSEMBLY_FLOOR_S + sum(w['size'] for w in wanted) / ASSEMBLY_BYTES_S
+            pause = 0.2
+            while True:
+                still = self.mailbox.blobs_missing(request_id, wanted)
+                if not still or _time.monotonic() >= deadline:
+                    break
+                _time.sleep(pause)
+                pause = min(pause * 2, 10)
             if still:
-                raise ValueError('the lab manager did not install shards from their parts: '
+                raise ValueError('the lab manager did not install shards from their parts in time: '
                                  + ', '.join(partable[r['sha256']]['name'] for r in still))
             moved['assembled'] = len(lacking)
         moved['seconds'] = round(_time.monotonic() - started, 3)
@@ -771,6 +782,10 @@ class LabManager:
                     evidence_id=observation['obs_id'], report=values)
 
 
+ASSEMBLY_FLOOR_S = 60  # how long the lab may take to install shards from their parts, beyond the bytes below
+ASSEMBLY_BYTES_S = 100 << 20  # a conservative rate for reading, hashing and writing a shard on the lab
+
+
 def dispatch(store, task_id, operation, inputs):
     from .api import fields
     if hasattr(store, '_check'):
@@ -797,7 +812,7 @@ def dispatch(store, task_id, operation, inputs):
         return manager.compose(task_id, **inputs)
     if operation == 'release':
         fields(inputs, {'source_artifact', 'pack_manifest', 'pack_files', 'pack_root', 'engine', 'launch', 'workload',
-                        'regenerate', 'contract_id'}, set())
+                        'regenerate', 'contract_id', 'shard_parts'}, set())
         if host is not store:  # an agent: every file it names must be in its workspace
             import os
             roots = [Path(v).expanduser().resolve() for v in (os.environ.get('FACTORY_WORKSPACE'),) if v]
@@ -806,6 +821,8 @@ def dispatch(store, task_id, operation, inputs):
             for path in [p for p in named if p]:
                 if not roots or not any(Path(path).expanduser().resolve().is_relative_to(root) for root in roots):
                     raise ScopeDenied('A release input must be inside the agent workspace')
+        if 'shard_parts' in inputs and not isinstance(inputs['shard_parts'], bool):
+            raise ValueError('shard_parts must be true or false')
         result = manager.release(task_id, **inputs)
         result.pop('document', None)
         return result
