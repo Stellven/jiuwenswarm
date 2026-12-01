@@ -227,7 +227,9 @@ def test_catalog_factory_capsules(tmp_path):
                           'weights.build_weight_pack_compiler', 'weights.build_muse_nvfp4_reader',
                           'weights.build_checkpoint_reader', 'backend.build_cpu_weight_repack', 'weights.build_expert_precision_bank', 'tool.expert_precision_pack', 'engine.build_host_expert_store', 'memory.build_prefix_state_cache', 'backend.build_quantized_matmul_kernel', 'memory.build_sequence_kv_cache', 'decode.build_speculative_decoder', 'memory.build_workspace_allocator',
                           'weights.build_expert_scale_wiring', 'engine.size_prefill_batch', 'engine.build_expert_fill', 'eval.paired_accuracy'} | {'factory.' + name for name in NAMES + ['methodology_ab','methodology_diagnosis','methodology_out_of_core','methodology_ablation','methodology_followup','lab_lifecycle','standard_benchmark','deep_profile','engine_factory_loop','expert_prediction','methodology_hypothesis','inference_lab','cc_qualification'] + ['components.' + n for n in ['mmap_advice', 'router_prefetch', 'expert_fill', 'expert_pregate', 'thread_names', 'expert_readiness', 'inflight_join', 'phase_stats']]}
-    assert set(by_id['factory.engine_inspector']['capabilities']) == {'inspect', 'inspect_strata', 'preflight', 'verify_effective_config', 'verify_source'}
+    assert set(by_id['factory.engine_inspector']['capabilities']) == {
+        'inspect', 'inspect_strata', 'measure_executable', 'preflight', 'verify_effective_config',
+        'verify_executable', 'verify_source'}
     assert 'factory.source_workbench' in by_id
     assert set(by_id['factory.source_workbench']['capabilities']) == {'inspect', 'read', 'write', 'edit', 'localcommit', 'verify_change'}
     assert set(by_id['factory.builder']['capabilities']) == {'submit', 'status', 'cancel', 'result', 'verify_build'}

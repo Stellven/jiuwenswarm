@@ -7,6 +7,8 @@
 1. Match the inspection observation to the authorized subject. For source verification require a clean checkout with HEAD equal to the cited revision and the pinned stock commit. For preflight bind the help digest and supported flags to the resolved immutable image ID.
 2. For effective configuration reconcile the requested values with the actual engine lines, exit status, abortion indicator and mismatches in the probe receipt. For Strata inventory use the inspected asset records as the evidence.
 
+3. For a retained image executable, use the current actor measurement observation and the node ID with verify_executable. Require its manifest, supplying layer, absolute member path, byte count and hash to match a fresh reading of the operator-admitted layout.
+
 **Planted faults:**
 
 - Reuse a help digest from another immutable image under the same tag. Rule 1 catches the identity mismatch.

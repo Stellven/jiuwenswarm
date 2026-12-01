@@ -1,0 +1,22 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.2.3",
+      "from_release": "a00d8999de2f14db775ed68fc0028e7c4538483a556a6cb7f5db9dd90f24b948",
+      "from_commit": "c97a0190416d553b159b1732737288ba48aba1c1",
+      "to_version": "1.3.0",
+      "to_release": "6f3562c6d45a9603578f599ad63b6a701b8fac4f9e835224008d2d26ad62e83e",
+      "changed_files": [
+        "CHECKER.md",
+        "QUALIFICATION-UNITS.json",
+        "cc.yaml",
+        "measure.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Measure a pinned executable from operator-admitted OCI image layers and independently check its bytes against the actor receipt."
+    }
+  ]
+}

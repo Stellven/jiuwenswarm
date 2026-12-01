@@ -8,11 +8,19 @@
       "for": "actor",
       "kind": "tool"
     },
+    "measure_executable": {
+      "for": "actor",
+      "kind": "tool"
+    },
     "preflight": {
       "for": "actor",
       "kind": "tool"
     },
     "verify_effective_config": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_executable": {
       "for": "checker",
       "kind": "tool"
     },
@@ -29,6 +37,10 @@
     },
     "roles": {
       "for": "both",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
       "kind": "reference"
     }
   }
