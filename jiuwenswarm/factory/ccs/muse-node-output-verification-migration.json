@@ -85,7 +85,7 @@
       "path": "engine_inspector/cc.yaml",
       "from_version": "1.1.2",
       "from_release": "5209bd4a944fd3c924112938d24e9d3168c0ae5b407b167e9988d5f581c70fb1",
-      "from_commit": "8fc83b9eac85e138be362ab69271f114ab773650",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
       "to_version": "1.2.1",
       "to_release": "18f96fd8c7f85232ecf57e6983a09c0906b0a1d6e0e7f4bf57fdb8359c363149",
       "changed_files": [

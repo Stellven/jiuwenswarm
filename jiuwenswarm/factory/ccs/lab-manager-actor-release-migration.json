@@ -5,7 +5,7 @@
       "path": "lab_manager/cc.yaml",
       "from_version": "1.1.1",
       "from_release": "bbbe819366ef97838993e3fcb4603cae69c8203f9c7664cad1a5f816537ea9eb",
-      "from_commit": "f045aa673e486e50b8815ba0bad6cb9376f175a1",
+      "from_commit": "eb1af16597e4f7f13fd6a220c0f5d0b36c471d9f",
       "to_version": "1.1.2",
       "to_release": "86a14d281dfe60efc8a988c272afadc61434678c2b6559679e835ffa4c249c4e",
       "changed_files": [
