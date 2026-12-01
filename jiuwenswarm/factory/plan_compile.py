@@ -194,6 +194,14 @@ def _toposort_with_priority(steps: list[dict], priority: list[list[str]], cap_to
     return ordered, eff_deps
 
 
+def _judged(output):
+    """The verifier entry for an output without a capsule verifier: an evidence or diff output with criteria gets a
+    blocking review (its mandatory judge); source bundles, images and lab requests are judged by host checks."""
+    if output.get('kind') in ('diff', 'evidence') and output.get('criteria'):
+        return dict(output=output['name'], review=True)
+    return dict(output=output['name'])
+
+
 def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     """(document, plan, derivation, cc_resolution) from Plan IR + task-driven CC resolution + TaskInput."""
     catalog = catalog or plan_catalog.load()
@@ -310,14 +318,21 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         if extra and outputs:
             outputs[0]['criteria'] = (outputs[0].get('criteria', []) + [_clip(c) for c in extra])[:MAX_CRITERIA]
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
+        helpful = list(dict.fromkeys(helpful))
+        # Every planned node contract is preliminary: the scheduler finalizes it right before the node runs, binding
+        # capsules from eligible_ccs (the helpful ones the catalog holds) into work.bound_ccs, and may only tighten.
         entry = dict(
-            node_id=key, kind=kind, objective=_clip(objective)[:300],
+            node_id=key, kind=kind, stage='preliminary', objective=_clip(objective)[:300],
             requirement_ids=sorted(set(requirement_ids)),
             predecessors=list(dict.fromkeys(predecessors)), inputs=inputs, outputs=outputs,
             evidence_obligations=evidence, node_limits=limits(key, step_key, step_limits),
             authority_ceiling=authority(key, step_key, capability, ws_override=ws_override),
-            work=dict(helpful_ccs=list(dict.fromkeys(helpful)), **({'capability': capability} if capability else {})),
+            work=dict(helpful_ccs=helpful, eligible_ccs=[c for c in helpful if c in capsules],
+                      **({'capability': capability} if capability else {})),
             verifiers=verifiers, hands_to='',
+            slots=[dict(id='bind', at='work.bound_ccs', kind='ccs',
+                        **{'from': 'work.eligible_ccs, the capsule catalog and what failed before for this node.'})],
+            briefing=dict(summary=_clip(objective)[:300]),
         )
         if not entry['predecessors']:
             entry.pop('predecessors')
@@ -443,7 +458,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 outputs = [dict(name=o.get('name') or o.get('port'), kind=o['kind'], criteria=[_clip(step['objective'])]) for o in raw_outs]
             entry = node(
                 sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
-                [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs], desc_ids,
+                [_judged(o) for o in outputs], desc_ids,
                 scaps + HELPFUL['inspect'], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
             node_by_id[sid] = entry
@@ -578,7 +593,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         dict(name='image', kind='image', required=False,
                              criteria=['Optional: a factory-built image of the final build with its build receipt.']),
                     ]
-                verifiers = [dict(output=o['name'], **({'review': True} if o['kind'] in {'diff', 'evidence'} else {})) for o in outputs]
+                verifiers = [_judged(o) for o in outputs]
                 entry = node(
                     sid, 'build', 'build', step['objective'], preds, inputs, outputs, verifiers,
                     build_reqs, scaps + HELPFUL['build'],

@@ -174,9 +174,9 @@ def test_seam1_ontology_example_and_preset_pass_planner_intake(tmp_path: Path):
 
 
 def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
-    """Test stand-in for one scheduler agent turn (no model): bind the first eligible capsule, give every output
-    without a mandatory judge a blocking review, keep every criterion, verifier and ceiling, and propose the final
-    under the host-issued turn token, as scheduler_agent.py does."""
+    """Test stand-in for one scheduler agent turn (no model): bind the eligible capsules the catalog holds, keep
+    every criterion, verifier and ceiling, and propose the final under the host-issued turn token, as
+    scheduler_agent.py does."""
     from jiuwenswarm.factory.store import Store
     with Store(home) as store:
         brief = scheduler.finalize_brief(store, task_id, node_id)
@@ -185,12 +185,8 @@ def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
         final.pop('slots', None)
         final.pop('bounds', None)
         work = final.setdefault('work', {})
-        eligible = list(work.get('eligible_ccs') or work.get('helpful_ccs') or [])
-        work['bound_ccs'] = [c for c in eligible if c in (brief.get('capsules') or {})][:2] or eligible[:2]
-        # An output with criteria but no mandatory judge gets a blocking review: stricter, as the agent would.
-        for verifier in final.get('verifiers') or []:
-            if not verifier.get('verifier') and verifier.get('review') is not True:
-                verifier['review'] = True
+        eligible = list(work.get('eligible_ccs') or [])
+        work['bound_ccs'] = [c for c in eligible if c in (brief.get('capsules') or {})][:2]
         result = scheduler.finalize(store, task_id, node_id, final, 'test stand-in: bind the first eligible capsule',
                                     turn=turn)
     return 0 if result['admitted'] else 1

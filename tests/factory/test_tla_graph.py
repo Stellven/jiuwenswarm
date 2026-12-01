@@ -253,9 +253,10 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
         tid = ctrl.init_task(run_dir / 'task.json')
         work = scheduler.next_work(ctrl.store, tid)
         assert work['schema'] == 'factory.next-work/1'
-        assert [r['node_id'] for r in work['runnable']] == ['inspect_engine']
+        # Every planned node contract is preliminary: the scheduler finalizes the first node before it runs.
+        assert work['runnable'] == []
+        assert [r['node_id'] for r in work['to_finalize']] == ['inspect_engine']
         assert 'preflight_cache' in work['waiting']
-        assert work['runnable'][0]['limits_left']['turns'] == 10
     finally:
         ctrl.store.close()
 
