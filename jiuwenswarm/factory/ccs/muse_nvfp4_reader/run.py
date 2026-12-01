@@ -146,12 +146,36 @@ def conversion_python(inputs):
     return own, f"controller interpreter {own}"
 
 
+def comparison_checks(process):
+    if process.returncode:
+        return [check("pack_compare", "fail", f"comparison exited {process.returncode}: "
+                      f"{process.stderr.decode(errors='replace')[-1500:]}", RUNTIME)]
+    rows = json.loads(process.stdout)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and row.get("stage") == RUNTIME
+                                              and row.get("status") in {"pass", "fail", "skipped"}
+                                              and row.get("detail") for row in rows):
+        return [check("pack_compare", "fail", "invalid runtime comparison rows", RUNTIME)]
+    required = {"expert_types", "blocks_bit_exact", "expert_scales", "input_scales",
+                "excluded_layers_kept", "effective_weights"}
+    missing = required - {row.get("name") for row in rows}
+    if missing:
+        rows.append(check("pack_compare", "fail", f"the comparison omitted {sorted(missing)}", RUNTIME))
+    return rows
+
+
 def runtime(inputs, checkout, head, post, require):
     # Without what it needs, runtime acceptance fails when it is the required stage, and is skipped otherwise.
     missing = "fail" if require == RUNTIME else "skipped"
     if not inputs.get("tiny_checkpoint") and not inputs.get("tiny_base"):
         return [check("tiny_conversion", missing, "neither tiny_checkpoint nor tiny_base (tokenizer files "
                       "+ config.json) given; runtime acceptance not reached", RUNTIME)]
+    # Node contracts pin operator paths with the same references as task resources.
+    if any("${FACTORY_" in str(inputs.get(key, "")) for key in ("python", "tiny_checkpoint")):
+        from jiuwenswarm.factory.config import expand_sources
+        inputs = expand_sources(inputs)
+    executable = inputs.get("python") or os.environ.get("FACTORY_PYTHON", sys.executable)
+    if not shutil.which(executable):
+        return [dict(check("tiny_conversion", missing, f"{executable} is unavailable", RUNTIME), missing_tool=executable)]
     python, how = conversion_python(inputs)
     if not python:
         return [check("tiny_conversion", missing, f"{how}: the converter was not run; give python (a venv with "
@@ -188,15 +212,14 @@ def runtime(inputs, checkout, head, post, require):
         proc = subprocess.run([python, str(HERE / "helpers" / "nvfp4_compare.py"), "--gguf", str(out),
                                "--checkpoint", ckpt, "--gguf-py", str(src / "gguf-py")],
                               capture_output=True, env=env, cwd=work, timeout=1800)
-        try:
-            compared = json.loads(proc.stdout)
-        except ValueError:
-            compared = [check("pack_compare", "fail", f"compare exited {proc.returncode}: "
-                              f"{proc.stderr.decode(errors='replace')[-1500:]}", RUNTIME)]
-        checks += compared
+        checks += comparison_checks(proc)
         if inputs.get("keep_work"):
             checks.append(check("work_dir", "info", str(work), RUNTIME))
         return checks
+    except FileNotFoundError as exc:
+        if exc.filename in {python, "systemd-run", "git"}:
+            return checks + [dict(check("tiny_conversion", "fail", str(exc), RUNTIME), missing_tool=exc.filename)]
+        raise
     except subprocess.TimeoutExpired as exc:
         return checks + [check("tiny_conversion", "fail", f"timed out: {exc}", RUNTIME)]
     finally:
@@ -210,6 +233,10 @@ def do_verify(inputs):
     try:
         change = co.review_change(inputs["checkout"], inputs.get("diff_path"), inputs.get("base"),
                                   inputs.get("carried_diff"))
+    except FileNotFoundError as exc:
+        if exc.filename == "git":
+            return result([dict(check("patch_input", "fail", str(exc), STATIC), missing_tool="git")], require)
+        raise
     except (KeyError, OSError, ValueError) as exc:
         return result([check("patch_input", "fail", f"{type(exc).__name__}: {exc}", STATIC)], require)
     checkout, head, files, post = change["checkout"], change["head"], change["files"], change["post"]
@@ -240,15 +267,33 @@ def do_verify_pack(inputs):
 def inspect_scale_layout(inputs):
     if set(inputs) - {"index", "headers"}:
         raise ValueError("inspect_scale_layout accepts only index and headers")
-    return do_scale_inventory(inputs)
+    index = Path(inputs["index"])
+    shards = set(json.loads(index.read_text())["weight_map"].values())
+    if not shards or any(Path(shard).name != shard for shard in shards):
+        raise ValueError("Checkpoint index must name local shard files")
+    members = [index.parent / shard for shard in sorted(shards)]
+    if "headers" in inputs and sorted(Path(p).absolute() for p in inputs["headers"]) != sorted(
+            p.absolute() for p in members):
+        raise ValueError("Source-pin headers must be the indexed checkpoint members")
+    return do_scale_inventory(dict(inputs, headers=members), require_all_headers=True)
 
 
-def do_scale_inventory(inputs):
+def do_scale_inventory(inputs, *, require_all_headers=False):
     inv = inventory(inputs["index"], inputs.get("headers") or [])
     checks = [check("headers_read", "pass" if inv["headers_read"] else "fail",
                     inv["headers_read"] or "no shard header was read: dtypes and shapes unknown", STATIC),
               check("layout", "fail" if inv["layout_problems"] else "pass",
                     inv["layout_problems"] or "stacked experts: U8 packed weight, F8_E4M3 block scale, F32 scale_2", STATIC)]
+    if require_all_headers:
+        count = len(inv["headers_read"])
+        checks.append(check("indexed_headers", "pass" if count == inv["shards"] else "fail",
+                            f"Read {count} of {inv['shards']} indexed shard headers", STATIC))
+        required = {f"{proj}.{role}" for proj in ("gate_up", "down")
+                    for role in ("packed_weight", "block_scale", "global_scale")}
+        missing = sorted(required - inv["roles"].keys())
+        checks.append(check("observed_expert_roles", "fail" if missing else "pass",
+                            f"roles missing from checkpoint headers: {missing}" if missing else
+                            "Both routed projections have packed weights, block and global scales", STATIC))
     out = inputs.get("out")
     if out:
         Path(out).write_text(json.dumps(inv, indent=1) + "\n", encoding="utf-8")

@@ -103,7 +103,7 @@ def main():
             from gguf.quants import dequantize as _dq  # noqa: E402
             from gguf.constants import GGMLQuantizationType  # noqa: E402
             dequantize = (_dq, GGMLQuantizationType(40))
-        except Exception as exc:  # noqa: BLE001 - an older gguf-py without NVFP4 dequantization
+        except (ImportError, ValueError) as exc:
             rec(checks, "effective_weights", False, f"gguf-py cannot dequantize NVFP4: {exc}", "skipped")
 
     stacked = sorted((int(m[1]), m[2], n) for n in weight_map if (m := STACKED.search(n)))
@@ -173,8 +173,10 @@ def main():
                 scale = float(np.abs(ref).max()) or 1.0
                 err = float(np.abs(eff - ref).max()) / scale
                 eff_max = max(eff_max, err)
-                if err > 1e-6:
+                if not np.isfinite(err) or err > 1e-6:
                     eff_bad.append(f"{base}: max |w*scale - ref| / max|ref| = {err:.3e}")
+    if not quantized:
+        types.append("checkpoint has no quantized routed experts to compare")
     rec(checks, "expert_types", not types, types[:8] or f"quantized layers {sorted(quantized)}: gate/up/down NVFP4 (type 40), shapes [in, rows, E]")
     rec(checks, "blocks_bit_exact", not bytes_bad and not types, bytes_bad[:8] or "every NVFP4 block equals the repack of the source nibbles and E4M3 scales (gate rows first)")
     rec(checks, "expert_scales", not scale_bad and not types, scale_bad[:8] or ".scale F32 [E]: gate = scale_2[:, 0], up = scale_2[:, 1], down = scale_2")

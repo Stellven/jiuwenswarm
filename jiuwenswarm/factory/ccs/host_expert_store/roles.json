@@ -1,27 +1,99 @@
 {
   "capabilities": {
-    "verify": "tool"
+    "verify": {
+      "kind": "tool",
+      "for": "checker"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "advise_ranges_sample": "reference",
-    "churn_verifier": "reference",
-    "gate_sample": "reference",
-    "gate_verifier": "reference",
-    "guide": "skill",
-    "helpers": "reference",
-    "host_expert_store": "component",
-    "info_markers_sample": "reference",
-    "marker_checker": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "output_comparer": "reference",
-    "policy_replay": "reference",
-    "resident_set_sample": "reference",
-    "source_map": "reference",
-    "stats_checker": "reference",
-    "task": "reference",
-    "validation": "reference",
-    "verifier": "reference"
+    "advise_ranges_sample": {
+      "kind": "reference",
+      "for": "actor"
+    },
+    "churn_verifier": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "gate_sample": {
+      "kind": "reference",
+      "for": "actor"
+    },
+    "gate_verifier": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "guide": {
+      "kind": "skill",
+      "for": "actor"
+    },
+    "helpers": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "host_expert_store": {
+      "kind": "component",
+      "for": "both"
+    },
+    "info_markers_sample": {
+      "kind": "reference",
+      "for": "actor"
+    },
+    "marker_checker": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "method": {
+      "kind": "method",
+      "for": "actor"
+    },
+    "ontology": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "output_comparer": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "policy_replay": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "resident_set_sample": {
+      "kind": "reference",
+      "for": "actor"
+    },
+    "source_map": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "stats_checker": {
+      "kind": "reference",
+      "for": "both"
+    },
+    "task": {
+      "kind": "reference",
+      "for": "actor"
+    },
+    "validation": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "verifier": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "checker": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "candidate_checks": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "roles": {
+      "kind": "reference",
+      "for": "both"
+    }
   }
 }

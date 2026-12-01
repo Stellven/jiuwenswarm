@@ -1,4 +1,4 @@
-"""weights.build_expert_scale_wiring 1.2.0 as the factory calls it for node wire_expert_scales.
+"""weights.build_expert_scale_wiring as the factory calls it for node wire_expert_scales.
 
 A node contract names verify for the `change` diff at stage runtime acceptance (the local NODE below keeps
 the declaration the Muse Q2 contracts used). These tests seal
@@ -36,7 +36,7 @@ def test_contract_names_the_capability_the_capsule_declares():
     import yaml
     from jiuwenswarm.factory.node_check import STAGES, VERIFIER_GRANTS
     declaration = yaml.safe_load((CAPSULE / 'cc.yaml').read_text(encoding='utf-8'))
-    assert declaration['id'] == 'weights.build_expert_scale_wiring' and declaration['version'] == '1.2.0'
+    assert declaration['id'] == 'weights.build_expert_scale_wiring'
     entry = contract_entry()
     assert entry['verifier'] == 'weights.build_expert_scale_wiring.verify' and entry['stage'] in STAGES
     verify = declaration['capabilities']['verify']

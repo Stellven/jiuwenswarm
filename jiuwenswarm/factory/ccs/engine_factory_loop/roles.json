@@ -1,18 +1,67 @@
 {
   "capabilities": {
-    "abandon": "tool",
-    "collect": "tool",
-    "execute": "tool",
-    "prepare_experiment": "tool",
-    "select": "tool",
-    "status": "tool",
-    "stop": "tool",
-    "prepare_comparison": "tool"
+    "abandon": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "collect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "execute": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "prepare_comparison": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "prepare_experiment": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "select": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "stop": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "methodology": "method",
-    "skill": "skill",
-    "verification": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "methodology": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

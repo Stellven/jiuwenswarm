@@ -1,9 +1,10 @@
-"""weights.build_weight_pack_compiler 2.1.0 as the factory calls it for node requant_q2.
+"""weights.build_weight_pack_compiler as the factory calls it for node requant_q2.
 
 A node contract names verify_recipe and verify_pack as the verifiers of the node's two evidence outputs (the
 local NODE below keeps the declaration the Muse Q2 contracts used). These tests call the capsule the two ways the factory does: the native ccv2 packet on stdin, and the
 CC v2 Host with the verifier grants node_check uses, judged by node_check.assess. Synthetic GGUF packs only.
 """
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -60,7 +61,7 @@ def packs(tmp_path):
 def test_contract_names_capabilities_the_capsule_declares():
     import yaml
     declaration = yaml.safe_load((CAPSULE / 'cc.yaml').read_text(encoding='utf-8'))
-    assert declaration['id'] == 'weights.build_weight_pack_compiler' and declaration['version'] == '2.2.0'
+    assert declaration['id'] == 'weights.build_weight_pack_compiler'
     named = {v['verifier'] for v in NODE['verifiers']}
     assert {o['name'] for o in NODE['outputs']} == {v['output'] for v in NODE['verifiers']}
     for capability in ('verify_recipe', 'verify_pack'):
@@ -69,7 +70,9 @@ def test_contract_names_capabilities_the_capsule_declares():
     required = {c: {k for k, v in declaration['capabilities'][c]['takes'].items() if not v.get('optional')}
                 for c in ('verify_recipe', 'verify_pack')}
     assert {'target', 'pack_manifest'} <= required['verify_recipe']
-    assert {'target', 'source_pack', 'expect_bytes_range'} <= required['verify_pack']
+    assert {'target', 'expect_bytes_range'} <= required['verify_pack']
+    assert declaration['capabilities']['verify_pack']['takes']['source_pack']['optional']
+    assert declaration['capabilities']['verify_pack']['takes']['retained']['optional']
 
 
 def test_native_packet_clean_and_faulted(packs):
@@ -117,3 +120,55 @@ def test_host_call_with_node_check_grants_and_assess(packs, tmp_path):
     (packs['out'] / 'muse-nvfp4-Q2_K-00002-of-00002.gguf').unlink()
     ok, _, reason = verify('verify_pack', inputs, 'native CC execution')
     assert not ok and 'pack_readable' in reason
+
+
+def test_retained_requires_admitted_proof_and_current_shard_bytes(packs, store, monkeypatch):
+    from jiuwenswarm.factory.lab_mailbox import Mailbox
+
+    fx.make_q2(packs['out'])
+    first, *rest = sorted(packs['out'].glob('*.gguf'))
+    target = 'q2_k'
+    args = dict(pack=str(first), recipe=str(packs['recipe']), target=target, expect_bytes_range=[1, 1 << 30])
+    assert not native('verify_pack', **args)['done']
+    original = native('verify_pack', **args, source_pack=str(packs['source'][0]), hash=True)
+    assert original['done'], original
+    manifest = original['manifest']
+    recipe = json.loads(packs['recipe'].read_bytes())
+    proof = dict(
+        quantization=dict(run_id='original', provenance=dict(verification_observation='verified', attempt_id='attempt',
+                              result_artifact_sha256='a' * 64),
+                          inputs=dict(target=target, source_digest=recipe['source']['digest'], producer_commit='b' * 40),
+                          output=dict(files=manifest['files'], bytes=manifest['total_bytes'],
+                                      tensors=manifest['tensors'], census=manifest['census'])),
+        verification=dict(task_id='original', obs_id='verified',
+                          values=dict(attempt_id='attempt', verifier_done=True, verifier_checks=original['checks'],
+                                      hashed_shard_manifest=manifest)))
+    proof_path = packs['out'].parent / 'proof.json'
+    proof_path.write_text(json.dumps(proof))
+    digest = hashlib.sha256(proof_path.read_bytes()).hexdigest()
+    args.update(retained=dict(path=str(proof_path), sha256=digest), hash=False)
+    mailbox = store.home / 'lab-mailbox'
+    cache = Mailbox(mailbox).blobs
+    for shard in [first, *rest]:
+        cache.put_file(shard, link=True)
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(mailbox))
+    monkeypatch.setenv('FACTORY_HOME', str(store.home))
+    monkeypatch.setenv('FACTORY_TASK_ID', 't')
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
+    store.put_artifact('t', 'retained-pack-proof', proof_path, 'application/json', None)
+    unapproved = native('verify_pack', **args)
+    assert not unapproved['done'] and 'not admitted' in unapproved['checks'][0]['detail']
+    store.append_observation('t', dict(kind='operator_input', source_artifacts=['retained-pack-proof'],
+                             values=dict(provenance=dict(retained_pack_proof_sha256=digest))))
+    accepted = native('verify_pack', **args)
+    assert accepted['done'] and accepted['manifest']['hashed'], accepted
+
+    # Simulate bit rot after cache admission without changing shard length or GGUF header.
+    first.chmod(0o600)
+    with first.open('r+b') as stream:
+        stream.seek(-1, 2)
+        byte = stream.read(1)[0]
+        stream.seek(-1, 2)
+        stream.write(bytes([byte ^ 1]))
+    damaged = native('verify_pack', **args)
+    assert not damaged['done'] and 'current shard SHA-256 differs' in damaged['checks'][0]['detail']

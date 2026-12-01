@@ -6,12 +6,13 @@ import jsonschema
 import pytest
 import yaml
 
-from jiuwenswarm.factory import components, ontology
+from jiuwenswarm.factory import components, ontology, scheduler
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.builder import Builder
 from jiuwenswarm.factory.expert_streaming import applicability, parse_engagement
 from jiuwenswarm.factory.jobs import Jobs
 from jiuwenswarm.factory.manager import Manager
+from jiuwenswarm.factory.node_finalize import draft_final
 from jiuwenswarm.factory.taskgraph import plan_get, plan_patch
 
 
@@ -81,7 +82,7 @@ def test_engagement_labels_and_missing_required(store):
 
 @pytest.fixture
 def submissions(store, monkeypatch):
-    """Exercise real submission request creation with the queue/admission replaced."""
+    """Exercise submission and node admission with external services stubbed."""
     calls = []
     def queue(self, task_id, kind, request, idem_key, *args):
         calls.append(request)
@@ -114,8 +115,10 @@ def submission(capability, node_id=None):
 
 @pytest.mark.parametrize('capability', ['builder.submit', 'lab.submit', 'lab.ab_submit'])
 def test_dispatch_preconditions_and_request_link(store, submissions, capability):
+    capsule = 'factory.builder' if capability == 'builder.submit' else 'factory.lab_client'
+    work = f'{capsule}.{capability.rpartition(".")[2]}'
     plan_patch(store, 't', {'add': [node('old'), node('replacement'), node('dependency'),
-        node('ready-later', depends_on=['dependency']), node('done', state='done', evidence_ids=['t']),
+        node('ready-later', depends_on=['dependency'], capability=work), node('done', state='done', evidence_ids=['t']),
         node('failed', state='failed'), node('cancelled')]}, 0, 1)
     plan_patch(store, 't', {'supersede': [dict(node_id='old', by='replacement', reason='changed approach')],
         'cancel': [dict(node_id='cancelled', reason='unneeded')]}, 1, 1)
@@ -124,9 +127,18 @@ def test_dispatch_preconditions_and_request_link(store, submissions, capability)
         with pytest.raises(ValueError, match=reason):
             dispatch(store.scoped('t'), 't', capability, submission(capability, key))
     assert not submissions
-    plan_patch(store, 't', {'update': [dict(node_id='dependency', state='done', evidence_ids=['t']),
-                                      dict(node_id='ready-later', state='ready')]}, 2, 1)
-    result = dispatch(store.scoped('t'), 't', capability, submission(capability, 'ready-later'))
+    graph = plan_patch(store, 't', {'update': [dict(node_id='dependency', state='done', evidence_ids=['t']),
+                                              dict(node_id='ready-later', state='ready')]}, 2, 1)
+    packet = submission(capability, 'ready-later')
+    with pytest.raises(ValueError, match='preliminary node contract'):
+        dispatch(store.scoped('t'), 't', capability, packet)
+    assert not submissions
+    ready = next(row for row in graph['nodes'] if row['node_id'] == 'ready-later')
+    final = draft_final(scheduler.preliminary_for(store.get_task('t'), ready, None))
+    final['ccs'] = [dict(cc=capsule, outputs=['result'], checker={'tools': []})]
+    admitted = scheduler.finalize(store, 't', 'ready-later', final, 'Bind the requested submission capability')
+    assert admitted['admitted'], admitted
+    result = dispatch(store.scoped('t'), 't', capability, packet)
     assert store.read('t', result['attempt_id'])['request']['node_id'] == 'ready-later'
 
 

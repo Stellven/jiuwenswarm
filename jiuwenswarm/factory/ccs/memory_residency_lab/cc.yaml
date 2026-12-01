@@ -1,7 +1,9 @@
 cc: '2'
 id: engine.memory_residency_lab
-version: 1.0.2
+version: 1.0.4
 materials:
+  checker:
+    path: CHECKER.md
   guide:
     path: SKILL.md
   method:
@@ -39,6 +41,8 @@ capabilities:
     takes:
       request: json
     gives:
+      done: json
+      checks: json
       result: json
     needs:
     - python

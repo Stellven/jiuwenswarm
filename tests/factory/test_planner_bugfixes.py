@@ -107,19 +107,20 @@ def test_validate_and_reload_resume_with_none_does_not_reject_builtin_helpers(tm
     assert resumed['state'] == 'succeeded', resumed
 
 
-def test_tla_graph_empty_node_limits_template_markers_and_advisory_review(tmp_path):
-    """P0/P1: empty node_limits {}, template markers in objective, string review='advisory', and empty allowed_effects."""
+def test_tla_graph_empty_node_limits_template_markers_and_checker_format(tmp_path):
+    """P0/P1: Empty limits, template markers in objectives, v2 checker metadata and empty effects survive TLA encoding."""
     star, _, _, _, doc, plan = _star_single()
     doc_mod = copy.deepcopy(doc)
     doc_mod['nodes'][0]['node_limits'] = {}
-    doc_mod['nodes'][0]['verifiers'][0]['review'] = 'advisory'
     doc_mod['nodes'][0]['objective'] = 'Inspect __DELIVER__ and __NODES__ and __NODE_SPEC__ safely.'
 
     rendered = tla_graph.render_graph_tla(doc_mod, star, plan)
     assert '[ ]' not in rendered
     parsed = tla_graph.parse_taskgraph_tla(rendered)
     assert parsed['nodes'][0]['node_limits'] == {}
-    assert parsed['nodes'][0]['verifiers'][0]['review'] == 'advisory'
+    assert parsed['node_contracts']['format'] == 'factory.node-contracts/2'
+    assert parsed['nodes'][0]['verifier'] == {'review': True}
+    assert parsed['nodes'][2]['ccs'] == doc_mod['nodes'][2]['ccs']
     assert '__DELIVER__' in parsed['nodes'][0]['objective']
     assert '__NODE_SPEC__' in parsed['nodes'][0]['objective']
 

@@ -72,10 +72,10 @@ Defined in `schemas/requirements-1.schema.json`:
 - **Verified JSON Deliverables (`graph.json`)**: Planner emits verified `graph.json`
   (embedding `factory.taskgraph/1`, `execution_model`, `static_checks`, and TLC `proven`
   runs) as the sole downloadable external output, alongside `task.json` / `contract.json` /
-  `plan.json` for standard downstream `jiuwenswarm-factory init`. TLA+ (`tla_graph` /
+  `plan.json` and `plan-record.json` for stored-run admission. TLA+ (`tla_graph` /
   `tla_check`) stays strictly internal to the Planner verification gate.
 - **CLI**: `jiuwenswarm-factory synthesize <task_input.json>` (`--replay <run>`),
-  `jiuwenswarm-factory init <task.json>`, and
+  `jiuwenswarm-factory init --planner-run <plan-run>/graph.json`, and
   `jiuwenswarm-factory verify-plan <contract.json> --requirements <task_input.json>`.
 - **Web**: Factory runs → Planner (`#planner`), served under `/api/factory/planner`
   (including `GET /api/factory/planner/runs/{id}/graph.json` and `/api/factory/planner/ablation`).

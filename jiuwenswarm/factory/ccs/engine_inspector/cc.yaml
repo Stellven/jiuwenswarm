@@ -1,13 +1,42 @@
 cc: '2'
 id: factory.engine_inspector
-version: 1.1.1
+version: 1.3.0
 bindings:
+  image_measurement:
+    kind: native
+    command: ['{python}', '{bundle}/measure.py']
+  verifier:
+    kind: native
+    command: ['{python}', '{bundle}/verify.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  measure_executable:
+    using: image_measurement
+    does: Rehash the pinned executable from the node's operator-admitted OCI layout and publish a current-dispatch measurement. Supply the node's operator_input observation ID and the operator-enrolled release arguments artifact ID.
+    takes: {provenance_id: text, release_args_id: text}
+    gives: {measurement: json, evidence: json}
+    needs: [python]
+    changes: [workspace.read, process.exec]
+  verify_executable:
+    using: image_measurement
+    guarantees: [fresh_verdict]
+    does: Reopen the current actor's measurement observation and independently rehash the admitted executable bytes against its receipt.
+    takes: {measurement_id: text, node_id: text}
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read, process.exec]
+  verify_source:
+    guarantees: [fresh_verdict]
+    using: verifier
+    does: Inspect the owned checkout and require a clean HEAD matching the cited revision and the pinned stock commit.
+    takes: {commit: text, expected_commit: text}
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read, process.exec]
   inspect:
     does: Inspect an authorized source checkout, host and optional local image; publish
       evidence.
@@ -64,6 +93,8 @@ capabilities:
       image: json
       env: json
     gives:
+      done: json
+      checks: json
       requested: json
       effective: json
       mismatches: json
@@ -94,6 +125,11 @@ capabilities:
     changes:
     - process.exec
 materials:
+  verification_units:
+    path: QUALIFICATION-UNITS.json
+    media_type: application/json
+  checker:
+    path: CHECKER.md
   roles:
     path: roles.json
     media_type: application/json

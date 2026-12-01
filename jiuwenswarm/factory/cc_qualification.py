@@ -20,6 +20,11 @@ MODULES = {f'jiuwenswarm.factory.{name}': name + '.py' for name in (
 CHECKER = 'strata.prefill_profile.v1'
 CHECKER_V2 = 'strata.prefill_profile.v2'
 V2_MODULES = {'jiuwenswarm.factory.strata_prefill', 'jiuwenswarm.factory.strata_components'}
+EXECUTABLE_CHECKER = 'factory.executable_measurement.v1'
+MEASURE_MODULE = 'jiuwenswarm.factory.ccs.engine_inspector.measure'
+MEASURE_DIR = Path(__file__).parent / 'ccs' / 'engine_inspector'
+REQUEST_POLICY_PREFIX = 'cc-policy:'
+POLICY_PROVENANCE = {'by': 'operator', 'module': 'cc_selection'}
 DIGEST = re.compile('[a-f0-9]{64}')
 
 
@@ -60,9 +65,17 @@ def _package(store, release):
     if material['format'] != 'factory-verification-units/1':
         raise ValueError('Unsupported domain verification-unit material')
     modules = _names(material['implementation_modules'], 'implementation_modules', 32)
-    if set(modules) - set(MODULES):
+    if set(modules) - (set(MODULES) | {MEASURE_MODULE}):
         raise ValueError('Package requests an unsupported implementation module identity')
-    closure = {name: _file(Path(__file__).with_name(MODULES[name])) for name in modules}
+    closure = {name: _file(MEASURE_DIR / 'measure.py' if name == MEASURE_MODULE
+                           else Path(__file__).with_name(MODULES[name])) for name in modules}
+    if MEASURE_MODULE in modules:
+        # Execute domain checks only from the installed, trusted Factory tree.
+        # The complete release identity also pins imports, bindings and role metadata.
+        from jiuwenswarm.ccv2.ccv2 import load, release_manifest_bytes, tree_files
+        expected = release_manifest_bytes(load(MEASURE_DIR / 'cc.yaml'), tree_files(MEASURE_DIR))
+        if hashlib.sha256(expected).hexdigest() != release:
+            raise ValueError('Executable qualification requires the shipped inspector release')
     units = material['units']
     if not isinstance(units, list) or not 1 <= len(units) <= 16:
         raise ValueError('Supply 1..16 verification units')
@@ -202,10 +215,21 @@ def _unit_supported(identity, unit):
         return (identity['package_id'] == 'engine.strata_prefill_chunk'
                 and set(identity['implementation_module_sha256']) == V2_MODULES
                 and set(unit['capabilities']) == {'apply'})
+    if unit['checker'] == EXECUTABLE_CHECKER:
+        return (identity['package_id'] == 'factory.engine_inspector'
+                and set(identity['implementation_module_sha256']) == {MEASURE_MODULE}
+                and unit['capabilities'] == ['measure_executable'])
     return False
 
 
-def _check_unit(unit, values):
+def _check_unit(unit, values, store, task_id):
+    if unit['checker'] == EXECUTABLE_CHECKER:
+        from .ccs.engine_inspector.measure import enrolled
+        _object(values, {'node_id', 'provenance_id', 'release_args_id'}, 'measurement subject')
+        if any(not isinstance(value, str) or not value for value in values.values()):
+            raise ValueError('Measurement subject must identify enrolled task inputs')
+        return enrolled(getattr(store, '_store', store), task_id, values['node_id'],
+                        values['provenance_id'], values['release_args_id'])
     if unit['checker'] == CHECKER:
         return _profile_pair(values)
     if unit['checker'] == CHECKER_V2:
@@ -242,26 +266,38 @@ def verify_unit(store, task_id, release, unit_id, evidence_id):
     if len(encoded(values).encode('utf-8')) > 1024 * 1024:
         raise ValueError('Profile evidence exceeds 1 MiB')
     try:
-        observed = _check_unit(unit, values)
+        observed = _check_unit(unit, values, store, task_id)
         verdict, reasons = 'passed', []
     except (ValueError, TypeError, KeyError) as exc:
         observed, verdict, reasons = {}, 'failed', [str(exc)]
     result = dict(schema_version=1, identity=identity, unit=unit, evidence_id=evidence_id,
         evidence_task_id=task_id, evidence_values_sha256=_hash(values), verdict=verdict,
-        reasons=reasons, observed=observed, tier='bounded_configuration_invariant',
+        reasons=reasons, observed=observed, tier=('admitted_executable_identity' if unit['checker'] == EXECUTABLE_CHECKER else 'bounded_configuration_invariant'),
         checked_by=unit['checker'], runtime_qualified=False, scientific_benefit='not_evaluated',
         execution_authorized=False, promotion_authorized=False)
     return {'verification': result, 'observation_id': _save(store, task_id, 'cc_unit_verification', result)}
 
 
-def assess_admission(store, task_id, policy_id, verification_ids):
+def evaluate_admission(store, task_id, policy_id, verification_ids, *, request_id=None):
+    """Recheck a frozen policy and its evidence without publishing another observation."""
     _names(verification_ids, 'verification_ids', 32)
     configuration = store.get_task(task_id).get('constraints', {}).get('cc_qualification', {})
     policies = configuration.get('policies', []) if isinstance(configuration, dict) else []
     matches = [p for p in policies if isinstance(p, dict) and p.get('id') == policy_id]
-    if len(matches) != 1:
+    if isinstance(policy_id, str) and policy_id.startswith(REQUEST_POLICY_PREFIX):
+        if not request_id or policy_id != REQUEST_POLICY_PREFIX + request_id:
+            raise ValueError('Operator release policy belongs to a different request')
+        record = store.read(task_id, policy_id)
+        if (record.get('kind') != 'operator_input' or record.get('host_run') != POLICY_PROVENANCE
+                or record['values'].get('request_id') != request_id or matches):
+            raise ValueError('Invalid operator release policy')
+        policy = record['values']['policy']
+        if policy.get('id') != policy_id:
+            raise ValueError('Operator release policy identity differs')
+    elif len(matches) == 1:
+        policy = matches[0]
+    else:
         raise ValueError('Policy must identify one operator task constraint')
-    policy = matches[0]
     _object(policy, {'id','release','capabilities','required_units','allowed_effects'}, 'policy')
     for name in ('capabilities','required_units'):
         _names(policy[name], 'policy.' + name)
@@ -289,12 +325,18 @@ def assess_admission(store, task_id, policy_id, verification_ids):
                 or not _unit_supported(identity, unit) or value.get('checked_by') != unit['checker']):
             raise ValueError('Verification unit/checker differs from sealed package')
         source = store.read(task_id, value['evidence_id'])
+        if unit['checker'] == EXECUTABLE_CHECKER and request_id:
+            request = store.read(task_id, request_id)
+            if source['values'].get('node_id') != request['values'].get('node_id'):
+                raise ValueError('Measurement subject belongs to another requested node')
         if _hash(source.get('values')) != value.get('evidence_values_sha256'):
             raise ValueError('Verification evidence changed')
         # Re-evaluate the bounded check instead of trusting a caller-authored
         # observation that merely claims to be a qualification certificate.
         try:
-            _check_unit(unit, source['values'])
+            fresh = _check_unit(unit, source['values'], store, task_id)
+            if unit['checker'] == EXECUTABLE_CHECKER and fresh != value.get('observed'):
+                raise ValueError('Independent measurement differs from qualification')
             actual = 'passed'
         except (ValueError, TypeError, KeyError):
             actual = 'failed'
@@ -317,6 +359,11 @@ def assess_admission(store, task_id, policy_id, verification_ids):
         authority='No execution, installation, session grants or promotion; normal host admission remains mandatory.',
         runtime_qualified=False, scientific_benefit='not_evaluated', execution_authorized=False,
         promotion_authorized=False)
+    return result
+
+
+def assess_admission(store, task_id, policy_id, verification_ids):
+    result = evaluate_admission(store, task_id, policy_id, verification_ids)
     return {'eligibility': result, 'observation_id': _save(store, task_id, 'cc_admission_assessment', result)}
 
 

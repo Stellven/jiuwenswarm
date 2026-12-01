@@ -6,8 +6,8 @@ verifies them in one batched decode. For a model whose experts stream from stora
 experts through the verify pass, so a draft that is mostly rejected pays for rows it throws away. The component keeps
 an exponential estimate of the acceptance rate per slot, chooses the depth that maximizes expected accepted tokens per
 unit of verification cost, applies it through the per-slot `n_max` override that `common_speculative_draft_params`
-already provides, and counts drafts, accepted tokens and depth changes. Speculation remains lossless: the target model
-verifies every token, so only the number of rows verified changes.
+already provides, and counts drafts, accepted tokens and depth changes. The target model checks every drafted token. Changing batch width can still change a greedy
+token. Qualify parity for the selected mode and workload.
 
 ## Zero footprint when off
 
@@ -25,8 +25,8 @@ if (!enabled) return;  // stock path: nothing else runs
 
 ## Scope
 
-Allowed and protected paths are listed in [SOURCE-MAP.md](SOURCE-MAP.md) and enforced by the verifier. Prefer
-additive, local hooks, a new file and an overload over editing a stock signature. The verifier reports likely
+Allowed and protected paths are listed in [SOURCE-MAP.md](SOURCE-MAP.md) and enforced by the capsule checker. Prefer
+additive, local hooks, a new file and an overload over editing a stock signature. The capsule checker reports likely
 signature replacements in the stock files this capsule may edit as informational findings.
 
 ## Inputs
@@ -41,10 +41,10 @@ say so. Preserve explicit contract settings.
 
 | Field | chosen_by_cc | Reason |
 | --- | --- | --- |
-| Depth bounds | `d_min` 1, `d_max` the configured `--spec-draft-n-max` (stock default 3) | The controller only lowers the draft; it never exceeds what the operator configured or what `get_n_draft_max` allows. |
+| Depth bounds | `d_min` 1, `d_max` the intersection of operator, drafter-mode and slot ceilings | The controller only lowers the draft; it never exceeds what the operator configured or what `get_n_draft_max` allows. |
 | Acceptance estimate | Exponential average per slot of accepted / drafted, `alpha` 0.3, start 0.6, clamped to 0.01 to 0.99 | Reacts within a few steps, never reaches a degenerate 0 or 1. |
 | Cost model | A verify batch of `d` drafted tokens costs `1 + c * d` decode steps, with `c` the marginal cost, default 0.25 (`LLAMA_SPEC_DEPTH_COST_PCT=25`) | Memory-bound decode makes extra rows cheap but not free; on streamed experts `c` is larger. Replace the default with a measured value. |
-| Choice | `argmax over d in [d_min, d_max]` of `(a + a^2 + ... + a^d) / (1 + c * d)`, ties to the smaller depth | Maximizes accepted tokens per verification cost; deterministic. |
+| Choice | `argmax over d in [d_min, d_max]` of `(1 + a + a^2 + ... + a^d) / (1 + c * d)`, ties to the smaller depth | Includes one guaranteed target token. The EMA is a heuristic for prefix survival; measure full drafting and verification costs. |
 | Scope | Server slots only; `llama-cli` and example speculative loops are untouched | The hook is the slot loop's draft request. |
 | Memory | A few counters and one float per slot; no ledger entry | Stated so a reviewer does not look for an admission that does not apply. |
 | Counters | Per-process, updated only after the cached gate is true | The unset path touches nothing. |
@@ -60,15 +60,15 @@ say so. Preserve explicit contract settings.
 ## Build or revise
 
 1. Confirm the checkout pin and inspect its current diff. Use [SOURCE-MAP.md](SOURCE-MAP.md) to trace `get_n_draft_max`, the draft request and the accept call in the slot loop. If an adaptive depth already exists in the owned tree, revise it in place.
-2. Put the controller (acceptance estimate, depth choice and counters) in `tools/server/server-spec-depth.{h,cpp}`. One controller per slot, reset when a slot starts a new request.
-3. At the draft request, behind the cached gate, take `min(n_draft_max, controller depth)` as `.n_max`. With the gate unset keep `.n_max = n_draft_max` exactly.
+2. Put the controller (acceptance estimate, depth choice and counters) in `tools/server/server-spec-depth.{h,cpp}`. Allocate one controller per slot before publishing active state. If allocation fails, report inactive and preserve stock depth for every slot. Reset each slot for a new request.
+3. Exclude checkpoint-only target or draft KV rollback and synthetic verification unless partial replay is observed exactly once. Intersect the mode ceiling (size-m for ngram-simple), operator maximum and slot room. At the draft request, behind the cached gate, take `min(n_draft_max, controller depth)` as `.n_max`. With the gate unset keep `.n_max = n_draft_max` exactly.
 4. At the accept call, pass the drafted and accepted counts to the controller. Do not change `common_speculative_accept` or the stock tallies.
-5. Emit the first-use decision once and the stats line next to the stock `common_speculative_print_stats`, only when the gate is set.
+5. Emit the first-use decision once and the stats line at server-context teardown with the gate set. Stock `common_speculative_print_stats` runs inside per-request timings.
 6. Take the marginal cost from the contract when it is supplied, from `LLAMA_SPEC_DEPTH_COST_PCT` otherwise, and record the value in the active line.
 
 ## Runtime pitfalls
 
-- Speculation is lossless only if verification is exact. A different draft depth changes the verify batch width, and batched matmuls can differ in the last bit. Compare gate-set output with a stock run at a fixed depth only where output is byte-stable, and otherwise compare within the stated tolerance on a deterministic workload.
+- Speculation is lossless only if verification is exact. A different draft depth changes the verify batch width, and batched matmuls can differ in the last bit. Compare gate-set output with a stock run at a fixed depth only where output is byte-stable, and investigate changed tokens with fixed-prefix logits and matched draft widths. A repeatable divergence fails exact parity.
 - The configured maximum also sizes the output limits (`common_speculative_get_output_limits`). The controller must never exceed it.
 - A depth of 1 is not off. If acceptance collapses, depth 1 still verifies one drafted row per step; if that loses, the operator must disable speculation.
 - An n-gram drafter's acceptance is bursty (high on repeated text, near zero on novel text). Use a workload that mixes both, or depth changes will not show.
@@ -78,76 +78,19 @@ say so. Preserve explicit contract settings.
 [Samples](samples/) illustrate the gate, the INFO lines and the component's core arithmetic.
 [Helpers](helpers/README.md) cover log checks, output comparison and a replay of the core logic.
 
-## Node contract
+The actor tool `replay` uses the bundled helper. Replay adaptive draft depths on a synthetic acceptance trace.
 
-Use this snippet in a task's node contract. The verifier checks the `diff` output up to the named stage and an
-independent reviewer judges it against the criteria, reading this capsule's method, validation and guide.
+## Bound capsule
+
+Deliver the candidate diff and the build, parity and activation evidence requested by the
+assigned task. The capsule checker uses this capsule’s rules and native tool to sign off its
+part. The node verifier judges the integrated outputs against the node contract.
+
+For a node that delivers `change`, the scheduler can bind this capsule in its node contract.
 
 ```json
-{
- "node_id": "integrate_speculative_decoder",
- "kind": "integrate",
- "objective": "Add the speculative decoder to the owned checkout by following its builder capsule, off by default.",
- "requirement_ids": [
-  "gate_unset_parity",
-  "gate_set_activation"
- ],
- "predecessors": [
-  "inspect_engine"
- ],
- "inputs": [
-  {
-   "name": "engine_map",
-   "from": "inspect_engine.engine_map"
-  }
- ],
- "outputs": [
-  {
-   "name": "change",
-   "kind": "diff",
-   "criteria": [
-    "With its switch unset, the engine behaves exactly like stock: every slot drafts n_draft_max, no controller state is read or written and no speculative_decoder line is printed, with identical output.",
-    "With its switch set, it prints speculative_decoder active and a stats line with positive drafts, tokens_accepted at most tokens_drafted, depth_last at most depth_max and positive depth_changes on a workload with mixed acceptance.",
-    "The depth never exceeds the configured maximum or get_n_draft_max, the cost model's value is reported, and output equals the stock result on a deterministic workload.",
-    "Only the allowed files change, the drafters and accept bookkeeping are untouched, and the diff applies to the pinned checkout."
-   ]
-  }
- ],
- "evidence_obligations": [
-  "captured_input_and_output",
-  "mandatory_checks",
-  "semantic_assessment"
- ],
- "node_limits": {
-  "turns": 40,
-  "build_attempts": 0
- },
- "authority_ceiling": {
-  "effects": [
-   "workspace.read",
-   "workspace.write",
-   "process.exec"
-  ],
-  "workspace": "write"
- },
- "work": {
-  "helpful_ccs": [
-   "decode.build_speculative_decoder",
-   "factory.integration_skill",
-   "factory.source_workbench"
-  ],
-  "capability": "decode.build_speculative_decoder.verify"
- },
- "verifiers": [
-  {
-   "output": "change",
-   "verifier": "decode.build_speculative_decoder.verify",
-   "stage": "native CC execution",
-   "review": true
-  }
- ],
- "hands_to": "combine"
-}
+{"cc": "decode.build_speculative_decoder", "outputs": ["change"],
+ "checker": {"tool": "decode.build_speculative_decoder.verify", "stage": "native CC execution"}}
 ```
 
 ## Done

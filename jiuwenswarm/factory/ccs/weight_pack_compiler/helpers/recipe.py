@@ -67,22 +67,28 @@ def load_source(pack_manifest, want_hash):
             raise ValueError(f"{path.name}: manifest lists no files")
         for row in rows:
             name = Path(row.get("path") or row.get("name")).name
+            if name in named:
+                raise ValueError(f"Duplicate manifest member {name}")
             named[name] = row
         first = Path(rows[0].get("path") or rows[0].get("name"))
         if not first.is_absolute():
             first = path.parent / first
-        pack = load_pack(first, hash_files=False)
+        pack = load_pack(first, hash_files=want_hash)
     else:
         pack = load_pack(path, hash_files=want_hash)
     problems = []
     for record in pack["files"]:
         row = named.get(record["name"])
         if row is None:
+            if named:
+                problems.append(f"{record['name']} is missing from the manifest")
             continue
         size = row.get("bytes", row.get("size"))
         if size is not None and int(size) != record["bytes"]:
             problems.append(f"{record['name']}: manifest says {size} bytes, file has {record['bytes']}")
-        if row.get("sha256"):
+        if want_hash and record["sha256"] != row.get("sha256"):
+            problems.append(f"{record['name']}: live SHA-256 differs from the manifest")
+        elif not want_hash and row.get("sha256"):
             record["sha256"] = row["sha256"]
             record["sha256_from"] = "manifest"
     if named and len(named) != len(pack["files"]):
@@ -113,6 +119,25 @@ def quantizable(row):
     return len(row["shape"]) >= 2 and row["name"].endswith("weight")
 
 
+def output_members(output, keep_split, files):
+    if not output:
+        raise ValueError("The full command must name an explicit output")
+    prefix = output.removesuffix(".gguf") if keep_split else output
+    members = ([f"{prefix}-{i:05d}-of-{len(files):05d}.gguf" for i in range(1, len(files) + 1)]
+               if keep_split else [output])
+    sources = {Path(f["path"]).resolve() for f in files}
+    source_ids = {(st.st_dev, st.st_ino) for st in map(Path.stat, sources)}
+    for name in {output, *members}:
+        path = Path(name)
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        if (st.st_dev, st.st_ino) in source_ids:
+            raise ValueError(f"Quantizer output overwrites a source member: {name}")
+    return prefix, members
+
+
 def plan_recipe(pack_manifest, target="q2_k", imatrix=None, output=None, llama_quantize="llama-quantize",
                 keep_split=None, threads=None, want_hash=False, disk_grant_bytes=None, probe_layer=None):
     checks = []
@@ -133,7 +158,9 @@ def plan_recipe(pack_manifest, target="q2_k", imatrix=None, output=None, llama_q
     if output is None:
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", first.stem)
         output = str(first.parent / f"{stem}-{target.upper().replace(',', '-').replace('=', '_')}.gguf")
-    out_prefix = output[:-5] if keep_split and output.endswith(".gguf") else output
+    if Path(llama_quantize).name != "llama-quantize":
+        raise ValueError("The recipe requires the stock llama-quantize program")
+    out_prefix, members = output_members(output, keep_split, files)
 
     tensors, refusals, pinned, experts = [], [], [], []
     for row in pack["tensors"].values():
@@ -188,6 +215,7 @@ def plan_recipe(pack_manifest, target="q2_k", imatrix=None, output=None, llama_q
         keep = probe_layer if probe_layer is not None else routed_layers[0]
         pruned = [n for n in layers if n > keep]
         probe_out = str(Path(out_prefix).with_name(Path(out_prefix).name + "-probe.gguf"))
+        output_members(probe_out, False, files)
         probe_bytes = sum(t["target_bytes"] for t in tensors
                           if not re.match(r"^blk\.(\d+)\.", t["name"]) or int(t["name"].split(".")[1]) <= keep)
         probe = {"keep_layers": f"0..{keep}", "converted_routed_layers": sum(1 for n in routed_layers if n <= keep),
@@ -225,7 +253,7 @@ def plan_recipe(pack_manifest, target="q2_k", imatrix=None, output=None, llama_q
         r["target_types"][t["target_type"]] = r["target_types"].get(t["target_type"], 0) + 1
     recipe = {
         "format": FORMAT,
-        "engine": {"tool": "llama-quantize", "source": "llama.cpp", "revision": "9048bad8d6e3a0f9f1726e238e451181c7e02613"},
+        "engine": {"tool": llama_quantize, "source": "llama.cpp", "revision": "9048bad8d6e3a0f9f1726e238e451181c7e02613"},
         "source": {"files": [{k: v for k, v in f.items() if k != "tensors"} for f in files],
                    "digest": pack_digest(files), "tensors": len(tensors), "bytes": source_bytes, "alignment": alignment,
                    "architecture": pack["metadata"].get("general.architecture")},
@@ -236,8 +264,7 @@ def plan_recipe(pack_manifest, target="q2_k", imatrix=None, output=None, llama_q
         "imatrix": imatrix_record,
         "overrides": overrides,
         "output": {"path": output, "keep_split": keep_split, "prefix": out_prefix,
-                   "files": [f"{out_prefix}-{i:05d}-of-{len(files):05d}.gguf" for i in range(1, len(files) + 1)]
-                   if keep_split else [output]},
+                   "files": members},
         "argv": argv,
         "probe": probe,
         "estimate": estimate,

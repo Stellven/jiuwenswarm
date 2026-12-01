@@ -665,6 +665,12 @@ def context(task_input, catalog=None):
             rejected.append(rej)
             rejected_by_cap[cid] = rej
             continue
+        if cap_name not in (capsule['checker'] or []):
+            rej = dict(capsule=cid, rule='checker',
+                       reason=f'{cap_name} has no checker-only declaration and usable checker kit')
+            rejected.append(rej)
+            rejected_by_cap[cid] = rej
+            continue
         candidates.append(_candidate(capsule, spec, query_text, target, must_include=False))
 
     candidates.sort(key=lambda c: (-c['features']['name_match'], c['capsule']))

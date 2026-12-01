@@ -20,7 +20,7 @@ Capture the log at `-lv 4` through orderly exit. `check_markers.py` lists the ac
 the effective load modes. `--require-active` requires one active line and no inactive line, `--require-mmap` adds
 the sole-mode check. `check_stats.py` requires one stats line carrying every field in
 `reserved_bytes, peak_bytes, n_ubatch_requested, n_ubatch_admitted, reserves, alloc_failures`, applies the arithmetic rules in its `RULES` list and, with `--expect engaged`,
-requires `reserved_bytes, reserves` to be positive. Use `--expect idle` for a run that should not engage.
+requires `reserved_bytes, reserves` to be positive. Use `--expect idle` for a stock fallback. Require one inactive decision and the restored request. Stock allocation bytes may be positive.
 
 ## Prove the gate-unset arm
 
@@ -38,9 +38,9 @@ requires `reserved_bytes, reserves` to be positive. Use `--expect idle` for a ru
 "$PY" -B "$H/workspace_budget.py" load.server.log --budget-bytes 2147483648
 ```
 
-Reads the stock `compute buffer size = <n> MiB` lines of a load log captured at `-lv 4`, sums them by buffer type and compares
-the total with a budget. It prints the total and `within_budget` and exits 1 when the total exceeds the budget. Use it on
-the gate-unset and gate-set logs and compare the totals with `reserved_bytes`. The module also offers `fit_linear` (two
+Read one complete stock reservation. Duplicate backend rows or absent measurements halt the
+comparison. Rounded MiB figures give a range in bytes. A grant inside the rounding interval
+requires exact scheduler bytes. The module also offers `fit_linear` (two
 measured `(n_ubatch, bytes)` points to a fixed and a per-token term), `predict` and `admit_ubatch`, which picks the largest
 divisor of `n_batch` that fits. These order the search only; the component must measure each candidate, since compute buffers are
 not exactly linear.

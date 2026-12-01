@@ -1,7 +1,9 @@
 cc: '2'
 id: analysis.expert_prefetch_readiness
-version: 1.0.0
+version: 1.0.2
 materials:
+  checker:
+    path: CHECKER.md
   method: {path: METHOD.md}
   source_map: {path: SOURCE-MAP.md}
   helper: {path: prefetch.py}
@@ -23,6 +25,6 @@ capabilities:
   verify:
     does: Recompute the exact native expert prefetch coverage report from the same retained evidence.
     takes: {evidence: artifact, report: json}
-    gives: {verification: json}
+    gives: {verification: json, done: json, checks: json}
     needs: [python]
     changes: [process.exec]

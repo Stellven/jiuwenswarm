@@ -1,14 +1,51 @@
 {
   "capabilities": {
-    "apply": "tool",
-    "coverage": "tool"
+    "apply": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "coverage": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "methodology": "method",
-    "skill": "skill",
-    "verification": "reference",
-    "verification_units": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "methodology": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

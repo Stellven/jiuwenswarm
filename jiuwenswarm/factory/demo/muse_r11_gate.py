@@ -14,6 +14,7 @@ import time
 from ..config import expand_sources
 from ..contract import load_for_task
 from ..store import NotFound
+from .checker_evidence import sealed_output
 
 PREMISE_SCHEMA = 'factory.muse-seeding-premise/1'
 PROFILE_SCHEMA = 'factory.muse-expert-seed-profile/1'
@@ -213,7 +214,15 @@ def import_profile(host, task):
 
 
 def premise(host, task_id, checkpoint, nodes):
-    check = check_for(host, task_id, nodes, checkpoint['premise_node'], 'premise')
+    from ..node_check import accepted_tool_receipts
+    node_id = checkpoint['premise_node']
+    if node_id not in nodes:
+        raise ValueError(f'The seeding plan is missing {node_id}')
+    seals = [row for row in accepted_tool_receipts(host, task_id, nodes[node_id], 'premise')
+             if row['entry'].get('seal')]
+    if len(seals) != 1:
+        raise ValueError('The accepted premise needs exactly one sealed tool result')
+    check, = seals
     verifier = check.get('verifier') or {}
     artifact = verifier.get('sealed_artifact')
     if not artifact or artifact not in check['source_artifacts']:
@@ -553,7 +562,7 @@ def lab_host_path(contract, seeding, lab_task, path):
 def check_inputs(checks, host, task, checkpoint, node, entry, checkout_path, diff_path, verifier_inputs, refs):
     from ..extensions import NOT_HANDLED
     from ..node_check import CheckError
-    if entry['name'] == 'premise':
+    if entry['name'] == 'premise' and entry.get('verifier'):
         if verifier_inputs:
             raise CheckError('The seeding premise takes only host-imported trace and manifest inputs')
         return premise_inputs(host, task, refs)
@@ -579,6 +588,9 @@ def host_check(store, task, checkpoint, node, entry, refs):
     from ..extensions import NOT_HANDLED
     if entry['name'] == 'pinned_inputs':
         return pin_inputs(store, task, refs)
+    if entry['name'] == 'premise':
+        return sealed_output(store, task['task_id'], node, 'premise', refs,
+                             'engine.build_expert_weight_cache', 'check_seeding_premise')
     if entry['name'] == 'fixture_evidence':
         return check_fixture(store, task, refs)
     return NOT_HANDLED

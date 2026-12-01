@@ -1,6 +1,8 @@
 """Read a GGUF tensor directory and validate the byte ranges a checkpoint reader indexes."""
 import argparse
+from io import BytesIO
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -11,24 +13,23 @@ SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "
 
 
 class Reader:
-    def __init__(self, data):
-        self.data, self.pos = data, 0
+    def __init__(self, stream, file_size):
+        self.stream, self.file_size = stream, file_size
+
+    def exact(self, size):
+        if size > self.file_size - self.stream.tell():
+            raise ValueError("truncated GGUF directory")
+        data = self.stream.read(size)
+        if len(data) != size:
+            raise ValueError("truncated GGUF directory")
+        return data
 
     def take(self, fmt):
-        size = struct.calcsize(fmt)
-        if self.pos + size > len(self.data):
-            raise ValueError("truncated GGUF header")
-        value = struct.unpack_from("<" + fmt, self.data, self.pos)[0]
-        self.pos += size
-        return value
+        fmt = "<" + fmt
+        return struct.unpack(fmt, self.exact(struct.calcsize(fmt)))[0]
 
     def string(self):
-        length = self.take("Q")
-        if self.pos + length > len(self.data):
-            raise ValueError("truncated GGUF string")
-        text = self.data[self.pos:self.pos + length].decode("utf-8", "replace")
-        self.pos += length
-        return text
+        return self.exact(self.take("Q")).decode("utf-8")
 
     def value(self, kind):
         if kind == 8:
@@ -41,25 +42,41 @@ class Reader:
 
 def read_directory(data, file_size=None):
     """Parse the header and tensor infos of a GGUF v2 or v3 buffer."""
-    reader = Reader(data)
-    if data[:4] != b"GGUF":
+    stream = BytesIO(data) if isinstance(data, bytes) else data
+    if file_size is None:
+        file_size = len(data) if isinstance(data, bytes) else os.fstat(stream.fileno()).st_size
+    reader = Reader(stream, file_size)
+    if reader.exact(4) != b"GGUF":
         raise ValueError("not a GGUF file")
-    reader.pos = 4
     version, n_tensors, n_kv = reader.take("I"), reader.take("Q"), reader.take("Q")
+    if version not in (2, 3):
+        raise ValueError(f"unsupported GGUF version {version}")
     alignment = 32
     for _ in range(n_kv):
         key, kind = reader.string(), reader.take("I")
         value = reader.value(kind)
         if key == "general.alignment":
-            alignment = int(value)
+            if kind != 4 or not value or value & (value - 1):
+                raise ValueError("invalid GGUF alignment")
+            alignment = value
     tensors = []
     for _ in range(n_tensors):
         name = reader.string()
         dims = [reader.take("Q") for _ in range(reader.take("I"))]
         tensors.append({"name": name, "dims": dims, "type": reader.take("I"), "offset": reader.take("Q")})
-    data_offset = -(-reader.pos // alignment) * alignment
+    # On disk GGUF stores tensors consecutively at padded offsets. Logical aliases
+    # can still be tested by feeding a loader directory directly to validate().
+    next_offset = 0
+    for tensor in tensors:
+        size = nbytes(tensor)
+        if size is None:
+            raise ValueError(f"cannot size {tensor['name']} with GGUF type {tensor['type']} and shape {tensor['dims']}")
+        if tensor["offset"] != next_offset:
+            raise ValueError(f"{tensor['name']} offset {tensor['offset']} does not match padded end {next_offset}")
+        next_offset += -(-size // alignment) * alignment
+    data_offset = -(-stream.tell() // alignment) * alignment
     return {"version": version, "alignment": alignment, "data_offset": data_offset, "tensors": tensors,
-            "file_size": len(data) if file_size is None else file_size}
+            "file_size": file_size}
 
 
 def nbytes(tensor):
@@ -70,7 +87,7 @@ def nbytes(tensor):
     elements = 1
     for dim in tensor["dims"]:
         elements *= dim
-    if elements % per_block:
+    if not tensor["dims"] or tensor["dims"][0] % per_block:
         return None
     return elements // per_block * block
 
@@ -112,9 +129,15 @@ def validate(directory):
 def expert_range(directory, name, expert):
     """Byte range of one expert slice of a 3D `_exps` tensor: offset plus expert times the slice stride."""
     tensor = next(t for t in directory["tensors"] if t["name"] == name)
-    size, count = nbytes(tensor), tensor["dims"][-1]
-    stride = size // count
+    dims = tensor["dims"]
+    size = nbytes(tensor)
+    if ("_exps." not in name or len(dims) != 3 or min(dims) <= 0 or
+            not size or size % dims[2] or not 0 <= expert < dims[2]):
+        raise ValueError(f"invalid expert slice for {name}, expert {expert}")
+    stride = size // dims[2]
     start = directory["data_offset"] + tensor["offset"] + expert * stride
+    if start + stride > directory["file_size"]:
+        raise ValueError(f"{name} expert slice exceeds shard")
     return start, start + stride
 
 
@@ -122,9 +145,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gguf", type=Path, help="A GGUF shard; only the header and tensor directory are read")
     args = parser.parse_args()
-    with args.gguf.open("rb") as handle:
-        head = handle.read(64 << 20)
-    report = validate(read_directory(head, args.gguf.stat().st_size))
+    with args.gguf.open("rb", buffering=0) as handle:
+        report = validate(read_directory(handle))
     print(json.dumps(report, indent=2))
     return int(bool(report["hard"]))
 

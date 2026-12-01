@@ -15,8 +15,16 @@ BUDGET_FIELD = None
 
 def read_stats(log, name):
     line = re.compile(rf"(?<![\w.]){re.escape(name)}: stats\b(.*)")
-    found = [dict(re.findall(r"(\w+)=(-?\d+)", match[1])) for match in line.finditer(log)]
-    return [{key: int(value) for key, value in row.items()} for row in found]
+    rows = []
+    for match in line.finditer(log):
+        pairs = re.findall(r"\b(\w+)=(\S+)", match[1])
+        row = dict(pairs)
+        if len(pairs) != len(row):
+            raise ValueError("bank_stats_fields: duplicate counter")
+        if any(not re.fullmatch(r"-?[0-9]+", row[field]) for field in FIELDS if field in row):
+            raise ValueError("bank_stats_fields: malformed counter")
+        rows.append({field: int(value) for field, value in row.items() if re.fullmatch(r"-?[0-9]+", value)})
+    return rows
 
 
 def problems(row, expect, admitted):
@@ -52,6 +60,9 @@ def main():
         rows = read_stats(args.log.read_text(errors="replace"), args.name)
     except OSError as exc:
         parser.error(str(exc))
+    except ValueError as exc:
+        print(json.dumps({"problems": [str(exc)]}))
+        return 1
     if len(rows) != 1:
         print(json.dumps({"problems": [f"expected one stats line, found {len(rows)}"]}))
         return 1

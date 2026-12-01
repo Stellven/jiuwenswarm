@@ -1,29 +1,8 @@
-# llama.cpp source map
+# Engine source map
 
-Anchors were checked with grep in `~/predemo/llama.cpp-stock` at
-`9048bad8d6e3a0f9f1726e238e451181c7e02613`. Line numbers are those of that pin.
+Locate the following responsibilities in the assigned engine lineage. The paths below describe the stock viability pin.
 
-| Access | Stock file and anchor | Purpose |
-| --- | --- | --- |
-| Edit | `src/llama-model-loader.h:32`, `struct llama_tensor_weight {` | Existing per-tensor record: file index, data offset and the bounds check the index must agree with. |
-| Edit | `src/llama-model-loader.h:124`, `weights_map;` | Name-ordered tensor directory that the index mirrors. |
-| Read | `src/llama-model-loader.h:66`, `static const int TENSOR_DUPLICATED` | Duplicated tensors alias one range legitimately; do not reject them. |
-| Read | `src/llama-model-loader.h:87`, `struct lazy_read {` | Lazy ranges are the consumers of validated source ranges. |
-| Edit | `src/llama-model-loader.cpp:537`, `llama_model_loader::llama_model_loader(` | Construction: the point where every shard and tensor is known. |
-| Read | `src/llama-model-loader.cpp:84`, `static std::vector<std::string> llama_get_list_splits` | Split path enumeration, to check declared against found shards. |
-| Read | `src/llama-model-loader.cpp:604`, `get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);` | Declared shard count. |
-| Edit | `src/llama-model-loader.cpp:805`, `n_tensors = weights_map.size();` | Directory complete: build the index here, after all shards are read. |
-| Read | `src/llama-model-loader.cpp:777`, `if (use_mmap && gguf_get_data_offset(metadata) % tensor_a...` | Existing alignment check for an embedded GGUF. |
-| Edit | `src/llama-model-loader.cpp:1487`, `void llama_model_loader::done_getting_tensors(bool partia...` | Once every tensor is created: print the stats line. |
-| Read | `src/llama-model-loader.cpp:1505`, `void llama_model_loader::init_mappings(bool prefetch, lla...` | Mapping setup; the index must not trigger it or touch mapped bytes. |
-| Read | `src/llama-model-loader.cpp:1647`, `bool llama_model_loader::load_all_data(` | Where tensor bytes are actually read; the index runs before it. |
-| Read | `src/llama.cpp:316`, `static std::pair<int, llama_model *> llama_model_load(` | Loader construction and error translation to a failed load. |
-| Read | `src/llama-model.cpp:1708`, `bool llama_model_base::load_tensors(` | Consumer of the directory; leave read-only. |
-| Read | `ggml/src/gguf.cpp:1050`, `size_t gguf_get_data_offset(const struct gguf_context * c...` | Public accessor for the aligned data section start. |
-| Read | `ggml/src/gguf.cpp:1213`, `size_t gguf_get_tensor_offset(const struct gguf_context *...` | Public accessor for a tensor's offset within the data section. |
-| Read | `common/arg.cpp:2924`, `{"--check-tensors"},` | Stock tensor-content check that reads every byte; the index never does. |
-| Edit | `src/CMakeLists.txt:37`, `llama-model-loader.cpp` | Source list: register the new unit. |
-| Read | `src/llama-impl.h:28`, `#define LLAMA_LOG_INFO(...)` | Stock INFO log level. |
+Trace GGUF directory parsing in `ggml/src/gguf.cpp`, then `llama_tensor_weight` and `weights_map` in the model loader. Record each shard's data offset and alignment while its metadata is live. Follow `done_getting_tensors` through `init_mappings` and `load_all_data` to distinguish index completion from payload I/O. Compare expert slices with the consumer's tensor strides. Register an added unit in the loader's CMake source list.
 
 ## Allowed paths
 
@@ -54,7 +33,7 @@ allowlist. These stay read-only:
 
 ## Not in stock at this pin
 
-- No range overlap, ordering or shard-completeness validation exists in the loader: `llama_tensor_weight` checks only that one tensor lies inside its own file (`src/llama-model-loader.h`, constructor). Checked by reading the constructor.
+- Stock validates sequential padded offsets and shard registration before building this index.
 - No public per-expert range accessor exists. Expert slices are derived by consumers from `ggml_nbytes` and `ne[2]`; the index centralizes that arithmetic.
 
 ## High-churn files

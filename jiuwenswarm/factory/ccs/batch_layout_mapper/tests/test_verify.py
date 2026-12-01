@@ -6,6 +6,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 CAPSULE = Path(__file__).resolve().parents[1]
@@ -53,6 +54,66 @@ class VerifyTests(unittest.TestCase):
         output = envelope["outputs"]
         return output["done"], {row["name"]: row for row in output["checks"]}
 
+    def verify_with_path(self, path):
+        packet = {"capability": "verify", "inputs": {
+            "checkout": str(self.checkout), "diff_path": str(FIXTURES / "good.diff"),
+        }}
+        child = subprocess.run(
+            [sys.executable, "-B", str(CAPSULE / "run.py")], input=json.dumps(packet),
+            env={**os.environ, "PATH": str(path)}, text=True, capture_output=True, check=True,
+        )
+        reply = json.loads(child.stdout)
+        self.assertEqual(reply["outcome"], "ok")
+        return reply["outputs"]
+
+    def test_missing_compiler(self):
+        tools = self.checkout / "tools-on-path"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        output = self.verify_with_path(tools)
+        missing = [row for row in output["checks"] if "missing_tool" in row]
+        self.assertEqual([row["missing_tool"] for row in missing], ["g++"], output)
+        self.assertEqual(missing[0]["status"], "skipped")
+        self.assertEqual(missing[0]["stage"], "compile")
+        self.assertTrue(missing[0]["detail"].strip())
+        self.assertFalse(output["done"])
+        self.assertTrue(any(row["stage"] == "native CC execution" and row["status"] == "pass"
+                            for row in output["checks"]))
+        self.assertFalse(any(row["stage"] == "compile" and row["status"] == "pass"
+                             for row in output["checks"]))
+
+    def test_no_new_file_does_not_need_compiler(self):
+        # Turn the fixture header addition into an edit of an existing empty header.
+        header = "src/llama-batch-layout.h"
+        (self.checkout / header).parent.mkdir()
+        (self.checkout / header).touch()
+        diff = (FIXTURES / "good.diff").read_text().replace("new file mode 100644\n", "")
+        diff = diff.replace("--- /dev/null", "--- a/" + header)
+        candidate = self.checkout / "edit.diff"
+        candidate.write_text(diff)
+        tools = self.checkout / "git-only"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        with patch.dict(os.environ, {"PATH": str(tools)}):
+            done, checks = self.invoke(patch=candidate)
+        self.assertTrue(done, checks)
+        row = checks["new_file_syntax"]
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["detail"], "No new files")
+        self.assertNotIn("missing_tool", row)
+
+    def test_missing_git(self):
+        tools = self.checkout / "empty-path"
+        tools.mkdir()
+        output = self.verify_with_path(tools)
+        self.assertFalse(output["done"])
+        self.assertEqual(len(output["checks"]), 1, output)
+        row = output["checks"][0]
+        self.assertEqual(row["missing_tool"], "git")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(row["detail"].strip())
+
     def test_verifier_rejects_marker_in_unset_branch(self):
         code = (FIXTURES / "gate-silence-positive.diff").read_text()
         branch = '+    if (!value) {\n+        LLAMA_LOG_INFO("batch_layout_mapper: unexpected");\n+        return;\n+    }\n'
@@ -73,14 +134,14 @@ class VerifyTests(unittest.TestCase):
                 fixture = f"gate-silence-{kind}.diff"
                 done, checks = self.invoke(fixture)
                 done, checks = done, checks
-                self.assertTrue(done, checks)
+                self.assertEqual(done, shutil.which("g++") is not None, checks)
                 self.assertEqual(checks["gate_unset_silence"]["status"], expected, checks)
                 if kind == "negative":
                     self.assertIn("No preceding local", checks["gate_unset_silence"]["detail"])
 
     def test_good_diff(self):
         done, checks = self.invoke("good.diff")
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         self.assertEqual(checks["apply_check"]["stage"], "native CC execution")
         self.assertEqual(checks["activation_markers"]["status"], "pass")
         if shutil.which("g++"):
@@ -109,7 +170,7 @@ class VerifyTests(unittest.TestCase):
         self.git("apply", str(FIXTURES / "good.diff"))
         self.git("add", "tools/server/server-context.cpp")
         done, checks = self.invoke()
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         self.assertEqual(checks["apply_check"]["status"], "pass")
 
     def test_default_on_fails(self):

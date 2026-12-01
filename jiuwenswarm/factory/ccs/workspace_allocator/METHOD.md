@@ -6,16 +6,16 @@ commands and outputs with the task.
 | Order | Stage | Check |
 | --- | --- | --- |
 | 1 | fixture | Run the capsule's unittest suite. Exercise a good diff, a commented and a missing INFO marker, a stats line missing a field, a protected-path edit (the graph allocator), an inapplicable diff, a gate that enables by default and a gate without the literal `1`. Parse a synthetic load log with `helpers/workspace_budget.py`, fit the two-point model and compare the candidate's choice of `n_ubatch` with the helper's on the same budgets: a divisor of `n_batch`, the largest that fits, and nothing when the floor does not fit. Replay a budget check on a log with two backends. |
-| 2 | native CC execution | Call `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the gate is read after the `sched_need_reserve` early return, that the measure-only call allocates nothing, that the search is bounded, that `cparams.n_ubatch` is the only value changed and that ineligible contexts return before any measurement. |
-| 3 | compile | Review the verifier's best-effort `g++ -fsyntax-only` result for new sources and headers. Then compile every changed translation unit under the configured engine build and link a runnable binary. `llama-context.cpp` is compiled into every tool; build `llama-cli`, `llama-server` and `llama-bench`. |
-| 4 | runtime acceptance | Within each frozen configuration compare plain stock, patched gate unset and patched gate set via byte-identical greedy stdout, with `-lv 4`, at a budget that fits the requested `-ub`: gate set must report the requested `n_ubatch` and equal stock. Then set a budget below the requested demand, read the admitted `n_ubatch` from the active line, run stock again with `-ub` equal to it and require byte-identical stdout with the gate-set run. Require `reserved_bytes` equal to the sum of the stock `compute buffer size` lines of that run and `peak_bytes` at most the admitted budget (`check_stats.py --admitted-bytes`). Run a non-causal or embedding model and confirm `inactive (<reason>)` with zero counters. |
+| 2 | native CC execution | Call `verify` on the owned checkout and diff. Require a passing `git apply --check`, the path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and either a passing `gate_unset_silence` or an inconclusive scan with a passing `gate_unset_parity` and a checked call path. Check by inspection what the scan cannot see: that the gate is read after the `sched_need_reserve` early return, that the measurement avoids new backend compute buffers, that the search exhausts eligible divisors, that `cparams.n_ubatch` is the only value changed and that ineligible contexts return before any measurement. |
+| 3 | compile | Review the capsule checker's `g++ -fsyntax-only` result for new sources and headers. Then compile every changed translation unit under the configured engine build and link a runnable binary. `llama-context.cpp` is compiled into every tool; build `llama-cli`, `llama-server` and `llama-bench`. |
+| 4 | runtime acceptance | Within each frozen configuration compare plain stock, patched gate unset and patched gate set via byte-identical greedy stdout, with `-lv 4`, at a budget that fits the requested `-ub`: gate set must report the requested `n_ubatch` and equal stock. Then set a budget below the requested demand, read the admitted `n_ubatch` from the active line, run stock again with `-ub` equal to it and require byte-identical stdout with the gate-set run. Require `reserved_bytes` equal to exact per-backend scheduler bytes of that run and `peak_bytes` at most the admitted budget (`check_stats.py --admitted-bytes`). Run a non-causal or embedding model and confirm `inactive (<reason>)` with unchanged stock settings. Count completed reservation bytes even after admission becomes inactive. |
 | 5 | hardware measurement | If authorized, measure prefill throughput and peak memory for stock at the original `-ub`, stock at the admitted `-ub` and the component under the same frozen workload with the factory's paired method. The component and stock-at-admitted `-ub` must agree. Report null or negative outcomes as measured. |
 
 Use the [CC v2 Host command](VALIDATION.md) for a receipt. The equivalent native stdin packet is
 `{"capability":"verify","inputs":{"checkout":"/owned/llama.cpp","diff_path":"/owned/candidate.diff"}}`.
 Relative patch paths resolve from the native process working directory. Omitting
 `diff_path` checks staged, unstaged and nonignored untracked edits against HEAD.
-The verifier expects adjacent added C++ declarations equivalent to
+The capsule checker expects adjacent added C++ declarations equivalent to
 `const char * gate = std::getenv("LLAMA_WORKSPACE_BUDGET");` and
 `const bool enabled = gate != nullptr && std::strcmp(gate, "1") == 0;`
 (either may carry `static`). Use `LLAMA_LOG_INFO` with each required literal prefix in added lines:
@@ -25,8 +25,7 @@ candidate diff, rather than relying on strings outside the diff. The static gate
 shape. Inspect control flow and use runtime acceptance to establish their behavior. The syntax probe checks an
 isolated overlay of the patched files.
 
-Any failed check makes verifier `done` false. A skipped syntax probe permits static completion and supplies no
-compile evidence. A fixture pass establishes fixture coverage. An apply pass establishes applicability. A
+A failed check or an inconclusive gate scan without matching unset captures keeps `done` false. A missing compiler tool halts the check. A skip for missing include context supplies no compile evidence. A fixture pass establishes fixture coverage. An apply pass establishes applicability. A
 configured compile establishes compilation and linking. Use runtime acceptance for parity, activation and
 observed fallback. Use hardware measurement for a speed claim. Do not infer runtime engagement, output parity,
 the component's own invariants or speed from a fixture, a native signature check or a compile.
@@ -55,33 +54,63 @@ difference, including a null or negative one:
 - Same prompt, seed, `-ngl`, `-cmoe`, `-c` and `-np` in every arm; only `LLAMA_WORKSPACE_BUDGET` changes.
 - Report prefill time alongside memory: a smaller micro-batch frees bytes and costs time.
 
-Match model, prompt, seed, request length, placement, load mode and every flag above between arms. Change only
-`LLAMA_WORKSPACE_BUDGET`. Require the engagement counters in the stats line to be positive on a workload that should engage the
+Match model, prompt, seed, request length, placement, load mode and every flag above between arms. For matched-size stock change only the admitted `-ub`. Require positive completed reserves and reserved bytes on a workload that should engage the
 component before reading any timing.
 
 ## Resource admission
 
-The workspace budget is the ledger's grant for compute buffers after weights, KV cache and headroom; without a ledger it is the device's free bytes after those minus 4 GiB. Each candidate `n_ubatch` is measured with the scheduler's measure-only call and admitted only if the measured sum fits; nothing is allocated for a rejected candidate. `peak_bytes` is the largest allocated compute total and must never exceed the admitted budget when a fitting `n_ubatch` exists; `check_stats.py --admitted-bytes` enforces it from the log. If nothing fits, the stock request runs and `alloc_failures` records its failure if any.
+The grant is a reservation in bytes, scoped to the physical pool and the lifetime of this
+context. Consume it before allocating and release it on rollback or teardown. On Spark, host
+and CUDA share one pool. The capacity owner takes the minimum of Linux MemAvailable and
+remaining cgroup capacity (finite ancestor limits minus their current usage), subtracts
+outstanding reservations and operator headroom with saturating arithmetic, and serializes
+competing grants. Count resident weights and buffers once. Never use the backend free-memory
+figure. A per-process environment cap can lower a grant. It cannot establish shared ownership.
+Use the assigned capacity owner’s interface. For an isolated pool, a local owner may issue
+a grant under the same accounting rules. If ownership or measurements are unknown, record
+the missing input and take stock.
+
+Credit an existing reservation to its owner on re-reserve. Probe a fresh scheduler before
+real allocation. Measure-only builds host graph metadata and can free an existing buffer.
+For every eligible divisor in descending order, check success of both prompt and decode
+graph measurements. Sum the per-backend maxima over all retained shapes, checking overflow.
+On this pin the ggml size probe returns void and has internal assertions. Validate its
+preconditions before calling it. A C++ catch cannot recover from a process abort. Bypass
+any shape for which the measurement and its error path cannot be established. Stop at the first measured fit or exhaust all candidates.
+For every completed reservation, including later inactive fallback, retain actual bytes,
+lifetime peak, and failure count. Compare the active reservation to its grant at that
+reservation, and compare lifetime peak to the grant only for runs under one active grant.
+Read exact scheduler bytes; two-decimal MiB log lines give a rounding interval per backend.
+
+Put every fallible feature operation inside a no-throw boundary. Check null and status
+returns as well as exceptions. Publish state only after success. On failure discard tentative
+state, restore the original parameters, report the reason with the gate set, and resume stock.
+An error from stock itself keeps its ordinary result. Inject a failure at each acquisition and
+verify recovery, including a second request or reservation after failure.
+
+An inconclusive gate_unset_silence row leaves silence unproved. Trace gate ownership to
+every call site including teardown and retain the silent gate-unset log plus byte-identical
+stock output. Halt sign-off while either proof is missing.
 
 ## Gates
 
-Plain-English pass and fail conditions for a node check and a release gate. Each is checkable from the diff, the
+Plain-English pass and fail conditions for capsule checks and the release gate. Each is checkable from the diff, the
 logs or the counters.
 
 **Pass** when all of these hold:
 
 - Greedy stdout with the gate set equals stock run at the same admitted `-ub` byte for byte, and equals stock at the original `-ub` when the budget fits.
-- `reserved_bytes` equals the sum of the stock compute buffer sizes, `peak_bytes` is at most the admitted budget, and `n_ubatch_admitted` divides `n_batch`.
+- `reserved_bytes` equals the sum of the stock compute buffer sizes, `peak_bytes` is at most the grant during a single-grant active run, and `n_ubatch_admitted` divides `n_batch`.
 - A non-causal, encoder or embedding context reports inactive and keeps the requested `n_ubatch`.
 - With `LLAMA_WORKSPACE_BUDGET` unset, the `workspace_allocator: ` prefix appears nowhere in a `-lv 4` server log, stdout is byte-identical to stock, and the diff shows only one cached `getenv` check on that path.
 - With `LLAMA_WORKSPACE_BUDGET=1`, the log carries one `workspace_allocator: active` or `workspace_allocator: inactive (<reason>)` line and one `workspace_allocator: stats` line whose fields satisfy the rules in `helpers/check_stats.py`.
-- `verify` returns `done: true` with no failed check, and every `inconclusive` or `skipped` result has a written explanation.
+- `verify` returns `done: true` with no failed check, and evidence exists for each required stage.
 
 **Fail** when any of these hold:
 
 - A silent `n_ubatch` reduction, or an admitted value that does not divide `n_batch`.
 - A gate read before the `sched_need_reserve` early return, or a measurement made with the gate unset.
-- An allocation made to test a candidate, or any change to the graph allocator or scheduler.
+- A backend compute buffer allocated to test a candidate, or any change to the graph allocator or scheduler.
 - A memory claim from the model instead of the scheduler's measured sizes, or a speed claim that ignores the smaller micro-batch.
 - Any `workspace_allocator: ` line with the gate unset, any extra work on the unset path (a counter read, an allocation, a lock, a log call) or any change to stock output.
 - A claim of engagement from a log that has only `inactive (...)`, or counters that are all zero on a workload built to engage the component.

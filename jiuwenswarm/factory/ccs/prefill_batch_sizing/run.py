@@ -16,10 +16,13 @@ Reads files only; starts nothing.
 """
 import json
 import math
+import os
 import re
 import sys
 from hashlib import sha256
 from pathlib import Path
+
+from jiuwenswarm.factory.store import FactoryError, Store
 
 STATIC, NATIVE, RUNTIME = 'fixture', 'native CC execution', 'runtime acceptance'
 ORDER = (STATIC, NATIVE, 'compile', RUNTIME)
@@ -187,8 +190,8 @@ def plan(inputs):
     else:
         baseline_text = _text(inputs['baseline_log'], 'baseline_log')
     base = parse_log(baseline_text)
-    if not base['n_ubatch'] or not base['device_mib'].get('compute'):
-        raise ValueError('baseline_log lacks n_ubatch or the CUDA0 compute buffer line (run the server at -lv 4)')
+    if not all(base[k] for k in ('n_ctx', 'n_batch', 'n_ubatch')) or not {'model', 'kv', 'compute'} <= base['device_mib'].keys():
+        raise ValueError('baseline_log lacks context, batch or model/KV/compute buffers (run the server at -lv 4)')
     prompts, budget = _prompts(inputs), _budget(inputs)
     n_ctx = inputs.get('n_ctx') or base['n_ctx']
     # KV and the attention part of the compute buffer grow with the context; a log at a smaller context cannot
@@ -267,19 +270,33 @@ def verify(inputs):
     checks.append(check('plan_format', 'pass' if ok_format else 'fail', 'factory.prefill-batch-plan/1' if ok_format else 'not a plan', NATIVE))
     if not ok_format:
         return result(checks, RUNTIME)
-    prompts = _prompts(dict(prompt_tokens=inputs.get('prompt_tokens') or doc.get('prompt_tokens')))
+    prompts = _prompts(inputs) if 'prompt_tokens' in inputs else _prompts(doc)
+    args = ['-b', str(doc['batch']), '-ub', str(doc['ubatch'])]
+    if 'moe_cache_mib' in doc:
+        args.extend(['--moe-cache-mib', str(doc['moe_cache_mib'])])
+    estimate = doc.get('estimate_mib')
+    applies = (doc.get('args') == args and doc.get('fits') is True
+               and type(estimate) in (float, int) and math.isfinite(estimate)
+               and 0 < estimate <= doc['device_budget_mib'])
+    checks.append(check('plan_arguments', 'pass' if applies else 'fail',
+                        f"issued arguments {doc.get('args')}, expected {args}, estimate {estimate}", NATIVE))
     over = [p for p in prompts if p > doc['ubatch']]
     checks.append(check('one_micro_batch', 'pass' if not over else 'fail',
                         f"ubatch {doc['ubatch']} covers {prompts}" if not over else f'prompts {over} still need several micro-batches', NATIVE))
     checks.append(check('batch_covers_ubatch', 'pass' if doc['batch'] >= doc['ubatch'] else 'fail',
                         f"-b {doc['batch']} -ub {doc['ubatch']}", NATIVE))
     log = parse_log(_text(inputs['server_log'], 'server_log'))
+    context = doc['reference']['n_ctx']
+    checks.append(check('context_applied', 'pass' if type(context) is int and context > 0 and log['n_ctx'] == context else 'fail',
+                        f"server n_ctx {log['n_ctx']} vs plan {context}", RUNTIME))
     applied = log['n_ubatch'] == doc['ubatch'] and log['n_batch'] == doc['batch']
     checks.append(check('batch_applied', 'pass' if applied else 'fail',
                         f"server n_batch {log['n_batch']} n_ubatch {log['n_ubatch']} vs plan {doc['batch']}/{doc['ubatch']}", RUNTIME))
     device = sum(log['device_mib'].values())
-    if not log['device_mib'].get('compute'):
-        checks.append(check('device_budget', 'fail', 'server_log has no CUDA0 compute buffer line (-lv 4)', RUNTIME))
+    required_buffers = {'model', 'kv', 'compute'} | set(doc.get('reference', {}).get('device_mib', {}))
+    missing = sorted(required_buffers - log['device_mib'].keys())
+    if missing:
+        checks.append(check('device_budget', 'fail', f'server_log lacks measured buffers (-lv 4): {missing}', RUNTIME))
     else:
         checks.append(check('device_budget', 'pass' if device <= budget else 'fail',
                             f"{device:.0f} MiB measured ({', '.join(f'{k} {v:.0f}' for k, v in log['device_mib'].items())}) vs {budget:.0f} MiB", RUNTIME))
@@ -302,37 +319,150 @@ def verify(inputs):
             checks.append(check('estimate_safe', 'pass' if device <= estimate_mib * 1.02 else 'fail',
                                 f'measured {device:.0f} MiB vs planned estimate {estimate_mib:.0f} MiB', RUNTIME))
     base, cand = _rows(inputs['baseline_rows'], 'baseline_rows'), _rows(inputs['candidate_rows'], 'candidate_rows')
-    min_agree = int(inputs.get('min_agree_chars', 64))
-    requests = sorted({r['request'] for r in cand})
-    if not requests:
-        checks.append(check('output_agreement', 'fail', 'no candidate rows', RUNTIME))
-    for request in requests:
-        b = next((r for r in base if r['request'] == request), None)
-        c = next(r for r in cand if r['request'] == request)
-        name = f'output_agreement:{request}'
-        if b is None:
-            checks.append(check(name, 'fail', 'no baseline row for this request', RUNTIME))
-        elif b.get('output_sha256') and b.get('output_sha256') == c.get('output_sha256'):
-            checks.append(check(name, 'pass', 'greedy output byte-identical to the default batch', RUNTIME))
+    min_agree = inputs.get('min_agree_chars', 64)
+    if type(min_agree) is not int or min_agree <= 0:
+        raise ValueError('min_agree_chars must be a positive integer')
+
+    def indexed(rows):
+        keyed = {}
+        for row in rows:
+            repetition = row['repeat'] if 'repeat' in row else row['rep']
+            state = row['state']
+            if type(repetition) is not int or repetition < 0 or state not in ('cold', 'warm'):
+                raise ValueError(f"Invalid state or repetition for {row['request']}")
+            key = (row['request'], state, repetition)
+            if key in keyed:
+                raise ValueError(f'duplicate request and repetition: {key}')
+            keyed[key] = row
+        return keyed
+
+    base, cand = indexed(base), indexed(cand)
+    def tokens(row):
+        count = row.get('prompt_tokens', row.get('prompt_n'))
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"{row['request']}: missing measured prompt token count")
+        return count
+
+    sizes = {tokens(row) for row in cand.values()}
+    complete = len({k[0] for k in cand}) >= len(prompts) and set(prompts) <= sizes
+    checks.append(check('prompt_coverage', 'pass' if complete else 'fail',
+                        f'{len({k[0] for k in cand})} requests for prompt sizes {prompts}', RUNTIME))
+    by_request = {}
+    for request in {key[0] for key in base.keys() | cand.keys()}:
+        states = {state for name, state, _ in cand if name == request}
+        if states != {'cold', 'warm'}:
+            by_request[request] = [(False, 'candidate needs cold and warm repetitions')]
+    for key in sorted(base.keys() | cand.keys()):
+        b, c = base.get(key), cand.get(key)
+        if b is None or c is None:
+            ok, detail = False, f'missing baseline or candidate row for {key}'
+        elif tokens(b) != tokens(c):
+            ok, detail = False, f'baseline and candidate measured different prompt lengths for {key}'
+        elif re.fullmatch(r'[a-f0-9]{64}', b.get('output_sha256', '')) and b['output_sha256'] == c.get('output_sha256'):
+            ok, detail = True, 'greedy output byte-identical to the default batch'
         else:
             n = _prefix(b.get('text_head', ''), c.get('text_head', ''))
-            status = 'pass' if n >= min_agree else 'fail'
-            checks.append(check(name, status, f'outputs agree for the first {n} characters, then differ (a different '
-                                'micro-batch split changes the float summation order of prefill); '
-                                f'required {min_agree}', RUNTIME))
+            ok, detail = n >= min_agree, f'outputs agree for the first {n} characters; required {min_agree}'
+        by_request.setdefault(key[0], []).append((ok, detail))
+    for request, comparisons in by_request.items():
+        problems = [detail for ok, detail in comparisons if not ok]
+        checks.append(check(f'output_agreement:{request}', 'fail' if problems else 'pass',
+                            ', '.join(dict.fromkeys(problems or [detail for _, detail in comparisons])), RUNTIME))
     return result(checks, RUNTIME, measured=dict(device_mib=log['device_mib'], n_batch=log['n_batch'], n_ubatch=log['n_ubatch']))
+
+
+def launch_options(args):
+    from jiuwenswarm.factory.capped_run import SERVER_FLAGS
+
+    options = {}
+    pos = 0
+    while pos < len(args):
+        flag = args[pos]
+        size = SERVER_FLAGS[flag]
+        if flag in options or pos + size >= len(args):
+            raise ValueError(f'Duplicate or incomplete server argument {flag}')
+        options[flag] = args[pos + 1:pos + size + 1]
+        pos += size + 1
+    return options
+
+
+def verify_capped(inputs):
+    task = os.environ['FACTORY_TASK_ID']
+    ids = inputs['evidence_ids']
+    keys = inputs['attempt_keys']
+    if (not isinstance(ids, list) or len(ids) != 2 or len(set(ids)) != 2
+            or set(keys) != {'baseline', 'candidate'} or len(set(keys.values())) != 2):
+        raise ValueError('Supply distinct baseline and candidate serve observations and attempt keys')
+    plan_doc = json.loads(_text(inputs['plan'], 'plan'))
+    requests, logs, rows = {}, {}, {}
+    with Store(os.environ['FACTORY_HOME']) as host:
+        store = host.scoped(task)
+        for role, obs_id in zip(('baseline', 'candidate'), ids):
+            obs = store.read(task, obs_id)
+            doc = obs['values']
+            aid = doc['attempt_id']
+            attempt = store.read(task, aid)
+            req, measured = doc['request'], doc['result']
+            if (obs['kind'] != 'capped_run' or obs['host_run']['module'] != 'jiuwenswarm.factory.capped_run'
+                    or obs['host_run']['attempt_id'] != aid or doc['format'] != 'factory.capped-run/1'
+                    or doc['outcome'] != 'ok' or doc['error'] is not None or doc['recipe'] != 'serve'
+                    or req['recipe'] != 'serve' or attempt['request'] != req or attempt['state'] != 'succeeded'
+                    or attempt['kind'] != 'model_run' or attempt['idem_key'] != keys[role]
+                    or doc['node_id'] != inputs['node_id'] or req['node_id'] != inputs['node_id']
+                    or any(req[k] != measured[k] for k in ('model', 'build', 'server_args'))):
+                raise ValueError(f'{role} must name its contracted successful host serve attempt')
+
+            def artifact(name):
+                key = f'run-{aid[:12]}-{name}'
+                if key not in obs['source_artifacts']:
+                    raise ValueError(f'{role} observation lacks retained {name}')
+                return store.artifact_bytes(task, key)
+
+            requests[role] = req
+            logs[role] = artifact('server.log').decode()
+            rows[role] = json.loads(artifact('rows.json'))
+            expected = {(p['id'], rep) for p in req['prompts'] for rep in range(req['repeat'])}
+            if {(r['request'], r['rep']) for r in rows[role]} != expected:
+                raise ValueError(f'{role} rows differ from requested repetitions')
+            for row in rows[role]:
+                row['state'] = 'cold' if row['rep'] == 0 else 'warm'
+                if not row['text'].strip() or sha256(row['text'].encode()).hexdigest() != row['output_sha256']:
+                    raise ValueError(f'{role} output text differs from its recorded digest')
+                row['text_head'] = row['text']
+    base, candidate = requests['baseline'], requests['candidate']
+    if any(base[key] != candidate[key] for key in ('model', 'build', 'server', 'env', 'prompts', 'repeat')):
+        raise ValueError('Baseline and candidate must use the same model, executable, environment and requests')
+    baseline = parse_log(logs['baseline'])
+    if any(plan_doc['reference'][k] != baseline[k] for k in ('n_batch', 'n_ubatch', 'device_mib')):
+        raise ValueError('Plan reference differs from the retained baseline load')
+    if 'measured_reference' in plan_doc:
+        digest = sha256(logs['baseline'].encode()).hexdigest()
+        if plan_doc['measured_reference']['fresh_baseline']['sha256'] != digest:
+            raise ValueError('Calibrated plan cites a different fresh baseline log')
+    if baseline['n_ctx'] != parse_log(logs['candidate'])['n_ctx']:
+        raise ValueError('Baseline and candidate context lengths differ')
+    options = launch_options(base['server_args'])
+    for flag, field in (('-b', 'n_batch'), ('-ub', 'n_ubatch')):
+        if flag in options and options[flag] != [str(baseline[field])]:
+            raise ValueError(f'Baseline launch option {flag} differs from the retained log')
+    options.update(launch_options(plan_doc['args']))
+    if launch_options(candidate['server_args']) != options:
+        raise ValueError('Candidate launch arguments differ from the baseline with the planned overrides')
+    return verify(dict(inputs, plan=plan_doc, server_log=logs['candidate'],
+                       baseline_rows=rows['baseline'], candidate_rows=rows['candidate']))
 
 
 def main():
     packet = json.load(sys.stdin)
     capability = packet.get('capability')
-    if capability not in ('plan', 'verify'):
-        print(json.dumps({'outcome': 'error', 'error': {'code': 'INVALID_INPUT', 'message': 'Expected plan or verify'}}))
+    handlers = {'plan': plan, 'verify': verify, 'verify_capped': verify_capped}
+    if capability not in handlers:
+        print(json.dumps({'outcome': 'error', 'error': {'code': 'INVALID_INPUT', 'message': 'Expected plan, verify or verify_capped'}}))
         return
     try:
-        outputs = (plan if capability == 'plan' else verify)(packet.get('inputs', {}))
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        outputs = result([check('input', 'fail', f'{type(exc).__name__}: {exc}', NATIVE)], RUNTIME if capability == 'verify' else None)
+        outputs = handlers[capability](packet.get('inputs', {}))
+    except (KeyError, OSError, TypeError, ValueError, FactoryError) as exc:
+        outputs = result([check('input', 'fail', f'{type(exc).__name__}: {exc}', NATIVE)], None if capability == 'plan' else RUNTIME)
     print(json.dumps({'outcome': 'ok', 'outputs': outputs}))
 
 

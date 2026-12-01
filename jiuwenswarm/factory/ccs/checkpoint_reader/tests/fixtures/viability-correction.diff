@@ -1,0 +1,75 @@
+Test fixture only. Apply on top of the November 23 viability patch, never to a product build.
+The positive control injects a host-owned admission interface; the stock pin supplies no shared ledger.
+
+diff --git a/src/llama-checkpoint-index.cpp b/src/llama-checkpoint-index.cpp
+index a5aa84d4e..bdd52419b 100644
+--- a/src/llama-checkpoint-index.cpp
++++ b/src/llama-checkpoint-index.cpp
+@@ -7,7 +7,7 @@
+ #include <new>
+
+ void llama_checkpoint_index::add_shard(size_t alignment) {
+-    if (alignments.size() >= budget / sizeof(size_t)) {
++    if (alignments.size() >= (budget - sizeof(*this)) / (2 * sizeof(size_t))) {
+         throw std::bad_alloc();
+     }
+     alignments.push_back(alignment);
+@@ -18,11 +18,11 @@ void llama_checkpoint_index::build(const llama_model_loader & loader) {
+     if (shard_bytes >= budget || loader.weights_map.size() >= (budget - shard_bytes) / sizeof(entry)) {
+         throw std::bad_alloc();
+     }
+-    entries.reserve(loader.weights_map.size());
+-    admitted_bytes = entries.capacity() * sizeof(entry) + shard_bytes;
++    admitted_bytes = sizeof(*this) + loader.weights_map.size() * sizeof(entry) + shard_bytes;
+     if (admitted_bytes >= budget) {
+         throw std::bad_alloc();
+     }
++    entries.reserve(loader.weights_map.size());
+     if (alignments.size() != loader.files.size()) {
+         throw std::runtime_error("unsupported shard directory");
+     }
+diff --git a/src/llama-checkpoint-index.h b/src/llama-checkpoint-index.h
+index f4fd8ceca..efba44eef 100644
+--- a/src/llama-checkpoint-index.h
++++ b/src/llama-checkpoint-index.h
+@@ -12,7 +12,18 @@ struct llama_checkpoint_range_error : std::runtime_error {
+     using std::runtime_error::runtime_error;
+ };
+
++// Test fixture supplies admission before construction and owns the shared debit.
++struct checkpoint_capacity {
++    bool (*reserve)(size_t) noexcept;
++    void (*release)(size_t) noexcept;
++};
++inline const checkpoint_capacity * checkpoint_account = nullptr;
++
+ struct llama_checkpoint_index {
++    const checkpoint_capacity & account;
++    explicit llama_checkpoint_index(const checkpoint_capacity & owner) noexcept : account(owner) {}
++    ~llama_checkpoint_index() { account.release(budget); }
++    llama_checkpoint_index(const llama_checkpoint_index &) = delete;
+     struct entry {
+         const char * name; // Owned by the loader's tensor metadata.
+         uint16_t shard;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 17a86a332..4c01735fb 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -554,7 +554,16 @@ llama_model_loader::llama_model_loader(
+     checkpoint_gate = gate;
+     if (enabled) {
+         try {
+-            checkpoint_index.reset(new llama_checkpoint_index);
++            if (!checkpoint_account || !checkpoint_account->reserve(llama_checkpoint_index::budget)) {
++                LLAMA_LOG_INFO("checkpoint_reader: inactive (no metadata grant)\n");
++            } else {
++                auto * index = new (std::nothrow) llama_checkpoint_index(*checkpoint_account);
++                if (!index) {
++                    checkpoint_account->release(llama_checkpoint_index::budget);
++                    LLAMA_LOG_INFO("checkpoint_reader: inactive (index allocation failed)\n");
++                }
++                checkpoint_index.reset(index);
++            }
+         } catch (const std::exception &) {
+             LLAMA_LOG_INFO("checkpoint_reader: inactive (index allocation failed)\n");
+         }

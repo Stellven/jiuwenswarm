@@ -1,10 +1,12 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 CAPSULE = Path(__file__).resolve().parents[1]
@@ -23,7 +25,7 @@ GOOD_GATE = 'gate != nullptr && std::strcmp(gate, "1") == 0'
 
 class VerifyTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=HERE)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.checkout = Path(tmp.name)
         for name, text in ((PROTECTED, "int stock_protected;\n"), (EXISTING, "int stock_existing;\n")):
@@ -62,6 +64,55 @@ class VerifyTest(unittest.TestCase):
         self.git("apply", str(FIXTURES / "good.diff"))
         return self.checkout / NEW_FILE
 
+    def verify_with_path(self, path):
+        packet = {"capability": "verify", "inputs": {
+            "checkout": str(self.checkout), "diff_path": str(FIXTURES / "good.diff"),
+        }}
+        child = subprocess.run(
+            [sys.executable, "-B", str(CAPSULE / "run.py")], input=json.dumps(packet),
+            env={**os.environ, "PATH": str(path)}, text=True, capture_output=True, check=True,
+        )
+        reply = json.loads(child.stdout)
+        self.assertEqual(reply["outcome"], "ok")
+        return reply["outputs"]
+
+    def test_missing_compiler(self):
+        tools = self.checkout / "tools-on-path"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        output = self.verify_with_path(tools)
+        missing = [row for row in output["checks"] if "missing_tool" in row]
+        self.assertEqual([row["missing_tool"] for row in missing], ["g++"], output)
+        self.assertEqual(missing[0]["status"], "skipped")
+        self.assertEqual(missing[0]["stage"], "native CC execution")
+        self.assertTrue(missing[0]["detail"].strip())
+        self.assertFalse(output["done"])
+        self.assertTrue(any(row["stage"] == "native CC execution" and row["status"] == "pass"
+                            for row in output["checks"]))
+        self.assertFalse(any(row["stage"] == "compile" and row["status"] == "pass"
+                             for row in output["checks"]))
+
+    def test_postimage_error_has_no_compile_evidence(self):
+        with patch("run.materialize", side_effect=OSError("Cannot stage candidate")):
+            output = verify(self.inputs("good.diff"))
+        row = self.get_check(output, "new_files_syntax")
+        self.assertFalse(output["done"])
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertIn("Cannot stage candidate", row["detail"])
+
+    def test_missing_git(self):
+        tools = self.checkout / "empty-path"
+        tools.mkdir()
+        output = self.verify_with_path(tools)
+        self.assertFalse(output["done"])
+        self.assertEqual(len(output["checks"]), 1, output)
+        row = output["checks"][0]
+        self.assertEqual(row["missing_tool"], "git")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(row["detail"].strip())
+
     def test_good_diff_native_packet(self):
         packet = {"capability": "verify", "inputs": self.inputs("good.diff")}
         child = subprocess.run([sys.executable, "-B", str(CAPSULE / "run.py")],
@@ -69,7 +120,7 @@ class VerifyTest(unittest.TestCase):
         result = json.loads(child.stdout)
         self.assertEqual(result["outcome"], "ok")
         output = result["outputs"]
-        self.assertTrue(output["done"], output)
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
         for name in ("allowed_paths", "protected_paths", "git_apply_check", "env_gate_default_off",
                      "activation_markers", "stats_fields", "gate_unset_silence"):
             self.assert_status(output, name, "pass")
@@ -85,7 +136,7 @@ class VerifyTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 out = verify(self.inputs(f"gate-silence-{kind}.diff"))
                 checks = {item["name"]: item for item in out["checks"]}
-                self.assertTrue(out["done"], checks)
+                self.assertEqual(out["done"], shutil.which("g++") is not None, checks)
                 self.assertEqual(checks["gate_unset_silence"]["status"], expected, checks)
                 if kind == "negative":
                     self.assertIn("No preceding local", checks["gate_unset_silence"]["detail"])
@@ -166,13 +217,13 @@ class VerifyTest(unittest.TestCase):
         finding = self.get_check(out, "high_churn_signatures")
         self.assertEqual(finding["status"], "info")
         self.assertIn(f"{EXISTING}: fixture_copy", finding["detail"])
-        self.assertTrue(out["done"], out)
+        self.assertEqual(out["done"], shutil.which("g++") is not None, out)
 
     def test_working_tree_with_untracked_addition(self):
         self.apply_good()
         before = self.git("status", "--porcelain")
         output = verify(self.inputs())
-        self.assertTrue(output["done"], output)
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
         self.assert_status(output, "git_apply_check", "pass")
         self.assertEqual(self.git("status", "--porcelain"), before)
 
@@ -189,7 +240,7 @@ class VerifyTest(unittest.TestCase):
         source = self.apply_good()
         source.write_text('#include "cc10_fixture_missing.h"\n' + source.read_text())
         output = verify(self.inputs())
-        self.assertTrue(output["done"], output)
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
         syntax = self.get_check(output, "new_files_syntax")
         self.assertIn(syntax["status"], ("skipped",), output)
         self.assertEqual(syntax["stage"], "native CC execution")

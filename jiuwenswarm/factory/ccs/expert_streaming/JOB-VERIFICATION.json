@@ -6,7 +6,16 @@
       "runner": "pytest",
       "target": "tests/factory/test_integration_job_packages.py",
       "scope": "Actual CC Host entrypoints, task/effect boundaries and retained evidence. Build/lab execution uses explicitly labeled fake seams; no runtime performance qualification.",
-      "auto_execute_on_import": false
+      "auto_execute_on_import": false,
+      "files_sha256": {
+        "tests/factory/test_integration_job_packages.py": "76eaeba04183ccf397b74f8ca75edc078f2cad92d987a1c0db2b2fb83aed618a",
+        "tests/__init__.py": "bcc7792f259b344cb18e9a069bdcc1fd103aaf7436a9f23c935d0707ab6002ca",
+        "tests/conftest.py": "e335de54163b1f87d2a2499395efd854b9e122e0013cbdcb3dfb73e039d786ca",
+        "tests/benchmark_case_assets.py": "d0221e7651571fb3a56e95e3182dded6031f1ab414c11006433508cb02c69ee1",
+        "tests/factory/conftest.py": "cf91000feba7ef983964d41b53767f5079b3ebf6a178b63869d4803f6aadd062",
+        "pytest.ini": "adbd1ec07fb648100ffacb8f24794b62cb8538beb1fe3ed6e3028fa13564b602",
+        "tests/factory/test_node_kit_fixtures.py": "839ddea8d76306fba9c8b1967a05fe645437ba17cd984514894f01d186aff4ac"
+      }
     }
   ],
   "qualification_note": "Development verification only; no arbitrary execution on import, package-wide certification or scientific acceptance."

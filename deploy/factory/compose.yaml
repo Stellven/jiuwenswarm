@@ -65,10 +65,37 @@ services:
       - lab-state:/var/lib/lab
     depends_on: [lab-manager]
 
+  # The JiuwenSwarm app (gateway, agent server, web) on http://127.0.0.1:5175, the only local web port.
+  #   docker compose -f deploy/factory/compose.yaml --profile studio up -d studio
+  # Sign in to Codex from the web UI; the sign-in state stays in the studio-codex volume across rebuilds.
+  # Model keys go in through the UI (stored in studio-data), never as environment values here.
+  studio:
+    image: ${STUDIO_IMAGE:-jiuwenswarm-studio:dev}
+    build:
+      context: ../..
+      dockerfile: deploy/factory/Dockerfile.studio
+      target: studio
+      args:
+        PYPI_INDEX_URL: ${STUDIO_PYPI_INDEX_URL:-}
+        NPM_REGISTRY: ${STUDIO_NPM_REGISTRY:-}
+    profiles: ["studio"]
+    init: false            # tini is the entrypoint already
+    ports:
+      - "127.0.0.1:5175:5175"
+    volumes:
+      - studio-data:/home/studio/.jiuwenswarm
+      - studio-codex:/home/studio/.jiuwenswarm/subscription/codex-home
+      - ${STUDIO_WORKSPACE_DIR:-./workspace}:/workspace
+    labels:
+      org.jiuwenswarm.factory: "1"
+    restart: unless-stopped
+
 volumes:
   factory-home:
   factory-cache:
   lab-state:
+  studio-data:
+  studio-codex:
 
 secrets:
   factory_lab_token:

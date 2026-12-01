@@ -1,0 +1,19 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "7ed700d8fb85906bcfebf895e49e7d25c26fba0664f5d0bf828b201a24954783",
+      "from_commit": "d7cfe592f13525db64f277f44d6070242cbf0449",
+      "to_version": "1.2.3",
+      "to_release": "a00d8999de2f14db775ed68fc0028e7c4538483a556a6cb7f5db9dd90f24b948",
+      "changed_files": [
+        "cc.yaml",
+        "verify.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Report inspector timeouts as retryable verifier infrastructure errors."
+    }
+  ]
+}

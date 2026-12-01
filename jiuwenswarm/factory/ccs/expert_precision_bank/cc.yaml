@@ -1,7 +1,9 @@
 cc: '2'
 id: weights.build_expert_precision_bank
-version: 1.0.0
+version: 1.0.3
 materials:
+  checker:
+    path: CHECKER.md
   guide:
     path: GUIDE.md
   method:
@@ -52,7 +54,7 @@ bindings:
 capabilities:
   verify:
     does: Check a candidate expert precision bank diff for applicability, source scope, gate and log signatures,
-      and best-effort C++ syntax of new files.
+      and C++ syntax of new files.
     takes:
       checkout:
         kind: text
@@ -77,7 +79,7 @@ capabilities:
     gives:
       done:
         kind: json
-        description: Whether all mandatory static checks passed and no syntax error was observed.
+        description: Whether required tools were available, mandatory static checks passed and no syntax error was observed.
         schema:
           type: boolean
       checks:
@@ -94,6 +96,9 @@ capabilities:
             properties:
               name:
                 type: string
+              missing_tool:
+                type: string
+                minLength: 1
               status:
                 enum:
                 - pass

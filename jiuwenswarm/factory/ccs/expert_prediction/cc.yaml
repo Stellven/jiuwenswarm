@@ -1,7 +1,11 @@
 cc: '2'
 id: factory.expert_prediction
-version: 1.0.1
+version: 1.0.2
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   trace_schema:
@@ -10,12 +14,38 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reopen the trace and its observation and recompute the split, demand-time readiness and trace
+      digest.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - evaluate
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   evaluate:
     does: Evaluate a bounded expert trace using request-separated temporal holdout,
       frozen frequency and causal last-token baselines. No inference execution or

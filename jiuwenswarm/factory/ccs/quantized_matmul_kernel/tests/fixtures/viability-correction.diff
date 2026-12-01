@@ -1,0 +1,45 @@
+Test fixture only. Apply on top of the November 23 viability patch, never to a product build.
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c2e47cbad..dcdcdea0b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3104,7 +3104,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
+ }
+
+ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+-    qmm_switch::report();
++    if (qmm_switch::enabled(true)) { (void) qmm_switch::counts(); }
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+
+     delete cuda_ctx;
+diff --git a/ggml/src/ggml-cuda/qmm-switch.cuh b/ggml/src/ggml-cuda/qmm-switch.cuh
+index 1b4f26f97..36a1dcf39 100644
+--- a/ggml/src/ggml-cuda/qmm-switch.cuh
++++ b/ggml/src/ggml-cuda/qmm-switch.cuh
+@@ -61,10 +61,11 @@ struct table {
+
+ inline const table & overrides() { static const table value; return value; }
+ struct counters {
++    ~counters();
+     std::atomic<unsigned long long> calls{0}, vector_path{0}, tile_path{0}, fallback_path{0}, switch_changed{0};
+     std::atomic<bool> announced{false}, invalid_reported{false};
+ };
+-inline counters & counts() { static counters value; return value; }
++inline counters & counts() { (void) overrides(); static counters value; return value; }
+
+ inline int limit(ggml_type type, int cc, int stock) {
+     if (!enabled()) { return stock; }
+@@ -100,10 +101,10 @@ inline void record(ggml_type type, int cc, int64_t batch, path taken, bool few =
+     }
+ }
+
+-inline void report() {
++inline counters::~counters() {
+     if (!enabled(true)) { return; }
+     const auto & t = overrides();
+-    auto & c = counts();
++    auto & c = *this;
+     // Ignore probe backends that did not submit any quantized operation.
+     if (enabled() && c.calls.load() == 0) { return; }
+     if (!enabled() && c.invalid_reported.exchange(true)) { return; }

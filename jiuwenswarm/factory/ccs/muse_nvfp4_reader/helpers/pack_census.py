@@ -203,6 +203,12 @@ def verify_pack(pack_path, source_index, inventory=None, quantized_layers=None, 
     add("expert_layers_complete", bool(pack_layers) and not missing and not mismatch,
         f"missing {missing[:8]}" if missing else (f"pack expert layers {pack_layers[:4]}... != checkpoint {plan_layers[:4]}..." if mismatch
                                                   else f"{len(pack_layers)} layers x gate/up/down routed experts"))
+    expert_shapes = [row["shape"] for name, row in T.items() if EXPERT.fullmatch(name)]
+    count_matches = type(n_expert) is int and n_expert > 0 and bool(expert_shapes) and all(
+        len(shape) == 3 and shape[2] == n_expert for shape in expert_shapes
+    )
+    add("expert_count_metadata", count_matches,
+        f"Pack expert_count={n_expert!r}. All routed weight tensors must declare that many experts.")
 
     if quantized:
         wrong, scale_bad, input_bad = [], [], []
@@ -259,9 +265,7 @@ def verify_pack(pack_path, source_index, inventory=None, quantized_layers=None, 
                         src = ck.meta(name)["dtype"]
                     except (OSError, ValueError, KeyError) as exc:
                         why = f" (header unread: {exc})"
-                # with the checkpoint header the dtype is known and must be kept; without it any float type
-                # passes (the output type then follows --outtype)
-                ok_type = row["type"] == src.lower() if src else row["type"] in FLOATS
+                ok_type = src is not None and row["type"] == src.lower()
                 if not ok_type or base + ".scale" in T:
                     kept_bad.append(f"{base}.weight={row['type']} (checkpoint {src or 'dtype unknown'}{why}), "
                                     f".scale {'present' if base + '.scale' in T else 'absent'}")

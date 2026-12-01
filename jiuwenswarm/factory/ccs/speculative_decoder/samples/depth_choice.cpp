@@ -13,7 +13,7 @@ struct depth_controller {
         int best = d_min;
         double best_value = -1.0;
         for (int d = d_min; d <= d_max; ++d) {
-            double expected = 0.0;
+            double expected = 1.0; // guaranteed target token (bonus or correction)
             for (int i = 1; i <= d; ++i) expected += std::pow((double) acceptance, i);
             const double value = expected / (1.0 + (double) cost * d);
             if (value > best_value + 1e-12) { best = d; best_value = value; }

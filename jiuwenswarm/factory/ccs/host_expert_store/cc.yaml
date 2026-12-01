@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_host_expert_store
-version: 1.0.0
+version: 1.0.3
 materials:
   guide:
     path: GUIDE.md
@@ -40,6 +40,10 @@ materials:
     path: helpers/verify_gate.py
   churn_verifier:
     path: helpers/verify_churn.py
+  checker:
+    path: CHECKER.md
+  candidate_checks:
+    path: helpers/verify_candidate.py
   roles:
     path: roles.json
     media_type: application/json
@@ -51,8 +55,8 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   verify:
-    does: Check a candidate host expert store diff for applicability, source scope, gate and log signatures,
-      and best-effort C++ syntax of new files.
+    does: Check diff scope, applicability, gate and logging behavior, allocation recovery,
+      capsule-specific invariants and syntax of supported new units. Return staged findings.
     takes:
       checkout:
         kind: text
@@ -77,7 +81,7 @@ capabilities:
     gives:
       done:
         kind: json
-        description: Whether all mandatory static checks passed and no syntax error was observed.
+        description: Whether required tools were available, mandatory static checks passed and no syntax error was observed.
         schema:
           type: boolean
       checks:
@@ -94,6 +98,9 @@ capabilities:
             properties:
               name:
                 type: string
+              missing_tool:
+                type: string
+                minLength: 1
               status:
                 enum:
                 - pass

@@ -20,7 +20,7 @@ Capture the log at `-lv 4` through orderly exit. `check_markers.py` lists the ac
 the effective load modes. `--require-active` requires one active line and no inactive line, `--require-mmap` adds
 the sole-mode check. `check_stats.py` requires one stats line carrying every field in
 `calls, vector_path, tile_path, fallback_path, switch_changed`, applies the arithmetic rules in its `RULES` list and, with `--expect engaged`,
-requires `calls, switch_changed` to be positive. Use `--expect idle` for a run that should not engage.
+requires `calls, switch_changed` to be positive. Use `--expect unchanged` for a positive-submission, zero-change control and `--expect idle` for zero submissions. Every submission must appear in exactly one path total.
 
 ## Prove the gate-unset arm
 
@@ -41,6 +41,6 @@ requires `calls, switch_changed` to be positive. Use `--expect idle` for a run t
 
 `cases` prints boundary cases: contraction sizes at one, two and five blocks, batch widths at one, the switch minus one, the
 switch, the switch plus one, the kernel ceiling, ceiling plus one, 16 and 33, and for each three expert groupings (even, all tokens on one
-expert, skewed with empty groups), each with the path the switch should take. Feed them to `test-backend-ops` or an equivalent
+expert, skewed with empty groups), each with the isolated cutoff prediction. Check final dispatch separately, including few-row priority and fallback. Feed them to `test-backend-ops` or an equivalent
 and save the dequantize-reference and candidate outputs as JSON maps from case id to a flat list of floats. `compare` computes
 NMSE per case, the metric of the backend op tests, and exits 1 on any case over the limit or missing.

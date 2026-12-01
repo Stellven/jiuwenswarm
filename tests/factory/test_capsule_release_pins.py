@@ -72,5 +72,6 @@ def test_every_capsule_seals_to_its_recorded_release(tmp_path):
     host, pins = Host(tmp_path, session_grants=[]), CapsuleCatalog().release_pins()
     sealed = {path.parent.name: host.seal(path.parent) for path in sorted(CCS.glob('*/cc.yaml'))}
     unpinned = sorted(f'{name}/cc.yaml' for name in sealed if f'{name}/cc.yaml' not in pins)
-    assert len(sealed) >= 71 and unpinned == [], f'capsules without a recorded release: {unpinned}'
+    assert 'expert_residency_preloader' in sealed
+    assert unpinned == [], f'capsules without a recorded release: {unpinned}'
     assert {name: digest for name, digest in sealed.items() if pins[f'{name}/cc.yaml']['new_release'] != digest} == {}

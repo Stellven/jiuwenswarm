@@ -12,13 +12,14 @@ class Store:
         if policy not in ("lru", "lfu", "lfulru"):
             raise ValueError(f"unknown policy {policy}")
         self.budget, self.expert_bytes, self.policy = budget_bytes, expert_bytes, policy
+        self.sizes = {}
         self.pinned = set(map(tuple, pinned))
         self.resident = OrderedDict()   # key -> access count, oldest first
         self.hits = self.misses = self.evictions = self.advised = self.peak = 0
         self.pinned_evicted = 0
 
     def bytes(self):
-        return len(self.resident) * self.expert_bytes
+        return sum(self.sizes.values())
 
     def _victim(self):
         candidates = [k for k in self.resident if k not in self.pinned]
@@ -29,25 +30,34 @@ class Store:
         low = min(self.resident[k] for k in candidates)
         return next(k for k in candidates if self.resident[k] == low)
 
-    def touch(self, layer, expert):
+    def touch(self, layer, expert, size=None):
+        size = self.expert_bytes if size is None else size
+        if size <= 0:
+            raise ValueError("expert extent must be positive")
         key = (layer, expert)
         if key in self.resident:
+            if self.sizes[key] != size:
+                raise ValueError("resident expert extent changed")
             self.hits += 1
             self.resident[key] += 1
             self.resident.move_to_end(key)
             return "hit"
         self.misses += 1
-        if self.expert_bytes > self.budget:
+        if size > self.budget:
             return "oversize"
-        while self.bytes() + self.expert_bytes > self.budget:
+        if size + sum(self.sizes[k] for k in self.resident if k in self.pinned) > self.budget:
+            return "pinned-full"
+        while self.bytes() + size > self.budget:
             victim = self._victim()
             if victim is None:
-                return "pinned-full"
+                raise RuntimeError("victim unavailable after admission")
             del self.resident[victim]
+            del self.sizes[victim]
             self.evictions += 1
             self.pinned_evicted += victim in self.pinned
         self.resident[key] = 1
-        self.advised += self.expert_bytes
+        self.sizes[key] = size
+        self.advised += size
         self.peak = max(self.peak, self.bytes())
         return "admitted"
 

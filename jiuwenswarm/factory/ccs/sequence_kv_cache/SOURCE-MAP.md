@@ -1,34 +1,17 @@
 # llama.cpp source map
 
-Anchors were checked with grep in `~/predemo/llama.cpp-stock` at
-`9048bad8d6e3a0f9f1726e238e451181c7e02613`. Line numbers are those of that pin.
+Locate these responsibilities by symbol and caller in the assigned lineage. The reference checkout is `9048bad8d`.
 
-| Access | Stock file and anchor | Purpose |
-| --- | --- | --- |
-| Edit | `src/llama-context.cpp:409`, `cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);` | Context size is fixed here; admission clamps `n_ctx` (and `n_ctx_seq`) before the cache is created. |
-| Read | `src/llama-context.cpp:414`, `cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;` | Per-sequence size when the cache is not unified. |
-| Edit | `src/llama-context.cpp:542`, `memory.reset(model.create_memory(params_mem, cparams));` | KV allocation; verify the actual bytes against the estimate right after it. |
-| Read | `src/llama-kv-cache.cpp:280`, `KV buffer size = %8.2f MiB` | Stock per-buffer KV size log; the stats line reports the sum. |
-| Read | `src/llama-context.cpp:4144`, `llama_memory_breakdown llama_context::memory_breakdown() ...` | In-engine ledger entry for the KV bytes per buffer type, for every KV variant. |
-| Read | `src/llama-memory.h:151`, `virtual std::map<ggml_backend_buffer_type_t, size_t> memo...` | Interface every cache variant implements; the component uses it instead of class-specific math. |
-| Read | `src/llama-memory.h:149`, `virtual llama_pos seq_pos_max(llama_seq_id seq_id) const ...` | Highest position of a sequence; the occupancy measure. |
-| Read | `src/llama-memory.h:142`, `virtual bool seq_rm  (llama_seq_id seq_id,` | Sequence removal: where a sequence's cells are released. |
-| Edit | `src/llama-context.cpp:4886`, `bool llama_memory_seq_rm(` | C API path for removal; count full-sequence releases here, behind the gate. |
-| Edit | `src/llama-context.cpp:2283`, `failed to find a memory slot for batch of size %d` | Stock failure to place a batch; count `slot_failures` here, then return as stock does. |
-| Read | `src/llama-context.cpp:1050`, `case LLAMA_MEMORY_STATUS_FAILED_PREPARE:` | Retry after cache optimization before failing; leave the retry unchanged. |
-| Read | `src/llama-kv-cache.cpp:65`, `llama_kv_cache::llama_kv_cache(` | Constructor: per-layer K and V tensors sized by `kv_size`; reference for the estimate. |
-| Read | `src/llama-kv-cache.cpp:2096`, `size_t llama_kv_cache::size_k_bytes() const {` | The byte total is `ggml_nbytes` of each layer's K tensor; V likewise. |
-| Read | `src/llama-kv-cache.cpp:938`, `llama_kv_cache::slot_info llama_kv_cache::find_slot(` | Cell placement; unchanged. |
-| Read | `src/llama-kv-cells.h:130`, `uint32_t get_used() const {` | Used-cell count of the plain cache. |
-| Read | `common/fit.cpp:264`, `static void common_params_fit_impl(` | Startup sizing of the context (`--fit`); admission is the runtime guard that complements it. |
-| Read | `common/arg.cpp:2864`, `{ "-fit", "--fit" }, "[on\|off]",` | Operator control for startup fitting. |
-| Read | `common/arg.cpp:2421`, `{"-ctk", "--cache-type-k"}, "TYPE",` | KV element type; part of the per-cell byte arithmetic. |
-| Edit | `src/CMakeLists.txt:37`, `llama-model-loader.cpp` | Source list: register the new unit. |
-| Read | `src/llama-impl.h:28`, `#define LLAMA_LOG_INFO(...)` | Stock INFO log level. |
+| Follow in this checkout | What to inspect |
+| --- | --- |
+| `llama_context` constructor and `llama_model::create_memory` | Stock context normalization, unified versus split streams, construction and failure cleanup. KV is created before scheduler compute buffers. |
+| `llama_memory_i::memory_breakdown`, KV variant constructors | Read currently owned buffers, including rotation storage. Stock allocation log lines are rounded and can include freed attempts. |
+| `llama_context::decode`, `seq_pos_max`, `llama_memory_seq_rm` | Count actual placement failures and successful full removals on the bound memory handle. A position high-water mark measures sequence extent. |
+| `common_params_fit_impl`, context/CMake source lists | Preserve operator fit settings and register the new unit. |
 
 ## Allowed paths
 
-The verifier accepts a diff only when every changed path is one of these. New files have no stock anchor.
+The capsule checker accepts a diff only when every changed path is one of these. New files have no stock anchor.
 
 New files:
 
@@ -43,7 +26,7 @@ Existing stock files (edit additively):
 
 ## Protected paths
 
-The verifier fails a diff that touches a path matching `^(?:src/llama-(?:kv-cache|kv-cells|memory|graph|sampler|model|moe-cache|mmap|quant|batch)[^/]*$|src/models/|ggml/|tools/|common/|include/)`, and fails any path outside the
+The capsule checker fails a diff that touches a path matching `^(?:src/llama-(?:kv-cache|kv-cells|memory|graph|sampler|model|moe-cache|mmap|quant|batch)[^/]*$|src/models/|ggml/|tools/|common/|include/)`, and fails any path outside the
 allowlist. These stay read-only:
 
 - `src/llama-kv-cache*.cpp, src/llama-kv-cells.h, src/llama-memory*.cpp`: cell layout, slot search, shifting and every KV variant (`dsv4`, `dsa`, `msa`, `iswa`, hybrid) stay stock; the component reads them only through the `llama_memory_i` interface
@@ -58,7 +41,7 @@ allowlist. These stay read-only:
 
 ## High-churn files
 
-The existing files listed above are scanned by the verifier for likely replacement of a function signature
+The existing files listed above are scanned by the capsule checker for likely replacement of a function signature
 (`high_churn_signatures`, informational). `llama-context.cpp` receives every context feature; keep each hook to a single call into the new unit.
 Prefer additive, local hooks: observe through existing callbacks and public queries, wrap a stock function, add
 an overload that preserves the existing signature, or add a new file. When none of these works, make the

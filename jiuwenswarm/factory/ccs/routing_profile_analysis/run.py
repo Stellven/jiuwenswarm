@@ -8,6 +8,12 @@ from routing_profile import analyze, verify
 from routing_transfer import compare_artifacts
 
 
+def verification_result(subject, matches):
+    check = dict(name=subject, stage='native CC execution', status='pass' if matches else 'fail',
+                 detail=f'Submitted report {"matches" if matches else "differs from"} the recomputed {subject} report.')
+    return {'verified': matches, 'done': matches, 'checks': [check]}
+
+
 def dispatch(packet):
     inputs = packet['inputs']
     capability = packet['capability']
@@ -22,7 +28,8 @@ def dispatch(packet):
             if capability == analysis:
                 return {'report': report}
             saved = json.dumps(inputs['report'], sort_keys=True, allow_nan=False)
-            return {'verified': saved == json.dumps(report, sort_keys=True)}
+            return verification_result(verification.removeprefix('verify_'),
+                                       saved == json.dumps(report, sort_keys=True, allow_nan=False))
     if capability == 'rank_trace':
         from trace_rank import rank_trace
         return rank_trace(inputs['trace'], inputs['pack'], inputs.get('profile_out'), inputs.get('prompt_set_sha256'))
@@ -35,7 +42,7 @@ def dispatch(packet):
     if capability == 'analyze':
         return {'report': analyze(request)}
     if capability == 'verify':
-        return {'verified': verify(request, inputs['report'])}
+        return verification_result('routing_profile', verify(request, inputs['report']))
     raise ValueError('Unknown routing-profile capability')
 
 

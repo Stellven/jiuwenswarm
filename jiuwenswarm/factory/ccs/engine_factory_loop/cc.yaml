@@ -1,7 +1,11 @@
 cc: '2'
 id: factory.engine_factory_loop
-version: 1.3.0
+version: 1.3.1
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   skill:
@@ -12,12 +16,40 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Check the returned cycle against the immutable host lifecycle event.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - select
+          - execute
+          - collect
+          - abandon
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   status:
     does: Read durable cycles, pending attempts and remaining operator budgets.
     takes: {}

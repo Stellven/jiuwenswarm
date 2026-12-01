@@ -1,27 +1,30 @@
 {
+  "format": "factory-roles/2",
   "capabilities": {
-    "verify": "tool"
+    "replay": {"kind": "tool", "for": "actor"},
+    "verify": {"kind": "tool", "for": "checker"}
   },
-  "format": "factory-roles/1",
   "materials": {
-    "apply_depth_sample": "reference",
-    "churn_verifier": "reference",
-    "depth_choice_sample": "reference",
-    "depth_controller": "reference",
-    "gate_sample": "reference",
-    "gate_verifier": "reference",
-    "guide": "skill",
-    "helpers": "reference",
-    "info_markers_sample": "reference",
-    "marker_checker": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "output_comparer": "reference",
-    "source_map": "reference",
-    "speculative_decoder": "component",
-    "stats_checker": "reference",
-    "task": "reference",
-    "validation": "reference",
-    "verifier": "reference"
+    "apply_depth_sample": {"kind": "reference", "for": "actor"},
+    "checker": {"kind": "method", "for": "checker"},
+    "churn_verifier": {"kind": "reference", "for": "checker"},
+    "depth_choice_sample": {"kind": "reference", "for": "actor"},
+    "depth_controller": {"kind": "reference", "for": "both"},
+    "gate_sample": {"kind": "reference", "for": "actor"},
+    "gate_verifier": {"kind": "reference", "for": "checker"},
+    "guide": {"kind": "skill", "for": "actor"},
+    "helpers": {"kind": "reference", "for": "actor"},
+    "info_markers_sample": {"kind": "reference", "for": "actor"},
+    "marker_checker": {"kind": "reference", "for": "both"},
+    "method": {"kind": "method", "for": "actor"},
+    "ontology": {"kind": "reference", "for": "both"},
+    "output_comparer": {"kind": "reference", "for": "both"},
+    "safety_checks": {"kind": "reference", "for": "checker"},
+    "source_map": {"kind": "reference", "for": "both"},
+    "speculative_decoder": {"kind": "component", "for": "actor"},
+    "stats_checker": {"kind": "reference", "for": "both"},
+    "task": {"kind": "reference", "for": "actor"},
+    "validation": {"kind": "reference", "for": "checker"},
+    "verifier": {"kind": "reference", "for": "checker"}
   }
 }

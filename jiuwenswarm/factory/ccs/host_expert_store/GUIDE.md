@@ -3,12 +3,12 @@
 Build a budgeted host-RAM tier for whole mapped experts in the owned llama.cpp checkout at
 `9048bad8d6e3a0f9f1726e238e451181c7e02613`. Stock leaves host-resident experts to the OS page cache with no budget
 and no policy. On a DGX Spark the checkpoint exceeds unified memory, so the page cache, the weights, the KV cache
-and the GPU all draw on one pool. The store decides which experts stay warm: it records each selected expert at the
+and the GPU all draw on one pool. The store chooses a set to advise. It observes selected experts at the placement-dependent
 existing copy callback, keeps a resident set inside an admitted byte budget, advises the kernel to keep that set
-(`WILLNEED`) and to release evicted experts (`DONTNEED`), and never evicts a pinned expert. It does not copy weight
+(`WILLNEED`) and to drop mappings for evicted experts (`DONTNEED`), and never evicts a pinned expert. It does not copy weight
 bytes and does not change which experts are selected.
 
-## Zero footprint when off
+## Gate-unset behavior
 
 When `LLAMA_HOST_EXPERT_STORE` is unset, use the stock path after one cached `getenv` check. Do zero component work beyond that
 check: no allocation, no lock, no counter read or write, no extra log call. Emit zero lines with the `host_expert_store:`
@@ -41,7 +41,7 @@ Preserve explicit contract settings.
 | Field | chosen_by_cc | Reason |
 | --- | --- | --- |
 | Requested budget when `LLAMA_HOST_EXPERT_STORE_MIB` is unset | 1024 MiB | Bounds an opt-in experiment without claiming a large part of the shared pool. |
-| Effective budget | Minimum of the requested budget and ledger-admitted host bytes; if the ledger is absent, `ggml_backend_dev_memory` free bytes minus a 4 GiB headroom, floored at zero | The budget comes from admission, not from the request. Zero admitted bytes means `inactive (no capacity)` and the stock path. |
+| Effective budget | Minimum of the requested budget and ledger-admitted host bytes; bound capacity using MemAvailable and remaining cgroup bytes, with headroom as described in METHOD | The budget comes from admission, not from the request. Zero admitted bytes means `inactive (no capacity)` and the stock path. |
 | Cap parsing | Whole decimal MiB; zero disables; invalid or overflowing values take the stock path | Makes the accounting unambiguous. |
 | Resident unit | One whole expert: all tensors of one `(layer, expert)` that the stock copy reads, as page-aligned ranges of the mapping | Whole-expert residency matches how the copy path consumes bytes. |
 | Policy | `lfulru`: evict the lowest-frequency unpinned expert, oldest first among ties. `lru` and `lfu` selectable by `LLAMA_HOST_EXPERT_STORE_POLICY` | Frequency protects hot experts from scan pollution; recency breaks ties deterministically. |
@@ -62,93 +62,33 @@ Preserve explicit contract settings.
 1. Confirm the checkout pin and inspect its current diff. Use [SOURCE-MAP.md](SOURCE-MAP.md) to trace `sched_copy_experts` to the selected expert IDs and to the mapped tensor ranges, and `llama_prefetch` to the advise path. If a host tier, pin list or advise wrapper already exists in the owned tree, revise it in place.
 2. Put the resident set, policy and counters in `src/llama-host-expert-store.{h,cpp}`. State is one per context. Keys are `(layer, expert)`; values are access counts and the list of page-aligned ranges.
 3. Hook `sched_copy_experts` with a single call that records the selected experts. Do this only after a static gate and eligibility check. The stock copy and its fallbacks run unchanged either way.
-4. On a miss, admit: evict unpinned victims by policy until the new expert fits the admitted budget, then advise `WILLNEED` over its ranges through the stock `llama_prefetch` or an additive overload in `llama-mmap`. On eviction advise `DONTNEED` for the victim's ranges. Oversize or pinned-full demand is not admitted and is counted as a miss.
+4. On a miss, admit: preflight whole-expert fit, then evict unpinned victims by policy until the new expert fits the admitted budget, then advise `WILLNEED` over its ranges through the stock `llama_prefetch` or an additive overload in `llama-mmap`. On eviction advise `DONTNEED` for the victim's ranges. Oversize or pinned-full demand is not admitted and is counted as a miss.
 5. Compute the budget at construction from the ledger, with the documented fallback. Re-check free bytes when the store admits, and stop admitting (log one `inactive (<reason>)` transition) if free bytes fall under the headroom.
 6. Emit the first-use decision and the teardown stats line only when the gate is set. Count `advised_bytes` as bytes passed to `WILLNEED`, not bytes read from storage.
+
+## Integration rules
+
+- Check native-bank exclusion, effective mmap mode and ownership of every aligned range. On Linux, an inode alone admits CUDA_Host device mappings. Require a live readable shared regular-file mapping belonging to the shard, exclude locked or copied buffers, and protect shared boundary pages until their last pin or in-flight user retires. Use native madvise and check its result. Measure residency separately with mincore.
+
+- Count each selected whole expert. Touch frequency and recency on hits. Preflight variable-size oversize and pinned-full misses before any eviction, marking active, or disabling for pressure. A refused demand leaves the store usable for subsequent small hits. Replay mixed sizes and all policies with a supplied pin profile; record an empty set when the contract supplies none.
+
+- Use a shared reservation for the admitted page set. Account for the union of aligned ranges across owners, retain references for pins and live readers, roll back partial advice on failure. Issuing WILLNEED or DONTNEED records an advisory operation; prove residency or I/O effects separately.
+
+- Synchronize before teardown. Retire existing ranges in place without constructing a missing store, growing a temporary vector, or allocating a mincore bitmap in a destructor or its callees. Inject failure during construction, demand, advice and shutdown. Log one initial decision, at most one later inactive transition on failure, and one final stats line per context with the gate present.
+
+Put optional, fallible work behind a no-throw boundary at its engine entry, including construction, helper calls, container growth and cleanup. Check null and status returns. Roll back partial state and charges, report the reason once and resume the stock path. Keep stock input errors observable. Inject failures at the component operation and verify continued stock output and usable state.
 
 ## Runtime pitfalls
 
 - `WILLNEED` is a hint. The kernel may ignore it, and `DONTNEED` on a shared file mapping drops clean pages only. Residency claims need `mincore` or `/proc` evidence, not the counters alone.
 - On unified memory the page cache and the GPU's allocations share one pool. A budget taken from the request alone can starve the GPU; take it from admission.
 - Do not mlock the whole mapping or call `mlock` beyond the admitted budget and `RLIMIT_MEMLOCK`.
-- A page-aligned range can cover bytes of a neighboring expert. Count `advised_bytes` on the aligned range and keep neighbors' residency independent.
+- A page-aligned range can cover bytes of a neighboring expert. Count `advised_bytes` on the aligned range and retain shared-page ownership until every pin and reader retires.
 - Library INFO lines appear at `-lv 4`. Capture stderr at that verbosity and require the `host_expert_store: active` line from the same run.
 - Compare outputs within one configuration. Stock changes tokens between `-ngl 0` and `-ngl 99 -cmoe`.
 
 [Samples](samples/) illustrate the gate, the INFO lines and the component's core arithmetic.
 [Helpers](helpers/README.md) cover log checks, output comparison and a replay of the core logic.
-
-## Node contract
-
-Use this snippet in a task's node contract. The verifier checks the `diff` output up to the named stage and an
-independent reviewer judges it against the criteria, reading this capsule's method, validation and guide.
-
-```json
-{
- "node_id": "integrate_host_expert_store",
- "kind": "integrate",
- "objective": "Add the host expert store to the owned checkout by following its builder capsule, off by default.",
- "requirement_ids": [
-  "gate_unset_parity",
-  "gate_set_activation"
- ],
- "predecessors": [
-  "inspect_engine"
- ],
- "inputs": [
-  {
-   "name": "engine_map",
-   "from": "inspect_engine.engine_map"
-  }
- ],
- "outputs": [
-  {
-   "name": "change",
-   "kind": "diff",
-   "criteria": [
-    "With its switch unset, the engine behaves exactly like stock: no resident-set bookkeeping, no advise call, no host_expert_store line and identical output.",
-    "With its switch set, it prints host_expert_store active (or an explained inactive) and a stats line with positive hits and advised bytes on a repeat-demand workload.",
-    "peak_bytes never exceeds the admitted budget, the budget comes from ledger admission with a fallback, and a pinned expert is never evicted.",
-    "Only the allowed files change, the router and the native moe cache are untouched, and the diff applies to the pinned checkout."
-   ]
-  }
- ],
- "evidence_obligations": [
-  "captured_input_and_output",
-  "mandatory_checks",
-  "semantic_assessment"
- ],
- "node_limits": {
-  "turns": 40,
-  "build_attempts": 0
- },
- "authority_ceiling": {
-  "effects": [
-   "workspace.read",
-   "workspace.write",
-   "process.exec"
-  ],
-  "workspace": "write"
- },
- "work": {
-  "helpful_ccs": [
-   "engine.build_host_expert_store",
-   "factory.integration_skill",
-   "factory.source_workbench"
-  ],
-  "capability": "engine.build_host_expert_store.verify"
- },
- "verifiers": [
-  {
-   "output": "change",
-   "verifier": "engine.build_host_expert_store.verify",
-   "stage": "native CC execution",
-   "review": true
-  }
- ],
- "hands_to": "combine"
-}
-```
 
 ## Done
 

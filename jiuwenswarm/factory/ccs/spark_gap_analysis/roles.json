@@ -1,5 +1,31 @@
 {
-  "format": "factory-roles/1",
-  "materials": {"method": "method", "source_map": "reference"},
-  "capabilities": {"analyze": "tool", "verify": "tool"}
+  "capabilities": {
+    "analyze": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
+  "materials": {
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    }
+  }
 }

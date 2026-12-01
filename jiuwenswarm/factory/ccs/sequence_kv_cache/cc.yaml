@@ -1,7 +1,11 @@
 cc: '2'
 id: memory.build_sequence_kv_cache
-version: 1.0.0
+version: 1.0.3
 materials:
+  checker:
+    path: CHECKER.md
+  safety_checks:
+    path: helpers/capsule_checks.py
   guide:
     path: GUIDE.md
   method:
@@ -50,9 +54,27 @@ bindings:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  estimate:
+    does: Estimate KV row storage and split-stream padding for a granted byte count.
+    takes:
+      layers:
+        kind: json
+        description: K and V element counts per layer.
+        schema: {type: array, items: {type: array, minItems: 2, maxItems: 2, items: {type: integer, minimum: 0}}}
+      requested_n_ctx: {kind: json, schema: {type: integer, minimum: 1}}
+      admitted_bytes: {kind: json, schema: {type: integer, minimum: 0}}
+      n_seq_max: {kind: json, schema: {type: integer, minimum: 1}}
+      kv_unified: {kind: json, schema: {type: boolean}}
+      type_k: {kind: text}
+      type_v: {kind: text}
+    gives:
+      n_ctx_admitted: {kind: json}
+      kv_bytes: {kind: json}
+    needs: [python]
+    changes: [process.exec]
   verify:
     does: Check a candidate sequence kv manager diff for applicability, source scope, gate and log signatures,
-      and best-effort C++ syntax of new files.
+      capsule safety rules and C++ syntax of new files.
     takes:
       checkout:
         kind: text
@@ -61,6 +83,18 @@ capabilities:
         kind: text
         optional: true
         description: Patch against the supplied checkout; omit to check working changes against HEAD.
+      unset_capture:
+        kind: json
+        optional: true
+        description: Gate-unset run evidence for an inconclusive local gate scan. The checker traces call paths and validates the matching run receipts.
+        schema:
+          type: object
+          required: [diff_sha256, stock_output, unset_output, unset_log]
+          properties:
+            diff_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+            stock_output: {type: string}
+            unset_output: {type: string}
+            unset_log: {type: string}
       env_gate:
         kind: text
         optional: true
@@ -77,7 +111,7 @@ capabilities:
     gives:
       done:
         kind: json
-        description: Whether all mandatory static checks passed and no syntax error was observed.
+        description: Whether required tools were available, mandatory static checks passed and no syntax error was observed.
         schema:
           type: boolean
       checks:
@@ -94,6 +128,9 @@ capabilities:
             properties:
               name:
                 type: string
+              missing_tool:
+                type: string
+                minLength: 1
               status:
                 enum:
                 - pass

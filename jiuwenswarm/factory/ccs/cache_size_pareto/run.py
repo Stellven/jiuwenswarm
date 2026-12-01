@@ -19,7 +19,12 @@ def dispatch(packet):
     if packet['capability'] == 'analyze':
         return {'report': report}
     if packet['capability'] == 'verify':
-        return {'verification': {'done': report == inputs['report'], 'method': 'exact deterministic recomputation'}}
+        saved = json.dumps(inputs['report'], sort_keys=True, allow_nan=False)
+        matches = saved == json.dumps(report, sort_keys=True, allow_nan=False)
+        check = dict(name='cache_pareto', stage='native CC execution', status='pass' if matches else 'fail',
+                     detail=f'Submitted report {"matches" if matches else "differs from"} the recomputed cache Pareto fronts.')
+        verification = {'done': matches, 'method': 'exact deterministic recomputation'}
+        return {'verification': verification, 'done': matches, 'checks': [check]}
     raise ValueError('Unknown cache Pareto capability')
 
 

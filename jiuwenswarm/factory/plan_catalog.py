@@ -13,6 +13,11 @@ from pathlib import Path
 
 import yaml
 
+from jiuwenswarm.ccv2.ccv2 import contained
+from jiuwenswarm.ccv2.roles import read_audience_roles
+
+from .cc_roles import release_kit
+
 CCS = Path(__file__).with_name('ccs')
 
 
@@ -98,6 +103,19 @@ def _load(roots: tuple[str, ...]):
                 continue
             capabilities = {name: dict(does=(spec or {}).get('does', ''), changes=sorted((spec or {}).get('changes') or []))
                             for name, spec in (declaration.get('capabilities') or {}).items()}
+            # Source declarations establish candidate eligibility. The scheduler seals and selects releases.
+            checker = None
+            roles_material = (declaration.get('materials') or {}).get('roles')
+            try:
+                if roles_material:
+                    digest.update(contained(manifest.parent, roles_material['path']).read_bytes())
+                release_kit(declaration, manifest.parent, 'actor')
+                kit = release_kit(declaration, manifest.parent, 'checker')
+                roles = read_audience_roles(declaration, manifest.parent)
+                digest.update(Path(kit['materials'][kit['rules']]).read_bytes())
+                checker = sorted(name for name in kit['capabilities'] if roles['capabilities'][name]['for'] == 'checker')
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
             verifiers = sorted(name for name in capabilities if is_verifier_name(name))
             component = _component(manifest.parent)
             if component:
@@ -116,7 +134,7 @@ def _load(roots: tuple[str, ...]):
                 summary=_first_paragraph(manifest.parent / 'GUIDE.md') or next(
                     (c['does'] for c in capabilities.values() if c['does']), ''),
                 capabilities=capabilities, verifiers=verifiers, slices=_ontology_slices(manifest.parent),
-                component=component, builder=builder, realizable=realizable)
+                component=component, builder=builder, realizable=realizable, checker=checker)
     return dict(capsules=capsules, sha256=digest.hexdigest(), roots=list(roots))
 
 

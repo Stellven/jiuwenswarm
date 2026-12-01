@@ -50,11 +50,13 @@ Reply with one JSON object (a factory.plan-ir/1) and nothing else."""
 
 RULES = """How to decide (Task-Driven Decoupled Planning):
 1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead).
-2. Capability gap escalation: if any changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: When selection.missing_capabilities is empty and every changed part is already resolved in selection.cc_resolution.part_to_capsule, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notes—handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
+2. Capability gap escalation: if any changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: When selection.missing_capabilities is empty and every changed part is already resolved in selection.cc_resolution.part_to_capsule, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notesâ€”handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
 3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every resolved part/unit whose bound capsule has a hardware risk in selection.risks. When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
 4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units are active (never pick an option absent from selection.merge_options); omit when 0 or 1. Declare a single combine step (id="combine", kind="merge") depending on the integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
 5. priority (optional): [[part_or_unit_a, part_or_unit_b], ...] to order one integration before another.
 6. steps: concise ordered list of AT MOST 16 TaskGraph steps total (keeping total node turns within the task's max_turns budget and TLC state exploration fast). Each step has {"id", "kind", "objective", "depends_on"} plus optional {"parts", "needs", "feature", "limits", "criteria", "outputs", "workspace"} (and optional explicit "capsules" only when overriding specific helper CCs):
+   - Write each objective as one sentence of up to 300 characters. Put detailed acceptance conditions in criteria.
+   - Use parts to connect each resolved part in selection.cc_resolution.resolved to its execution step, including task-objective when it appears there.
    - kind must be one of inspect, investigate, integrate, merge, build, measure, decide, tune, accept, report, deliver.
    - Typical structure (6-13 steps): inspect_engine -> consolidated preflight_portability (when risks exist) -> one integrate_<part> step per changed part (plus tool build step if a converter tool CC is resolved) -> combine (kind="merge") when >=2 diff units -> single packaging build_candidate (do NOT add separate build_reference or build_instruments steps; factory.lab_manager owns stock reference arms and lab runtime execution) -> at most 1-2 post-build measure/accept steps (or direct handoff when lab runs all measurements) -> terminal leaf deliver (kind="deliver", exactly one).
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
@@ -137,9 +139,9 @@ def evaluate(ir, task_input, selection, catalog, tla_dir):
     return ('tla' if verification['problems'] else 'passed'), verification['problems'], warnings, verification, compiled
 
 
-def graph_preview(task_id, target_path, plan=None):
-    """The factory.taskgraph/1 the factory seeds at init, through the same gate init uses."""
-    from .planner import plan_for_task
+def graph_preview(task_id, target_path, plan, node_contracts):
+    """Preview the checked planning document using the factory's normal graph seed representation."""
+    from .planner import PlanError, check_plan, graph_nodes
     from .taskgraph import _node, _view
     raw = str(target_path)
     p = Path(raw)
@@ -147,9 +149,11 @@ def graph_preview(task_id, target_path, plan=None):
         task_stub = dict(task_id=task_id, contract_id=p.name, _base_dir=str(p.parent.resolve()))
     else:
         task_stub = dict(task_id=task_id, contract_id=raw)
-    planner, nodes = plan_for_task(task_stub, plan)
+    if found := check_plan(plan, node_contracts):
+        raise PlanError('The plan does not fit the node contracts: ' + '; '.join(found[:8]))
+    nodes = graph_nodes(task_stub, plan, node_contracts)
     seeded = {n['node_id']: _node(n, 0) for n in nodes}
-    return dict(_view(task_id, 0, seeded, []), planner=planner)
+    return dict(_view(task_id, 0, seeded, []), planner=plan.get('planner', 'unnamed planner'))
 
 
 async def codex_invoke(prompt, system):
@@ -866,7 +870,7 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         run.update(state='failed', error=f'TLC unavailable: {exc}', finished=time.time())
         return run.status
 
-    catalog, _, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
+    catalog, validated_ids, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
     plan_id = run.directory.name
     intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     tid = req.input_id(task_input)
@@ -889,6 +893,10 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
 
+    previous_catalog_sha = record.get('catalog_sha256')
+    requests = record.get('cc_requests') or []
+    pending = next((item for item in reversed(requests)
+                    if item['request_id'] == run.status.get('cc_request_id') and not item.get('fulfilled')), None)
     record['resumed'] = True
     record['catalog_sha256'] = catalog['sha256']
     record['selection_sha256'] = _sha(_canonical(selection))
@@ -929,7 +937,14 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     if selection.get('missing_capabilities'):
         if request_cc is None:
             cc_req = cc_request.build_request(task_input, selection, catalog)
-            _write(run.directory / 'cc_request.json', cc_req)
+            path = run.directory / 'cc_request.json'
+            if (pending and path.is_file()
+                    and pending['missing_capabilities'] == cc_req['missing_capabilities']
+                    and pending['blocked_obligations'] == cc_req['blocked_obligations']):
+                _write(run.directory / 'plan-record.json', record)
+                run.update(state='awaiting_cc', phase=None, error=None)
+                return run.status
+            _write(path, cc_req)
             record.setdefault('cc_requests', []).append({
                 'request_id': cc_req['request_id'],
                 'created_at': cc_req['created_at'],
@@ -978,9 +993,24 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
             return run.status
         effective_cc_root = record.get('cc_root') or effective_cc_root
 
-    if not selection.get('missing_capabilities') and record.get('cc_requests'):
-        record['cc_requests'][-1]['fulfilled'] = True
-        record['cc_requests'][-1]['catalog_sha256'] = catalog['sha256']
+    resolution = selection['cc_resolution']
+    bindings = resolution['part_to_capsule']
+    if pending and set(pending['missing_capabilities']) <= bindings.keys():
+        pending.update(fulfilled=True, catalog_sha256=catalog['sha256'], validated_ccs=validated_ids)
+        footage.append_event(
+            run.directory,
+            'planner',
+            'planner.capability_resolved',
+            intent_run_id=intent_id,
+            planner_run_id=plan_id,
+            task_id=tid,
+            cc_request_id=pending['request_id'],
+            validated_ccs=validated_ids,
+            previous_catalog_sha256=previous_catalog_sha,
+            new_catalog_sha256=catalog['sha256'],
+            cc_resolution=resolution,
+            remaining_missing=[],
+        )
     _write(run.directory / 'plan-record.json', record)
     start_round = max([int(r.get('round', 0)) for r in (record.get('rounds') or []) if isinstance(r, dict)], default=0) + 1
     end_round = max(start_round + rounds - 1, rounds)
@@ -1000,25 +1030,19 @@ def _source_commit_info(engine: dict) -> tuple[str, bool]:
 
 
 def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None):
-    """Build a downstream ``task.json`` envelope pointing at verified ``contract.json`` + ``plan.json``."""
-    first_cap = next(
-        ((n.get('work') or {}).get('capability', '')
-         for n in compiled['node_contracts']['nodes']
-         if (n.get('work') or {}).get('capability')),
-        '',
-    )
-    if first_cap:
-        comp_cc = first_cap.rsplit('.', 1)[0] if '.' in first_cap else first_cap
-    else:
-        comp_cc = next(
-            (
-                c
-                for n in compiled['node_contracts']['nodes']
-                for c in ((n.get('work') or {}).get('eligible_ccs') or (n.get('work') or {}).get('helpful_ccs') or [])
-                if c
-            ),
-            'factory.source_workbench',
-        )
+    """Build the scheduler's task envelope, including the parallelism and resources assumed by TLC."""
+    nodes = compiled['node_contracts']['nodes']
+    comp_cc = next((entry['cc'] for node in nodes for entry in node.get('ccs', [])), None)
+    if comp_cc is None:
+        first_cap = next(((n.get('work') or {}).get('capability') for n in nodes
+                          if (n.get('work') or {}).get('capability')), None)
+        if first_cap:
+            comp_cc = first_cap.rpartition('.')[0] or first_cap
+        else:
+            comp_cc = next(
+                (cc for n in nodes for cc in (n.get('work') or {}).get('eligible_ccs', [])),
+                'factory.source_workbench',
+            )
     engine = req.engine_info(task_input)
     target = req.target_info(task_input)
     ec = req.constraints_info(task_input)
@@ -1094,7 +1118,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
     _write(contract_path, contract)
     _write(plan_path, compiled['plan'])
     try:
-        graph = graph_preview(run.directory.name, contract_path.resolve(), compiled['plan'])
+        graph = graph_preview(run.directory.name, contract_path.resolve(), compiled['plan'], compiled['node_contracts'])
     except ValueError:
         contract_path.unlink(missing_ok=True)
         plan_path.unlink(missing_ok=True)

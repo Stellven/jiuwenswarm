@@ -10,21 +10,16 @@ change:
     - src/llama-checkpoint-index.h
     - src/llama-model-loader.cpp
     - src/llama-model-loader.h
-  kind: observability
-supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
-  models: Any GGUF checkpoint, single file or split, with 3D `_exps` expert tensors where present.
-  dtype: any
 configuration:
   env:
     LLAMA_CHECKPOINT_INDEX: '1'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Reads metadata only. The touches list covers the loader hooks, the new index unit and its build entry. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Reads metadata only. The touches list covers the loader hooks, the new index unit and its build entry. Target DGX Spark, Grace aarch64 and GB10 sm_121. Any GGUF checkpoint, single file or split, with 3D `_exps` expert tensors where present.
 engagement_checks:
   - 'INFO on first eligible use: checkpoint_reader: active tensors=<n> shards=<n>'
   - 'INFO on bypass or failure: checkpoint_reader: inactive (<reason>)'
-  - 'INFO at end of model load: checkpoint_reader: stats tensors=<n> shards=<n> bytes_indexed=<n> expert_tensors=<n> rejected=<n>'
+  - 'INFO on directory completion: checkpoint_reader: stats tensors=<n> shards=<n> bytes_indexed=<n> expert_tensors=<n> rejected=<n>'
 correctness_obligations:
   - >-
     With LLAMA_CHECKPOINT_INDEX unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
@@ -32,7 +27,7 @@ correctness_obligations:
   - >-
     Index tensor ranges from metadata only and never read tensor bytes.
   - >-
-    Treat partial overlap, misalignment, out-of-file ranges and duplicate names as hard problems and aliases of one identical range as soft.
+    Treat partial overlap, misalignment, out-of-file ranges and duplicate names as hard problems and logical aliases of one identical range as soft. Report stock parser failures at their source.
   - >-
     Return for every expert slice exactly the bytes the stock selected-expert arithmetic selects.
   - >-

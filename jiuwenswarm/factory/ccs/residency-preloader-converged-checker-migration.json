@@ -1,0 +1,27 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "ed3f71376b357e71c7e4449b02efc55133606ac9ea9d2386ef4d8ccc8f1db3b4",
+      "from_commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+      "to_version": "1.0.2",
+      "to_release": "06015f2d353c619fb74fe23866cf9844762ee2070ff3f60293cff3c73992f261",
+      "changed_files": [
+        "GUIDE.md",
+        "METHOD.md",
+        "ONTOLOGY.yaml",
+        "SOURCE-MAP.md",
+        "SPARK-PROFILE.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/expert_residency_preloader/component.yaml",
+        "helpers/verify_gate.py",
+        "tests/test_residency_preloader.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate the task-independent preloader with its actor and checker roles."
+    }
+  ]
+}

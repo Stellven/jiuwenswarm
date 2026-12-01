@@ -30,10 +30,20 @@ def _descendants(nodes):
     return result
 
 
+def _tool_rows(node):
+    if 'ccs' in node:
+        from .node_contract import checker_tools
+        yield from checker_tools(node)
+    else:
+        for row in node.get('verifiers', []):
+            if name := row.get('verifier'):
+                yield row['output'], dict(tool=name)
+
+
 def _has_real_artifact(owners):
     """True when at least one step produces a required code diff or capsule-verified evidence artifact."""
     for node in owners:
-        verified = {v['output'] for v in node['verifiers'] if v.get('verifier')}
+        verified = {output for output, _ in _tool_rows(node)}
         for output in node['outputs']:
             if not output.get('required', True):
                 continue
@@ -89,22 +99,24 @@ def hints(nodes, task_input):
 
 
 def catalog_closure(nodes, catalog):
-    from .plan_catalog import capability, is_verifier
+    from .plan_catalog import capability
     found = []
     for key, node in nodes.items():
         work = node.get('work') or {}
         if work.get('capability') and capability(catalog, work['capability']) is None:
             found.append(f'{key}/work/capability: {work["capability"]} is not a capability in the capsule catalog')
-        for capsule in work.get('helpful_ccs', []):
-            if capsule not in catalog['capsules']:
-                found.append(f'{key}/work/helpful_ccs: no capsule {capsule} in the catalog')
-        for capsule in work.get('eligible_ccs', []):
-            if capsule not in catalog['capsules']:
-                found.append(f'{key}/work/eligible_ccs: no capsule {capsule} in the catalog')
-        for verifier in node['verifiers']:
-            name = verifier.get('verifier')
-            if name and not is_verifier(catalog, name):
-                found.append(f'{key}/verifiers/{verifier["output"]}: {name} is not a verify capability in the catalog')
+        for field in ('helpful_ccs', 'eligible_ccs'):
+            for capsule in work.get(field, []):
+                entry = catalog['capsules'].get(capsule)
+                if entry is None:
+                    found.append(f'{key}/work/{field}: no capsule {capsule} in the catalog')
+                elif field == 'eligible_ccs' and entry['checker'] is None:
+                    found.append(f'{key}/work/eligible_ccs: {capsule} has no usable checker kit')
+        for output, row in _tool_rows(node):
+            cc, _, cap = row['tool'].rpartition('.')
+            entry = catalog['capsules'].get(cc) or {}
+            if cap not in (entry.get('checker') or []):
+                found.append(f'{key}/ccs/{output}: {row["tool"]} is not a checker-only tool in the catalog')
     return found
 
 
@@ -126,17 +138,12 @@ def authority(nodes, task_input, catalog):
             found.append(f'{key}/authority_ceiling: effects {sorted(workspace_effects)} contradict workspace {ceiling["workspace"]}')
         if any(o['kind'] == 'diff' for o in node['outputs']) and ceiling['workspace'] != 'write':
             found.append(f'{key}/authority_ceiling: a step that produces a diff needs workspace write')
-        cap = (node.get('work') or {}).get('capability')
-        needed = set((capability(catalog, cap) or {}).get('changes', [])) if cap else set()
-        if needed - effects:
-            found.append(f'{key}/work/capability: {cap} changes {sorted(needed - effects)}, beyond the step\'s ceiling')
-        for verifier in node.get('verifiers') or []:
-            vname = verifier.get('verifier')
-            if not vname:
-                continue
-            v_needed = set((capability(catalog, vname) or {}).get('changes', []))
-            if v_needed - effects:
-                found.append(f'{key}/verifiers/{verifier["output"]}: {vname} changes {sorted(v_needed - effects)}, beyond the step\'s ceiling')
+        work_cap = (node.get('work') or {}).get('capability')
+        tools = {row['tool'] for _, row in _tool_rows(node)}
+        for cap in sorted(tools | ({work_cap} if work_cap else set())):
+            needed = set((capability(catalog, cap) or {}).get('changes', []))
+            if needed - effects:
+                found.append(f'{key}: {cap} changes {sorted(needed - effects)}, beyond the step\'s ceiling')
     return found
 
 
@@ -315,7 +322,7 @@ def run_detailed(document, plan, task_input, catalog, contract=None):
     from .planner import check_plan
     from .requirements import contract_ids, contract_of, ids
     check_contract = contract or contract_of(task_input)
-    found = structure(document, check_contract)
+    found = structure(document, check_contract, roots=catalog.get('roots'))
     if found:
         return dict(problems=found, warnings=[], m1_bridge=None)
     for n in document['nodes']:
@@ -348,7 +355,15 @@ def run(document, plan, task_input, catalog, contract=None):
 
 
 def _signature(node):
-    return (node['kind'], frozenset(v.get('verifier') for v in node['verifiers'] if v.get('verifier')))
+    return (node['kind'], frozenset(row['tool'] for _, row in _tool_rows(node)))
+
+
+def _verification_shape(node):
+    if 'verifier' in node:
+        review = node['verifier']['review']
+    else:
+        review = any(row.get('review') for row in node.get('verifiers', []))
+    return dict(review=review, tools=sorted((output, row['tool']) for output, row in _tool_rows(node)))
 
 
 def compare(reference, planned):
@@ -372,7 +387,7 @@ def compare(reference, planned):
             differences.append(dict(field='predecessors', reference=sorted(a.get('predecessors', [])), planned=mapped))
         for field, value in (('outputs', lambda n: sorted(f"{o['name']}:{o['kind']}" for o in n['outputs'])),
                              ('requirement_ids', lambda n: sorted(n.get('requirement_ids', []))),
-                             ('verifiers', lambda n: sorted(f"{v['output']}:{v.get('verifier') or ''}:{bool(v.get('review'))}" for v in n['verifiers'])),
+                             ('verifiers', _verification_shape),
                              ('node_limits', lambda n: n.get('node_limits', {})),
                              ('authority_ceiling', lambda n: {k: sorted(v) if isinstance(v, list) else v
                                                               for k, v in (n.get('authority_ceiling') or {}).items()})):

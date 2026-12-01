@@ -158,7 +158,7 @@
       "ontology": "The owner's system ontology files were pinned for the 2026-11-20 run by inputs/ontology/SHA256SUMS in the run workspace; they are not in this repository."
     },
     "factory.node-contracts": {
-      "format": "factory.node-contracts/1",
+      "format": "factory.node-contracts/2",
       "nodes": [
         {
           "node_id": "inspect_engine",
@@ -170,7 +170,8 @@
           "node_limits": {"turns": 10},
           "authority_ceiling": {"effects": ["workspace.read", "process.exec"], "workspace": "read"},
           "work": {"helpful_ccs": ["factory.engine_inspector", "factory.source_workbench"]},
-          "verifiers": [{"output": "engine_map"}],
+          "ccs": [{"cc": "factory.engine_inspector", "checker": {"tools": []}, "outputs": ["engine_map"]}],
+          "verifier": {"review": true},
           "hands_to": "integrate_recorder"
         },
         {
@@ -184,8 +185,9 @@
           "evidence_obligations": ["captured_input_and_output", "mandatory_checks", "semantic_assessment"],
           "node_limits": {"turns": 40, "build_attempts": 0},
           "authority_ceiling": {"effects": ["workspace.read", "workspace.write", "process.exec"], "workspace": "write"},
-          "work": {"helpful_ccs": ["observability.build_runtime_event_recorder", "factory.integration_skill", "factory.source_workbench"], "capability": "observability.build_runtime_event_recorder.verify"},
-          "verifiers": [{"output": "change", "verifier": "observability.build_runtime_event_recorder.verify", "stage": "native CC execution", "review": true}],
+          "work": {"helpful_ccs": ["observability.build_runtime_event_recorder", "factory.integration_skill", "factory.source_workbench"]},
+          "ccs": [{"cc": "observability.build_runtime_event_recorder", "checker": {"tools": [{"stage": "native CC execution", "tool": "observability.build_runtime_event_recorder.verify", "outputs": ["change"]}]}, "outputs": ["change"]}],
+          "verifier": {"review": true},
           "hands_to": "combine"
         },
         {
@@ -199,8 +201,9 @@
           "evidence_obligations": ["captured_input_and_output", "mandatory_checks", "semantic_assessment"],
           "node_limits": {"turns": 40, "build_attempts": 0},
           "authority_ceiling": {"effects": ["workspace.read", "workspace.write", "process.exec"], "workspace": "write"},
-          "work": {"helpful_ccs": ["placement.build_weight_placement_planner", "factory.integration_skill", "factory.source_workbench"], "capability": "placement.build_weight_placement_planner.verify"},
-          "verifiers": [{"output": "change", "verifier": "placement.build_weight_placement_planner.verify", "stage": "native CC execution", "review": true}],
+          "work": {"helpful_ccs": ["placement.build_weight_placement_planner", "factory.integration_skill", "factory.source_workbench"]},
+          "ccs": [{"cc": "placement.build_weight_placement_planner", "checker": {"tools": [{"stage": "native CC execution", "tool": "placement.build_weight_placement_planner.verify", "outputs": ["change"]}]}, "outputs": ["change"]}],
+          "verifier": {"review": true},
           "hands_to": "combine"
         },
         {
@@ -214,8 +217,9 @@
           "evidence_obligations": ["captured_input_and_output", "mandatory_checks", "semantic_assessment"],
           "node_limits": {"turns": 40, "build_attempts": 0},
           "authority_ceiling": {"effects": ["workspace.read", "workspace.write", "process.exec"], "workspace": "write"},
-          "work": {"helpful_ccs": ["engine.build_expert_weight_cache", "factory.integration_skill", "factory.source_workbench"], "capability": "engine.build_expert_weight_cache.verify"},
-          "verifiers": [{"output": "change", "verifier": "engine.build_expert_weight_cache.verify", "stage": "native CC execution", "review": true}],
+          "work": {"helpful_ccs": ["engine.build_expert_weight_cache", "factory.integration_skill", "factory.source_workbench"]},
+          "ccs": [{"cc": "engine.build_expert_weight_cache", "checker": {"tools": [{"stage": "native CC execution", "tool": "engine.build_expert_weight_cache.verify", "outputs": ["change"]}]}, "outputs": ["change"]}],
+          "verifier": {"review": true},
           "hands_to": "combine"
         },
         {
@@ -229,8 +233,9 @@
           "evidence_obligations": ["captured_input_and_output", "mandatory_checks", "semantic_assessment"],
           "node_limits": {"turns": 40, "build_attempts": 0},
           "authority_ceiling": {"effects": ["workspace.read", "workspace.write", "process.exec"], "workspace": "write"},
-          "work": {"helpful_ccs": ["routing.build_expert_demand_predictor", "factory.integration_skill", "factory.source_workbench"], "capability": "routing.build_expert_demand_predictor.verify"},
-          "verifiers": [{"output": "change", "verifier": "routing.build_expert_demand_predictor.verify", "stage": "native CC execution", "review": true}],
+          "work": {"helpful_ccs": ["routing.build_expert_demand_predictor", "factory.integration_skill", "factory.source_workbench"]},
+          "ccs": [{"cc": "routing.build_expert_demand_predictor", "checker": {"tools": [{"stage": "native CC execution", "tool": "routing.build_expert_demand_predictor.verify", "outputs": ["change"]}]}, "outputs": ["change"]}],
+          "verifier": {"review": true},
           "hands_to": "combine"
         },
         {
@@ -244,8 +249,9 @@
           "evidence_obligations": ["captured_input_and_output", "mandatory_checks", "semantic_assessment"],
           "node_limits": {"turns": 40, "build_attempts": 0},
           "authority_ceiling": {"effects": ["workspace.read", "workspace.write", "process.exec"], "workspace": "write"},
-          "work": {"helpful_ccs": ["engine.build_batch_layout_mapper", "factory.integration_skill", "factory.source_workbench"], "capability": "engine.build_batch_layout_mapper.verify"},
-          "verifiers": [{"output": "change", "verifier": "engine.build_batch_layout_mapper.verify", "stage": "native CC execution", "review": true}],
+          "work": {"helpful_ccs": ["engine.build_batch_layout_mapper", "factory.integration_skill", "factory.source_workbench"]},
+          "ccs": [{"cc": "engine.build_batch_layout_mapper", "checker": {"tools": [{"stage": "native CC execution", "tool": "engine.build_batch_layout_mapper.verify", "outputs": ["change"]}]}, "outputs": ["change"]}],
+          "verifier": {"review": true},
           "hands_to": "combine"
         },
         {
@@ -260,7 +266,8 @@
           "node_limits": {"turns": 20},
           "authority_ceiling": {"effects": ["workspace.read", "workspace.write", "process.exec"], "workspace": "write"},
           "work": {"helpful_ccs": ["factory.integration_skill", "factory.source_workbench"]},
-          "verifiers": [{"output": "combined", "review": true}],
+          "ccs": [{"cc": "factory.source_workbench", "checker": {"tools": []}, "outputs": ["combined"]}],
+          "verifier": {"review": true},
           "hands_to": "build_candidate"
         },
         {
@@ -275,7 +282,8 @@
           "node_limits": {"turns": 15, "build_attempts": 3},
           "authority_ceiling": {"effects": ["workspace.read", "process.exec"], "workspace": "read"},
           "work": {"helpful_ccs": ["factory.lab_manager", "factory.builder"]},
-          "verifiers": [{"output": "sources"}, {"output": "image"}],
+          "ccs": [{"cc": "factory.lab_manager", "checker": {"tools": []}, "outputs": ["sources", "image"]}, {"cc": "factory.builder", "checker": {"tools": []}, "outputs": ["sources", "image"]}],
+          "verifier": {"review": false},
           "hands_to": "deliver_to_lab"
         },
         {
@@ -290,7 +298,8 @@
           "node_limits": {"turns": 10},
           "authority_ceiling": {"effects": ["process.exec"], "workspace": "none"},
           "work": {"helpful_ccs": ["factory.lab_manager"]},
-          "verifiers": [{"output": "lab_request"}],
+          "ccs": [{"cc": "factory.lab_manager", "checker": {"tools": []}, "outputs": ["lab_request"]}],
+          "verifier": {"review": false},
           "hands_to": "lab_manager"
         }
       ]

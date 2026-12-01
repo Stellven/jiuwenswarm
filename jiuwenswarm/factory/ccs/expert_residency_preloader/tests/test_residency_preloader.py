@@ -176,3 +176,21 @@ def test_check_ranking_computes_preload_and_warming_headroom():
         max_preload_share=0.95,
     )
     assert bad_share["done"] is False
+
+
+def test_verify_checks_cpp_that_includes_its_own_preloader_header(tmp_path: Path):
+    checkout = _init_fake_llama_checkout(tmp_path)
+    (checkout / "src" / "llama-expert-preload.h").write_text(VALID_PRELOAD_HEADER, encoding="utf-8")
+    (checkout / "src" / "llama-expert-preload.cpp").write_text(
+        VALID_PRELOAD_CPP + "\nint invalid_syntax( {\n",
+        encoding="utf-8",
+    )
+
+    out = preloader_run.verify({"checkout": str(checkout)})
+    syntax = next(check for check in out["checks"] if check["name"] == "new_files_syntax")
+    if syntax["status"] == "skipped" and syntax["detail"].startswith("No host C++ compiler"):
+        import pytest
+
+        pytest.skip(syntax["detail"])
+    assert out["done"] is False
+    assert (syntax["status"], syntax["stage"]) == ("fail", "compile")

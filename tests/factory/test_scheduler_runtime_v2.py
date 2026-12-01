@@ -1,0 +1,460 @@
+"""Scheduler runtime boundaries with real capsule and verdict records and scripted agent turns."""
+import asyncio
+import copy
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from jiuwenswarm.factory import final_binding, halt_policy, node_contract, node_finalize, scheduler, scheduler_actions
+from jiuwenswarm.factory.controller import Controller
+from jiuwenswarm.factory.node_check import NodeChecks
+from jiuwenswarm.factory.node_worker import actor_catalog
+from jiuwenswarm.factory.run_record import run_record
+from jiuwenswarm.factory.scheduler_brief import ccs_root
+from jiuwenswarm.factory.store import Store
+from jiuwenswarm.factory.taskgraph import _apply_patch, operator_patch, plan_get, plan_patch, seed_plan
+
+from test_node_contracts import write_contract
+
+CC = 'factory.evidence'
+
+
+@pytest.fixture(autouse=True)
+def isolate_profile(monkeypatch):
+    for key in ('FACTORY_HOME', 'FACTORY_TASK_ID', 'FACTORY_WORKSPACE', 'FACTORY_AGENT_ROLE', 'FACTORY_TURN',
+                'FACTORY_NODE_ID', 'DOCKER_CMD_PREFIX', 'PYTHONPATH', 'PATH', 'CCV2_PYTHON', 'FACTORY_PYTHON',
+                'JIUWENSWARM_DATA_DIR', 'JIUWENSWARM_AGENT_SDK', 'JIUWENSWARM_CODEX_AGENT',
+                'JIUWENSWARM_CODEX_AGENT_MCP', 'JIUWENSWARM_CODEX_AGENT_CWD', 'JIUWENSWARM_SKIP_DOTENV'):
+        monkeypatch.setenv(key, os.environ.get(key, ''))
+
+
+def proposal(node_id, stage='preliminary', fix_turns=2):
+    return dict(node_id=node_id, stage=stage, kind='inspect', objective='Capture source evidence',
+                outputs=[dict(name='result', kind='evidence', criteria=['Evidence names the relevant source'])],
+                ccs=[dict(cc=CC, outputs=['result'], checker=dict(tools=[]))], verifier=dict(review=True),
+                node_limits=dict(fix_turns=fix_turns), hands_to='deliver')
+
+
+def graph_node(store, task, key):
+    return next(n for n in plan_get(store, task)['nodes'] if n['node_id'] == key)
+
+
+def write_task(store, root, task_id, nodes=None, *, parallel=1, fix_turns=2, manual_key='hand_written',
+               planned_stage='preliminary', halt_after=None):
+    constraints = dict(parallel=dict(max_nodes=parallel), scheduler=dict(max_node_attempts=3))
+    if halt_after is not None:
+        constraints['halt_policy'] = dict(failed_checks_in_a_row=halt_after)
+    if nodes is not None:
+        document = dict(format=node_contract.FORMAT, nodes=[proposal(key, fix_turns=fix_turns) for key in nodes])
+        # The fixture's normal contract validator requires a deliver leaf.
+        document['nodes'].append(dict(node_id='deliver', stage='preliminary', kind='deliver',
+                                      objective='Deliver the evidence', predecessors=nodes, hands_to='lab_manager',
+                                      outputs=[dict(name='request', kind='lab_request')],
+                                      ccs=[dict(cc=CC, outputs=['request'], checker=dict(tools=[]))],
+                                      verifier=dict(review=True)))
+        if planned_stage is None:
+            for node in document['nodes']:
+                node.pop('stage', None)
+        contract_id = write_contract(root, document)
+        data = Path(contract_id).read_bytes()
+        from hashlib import sha256
+        digest = sha256(data).hexdigest()
+        constraints['contract_sha256'] = digest
+    else:
+        contract_id = ''
+    store.create_task(dict(task_id=task_id, objective='Inspect the source', constraints=constraints,
+                           allowed_effects=['process.exec'], budget=dict(max_turns=25, wall_clock_s=600),
+                           target='spark-gb10', contract_id=contract_id))
+    if nodes is None:
+        with store._transaction():
+            _apply_patch(store, task_id, {'add': [dict(node_id=manual_key, kind='inspect',
+                                                      title='Capture source evidence')]}, 0, 0, seed=True)
+    else:
+        store.put_artifact(task_id, 'contract', data, 'application/json', None)
+        seed_plan(store, store.get_task(task_id))
+    store.advance_decision(task_id, 0, {'hypothesis': 'Collect evidence for the task'})
+
+
+class ScriptedReview:
+    identity = 'scheduler runtime fixture'
+
+    def __init__(self, *, fail_capsule=2, fail_node=True):
+        self.calls = []
+        self.capsule_failures = fail_capsule
+        self.fail_node = fail_node
+
+    def __call__(self, prompt, *, role, workspace):
+        packet = json.loads(prompt.splitlines()[-1])
+        self.calls.append((role, packet['session_id']))
+        if role == 'checker':
+            fail = self.capsule_failures > 0
+            self.capsule_failures -= int(fail)
+            rule = dict(rule='source evidence', status='fail' if fail else 'pass', evidence='source record')
+            return json.dumps(dict(verdict='fail' if fail else 'pass', rules=[rule],
+                                   findings=[dict(severity='major', what='Add source details', evidence='source record')] if fail else []))
+        fail, self.fail_node = self.fail_node, False
+        issue = dict(severity='blocker', what='Include the source origin', evidence='source record', likely_cause='work')
+        return json.dumps(dict(verdict='fail' if fail else 'pass', outputs=[
+            dict(output=key, status='pass', evidence='source record') for key in packet['artifacts']],
+            issues=[issue] if fail else []))
+
+
+def decide(checks, task, node, selector, evidence):
+    return checks.start(task, node, output=selector, candidates={'result': {'refs': {'evidence_ids': [evidence]}}},
+                        step_claim='Captured the source' if selector != 'node' else None, background=False)
+
+
+@pytest.mark.parametrize('cap', [1, 2], ids=['serial', 'parallel'])
+@pytest.mark.parametrize(('handwritten', 'fail_node', 'halt_after'),
+                         [(False, False, None), (False, True, None), (True, True, None), (False, True, 1)],
+                         ids=['repair-in-place', 'declared-revision', 'handwritten-revision', 'whole-node-halt'])
+def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritten, fail_node, halt_after):
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
+    with Store(tmp_path / 'home') as store:
+        key, task = ('inspect-source' if handwritten else 'inspect'), 'repair'
+        peer = 'inspect-peer' if handwritten else 'inspect_peer'
+        keys = [key, peer] if cap == 2 else [key]
+        write_task(store, tmp_path, task, None if handwritten else keys, parallel=cap, manual_key=key,
+                   halt_after=halt_after)
+        if handwritten and cap == 2:
+            plan_patch(store, task, {'add': [dict(node_id=peer, kind='inspect', title='Inspect the peer')]},
+                       plan_get(store, task)['rev'], 1)
+        reviewer = ScriptedReview(fail_node=fail_node)
+        reviews = {key: NodeChecks(store, reviewer=reviewer),
+                   peer: NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))}
+        calls, actor_queries, rejected_parts, inflight = [], [], [], set()
+        overlap = False
+
+        def runner(home, task_id, node_id, mode='finalize', turn=None, check_id=None, **_):
+            with Store(home) as host:
+                node = graph_node(host, task_id, node_id)
+                prelim = scheduler.preliminary_for(host.get_task(task_id), node,
+                                                   scheduler._contracts(host, host.get_task(task_id)))
+                calls.append((node_id, mode, check_id))
+                if mode == 'finalize':
+                    if node_id == 'deliver':
+                        # Leave actual delivery to the delivery integration; the checked inspect node is retained.
+                        return 69
+                    final = node_finalize.draft_final(prelim)
+                    if handwritten:
+                        final['ccs'] = [dict(cc=CC, outputs=['result'], checker=dict(tools=[]))]
+                    result = scheduler.finalize(host, task_id, node_id, final, 'Bind task evidence', turn=turn)
+                else:
+                    current, _ = scheduler.effective_contract(host, task_id, node, scheduler._contracts(host, host.get_task(task_id)))
+                    final = copy.deepcopy(current)
+                    final['outputs'][0]['criteria'].append('State the source origin')
+                    result = scheduler_actions.revise_final(host, task_id, node_id, final,
+                                                           'Address the source-origin issue', turn=turn)
+                assert result['admitted'], result
+                return 0
+
+        async def facade(request):
+            query = json.loads(request.params['query'])
+            nonlocal overlap
+            node = query.get('node')
+            if node is None:
+                yield {'event': 'chat.final'}
+                return
+            actor_node = node['node_id']
+            if actor_node == key:
+                actor_queries.append(node)
+            inflight.add(actor_node)
+            overlap |= len(inflight) > 1
+            await asyncio.sleep(0.05)
+            bound = final_binding.frozen_binding(store, task, actor_node)
+            assert node['final_contract'] == bound['final_digest']
+            assert 'checker' not in node['actor_kits'][CC]['materials']
+            evidence = store.append_observation(task, dict(values={'node_id': actor_node, 'source': 'fixture',
+                                                                    'turn': len(actor_queries)}))
+            signed = decide(reviews[actor_node], task, actor_node, 'cc:' + CC, evidence['obs_id'])
+            if not signed['passed']:
+                rejected_parts.append(signed)
+                assert not halt_policy.find(store, task, plan_get(store, task)['nodes'], store.get_task(task))
+            if signed['passed']:
+                verdict = decide(reviews[actor_node], task, actor_node, 'node', evidence['obs_id'])
+                if verdict['passed']:
+                    plan_patch(store, task, {'update': [dict(node_id=actor_node, state='done',
+                               evidence_ids=[signed['obs_id'], verdict['obs_id']])]}, plan_get(store, task)['rev'], 1)
+            inflight.remove(actor_node)
+            yield {'event': 'chat.final'}
+
+        controller = Controller(store=store, facade=facade, scheduler=runner, grants=['process.exec'])
+        status = asyncio.run(controller.run(task))
+        assert len({part['key'] for part in rejected_parts}) == 2
+        assert actor_queries[2]['final_contract'] == actor_queries[0]['final_contract']
+        assert [part['obs_id'] for part in rejected_parts] == [
+            query['capsule_repairs']['findings'][0]['obs_id'] for query in actor_queries[1:3]]
+        if not handwritten:
+            record = run_record(store, task)
+            row = next(n for n in record['nodes'] if n['node_id'] == key)
+            repairs = [a['values'] for a in record['actions'] if a['kind'] == scheduler_actions.FIX_TURN_KIND]
+            assert [r['used'] for r in repairs] == [1, 2]
+            assert [r['signoffs'] for r in repairs] == [[part['obs_id']] for part in rejected_parts]
+        if halt_after is not None:
+            assert status['outcome'] == 'paused' and 'halted for an operator' in status['stop_reason'], status
+            assert [mode for node, mode, _ in calls if node == key] == ['finalize']
+            assert [r['verdict'] for r in row['node_verdicts']] == ['fail']
+            halts = halt_policy._observations(store, task, 'operator_halt')
+            assert [v['evidence'] for _, v in halts] == [[row['node_verdicts'][0]['obs_id']]]
+            return
+        assert not halt_policy._observations(store, task, 'operator_halt')
+        if not handwritten:
+            assert status['outcome'] == 'paused', status
+        assert all(graph_node(store, task, node)['state'] == 'done' for node in keys), status
+        assert overlap is (cap == 2)
+        if not fail_node:
+            assert [mode for node, mode, _ in calls if node == key] == ['finalize']
+            assert len(actor_queries) == 3
+            assert [r['verdict'] for r in row['cc_signoffs']] == ['fail', 'fail', 'pass']
+            assert [r['verdict'] for r in row['node_verdicts']] == ['pass']
+            return
+        assert [mode for node, mode, _ in calls if node == key] == ['finalize', 'revise']
+        assert len(actor_queries) == 4
+        assert 'capsule_repairs' not in actor_queries[0]
+        assert actor_queries[1]['capsule_repairs']['findings'][0]['findings'][0]['what'] == 'Add source details'
+        assert actor_queries[1]['final_contract'] == actor_queries[0]['final_contract']
+        assert actor_queries[2]['final_contract'] == actor_queries[1]['final_contract']
+        assert actor_queries[3]['final_contract'] != actor_queries[2]['final_contract']
+        assert [role for role, _ in reviewer.calls] == ['checker', 'checker', 'checker', 'node_verifier', 'checker', 'node_verifier']
+        assert len({session for _, session in reviewer.calls}) == len(reviewer.calls)
+        if handwritten:
+            final = final_binding.require_final(store, task, key, purpose='verify closed node')
+            assert final['node_id'] == key
+            assert final['final']['node_id'] == scheduler.contract_node_id(key)
+            assert final['reopen'] is not None
+            return
+        assert record['schema'] == 'factory.run-record/2'
+        assert [r['verdict'] for r in row['cc_signoffs']] == ['fail', 'fail', 'pass', 'pass']
+        assert [r['verdict'] for r in row['node_verdicts']] == ['fail', 'pass']
+        assert row['cc_signoffs'][-1]['checker_kit_digest'] and row['cc_signoffs'][-1]['tool_rows_digest']
+        assert row['node_verdicts'][0]['issues'][0]['what'] == 'Include the source origin'
+
+
+@pytest.mark.parametrize('key', ['hand_written', 'hand-written'])
+def test_handwritten_replanned_and_reopened_have_scheduler_finals(tmp_path, monkeypatch, key):
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
+    with Store(tmp_path / 'home') as store:
+        task = 'hand'
+        write_task(store, tmp_path, task, manual_key=key)
+
+        def finalize(node_id):
+            work = scheduler.next_work(store, task)
+            assert node_id in {n['node_id'] for n in work['to_finalize']}
+            assert node_id not in {n['node_id'] for n in work['runnable']}
+            node = graph_node(store, task, node_id)
+            baseline = scheduler.preliminary_for(store.get_task(task), node, None)
+            final = node_finalize.draft_final(baseline)
+            final['ccs'] = [dict(cc=CC, outputs=['result'], checker=dict(tools=[]))]
+            result = scheduler.finalize(store, task, node_id, final, 'Use the evidence capsule')
+            assert result['admitted'], result
+            node = graph_node(store, task, node_id)
+            return scheduler.bind_dispatch(store, task, node)
+
+        first = finalize(key)
+        actor = actor_catalog([ccs_root()], store.home / 'ccstore', ['process.exec'], tmp_path, store.home, task, key)
+        tool = next(row for row in actor.scan() if row['cc'] == CC)
+        assert 'checker' not in tool['materials'] and 'check' not in tool['capabilities']
+        assert 'Required checks' not in json.dumps(actor.host.describe(actor.release_for(CC)))
+        from jiuwenswarm.ccv2.ccv2 import CCError
+        with pytest.raises(CCError):
+            actor.material(CC, 'checker')
+        with pytest.raises(CCError):
+            actor.host.call(actor.release_for(CC), 'check', {})
+        operator_patch(store, task, 'reopen', key, 'Fresh evidence is required')
+        second = finalize(key)
+        assert first['digest'] != second['digest']
+        relevant = store.append_observation(task, dict(values={'report': 'need another source'}))
+        request = scheduler_actions.request_replan(store, task, key, 'Split source inspection', [relevant['obs_id']],
+                                                   plan_patch={'add': [dict(node_id='extra', kind='inspect',
+                                                                           title='Inspect the backup source')]})
+        assert request['admitted']
+        assert scheduler_actions.run_replans(store, task)[0]['outcome'] == 'revised'
+        assert finalize('extra')['final_digest']
+
+
+def test_end_run_after_fix_budget_is_durable(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
+    with Store(tmp_path / 'home') as store:
+        task, key = 'ended', 'inspect'
+        write_task(store, tmp_path, task, [key], fix_turns=0)
+        final = proposal(key, 'final', fix_turns=0)
+        assert scheduler.finalize(store, task, key, final, 'Bind evidence')['admitted']
+        checks = NodeChecks(store, reviewer=ScriptedReview())
+        evidence = store.append_observation(task, dict(values={'node_id': key, 'source': 'incomplete'}))
+        failed = decide(checks, task, key, 'cc:' + CC, evidence['obs_id'])
+        assert failed['outcome'] == 'fail', failed['reason']
+        assert scheduler_actions.failures(store, task)[0]['check_id'] == failed['obs_id']
+        turn = scheduler.issue_turn(store, task, key, 1, mode='revise', check_id=failed['obs_id'], deadline_s=60)
+        end = scheduler_actions.end_run(store, task, key, 'No source can confirm the missing evidence',
+                                        [evidence['obs_id']], turn=turn['token'])
+        assert end['admitted']
+        assert scheduler.close_turn(store, task, turn['turn_id'])['outcome'] == 'ended'
+        controller = Controller(store=store, facade=object())
+        assert asyncio.run(controller.run(task))['outcome'] == 'end_run'
+        assert not scheduler.next_work(store, task)['runnable']
+        entry = next(a for a in run_record(store, task)['actions'] if a['kind'] == scheduler_actions.END_KIND)
+        assert entry['values']['evidence_ids'] == [failed['obs_id'], evidence['obs_id']]
+
+
+def test_scheduler_turn_profiles_keep_parallel_tokens_separate(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory.scheduler_agent import configure
+
+    monkeypatch.delenv('FACTORY_SCHEDULER_LOGIN', raising=False)
+    monkeypatch.setattr('jiuwenswarm.factory.scheduler_agent.login', lambda *_: None)
+    monkeypatch.setenv('FACTORY_SCHEDULER_NODE_ID', 'one')
+    monkeypatch.setenv('FACTORY_SCHEDULER_TURN', 'one.fixture')
+    first = configure(tmp_path, 'scope')
+    monkeypatch.setenv('FACTORY_SCHEDULER_NODE_ID', 'two')
+    monkeypatch.setenv('FACTORY_SCHEDULER_TURN', 'two.fixture')
+    second = configure(tmp_path, 'scope')
+    assert first.parent != second.parent
+    for path, node in [(first, 'one'), (second, 'two')]:
+        env = tomllib.loads(path.read_text())['mcp_servers']['cc']['env']
+        assert env['FACTORY_SCHEDULER_NODE_ID'] == node
+        assert env['FACTORY_SCHEDULER_TURN'] == f'{node}.fixture'
+        assert path.stat().st_mode & 0o077 == 0
+
+
+def test_node_login_uses_the_isolated_profile_path(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.node_worker import _share_login
+
+    shared, node_profile = tmp_path / 'shared', tmp_path / 'node'
+    relative = Path('subscription/codex-home/auth.json')
+    source = shared / relative
+    source.parent.mkdir(parents=True)
+    source.write_text('{}')
+    monkeypatch.setenv('JIUWENSWARM_DATA_DIR', str(tmp_path / 'already-configured'))
+    _share_login(shared, node_profile)
+    _share_login(shared, node_profile)
+    assert (node_profile / relative).is_symlink()
+    assert (node_profile / relative).resolve() == source
+    assert os.environ['JIUWENSWARM_DATA_DIR'] == str(tmp_path / 'already-configured')
+
+
+def test_replan_updates_dependency_and_keeps_planner_obligations(tmp_path):
+    from jiuwenswarm.factory.run_pause import current, resume
+
+    with Store(tmp_path / 'home') as store:
+        task, key = 'replan', 'inspect'
+        write_task(store, tmp_path, task, [key])
+        evidence = store.append_observation(task, dict(values={'node_id': key, 'reason': 'need a backup source'}))
+        result = scheduler_actions.request_replan(store, task, key, 'Inspect the backup source first',
+                  [evidence['obs_id']], plan_patch={
+                      'add': [dict(node_id='backup', kind='inspect', title='Inspect the backup source')],
+                      'update': [dict(node_id=key, depends_on=['backup'])]})
+        assert result['admitted']
+        assert scheduler_actions.run_replans(store, task)[0]['outcome'] == 'revised'
+        assert not current(store, task)
+        work = scheduler.next_work(store, task)
+        assert [n['node_id'] for n in work['to_finalize']] == ['backup']
+        assert graph_node(store, task, key)['depends_on'] == ['backup']
+        result = scheduler_actions.request_replan(store, task, key, 'Drop an assigned node', [evidence['obs_id']],
+                                                   plan_patch={'cancel': [dict(node_id=key)]})
+        assert result['admitted']  # the graph is validated atomically when this request is applied
+        response, = scheduler_actions.run_replans(store, task)
+        assert response['outcome'] == 'error' and 'stays covered' in response['error']
+        assert graph_node(store, task, key)['state'] == 'proposed'
+        resume(store, task, 'fixture cleanup')
+
+
+def test_actor_review_model_matches_host_configuration(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory.controller import configure_agent
+
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'model-configured-for-task')
+    monkeypatch.setenv('FACTORY_REVIEW_TIMEOUT', '72')
+    monkeypatch.setenv('FACTORY_VERIFY_TIMEOUT', '44')
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-review-key')
+    config = configure_agent(dict(task_id='review', allowed_effects=['process.exec']), ['process.exec'], tmp_path, 'node')
+    env = tomllib.loads(config.read_text())['mcp_servers']['cc']['env']
+    assert env['FACTORY_REVIEW_MODEL'] == 'model-configured-for-task'
+    assert env['FACTORY_REVIEW_TIMEOUT'] == '72'
+    assert env['FACTORY_VERIFY_TIMEOUT'] == '44'
+    assert 'FACTORY_REVIEW_API_KEY' not in config.read_text()
+
+
+def test_run_record_rejects_legacy_per_output_verdict(tmp_path):
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, 'legacy', ['inspect'])
+        store.append_observation('legacy', dict(kind='node_check', values=dict(
+            format='factory.node-check/3', node_id='inspect', output='result', passed=True, state='finished')))
+        with pytest.raises(ValueError, match='Legacy node_check observation'):
+            run_record(store, 'legacy')
+
+
+def test_as_written_declaration_still_gets_a_stricter_scheduler_final(tmp_path):
+    with Store(tmp_path / 'home') as store:
+        task_id, key = 'as_written', 'inspect'
+        write_task(store, tmp_path, task_id, [key], planned_stage=None)
+        node = graph_node(store, task_id, key)
+        assert not scheduler.next_work(store, task_id)['runnable']
+        task = store.get_task(task_id)
+        preliminary = scheduler.preliminary_for(task, node, node_contract.for_task(task))
+        final = node_finalize.draft_final(preliminary)
+        final['outputs'][0]['criteria'].append('Record the source repository and revision')
+        result = scheduler.finalize(store, task_id, key, final, 'Record reproducible source provenance')
+        assert result['admitted'], result
+        binding = scheduler.bind_dispatch(store, task_id, graph_node(store, task_id, key))
+        assert binding['final_digest'] == result['digest']
+        assert final_binding.current_final(store, task_id, key)['final'] == final
+        assert binding['contract_sha256'] == task['constraints']['contract_sha256']
+
+        # A byte change outside the node declaration also invalidates the operative task pin.
+        contract_path = Path(task['contract_id'])
+        contract_path.write_bytes(contract_path.read_bytes() + b'\n')
+        with pytest.raises(ValueError, match='pinned task contract changed'):
+            final_binding.require_binding_current(store, task_id, key, binding)
+
+
+@pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
+def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch, parallel):
+    from jiuwenswarm.factory import run_pause
+    from jiuwenswarm.factory.cli import readonly_status
+
+    key, task_id = 'inspect', 'provider'
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'home'))
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key], parallel=parallel)
+        store._db.execute('UPDATE tasks SET budget=? WHERE task_id=?',
+                          (json.dumps(dict(max_turns=1, wall_clock_s=600)), task_id))
+        final = proposal(key, 'final')
+        assert scheduler.finalize(store, task_id, key, final, 'Inspect the source')['admitted']
+        evidence = store.append_observation(task_id, dict(values=dict(node_id=key, text='candidate')))
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=1))
+        assert not decide(checks, task_id, key, 'cc:' + CC, evidence['obs_id'])['passed']
+
+        async def unavailable(request):
+            assert json.loads(request.params['query'])['node']['capsule_repairs']['used'] == 0
+            # Concurrent evidence from a different node cannot charge this repair turn.
+            store.append_observation(task_id, dict(values=dict(node_id='sibling', text='progress')))
+            # Exact error-only stream from the DGX four-node run. The provider supplies no more detail.
+            yield dict(event_type='chat.error', code='TURN_FAILED', error='TURN_FAILED')
+            yield dict(is_complete=True)
+
+        ctrl = Controller(store=store, grants=['process.exec'], facade=unavailable)
+        result = asyncio.run(ctrl.run(task_id))
+        assert result['outcome'] == 'paused' and 'TURN_FAILED' in result['stop_reason']
+        assert result['budget_used']['turns'] == 0
+        assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 0
+        dump = store.dump(task_id)
+        dump['_meta'] = dict(controller_state=ctrl._load(task_id))
+        assert readonly_status(dump)['budget_used']['turns'] == 0
+        assert scheduler.finalize_brief(store, task_id, key)['budget_left']['turns'] == 1
+        assert run_pause.unworked_turns(store, task_id, key) == {1}
+        assert any(a['kind'] == run_pause.ACTOR_UNAVAILABLE for a in run_record(store, task_id)['actions'])
+
+        async def interrupted_after_output(request):
+            assert json.loads(request.params['query'])['instructions']
+            yield dict(event_type='chat.delta', content='I inspected the input')
+            yield dict(event_type='chat.error', code='TURN_FAILED', error='TURN_FAILED')
+            yield dict(is_complete=True)
+
+        ctrl.lift_pause(task_id, 'actor service available')
+        ctrl.facade = interrupted_after_output
+        result = asyncio.run(ctrl.run(task_id))
+        assert result['outcome'] == 'partial' and result['budget_used']['turns'] == 1
+        assert run_pause.unworked_turns(store, task_id, key) == {1}
+        assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 1

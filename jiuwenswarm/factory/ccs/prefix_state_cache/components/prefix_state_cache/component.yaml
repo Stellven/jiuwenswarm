@@ -11,18 +11,13 @@ change:
     - tools/server/server-prefix-ledger.h
     - tools/server/server-slot-sched.cpp
     - tools/server/server-slot-sched.h
-  kind: observability
-supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
-  models: Any model served by `llama-server` with prompt caching enabled; the target case is a MoE checkpoint larger than unified memory.
-  dtype: any
 configuration:
   env:
     LLAMA_PREFIX_STATE_CACHE: '1'
     LLAMA_PREFIX_STATE_CACHE_MIB: '2048'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Set LLAMA_PREFIX_STATE_CACHE_MIB to request a cap when --cache-ram is not given; the effective cap is clamped to ledger admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Set LLAMA_PREFIX_STATE_CACHE_MIB to request a cap when --cache-ram is not given; the effective cap is clamped to ledger admission. Target DGX Spark, Grace aarch64 and GB10 sm_121. Any model served by `llama-server` with prompt caching enabled; the target case is a MoE checkpoint larger than unified memory.
 engagement_checks:
   - 'INFO on first eligible use: prefix_state_cache: active cap_mib=<n> policy=<n>'
   - 'INFO on bypass or failure: prefix_state_cache: inactive (<reason>)'

@@ -1,5 +1,21 @@
 # Validation of eval.paired_accuracy
 
+## CC checker sign-off
+
+**Job:** Evaluate paired answers in the seeded question order and reproduce the sequential decision from those rows.
+
+**Rules:**
+
+1. Require verify to reproduce the order, common prefix, canonical prompts, scoring and planned looks from the retained dataset and arm rows.
+2. For a passing comparison require the runtime rows below, including a recorded server load per arm, adequate letter mass and the recomputed passing decision at the pinned margin.
+
+**Planted faults:**
+
+- Skip an early hard question in one arm. The rows_prefix check catches it.
+- Continue collecting after the first decisive look. The recomputed_checkpoints check catches it.
+
+**Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
+
 Stages, weakest first: `native CC execution` (the run is internally consistent and was analysed by the
 plan), `runtime acceptance` (it came from real loads, the arms answered in the scored format, and it passes).
 

@@ -18,6 +18,7 @@ import subprocess
 import time
 import uuid
 
+from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import Store, TASK_INPUTS
 
@@ -114,19 +115,27 @@ def factory_home():
     return Path(os.environ.get('FACTORY_HOME', '~/.jiuwenswarm-factory')).expanduser().resolve()
 
 
-def configure_agent(task, grants=(), home=None):
-    """Configure one operator-owned profile; grants are always an intersection."""
+def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
+    """Configure one operator-owned profile; grants are always an intersection.
+
+    With ``node_id`` (parallel execution, parallel.py) the profile is the node's own: its MCP config carries
+    FACTORY_NODE_ID, so every capability call is bound to that node, its agent data (Codex profile) is separate and
+    the agent works in ``cwd`` (the node's worktree) when given."""
     home = Path(home or factory_home()).resolve()
     workspace, data = home / 'agent-workspace', home / 'agent-data'
+    if node_id is not None:
+        data = home / 'agent-data-nodes' / node_id
+        if cwd and Path(cwd).is_dir():
+            workspace = Path(cwd).resolve()
     for directory in (home, workspace, data, home / 'sessions', home / 'ccstore'):
         directory.mkdir(parents=True, exist_ok=True)
     effective = sorted(set(task.get('allowed_effects', [])) & set(grants))
-    args = ['-m', 'jiuwenswarm.ccv2.agent_mcp', '--ccs', str(ROOT / 'jiuwenswarm/factory/ccs'),
+    args = ['-m', 'jiuwenswarm.factory.node_worker', 'mcp', '--ccs', str(ROOT / 'jiuwenswarm/factory/ccs'),
             '--store', str(home / 'ccstore'), '--workspace', str(workspace)]
     for grant in effective:
         args += ['--grant', grant]
     env = {'FACTORY_HOME': str(home), 'FACTORY_TASK_ID': task['task_id'],
-           'FACTORY_WORKSPACE': str(workspace), 'DOCKER_CMD_PREFIX': DOCKER_PREFIX,
+           'FACTORY_WORKSPACE': str(workspace), 'FACTORY_AGENT_ROLE': 'actor', 'DOCKER_CMD_PREFIX': DOCKER_PREFIX,
            'PYTHONPATH': os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))])),
            # Bind native {python} to the controller's admitted environment.
            'CCV2_PYTHON': sys.executable, 'FACTORY_PYTHON': sys.executable,
@@ -135,7 +144,9 @@ def configure_agent(task, grants=(), home=None):
     # default queue, which the operator's worker does not read.
     for key in ('FACTORY_BRIDGE_DIR', 'FACTORY_HOST_PYTHON', 'FACTORY_JOBQ_BIN', 'JOBQ_DIR', 'FACTORY_LAB_STATE',
                 'FACTORY_YIELD_ON_JOBS', 'FACTORY_BUILD_RECIPE', 'FACTORY_NATIVE_BUILDER_IMAGE',
-                'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_MUSE_DEMO'):
+                'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_MUSE_DEMO',
+                'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_TIMEOUT', 'FACTORY_REVIEW_MAX_DIFF',
+                'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
         if key in os.environ:
             env[key] = os.environ[key]
     # The user's runtime dir and session bus, so systemd-run --user (the memory cap of capped runs and of capsule
@@ -149,17 +160,23 @@ def configure_agent(task, grants=(), home=None):
     reads = read_tasks(task)
     if reads:
         env['FACTORY_READ_TASKS'] = ','.join(reads)
-    quote = json.dumps
     mcp = home / 'agent-mcp.toml'
+    if node_id is not None:
+        env['FACTORY_NODE_ID'] = node_id
+        mcp = home / 'agent-mcp-nodes' / f'{task["task_id"]}-{node_id}.toml'
+        mcp.parent.mkdir(parents=True, exist_ok=True)
+    quote = json.dumps
     mcp.write_text('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
                    + 'args = ' + json.dumps(args) + '\n'
                    + 'env_vars = ["FACTORY_TURN", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "TMP", "TEMP"]\n'
                    + 'startup_timeout_sec = 60\ntool_timeout_sec = 300\n'
                    + 'default_tools_approval_mode = "approve"\n[mcp_servers.cc.env]\n'
                    + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()), encoding='utf-8')
+    if node_id is None:
+        os.environ.pop('FACTORY_NODE_ID', None)
     os.environ.update(env | {'JIUWENSWARM_DATA_DIR': str(data),
         'JIUWENSWARM_AGENT_SDK': 'codex_subscription', 'JIUWENSWARM_CODEX_AGENT': '1',
-        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(workspace),
+        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(cwd or workspace),
         'JIUWENSWARM_SKIP_DOTENV': '1'})
     return mcp
 
@@ -265,13 +282,19 @@ class Controller:
                     task['contract_id'] = f"contracts/{task['task_id']}.json"
         from .contract import register_task_base
         register_task_base(task['task_id'], self.home, task.get('contract_id'))
+        if plan is not None or seed_plan is not None:
+            from .planner import plan_for_task
+            plan_for_task(task, plan)  # refuse a bad plan before creating the task
+        else:
+            from .node_contract import for_task
+            try:
+                for_task(task)
+            except FileNotFoundError:
+                pass  # Other loaders report missing contracts when they are needed.
         if task['contract_id'] in ENGINE_CONTRACTS:
             self._init_evolve(source)
         elif isinstance(task.get('constraints'), dict) and task['constraints'].get('local_commits'):
             self._init_owned_source(source)
-        if plan is not None or seed_plan is not None:
-            from .planner import plan_for_task
-            plan_for_task(dict(task, task_id=task['task_id']), plan)  # refuse a bad plan before creating the task
         task = self.store.create_task(task)
         if seed_plan is not None:
             seed_plan(self.store, task, plan)
@@ -283,8 +306,13 @@ class Controller:
         if not checkout.is_relative_to(workspace) or not checkout.is_dir():
             raise ValueError('Existing isolated source checkout required')
         result = subprocess.run(['git','-C',str(checkout),'rev-parse','HEAD'],capture_output=True,text=True,check=True)
-        if result.stdout.strip() != source['pre_integration_commit']:
+        # The task may name the commit by a unique prefix: it is pinned as the full commit it resolves to here.
+        pinned = subprocess.run(['git', '-C', str(checkout), 'rev-parse', '--verify', '--quiet',
+                                 str(source['pre_integration_commit']) + '^{commit}'], capture_output=True, text=True)
+        if (pinned.returncode or not re.fullmatch(r'[0-9a-f]{7,40}', str(source['pre_integration_commit']))
+                or result.stdout.strip() != pinned.stdout.strip()):
             raise ValueError('Owned source revision differs from task')
+        source['pre_integration_commit'] = pinned.stdout.strip()
         if subprocess.run(['git','-C',str(checkout),'status','--porcelain','--untracked-files=all'],capture_output=True,text=True,check=True).stdout:
             raise ValueError('Initial source must be clean')
 
@@ -361,12 +389,13 @@ class Controller:
                     self.jobs.status(attempt['attempt_id'])
 
     def _remaining(self, task, state):
-        remaining = {'turns': max(0, task['budget']['max_turns'] - state['turns']),
+        charged = state['turns'] - len(unworked_turns(self.store, task['task_id']))
+        remaining = {'turns': max(0, task['budget']['max_turns'] - charged),
                      'wall_clock_s': max(0, task['budget']['wall_clock_s'] - self._active(state))}
         owner_id = task.get('constraints', {}).get('campaign_budget_owner')
         if owner_id:
             owner = self.store.get_task(owner_id)
-            turns = state['turns']
+            turns = charged
             for row in self.store._db.execute('SELECT task_id,constraints FROM tasks'):
                 if row['task_id'] == task['task_id']:
                     continue
@@ -374,7 +403,7 @@ class Controller:
                 if row['task_id'] == owner_id or constraints.get('campaign_budget_owner') == owner_id:
                     path = self._state_path(row['task_id'])
                     if path.exists():
-                        turns += json.loads(path.read_text()).get('turns',0)
+                        turns += json.loads(path.read_text()).get('turns', 0) - len(unworked_turns(self.store, row['task_id']))
             remaining['turns'] = min(remaining['turns'],max(0,owner['budget']['max_turns']-turns))
             remaining['wall_clock_s'] = min(remaining['wall_clock_s'],
                 max(0,owner['budget']['wall_clock_s']-(self.clock()-owner['created'])))
@@ -396,15 +425,10 @@ class Controller:
             state['pending_operator_note_ids'] = [n['note_id'] for n in notes]
         if state['missing_decision']:
             message['host_observation'] = 'Previous turn ended without publishing a new decision revision.'
-        if current.get('constraints') is not None:
-            from .node_contract import for_task
-            try:
-                planned = for_task(current) is not None
-            except (OSError, ValueError):
-                planned = False
-            if planned:  # the scheduler's view: what can run now and what each node owes
-                from .scheduler import brief, next_work
-                message['next_work'] = brief(next_work(self.store, task['task_id']))
+        from .scheduler import brief, next_work
+        work = next_work(self.store, task['task_id'])
+        if work['graph_rev']:
+            message['next_work'] = brief(dict(work, runnable=[]))
         if state['turns'] == 0 or state.pop('needs_context', False):
             if state['turns']:
                 message['host_observation'] = ('Controller restarted (host reboot or crash): this is a NEW agent session with no memory. '
@@ -452,9 +476,12 @@ class Controller:
         return True
 
     async def _bounded_turn(self, task_id, query, turn, session_id, timeout):
+        return await self._await_turn(task_id, self._turn(task_id, query, turn, session_id), timeout)
+
+    async def _await_turn(self, task_id, worker, timeout):
         """A persisted terminal decision can end a streaming transport promptly."""
         initial_rev = self.store.get_task(task_id)['current_decision_rev']
-        running = asyncio.create_task(self._turn(task_id, query, turn, session_id))
+        running = asyncio.create_task(worker)
         deadline = asyncio.get_running_loop().time() + timeout
         try:
             while True:
@@ -474,7 +501,7 @@ class Controller:
                 except asyncio.CancelledError:
                     pass
 
-    async def _turn(self, task_id, query, turn, session_id=None):
+    async def _turn(self, task_id, query, turn, session_id=None, *, node_id=None):
         from jiuwenswarm.common.schema.agent import AgentRequest
         from jiuwenswarm.common.schema.message import ReqMethod
         stream = self.facade
@@ -495,7 +522,16 @@ class Controller:
         from .telemetry import emit as telemetry_emit
         started = self.clock()
         calls, tokens, pending_tools = {}, None, {}
-        outcome = 'error'
+        outcome, turn_error = 'error', None
+        produced_work, error_detail = False, ''
+        from .parallel import node_signature
+
+        def evidence_signature():
+            if node_id is not None:
+                return node_signature(self.store, task_id, node_id)
+            return self.store.get_task(task_id)['evidence_cursor']
+
+        initial_signature = evidence_signature()
         os.environ['FACTORY_TURN'] = str(turn)
         # MCP may outlive a turn; native entrypoints also read the durable reservation.
         try:
@@ -509,6 +545,8 @@ class Controller:
                     payload = payload if isinstance(payload, dict) else {'raw': str(payload)}
                     emit(payload)
                     kind = payload.get('event_type', payload.get('event'))
+                    if kind and kind not in {'chat.error', 'error'}:
+                        produced_work = True
                     if kind == 'chat.tool_call':
                         tool = payload.get('tool_call', {})
                         name = tool.get('name', 'unknown')
@@ -564,13 +602,23 @@ class Controller:
                         tokens.update({key: observed[key] for key in ('input_tokens_details', 'output_tokens_details', 'cached_input_tokens') if key in observed})
                     if kind in {'chat.error', 'error'}:
                         outcome = 'stream_error'
-                        self.last_turn_error = payload.get('code') or payload.get('error')
+                        self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
+                        error_detail = str(scrub(payload.get('detail') or payload.get('message') or payload.get('error') or turn_error))[:500]
                 emit({'event': 'turn.end', 'turn': turn})
                 outcome = 'ok' if outcome != 'stream_error' else 'error'
         finally:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
+        if (turn_error == 'TURN_FAILED' and not produced_work and not (tokens or {}).get('output_tokens')
+                and evidence_signature() == initial_signature):
+            from .run_pause import pause
+            reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
+            pause(self.store, task_id, reason, by='controller',
+                  unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
+                                code=turn_error, detail=error_detail))
+            return 'ACTOR_UNAVAILABLE'
+        return turn_error  # this turn's own error (parallel turns share last_turn_error)
 
     def _finish(self, task_id, state, outcome):
         data = self._snapshot(task_id)
@@ -593,6 +641,8 @@ class Controller:
             # An operator fix (e.g. baseline-import) reopens an inconclusive task; accept/reject stay final.
             from .operator_notes import pending
             reopen = bool(state.get('operator_notes') or pending(self.home, task_id, state)) and state['outcome'] in {'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
+            if ended := self._scheduler_end(task_id, state):
+                return ended
             if state['outcome'] in TERMINAL and not reopen:
                 return self.status(task_id)
             missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))
@@ -616,8 +666,22 @@ class Controller:
             try:
                 # Also reconciles on ordinary run, making restart safe by default.
                 self._reconcile(task_id)
+                from . import scheduler as _sched
+                _sched.reconcile_turns(self.store, task_id)
+                if self.scheduler is None and not self._paused(task_id, state):  # the scheduler agent (Codex) finalizes nodes: stop now if it cannot run
+                    from .scheduler_agent import unavailable
+                    if _sched.next_work(self.store, task_id).get('to_finalize') and (missing := unavailable(self.home, task_id)):
+                        state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
+                        return self._finish(task_id, state, 'paused')
+                from .parallel import settings
+                cap, per_node, worktrees = settings(task)
+                if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
+                    from .parallel_run import run_parallel
+                    return await run_parallel(self, task_id, task, state, cap, per_node, worktrees)
                 while True:
-                    self._scheduler_requests(task_id)  # replans to the planner seam, resolved capsule requests
+                    if ended := self._scheduler_end(task_id, state):
+                        return ended
+                    self._scheduler_requests(task_id, state)  # replans to the planner seam, resolved capsule requests
                     if self._paused(task_id, state):
                         return self._finish(task_id, state, 'paused')
                     remaining = self._remaining(task, state)
@@ -645,25 +709,33 @@ class Controller:
                         continue
                     if self._paused(task_id, state):  # before the scheduler agent
                         return self._finish(task_id, state, 'paused')
+                    from .scheduler_actions import pending_decisions, retry_check_errors
+                    checking, _ = retry_check_errors(self.store, task_id)
+                    if checking:
+                        if not self._paused(task_id, state):
+                            await self.sleep(min(1, remaining['wall_clock_s']))
+                        continue
                     stuck = self._finalize_pending(task_id, state)
                     if self._paused(task_id, state):
                         return self._finish(task_id, state, 'paused')
                     if stuck:
-                        why = state.get('scheduler_outcomes') or {}
-                        state['stop_reason'] = ('paused: the scheduler could not finalize the node contract of '
-                                                + ', '.join(f'{n} ({why.get(n, "no outcome")})' for n in stuck)
-                                                + ' (see the scheduler_turn_outcome and node_contract_refusal records)')
+                        state['stop_reason'] = self._stuck_reason(state)
                         self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
                                                            kind='reject', node_id=n) for n in stuck])
                         return self._finish(task_id, state, 'paused')
                     self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
                     if self._paused(task_id, state):
                         return self._finish(task_id, state, 'paused')
+                    if ended := self._scheduler_end(task_id, state):
+                        return ended
                     halted = self._halt(task_id, state)
                     self._manage(task_id, state)  # one manager turn per durable checkpoint not yet managed
                     if halted:
                         state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
                                                 'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
+                        return self._finish(task_id, state, 'paused')
+                    if state.get('parallel_stuck'):
+                        state['stop_reason'] = self._stuck_reason(state)
                         return self._finish(task_id, state, 'paused')
                     paused = self._paused_at(task_id)
                     if paused:
@@ -686,6 +758,22 @@ class Controller:
                         continue
                     if external:
                         state.pop('stop_reason', None)
+                    work = _sched.next_work(self.store, task_id)
+                    pending_checks = pending_decisions(self.store, task_id)
+                    from .lab_manager import pending_reports
+                    pending_lab = pending_reports(self.store, task_id, work['runnable'])
+                    blocked = pending_checks | pending_lab
+                    work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in blocked]
+                    if blocked and not work['runnable']:
+                        await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
+                        continue
+                    if work['runnable']:
+                        from .parallel_run import serial_node_turn
+                        await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
+                        if state.get('idle_turns', 0) >= STALL_TURNS:
+                            state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without node progress'
+                            return self._finish(task_id, state, 'partial')
+                        continue
                     query = self._message(task, state)
                     before = self.store.get_task(task_id)['current_decision_rev']
                     state['turns'] += 1
@@ -696,11 +784,13 @@ class Controller:
                     self._save(task_id, state)
                     self.last_turn_error = None
                     try:
-                        await self._bounded_turn(task_id, query, state['turns'],
+                        error = await self._bounded_turn(task_id, query, state['turns'],
                             f"{task_id}-s{state['session_gen']}" if state.get('session_gen') else None,
                             remaining['wall_clock_s'])
                     except asyncio.TimeoutError:
                         return self._finish(task_id, state, 'partial')
+                    if error == 'ACTOR_UNAVAILABLE':
+                        continue
                     if self.last_turn_error in SESSION_ERRORS:
                         # The agent session cannot continue (an interrupted or timed-out turn marks it so); every
                         # further turn in it fails at once. Start a new session with the full context, as a restart
@@ -729,10 +819,7 @@ class Controller:
         from .scheduler import next_work
         task = self.store.get_task(task_id)
         from .taskgraph import plan_get
-        try:
-            nodes = plan_get(self.store, task_id)['nodes']
-        except Exception:  # noqa: BLE001 - a task without a plan has nothing to halt on
-            return []
+        nodes = plan_get(self.store, task_id)['nodes']
         new = halt_policy.halt(self.store, task_id, state, halt_policy.find(self.store, task_id, nodes, task))
         self._save(task_id, state)
         if new:
@@ -762,141 +849,211 @@ class Controller:
         stops = {k: v for k, v in work['waiting'].items() if v.startswith(('held by operator', 'failed:'))}
         return stops if stops and not work['runnable'] and not work.get('to_finalize') and not work['delivered'] else {}
 
-    def _finalize_pending(self, task_id, state):
-        """Run the scheduler agent for every node waiting on a final node contract (scheduler_agent.py).
+    def _scheduler_runner_result(self, runner, task_id, node_id, **kwargs):
+        """Preserve a transport exception even when the runner already submitted a proposal."""
+        try:
+            return _call_runner(runner, self.home, task_id, node_id, **kwargs), None
+        except Exception as exc:
+            return None, f'{type(exc).__name__}: {exc}'
 
-        Each try is one turn: the host issues a turn token (bound to the node, the brief's graph revision and
-        preliminary digest, and a deadline inside the run's remaining budget), runs the agent with it and records
-        the turn's one outcome from the records and the runner's return code. Turns a stopped controller left open
-        are closed first, and a node an earlier turn already finalized is not tried again. A spec gap (owner decision
-        needed) stops the tries for that node. Returns the nodes still unfinalized; the caller pauses on them.
-        """
+    @staticmethod
+    def _clear_scheduler_stuck(state, key):
+        state.get('parallel_stuck', {}).pop(key, None)
+        state.get('finalize_tries', {}).pop(key, None)
+        stopped = state.get('scheduler_stuck_at', {}).pop(key, None)
+        if stopped and stopped['check_id']:
+            state.get('revise_tries', {}).pop(f"{key}:{stopped['check_id']}", None)
+
+    def _scheduler_end(self, task_id, state):
+        from .scheduler_actions import run_end
+        if record := run_end(self.store, task_id):
+            if state.get('outcome') == 'end_run':
+                return self.status(task_id)
+            state['stop_reason'] = record['reason']
+            state['scheduler_end_record'] = record['obs_id']
+            return self._finish(task_id, state, 'end_run')
+        return None
+
+    def _scheduler_requests(self, task_id, state):
+        """Process requests and retire give-ups whose node generation changed since the decision."""
+        from . import scheduler as sched
+        from . import scheduler_actions as actions
+        from .parallel import open_conflict
+        replans = actions.run_replans(self.store, task_id)
+        resolved = actions.poll_cc_requests(self.store, task_id)
+        for record in resolved:
+            self._clear_scheduler_stuck(state, record['node_id'])
+        stuck = state.get('parallel_stuck', {})
+        if stuck:
+            graph = sched._graph(self.store, task_id)
+            nodes = {n['node_id']: n for n in graph['nodes']}
+            contracts = sched._contracts(self.store, self.store.get_task(task_id))
+            stopped = state.get('scheduler_stuck_at', {})
+            for key in list(stuck):
+                node, record = nodes.get(key), stopped.get(key)
+                if not record:
+                    # Older controllers kept only a reason. Re-evaluate against the existing try counters.
+                    del stuck[key]
+                elif (not node or node['state'] in {'done', 'cancelled', 'superseded'}
+                      or self._scheduler_generation(graph, node, contracts) != record['generation']):
+                    self._clear_scheduler_stuck(state, key)
+                elif record['check_id']:
+                    decisive = open_conflict(self.store, task_id, key, node) or actions.latest_failure(self.store, task_id, node)
+                    if decisive is None or decisive['obs_id'] != record['check_id']:
+                        self._clear_scheduler_stuck(state, key)
+        return replans, resolved
+
+    @staticmethod
+    def _scheduler_generation(graph, node, contracts):
+        from .node_finalize import digest
+        from .scheduler import preliminary_for
+        contract = preliminary_for({}, node, contracts)
+        # An operator may revise an unfinalized node. Its final and reopen marker alone cannot distinguish that.
+        revision = next((event['rev'] for event in reversed(graph['history'])
+                         if any(change['node_id'] == node['node_id'] for op in ('revise', 'finalize')
+                                for change in event['patch'].get(op, []))), None)
+        return dict(final=node.get('final_contract'), reopen=node.get('checks_after'), revision=revision,
+                    contract=digest(contract) if contract is not None else None)
+
+    def _scheduler_gave_up(self, task_id, state, key, mode, reason, check):
+        from . import scheduler as sched
+        graph = sched._graph(self.store, task_id)
+        node = next(n for n in graph['nodes'] if n['node_id'] == key)
+        generation = self._scheduler_generation(graph, node, sched._contracts(self.store, self.store.get_task(task_id)))
+        if reason in {'tries', 'cap', 'budget', sched.MISSING_FINAL_REASON}:
+            ended = sched.turn_outcomes(self.store, task_id, key)
+            record = dict(node_id=key, mode=mode, reason=reason, check_id=check, generation=generation,
+                          last_turn_outcome=ended[-1]['outcome'] if ended else None,
+                          last_turn_record=ended[-1]['obs_id'] if ended else None)
+            previous = next((v for _, v, _ in reversed(sched._host_records(self.store, task_id, 'scheduler_gave_up'))
+                             if v['node_id'] == key), None)
+            if previous != record:  # the controller can stop between recording the decision and saving its state
+                sched.host_record(self.store, task_id, 'scheduler_gave_up', record, by='controller', module=__name__,
+                                  limitations='Why scheduler dispatch stopped for this node generation.')
+        # An owner decision or unavailable agent already has its own durable turn outcome.
+        state.setdefault('parallel_stuck', {})[key] = reason
+        state.setdefault('scheduler_stuck_at', {})[key] = dict(generation=generation, check_id=check)
+        self._save(task_id, state)
+
+    def _scheduler_turns(self, task_id, state, key, check=None):
+        """Issue bounded turns while the same node still needs this action, in either dispatch loop."""
+        from . import scheduler as sched
+        from . import scheduler_actions as actions
+        from .run_pause import current, pause
+        from .scheduler_agent import turn_seconds
+        mode = 'revise' if check else 'finalize'
+        tries = state.setdefault(mode + '_tries', {})
+        tag = f'{key}:{check}' if check else key
+        task = self.store.get_task(task_id)
+        while not actions.run_end(self.store, task_id) and not current(self.store, task_id) and key not in state.get('parallel_stuck', {}):
+            reason = None
+            if check:
+                item = next((f for f in actions.failures(self.store, task_id) if f['check_id'] == check), None)
+                if item is None:
+                    return
+                if item['attempts'] >= item['max_attempts']:
+                    reason = 'cap'
+            elif not any(i['node_id'] == key for i in sched.next_work(self.store, task_id)['to_finalize']):
+                tries.pop(key, None)
+                return
+            elif actions.attempts_used(self.store, task_id, key) >= actions.max_attempts(task):
+                reason = 'cap'
+            budget = self._turn_budget(task, state)
+            if reason is None:
+                if tries.get(tag, 0) >= SCHEDULER_TRIES:
+                    reason = 'tries'
+                elif budget is not None and budget < SCHEDULER_MIN_TURN_S:
+                    reason = 'budget'
+            if reason:
+                self._scheduler_gave_up(task_id, state, key, mode, reason, check)
+                if reason == 'budget' and check:
+                    pause(self.store, task_id, f'Insufficient time for a revise turn on node {key}', by='scheduler')
+                return
+            attempt = tries[tag] = tries.get(tag, 0) + 1
+            self._save(task_id, state)
+            args = dict(mode=mode, check_id=check) if check else {}
+            turn = sched.issue_turn(self.store, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
+            yield turn['turn_id'], dict(turn=turn['token'], attempt=attempt, timeout=budget, **args)
+            outcome = state['scheduler_outcomes'][key]
+            # Only a completed finalize on the still-current brief owes this exact final.
+            if (not check and outcome in {'missing_final', 'admitted', 'revised'}
+                    and sched.brief_view(sched._graph(self.store, task_id), key) == turn['brief_sha256']
+                    and any(i['node_id'] == key for i in sched.next_work(self.store, task_id)['to_finalize'])):
+                self._scheduler_gave_up(task_id, state, key, mode, sched.MISSING_FINAL_REASON, check)
+                return
+            if outcome in {'admitted', 'revised'}:
+                self._clear_scheduler_stuck(state, key)
+                tries.pop(tag, None)
+                return
+            if outcome in {'cc_requested', 'replan_requested', 'ended'}:
+                return
+            if current(self.store, task_id):
+                return
+            if outcome in {'owner_decision_needed', 'unavailable'}:
+                self._scheduler_gave_up(task_id, state, key, mode, outcome, check)
+                return
+
+    def _end_scheduler_turn(self, task_id, state, key, turn_id, code, error):
+        from . import scheduler as sched
+        ended = sched.close_turn(self.store, task_id, turn_id, code, error=error)
+        state.setdefault('scheduler_outcomes', {})[key] = ended['outcome']
+        if ended['outcome'] == 'cc_requested':
+            self._scheduler_requests(task_id, state)
+
+    def _run_scheduler_node(self, task_id, state, key, check=None):
+        runner = self.scheduler
+        if runner is None:
+            from .scheduler_agent import run_subprocess as runner
+        ran = False
+        for turn_id, kwargs in self._scheduler_turns(task_id, state, key, check):
+            ran = True
+            code, error = self._scheduler_runner_result(runner, task_id, key, **kwargs)
+            self._end_scheduler_turn(task_id, state, key, turn_id, code, error)
+        if state.get('scheduler_outcomes', {}).get(key) == 'replan_requested':
+            self._scheduler_requests(task_id, state)
+        self._save(task_id, state)
+        return ran
+
+    def _finalize_pending(self, task_id, state):
+        """Finalize pending nodes and return the ones the scheduler could not finalize."""
         from . import scheduler as sched
         sched.reconcile_turns(self.store, task_id)
-        work = sched.next_work(self.store, task_id)
-        if not work.get('to_finalize'):
-            return []
-        runner = self.scheduler
-        if runner is None:
-            from .scheduler_agent import run_subprocess as runner
-        tries = state.setdefault('finalize_tries', {})
-        outcomes = state.setdefault('scheduler_outcomes', {})
-        stuck = []
-        from .run_pause import current
-        task = self.store.get_task(task_id)
-
-        def pending(key):
-            return any(i['node_id'] == key for i in sched.next_work(self.store, task_id).get('to_finalize', []))
-        for item in work['to_finalize']:
-            key = item['node_id']
-            while tries.get(key, 0) < SCHEDULER_TRIES:
-                if current(self.store, task_id):  # paused: the caller stops before anything else runs
-                    self._save(task_id, state)
-                    return []
-                if not pending(key):  # reconciled: finalized (or previewed) by an earlier turn
-                    tries.pop(key, None)
-                    break
-                budget = self._turn_budget(task, state)
-                if budget is not None and budget < SCHEDULER_MIN_TURN_S:  # no time for a turn: no turn starts
-                    outcomes[key] = 'timeout'
-                    stuck.append(key)
-                    break
-                tries[key] = tries.get(key, 0) + 1
-                self._save(task_id, state)
-                from .scheduler_agent import turn_seconds
-                turn = sched.issue_turn(self.store, task_id, key, tries[key], deadline_s=turn_seconds(budget)[1])
-                try:
-                    code = _call_runner(runner, self.home, task_id, key, attempt=tries[key], turn=turn['token'],
-                                        timeout=budget)
-                except Exception:  # noqa: BLE001 - the turn still gets its outcome
-                    code = 1
-                ended = sched.close_turn(self.store, task_id, turn['turn_id'], code)
-                outcomes[key] = ended['outcome']
-                if current(self.store, task_id):  # paused during the turn: the caller stops
-                    self._save(task_id, state)
-                    return []
-                if not pending(key):
-                    tries.pop(key, None)
-                    break
-                if ended['outcome'] == 'owner_decision_needed':
-                    stuck.append(key)
-                    break
-            else:
-                stuck.append(key)
-        self._save(task_id, state)
-        return stuck
-
-    def _scheduler_requests(self, task_id):
-        """Hand open replan requests to the planner seam and resolve capsule requests (scheduler_actions.py)."""
-        from . import scheduler_actions as actions
-        try:
-            return actions.run_replans(self.store, task_id), actions.poll_cc_requests(self.store, task_id)
-        except ValueError:  # a task without a plan or contract has no scheduler requests
-            return [], []
+        pending = sched.next_work(self.store, task_id)['to_finalize']
+        for item in pending:
+            self._run_scheduler_node(task_id, state, item['node_id'])
+        return [i['node_id'] for i in pending if i['node_id'] in state.get('parallel_stuck', {})]
 
     def _revise_failed(self, task_id, state):
-        """Run the scheduler agent in revise mode for every finalized node whose latest check failed.
-
-        One failed check gets at most SCHEDULER_TRIES turns; a turn ends the tries once the scheduler revised the
-        final (the node restarts with the worker brief), requested a capsule (the node waits for it), asked for a
-        replan (the run pauses) or needs an owner decision. A node that used its attempt limit gets no turn: the
-        halt policy stops the run for the operator. Returns the nodes that had turns."""
-        from . import scheduler as sched
+        """Return the nodes that received a revise turn after a failed check."""
         from . import scheduler_actions as actions
-        from .run_pause import current
-        try:
-            failed = actions.failures(self.store, task_id)
-        except ValueError:
+        actions.close_failed_attempts(self.store, task_id)
+        failures = actions.failures(self.store, task_id)
+        if not failures:
             return []
-        if not failed:
-            return []
-        runner = self.scheduler
-        if runner is None:
-            from .scheduler_agent import run_subprocess as runner
-        from .scheduler_agent import turn_seconds
-        tries = state.setdefault('revise_tries', {})
-        outcomes = state.setdefault('scheduler_outcomes', {})
-        task = self.store.get_task(task_id)
-        had = []
-        for item in failed:
-            if item['attempts'] >= item['max_attempts']:
-                continue
-            key, check = item['node_id'], item['check_id']
-            tag = f'{key}:{check}'
-            while tries.get(tag, 0) < SCHEDULER_TRIES:
-                if current(self.store, task_id):
-                    self._save(task_id, state)
-                    return had
-                if not any(f['check_id'] == check for f in actions.failures(self.store, task_id)):
-                    break  # handled by an earlier turn (revised, held or replanned)
-                budget = self._turn_budget(task, state)
-                if budget is not None and budget < SCHEDULER_MIN_TURN_S:
-                    outcomes[key] = 'timeout'
-                    break
-                tries[tag] = tries.get(tag, 0) + 1
-                self._save(task_id, state)
-                turn = sched.issue_turn(self.store, task_id, key, tries[tag], deadline_s=turn_seconds(budget)[1],
-                                        mode='revise', check_id=check)
-                try:
-                    code = _call_runner(runner, self.home, task_id, key, attempt=tries[tag], turn=turn['token'],
-                                        timeout=budget, mode='revise', check_id=check)
-                except Exception:  # noqa: BLE001 - the turn still gets its outcome
-                    code = 1
-                ended = sched.close_turn(self.store, task_id, turn['turn_id'], code)
-                outcomes[key] = ended['outcome']
-                self._scheduler_requests(task_id)
-                if ended['outcome'] in {'revised', 'cc_requested', 'replan_requested', 'owner_decision_needed'}:
-                    break
-            had.append(key)
-        self._save(task_id, state)
-        return had
+        from . import halt_policy
+        from .taskgraph import plan_get
+        limit = halt_policy.policy(self.store.get_task(task_id))['failed_checks_in_a_row']
+        halts = halt_policy.check_streaks(self.store, task_id, plan_get(self.store, task_id)['nodes'], limit)
+        if any(h['key'] not in state.get('halts_seen', []) for h in halts):
+            # Leave the failure in place for the next halt check. Still record an exhausted scheduler budget.
+            failures = [f for f in failures if f['attempts'] >= f['max_attempts']]
+        return [f['node_id'] for f in failures
+                if self._run_scheduler_node(task_id, state, f['node_id'], f['check_id'])]
+
+    def _stuck_reason(self, state):
+        return ('paused: scheduler stopped on ' + ', '.join(f'{k} ({v})' for k, v in state['parallel_stuck'].items())
+                + ' (see scheduler turn and give-up records)')
 
     def _turn_budget(self, task, state):
         """Wall-clock seconds left for a scheduler turn; None when the run has no budget to cap it."""
-        try:
-            return self._remaining(task, state)['wall_clock_s']
-        except (KeyError, TypeError):
+        if 'budget' not in task or task['budget'] == {}:
             return None
+        budget = task['budget']
+        if (not isinstance(budget, dict) or type(budget.get('max_turns')) is not int or budget['max_turns'] < 1
+                or type(budget.get('wall_clock_s')) not in (int, float)
+                or not math.isfinite(budget['wall_clock_s']) or budget['wall_clock_s'] <= 0):
+            raise ValueError('budget requires positive max_turns and wall_clock_s')
+        return self._remaining(task, {'turns': 0, **state})['wall_clock_s']
 
     def _last_turn(self, task_id, node_id):
         from .scheduler import turn_outcomes
@@ -948,7 +1105,8 @@ class Controller:
         graph = operator_patch(self.store, task_id, op, node_id, reason)
         from .operator_notes import publish
         publish(self.home, task_id, f'Operator {op} on plan node {node_id}: {reason}. Graph revision {graph["rev"]}.'
-                + (' Earlier attempts and checks of the reopened nodes no longer count; start fresh ones.' if op == 'reopen' else ''))
+                + (' Earlier attempts and checks of the reopened nodes no longer count; start fresh ones.' if op == 'reopen' else ''),
+                node_id=node_id)
         return graph
 
     def revise(self, task_id, reason, dry_run=False, contract_revision=None):
@@ -973,8 +1131,8 @@ class Controller:
                 return result
             touched = {c['node_id'] for c in result['changes'] if c['action'] in {'add', 'cancel'} or c.get('unfinalize')}
             state = self._load(task_id)
-            for key in touched:
-                state.get('finalize_tries', {}).pop(key, None)
+            for change in result['changes']:
+                self._clear_scheduler_stuck(state, change['node_id'])
             if 'stepped' in state:
                 preview = result.get('contract_pin', {}).get('preview')
                 score_only = {preview['measurement']['node_id']} if preview else set()
@@ -1005,12 +1163,18 @@ class Controller:
         self._save(task_id, state)
         return info
 
-    def add_note(self, task_id, text):
-        """Operator instruction delivered with the agent's next turn (reopens inconclusive/partial tasks on resume)."""
+    def add_note(self, task_id, text, node_id=None):
+        """Operator instruction delivered with the agent's next turn (reopens inconclusive/partial tasks on resume).
+        With node_id (parallel execution) only that node's worker gets it, or the task-level turn when the node
+        does not run again."""
         self._state_path(task_id)
         self.store.get_task(task_id)
+        if node_id is not None:
+            from .taskgraph import plan_get
+            if node_id not in {n['node_id'] for n in plan_get(self.store, task_id)['nodes']}:
+                raise ValueError('Unknown plan node: ' + str(node_id))
         from .operator_notes import publish
-        return publish(self.home, task_id, text)
+        return publish(self.home, task_id, text, node_id=node_id)
 
     async def resume(self, task_id):
         return await self.run(task_id)
@@ -1035,9 +1199,11 @@ class Controller:
                     evaluations=data['evaluations'], readiness={'decision_published': latest is not None,
                         'jobs_idle': not any(a['state'] in ACTIVE | {'unknown'} for a in data['attempts']),
                         'evaluations_present': bool(data['evaluations'])},
-                    budget_used={'turns': state['turns'], 'wall_clock_s': self._active(state)},
+                    budget_used={'turns': state['turns'] - len(unworked_turns(self.store, task_id)), 'wall_clock_s': self._active(state)},
                     pending_attempts=state.get('pending_attempts', []), pending_questions=state.get('pending_questions', []),
-                    stop_reason=state.get('stop_reason'), **self._operator_status(task_id, state))
+                    stop_reason=state.get('stop_reason'),
+                    **({'scheduler_end_record': state['scheduler_end_record']} if state.get('scheduler_end_record') else {}),
+                    **self._operator_status(task_id, state))
 
     def _operator_status(self, task_id, state):
         """Operator view: the pause in force (reason, who, when), held nodes and operator records not yet acted on."""

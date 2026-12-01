@@ -1,7 +1,11 @@
 cc: '2'
 id: factory.evidence_digest_lab
-version: 1.0.1
+version: 1.0.2
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   component:
     path: COMPONENT.json
   method:
@@ -16,12 +20,38 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reopen each scoped JSON artifact and recompute its digest, selected values and omitted fields.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - index
+          - project
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   index:
     does: Return bounded task-local JSON artifact field shapes and hashes without
       source values.

@@ -1,0 +1,23 @@
+Test fixture only. Apply after the Nov 23 viability diff at stock 9048bad8d.
+
+diff --git a/tools/server/server-spec-depth.cpp b/tools/server/server-spec-depth.cpp
+index e0cef3386..bb480083d 100644
+--- a/tools/server/server-spec-depth.cpp
++++ b/tools/server/server-spec-depth.cpp
+@@ -82,6 +82,15 @@ void server_spec_depth_configure(int maximum, int slots, const char * reason) {
+         return;
+     }
++    try {
++        s.controllers.assign(slots, { 0.6, 0 });
++    } catch (const std::exception & error) {
++        if (s.decided) {
++            LOG_INF("speculative_decoder: controller disabled after reconfiguration (%s)\n", error.what());
++        } else {
++            inactive(error.what());
++        }
++        return;
++    }
+     s.maximum = maximum;
+-    s.controllers.assign(slots, { 0.6, 0 });
+     const char * cost = std::getenv("LLAMA_SPEC_DEPTH_COST_PCT");
+     s.cost_pct = 25;

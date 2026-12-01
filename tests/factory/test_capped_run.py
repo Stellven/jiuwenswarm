@@ -255,6 +255,37 @@ def test_two_failed_checks_in_a_row_halt_once(world):
     assert halt_policy.halt(store, 'task', state, halt_policy.find(store, 'task', nodes, task))  # a new failure halts again
 
 
+def test_check_streak_counts_only_distinct_whole_node_verdicts(world):
+    store = world['store']
+    task = store.get_task('task')
+    nodes = [dict(node_id='wire', state='failed', final_contract='final', check={'ccs': []})]
+
+    def receipt(key, seq, *, output='node', outcome='fail', **extra):
+        values = dict(node_id='wire', output=output, state='finished', key=key, request_seq=seq,
+                      outcome=outcome, passed=outcome == 'pass', **extra)
+        return store.append_observation('task', dict(kind='node_check', values=values))['obs_id']
+
+    current = dict(subjects={}, generation=dict(final='final', reopen=None))
+    receipt('tool-a', 1)
+    receipt('tool-b', 2)
+    receipt('capsule', 1, output='cc:factory.fixture', **current)
+    one = receipt('verdict-a', 3, **current)
+    receipt('verdict-a', 3, **current)
+    receipt('verdict-a', 4, **current)
+    receipt('superseded', 5, outcome='superseded', **current)
+    receipt('stale', 6, subjects={}, generation=dict(final='old', reopen=None))
+    assert halt_policy.find(store, 'task', nodes, task) == []
+
+    receipt('tool-pass', 7, outcome='pass')
+    two = receipt('verdict-b', 8, **current)
+    [halt] = halt_policy.find(store, 'task', nodes, task)
+    assert halt['evidence'] == [one, two]
+    receipt('verdict-pass', 9, outcome='pass', **current)
+    receipt('verdict-b', 8, **current)
+    receipt('verdict-c', 10, **current)
+    assert halt_policy.find(store, 'task', nodes, task) == []
+
+
 def test_an_infrastructure_failure_halts(world, monkeypatch):
     run_now(world, 'build', dict(name='e0', targets=['llama-server']))
     monkeypatch.setattr(capped_run, 'machine', lambda task, home, own_pids=(): dict(ok=False, available_gib=1.0,

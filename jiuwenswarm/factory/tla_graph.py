@@ -13,6 +13,7 @@ with no JVM/subprocess dependency and reconstructs ``node_contracts``, ``plan``,
 from __future__ import annotations
 
 import copy
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -182,14 +183,14 @@ def _build_node_spec_record(node: dict, out_kinds: dict[tuple[str, str], str]) -
         'helpful_ccs': list(work.get('helpful_ccs', [])),
         'eligible_ccs': list(work.get('eligible_ccs', [])),
         'stage': node.get('stage') or '',
-        'slots': [
-            {'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s['from']}
-            for s in node.get('slots', [])
-        ],
+        'slots': [{'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s.get('from') or ''}
+                  for s in node.get('slots', [])],
         'briefing': (node.get('briefing') or {}).get('summary') or '',
         'inputs': inputs_list,
         'outputs': outputs_list,
-        'verifiers': verifiers_list,
+        # Checker inputs can contain arbitrary JSON values. TLC only needs the surrounding topology and authority.
+        **({'ccs_json': json.dumps(node['ccs'], sort_keys=True), 'verifier': node['verifier']}
+           if 'ccs' in node else {'verifiers': verifiers_list}),
         'authority': {
             'workspace': auth.get('workspace', 'none'),
             'effects': set(auth.get('effects', [])),
@@ -623,7 +624,7 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
 
     Returns a dictionary containing:
       - ``task_id``, ``objective``, ``planner``, ``allowed_effects``
-      - ``node_contracts`` (valid ``factory.node-contracts/1`` document)
+      - ``node_contracts`` (node contracts in their original format)
       - ``plan`` (valid ``factory.plan/1`` document)
       - ``node_specs`` (full ``NodeSpec`` records keyed by ``node_id``, incl. input ``kind``)
       - ``execution_model`` (``nodes``, ``preds``, ``deliver``, ``limits``, ``exclusive``, ``max_parallel``)
@@ -711,7 +712,8 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
             'objective': spec['objective'],
             'inputs': nc_inputs,
             'outputs': nc_outputs,
-            'verifiers': nc_verifiers,
+            **({'ccs': json.loads(spec['ccs_json']), 'verifier': spec['verifier']}
+               if 'ccs_json' in spec else {'verifiers': nc_verifiers}),
             'authority_ceiling': {
                 'effects': sorted(auth.get('effects') or []),
                 'workspace': auth.get('workspace', 'none'),
@@ -732,10 +734,8 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
         if spec.get('stage'):
             nc_entry['stage'] = spec['stage']
         if spec.get('slots'):
-            nc_entry['slots'] = [
-                {'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s['from']}
-                for s in spec['slots']
-            ]
+            nc_entry['slots'] = [{k: v for k, v in dict(slot).items() if v != '' or k != 'from'}
+                                 for slot in spec['slots']]
         if spec.get('briefing'):
             nc_entry['briefing'] = {'summary': spec['briefing']}
         nc_nodes.append(nc_entry)
@@ -745,13 +745,14 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
             'depends_on': plan_dep_list if set(plan_dep_list) != set(pred_list) else list(pred_list),
         })
 
+    v2 = all('ccs' in node for node in nc_nodes)
     return {
         'task_id': task_id,
         'objective': objective,
         'planner': planner_name,
         'allowed_effects': allowed_effects,
         'nodes': copy.deepcopy(nc_nodes),
-        'node_contracts': {'format': 'factory.node-contracts/1', 'nodes': nc_nodes},
+        'node_contracts': {'format': 'factory.node-contracts/2' if v2 else 'factory.node-contracts/1', 'nodes': nc_nodes},
         'plan': {'format': 'factory.plan/1', 'planner': planner_name, 'nodes': plan_nodes},
         'node_specs': copy.deepcopy(raw_specs),
         'execution_model': {

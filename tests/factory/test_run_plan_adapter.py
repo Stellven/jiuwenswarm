@@ -20,8 +20,10 @@ def test_from_run_plan():
         assert node['requirement_ids'] == source['requirement_ids'] + source['deliverable_ids']
         assert node['node_limits']['time_s'] == source['limits']['time_s']
         assert node['work']['helpful_ccs'] == [source['cc']['cc_name']]
-        assert node['verifiers'] == [
-            {'output': output['name'], 'review': True} for output in node['outputs']]
+        assert node['stage'] == 'preliminary' and node['ccs'] == []
+        assert node['slots'] == [{'id': 'bind', 'at': 'ccs', 'kind': 'ccs', 'from': 'catalog'}]
+        assert node['verifier'] == {'review': True}
+        assert 'eligible_ccs' not in node['work']
         successors = [other['node_id'] for other in run_plan['nodes']
                       if source['node_id'] in other['predecessors']]
         if successors:
@@ -43,7 +45,20 @@ def test_from_run_plan():
     # a research plan ends in a report, and that is the one thing the factory asks for.
     from jiuwenswarm.factory.node_contract import problems
     assert problems(document) == ['delivery/outputs: the deliver node produces a required lab_request']
-    assert all(v['review'] for node in document['nodes'] for v in node['verifiers'])  # reviews read evidence too
+
+
+def test_scheduler_selects_a_registered_capsule_for_an_open_m1_slot():
+    from jiuwenswarm.factory.node_finalize import check_final, draft_final
+
+    first = from_run_plan(json.loads(EXAMPLE.read_text(encoding='utf-8')))['nodes'][0]
+    final = draft_final(first)
+    capsule = 'factory.source_workbench'
+    assert any('binds at least one' in p for p in check_final(first, final, known_ccs={capsule}))
+    final['ccs'] = [dict(cc=capsule, outputs=[p['name'] for p in final['outputs']], checker={'tools': []})]
+    assert check_final(first, final, known_ccs={capsule}) == []
+    assert any('unknown capsules' in p for p in check_final(first, final, known_ccs=set()))
+    restricted = dict(first, work=dict(first['work'], eligible_ccs=['factory.lab_manager']))
+    assert any('outside work.eligible_ccs' in p for p in check_final(restricted, final, known_ccs={capsule}))
 
 
 def test_missing_predecessor():

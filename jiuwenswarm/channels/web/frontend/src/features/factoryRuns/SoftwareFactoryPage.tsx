@@ -944,7 +944,7 @@ function SchedulerStage({
               style={{ minHeight: 90, marginTop: 6 }}
               value={customGraphText}
               onChange={(e) => setCustomGraphText(e.target.value)}
-              placeholder='{"format": "factory.taskgraph/1", ...}'
+              placeholder='{"graph": {...}, "contract": {...}, "plan": {...}, "task": {...}}'
               data-testid="sf-scheduler-custom-graph"
             />
             <button
@@ -1349,6 +1349,11 @@ function SchedulerStage({
                     <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
                       Preview Proposal (Uncommitted)
                     </strong>
+                    <div className={lastFinalizeResult.validated ? 'factory-muted' : 'factory-error'} style={{ fontSize: 12, marginBottom: 6 }}>
+                      {lastFinalizeResult.validated
+                        ? 'Host draft (the planner contract with its eligible capsules bound) passes admission; nothing is admitted: the scheduler agent writes the final'
+                        : `Host draft would be refused: ${(lastFinalizeResult.problems ?? []).join('; ')}`}
+                    </div>
                     <pre className="sf-code-block">{JSON.stringify(lastFinalizeResult.proposal, null, 2)}</pre>
                   </div>
                 )}

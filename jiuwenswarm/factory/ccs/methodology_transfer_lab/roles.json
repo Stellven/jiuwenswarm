@@ -1,17 +1,63 @@
 {
   "capabilities": {
-    "analyze_abba": "tool",
-    "assess_transfer": "tool",
-    "design_trial": "tool"
+    "analyze_abba": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "assess_transfer": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "design_trial": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "checker": "component",
-    "component": "component",
-    "examples": "reference",
-    "method": "method",
-    "skill": "skill",
-    "sources": "reference",
-    "verification": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "component"
+    },
+    "checker_rules": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "examples": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

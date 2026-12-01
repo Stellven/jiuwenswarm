@@ -87,7 +87,8 @@ class Contract(dict):
     path: Path
 
 
-def load(contract_id):
+def read_snapshot(contract_id):
+    """Read contract bytes for evidence display or export."""
     path = Path(contract_id)
     if '/' not in str(contract_id) and not str(contract_id).endswith('.json'):
         if not re.fullmatch(r'[A-Za-z0-9_-]+', str(contract_id)):
@@ -98,6 +99,14 @@ def load(contract_id):
             path = next((Path(d) / path.name for d in contract_dirs() if (Path(d) / path.name).exists()), path)
     result = Contract(json.loads(path.read_text(encoding='utf-8')))
     result.path = path.resolve()
+    return result
+
+
+def load(contract_id):
+    result = read_snapshot(contract_id)
+    from .node_contract import V1_CONVERSION_REQUIRED, from_contract, uses_v1
+    if uses_v1(from_contract(result)):
+        raise ValueError(V1_CONVERSION_REQUIRED)
     if result.get('schema') == 'factory.contract/2':
         from .contract_v2 import validate as validate_v2
         validate_v2(result)
@@ -133,13 +142,28 @@ def load(contract_id):
 
 def load_for_task(task, requested_id):
     """Resolve the approved file and its internal identifier to the same contract."""
+    contract = _task_contract(task, requested_id, load)
+    constraints = task.get('constraints')
+    if isinstance(constraints, dict) and constraints.get('contract_sha256') and not constraints.get('contract_revision'):
+        from .contract_v2 import file_sha256
+        if file_sha256(contract.path) != constraints['contract_sha256']:
+            raise ValueError('The pinned task contract changed')
+    return contract
+
+
+def read_task_snapshot(task, requested_id):
+    """Read the as-pinned contract for historical evidence."""
+    return _task_contract(task, requested_id, read_snapshot)
+
+
+def _task_contract(task, requested_id, reader):
     approved = task.get('contract_id')
     constraints = task.get('constraints')
     constraints = constraints if isinstance(constraints, dict) else {}
     revision = constraints.get('contract_revision')
     raw_target = revision or approved or requested_id
     resolved_target = _resolve_for_task_target(task, str(raw_target or ''))
-    result = load(resolved_target)
+    result = reader(resolved_target)
     if approved and requested_id not in {approved, result['contract_id']}:
         raise ValueError('Lab contract must match the task')
     if revision:

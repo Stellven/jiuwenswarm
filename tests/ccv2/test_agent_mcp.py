@@ -8,7 +8,9 @@ from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+import pytest
 from jiuwenswarm.ccv2.agent_mcp import Catalog
+from jiuwenswarm.ccv2.ccv2 import CCError
 
 ROOT = Path(__file__).resolve().parents[2]
 EVIL_CC = chr(10).join([
@@ -41,6 +43,27 @@ def test_nested_components_are_bounded_ordered_and_deduplicated(tmp_path):
     listing = catalog.scan()
     assert [entry['cc'] for entry in listing] == ['demo.parent', 'demo.a', 'demo.z']
     assert all(entry['usable'] for entry in listing)
+
+
+def test_malformed_roles_do_not_register_capsule_or_break_discovery(tmp_path):
+    root = tmp_path / 'ccs'
+    for name, roles in [('broken', {'for': 'anyone', 'kind': 'reference'}),
+                        ('valid', {'for': 'both', 'kind': 'reference'})]:
+        path = root / name
+        path.mkdir(parents=True)
+        (path / 'cc.yaml').write_text(json.dumps({
+            'cc': '2', 'id': f'demo.{name}', 'version': '1.0.0',
+            'materials': {'roles': {'path': 'roles.json'}, 'doc': {'path': 'doc.txt'}}}))
+        (path / 'doc.txt').write_text(name)
+        (path / 'roles.json').write_text(json.dumps({
+            'format': 'factory-roles/2', 'capabilities': {}, 'materials': {'doc': roles}}))
+    catalog = Catalog(root, tmp_path / 'store')
+    broken, valid = catalog.scan()
+    assert not broken['usable'] and broken['error']['code'] == 'INVALID_ROLES'
+    assert valid['usable'] and valid['material_audiences'] == {'doc': 'both'}
+    assert set(catalog.releases) == {'demo.valid'}
+    with pytest.raises(CCError, match='demo.broken'):
+        catalog.release_for('demo.broken')
 
 
 class AgentMcpTests(unittest.IsolatedAsyncioTestCase):

@@ -1,12 +1,35 @@
 {
   "capabilities": {
-    "assess_admission": "tool",
-    "inspect_package": "tool",
-    "verify_unit": "tool"
+    "assess_admission": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect_package": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_unit": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "alignment": "reference",
-    "methodology": "method"
+    "alignment": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "methodology": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

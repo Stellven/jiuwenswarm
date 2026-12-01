@@ -4,14 +4,14 @@ Each failed check is a gate: the worker must not start the requantization. See V
 The requested target type and the source pack come from the caller (the contract), never from the recipe: the
 recipe must agree with them, and every type it plans is judged against the source headers, not its own table.
 """
-import json
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gguf_pack import (TYPE_ID, block_of, canonical_target, expert_type, load_pack, nbytes, padded,  # noqa: E402
-                       role_of, target_types, type_name)
+from gguf_pack import (TYPE_ID, block_of, canonical_target, expert_type, nbytes, padded,  # noqa: E402
+                       role_of, target_types, type_name, pack_digest, sha256_file)
+from recipe import load_source, output_members
 from stock_quantize import parse_argv, predict  # noqa: E402
 
 STAGE = "native CC execution"
@@ -21,25 +21,6 @@ GB10_TYPES = {"q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0", "q4_0", "q4_1", "q
               "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs", "iq4_nl", "mxfp4", "nvfp4", "f16", "bf16", "f32"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 LOW_BIT = 3.5  # bits per weight below which the recipe must name an imatrix
-
-
-def source_pack(pack_manifest):
-    """The verifier's own read of the source: a GGUF path, or a JSON manifest whose first file is the first shard."""
-    path, problems = Path(pack_manifest), []
-    if path.suffix.lower() != ".json":
-        return load_pack(path), problems
-    rows = json.loads(path.read_text(encoding="utf-8")).get("files") or []
-    if not rows:
-        raise ValueError(f"{path.name}: manifest lists no files")
-    first = Path(rows[0].get("path") or rows[0].get("name"))
-    pack = load_pack(first if first.is_absolute() else path.parent / first)
-    listed = {Path(r.get("path") or r.get("name")).name: r.get("bytes", r.get("size")) for r in rows}
-    for f in pack["files"]:
-        if f["name"] not in listed:
-            problems.append(f"{f['name']} is not in the manifest")
-        elif listed[f["name"]] is not None and int(listed[f["name"]]) != f["bytes"]:
-            problems.append(f"{f['name']}: manifest {listed[f['name']]} bytes, file {f['bytes']}")
-    return pack, problems
 
 
 def bpw(type_):
@@ -86,17 +67,24 @@ def verify_recipe(recipe, target, pack_manifest, disk_grant_bytes=None, gb10_typ
 
     files = recipe["source"].get("files") or []
     bad = [f.get("name", "?") for f in files if not HEX64.match(str(f.get("sha256", "")))]
-    add("source_digests", bool(files) and not bad and bool(recipe["source"].get("digest")),
+    add("source_digests", bool(files) and not bad and recipe["source"].get("digest") == pack_digest(files),
         f"{len(files)} source file(s)" + (f"; no sha256 for {bad[:10]}" if bad else ", each with sha256"))
 
     live = {}
     try:
-        pack, problems = source_pack(pack_manifest)
+        pack, problems = load_source(pack_manifest, want_hash=True)
         live = {n: (r["type"], r["shape"]) for n, r in pack["tensors"].items()}
         planned = {t["name"]: (t["source_type"], t["shape"]) for t in tensors}
-        sizes = {f["name"]: f["bytes"] for f in pack["files"]}
         diff = sorted(set(live) ^ set(planned)) + [n for n in live if n in planned and live[n] != planned[n]]
-        diff += [f"{f['name']} size" for f in files if sizes.get(f.get("name")) != f.get("bytes")]
+        actual = pack["files"]
+        if len(actual) != len(files) or len(planned) != len(tensors):
+            diff.append("shard or tensor count differs")
+        for observed, proposed in zip(actual, files):
+            for key in ("name", "bytes", "header_sha256", "sha256"):
+                if key not in observed or observed[key] != proposed.get(key):
+                    diff.append(f"{observed['name']} differs at {key}")
+            if Path(proposed["path"]).resolve() != Path(observed["path"]).resolve():
+                diff.append(f"{observed['name']} path differs")
         add("source_matches_recipe", not diff and not problems,
             "; ".join(problems + diff[:20]) or f"{len(live)} tensors and file sizes match the source headers")
     except (OSError, ValueError) as exc:
@@ -121,7 +109,7 @@ def verify_recipe(recipe, target, pack_manifest, disk_grant_bytes=None, gb10_typ
                        and t["target_type"] != source_type(t)})
     kept_off = sorted({t["target_type"] for t in tensors if t["target_type"] not in admitted
                        and t["target_type"] == source_type(t) and len(t["shape"]) >= 2})
-    add("gb10_kernel_types", not off_list, (f"no GB10 kernel for {off_list}" if off_list else
+    add("gb10_kernel_types", not off_list, (f"{off_list} outside the admitted GB10 types" if off_list else
         "every converted type has a stock CUDA kernel") + (f"; kept source types outside the list: {kept_off}"
                                                            if kept_off else ""))
     split = []
@@ -134,6 +122,9 @@ def verify_recipe(recipe, target, pack_manifest, disk_grant_bytes=None, gb10_typ
     add("block_divisibility", not split, "; ".join(split[:10]) or "every converted tensor has whole-block rows")
 
     try:
+        if (not recipe["argv"] or Path(recipe["engine"]["tool"]).name != "llama-quantize"
+                or recipe["argv"][0] != recipe["engine"]["tool"]):
+            raise ValueError("argv program must be the declared llama-quantize tool")
         call = parse_argv(recipe["argv"])
     except ValueError as exc:
         add("argv_parses", False, str(exc))
@@ -155,15 +146,32 @@ def verify_recipe(recipe, target, pack_manifest, disk_grant_bytes=None, gb10_typ
             "; ".join(mismatch[:10] + [f"unpinned (stock mixture would choose): {unpinned[:10]}"] * bool(unpinned))
             or "the argv makes stock write exactly the recipe's target type for every tensor")
         first = files[0].get("path") if files else None
-        add("argv_input_is_source", bool(first) and Path(call["input"]).name == Path(first).name,
+        add("argv_input_is_source", bool(first) and Path(call["input"]).resolve() == Path(first).resolve(),
             f"argv input {Path(call['input']).name}, recipe source {Path(first).name if first else None}")
-        if call["output"] and call["output"] in {f.get("path") for f in files}:
-            add("argv_output_not_source", False, "output path overwrites a source file")
+        if live:
+            try:
+                split = "--keep-split" in call["flags"]
+                prefix, members = output_members(call["output"], split, actual)
+                if recipe.get("probe"):
+                    probe = recipe["probe"]
+                    probe_call = parse_argv(probe["argv"])
+                    if (probe["argv"][0] != recipe["engine"]["tool"] or probe_call["output"] != probe["output"]
+                            or Path(probe_call["input"]).resolve() != Path(actual[0]["path"]).resolve()):
+                        raise ValueError("Probe command differs from the declared program, source or output")
+                    output_members(probe_call["output"], "--keep-split" in probe_call["flags"], actual)
+                expected = dict(path=call["output"], prefix=prefix, keep_split=split, files=members)
+                add("argv_output_not_source", recipe["output"] == expected,
+                    f"Command writes these output members: {members}")
+            except (OSError, ValueError) as exc:
+                add("argv_output_not_source", False, str(exc))
 
     low = bpw(lowest) < LOW_BIT
     imatrix = recipe.get("imatrix") or {}
     named = bool(imatrix.get("path")) and bool(HEX64.match(str(imatrix.get("sha256", ""))))
-    in_argv = bool(call) and call["imatrix"] is not None and Path(call["imatrix"]).name == Path(imatrix.get("path", "")).name
+    in_argv = bool(call) and call["imatrix"] is not None and Path(call["imatrix"]).resolve() == Path(imatrix.get("path", "")).resolve()
+    if named and in_argv:
+        add("imatrix_digest", sha256_file(call["imatrix"]) == imatrix["sha256"],
+            f"SHA-256 of the importance matrix used by the command: {call['imatrix']}")
     if low:
         add("imatrix_named", named and in_argv, f"{target} is down to {bpw(lowest):.3f} bpw; imatrix "
             + (f"{Path(imatrix['path']).name} sha256 {imatrix['sha256'][:12]}" if named else "not named with sha256")

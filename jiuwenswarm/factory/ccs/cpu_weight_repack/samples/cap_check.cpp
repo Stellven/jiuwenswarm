@@ -1,4 +1,4 @@
-// Illustration to adapt: admit a tensor into the repack cap before converting it.
+// Illustration to adapt: admit a tensor into the repack cap before selecting or allocating its backing buffer.
 #include <cstddef>
 
 struct repack_ledger {
@@ -9,7 +9,7 @@ struct repack_ledger {
 
     // A repacked tensor is a heap copy: charge its full size, or keep the plain layout.
     bool admit(std::size_t tensor_bytes) {
-        if (used_bytes + tensor_bytes > cap_bytes) {
+        if (used_bytes > cap_bytes || tensor_bytes > cap_bytes - used_bytes) {
             ++fallbacks;
             return false;
         }

@@ -171,7 +171,7 @@ def test_fixed_contract_rejects_run_config_changes(spark_lab,config):
 def test_operator_contract_mutation_rejected(spark_lab):
     manager,admission,c,path=spark_lab
     mutated=json.loads(path.read_text());mutated['workload']['argv']+=['--cpu-threads','4'];atomic_json(path,mutated)
-    with pytest.raises(ValueError,match='identity'):
+    with pytest.raises(ValueError, match='pinned task contract changed'):
         manager.submit_run('spark',admission['admission_id'],c['contract_id'],{},'changed')
 
 

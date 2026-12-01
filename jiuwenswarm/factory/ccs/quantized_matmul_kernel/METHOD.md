@@ -5,13 +5,13 @@ commands and outputs with the task.
 
 | Order | Stage | Check |
 | --- | --- | --- |
-| 1 | fixture | Run the capsule's unittest suite. Exercise a good diff, a commented and a missing INFO marker, a stats line missing a field, a protected-path edit (the block dot-product header), an inapplicable diff, a gate that enables by default, a gate without the literal `1` and a plain (uncached) gate read, which fails here. Generate the sweep with `helpers/switch_sweep.py cases` for the format and threshold, run the candidate's decision functions over the sweep on the host and assert that the dense and expert decisions and the fusion checks agree and never exceed the ceiling. Compare reference and candidate outputs with `switch_sweep.py compare`. |
-| 2 | native CC execution | Call `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the gate is a `static` read before any counter, that all three decision sites share one lookup, that no override exceeds the ceiling and that `ggml-cuda.cu` changes are single calls. |
+| 1 | fixture | Run the capsule's unittest suite. Exercise a good diff, a commented and a missing INFO marker, a stats line missing a field, a protected-path edit (the block dot-product header), an inapplicable diff, a gate that enables by default, a gate without the literal `1` and a plain (uncached) gate read, which fails here. Generate the sweep with `helpers/switch_sweep.py cases` for the format and threshold, run the candidate's decision functions over the sweep on the host and assert that each dense or expert decision agrees with the corresponding fusion and sync checks and never exceed the ceiling. Compare reference and candidate outputs with `switch_sweep.py compare`. |
+| 2 | native CC execution | The CC checker runs `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the gate is a `static` read before any counter, that all three decision sites share one lookup, that no override exceeds the ceiling and that `ggml-cuda.cu` changes are single calls. |
 | 3 | compile | Review the verifier's best-effort `g++ -fsyntax-only` result for new sources and headers. Then compile every changed translation unit under the configured engine build and link a runnable binary. `.cu` and `.cuh` files that contain device code cannot be syntax-checked by the verifier's host `g++`; only the host-only `qmm-switch.cuh` is. Compile the whole backend with `nvcc` for `sm_121`. |
-| 4 | runtime acceptance | Within each frozen configuration compare plain stock, patched gate unset and patched gate set on an IQ2_XXS MoE checkpoint with `-lv 4 -ngl 99`: byte-identical greedy stdout for gate unset against stock, and stdout within the stated tolerance (or byte-identical where the order of accumulation is unchanged) for gate set. Run `test-backend-ops` `MUL_MAT_ID` and `MUL_MAT` for IQ2_XXS over the sweep with the gate set. Require one active line, one stats line, positive `switch_changed` and `calls`, and `vector_path` plus `tile_path` plus `fallback_path` accounting for the calls. Run a workload whose batch widths never cross the override and require `switch_changed` of zero. |
+| 4 | runtime acceptance | Within each frozen configuration compare plain stock, patched gate unset and patched gate set on an IQ2_XXS MoE checkpoint with `-lv 4 -ngl 99`: byte-identical greedy stdout for gate unset against stock, and exact greedy text for the gate-set parity arm; apply numeric tolerances to tensor outputs. Run `test-backend-ops` `MUL_MAT_ID` and `MUL_MAT` for IQ2_XXS over the sweep with the gate set. Require one active line, one stats line, positive `switch_changed` and `calls`, and `vector_path` plus `tile_path` plus `fallback_path` accounting for the calls. Run a workload whose batch widths never cross the override and require `switch_changed` of zero. |
 | 5 | hardware measurement | If authorized, measure decode and prefill throughput for stock against the engaged table under the same frozen workload and placement with the factory's paired method, across at least two batch widths. A threshold that helps decode and hurts prefill is a negative result for the prefill arm. Report null or negative outcomes as measured. |
 
-Use the [CC v2 Host command](VALIDATION.md) for a receipt. The equivalent native stdin packet is
+The checker retains the host receipt or captures the native JSON reply from stdout. The host packet reserves output_dir for artifact ports. This tool declares JSON outputs; redirect stdout to verify.json for a standalone receipt. The equivalent native stdin packet is
 `{"capability":"verify","inputs":{"checkout":"/owned/llama.cpp","diff_path":"/owned/candidate.diff"}}`.
 Relative patch paths resolve from the native process working directory. Omitting
 `diff_path` checks staged, unstaged and nonignored untracked edits against HEAD.
@@ -59,20 +59,31 @@ Match model, prompt, seed, request length, placement, load mode and every flag a
 `LLAMA_QMM_SWITCH`. Require the engagement counters in the stats line to be positive on a workload that should engage the
 component before reading any timing.
 
-## Resource admission
+## Resource admission and recovery
 
-This component allocates no device or host memory beyond a small host table, so it holds no ledger entry and `check_stats.py` has no admitted-bytes bound. Its admission is the kernel ceiling: an override above `MMVQ_MAX_BATCH_SIZE` is clamped and reported inactive, and where no quantized kernel applies the stock dequantize fallback runs and is counted.
+Bound the host table at setup and preserve the compiled kernel ceiling. Include any change in backend scratch demand in the workload measurements.
+
+Put optional, fallible work behind a no-throw boundary at its engine entry, including construction, helper calls, container growth and cleanup. Check null and status returns. Roll back partial state and charges, report the reason once and resume the stock path. Keep stock input errors observable. Inject failures at the component operation and verify continued stock output and usable state.
+
+## Implementation and evidence
+
+1. Generate distinct expert IDs within each token; use one selected ID for single-expert cases. Keep repeated IDs across tokens, uneven groups and unused experts. Execute the generated shapes with real backend operators when authorized. Compare uniquely tagged expert matrices and independently dequantized FP64 references, including fused launches, fallback, graph sync and the compiled ceiling.
+
+2. Treat the sweep helper as a case generator and numerical comparator. Use paired device timing to choose each threshold. Preserve stock eligibility and few-row priority; normalize external 121 to the pinned internal 1210. Reject an invalid table atomically with a reason. An illustrative threshold, a Q8_0 completion smoke or a CPU syntax receipt cannot establish IQ2_XXS MoE server acceptance or tuning.
+
+3. Count one final host submission per eligible operation. Keep speculative dispatch predicates pure. Require vector_path + tile_path + fallback_path == calls and switch_changed <= calls. Use an engaged control and a separate unchanged control with positive calls and zero changed decisions. Compare greedy text exactly and numeric tensors using the declared NMSE.
+
+4. Give counters and reporting the same lifetime. For the process aggregate, emit one final stats row after all participating backends retire. An unused probe teardown cannot report early or consume activation. Exercise two backends plus a probe and distinguish host submissions from graph replays.
 
 ## Gates
 
-Plain-English pass and fail conditions for a node check and a release gate. Each is checkable from the diff, the
-logs or the counters.
+Keep evidence for these component obligations with the candidate. The CC checker signs off the part at the stage the node requests.
 
 **Pass** when all of these hold:
 
 - `vector_path + tile_path + fallback_path` accounts for `calls` and `switch_changed` is positive when batch widths cross the override and zero when they do not.
 - At every sweep boundary (block edge, switch point, tile edge, empty and single-expert groups) the kernels match the dequantize reference within the NMSE limit.
-- The two decision functions and the fusion checks give identical answers over the sweep.
+- Each decision function agrees with fusion and sync checks for its operation over the sweep. Require evidence for both operation classes before sharing a threshold.
 - With `LLAMA_QMM_SWITCH` unset, the `quantized_matmul_kernel: ` prefix appears nowhere in a `-lv 4` server log, stdout is byte-identical to stock, and the diff shows only one cached `getenv` check on that path.
 - With `LLAMA_QMM_SWITCH=1`, the log carries one `quantized_matmul_kernel: active` or `quantized_matmul_kernel: inactive (<reason>)` line and one `quantized_matmul_kernel: stats` line whose fields satisfy the rules in `helpers/check_stats.py`.
 - `verify` returns `done: true` with no failed check, and every `inconclusive` or `skipped` result has a written explanation.

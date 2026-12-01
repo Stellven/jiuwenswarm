@@ -2,7 +2,12 @@
 
 `jiuwenswarm factory` and `jiuwenswarm-factory` share the same CLI. Help, init,
 status, show and cancel do not start a model. Run/resume use the real
-JiuWenSwarm facade with the Codex subscription agent profile.
+JiuWenSwarm facade with the Codex subscription agent profile. The scheduler
+writes the final contract binding each node's CCs and the host
+freezes the dispatch binding before the actor starts. [Capsule checks and the
+node verifier](NODE-CHECKS.md) decide closure. Capsule check findings feed
+bounded actor fix turns. A failed node verdict or exhausted fix budget returns
+the node to the scheduler.
 
 ## Operator task
 
@@ -77,6 +82,29 @@ threads are rejected rather than replayed. Budgets persist across restarts and
 cannot be reset by resume. Exhaustion produces partial with pending attempts and
 questions; it does not cancel running jobs or imply a pass. Grant defaults are
 empty, and effective grants are always task allowed_effects intersect CLI flags.
+
+## Read the run record
+
+Use the same `FACTORY_HOME` as the run.
+
+```bash
+jiuwenswarm-factory status TASK_ID --json
+jiuwenswarm-factory plan TASK_ID --json
+jiuwenswarm-factory show TASK_ID OBSERVATION_ID
+jiuwenswarm-factory run-record TASK_ID --out run-record.json
+```
+
+`status` shows progress, `plan` shows the graph, and `show` reads an individual
+record by ID or dumps the task when the ID is omitted. The export requires stored contract provenance and wraps a
+`factory.run-record/2` document in `{record, sha256}`. Under `record.nodes`, read
+`finals`, `revisions`, `cc_signoffs` and `node_verdicts`. Match the verdict's
+`signoffs` IDs to the capsule checks and compare their candidate digests and
+dispatch binding. For the full binding, read the observation
+`TASK_ID:binding:NODE_ID:DIGEST_PREFIX` using the first 16 characters of the
+binding digest. `record.actions` includes capsule fix turns and request
+resolution. Use `show` for the underlying observations including
+[reused measurements](DELIVERY.md#the-release) and
+[selection receipts](selection-interface.md).
 
 Transcripts append scrubbed events (including tool calls/results) to
 `FACTORY_HOME/sessions/<task_id>.jsonl`. Host progress is in the adjacent

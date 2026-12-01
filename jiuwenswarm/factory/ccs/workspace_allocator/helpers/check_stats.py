@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import re
 
+from check_markers import read_signals
+
 FIELDS = ('reserved_bytes', 'peak_bytes', 'n_ubatch_requested', 'n_ubatch_admitted', 'reserves', 'alloc_failures')
 # Each rule is (left, operator, right). A right side naming a field compares fields; a number is a literal.
 RULES = (('n_ubatch_admitted', '<=', 'n_ubatch_requested'), ('reserved_bytes', '<=', 'peak_bytes'))
@@ -33,7 +35,10 @@ def problems(row, expect, admitted):
     if expect == "engaged":
         issues += [f"{field} is zero, so the component did not engage" for field in ENGAGE if row[field] <= 0]
     if expect == "idle":
-        issues += [f"{field} is positive in an idle run" for field in ENGAGE if row[field] > 0]
+        if row["n_ubatch_admitted"] != row["n_ubatch_requested"]:
+            issues.append("inactive fallback must restore the stock request")
+        if admitted is not None:
+            issues.append("an inactive stock fallback has no admitted budget")
     if admitted is not None and BUDGET_FIELD:
         if row[BUDGET_FIELD] > admitted:
             issues.append(f"{BUDGET_FIELD} {row[BUDGET_FIELD]} exceeds admitted {admitted}")
@@ -49,13 +54,18 @@ def main():
                         help="Budget the component was admitted; bounds the budget field")
     args = parser.parse_args()
     try:
-        rows = read_stats(args.log.read_text(errors="replace"), args.name)
+        log = args.log.read_text(errors="replace")
+        rows = read_stats(log, args.name)
     except OSError as exc:
         parser.error(str(exc))
     if len(rows) != 1:
         print(json.dumps({"problems": [f"expected one stats line, found {len(rows)}"]}))
         return 1
     issues = problems(rows[0], args.expect, args.admitted_bytes)
+    if args.expect == "idle":
+        markers = read_signals(log, args.name)
+        if len(markers["inactive"]) != 1 or markers["active"]:
+            issues.append("expected one inactive decision and no active decision")
     print(json.dumps({"stats": rows[0], "problems": issues}, indent=2))
     return int(bool(issues))
 

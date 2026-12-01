@@ -1,0 +1,971 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory.run-record/2",
+  "title": "Factory run record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "task",
+    "graph",
+    "nodes",
+    "integration",
+    "actions",
+    "decisions",
+    "pause_history"
+  ],
+  "properties": {
+    "schema": {
+      "const": "factory.run-record/2"
+    },
+    "task": {
+      "type": "object",
+      "required": [
+        "id",
+        "objective",
+        "contract",
+        "target",
+        "budget"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/text"
+        },
+        "objective": {
+          "$ref": "#/$defs/text"
+        },
+        "contract": {
+          "$ref": "#/$defs/reference"
+        },
+        "planner_handoff": {
+          "type": "object",
+          "required": ["receipt", "run_id", "source_plan_id", "source_intent_id", "contract_sha256", "plan_record_sha256", "outputs"],
+          "properties": {
+            "receipt": {"$ref": "#/$defs/text"},
+            "run_id": {"$ref": "#/$defs/text"},
+            "source_plan_id": {"$ref": "#/$defs/text"},
+            "source_intent_id": {"type": ["string", "null"]},
+            "contract_sha256": {"$ref": "#/$defs/sha"},
+            "plan_record_sha256": {"$ref": "#/$defs/sha"},
+            "outputs": {
+              "type": "object",
+              "required": ["graph.json", "contract.json", "plan.json", "task.json"],
+              "additionalProperties": {"$ref": "#/$defs/sha"}
+            }
+          }
+        },
+        "target": {
+          "type": [
+            "string",
+            "object"
+          ]
+        },
+        "budget": {
+          "type": "object"
+        }
+      }
+    },
+    "graph": {
+      "type": "object",
+      "required": [
+        "schema",
+        "task_id",
+        "rev",
+        "nodes",
+        "history"
+      ],
+      "properties": {
+        "schema": {
+          "const": "factory.taskgraph/1"
+        },
+        "task_id": {
+          "$ref": "#/$defs/text"
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "node_id",
+              "state"
+            ]
+          }
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "rev",
+              "parent_rev",
+              "patch"
+            ]
+          }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "integration": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "obs_id",
+            "base",
+            "stamp",
+            "applied",
+            "failed"
+          ],
+          "properties": {
+            "obs_id": {
+              "$ref": "#/$defs/text"
+            },
+            "base": {
+              "$ref": "#/$defs/text"
+            },
+            "stamp": {
+              "$ref": "#/$defs/text"
+            },
+            "applied": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/diff"
+              }
+            },
+            "failed": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/diff"
+                }
+              ]
+            },
+            "diff_sha256": {
+              "$ref": "#/$defs/sha"
+            },
+            "artifact_id": {
+              "$ref": "#/$defs/text"
+            },
+            "commit": {
+              "$ref": "#/$defs/text"
+            },
+            "ref": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "if": {
+            "properties": {
+              "failed": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "commit",
+              "ref",
+              "diff_sha256",
+              "artifact_id"
+            ]
+          }
+        }
+      ]
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "decision_id",
+          "task_id",
+          "rev",
+          "parent_rev",
+          "action",
+          "evidence_ids"
+        ],
+        "properties": {
+          "decision_id": {
+            "$ref": "#/$defs/text"
+          },
+          "task_id": {
+            "$ref": "#/$defs/text"
+          },
+          "rev": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "parent_rev": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "type": "object"
+          },
+          "evidence_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/text"
+            }
+          }
+        }
+      }
+    },
+    "pause_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "obs_id",
+          "action",
+          "reason",
+          "by",
+          "at"
+        ],
+        "properties": {
+          "obs_id": {
+            "$ref": "#/$defs/text"
+          },
+          "action": {
+            "enum": [
+              "pause",
+              "resume"
+            ]
+          },
+          "reason": {
+            "$ref": "#/$defs/text"
+          },
+          "by": {
+            "$ref": "#/$defs/text"
+          },
+          "at": {
+            "type": "number"
+          },
+          "pause": {
+            "$ref": "#/$defs/text"
+          }
+        },
+        "if": {
+          "properties": {
+            "action": {
+              "const": "resume"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "pause"
+          ]
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "obs_id",
+          "values"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/text"
+          },
+          "obs_id": {
+            "$ref": "#/$defs/text"
+          },
+          "values": {
+            "type": "object",
+            "minProperties": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reference": {
+      "type": "object",
+      "required": [
+        "id",
+        "sha256"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/text"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha"
+        }
+      }
+    },
+    "diff": {
+      "type": "object",
+      "required": [
+        "node_id",
+        "check",
+        "output",
+        "diff_sha256"
+      ],
+      "properties": {
+        "diff_sha256": {
+          "$ref": "#/$defs/sha"
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "node_id",
+        "state",
+        "preliminary_digest",
+        "finals",
+        "revisions",
+        "turns",
+        "turn_outcomes",
+        "scheduler_gave_up",
+        "cc_signoffs",
+        "node_verdicts"
+      ],
+      "properties": {
+        "node_id": {
+          "$ref": "#/$defs/text"
+        },
+        "state": {
+          "enum": [
+            "proposed",
+            "ready",
+            "running",
+            "blocked",
+            "done",
+            "failed",
+            "cancelled",
+            "superseded"
+          ]
+        },
+        "retired_declaration": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "preliminary_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "node_id",
+              "preliminary_digest",
+              "digest",
+              "by",
+              "rationale",
+              "diff",
+              "final"
+            ],
+            "properties": {
+              "preliminary_digest": {
+                "$ref": "#/$defs/sha"
+              },
+              "planner_handoff_receipt": {
+                "$ref": "#/$defs/text"
+              },
+              "digest": {
+                "$ref": "#/$defs/sha"
+              },
+              "by": {
+                "$ref": "#/$defs/text"
+              },
+              "rationale": {
+                "$ref": "#/$defs/text"
+              },
+              "diff": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              "final": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "revisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "obs_id",
+              "revision",
+              "digest",
+              "previous_digest",
+              "failed_check",
+              "reason",
+              "by",
+              "edits_from_previous"
+            ],
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "digest": {
+                "$ref": "#/$defs/sha"
+              },
+              "previous_digest": {
+                "$ref": "#/$defs/sha"
+              },
+              "reason": {
+                "$ref": "#/$defs/text"
+              },
+              "by": {
+                "$ref": "#/$defs/text"
+              },
+              "failed_check": {
+                "$ref": "#/$defs/text"
+              },
+              "edits_from_previous": {
+                "type": "object",
+                "required": [
+                  "format",
+                  "ops"
+                ]
+              }
+            }
+          }
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "obs_id",
+              "turn_id",
+              "node_id",
+              "attempt",
+              "graph_rev",
+              "issued",
+              "deadline",
+              "preliminary_digest"
+            ],
+            "properties": {
+              "turn_id": {
+                "$ref": "#/$defs/text"
+              },
+              "preliminary_digest": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/sha"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "turn_outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "obs_id",
+              "turn_id",
+              "node_id",
+              "attempt",
+              "outcome",
+              "at"
+            ],
+            "properties": {
+              "outcome": {
+                "$ref": "#/$defs/text"
+              }
+            }
+          }
+        },
+        "scheduler_gave_up": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "obs_id",
+              "node_id",
+              "mode",
+              "reason",
+              "generation",
+              "check_id",
+              "last_turn_record",
+              "last_turn_outcome"
+            ],
+            "properties": {
+              "obs_id": {
+                "$ref": "#/$defs/text"
+              },
+              "node_id": {
+                "$ref": "#/$defs/text"
+              },
+              "mode": {
+                "enum": [
+                  "finalize",
+                  "revise"
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "tries",
+                  "cap",
+                  "budget"
+                ]
+              },
+              "generation": {
+                "type": "object",
+                "required": [
+                  "final",
+                  "reopen",
+                  "revision",
+                  "contract"
+                ],
+                "properties": {
+                  "final": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/sha"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "reopen": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "revision": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "contract": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/sha"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              "check_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "last_turn_record": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "last_turn_outcome": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "cc_signoffs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/signoff"
+          }
+        },
+        "node_verdicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/verdict"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "cancelled",
+              "superseded"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "retired_declaration"
+        ]
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": [
+        "obs_id",
+        "output",
+        "state",
+        "passed",
+        "outcome",
+        "verifier",
+        "evidence",
+        "artifacts",
+        "unresolved"
+      ],
+      "properties": {
+        "obs_id": {
+          "$ref": "#/$defs/text"
+        },
+        "output": {
+          "$ref": "#/$defs/text"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "finished"
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "pass",
+            "fail",
+            "error",
+            "superseded",
+            null
+          ]
+        },
+        "verifier": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "cc",
+                "capability",
+                "release",
+                "stage_reached",
+                "checks",
+                "summary"
+              ],
+              "properties": {
+                "cc": {
+                  "$ref": "#/$defs/text"
+                },
+                "capability": {
+                  "$ref": "#/$defs/text"
+                },
+                "release": {
+                  "$ref": "#/$defs/sha"
+                },
+                "stage_reached": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": "object",
+                  "description": "Count of check rows by their recorded status.",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "checks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "name",
+                      "status"
+                    ],
+                    "properties": {
+                      "name": {
+                        "$ref": "#/$defs/text"
+                      },
+                      "status": {
+                        "$ref": "#/$defs/text"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "evidence": {
+          "description": "SHA-256 of the artifact bytes or canonical evidence record. Mutable evidence uses its last stored version before the check.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          }
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          }
+        },
+        "unresolved": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "id",
+              "reason"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "artifact",
+                  "evidence"
+                ]
+              },
+              "id": {
+                "$ref": "#/$defs/text"
+              },
+              "reason": {
+                "$ref": "#/$defs/text"
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "passed": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unresolved": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ],
+      "if": {
+        "properties": {
+          "state": {
+            "const": "finished"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "type": "string"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "outcome": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "signoff": {
+      "type": "object",
+      "required": [
+        "obs_id",
+        "binding",
+        "session",
+        "verdict",
+        "passed",
+        "candidates",
+        "measurements",
+        "cc",
+        "release",
+        "checker_kit_digest",
+        "tool_rows_digest",
+        "findings"
+      ],
+      "properties": {
+        "obs_id": {
+          "$ref": "#/$defs/text"
+        },
+        "binding": {
+          "$ref": "#/$defs/sha"
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "error"
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "candidates": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/sha"
+          }
+        },
+        "measurements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check"
+          }
+        },
+        "cc": {
+          "$ref": "#/$defs/text"
+        },
+        "release": {
+          "$ref": "#/$defs/sha"
+        },
+        "checker_kit_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_rows_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "findings": {
+          "type": "array"
+        }
+      }
+    },
+    "verdict": {
+      "type": "object",
+      "required": [
+        "obs_id",
+        "binding",
+        "session",
+        "verdict",
+        "passed",
+        "candidates",
+        "measurements",
+        "issues",
+        "signoffs"
+      ],
+      "properties": {
+        "obs_id": {
+          "$ref": "#/$defs/text"
+        },
+        "binding": {
+          "$ref": "#/$defs/sha"
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "error",
+            "superseded"
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "candidates": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/sha"
+          }
+        },
+        "measurements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check"
+          }
+        },
+        "issues": {
+          "type": "array"
+        },
+        "signoffs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/text"
+          }
+        }
+      }
+    }
+  }
+}

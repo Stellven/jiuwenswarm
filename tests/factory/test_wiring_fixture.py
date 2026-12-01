@@ -116,6 +116,7 @@ def test_job_gates_once_and_forces_the_scope(prepared, monkeypatch):
         assert run.task['resources']['need_available_gib'] == 100
         assert run.task['resources']['floor_gib'] == 6
         assert command[-3:] == ['jiuwenswarm.factory.wiring_fixture', TASK, attempt['attempt_id']]
+        assert env['FACTORY_HOME'] == str(store.home)
         assert env['FACTORY_TASK_ID'] == TASK
         assert env['CUDA_VISIBLE_DEVICES'] == ''
         assert env['FACTORY_WIRING_FIXTURE_SCOPE'] == 'factory-wire-fixture-abcdef12-'

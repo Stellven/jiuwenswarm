@@ -1,6 +1,22 @@
 # Validation and gate rules
 
-The verifier half is `verify` (the converter diff) and `verify_pack` (the written pack). Each returns
+## CC checker sign-off
+
+**Job:** Convert indexed routed experts into the correct NVFP4 GGUF tensors with their gate, up and down scales preserved.
+
+**Rules:**
+
+1. For a converter change require its verify receipt through the applicable stage, including the tiny-checkpoint round trip for runtime acceptance. The compared expert rows and scale columns must agree with their checkpoint roles.
+2. For a written pack use verify_pack on its shards and source index. Require the layer census, tensor types and sampled scale values to match the source; check excluded layers retain their source precision.
+
+**Planted faults:**
+
+- Exchange gate and up scale columns while preserving type and shape. Rule 1 and the scale_values pack row catch the substitution.
+- Silently omit one quantized layer. The expert_layers_complete row catches it.
+
+**Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
+
+The capsule checker is `verify` (the converter diff) and `verify_pack` (the written pack). Each returns
 `{"done": bool, "checks": [{name, status, stage, detail}], "stage_reached", "not_done_because"}`. `done` is false
 whenever a check fails, when the required stage (`verify`: `require_stage`, default `runtime acceptance`;
 `verify_pack`: `native CC execution`) was not reached, when a check that stage needs was `skipped`, and when an
@@ -45,7 +61,7 @@ first); otherwise its paths fail `allowed_paths`.
 | `stock_hook_chained` | `inconclusive` when the override does not call the stock hook (settled only by runtime acceptance). |
 | `tiny_conversion` | The tree's `convert_hf_to_gguf.py` fails on the tiny NVFP4 checkpoint (capped, niced), or (when runtime acceptance is required) no conversion python or tiny checkpoint was given. |
 | `expert_types` | A quantized layer's gate/up/down expert weight is not type 40 or has the wrong `[in, rows, E]` shape. |
-| `blocks_bit_exact` | Any byte differs from the verifier's own repack of the source nibbles and E4M3 scales (gate = rows `[0, I)`); the detail says when a tensor holds the other half. |
+| `blocks_bit_exact` | Any byte differs from the capsule check's independent repack of the source nibbles and E4M3 scales (gate = rows `[0, I)`). The detail says when a tensor holds the other half. |
 | `expert_scales` | `.scale` missing, not `[E]`, or not exactly `weight_scale_2[:, 0]` (gate), `[:, 1]` (up), `[E]` (down). |
 | `input_scales` | `.input_scale` missing or not equal to the source column. |
 | `excluded_layers_kept` | An excluded layer's experts became NVFP4 or got a `.scale`. |
@@ -69,7 +85,7 @@ first); otherwise its paths fail `allowed_paths`.
 
 ## Planted faults
 
-`tests/fixtures/*.diff` are diffs against stock `conversion/muse_spark.py` (complete diffs are verifier fixtures,
+`tests/fixtures/*.diff` are diffs against stock `conversion/muse_spark.py` (complete diffs are capsule checker fixtures,
 never actor material). `good.diff` is the spike's converter change.
 
 | Fixture | Static check that fails | Runtime checks that fail (with `python`) |
@@ -100,3 +116,8 @@ The static rules read the change; the runtime checks run it on a 4-layer, 16-exp
 the real conversion's peak memory, time or the full pack: those come from METHOD.md steps 5-6 (projection,
 capped run, log) and `verify_pack`. `verify_pack` reads headers and the `[E]` scale vectors only; it does not
 re-derive the 450 GB of blocks (the tiny runtime check is the bit-exactness evidence for the code that wrote them).
+
+**Additional capsule check.** `expert_count_metadata` requires the declared count to match
+the expert axis in every routed weight tensor, including excluded layers. Removing the GGUF
+expert count while keeping all tensors valid is a planted fault. The checker agent ties pack
+evidence to the capped conversion and checks stock-format treatment of excluded layers.

@@ -1,14 +1,47 @@
 {
-  "format": "factory-roles/1",
-  "materials": {
-    "methodology": "method",
-    "verification": "reference"
-  },
   "capabilities": {
-    "inspect": "tool",
-    "read": "tool",
-    "write": "tool",
-    "edit": "tool",
-    "localcommit": "tool"
+    "edit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "localcommit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "read": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_change": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "write": {
+      "for": "actor",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
+  "materials": {
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "methodology": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

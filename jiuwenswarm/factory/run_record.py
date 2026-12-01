@@ -1,0 +1,406 @@
+"""A task's release-time provenance, read at a single SQLite snapshot."""
+from collections import Counter
+import hashlib
+import json
+
+from . import node_check, parallel, run_pause, scheduler, scheduler_actions, taskgraph
+from .contract_v2 import schema_errors
+from .node_contract import from_contract
+from .redact import sanitize
+from .release import digest_of
+from .store import NotFound
+
+SCHEMA = 'factory.run-record/2'
+MEDIA_TYPE = 'application/vnd.factory.run-record+json'
+CONTRACT_KIND = 'release_contract'
+
+
+def retain_contract(store, task, contract, sha256, *, planner_handoff=None):
+    """Retain the release input for offline export, including before any scheduler turn."""
+    task_id = task['task_id']
+    data = contract.path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError('The release contract changed while it was being stored')
+    document = json.loads(data)
+    if sanitize(document) != document:
+        raise ValueError('Release contract contains credential material and cannot be retained')
+    store.put_artifact(task_id, 'release-contract:' + sha256, data, 'application/json', None)
+    if planner_handoff is not None:
+        return scheduler.host_record(
+            store, task_id, CONTRACT_KIND, dict(sha256=sha256, revision=task['revision'], planner_handoff=planner_handoff),
+            by='scheduler_handoff', module=__name__, limitations='Accepted planner bundle and operative intake contract.')
+    if 'contract_sha256' not in task['constraints']:
+        # A direct lab task can have a contract id without an intake pin. Record what
+        # the lab manager actually sealed, without changing the operator's task.
+        scheduler.host_record(store, task_id, CONTRACT_KIND, dict(sha256=sha256, revision=task['revision']),
+                              by='lab_manager', module=__name__, limitations='Contract read for this release.')
+
+
+def planner_handoff_receipt(store, task_id):
+    """Return the original host receipt even after an operator revises the task contract."""
+    for obs_id, values, _ in scheduler._host_records(store, task_id, CONTRACT_KIND):
+        if 'planner_handoff' in values:
+            return dict(values['planner_handoff'], receipt=obs_id, contract_sha256=values['sha256'])
+    return None
+
+
+def _contract(store, task):
+    task_id = task['task_id']
+    if 'contract_sha256' in task['constraints']:
+        sha = task['constraints']['contract_sha256']
+    else:
+        rows = store._db.execute('SELECT * FROM observations WHERE task_id=? AND kind=? ORDER BY rowid DESC',
+                                 (task_id, CONTRACT_KIND))
+        for row in rows:
+            receipt = store._decode('observations', row)
+            if receipt['host_run'] and receipt['values']['revision'] == task['revision']:
+                sha = receipt['values']['sha256']
+                break
+        else:
+            raise ValueError(f'Task {task_id} has no stored contract digest')
+    document = _stored_contract(store, task_id, sha)
+    if document is None:
+        if 'contract_sha256' not in task['constraints']:
+            raise ValueError(f'Task {task_id} is missing the retained release contract {sha}')
+        return dict(id=task['contract_id'], sha256=sha), None
+    contracts = from_contract(document)
+    return (dict(id=document['contract_id'], sha256=sha),
+            {n['node_id']: n for n in contracts['nodes']} if contracts is not None else {})
+
+
+def _stored_contract(store, task_id, sha):
+    row = store._db.execute('SELECT artifact_id FROM artifacts WHERE task_id=? AND sha256=? ORDER BY rowid LIMIT 1',
+                            (task_id, sha)).fetchone()
+    if row is not None:
+        return json.loads(store.artifact_bytes(task_id, row['artifact_id']))
+    return None
+
+
+def _retired_declaration(store, task_id, node, history):
+    """Resolve the contract in force immediately before retirement, from retained bytes only."""
+    key = node['node_id']
+    for event in history:
+        patch = event['patch']
+        retirements = [*patch.get('cancel', []), *patch.get('retire', []), *patch.get('supersede', [])]
+        retirements.extend(c for c in patch.get('revise', []) if c['action'] == 'cancel')
+        retirements.extend(c for c in patch.get('add', []) if c.get('state') in taskgraph.TERMINAL)
+        if any(c['node_id'] == key for c in retirements):
+            break
+    else:
+        raise ValueError(f'No retirement in graph history for node {key}')
+    receipt = store._db.execute(
+        'SELECT kind, "values" FROM observations WHERE task_id=? AND host_run != ? AND kind IN (?, ?) '
+        'AND rowid < (SELECT rowid FROM observations WHERE task_id=? AND obs_id=?) ORDER BY rowid DESC LIMIT 1',
+        (task_id, '{}', CONTRACT_KIND, 'operator_contract_revision', task_id, f'{task_id}:plan:{event["rev"]}')).fetchone()
+    if receipt:
+        kind, values = receipt['kind'], json.loads(receipt['values'])
+        if kind == CONTRACT_KIND:
+            sha = values['sha256']
+        else:
+            sha = values['previous_sha256'] if values['graph_rev_after'] == event['rev'] else values['contract_sha256']
+    else:
+        initial = store._db.execute("SELECT record FROM evidence WHERE task_id=? AND type='task' ORDER BY cursor LIMIT 1",
+                                    (task_id,)).fetchone()
+        sha = json.loads(initial['record'])['constraints'].get('contract_sha256')
+    if sha:
+        document = _stored_contract(store, task_id, sha)
+        if document is not None:
+            contracts = from_contract(document)
+            if contracts is not None:
+                return next((n for n in contracts['nodes'] if n['node_id'] == node['node_contract']), None)
+    return None
+
+
+def _check(store, task_id, obs):
+    v = obs['values']
+    refs = v.get('refs')
+    # A failed host check may have been submitted without refs.
+    refs = {} if refs is None else refs
+    found = v.get('found', {})
+    artifacts = dict.fromkeys([*obs['source_artifacts'], *refs.get('artifact_ids', []), *found.get('artifacts', [])])
+    ids = [*refs.get('evidence_ids', []), *found.get('evidence_ids', [])]
+    if 'build_attempt_id' in refs:
+        ids.append(refs['build_attempt_id'])
+    if 'request_id' in refs:
+        ids.append(refs['request_id'] + ':request')
+    for key in ('factory_check_id', 'delivery_check_id', 'runtime_check_id'):
+        if key in found:
+            ids.append(found[key])
+    evidence, unresolved = [], []
+
+    def resolve(ref, kind, read):
+        failed = v['passed'] is False and v['state'] == 'finished'
+        try:
+            record = read(task_id, ref)
+        except NotFound:
+            if not failed:
+                raise
+        else:
+            # A record published after a failed check cannot retroactively resolve its reference.
+            if not failed or store._db.execute(
+                "SELECT 1 FROM evidence WHERE task_id=? AND id=? AND (? != 'artifact' OR type='artifact') "
+                "AND cursor < (SELECT cursor FROM evidence WHERE task_id=? AND type='observation' AND id=?) LIMIT 1",
+                (task_id, ref, kind, task_id, obs['obs_id'])).fetchone():
+                return record
+        unresolved.append(dict(kind=kind, id=ref, reason=v['reason']))
+        return None
+
+    for ref in dict.fromkeys(ids):
+        row = resolve(ref, 'evidence', store.read)
+        if row is None:
+            continue
+        if 'artifact_id' in row:
+            sha = row['sha256']
+            artifacts[ref] = sha
+        else:
+            # Later attempt transitions and task updates must not change what this check cites.
+            if ref == task_id or 'attempt_id' in row:
+                kind = 'task' if ref == task_id else 'attempt'
+                snapshot = store._db.execute(
+                    'SELECT record FROM evidence WHERE task_id=? AND id=? AND type=? AND cursor < '
+                    '(SELECT cursor FROM evidence WHERE task_id=? AND id=? AND type=?) '
+                    'ORDER BY cursor DESC LIMIT 1', (task_id, ref, kind, task_id, obs['obs_id'], 'observation')).fetchone()
+                if snapshot is None:
+                    raise ValueError(f'No stored version of {ref} at check {obs["obs_id"]}')
+                row = json.loads(snapshot['record'])
+            sha = digest_of(row)
+            artifacts.update(dict.fromkeys(row.get('source_artifacts', [])))
+        evidence.append(dict(id=ref, sha256=sha))
+    verifier = v.get('verifier')
+    if v['passed'] and v.get('entry', {}).get('verifier') and verifier is None:
+        raise ValueError(f'Passing check {obs["obs_id"]} has no verifier result')
+    if verifier is not None:
+        if 'sealed_artifact' in verifier:
+            artifacts[verifier['sealed_artifact']] = None
+        verifier = {**{k: verifier[k] for k in ('cc', 'capability', 'release', 'stage_reached', 'checks')},
+                    **{k: verifier[k] for k in ('passed', 'reason', 'sealed_artifact') if k in verifier}}
+        verifier['summary'] = dict(Counter(row['status'] for row in verifier['checks']))
+    verified = []
+    for ref, sha in artifacts.items():
+        if sha is None:
+            artifact = resolve(ref, 'artifact', store.read_artifact)
+            if artifact is None:
+                continue
+            sha = artifact['sha256']
+        verified.append(dict(id=ref, sha256=sha))
+    return dict(obs_id=obs['obs_id'], created=obs['created'], output=v['output'], state=v['state'], passed=v['passed'],
+                outcome=v['outcome'] if v['state'] == 'finished' else None,
+                verifier=verifier, evidence=evidence, artifacts=verified, unresolved=unresolved,
+                **{k: v[k] for k in ('reason', 'generation', 'binding', 'request_seq', 'diff_sha256', 'refs') if k in v})
+
+
+def _decision(store, task_id, obs, bindings):
+    values = obs['values']
+    record = _check(store, task_id, obs)
+    record.pop('verifier')
+    output = values['output']
+    binding = bindings.get(values['binding'])
+    if binding is None or binding['node_id'] != values['node_id']:
+        raise ValueError(f'Decision {obs["obs_id"]} has no matching dispatch binding')
+    record.update(verdict=values['outcome'], session=values.get('session_id'),
+                  candidates=values['candidates'], reply=values.get('agent_reply'))
+    measurements = []
+    for entry in values.get('measurements', []):
+        measurement_id = entry['obs_id']
+        measurement = store._get('observations', task_id, measurement_id)
+        measured = measurement['values']
+        # Older receipts may omit the binding. A format-5 measurement always carries it.
+        measured_binding = (measured.get('binding') if measured.get('format') == node_check.FORMAT
+                            else measured.get('binding', values['binding']))
+        if (measurement['kind'] != node_check.KIND or 'subjects' in measured
+                or measured['node_id'] != values['node_id'] or measured['output'] not in values['candidates']
+                or measured_binding != values['binding']):
+            raise ValueError(f'Decision {obs["obs_id"]} cites an unrelated measurement {measurement_id}')
+        check = _check(store, task_id, measurement)
+        if verifier := check['verifier']:
+            pin = binding['releases'].get(verifier['cc'])
+            if pin is None or verifier['release'] != pin['release']:
+                raise ValueError(f'Measurement {measurement_id} differs from its pinned verifier release')
+        measurements.append(check)
+    record['measurements'] = measurements
+    if output == 'node':
+        record.update(issues=values.get('issues', []), signoffs=values['signoffs'])
+    else:
+        cc = output.removeprefix('cc:')
+        pin = binding['releases'].get(cc)
+        if pin is None or values.get('release', pin['release']) != pin['release']:
+            raise ValueError(f'Capsule check {obs["obs_id"]} differs from its pinned release')
+        if values['outcome'] == 'pass' and (not values.get('kit_version') or not values.get('session_id')):
+            raise ValueError(f'Passing capsule check {obs["obs_id"]} has no checker kit or session')
+        kit = values.get('kit_version')
+        tools = values.get('tool_rows')
+        record.update(cc=cc, release=pin['release'], checker_kit_digest=digest_of(kit) if kit is not None else None,
+                      tool_rows_digest=digest_of(tools) if tools is not None else None,
+                      findings=values.get('findings', []), rules=(values.get('agent_reply') or {}).get('rules', []))
+    return record
+
+
+def _check_links(store, task_id, nodes, actions):
+    requests = {a['obs_id']: a['kind'] for a in actions}
+    parents = {'cc_request_dispatch': scheduler_actions.CC_REQUEST_KIND,
+               scheduler_actions.CC_RESOLVED_KIND: scheduler_actions.CC_REQUEST_KIND,
+               scheduler_actions.REPLAN_DONE_KIND: scheduler_actions.REPLAN_KIND}
+    for action in actions:
+        values = action['values']
+        if action['kind'] in parents:
+            request_id = values['request_id']
+            expected = parents[action['kind']]
+            if requests.get(request_id) != expected:
+                raise ValueError(f'{action["kind"]} cites missing {expected} {request_id}')
+        if 'evidence_ids' in values:
+            store.validate_evidence(task_id, values['evidence_ids'])
+
+    for node in nodes.values():
+        issued = {t['turn_id'] for t in node['turns']}
+        ended = set()
+        for outcome in node['turn_outcomes']:
+            turn = outcome['turn_id']
+            if turn not in issued or turn in ended:
+                raise ValueError(f'No unique issued turn for outcome {turn}')
+            ended.add(turn)
+        revised = {(r['digest'], r['previous_digest'], r['failed_check']) for r in node['revisions']}
+        finals = {(f['digest'], f['previous_digest'], f['failed_check']) for f in node['finals'] if 'revision' in f}
+        if revised != finals:
+            raise ValueError(f'Final and revision records disagree for node {node["node_id"]}')
+        signoffs = {c['obs_id']: c for c in node['cc_signoffs']}
+        decisions = [*signoffs.values(), *node['node_verdicts']]
+        failures = {c['obs_id'] for c in decisions if c['verdict'] == 'fail'}
+        for verdict in node['node_verdicts']:
+            for cc, obs_id in verdict['signoffs'].items():
+                signed = signoffs.get(obs_id)
+                if (signed is None or signed['cc'] != cc or not signed['passed']
+                        or signed['binding'] != verdict['binding']
+                        or any(verdict['candidates'].get(k) != v for k, v in signed['candidates'].items())):
+                    raise ValueError(f'Node verdict {verdict["obs_id"]} cites an invalid sign-off {obs_id}')
+        for _, _, failed_check in revised:
+            if failed_check in failures:
+                continue
+            # A scheduler revision can also follow a host-recorded merge conflict.
+            try:
+                merge = store._get('observations', task_id, failed_check)
+            except NotFound as exc:
+                raise ValueError(f'Revision cites missing failed check {failed_check}') from exc
+            if (merge['kind'] != parallel.MERGE_KIND or not merge['host_run']
+                    or merge['values']['outcome'] != 'conflict' or merge['values']['node_id'] != node['node_id']):
+                raise ValueError(f'Revision cites {failed_check} without a failed check or merge conflict')
+
+
+def _snapshot(store, task_id):
+    task = store.get_task(task_id)
+    contract, declared = _contract(store, task)
+    graph = taskgraph.plan_get(store, task_id)
+    from .final_binding import BINDING_KIND
+    bindings = {v['digest']: v for _, v, _ in scheduler._host_records(store, task_id, BINDING_KIND)}
+    nodes = {n['node_id']: dict(node_id=n['node_id'], state=n['state'], preliminary_digest=None, finals=[], revisions=[],
+                                turns=[], turn_outcomes=[], scheduler_gave_up=[], cc_signoffs=[], node_verdicts=[]) for n in graph['nodes']}
+    buckets = {scheduler.TURN_KIND: 'turns', scheduler.TURN_END_KIND: 'turn_outcomes',
+               scheduler_actions.REVISION_KIND: 'revisions', 'scheduler_gave_up': 'scheduler_gave_up'}
+    actions, pause_history = [], []
+    integration = None
+    kinds = (*buckets, run_pause.KIND, run_pause.ACTOR_UNAVAILABLE, scheduler.REFUSAL_KIND, node_check.KIND, parallel.INTEGRATION_KIND,
+             scheduler_actions.MERGE_REOPEN_KIND, scheduler_actions.END_KIND, scheduler_actions.FIX_TURN_KIND,
+             'capsule_check', 'node_verdict', 'node_check', 'scheduler_check_stale')
+    # Decode the selected observations at this snapshot, preserving the host_run boundary.
+    rows = store._db.execute(f'SELECT * FROM observations WHERE task_id=? AND (kind IN '
+                             f'({",".join("?" for _ in kinds)}) OR kind GLOB ? OR kind GLOB ?) ORDER BY rowid',
+                             (task_id, *kinds, 'cc_request*', 'replan_*'))
+    observations = [store._decode('observations', row) for row in rows]
+    measurements = {row['obs_id'] for obs in observations if 'subjects' in obs['values']
+                    for row in obs['values'].get('measurements', [])}
+    for obs in observations:
+        kind, obs_id = obs['kind'], obs['obs_id']
+        try:
+            if kind in {node_check.KIND, 'capsule_check', 'node_verdict', 'node_check'}:
+                values = obs['values']
+                if 'subjects' not in values:
+                    if obs_id not in measurements and values.get('format') != node_check.FORMAT:
+                        raise ValueError(f'Legacy node_check observation {obs_id} cannot enter a format-2 run record')
+                    continue
+                output = values['output']
+                if output != 'node' and not output.startswith('cc:'):
+                    raise ValueError(f'Unknown decision selector {output} in {obs_id}')
+                bucket = 'node_verdicts' if output == 'node' else 'cc_signoffs'
+                nodes[values['node_id']][bucket].append(_decision(store, task_id, obs, bindings))
+            elif obs['host_run'] or kind == scheduler.REFUSAL_KIND:
+                values = dict(obs['values'], obs_id=obs_id)
+                if kind in buckets:
+                    nodes[values['node_id']][buckets[kind]].append(values)
+                elif kind == run_pause.KIND:
+                    pause_history.append(values)
+                elif kind == parallel.INTEGRATION_KIND:
+                    integration = values  # includes a failed integration, even after an earlier success
+                else:
+                    actions.append(dict(kind=kind, obs_id=obs_id, created=obs['created'], values=obs['values']))
+        except (KeyError, NotFound, TypeError) as exc:
+            raise ValueError(f'Cannot read {kind} {obs_id}: {exc}') from exc
+
+    handoff = planner_handoff_receipt(store, task_id)
+    for final in scheduler.recorded_finals(store, task_id):
+        if digest_of(final['final']) != final['digest']:
+            raise ValueError(f'Final contract digest mismatch for {final["node_id"]}')
+        if final.get('planner_handoff_receipt') != (handoff or {}).get('receipt'):
+            raise ValueError(f'Planner handoff receipt mismatch for final {final["digest"]}')
+        nodes[final['node_id']]['finals'].append(final)
+
+    for entry in graph['history']:
+        for change in entry['patch'].get('finalize', []):
+            finals = nodes[change['node_id']]['finals']
+            if not any(f['digest'] == change['digest'] for f in finals):
+                raise ValueError(f'Graph revision {entry["rev"]} refers to missing final {change["digest"]}')
+
+    for n in graph['nodes']:
+        node = nodes[n['node_id']]
+        name = n.get('node_contract')
+        retired = n['state'] in taskgraph.TERMINAL
+        if retired:
+            node['retired_declaration'] = _retired_declaration(store, task_id, n, graph['history']) if name else None
+        declaration = node['retired_declaration'] if retired else (declared or {}).get(name)
+        if declaration is not None:
+            node['preliminary_digest'] = digest_of(dict(declaration, stage='preliminary'))
+        elif node['turns'] or node['finals']:
+            observations = [(t['issued'], t['preliminary_digest']) for t in node['turns']]
+            observations.extend((f['created'], f['preliminary_digest']) for f in node['finals'])
+            node['preliminary_digest'] = max(observations, key=lambda item: item[0])[1]
+        elif name is not None and not retired:
+            raise ValueError(f'No stored contract declaration or preliminary digest for node {n["node_id"]}')
+
+    _check_links(store, task_id, nodes, actions)
+    if integration is not None:
+        changes = list(integration['applied'])
+        if integration['failed'] is None:
+            artifact = store.read_artifact(task_id, integration['artifact_id'])
+            if artifact['sha256'] != integration['diff_sha256']:
+                raise ValueError('Integrated diff differs from its recorded digest')
+        else:
+            changes.append(integration['failed'])
+        for change in changes:
+            if not any(change['check'] in (verdict['obs_id'], *(m['obs_id'] for m in verdict['measurements']))
+                       for verdict in nodes[change['node_id']]['node_verdicts']):
+                raise ValueError(f'Integration cites missing node check {change["check"]}')
+    decisions = [store._decode('decisions', row) for row in store._db.execute(
+        'SELECT * FROM decisions WHERE task_id=? ORDER BY rev', (task_id,))]
+    return dict(schema=SCHEMA, task=dict(id=task_id, objective=task['objective'], contract=contract,
+                                         target=task['target'], budget=task['budget'],
+                                         **({'planner_handoff': handoff} if handoff else {})),
+                graph=graph, nodes=list(nodes.values()), integration=integration, actions=actions,
+                decisions=decisions, pause_history=pause_history)
+
+
+def run_record(store, task_id):
+    """Return a validated document. Its blob identity is release.digest_of(document)."""
+    store = taskgraph._host(store, task_id)
+    try:
+        if store._db.in_transaction:
+            document = _snapshot(store, task_id)
+        else:
+            with store._db:
+                store._db.execute('BEGIN')
+                document = _snapshot(store, task_id)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f'Incomplete run record for task {task_id}: {exc}') from exc
+    problems = schema_errors(document, 'run-record-2.schema.json')
+    if problems:
+        raise ValueError('Invalid run record: ' + '; '.join(problems))
+    if sanitize(document) != document:
+        raise ValueError('Run record contains credential material and cannot be exported')
+    return document

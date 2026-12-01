@@ -1,7 +1,11 @@
 cc: '2'
 id: factory.methodology_transfer_lab
-version: 0.1.1
+version: 0.1.2
 materials:
+  product_check:
+    path: check.py
+  checker_rules:
+    path: CHECKER.md
   skill:
     path: SKILL.md
   method:
@@ -20,12 +24,39 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reconstruct the capsule result from its original inputs and compare the complete product.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - analyze_abba
+          - assess_transfer
+          - design_trial
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   assess_transfer:
     does: Check declared source/target compatibility and semantic lane; never verifies
       source claims or grants admission.

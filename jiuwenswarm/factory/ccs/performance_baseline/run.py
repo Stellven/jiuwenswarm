@@ -28,7 +28,22 @@ try:
     if capability not in TOOLS or type(packet['inputs']) is not dict:
         raise ValueError('unsupported capability or inputs')
     output = TOOLS[capability](**packet['inputs'])
-    result = {'outcome': 'ok', 'outputs': {'result': output}}
+    outputs = {'result': output}
+    if capability == 'verify_vectors':
+        checks = []
+        for name, comparison, error in (
+            ('output_vectors', 'output_passed', 'maximum_absolute_error'),
+            ('producer_reference', 'producer_reference_matches', 'producer_reference_maximum_error'),
+        ):
+            if output['reference_recomputed']:
+                status = 'pass' if output[comparison] else 'fail'
+                detail = (f"Compared {name} with the recomputed FP64 reference using {output['criterion']}. "
+                          f"Maximum absolute error was {output[error]}.")
+            else:
+                status, detail = 'skipped', output['reason']
+            checks.append(dict(name=name, stage='native CC execution', status=status, detail=detail))
+        outputs.update(done=output['status'] == 'verified', checks=checks)
+    result = {'outcome': 'ok', 'outputs': outputs}
 except (ValueError, TypeError, KeyError, OverflowError, RecursionError, OSError) as exc:
     result = {'outcome': 'error', 'error': {'code': 'INVALID_NUMERICAL_INPUT', 'message': str(exc)[:300]}}
 print(json.dumps(result, allow_nan=False, separators=(',', ':'), sort_keys=True))

@@ -1,10 +1,12 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 CAPSULE = Path(__file__).resolve().parents[1]
@@ -43,6 +45,55 @@ class VerifyTest(unittest.TestCase):
     def assert_status(self, output, name, status):
         self.assertEqual(self.get_check(output, name)["status"], status, output)
 
+    def verify_with_path(self, path):
+        packet = {"capability": "verify", "inputs": {
+            "checkout": str(self.checkout), "diff_path": str(FIXTURES / "good.diff"),
+        }}
+        child = subprocess.run(
+            [sys.executable, "-B", str(CAPSULE / "run.py")], input=json.dumps(packet),
+            env={**os.environ, "PATH": str(path)}, text=True, capture_output=True, check=True,
+        )
+        reply = json.loads(child.stdout)
+        self.assertEqual(reply["outcome"], "ok")
+        return reply["outputs"]
+
+    def test_missing_compiler(self):
+        tools = self.checkout / "tools-on-path"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        output = self.verify_with_path(tools)
+        missing = [row for row in output["checks"] if "missing_tool" in row]
+        self.assertEqual([row["missing_tool"] for row in missing], ["g++"], output)
+        self.assertEqual(missing[0]["status"], "skipped")
+        self.assertEqual(missing[0]["stage"], "native CC execution")
+        self.assertTrue(missing[0]["detail"].strip())
+        self.assertFalse(output["done"])
+        self.assertTrue(any(row["stage"] == "native CC execution" and row["status"] == "pass"
+                            for row in output["checks"]))
+        self.assertFalse(any(row["stage"] == "compile" and row["status"] == "pass"
+                             for row in output["checks"]))
+
+    def test_postimage_error_has_no_compile_evidence(self):
+        with patch("run.materialize", side_effect=OSError("Cannot stage candidate")):
+            output = verify(self.inputs("good.diff"))
+        row = self.get_check(output, "new_files_syntax")
+        self.assertFalse(output["done"])
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertIn("Cannot stage candidate", row["detail"])
+
+    def test_missing_git(self):
+        tools = self.checkout / "empty-path"
+        tools.mkdir()
+        output = self.verify_with_path(tools)
+        self.assertFalse(output["done"])
+        self.assertEqual(len(output["checks"]), 1, output)
+        row = output["checks"][0]
+        self.assertEqual(row["missing_tool"], "git")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(row["detail"].strip())
+
     def test_verifier_rejects_marker_in_unset_branch(self):
         code = (FIXTURES / "gate-silence-positive.diff").read_text()
         branch = '+    if (!value) {\n+        LLAMA_LOG_INFO("expert_weight_cache: unexpected");\n+        return;\n+    }\n'
@@ -64,7 +115,7 @@ class VerifyTest(unittest.TestCase):
                 fixture = f"gate-silence-{kind}.diff"
                 out = verify(self.inputs(fixture))
                 done, checks = out["done"], {item["name"]: item for item in out["checks"]}
-                self.assertTrue(done, checks)
+                self.assertEqual(done, shutil.which("g++") is not None, checks)
                 self.assertEqual(checks["gate_unset_silence"]["status"], expected, checks)
                 if kind == "negative":
                     self.assertIn("No preceding local", checks["gate_unset_silence"]["detail"])
@@ -82,7 +133,7 @@ class VerifyTest(unittest.TestCase):
         finding = checks["high_churn_signatures"]
         self.assertEqual(finding["status"], "info")
         self.assertIn("src/llama-context.cpp: fixture_copy", finding["detail"])
-        self.assertTrue(out["done"], checks)
+        self.assertEqual(out["done"], shutil.which("g++") is not None, checks)
 
     def test_good_diff_native_packet(self):
         packet = {"capability": "verify", "inputs": self.inputs("good.diff")}
@@ -91,7 +142,7 @@ class VerifyTest(unittest.TestCase):
         result = json.loads(child.stdout)
         self.assertEqual(result["outcome"], "ok")
         output = result["outputs"]
-        self.assertTrue(output["done"], output)
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
         self.assert_status(output, "git_apply_check", "pass")
         if shutil.which("g++"):
             self.assert_status(output, "new_files_syntax", "pass")
@@ -121,7 +172,7 @@ class VerifyTest(unittest.TestCase):
         self.assertFalse(independent["done"])
         self.assert_status(independent, "allowed_paths", "fail")
         native = verify(dict(self.inputs(str(patch)), env_gate="LLAMA_EXPERT_CACHE_NATIVE_PROFILE"))
-        self.assertTrue(native["done"], native)
+        self.assertEqual(native["done"], shutil.which("g++") is not None, native)
         self.assert_status(native, "gate_unset_silence", "pass")
         self.assert_status(native, "native_bank_source", "pass")
 
@@ -143,7 +194,7 @@ class VerifyTest(unittest.TestCase):
         self.git("add", "src/llama-context.cpp")
         before = self.git("status", "--porcelain")
         output = verify(self.inputs())
-        self.assertTrue(output["done"], output)
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
         self.assert_status(output, "git_apply_check", "pass")
         self.assertEqual(self.git("status", "--porcelain"), before)
 
@@ -172,7 +223,7 @@ class VerifyTest(unittest.TestCase):
         source = self.checkout / "src/llama-expert-weight-cache.cpp"
         source.write_text('#include "expert_weight_cache_fixture_missing.h"\n' + source.read_text())
         output = verify(self.inputs())
-        self.assertTrue(output["done"], output)
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
         self.assert_status(output, "new_files_syntax", "skipped")
         self.assertEqual(self.get_check(output, "new_files_syntax")["stage"], "native CC execution")
 

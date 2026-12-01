@@ -192,7 +192,7 @@ def test_background_worker_and_command_reviewer(setup, tmp_path, monkeypatch):
     store, ccs, checkout = setup
     script = tmp_path / 'review.py'
     script.write_text('import json, os, sys\nprompt = sys.stdin.read()\n'
-                      'leaked = [k for k in os.environ if k.startswith(("FACTORY_", "JIUWENSWARM_"))]\n'
+                      'leaked = [k for k in os.environ if k.startswith(("FACTORY_", "JIUWENSWARM_")) and k != "FACTORY_REVIEW_ROLE"]\n'
                       'print(json.dumps(dict(verdict="pass" if not leaked and "+int a = 5;" in prompt else "fail", '
                       'summary=os.getcwd() + " " + ",".join(leaked), findings=[])))\n')
     monkeypatch.setenv('FACTORY_REVIEW_CMD', f'{sys.executable} {script}')
@@ -223,7 +223,7 @@ def test_codex_reviewer_runs_a_fresh_read_only_session(tmp_path, monkeypatch):
 
 
 def test_contract_pinned_verifier_inputs():
-    entry = dict(name='q2_pack', kind='evidence', verifier='weights.build_x.verify_pack',
+    entry = dict(name='q2_pack', kind='evidence', verifier='weights.build_x.verify_pack', stage='native CC execution',
                  inputs={'target': 'q2_k', 'expect_bytes_range': [250, 320]})
     validate_spec({'outputs': [entry]})
     assert node_check.pin_inputs(entry, {'pack': 'p'}) == {'pack': 'p', 'target': 'q2_k', 'expect_bytes_range': [250, 320]}
@@ -327,9 +327,9 @@ def test_an_advisory_review_of_evidence_and_the_status_shows_the_mode(advisory):
 
 
 def test_advisory_spec_validation():
-    validate_spec(dict(verifier='a.b.verify', review='advisory'))
+    validate_spec(dict(verifier='a.b.verify', stage='compile', review='advisory'))
     validate_spec({'outputs': [dict(name='r', kind='evidence', review='advisory')]})
-    for bad in (dict(review='advisory'), dict(verifier='a.b.verify', review='maybe'),
+    for bad in (dict(review='advisory'), dict(verifier='a.b.verify', stage='compile', review='maybe'),
                 {'outputs': [dict(name='i', kind='image', review='advisory')]}):
         with pytest.raises(ValueError):
             validate_spec(bad)

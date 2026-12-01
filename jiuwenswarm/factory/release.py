@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import tarfile
 import time
@@ -93,12 +94,14 @@ def recipe_digest(recipe):
     return hashlib.sha256(canonical(recipe).encode()).hexdigest()
 
 
-def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=()):
+def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=(), parts=False):
     """A weight pack: ordered members with relative names, sizes and SHA-256.
 
     ``manifest`` is a ``factory.pack-manifest/1`` file; its digests are used as they are when
     ``trust_manifest`` (each byte is verified again on receipt). Without it, ``files`` are hashed.
-    Returns ``(section, {sha256: local path})``.
+    With ``parts`` every GGUF shard also lists its header and data parts (pack_parts.py): a change of
+    metadata alone then moves only the small header part of each shard. This reads every shard once.
+    Returns ``(section, {sha256: local path, or {path, offset, length} for a part})``.
     """
     sources = {}
     members = []
@@ -134,6 +137,21 @@ def pack_section(files=None, manifest=None, root=None, trust_manifest=True, side
         sources[row['sha256']] = Path(path)
     if not members:
         raise ValueError('A pack needs at least one member')
+    if parts:
+        from .pack_parts import PackError, is_gguf, parts_of
+        for member in members:
+            path = sources[member['sha256']]
+            if member.get('role', 'shard') != 'shard' or not is_gguf(path):
+                continue
+            try:
+                found = parts_of(path)
+            except (PackError, ValueError, struct.error):  # a header we cannot split: the shard travels whole
+                continue
+            if found['sha256'] != member['sha256'] or found['size'] != member['size']:
+                raise ValueError(f'pack member {member["name"]}: content differs from its recorded digest')
+            member['parts'] = found['parts']
+            for part in found['parts']:
+                sources.setdefault(part['sha256'], dict(path=str(path), offset=part['offset'], length=part['size']))
     section.update(first=members[0]['name'], members=members, bytes=sum(m['size'] for m in members))
     section['format'] = 'gguf-split' if re.search(r'-00001-of-\d{5}\.gguf$', members[0]['name']) else 'files'
     return section, sources
@@ -141,6 +159,13 @@ def pack_section(files=None, manifest=None, root=None, trust_manifest=True, side
 
 def _oci_blob(layout, digest):
     return Path(layout) / 'blobs' / 'sha256' / digest.split(':', 1)[1]
+
+
+def pack_identity(pack):
+    """The pack identity independent of where the lab materializes the files."""
+    return dict(sha256=hashlib.sha256(canonical(pack['members']).encode()).hexdigest(),
+                members=len(pack['members']), bytes=pack['bytes'], first=pack['first'],
+                manifest_sha256=(pack.get('manifest') or {}).get('sha256'))
 
 
 def engine_section(oci_layout=None, platform=None, requires=None, executable=None, entrypoint=None,
@@ -223,11 +248,11 @@ def workload_section(paths):
     return dict(assets=assets), sources
 
 
-def make(source=None, engine=None, pack=None, launch=None, workload=None, contract=None, regenerate=None):
+def make(source=None, engine=None, pack=None, launch=None, workload=None, contract=None, regenerate=None, run_record=None):
     """Assemble a release document from its sections; returns ``(document, digest)``."""
     document = dict(schema=SCHEMA)
     for key, value in (('source', source), ('engine', engine), ('pack', pack), ('launch', launch),
-                       ('workload', workload), ('contract', contract), ('regenerate', regenerate)):
+                       ('workload', workload), ('contract', contract), ('regenerate', regenerate), ('run_record', run_record)):
         if value:
             document[key] = value
     problems = problems_of(document)
@@ -237,8 +262,9 @@ def make(source=None, engine=None, pack=None, launch=None, workload=None, contra
 
 
 # ---- both sides -------------------------------------------------------------------------------
-def blobs(document):
-    """Every blob a release may need, as ``(role, name, sha256, size)`` descriptors."""
+def blobs(document, parts=False):
+    """Every blob a release may need, as ``(role, name, sha256, size)`` descriptors. With ``parts`` the shard
+    parts (role ``pack-part``) are listed too: they may be sent instead of a whole shard (pack_parts.py)."""
     rows = []
     source = document.get('source') or {}
     if source.get('bundle'):
@@ -247,7 +273,10 @@ def blobs(document):
     if pack.get('manifest'):
         rows.append(dict(pack['manifest'], role='pack-manifest'))
     for member in pack.get('members', []):
-        rows.append(dict(member, role='pack'))
+        rows.append({**{k: v for k, v in member.items() if k != 'parts'}, 'role': 'pack'})
+        if parts:
+            rows += [dict(name=f'{member["name"]}.{part["role"]}', sha256=part['sha256'], size=part['size'],
+                          role='pack-part') for part in member.get('parts') or []]
     engine = document.get('engine') or {}
     if engine.get('layers'):
         for key, row in [('oci-manifest', engine['manifest']), ('oci-config', engine['config'])] + \
@@ -256,6 +285,8 @@ def blobs(document):
                              size=row['size'], role=key))
     for asset in (document.get('workload') or {}).get('assets', []):
         rows.append(dict(asset, role='workload'))
+    if 'run_record' in document:
+        rows.append(document['run_record'])
     unique = {}
     for row in rows:
         unique.setdefault(row['sha256'], row)
@@ -282,6 +313,11 @@ def problems_of(document):
             found.append('pack/first: is not the first member')
         if pack['bytes'] != sum(m['size'] for m in pack['members']):
             found.append('pack/bytes: differs from the sum of the members')
+        for member in pack['members']:
+            parts = member.get('parts') or []
+            if parts and ([p['role'] for p in parts] != ['gguf-header', 'gguf-data'] or parts[0]['offset'] != 0
+                          or parts[1]['offset'] != parts[0]['size'] or sum(p['size'] for p in parts) != member['size']):
+                found.append(f'pack/members/{member["name"]}: parts must be the header then the data, covering the shard')
     launch = document.get('launch')
     if launch:
         if launch['digest'] != hashlib.sha256(canonical(launch['arms']).encode()).hexdigest():
@@ -368,15 +404,34 @@ def oci_view(store, engine, name):
 def load_oci(view, tag=None):
     """Stream an OCI layout to ``docker load`` (no tar file on disk); returns docker's output."""
     import subprocess
-    process = subprocess.Popen(['docker', 'load'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    with tarfile.open(fileobj=process.stdin, mode='w|') as archive:
-        for path in sorted(Path(view).rglob('*')):
-            archive.add(str(path), path.relative_to(view).as_posix(), recursive=False)
-    process.stdin.close()
-    out, err = process.communicate(timeout=3600)
+    interrupted = None
+    with subprocess.Popen(['docker', 'load'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            with process.stdin, tarfile.open(fileobj=process.stdin, mode='w|') as archive:
+                for path in sorted(Path(view).rglob('*')):
+                    archive.add(str(path), path.relative_to(view).as_posix(), recursive=False)
+        except BrokenPipeError as error:
+            # Docker can reject the stream before EOF. Read its diagnostic below.
+            interrupted = error
+        process.stdin = None  # the tar stream is closed; communicate must only drain output
+        try:
+            out, err = process.communicate(timeout=3600)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
     if process.returncode:
         raise ValueError('docker load failed: ' + err.decode(errors='replace')[-400:])
-    return out.decode(errors='replace')
+    if interrupted is not None:
+        raise ValueError('Docker closed the OCI stream before receiving the full layout') from interrupted
+    text = out.decode(errors='replace')
+    # A loaded image cannot carry labels: the cleanup registry names it (cleanup.py, target images).
+    from .cleanup import register
+    for line in text.splitlines():
+        if line.startswith(('Loaded image:', 'Loaded image ID:')):
+            register('images', image=line.split(':', 1)[1].strip(), source=str(view))
+    return text
 
 
 def admit(document, digest, store, *, profile=None, request_id=None, package_id=None, contract_sha256=None,
@@ -492,12 +547,10 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
             shards = [(m['name'], m['size'], m['sha256']) for m in pack['members'] if m.get('role', 'shard') == 'shard']
             if rows != shards:
                 problems.append('pack/manifest: the pack manifest lists other files than the release')
-        pack_id = hashlib.sha256(canonical(pack['members']).encode()).hexdigest()
-        receipt['pack'] = dict(sha256=pack_id, members=len(pack['members']), bytes=pack['bytes'], first=pack['first'],
-                               manifest_sha256=(pack.get('manifest') or {}).get('sha256'))
+        receipt['pack'] = pack_identity(pack)
         if not problems:
             try:
-                view = store.view('pack-' + pack_id[:32], pack['members'], verify=verify)
+                view = store.view('pack-' + receipt['pack']['sha256'][:32], pack['members'], verify=verify)
                 receipt['pack']['view'] = str(view)
             except BlobError as exc:
                 problems.append(f'pack: {exc}')

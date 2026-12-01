@@ -66,7 +66,7 @@ def compare(cand_log, ref_log, layer, tol=0.05):
             continue
         scale = max(abs(x) for x in vb) or 1.0
         rel = max(abs(a - b) for a, b in zip(va, vb)) / scale
-        if not all(math.isfinite(x) for x in va):
+        if not all(math.isfinite(x) for x in [sa, sb, *va, *vb]):
             rel = float("inf")
         rows.append({"tensor": key, "rel_err": rel, "sum_candidate": sa, "sum_reference": sb})
         worst = max(worst, rel)

@@ -21,7 +21,7 @@ configuration:
     LLAMA_KV_ADMISSION_MIB: '4096'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Set LLAMA_KV_ADMISSION_MIB to request a budget when no ledger grant is supplied; the effective budget is clamped to admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Set LLAMA_KV_ADMISSION_MIB to cap a net grant from the capacity owner. Without a grant, report inactive and use stock. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
 engagement_checks:
   - 'INFO on first eligible use: sequence_kv_cache: active budget_mib=<n> n_ctx=<n>'
   - 'INFO on bypass or failure: sequence_kv_cache: inactive (<reason>)'

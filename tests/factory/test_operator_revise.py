@@ -16,7 +16,11 @@ from jiuwenswarm.factory.taskgraph import (format_revise, operator_patch, operat
 
 from test_node_contracts import tiny_nodes, write_contract
 
-CC = 'factory.evidence'
+from test_node_kit_fixtures import RoleReviewer, complete_diff, contract_capsules
+from test_node_check import git
+
+pytestmark = pytest.mark.usefixtures('contract_capsules')
+CC = 'test.build_thing'
 
 
 def v1():
@@ -25,9 +29,10 @@ def v1():
     integrate['hands_to'] = 'port'
     port = dict(node_id='port', kind='integrate', objective='Port the cache.', predecessors=['integrate'],
                 outputs=[dict(name='change', kind='diff')],
-                verifiers=[dict(output='change', verifier='test.build_thing.verify', review=True)], hands_to='build')
+                ccs=[dict(cc=CC, outputs=['change'], checker={'tools': [{'tool':CC+'.verify','stage':'native CC execution', 'outputs': ['change']}]})],
+                verifier={'review':True}, hands_to='build')
     build.update(predecessors=['port'], inputs=[])
-    return dict(format='factory.node-contracts/1', nodes=[integrate, port, build, deliver])
+    return dict(format=node_contract.FORMAT, nodes=[integrate, port, build, deliver])
 
 
 def v2():
@@ -35,10 +40,10 @@ def v2():
     integrate, _, build, deliver = v1()['nodes']
     integrate.update(hands_to='image', requirement_ids=['C3'], objective='Add the thing, off by default (rev 2 wording).')
     image = dict(node_id='image', kind='build', objective='Build the engine image.', predecessors=['integrate'],
-                 stage='preliminary', outputs=[dict(name='image', kind='image')], verifiers=[dict(output='image')],
+                 stage='preliminary', outputs=[dict(name='image', kind='image')], ccs=[dict(cc=CC,outputs=['image'],checker={'tools': []})], verifier={'review':False},
                  hands_to='build')
     build.update(predecessors=['image'], objective='Bundle the image for the lab.')
-    return dict(format='factory.node-contracts/1', nodes=[integrate, image, build, deliver])
+    return dict(format=node_contract.FORMAT, nodes=[integrate, image, build, deliver])
 
 
 def write(path, nodes):
@@ -63,14 +68,14 @@ def nodes_of(store):
 
 
 def finish(store, key):
-    """Mark a node done with host node checks for its outputs (what node_check would have recorded)."""
-    node = nodes_of(store)[key]
-    ids = []
-    for entry in node['check']['outputs']:
-        row = store.append_observation('rv', dict(obs_id=f'nc-{key}-{entry["name"]}', kind='node_check', host_run={},
-                                                  values=dict(node_id=key, output=entry['name'], state='finished',
-                                                              passed=True, entry=entry, key='k')))
-        ids.append(row['obs_id'])
+    from jiuwenswarm.factory.node_check import NodeChecks
+    checkout = store.home / ('repo-' + key)
+    checkout.mkdir()
+    git(checkout, 'init', '-q')
+    git(checkout, 'commit', '--allow-empty', '-qm', 'base')
+    (checkout / 'change').write_text('candidate')
+    checks = NodeChecks(store, reviewer=RoleReviewer())
+    ids, _ = complete_diff(checks, 'rv', checkout, node=key)
     plan_patch(store, 'rv', {'update': [dict(node_id=key, state='done', evidence_ids=ids)]}, plan_get(store, 'rv')['rev'], 1)
 
 
@@ -114,7 +119,6 @@ def test_revise_cancels_adds_and_rewires_in_one_revision(live):
     contract, needs = scheduler.effective_contract(store, 'rv', nodes['image'], contracts)
     assert needs and contract['stage'] == 'preliminary'
     final = draft_final(contract)
-    final['work'] = dict(bound_ccs=[CC])
     admitted = scheduler.finalize(store, 'rv', 'image', final, 'bind the evidence capsule')
     assert admitted['admitted'], admitted
     work = scheduler.next_work(store, 'rv')
@@ -124,6 +128,17 @@ def test_revise_cancels_adds_and_rewires_in_one_revision(live):
     again = operator_revise(store, 'rv', 'again')
     assert not again['applied'] and again['changes'] == [] and plan_get(store, 'rv')['rev'] == admitted['graph_rev']
     assert 'nothing to change' in format_revise(again)
+
+
+def test_revise_refuses_a_missing_verifier_stage(live):
+    store, path = live
+    graph = plan_get(store, 'rv')
+    revised = v1()
+    del revised['nodes'][1]['ccs'][0]['checker']['tools'][0]['stage']
+    write(path, revised)
+    with pytest.raises(ValueError, match='checker stage must remain at least'):
+        operator_revise(store, 'rv', 'change port verification')
+    assert plan_get(store, 'rv') == graph
 
 
 def test_revise_refuses_and_changes_nothing(live):
@@ -257,27 +272,27 @@ STAGED_REVISION = 'staged-contract-amendment-1'
 
 def staged_nodes(revised=False):
     """build (sealed factory stage) -> deliver -> measure (hardware) -> release gate."""
-    verify = 'test.build_thing.verify'
+    verify = 'test.pack_thing.verify'
     nodes = [
         dict(node_id='build', kind='build', objective='Build the image and seal its factory stage.',
              inputs=[{'name': 'source', 'from': 'task:source'}],
              outputs=[dict(name='image', kind='image'), dict(name='factory_stage', kind='evidence')],
-             verifiers=[dict(output='image'), dict(output='factory_stage', verifier=verify,
-                                                   stage='native CC execution', seal='factory_stage')],
+             ccs=[dict(cc='test.pack_thing', outputs=['factory_stage'], checker={'tools': [dict(tool=verify,
+                          stage='native CC execution', seal='result', outputs=['factory_stage'])]})], verifier={'review':False},
              hands_to='deliver'),
         dict(node_id='deliver', kind='deliver', objective='Send the image to the lab.', predecessors=['build'],
-             outputs=[dict(name='lab_package', kind='lab_request')], verifiers=[dict(output='lab_package')],
+             outputs=[dict(name='lab_package', kind='lab_request')], ccs=[dict(cc=CC,outputs=['lab_package'],checker={'tools': []})], verifier={'review':False},
              hands_to='lab_manager'),
         dict(node_id='measure', kind='measure', objective='Measure the delivered image once.', predecessors=['deliver'],
              outputs=[dict(name='measurements', kind='evidence')],
-             verifiers=[dict(output='measurements', verifier=verify, stage='hardware measurement')],
+             ccs=[dict(cc='test.pack_thing',outputs=['measurements'],checker={'tools': [dict(tool=verify,stage='hardware measurement', outputs=['measurements'])]})], verifier={'review':False},
              hands_to='release'),
         dict(node_id='release', kind='accept', objective='Release on the measured verdict.', predecessors=['measure'],
-             outputs=[dict(name='release', kind='release')], verifiers=[dict(output='release')], hands_to='operator')]
+             outputs=[dict(name='release', kind='release')], ccs=[dict(cc=CC,outputs=['release'],checker={'tools': []})], verifier={'review':False}, hands_to='operator')]
     if revised:
         nodes[1]['objective'] = 'Send the image and the revised request list to the lab.'
         nodes[2]['objective'] = 'Measure the delivered image once on the revised request list.'
-    return dict(format='factory.node-contracts/1', nodes=nodes,
+    return dict(format=node_contract.FORMAT, nodes=nodes,
                 staged_release=dict(factory_stage='build.factory_stage', runtime_stage='measure.measurements',
                                     release_gate='release'))
 

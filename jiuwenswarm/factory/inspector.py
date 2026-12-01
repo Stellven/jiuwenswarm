@@ -13,7 +13,7 @@ import subprocess
 import time
 import uuid
 
-from .store import FactoryError
+from .store import FactoryError, ScopeDenied
 
 from .config import PROBE, DOCKER_PREFIX, INSPECT_TIMEOUT
 FLAG = re.compile(r'(?<![\w-])(--?[A-Za-z][A-Za-z0-9_-]*)(?![\w-])')
@@ -215,9 +215,29 @@ class Inspector:
         return output, None
 
 
+def _actor_dispatch(store, task_id, packet):
+    """Resolve the native caller's MCP dispatch before the probe runs."""
+    digest = os.environ.get('FACTORY_ACTOR_DISPATCH_DIGEST')
+    if not digest:
+        return {}
+    from .final_binding import frozen_binding, require_binding_current
+    from .parallel import bound_node
+
+    node_id = bound_node()
+    binding = frozen_binding(store, task_id, node_id) if node_id else None
+    if not binding or binding['digest'] != digest:
+        raise ScopeDenied('Inspector actor dispatch is no longer current')
+    require_binding_current(store, task_id, node_id, binding)
+    return dict(node_id=node_id, dispatch_digest=digest, call_id=packet['call'], cc_attempt=packet['attempt'])
+
+
 def dispatch(store, task_id, capability, packet):
     """Return a native result envelope, retaining evidence on errors too."""
-    inspector = Inspector(store._store.home if hasattr(store, '_store') else store.home)
+    host = getattr(store, '_store', store)
+    if host is not store:
+        store._check(task_id, write=True)
+    scope = _actor_dispatch(store, task_id, packet)
+    inspector = Inspector(host.home)
     output, error = {}, None
     try:
         inputs = packet.get('inputs', {})
@@ -252,10 +272,16 @@ def dispatch(store, task_id, capability, packet):
     artifact = store.put_artifact(task_id, None,
         (json.dumps(output, sort_keys=True) + '\n--- stderr tail ---\n' + inspector.stderr[-65536:]).encode(),
         'text/plain', packet.get('call'))
-    observation = store.append_observation(task_id, {
+    record = {
         'kind': capability, 'source_artifacts': [artifact['artifact_id']], 'values': output,
         'error': {'code': error[0], 'message': error[1]} if error else {},
-        'limitations': 'Local inspection/config probe only; no activation or correctness claim.'})
+        'limitations': 'Local inspection/config probe only; no activation or correctness claim.'}
+    if scope:
+        # Only the native path can write host attribution.
+        record.update(values=dict(output, node_id=scope['node_id']), host_run=scope)
+        observation = host.append_observation(task_id, record)
+    else:
+        observation = store.append_observation(task_id, record)
     output['evidence'] = {'observation_id': observation['obs_id'], 'artifact_id': artifact['artifact_id']}
     result = {'outcome': 'error' if error else 'ok', 'outputs': output}
     if error:

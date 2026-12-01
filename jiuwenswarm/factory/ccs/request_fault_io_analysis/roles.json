@@ -1,14 +1,63 @@
 {
-  "format": "factory-roles/1",
-  "capabilities": {"analyze": "tool", "verify": "tool", "analyze_calibration": "tool", "verify_calibration": "tool"},
+  "capabilities": {
+    "analyze": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "analyze_calibration": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_calibration": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "source_map": "reference",
-    "helper": "reference",
-    "calibration_helper": "reference",
-    "tests": "reference",
-    "calibration_tests": "reference",
-    "checksums": "reference",
-    "analysis": "reference"
+    "analysis": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "calibration_helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "calibration_tests": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "checksums": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "helper": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "tests": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

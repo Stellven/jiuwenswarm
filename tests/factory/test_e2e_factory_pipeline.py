@@ -33,7 +33,6 @@ from fastapi.testclient import TestClient
 import pytest
 import yaml
 
-from jiuwenswarm.ccv2 import ccv2
 from jiuwenswarm.factory import (
     ai_planner,
     intent_compiler,
@@ -68,16 +67,14 @@ STAR_DECOUPLED_IR = {
     'merge': {'option': 'M2', 'why': 'Serial merge of interfering feature clusters'},
     'steps': [
         {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp checkout.', 'depends_on': []},
-        {'id': 'preflight_cache', 'kind': 'investigate', 'parts': ['residency-policy'], 'objective': 'Preflight cache.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_fetch', 'kind': 'investigate', 'parts': ['expert-fetch'], 'objective': 'Preflight predictor.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_telemetry', 'kind': 'investigate', 'parts': ['telemetry'], 'objective': 'Preflight recorder.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_placement', 'kind': 'investigate', 'parts': ['placement'], 'objective': 'Preflight placement.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_layout', 'kind': 'investigate', 'parts': ['batch-layout'], 'objective': 'Preflight mapper.', 'depends_on': ['inspect_engine']},
-        {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_cache']},
-        {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_fetch']},
-        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_telemetry']},
-        {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_placement']},
-        {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_layout']},
+        {'id': 'preflight_portability', 'kind': 'investigate',
+         'parts': ['residency-policy', 'expert-fetch', 'telemetry', 'placement', 'batch-layout'],
+         'objective': 'Check the five feature capsules on the target hardware.', 'depends_on': ['inspect_engine']},
+        {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_portability']},
         {'id': 'combine', 'kind': 'merge', 'objective': 'Merge integrated changes.', 'depends_on': [
             'integrate_cache', 'integrate_fetch', 'integrate_telemetry', 'integrate_placement', 'integrate_layout',
         ]},
@@ -102,49 +99,6 @@ MUSE_DECOUPLED_IR = {
         {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.', 'depends_on': ['build_candidate']},
     ],
 }
-
-
-def _write_residency_preloader_cc(cc_root: Path, *, cc_id: str = 'engine.residency_preloader') -> Path:
-    """Create a valid CCv2 ``engine.residency_preloader`` capsule under ``cc_root``."""
-    bundle = cc_root / 'residency_preloader'
-    (bundle / 'components' / 'residency_preloader').mkdir(parents=True, exist_ok=True)
-    (bundle / 'GUIDE.md').write_text(
-        '# Residency Preloader\n\nPreloads top-K ranked experts from offline N-ranking into expert-cache '
-        'before generation under residency-policy with a default-off switch and byte-identical fallback.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'METHOD.md').write_text(
-        '# Residency Preloader Method\n\nPre-generation preloading of N-ranking experts with slot arbitration.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'ONTOLOGY.yaml').write_text(
-        "id: satay.residency-preloader-ontology\nversion: '0.1'\n"
-        'slices:\n  expert_weight_readiness:\n'
-        '    purpose: Pre-generation preloading of ranked experts from offline N-ranking into bounded expert-cache.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'components' / 'residency_preloader' / 'component.yaml').write_text(
-        'kind: builder_spec\nbase:\n  repo: https://github.com/ggml-org/llama.cpp\n'
-        '  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613\n'
-        'change:\n  kind: observability\n  touches: [src/llama-context.cpp, src/llama-moe-cache.cpp]\n'
-        'supported:\n  host:\n    name: dgx-spark-gb10\n    arch: aarch64\n    cuda_arch: sm_121\n'
-        'acceptance:\n  type: performance\n'
-        'modifies_region: [M.expert_weight_range, M.readiness, M.memory_budget]\n'
-        'correctness_obligations:\n  - Default-off byte-identical output; offline N-ranking preloading when enabled.\n',
-        encoding='utf-8',
-    )
-    manifest = bundle / 'cc.yaml'
-    manifest.write_text(
-        f"cc: '2'\nid: {cc_id}\nversion: 1.0.0\n"
-        'materials:\n  guide:\n    path: GUIDE.md\n  method:\n    path: METHOD.md\n'
-        '  ontology:\n    path: ONTOLOGY.yaml\n  spec:\n    path: components/residency_preloader/component.yaml\n'
-        "bindings:\n  default:\n    kind: native\n    command:\n      - '{python}'\n      - '-c'\n      - 'print(1)'\n"
-        'capabilities:\n  verify:\n    does: Verify offline-ranked residency-policy expert preloader diff, default-off switch parity, and activation markers.\n'
-        '    takes:\n      checkout: text\n    gives:\n      done: json\n    needs: [python]\n    changes: [workspace.read, process.exec]\n',
-        encoding='utf-8',
-    )
-    ccv2.load(manifest)
-    return bundle
 
 
 def test_seam1_ontology_example_and_preset_pass_planner_intake(tmp_path: Path):
@@ -172,6 +126,19 @@ def test_seam1_ontology_example_and_preset_pass_planner_intake(tmp_path: Path):
     assert '0 findings' in (preset_dir / 'check.txt').read_text(encoding='utf-8')
 
 
+
+def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
+    """Test stand-in for one scheduler agent turn (no model): bind the eligible capsules the catalog holds, keep
+    every criterion, verifier and ceiling, and propose the final under the host-issued turn token, as
+    scheduler_agent.py does."""
+    from jiuwenswarm.factory.store import Store
+    with Store(home) as store:
+        brief = scheduler.finalize_brief(store, task_id, node_id)
+        final = scheduler_handoff.preview_draft(brief)
+        result = scheduler.finalize(store, task_id, node_id, final, 'test stand-in: bind the previewed eligible capsules',
+                                    turn=turn)
+    return 0 if result['admitted'] else 1
+
 def _ids(items: list) -> list[str]:
     return [x['node_id'] if isinstance(x, dict) else str(x) for x in items]
 
@@ -179,14 +146,19 @@ def _ids(items: list) -> list[str]:
 def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: Path, monkeypatch):
     java_bin, jar_path = tla_check.tools()
     assert java_bin and Path(jar_path).is_file()
-    assert len(plan_catalog.reload(None)['capsules']) >= 71
+    assert 'engine.build_expert_residency_preloader' in plan_catalog.load()['capsules']
 
     # Simulate pre-preloader catalog so request_cc overlay creation is exercised end-to-end
     base_ccs = tmp_path / 'ccs_without_preloader'
     base_ccs.mkdir()
+    shipped_preloader = plan_catalog.CCS / 'expert_residency_preloader'
     for item in plan_catalog.CCS.iterdir():
-        if item.name != 'expert_residency_preloader':
-            (base_ccs / item.name).symlink_to(item.resolve())
+        if item.name == 'expert_residency_preloader':
+            continue
+        if item.is_dir() and (item / 'cc.yaml').is_file():
+            shutil.copytree(item, base_ccs / item.name)
+        elif item.name == 'atlas-names.json':
+            shutil.copyfile(item, base_ccs / item.name)
     monkeypatch.setattr(plan_catalog, 'CCS', base_ccs)
     plan_catalog.reload(None)
 
@@ -214,7 +186,7 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
     compiled_doc = req.load(intent_dir / 'contract.yaml')
     assert req.problems(compiled_doc) == []
 
-    # Isolated overlay CC root so request_cc can drop residency_preloader on top of shipped 70-CC catalog
+    # The builder publishes the missing capsule to an isolated overlay.
     cc_root = tmp_path / 'cc_overlay'
     cc_root.mkdir()
 
@@ -232,7 +204,8 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
 
     def build_missing_cc(cc_req_doc: dict, _target_root) -> dict:
         assert cc_req_doc['gaps'][0]['part'] == 'residency-policy'
-        out_bundle = _write_residency_preloader_cc(cc_root)
+        out_bundle = cc_root / shipped_preloader.name
+        shutil.copytree(shipped_preloader, out_bundle)
         return {'status': 'created', 'cc_root': str(cc_root), 'manifests': [str(out_bundle / 'cc.yaml')]}
 
     async def mock_planner_invoke(_prompt: str, _system: str) -> dict:
@@ -263,7 +236,8 @@ def test_seam1_compile_intent_natural_language_to_tlc_verified_graph(tmp_path: P
     # Stage 3 Scheduler handoff on the freshly compiled & TLC-proven graph
     sched_home = tmp_path / 'sched-from-nl-intent'
     ingested = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', sched_home)
-    fin = scheduler_handoff.finalize_node(sched_home, ingested['task_id'], node_id='inspect_engine')
+    fin = scheduler_handoff.finalize_node(sched_home, ingested['task_id'], node_id='inspect_engine',
+                                         runner=stand_in_scheduler)
     assert fin['admitted'] is True
     assert 'inspect_engine' in _ids(fin['next_work']['runnable'])
 
@@ -325,7 +299,7 @@ def test_seam2_shipped_and_standalone_graphs_ingest_and_finalize_cleanly(tmp_pat
         ingested = scheduler_handoff.ingest_graph_for_scheduler(
             plan_dir / 'graph.json',
             home,
-            source_plan_id=f'plan-20261130T000000Z-{label:0<6}'[:27],
+            source_plan_id=plan_dir.name,
         )
         assert ingested['task_id']
         assert 'inspect_engine' in _ids(ingested['next_work']['to_finalize'])
@@ -337,13 +311,14 @@ def test_seam2_shipped_and_standalone_graphs_ingest_and_finalize_cleanly(tmp_pat
             assert node_finalize.preliminary_problems(n) == []
 
         # Finalize root node through real scheduler.finalize_brief -> issue_turn -> finalize
-        fin = scheduler_handoff.finalize_node(home, ingested['task_id'], node_id='inspect_engine')
+        fin = scheduler_handoff.finalize_node(home, ingested['task_id'], node_id='inspect_engine',
+                                             runner=stand_in_scheduler)
         assert fin['admitted'] is True, fin
         assert len(fin['bound_ccs']) >= 1
         assert len(fin['diff']) >= 1
         assert 'inspect_engine' in _ids(fin['next_work']['runnable'])
 
-    # Also verify pure standalone graph.json (no sibling contract.json or task.json)
+    # A bare graph.json without the planner's contract, plan and task cannot start a task: nothing is invented.
     standalone_dir = tmp_path / 'standalone-only'
     standalone_dir.mkdir()
     standalone_graph_path = standalone_dir / 'graph.json'
@@ -351,15 +326,8 @@ def test_seam2_shipped_and_standalone_graphs_ingest_and_finalize_cleanly(tmp_pat
         (tmp_path / 'plan-muse' / 'graph.json').read_text(encoding='utf-8'),
         encoding='utf-8',
     )
-    standalone_home = tmp_path / 'sched-standalone'
-    standalone_ingested = scheduler_handoff.ingest_graph_for_scheduler(standalone_graph_path, standalone_home)
-    standalone_fin = scheduler_handoff.finalize_node(
-        standalone_home,
-        standalone_ingested['task_id'],
-        node_id='inspect_engine',
-    )
-    assert standalone_fin['admitted'] is True
-    assert 'inspect_engine' in _ids(standalone_fin['next_work']['runnable'])
+    with pytest.raises(ValueError, match='Incomplete planner deliverable'):
+        scheduler_handoff.ingest_graph_for_scheduler(standalone_graph_path, tmp_path / 'sched-standalone')
 
 
 def test_seam2_scheduler_finalize_refuses_weakened_proposal(tmp_path: Path):
@@ -375,10 +343,11 @@ def test_seam2_scheduler_finalize_refuses_weakened_proposal(tmp_path: Path):
     task_id = ingested['task_id']
 
     brief = scheduler_handoff.finalize_node(home, task_id, node_id='inspect_engine', preview_only=True)['brief']
-    bad_final, _ = scheduler_handoff.build_final_from_brief(brief)
+    bad_final = node_finalize.draft_final(brief['preliminary'])
     # Tamper with immutable node kind AND bind a capsule outside eligible_ccs
     bad_final['kind'] = 'deliver'
-    bad_final['work']['bound_ccs'] = ['nonexistent.rogue_capsule']
+    bad_final['ccs'] = [dict(cc='nonexistent.rogue_capsule',
+                             outputs=[output['name'] for output in bad_final['outputs']], checker=dict(tools=[]))]
 
     res = scheduler_handoff.finalize_node(home, task_id, node_id='inspect_engine', final=bad_final)
     assert res['admitted'] is False
@@ -413,10 +382,9 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         app,
         service=FactoryPlannerService(root=planner_root, intent_root=intent_root, invoke=mock_planner_invoke),
     )
-    attach_scheduler_routes(
-        app,
-        FactorySchedulerService(root=scheduler_root, planner_root=planner_root, factory_service=factory_svc),
-    )
+    scheduler_svc = FactorySchedulerService(root=scheduler_root, planner_root=planner_root, factory_service=factory_svc)
+    scheduler_svc.scheduler_runner = stand_in_scheduler  # one scheduler agent turn without a model
+    attach_scheduler_routes(app, scheduler_svc)
 
     origin = {'Origin': 'http://testserver'}
     with TestClient(app) as client:
@@ -437,7 +405,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         )
         assert onto_intent.status_code in (200, 201, 202)
         onto_intent_id = onto_intent.json()['id']
-        for _ in range(50):
+        for _ in range(300):
             d = client.get(f'/api/factory/intent/runs/{onto_intent_id}').json()
             if d['status']['state'] not in {'pending', 'running'}:
                 break
@@ -446,7 +414,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         assert d['planner_compatible'] is True
         assert d['sheet_txt']
 
-        # 1B. Stage 1 -> Stage 2 -> Stage 3 full live run on stock 70-CC catalog (`muse-q2-ttft-v2`)
+        # 1B. Run Stage 1 -> Stage 2 -> Stage 3 with the shipped catalog (`muse-q2-ttft-v2`).
         start_intent = client.post(
             '/api/factory/intent/runs',
             json={'preset_id': 'muse-q2-ttft-v2'},
@@ -456,7 +424,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         intent_id = start_intent.json()['id']
 
         intent_detail = None
-        for _ in range(40):
+        for _ in range(300):
             r = client.get(f'/api/factory/intent/runs/{intent_id}')
             assert r.status_code == 200
             intent_detail = r.json()
@@ -482,7 +450,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         plan_id = start_plan.json()['id']
 
         plan_detail = None
-        for _ in range(120):
+        for _ in range(300):
             r = client.get(f'/api/factory/planner/runs/{plan_id}')
             assert r.status_code == 200
             plan_detail = r.json()

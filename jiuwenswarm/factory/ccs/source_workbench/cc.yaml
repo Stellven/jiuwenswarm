@@ -1,7 +1,9 @@
 cc: '2'
 id: factory.source_workbench
-version: 1.0.2
+version: 1.1.2
 materials:
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   verification:
@@ -10,10 +12,20 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  verifier:
+    kind: native
+    command: ['{python}', '{bundle}/verify.py']
   default:
     kind: native
     command: ['{python}', '{bundle}/run.py']
 capabilities:
+  verify_change:
+    using: verifier
+    does: Check that the exact proposed change applies to HEAD in the task-owned workbench and only edits bounded regular UTF-8 source files.
+    takes: {checkout: text, diff_path: {kind: text, optional: true}}
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read, process.exec]
   inspect:
     does: Inspect HEAD, status and bounded file paths inside the task-owned checkout.
     takes:

@@ -6,12 +6,12 @@ commands and outputs with the task.
 | Order | Stage | Check |
 | --- | --- | --- |
 | 1 | fixture | Run the capsule's unittest suite. Exercise a good diff, a commented and a missing INFO marker, a stats line missing a field, a protected-path edit, an inapplicable diff, a gate that enables by default, a gate without the literal `1` and a plain (uncached) gate read. Replay the candidate's admission and eviction against `helpers/replay_prefix.py` on the same synthetic save and load sequence: compare hits, misses, evictions and reused tokens for both policies, assert `peak_bytes` at most the limit, assert that a reused entry outlives an unreused one, that an identity mismatch never reuses, and that an over-limit entry is skipped without evicting. |
-| 2 | native CC execution | Call `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the identity is computed only behind the gate, that the victim choice excludes the entry being saved, that `-1` is replaced by a finite cap and that the allocation-failure path still shrinks the limit as stock does. |
+| 2 | native CC execution | The CC checker runs `verify` on the owned checkout and diff. Require a passing `git apply --check`, the verifier path allowlist, the protected-path scan, an added default-off gate declaration, the three INFO marker signatures with every stats field named, and a `gate_unset_silence` result of `pass` or an explained `inconclusive`. Check by inspection what the scan cannot see: that the identity is computed only behind the gate, that the victim choice excludes the entry being saved, that `-1` is replaced by a finite cap and that the allocation-failure path still shrinks the limit as stock does. |
 | 3 | compile | Review the verifier's best-effort `g++ -fsyntax-only` result for new sources and headers. Then compile every changed translation unit under the configured engine build and link a runnable binary. The server target links many translation units; build `llama-server` itself, not only the changed files. |
 | 4 | runtime acceptance | Within each frozen configuration compare plain stock, patched gate unset and patched gate set via byte-identical greedy stdout over a repeated-prefix request sequence, with `-lv 4` and a cache cap small enough to force eviction. Require one active line, one stats line, positive `hits` and `tokens_reused`, `evictions` positive, and `peak_bytes` at most the admitted cap (`check_stats.py --admitted-bytes`). Confirm from the server log that a resumed request reports a prompt-cache hit and that its output equals a fresh prefill. Run with `--cache-ram 0` and confirm `inactive` with zero counters. Run two requests with different adapter settings and confirm no state is shared. |
 | 5 | hardware measurement | If authorized, measure time to first token for repeated long prefixes, stock against the engaged component under the same frozen workload and placement with the factory's paired method. Record prompt-processing tokens avoided, expert bytes streamed during prefill and host memory. Report null or negative outcomes as measured. |
 
-Use the [CC v2 Host command](VALIDATION.md) for a receipt. The equivalent native stdin packet is
+The checker retains the host receipt or captures the native JSON reply from stdout. The host packet reserves output_dir for artifact ports. This tool declares JSON outputs; redirect stdout to verify.json for a standalone receipt. The equivalent native stdin packet is
 `{"capability":"verify","inputs":{"checkout":"/owned/llama.cpp","diff_path":"/owned/candidate.diff"}}`.
 Relative patch paths resolve from the native process working directory. Omitting
 `diff_path` checks staged, unstaged and nonignored untracked edits against HEAD.
@@ -59,14 +59,32 @@ Match model, prompt, seed, request length, placement, load mode and every flag a
 `LLAMA_PREFIX_STATE_CACHE`. Require the engagement counters in the stats line to be positive on a workload that should engage the
 component before reading any timing.
 
-## Resource admission
+## Resource admission and recovery
 
-The cap is `min(requested, admitted)`. `admitted` is the host bytes the shared ledger grants after weights, KV, compute buffers and headroom; without a ledger it is `ggml_backend_dev_memory` free bytes minus 4 GiB. `--cache-ram -1` is replaced by the admitted cap. Zero admitted bytes means `inactive (no capacity)` and the stock cache. `peak_bytes` is the largest total of cached state bytes the cache held and must never exceed the admitted cap.
+On the 128 GB unified-memory Spark, bound host admission by the smaller of Linux
+`MemAvailable` and remaining cgroup bytes. Resolve the process's actual cgroup and every
+finite ancestor limit, subtract current usage at that level, and floor at zero. Treat
+`max` as unlimited only at that level. Preserve headroom (4 GiB on this pin) and account
+for outstanding weights, KV and compute reservations once. Missing or invalid required
+measurements disable the optional path with a reason. The backend free-memory query on
+this pin returns total RAM. A snapshot can bound a request; only a shared debit held for
+the allocation lifetime reserves capacity.
+
+Put optional, fallible work behind a no-throw boundary at its engine entry, including construction, helper calls, container growth and cleanup. Check null and status returns. Roll back partial state and charges, report the reason once and resume the stock path. Keep stock input errors observable. Inject failures at the component operation and verify continued stock output and usable state.
+
+## Implementation and evidence
+
+1. Stock restore clears byte vectors, moves the prompt and erases its entry. For reuse-aware eviction retain complete target/draft snapshots behind the gate; clone slot metadata, refresh recency and apply identity to lookup, containment and obsolete removal. Include adapters/scales, model and effective cache settings. Cover alloc and update byte/token evictions, pinned live slots and an oversize save.
+
+2. Publish a save only after complete serialization. On allocation, clone, save or partial restore failure, discard incomplete state, clear the affected slot, and purge retained entries before stock lookup can bypass identity filtering. Keep the stock shrink-limit reaction. Inject failure after saving two distinct identities, then issue the other identity again.
+
+3. Bound retained state, including draft, checkpoints and transient copies, before allocation. Never encode a refused grant as zero limit, which means unlimited to stock. Preserve explicit zero and decision-model defaults, make -1 finite, distinguish an absent setting via cache_ram_explicit. Enclose ledger construction and all new failure-prone work in the recovery boundary.
+
+4. Count saves at publication, hits and reused tokens at final n_past after checkpoint fallback and the final-token logits adjustment. Exercise competition with a live slot, cancellation and draft restore. Compare actual resumed logits with fresh prefill. The retained-entry replay accepts observed resumed lengths; it does not execute serialization or stock FIFO's consuming restore.
 
 ## Gates
 
-Plain-English pass and fail conditions for a node check and a release gate. Each is checkable from the diff, the
-logs or the counters.
+Keep evidence for these component obligations with the candidate. The CC checker signs off the part at the stage the node requests.
 
 **Pass** when all of these hold:
 
@@ -74,7 +92,7 @@ logs or the counters.
 - `hits` and `tokens_reused` are positive on a repeated-prefix workload, `evictions` are positive when the cap is exceeded, and `peak_bytes` is at most the admitted cap.
 - A request under a different adapter or setting identity never resumes another identity's state.
 - With `LLAMA_PREFIX_STATE_CACHE` unset, the `prefix_state_cache: ` prefix appears nowhere in a `-lv 4` server log, stdout is byte-identical to stock, and the diff shows only one cached `getenv` check on that path.
-- With `LLAMA_PREFIX_STATE_CACHE=1`, the log carries one `prefix_state_cache: active` or `prefix_state_cache: inactive (<reason>)` line and one `prefix_state_cache: stats` line whose fields satisfy the rules in `helpers/check_stats.py`.
+- With `LLAMA_PREFIX_STATE_CACHE=1`, the log carries one `prefix_state_cache: active` or `prefix_state_cache: inactive (<reason>)` line, at most one subsequent inactive transition on an injected failure, and one `prefix_state_cache: stats` line whose fields satisfy the rules in `helpers/check_stats.py`.
 - `verify` returns `done: true` with no failed check, and every `inconclusive` or `skipped` result has a written explanation.
 
 **Fail** when any of these hold:

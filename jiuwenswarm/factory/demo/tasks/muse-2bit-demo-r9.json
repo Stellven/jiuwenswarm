@@ -20,7 +20,9 @@
   },
   "constraints": {
     "contract_immutable": true,
-    "extension_modules": ["jiuwenswarm.factory.demo.muse_r9_measure"],
+    "extension_modules": [
+      "jiuwenswarm.factory.demo.muse_r9_measure"
+    ],
     "model_runs": true,
     "local_commits": false,
     "push_or_publish": false,
@@ -76,7 +78,8 @@
         "muse_r9_measure"
       ]
     },
-    "contract_sha256": "4e663a6882215008748e2544ed62a19f84b53ecdda211623e0f29799222cfdba"
+    "contract_sha256": "ea6ff7fdecdcab2813f2fc42cd667a040e671567089cbc8b4b95caa1f35db299",
+    "contract_revision": "muse-2bit-demo-r9-nodes2"
   },
   "operator_labels": {
     "run": "Run 2 (AQBC): prefix-store launch config over accepted AQB and one same-load adjudication.",

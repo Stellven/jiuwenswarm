@@ -1,0 +1,23 @@
+# The studio image takes the app package, its lock and nothing else (allow-list).
+*
+!pyproject.toml
+!uv.lock
+!LICENSE
+!OPEN_SOURCE_SOFTWARE_NOTICE.md
+!packages/jiuwenswarm-tui/
+!jiuwenbox/
+!jiuwenswarm/
+!deploy/factory/studio_lock_git.py
+!deploy/factory/studio-entrypoint.sh
+!deploy/factory/requirements.txt
+# Rebuilt inside the image, or never packaged.
+**/node_modules/
+**/dist/
+**/.vite/
+**/test-results/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/*.egg-info/
+**/build/
+deploy/factory/secrets/

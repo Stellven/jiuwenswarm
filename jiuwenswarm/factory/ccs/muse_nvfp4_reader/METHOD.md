@@ -105,4 +105,4 @@ checkpoint: the index, the shard headers and one small range read per `_weight_s
 passed, is only cross-checked. It returns the pack manifest (`factory.pack-manifest/1`)
 that `requant_q2` and the evidence record name. Hand the pack and the three tiny packs to `wire_expert_scales`.
 
-For read-only input pinning use `inspect_scale_layout` with the checkpoint index and shard headers. Its receipt includes the scale inventory.
+Use `scale_inventory` to inspect checkpoint headers during preparation. The checker uses `inspect_scale_layout` to verify the complete index and shard inventory for the source pin.

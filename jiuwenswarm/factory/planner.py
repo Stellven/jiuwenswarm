@@ -191,7 +191,6 @@ def contract_gate(host, task_id, after, *, task=None):
         return
     by_id = {c['node_id']: c for c in contracts['nodes']}
     from .final_binding import FINAL_KIND
-    from .node_finalize import is_preliminary
     # A finalized node carries the checks of ITS OWN admitted final (this graph node, the digest pinned on it);
     # an unfinalized one carries its contract's checks. A sibling's or an earlier final's checks never count.
     final_checks = {}
@@ -211,7 +210,7 @@ def contract_gate(host, task_id, after, *, task=None):
             raise ValueError(f'Node {node["node_id"]}: no node contract {name}')
         contract = by_id[name]
         expected = check_spec(contract)
-        if node.get('final_contract') and is_preliminary(contract):
+        if node.get('final_contract'):
             expected = final_checks.get((node['node_id'], node['final_contract']))
         if node['kind'] != contract['kind'] or expected is None or node.get('check') != expected:
             raise ValueError(f'Node {node["node_id"]} must keep the kind and checks of node contract {name}'

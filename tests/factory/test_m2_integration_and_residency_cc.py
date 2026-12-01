@@ -120,16 +120,14 @@ STAR_DECOUPLED_IR = {
     'merge': {'option': 'M2', 'why': 'Serial merge of interfering feature clusters'},
     'steps': [
         {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp checkout.', 'depends_on': []},
-        {'id': 'preflight_cache', 'kind': 'investigate', 'parts': ['residency-policy'], 'objective': 'Preflight cache.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_fetch', 'kind': 'investigate', 'parts': ['expert-fetch'], 'objective': 'Preflight predictor.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_telemetry', 'kind': 'investigate', 'parts': ['telemetry'], 'objective': 'Preflight recorder.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_placement', 'kind': 'investigate', 'parts': ['placement'], 'objective': 'Preflight placement.', 'depends_on': ['inspect_engine']},
-        {'id': 'preflight_layout', 'kind': 'investigate', 'parts': ['batch-layout'], 'objective': 'Preflight mapper.', 'depends_on': ['inspect_engine']},
-        {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_cache']},
-        {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_fetch']},
-        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_telemetry']},
-        {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_placement']},
-        {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_layout']},
+        {'id': 'preflight_portability', 'kind': 'investigate',
+         'parts': ['residency-policy', 'expert-fetch', 'telemetry', 'placement', 'batch-layout'],
+         'objective': 'Check the five feature capsules on the target hardware.', 'depends_on': ['inspect_engine']},
+        {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_portability']},
+        {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_portability']},
         {'id': 'combine', 'kind': 'merge', 'objective': 'Merge integrated changes.', 'depends_on': [
             'integrate_cache', 'integrate_fetch', 'integrate_telemetry', 'integrate_placement', 'integrate_layout',
         ]},
@@ -245,7 +243,7 @@ def test_all_four_known_task_requirements_run_zero_gap_and_pass_downstream_hando
         for n in nc_doc['nodes']:
             assert n['stage'] == 'preliminary'
             assert n['work'].get('eligible_ccs')
-            assert any(s['id'] == 'bind' and s['at'] == 'work.bound_ccs' for s in n.get('slots', []))
+            assert any(s['id'] == 'bind' and s['at'] == 'ccs' for s in n.get('slots', []))
             assert node_contract.obligation_problems(n) == []
             assert node_finalize.preliminary_problems(n) == []
 
@@ -290,7 +288,13 @@ def test_all_four_known_task_requirements_run_zero_gap_and_pass_downstream_hando
         assert ingested['task_id']
         seeded_txt = json.dumps(ingested['graph'])
         assert '/Users/' not in seeded_txt and '/home/' not in seeded_txt and str(tmp_path) not in seeded_txt
-        fin = scheduler_handoff.finalize_node(sched_home, ingested['task_id'], node_id='inspect_engine')
+        preview = scheduler_handoff.finalize_node(
+            sched_home, ingested['task_id'], node_id='inspect_engine', preview_only=True,
+        )
+        fin = scheduler_handoff.finalize_node(
+            sched_home, ingested['task_id'], node_id='inspect_engine',
+            final=preview['proposal'], rationale='Admit the scheduler preview in the integration fixture.',
+        )
         assert fin['admitted'] is True, (expected_id, fin)
 
 

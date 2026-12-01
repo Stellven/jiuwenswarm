@@ -22,7 +22,52 @@ from fastapi import FastAPI, HTTPException, Request
 from jiuwenswarm.factory import ai_planner, node_contract, run_pause, scheduler, scheduler_handoff, taskgraph
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.redact import sanitize
-from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import read_json_body
+
+DEV_PROXY_PORT = '5175'  # the local web port: the dev proxy forwards from it to a loopback backend
+
+
+def _listed(name: str) -> set[str]:
+    return {item.strip().rstrip('/').lower() for item in os.environ.get(name, '').split(',') if item.strip()}
+
+
+def _loopback(address: str) -> bool:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address((address or '').strip('[]'))
+    except ValueError:
+        return (address or '').lower() == 'localhost'
+    return ip.is_loopback or bool(getattr(ip, 'ipv4_mapped', None) and ip.ipv4_mapped.is_loopback)
+
+
+def check_origin(request: Request) -> None:
+    """Guard for the run-changing scheduler routes (init, finalize, start, operator).
+
+    A browser request must come from the page's own origin. Behind a reverse proxy the page's host reaches us as
+    X-Forwarded-Host, honoured only from a trusted proxy (this machine, or an address in FACTORY_TRUSTED_PROXIES),
+    since any client can set it; FACTORY_TRUSTED_ORIGINS lists further origins. A request without an Origin is not
+    a browser's: it is accepted only from this machine or a trusted proxy."""
+    from urllib.parse import urlsplit
+    origin = request.headers.get('origin')
+    client = request.client.host if request.client else ''
+    trusted = _loopback(client) or client.lower() in _listed('FACTORY_TRUSTED_PROXIES')
+    if not origin:
+        if trusted:
+            return
+        raise HTTPException(403, 'Scheduler actions without an Origin are accepted only from this machine or a '
+                                 'trusted proxy (FACTORY_TRUSTED_PROXIES)')
+    parsed = urlsplit(origin)
+    host = (request.headers.get('host') or '').lower()
+    netloc = parsed.netloc.lower()
+    hosts = {host}
+    if trusted:
+        hosts |= {h.strip().lower() for h in (request.headers.get('x-forwarded-host') or '').split(',') if h.strip()}
+    if netloc and netloc in hosts or origin.rstrip('/').lower() in _listed('FACTORY_TRUSTED_ORIGINS'):
+        return
+    server = host.rsplit(':', 1)[0] if not host.endswith(']') else host
+    if _loopback(parsed.hostname or '') and str(parsed.port or '') == DEV_PROXY_PORT and _loopback(server):
+        return  # the local dev proxy (5175) forwarding to a loopback backend
+    raise HTTPException(403, 'Scheduler actions need a same-origin request')
 
 PREFIX = '/api/factory/scheduler'
 
@@ -64,6 +109,8 @@ class FactorySchedulerService:
         self.active_controllers: dict[str, asyncio.Task] = {}
         if factory_service is not None:
             self.bind_factory_service(factory_service)
+
+    scheduler_runner = None  # one scheduler agent turn (finalize and the run); tests inject a stand-in
 
     def bind_factory_service(self, factory_service) -> None:
         self.factory_service = factory_service
@@ -138,6 +185,8 @@ class FactorySchedulerService:
                 source_intent_id=str(intent_id) if intent_id else None,
             )
         except ValueError as exc:
+            import shutil
+            shutil.rmtree(home_dir, ignore_errors=True)  # a refused hand-off leaves nothing behind
             raise HTTPException(422, str(exc)) from None
 
         if self.factory_service is not None:
@@ -296,7 +345,12 @@ class FactorySchedulerService:
                 final=final if isinstance(final, dict) else None,
                 rationale=str(rationale) if rationale is not None else None,
                 preview_only=preview_only,
+                runner=self.scheduler_runner,  # None: the scheduler agent (scheduler_agent.run_subprocess)
             )
+        except scheduler_handoff.SchedulerUnavailable as exc:
+            raise HTTPException(503, {'message': 'The scheduler agent is not available on this machine; finalizing '
+                                      'needs it (Preview and an operator-written final do not)',
+                                      'problems': exc.problems}) from None
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         return sanitize(res)
@@ -305,6 +359,11 @@ class FactorySchedulerService:
         folder, tid, _ = self._resolve(run_id)
         if run_id in self.active_controllers:
             raise HTTPException(409, 'Controller is already running for this scheduled task')
+        if self.scheduler_runner is None:  # the run's scheduler agent turns need Codex: refuse now, not mid-run
+            from jiuwenswarm.factory.scheduler_agent import unavailable
+            if missing := unavailable(folder, tid):
+                raise HTTPException(503, {'message': 'The scheduler agent is not available on this machine; the '
+                                          'run needs it to finalize its nodes', 'problems': missing})
 
         ctrl_probe = Controller(folder)
         try:
@@ -315,6 +374,7 @@ class FactorySchedulerService:
 
         async def go():
             ctrl = Controller(folder, grants=grants)
+            ctrl.scheduler = self.scheduler_runner  # None: the scheduler agent, as for finalize
             try:
                 await ctrl.run(tid)
             except Exception as exc:
