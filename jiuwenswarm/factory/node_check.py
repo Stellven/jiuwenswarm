@@ -695,6 +695,40 @@ def different_candidates(checks):
             len({c['records_sha256'] for c in checks if 'records_sha256' in c}) > 1)
 
 
+def require_signed_candidate(name, request, signed, subject):
+    """Each sign-off covers one reserved output. Checker tools receive projections of that output."""
+    groups = []
+    for part in signed.values():
+        if name not in part['candidates']:
+            continue
+        if (part['candidates'][name] != request['candidates'][name] or
+                part['binding'] != request['binding'] or part['generation'] != request['generation']):
+            raise CheckError(f'{name}: sign-off does not cover the reserved candidate and dispatch')
+        rows = [m for m in part['measurements'] if m['output'] == name]
+        for row in rows:
+            if row['binding'] != part['binding'] or row['generation'] != part['generation']:
+                raise CheckError(f'{name}: checker measurement belongs to another dispatch or final')
+            if subject['kind'] == 'diff':
+                same = (row['head'], row['diff_sha256']) == (subject['head'], subject['diff_sha256'])
+            else:
+                same = row['refs'] == subject['refs']
+            if not same:
+                raise CheckError(f'{name}: checker measurement differs from the reserved candidate')
+        if rows:
+            groups.append(rows)
+    digests = {m['records_sha256'] for rows in groups for m in rows if 'records_sha256' in m}
+    if len(digests) > 1:
+        raise CheckError(f'{name}: the CCs checked different candidate records')
+    # Independent CC submissions can select different files from the same cited record.
+    # Within a single submission each tool receives a host projection of one verifier_inputs map.
+    for i, left in enumerate(groups):
+        for right in groups[i + 1:]:
+            for a in left:
+                for b in right:
+                    if different_candidates([a, b]):
+                        raise CheckError(f'{name}: the CCs checked different candidates')
+
+
 def accepted_entries(host, task_id, node, output):
     """All decisive, cited checks of an accepted output in declaration order."""
     task = host.get_task(task_id)
@@ -2216,10 +2250,8 @@ class NodeChecks:
                 values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
                                              likely_cause='work', severity='blocker'))
         all_measures = [m for part in signed.values() for m in part['measurements']]
-        for name in subjects:
-            shared = [m for m in all_measures if m['output'] == name]
-            if different_candidates(shared):
-                raise CheckError(f'{name}: the CCs checked different candidates')
+        for name, subject in subjects.items():
+            require_signed_candidate(name, req, signed, subject)
         from .node_contract import obligation_problems
         problems = obligation_problems(context['final'], {m['output'] for m in values['measurements']
                                                           if m.get('decided_by') == 'host_hook'})

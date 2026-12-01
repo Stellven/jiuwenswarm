@@ -450,3 +450,45 @@ def test_stageless_error_receipt_cannot_close_node(store, tmp_path, ccs, checkou
     assert verdict['outcome'] == 'error'
     with pytest.raises(ValueError, match='parser crashed'):
         update(store, 'row', node_id='integrate', state='done', evidence_ids=[verdict['obs_id']])
+def test_two_checker_tools_inspect_distinct_ports_of_one_signed_candidate(store, tmp_path, ccs):
+    import copy
+    import yaml
+    from test_node_kit_fixtures import classify_capsule
+
+    folder = ccs / 'pack'
+    manifest = folder / 'cc.yaml'
+    declaration = yaml.safe_load(manifest.read_text())
+    second = copy.deepcopy(declaration['capabilities']['verify'])
+    second['takes'] = {'manifest': 'text'}
+    declaration['capabilities']['verify_manifest'] = second
+    manifest.write_text(yaml.safe_dump(declaration, sort_keys=False))
+    classify_capsule(folder)
+    script = folder / 'run.py'
+    script.write_text(script.read_text().replace('json.load(sys.stdin)["inputs"]["pack"]',
+                                                 'next(iter(json.load(sys.stdin)["inputs"].values()))'))
+    cc, name = 'test.pack_thing', 'change'
+    doc = tiny_nodes()
+    entry = doc['nodes'][0]
+    entry['outputs'] = [dict(name=name, kind='evidence', criteria=['Verify both files.'])]
+    entry['ccs'] = [dict(cc=cc, outputs=[name], checker=dict(tools=[
+        dict(tool=cc + '.' + cap, outputs=[name]) for cap in ('verify', 'verify_manifest')]))]
+    new_task(store, tmp_path, 'pair', doc)
+    ports = {}
+    for key in ('pack', 'manifest'):
+        path = tmp_path / key
+        path.write_text(key)
+        ports[key] = str(path)
+    def candidate():
+        row = store.append_observation('pair', dict(values=dict(node_id='integrate', **ports)))
+        return {name: dict(refs={'evidence_ids': [row['obs_id']]}, verifier_inputs=ports)}
+    checks = node_check.NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
+    product = candidate()
+    signoff = checks.start('pair', 'integrate', 'cc:' + cc, candidates=product, step_claim='Measured both files',
+                           background=False)
+    assert signoff['passed'], signoff
+    assert len({m['candidate_sha256'] for m in signoff['measurements']}) == 2
+    with pytest.raises(node_check.CheckError, match='for this candidate'):
+        checks.start('pair', 'integrate', 'node', candidates={name: {'refs': candidate()[name]['refs']}}, background=False)
+    verdict = checks.start('pair', 'integrate', 'node', candidates={name: {'refs': product[name]['refs']}}, background=False)
+    assert verdict['passed'], verdict['reason']
+    update(store, 'pair', node_id='integrate', state='done', evidence_ids=[signoff['obs_id'], verdict['obs_id']])
