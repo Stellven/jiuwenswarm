@@ -1,0 +1,107 @@
+# Starter profile: proposed defaults, so a first cycle can run after onboarding.
+# Every value here is `proposed`. None has been calibrated on this factory. Replace each from a pilot
+# before relying on a result. `source` says where the number came from:
+#   policy  = already stated in sections 1 to 10
+#   records = fixed in the factory's existing RSI records (unified dictionary)
+#   rrsi    = taken from the RRSI reference repo, tuned there for benchmark harness search
+#   new     = chosen for this file, with no prior basis
+# The budget is NOT here. A human sets it in templates/budget.yaml.
+
+profile: starter
+status: proposed
+applies_to: [cc, verifier, planner]
+
+autonomy:
+  start_level: A0                                  # policy
+  suggested_ceiling: A2                            # new; the human sets the real ceiling in the budget
+  a2_needs_sound_diagnoses: 3                      # policy 07
+  a3_needs_clean_admissions: 3                     # policy 07
+  a4_needs_clean_promotions: 3                     # policy 07
+
+onboarding:
+  inspection_wall_minutes: 60                      # policy 07
+  refresh_wall_minutes: 15                         # policy 07
+
+opportunity:
+  min_runs: 3                                      # policy 02
+  min_distinct_tasks: 2                            # policy 02
+  headroom_minimum: 0.10                           # new
+  verifier_request_first: true                     # policy 02; a diagnostic request is diagnosed ahead of RSI's own opportunities
+
+verifier:
+  memory_entries_to_open: 3                        # policy 02 and 05; referee_confirmed entries
+  loosening_evidence_multiplier: 2                 # policy 05
+  loosening_needs_human: true                      # policy 05; fixed tier, not a switch
+
+planner:
+  bad_added_workflows: 3                           # policy 05
+  within_first_uses: 5                             # policy 05
+
+memory:
+  retrieval: by_cause_class_and_target             # policy 09
+  evidence_status: referee_confirmed               # policy 09; fixed tier, not a switch
+
+policy_amendment:
+  min_memory_entries: 5                            # policy 10
+  cooling_off_sessions: 10                         # policy 10
+  watch_sessions: 10                               # policy 10
+  needs_human: true                                # policy 10; fixed tier, not a switch
+
+diagnosis:
+  min_competing_causes: 2                          # policy 03
+
+experiment:
+  missing_limit: 0.10                              # rrsi (10 to 20%)
+  invalid_reruns: 1                                # rrsi
+  speed_repeats: 3                                 # architecture document
+  paired_blocks_min: 3                             # policy 04
+  run_size: {pilot: smoke, engine_experiment: standard, qualify_or_promote: full}   # policy 04
+
+critic:
+  max_repairs: 5                                   # rrsi
+
+component_qualification:
+  primary: passed_test_count                       # records
+  secondary: paired_time_at_equal_counts           # records
+  pass_count_repeats: {deterministic: 1, model_backed: 3}   # records
+  paired_rounds: 7                                 # records
+  warmup_batches: 5                                # records
+  alpha: 0.05                                      # new
+  min_pass_rate_gain: 0.05                         # records (example value)
+  min_timing_gain: 0.10                            # records (example value)
+  noise_multiplier: 2.0                            # rrsi
+  max_no_progress: 3                               # new
+
+cost_for_gain:
+  measure: median_total_tokens                     # policy 06
+  allowance: 0.10                                  # rrsi
+  extra_cost_per_additional_pass: 0.25             # rrsi
+
+guards:
+  valid_output_rate_max_drop: 0.03                 # rrsi
+  no_output_rate_max_rise: 0.02                    # rrsi
+  new_undeclared_behavior: 0                       # policy 06
+  engine_key_features: [F1, F2, F3, F4, F7]        # architecture document
+
+factory_confirmation:
+  min_fresh_tasks: 3                               # policy 06
+  hardened_verifier_probe: true                    # rrsi
+
+ledger:
+  unmeasured_failures_shown: 4                     # rrsi
+  stall_window_sessions: 3                         # rrsi
+  retirement_window_sessions: 4                    # rrsi
+
+improver:
+  budget_share: 0.20                               # policy 08
+  min_recurring_sessions: 5                        # policy 08
+  min_closed_opportunities: 10                     # policy 08
+  max_concurrent_campaigns: 1                      # policy 08
+  probation_sessions: 5                            # policy 08
+
+# Still to be supplied by people, per factory; a session cannot start without them:
+required_from_people:
+  - budget (templates/budget.yaml)
+  - hidden inputs and the replay set, held by the custodian
+  - mutable paths per object, set by the CC author (may_change)
+  - the engine key feature limits taken from the contract

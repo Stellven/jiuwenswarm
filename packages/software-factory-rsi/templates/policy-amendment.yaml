@@ -1,0 +1,28 @@
+# One amendment to the operating tier of this policy. Kept whether approved or declined; section 10.
+id: amend/<n>
+proposed_by: <policy update agent | human>
+proposed_at: <UTC>
+
+clause:
+  section: <file and rule>
+  tier: operating                   # an amendment to the fixed tier is made by people only
+  text_before: <exact text>
+  text_after: <exact text>
+
+evidence:                           # RSI memory, never the shared telemetry alone
+  memory_entries: [<mem/..., referee_confirmed>, ...]
+  policy_conflicts: [<ledger ref where a rule overrode memory>, ...]
+  reason: <for a change made by people, in place of the memory evidence>
+
+prediction:                         # registered before the amendment takes effect
+  measure: <one of RSI's measures in section 8>
+  expected: <direction and size>
+  must_not_worsen: [<measure>, ...]
+revert_when: <the later evidence that would reverse it>
+
+critic_review: {verdict: <pass|reject>, reason: <text>}
+approval: {decision: <approved|declined>, by: <human>, at: <UTC>}
+policy_version: {before: <version>, after: <version or null>}
+
+watch: {closed_sessions: <count>, prediction_held: <true|false|null>}
+reverses: <amend/... or null>       # set when this amendment reverts an earlier one

@@ -1,0 +1,19 @@
+# The one record a human fills in. Enforced by the controller, outside RSI. RSI cannot write it.
+id: budget/<n>
+set_by: <human>
+set_at: <UTC>
+expires_at: <UTC>
+
+spark_time_h: <hours of lab time>
+tokens: <total input plus output tokens>
+model_calls: <count>
+hidden_loop_queries:
+  per_session: <count>
+  lifetime: <count>                 # never reset by a new session
+concurrent_sessions: <count>
+
+improver_share: <fraction of the above reserved for improving RSI itself; section 8>
+autonomy_level_ceiling: <A0|A1|A2|A3|A4>   # the highest level RSI may reach; section 7
+
+# Reported back by the controller, never edited by hand:
+spent: {spark_time_h: <n>, tokens: <n>, model_calls: <n>, hidden_loop_queries: <n>}

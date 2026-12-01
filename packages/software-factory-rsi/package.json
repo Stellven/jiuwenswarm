@@ -1,0 +1,15 @@
+{
+  "name": "software-factory-rsi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Policy-enforced cross-run reusable capability improvement, up to the factory adapter boundary",
+  "type": "module",
+  "main": "./rsi/index.js",
+  "engines": {"node": ">=24.0.0"},
+  "bin": {"rsi": "./rsi/cli/index.js"},
+  "scripts": {
+    "test": "node --test rsi/tests/*.test.js",
+    "verify:policy": "node scripts/verify-policy.mjs",
+    "rsi": "node rsi/cli/index.js"
+  }
+}
