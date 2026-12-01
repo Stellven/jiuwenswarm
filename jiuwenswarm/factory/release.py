@@ -93,12 +93,14 @@ def recipe_digest(recipe):
     return hashlib.sha256(canonical(recipe).encode()).hexdigest()
 
 
-def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=()):
+def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=(), parts=False):
     """A weight pack: ordered members with relative names, sizes and SHA-256.
 
     ``manifest`` is a ``factory.pack-manifest/1`` file; its digests are used as they are when
     ``trust_manifest`` (each byte is verified again on receipt). Without it, ``files`` are hashed.
-    Returns ``(section, {sha256: local path})``.
+    With ``parts`` every GGUF shard also lists its header and data parts (pack_parts.py): a change of
+    metadata alone then moves only the small header part of each shard. This reads every shard once.
+    Returns ``(section, {sha256: local path, or {path, offset, length} for a part})``.
     """
     sources = {}
     members = []
@@ -134,6 +136,18 @@ def pack_section(files=None, manifest=None, root=None, trust_manifest=True, side
         sources[row['sha256']] = Path(path)
     if not members:
         raise ValueError('A pack needs at least one member')
+    if parts:
+        from .pack_parts import is_gguf, parts_of
+        for member in members:
+            path = sources[member['sha256']]
+            if member.get('role', 'shard') != 'shard' or not is_gguf(path):
+                continue
+            found = parts_of(path)
+            if found['sha256'] != member['sha256'] or found['size'] != member['size']:
+                raise ValueError(f'pack member {member["name"]}: content differs from its recorded digest')
+            member['parts'] = found['parts']
+            for part in found['parts']:
+                sources.setdefault(part['sha256'], dict(path=str(path), offset=part['offset'], length=part['size']))
     section.update(first=members[0]['name'], members=members, bytes=sum(m['size'] for m in members))
     section['format'] = 'gguf-split' if re.search(r'-00001-of-\d{5}\.gguf$', members[0]['name']) else 'files'
     return section, sources
@@ -237,8 +251,9 @@ def make(source=None, engine=None, pack=None, launch=None, workload=None, contra
 
 
 # ---- both sides -------------------------------------------------------------------------------
-def blobs(document):
-    """Every blob a release may need, as ``(role, name, sha256, size)`` descriptors."""
+def blobs(document, parts=False):
+    """Every blob a release may need, as ``(role, name, sha256, size)`` descriptors. With ``parts`` the shard
+    parts (role ``pack-part``) are listed too: they may be sent instead of a whole shard (pack_parts.py)."""
     rows = []
     source = document.get('source') or {}
     if source.get('bundle'):
@@ -247,7 +262,10 @@ def blobs(document):
     if pack.get('manifest'):
         rows.append(dict(pack['manifest'], role='pack-manifest'))
     for member in pack.get('members', []):
-        rows.append(dict(member, role='pack'))
+        rows.append({**{k: v for k, v in member.items() if k != 'parts'}, 'role': 'pack'})
+        if parts:
+            rows += [dict(name=f'{member["name"]}.{part["role"]}', sha256=part['sha256'], size=part['size'],
+                          role='pack-part') for part in member.get('parts') or []]
     engine = document.get('engine') or {}
     if engine.get('layers'):
         for key, row in [('oci-manifest', engine['manifest']), ('oci-config', engine['config'])] + \
@@ -282,6 +300,11 @@ def problems_of(document):
             found.append('pack/first: is not the first member')
         if pack['bytes'] != sum(m['size'] for m in pack['members']):
             found.append('pack/bytes: differs from the sum of the members')
+        for member in pack['members']:
+            parts = member.get('parts') or []
+            if parts and ([p['role'] for p in parts] != ['gguf-header', 'gguf-data'] or parts[0]['offset'] != 0
+                          or parts[1]['offset'] != parts[0]['size'] or sum(p['size'] for p in parts) != member['size']):
+                found.append(f'pack/members/{member["name"]}: parts must be the header then the data, covering the shard')
     launch = document.get('launch')
     if launch:
         if launch['digest'] != hashlib.sha256(canonical(launch['arms']).encode()).hexdigest():
@@ -376,7 +399,13 @@ def load_oci(view, tag=None):
     out, err = process.communicate(timeout=3600)
     if process.returncode:
         raise ValueError('docker load failed: ' + err.decode(errors='replace')[-400:])
-    return out.decode(errors='replace')
+    text = out.decode(errors='replace')
+    # A loaded image cannot carry labels: the cleanup registry names it (cleanup.py, target images).
+    from .cleanup import register
+    for line in text.splitlines():
+        if line.startswith(('Loaded image:', 'Loaded image ID:')):
+            register('images', image=line.split(':', 1)[1].strip(), source=str(view))
+    return text
 
 
 def admit(document, digest, store, *, profile=None, request_id=None, package_id=None, contract_sha256=None,

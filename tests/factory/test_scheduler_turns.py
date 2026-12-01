@@ -61,10 +61,18 @@ def test_a_spec_gap_stops_the_tries_for_an_owner_decision(planned):
     assert outcomes(planned) == ['owner_decision_needed']
 
 
+def test_a_change_elsewhere_in_the_graph_does_not_make_a_turn_stale(planned):
+    turn = scheduler.issue_turn(planned, 'pf', 'integrate', 1, deadline_s=600)
+    operator_patch(planned, 'pf', 'hold', 'build', 'downstream only')  # the graph revision moves; integrate's brief not
+    result = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'r', turn=turn['token'])
+    assert result['admitted'], result
+
+
 def test_a_turn_token_is_bound_to_its_node_brief_and_deadline(planned, monkeypatch):
     stale = scheduler.issue_turn(planned, 'pf', 'integrate', 1, deadline_s=600)
-    operator_patch(planned, 'pf', 'hold', 'integrate', 'look first')
-    operator_patch(planned, 'pf', 'release', 'integrate', 'looked')  # the plan changed after the brief
+    from jiuwenswarm.factory.taskgraph import plan_get, plan_patch
+    plan_patch(planned, 'pf', {'update': [dict(node_id='integrate', reason='planner note')]},
+               plan_get(planned, 'pf')['rev'], 1)  # this node changed after the brief
     result = scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'r', turn=stale['token'])
     assert result['outcome'] == 'stale' and any('plan changed' in p for p in result['problems'])
     forged = stale['turn_id'] + '.' + '0' * 32
