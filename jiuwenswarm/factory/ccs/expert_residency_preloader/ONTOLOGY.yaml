@@ -6,7 +6,7 @@ entities:
   engine_revision: Pinned llama.cpp revision 9048bad8d6e3a0f9f1726e238e451181c7e02613.
   ranking_input: Offline calibration N-ranking mapping (layer, expert_id) to selection frequency.
   source_tree: Owned checkout for the engine revision.
-  contract: Task contract obligations O1, O2, O4, O5, O6, O7, O10, O20.
+  contract: Residency-policy default-off parity, validated offline ranking preload, bounded cache headroom, and lease safety.
   observation_point: Structured INFO markers emitted when LLAMA_EXPERT_PRELOAD=1.
   regions:
     L4.selected_expert: selected_expert

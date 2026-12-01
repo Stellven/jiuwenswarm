@@ -78,11 +78,11 @@ def check_ranking_and_arbitration_hooks(added_code: str) -> tuple[tuple[str, str
     if not (has_share_cap and has_lease_guard):
         arb_verdict = (
             "fail",
-            "Missing cache-slot share cap (warming headroom) or active-lease guard (O10/O20)",
+            "Missing cache-slot share cap (warming headroom) or active-lease guard",
         )
     else:
         arb_verdict = (
             "pass",
-            "Bounded preload slot-share arbitration and active-lease protection verified (O10/O20)",
+            "Bounded preload slot-share arbitration and active-lease protection verified",
         )
     return rank_verdict, arb_verdict

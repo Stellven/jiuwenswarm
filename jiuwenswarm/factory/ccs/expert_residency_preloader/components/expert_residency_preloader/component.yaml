@@ -17,20 +17,20 @@ change:
     - tools/server/server-context.cpp
 supported:
   host: {name: dgx-spark, arch: aarch64, cuda_arch: sm_121}
-  models: MoE models (including Muse-Spark-Open-816B-A42B-NVFP4, 62 layers x 256 experts) with bounded expert-cache residency and mapped expert weight blocks.
+  models: Mixture-of-Experts models with bounded expert-cache residency and mapped expert weight blocks.
   dtype: any
 configuration:
   env:
     LLAMA_EXPERT_PRELOAD: '1'
-    LLAMA_EXPERT_PRELOAD_RANKING: '<path to offline N-ranking JSON>'
+    LLAMA_EXPERT_PRELOAD_RANKING: '<path to offline ranking JSON>'
     LLAMA_EXPERT_PRELOAD_MAX_SHARE: '0.50'
   source: >-
     Build the candidate in the owned checkout following GUIDE.md and METHOD.md.
     LLAMA_EXPERT_PRELOAD is strictly off by default unless set to the literal '1'.
-    When enabled, ingest the validated offline expert-frequency N-ranking before
+    When enabled, ingest the validated offline expert-frequency ranking before
     token generation, preload top-ranked (layer, expert_id) blocks within the
-    configured max_preload_share of expert-cache capacity so ahead-of-need warming
-    retains dedicated staging/eviction headroom, and never overwrite leased slots.
+    configured max_preload_share of expert-cache capacity so runtime cache fills
+    retain dedicated headroom, and never overwrite leased slots.
 engagement_checks:
   - 'INFO on startup preload: expert_residency_preloader: active seeded=<n> bytes=<n> share_cap=<f> ranking_sha256=<hex>'
   - 'INFO on bypass or invalid ranking: expert_residency_preloader: inactive (<reason>)'
@@ -39,25 +39,23 @@ correctness_obligations:
   - >-
     With LLAMA_EXPERT_PRELOAD unset (or '0'), take the unchanged stock path with
     one cached getenv check, emit zero expert_residency_preloader: log lines,
-    perform zero preloads, and preserve byte-identical token output (O6).
+    perform zero preloads, and preserve byte-identical token output.
   - >-
-    Support independent activation alone (on-preload, O7) and composed activation
-    alongside expert-fetch ahead-of-need warming and runtime_event_recorder
-    telemetry (arm on, O2, O4, O5, O10) without cross-coupling switch state.
+    Support independent switch activation via LLAMA_EXPERT_PRELOAD=1 without
+    cross-coupling unrelated runtime switches, routing decisions, or sampling.
   - >-
-    Validate the offline N-ranking schema (layer in 0..n_layer-1, expert_id in
+    Validate the offline ranking schema (layer in 0..n_layer-1, expert_id in
     0..n_expert-1, finite non-negative weight/frequency) and fail closed to
-    inactive (<reason>) on malformed or out-of-range ranking inputs.
+    inactive (<reason>) on missing, malformed, or out-of-range ranking inputs.
   - >-
     Cap preloaded slots to LLAMA_EXPERT_PRELOAD_MAX_SHARE (default 0.50) of the
-    bounded expert-cache budget so ahead-of-need warming is never starved and
-    preloaded hot experts are not immediately thrashed (O10).
+    bounded expert-cache budget so runtime cache fills are never starved and
+    preloaded hot experts are not immediately thrashed.
   - >-
     Never evict or overwrite a cache slot while a computation holds an active
-    lease on it, and never delay blocking demand reads behind preload or warming
-    reads (O20, O24, O26).
+    lease on it, and never delay blocking demand reads behind preloading.
 rollback:
-  source: Unset LLAMA_EXPERT_PRELOAD. For source rollback, revert only the preloader files/hooks in the owned checkout while preserving independent cache, predictor, and recorder hooks.
+  source: Unset LLAMA_EXPERT_PRELOAD. For source rollback, revert only the preloader files and hooks in the owned checkout while preserving stock cache behavior.
   image: Restore the retained reference binary or image and unset LLAMA_EXPERT_PRELOAD.
 acceptance:
   type: performance

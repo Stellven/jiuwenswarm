@@ -67,7 +67,13 @@ def problems(document, contract=None):
         order(nodes)
     except ValueError as exc:
         found.append(str(exc))
-    contract_inputs = set((contract or {}).get('inputs') or {})
+    ws_ext = ((contract or {}).get('extensions') or {}).get('factory.workspace-resources')
+    ws_resource_ids = {
+        str(r['id'])
+        for r in ((ws_ext.get('resources') if isinstance(ws_ext, dict) else []) or [])
+        if isinstance(r, dict) and r.get('id')
+    }
+    contract_inputs = set((contract or {}).get('inputs') or {}) | ws_resource_ids
     known_requirements = set()
     if contract:
         from .contract_v2 import arm_ids, check_ids, metric_ids

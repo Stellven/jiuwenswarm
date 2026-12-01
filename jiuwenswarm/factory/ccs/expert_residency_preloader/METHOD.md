@@ -1,14 +1,14 @@
-# Method: Offline-Ranked Pre-Generation Expert Preloading & Slot Arbitration
+# Method: Offline-Ranked Pre-Generation Expert Preloading & Slot Budgeting
 
-## 1. Off-by-Default Switch Discipline (`O6`, `O7`)
+## 1. Off-by-Default Switch Discipline
 
 - Gate variable: `LLAMA_EXPERT_PRELOAD` (default unset / `"0"`).
 - Only the exact string `"1"` enables preloading. Any other value (unset, `""`, `"0"`) takes the stock `llama.cpp` execution path with zero allocations, zero file reads, and zero `expert_residency_preloader:` log lines.
-- When `LLAMA_EXPERT_PRELOAD=1` is set without a readable valid `LLAMA_EXPERT_PRELOAD_RANKING` file, emit `expert_residency_preloader: inactive (missing_or_invalid_ranking)` and fall back cleanly to stock cache behavior without aborting unrelated arms.
+- When `LLAMA_EXPERT_PRELOAD=1` is set without a readable valid `LLAMA_EXPERT_PRELOAD_RANKING` file, emit `expert_residency_preloader: inactive (missing_or_invalid_ranking)` and fall back cleanly to stock cache behavior.
 
-## 2. Offline `N-ranking` Schema & Validation (`O2`, `O5`)
+## 2. Offline Ranking Schema & Validation
 
-Accepted JSON object structure:
+Accepted JSON object structure (`N-ranking`):
 
 ```json
 {
@@ -27,10 +27,10 @@ Validation invariants enforced before staging any expert weight block:
 2. Every entry has integer `0 <= layer < layers`, integer `0 <= expert_id < experts_per_layer`, finite `frequency >= 0`, and unique `(layer, expert_id)` keys.
 3. Entries are sorted deterministically by `(-frequency, layer, expert_id)` so ties resolve reproducibly.
 
-## 3. Multi-Feature Cache-Slot Arbitration (`O10`, `O20`, `O24`, `O26`)
+## 3. Bounded Cache-Slot Headroom & Lease Safety
 
-When composed with `routing.build_expert_demand_predictor` (`expert-fetch` warming) and `observability.build_runtime_event_recorder` (`telemetry`) inside one bounded `expert-cache` of $S$ total slots:
+Within one bounded `expert-cache` of $S$ total slots:
 
-1. **Warming Headroom Reservation**: Preloading occupies at most $S_{\text{preload}} = \lfloor S \cdot \alpha \rfloor$ slots where $\alpha = \text{clamp}(\text{LLAMA\_EXPERT\_PRELOAD\_MAX\_SHARE}, 0.05, 0.80)$ (default $\alpha = 0.50$), leaving $S - S_{\text{preload}} \ge 1$ slots available for ahead-of-need warming and demand fills when $S \ge 2$.
-2. **Demand-Read Priority**: Preloading runs strictly before request admission (startup / pre-generation) or yields immediately to any demand read in `storage-reader` (`O26`).
-3. **Active-Lease Immutability**: Neither preload seeding nor runtime eviction may overwrite or unmap a cache slot with `lease_count > 0` (`O20`, `O24`).
+1. **Runtime Headroom Reservation**: Preloading occupies at most $S_{\text{preload}} = \lfloor S \cdot \alpha \rfloor$ slots where $\alpha = \text{clamp}(\text{LLAMA\_EXPERT\_PRELOAD\_MAX\_SHARE}, 0.05, 0.80)$ (default $\alpha = 0.50$), leaving $S - S_{\text{preload}} \ge 1$ slots available for runtime cache fills when $S \ge 2$.
+2. **Demand-Read Priority**: Preloading runs strictly before request admission (startup / pre-generation) or yields immediately to any blocking demand read in `storage-reader`.
+3. **Active-Lease Immutability**: Neither preload seeding nor runtime eviction may overwrite or unmap a cache slot with `lease_count > 0`.
