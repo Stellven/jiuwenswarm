@@ -273,6 +273,7 @@ def test_conversion_preserves_policy_and_rejects_loss():
 
 
 def test_trace_packet_reads_only_the_current_attempt(run_node, store):
+    import hashlib
     import time
     checks, judge, repo = run_node
     now = time.time()
@@ -288,13 +289,16 @@ def test_trace_packet_reads_only_the_current_attempt(run_node, store):
     (folder / 'parts.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
     store.create_attempt('parts', dict(kind='build', idem_key='fixture', fingerprint='xx', request={'node_id': 'build'},
                                       history=[dict(state='queued', created=now)]))
-    assert check(run_node, 'cc:test.build_thing')['passed']
+    part = check(run_node, 'cc:test.build_thing')
+    assert part['passed']
     assert check(run_node, 'node')['passed']
     traces = judge.calls[-1][1]['traces']
     assert traces['turns'] == [3]
     assert [e['event'] for e in traces['events']] == ['turn.start', 'turn.end']
-    assert [s['claim'] for s in traces['step_history']] == ['source updated']
-    assert traces['tool_results'] == [dict(call_id='3', result='result-3')]
+    history, = traces['step_history']
+    assert history['step_claim'] == 'source updated'
+    assert history['receipt'] == part['obs_id']
+    assert traces['tool_results'] == [dict(call_id='3', result_sha256=hashlib.sha256(b'result-3').hexdigest())]
     assert traces['jobs'][0]['kind'] == 'build'
     assert traces['step_claims'] == {'test.build_thing': 'source updated'}
 

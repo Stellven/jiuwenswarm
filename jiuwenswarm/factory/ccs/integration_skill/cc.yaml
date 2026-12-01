@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.integration_skill
-version: 1.2.2
+version: 1.2.3
 materials:
   checker:
     path: CHECKER.md

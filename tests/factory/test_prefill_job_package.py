@@ -54,7 +54,7 @@ def job(tmp_path, monkeypatch):
 def test_actual_host_prefill_job_evidence_method_component_qualification_chain(job):
     host, release, home, contract, call = job
     declaration, bundle = host.release(release)
-    assert declaration['version'] == '1.2.2'
+    assert declaration['version'] == '1.2.3'
     roles = read_audience_roles(declaration, bundle)
     assert roles['materials']['component'] == {'kind': 'component', 'for': 'both'}
     assert roles['materials']['integration'] == {'kind': 'skill', 'for': 'actor'}

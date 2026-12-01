@@ -609,8 +609,10 @@ def _decision_history(host, task_id, graph):
             if 'subjects' not in row or row['state'] != 'finished':
                 continue
             if row['output'] == 'node':
-                verdicts[row['outcome'] + '_count'] += 1
+                count = row['outcome'] + '_count'
+                verdicts[count] = verdicts.get(count, 0) + 1
                 verdicts['records'].append(dict(id=row['obs_id'], verdict=row['outcome'],
+                                                reason=row.get('reason'),
                                                 issues=_bounded(row.get('issues', []), 1500, _evidence_how(row['obs_id']))))
                 continue
             cc = row['output'].removeprefix('cc:')
@@ -625,11 +627,15 @@ def _decision_history(host, task_id, graph):
     return capsule_history, verdict_history
 
 
-def _capsules(known, eligible, used, file_chars):
+def _capsules(known, eligible, used, file_chars, *, advisory=False):
     out = {}
     for cc, entry in known.items():
         if eligible and cc not in eligible:
-            continue
+            if not advisory:
+                continue
+            if cc not in used:
+                out[cc] = dict(entry, reading=f'Read the capsule with factory.scheduler.capsule {{"id": "{cc}"}}.')
+                continue
         try:
             item = capsule_view(cc, entry, file_chars)
         except Exception as exc:  # noqa: BLE001 - a broken capsule folder must not stop the brief
@@ -672,7 +678,7 @@ def _failure_view(host, task_id, node, contracts):
     return dict(current_final=current, draft_final=current, failure=dict(
         failed_check=failed['obs_id'] if failed else None,
         issues=(failed or {}).get('issues', []),
-        capsule_findings=(failed or {}).get('repair', {}).get('findings', []),
+        capsule_findings=(failed or {}).get('repair', {}).get('findings', (failed or {}).get('findings', [])),
         reason=(failed or {}).get('reason'),
         decision=_bounded((failed or {}).get('agent_reply'), RECORD_CHARS, _evidence_how((failed or {}).get('obs_id', ''))),
         check=_record(host, task_id, failed['obs_id'], RECORD_CHARS) if failed else None,
@@ -729,9 +735,10 @@ def finalize_brief(store, task_id, node_id):
         raise ContractUnavailable(f'Cannot read task contract {task["contract_id"]} for the scheduler brief: {exc}') from exc
     plan, neighbours = _plan_view(host, task_id, graph, contracts, node_id, prelim)
     known = catalog()
-    from .scheduler import selected_catalog
+    from .scheduler import planner_binding_advice, selected_catalog
     known.update({cc: dict(pin, purpose='Qualified capsule for this node')
                   for cc, pin in selected_catalog(host, task_id, node_id).items()})
+    planner_advice = planner_binding_advice(host, task, prelim)
     eligible = (prelim.get('work') or {}).get('eligible_ccs')
     used = _bound_in_run(host, task_id, graph, contracts, node_id)
     capsules, verdicts = _decision_history(host, task_id, graph)
@@ -739,7 +746,8 @@ def finalize_brief(store, task_id, node_id):
                  task=_task_view(task, contract, contracts), plan=plan, neighbours=neighbours,
                  briefing=prelim.get('briefing'), preliminary=prelim, draft_final=draft_final(prelim),
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
-                 budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts)
+                 budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
+                 **({'planner_binding_advice': True} if planner_advice else {}))
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
     limits = fixed['draft_final'].get('node_limits', {})
@@ -760,7 +768,7 @@ def finalize_brief(store, task_id, node_id):
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(known, eligible, used, file_chars),
+            capsules=_capsules(known, eligible, used, file_chars, advisory=planner_advice),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
                         brief_chars=BRIEF_CHARS,
                         **({'trimmed': f'Bounds tightened {level} step(s) to keep the brief under {BRIEF_CHARS} '
@@ -769,8 +777,10 @@ def finalize_brief(store, task_id, node_id):
                     'factory.scheduler.evidence {"id", "offset"?} reads any record of this task in full.',
             rule='The final contract may be more concrete or stricter than the preliminary one, never weaker. '
                  'Fill every slot, keep every criterion word for word, keep limits at or under the ceiling, '
-                 'bind eligible capsules in ccs, declare checker.tools, and choose a single node verifier. If the preliminary contract cannot be met as written, do not '
-                 'propose; report it as a spec gap.',
+                 'bind capsules in ccs, declare checker.tools, and keep the single node verifier. If the preliminary contract cannot be met as written, do not '
+                 'propose; report it as a spec gap.'
+                 + (' The native planner capsule shortlist is advice. The catalog includes other binding choices.'
+                    if planner_advice else ''),
             # Kept at the top level as in brief 1: refusals of this node, earlier finals and failures of this node
             # contract, operator inputs, constraints and resources.
             refusals=[dict(problems=r['problems'], rationale=r['rationale'], by=r['by'])

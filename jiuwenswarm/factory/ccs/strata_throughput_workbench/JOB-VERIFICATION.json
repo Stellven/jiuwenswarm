@@ -12,12 +12,13 @@
         "tests/__init__.py": "bcc7792f259b344cb18e9a069bdcc1fd103aaf7436a9f23c935d0707ab6002ca",
         "tests/conftest.py": "e335de54163b1f87d2a2499395efd854b9e122e0013cbdcb3dfb73e039d786ca",
         "tests/benchmark_case_assets.py": "d0221e7651571fb3a56e95e3182dded6031f1ab414c11006433508cb02c69ee1",
-        "tests/factory/conftest.py": "76e88379d1dc6cf665edcd708a6ab2601c5374a956eb99026865cd19de068a39",
+        "tests/factory/conftest.py": "cf91000feba7ef983964d41b53767f5079b3ebf6a178b63869d4803f6aadd062",
         "tests/factory/test_strata_prefill.py": "1002d58f3fe0de0bfe3bd8b8f64ac77e8a267b43598d2ca4695cf0ec5b23c19f",
         "tests/factory/test_strata_components.py": "d16198f527dbace7c770d296f08a137e453827669b00f6d305a4010ecf67cfd2",
         "tests/factory/test_benchmark.py": "98440219149b19b885801f8a7d79b3a6a41a3ce1a6265261de714d0d67520422",
         "tests/factory/test_benchmark_analysis.py": "75536d949546a28eecb93f55804a5e90dc1c0a0a4176101bf47ef712bdb2889d",
-        "pytest.ini": "adbd1ec07fb648100ffacb8f24794b62cb8538beb1fe3ed6e3028fa13564b602"
+        "pytest.ini": "adbd1ec07fb648100ffacb8f24794b62cb8538beb1fe3ed6e3028fa13564b602",
+        "tests/factory/test_node_kit_fixtures.py": "839ddea8d76306fba9c8b1967a05fe645437ba17cd984514894f01d186aff4ac"
       }
     }
   ]

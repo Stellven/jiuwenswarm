@@ -201,9 +201,14 @@ def test_reopen_drops_the_final_and_its_check(prelim):
     assert 'final_contract' not in node and node['check'] == node_contract.check_spec(preliminary_nodes()['nodes'][0])
     with pytest.raises(ValueError, match='admitted final'):
         update(store, 'pf', node_id='integrate', state='done', evidence_ids=[old['obs_id']])
+    changed = good_final()
+    changed['ccs'][0]['checker']['tools'][0]['inputs']['tolerance'] = 1
+    refused = scheduler.finalize(store, 'pf', 'integrate', changed, 'change a pinned checker input')
+    assert not refused['admitted'] and any('pinned input' in p for p in refused['problems'])
     tighter = good_final()
-    tighter['ccs'][0]['checker']['tools'][0]['inputs']['tolerance'] = 1
+    tighter['outputs'][0]['criteria'].append('The reopened change still preserves the default.')
     second = scheduler.finalize(store, 'pf', 'integrate', tighter, 'tighter after the reopen')
+    assert second['admitted'], second
     assert final_binding.current_final(store, 'pf', 'integrate')['generation'] > 0
     with pytest.raises(ValueError, match='sign-off'):  # the pre-reopen check no longer counts
         update(store, 'pf', node_id='integrate', state='done', evidence_ids=[old['obs_id']])

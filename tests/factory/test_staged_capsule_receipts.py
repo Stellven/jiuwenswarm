@@ -105,7 +105,8 @@ def test_vector_replay_checks_each_comparison(tmp_path, vectors, change, statuse
                      artifact_sha256={n: hashlib.sha256(b).hexdigest() for n, b in artifacts.items()}))
     checks = rows(receipt, change is None, NATIVE)
     assert [checks['output_vectors'], checks['producer_reference']] == statuses
-    assert assess(receipt, NATIVE)[1] == (None if change == 'missing' else NATIVE)
+    # Both comparisons must pass before the node can receive credit for this stage.
+    assert assess(receipt, NATIVE)[1] == (NATIVE if change is None else None)
 
 
 @pytest.mark.parametrize('chunk,passed', [(1024, True), (2048, False)])

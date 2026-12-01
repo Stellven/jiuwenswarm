@@ -706,12 +706,13 @@ def catalog():
     CC v2 declarations carry no top-level purpose; it then comes from the capsule's own doc (the
     description in its front matter, or its first paragraph)."""
     import yaml
+    from .cc_declaration import parse_declaration
     from .scheduler_brief import ccs_root, doc_purpose
     found = {}
     root = ccs_root()
     for path in sorted(set(root.glob('*/cc.yaml')) | set(root.glob('*/components/*/cc.yaml'))):
         try:
-            declaration = yaml.safe_load(path.read_text(encoding='utf-8'))
+            declaration = parse_declaration(path.read_text(encoding='utf-8'))
         except (OSError, yaml.YAMLError):
             continue
         if isinstance(declaration, dict) and declaration.get('id'):
@@ -750,12 +751,22 @@ def finalize_brief(store, task_id, node_id):
     return brief
 
 
-def proposal_problems(contract, document, prelim, final, known, task=None):
+def planner_binding_advice(host, task, prelim):
+    """Recognize the pinned preliminary contract installed by the native handoff."""
+    from pathlib import Path
+
+    return (any(slot['at'] == 'ccs' for slot in prelim.get('slots', []))
+            and bool((task.get('constraints') or {}).get('contract_sha256'))
+            and bool(task.get('contract_id'))
+            and Path(task['contract_id']) == host.home / 'planner_handoff' / 'contract.json')
+
+
+def proposal_problems(contract, document, prelim, final, known, task=None, *, planner_advice=False):
     """Why a proposal cannot be admitted: its shape first (node_finalize.shape_problems inside check_final), then
     never-weaker against the preliminary contract, then the whole node-contract document with the final in place."""
     from .node_contract import problems
     from .node_finalize import check_final
-    found = check_final(prelim, final, known_ccs=set(known))
+    found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice)
     if found:
         return found
     if document and contract_node_named(document, prelim['node_id']) is not None:
@@ -787,7 +798,8 @@ def assess_proposal(host, task, document, prelim, final, rationale, worker_brief
             return [f'{work_cap} is outside the qualified actor capabilities'], 'refused', known
         with dispatched_catalog(host, task['task_id'], capsule_roots(selected)):
             found = proposal_problems(load_for_task(task, task['contract_id']) if document else None,
-                                      document, prelim, final, known, task)
+                                      document, prelim, final, known, task,
+                                      planner_advice=planner_binding_advice(host, task, prelim))
         return found, 'refused', known
     except Exception as exc:  # a host crash has its own durable turn outcome
         return [f'{type(exc).__name__}: {exc}'], 'host_error', {}
@@ -1141,7 +1153,7 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
     node contract (same contract, inputs and capsule releases) is refused: something must change.
     """
     from .node_contract import check_spec
-    from .node_finalize import EDITS_FORMAT, diff, digest, edits
+    from .node_finalize import EDITS_FORMAT, check_revision, diff, digest, edits
     from .scheduler_actions import attempts_used, max_attempts, require_running
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
@@ -1166,6 +1178,8 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
             raise ValueError('Finalize a node when it can run; waiting for ' + ', '.join(unfinished))
         final_digest = digest(final) if isinstance(final, dict) else None
         prelim_digest = digest(prelim)
+        name = node.get('node_contract') or node_id
+        earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == name]
         turn_id = turn.split('.')[0] if isinstance(turn, str) else None
         owner = _owner_problems(host, task, task_id, node)
         stale = turn_problems(host, task_id, turn, node, prelim_digest, graph) if turn is not None else []
@@ -1182,10 +1196,17 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                               'the planner or the contract owner decides'], 'owner_decision_needed'
         else:
             found, outcome, known = assess_proposal(host, task, contracts, prelim, final, rationale, node_id=node_id)
+            if not found and node.get('checks_after'):
+                previous = next((r for r in reversed(earlier) if r['node_id'] == node_id
+                                 and r['preliminary_digest'] == prelim_digest), None)
+                if previous:
+                    try:
+                        found = check_revision(prelim, previous['final'], final, known_ccs=set(known))
+                    except Exception as exc:  # match the host-error handling of the preliminary comparison
+                        found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
             if not found:
                 identity = _attempt_identity(host, task, graph, node, prelim, final, known)
         if not found and not unfinished:
-            earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == (node.get('node_contract') or node_id)]
             if _repeated(host, task_id, earlier, identity) and not node.get('checks_after'):
                 found = ['an identical final contract (same contract, inputs and capsule releases) already ran for '
                          f'{node.get("node_contract") or node_id} without completing; something must change']
@@ -1202,7 +1223,6 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                       **identity, turn_id=turn_id,
                       generation=node.get('checks_after'), created=now,
                       **({'ahead_of': unfinished} if unfinished else {}))
-        earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == (node.get('node_contract') or node_id)]
         host._insert('observations', dict(
             obs_id=f'{task_id}:final:{node_id}:{len(earlier) + 1}:{final_digest[:12]}', task_id=task_id,
             source_artifacts=[], kind=FINAL_KIND, values=record, error={}, host_run={}, confidence=None,

@@ -342,8 +342,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 key = item['node_id']
                 if key in busy or key in stuck:
                     continue
-                if item['check_id'] in failed_retries:
-                    # A recovered check that returned a verdict gets the same revision opportunity as in serial.
+                if item['check_id'] in failed_retries or item['attempts'] >= item['max_attempts']:
+                    # Reconcile recovered checks and record exhausted attempts before evaluating generic halts.
                     inflight['revise', key] = asyncio.create_task(scheduler_node(key, item['check_id']))
                     busy.add(key)
             if not any(kind in {'finalize', 'revise'} for kind, _ in inflight):

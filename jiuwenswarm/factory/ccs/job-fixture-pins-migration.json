@@ -1,0 +1,75 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_streaming/cc.yaml",
+      "from_version": "2.2.2",
+      "from_release": "5e2c0e55fcb7b3c8fbe21b0270d26d9081abe6dfc1cec33a632b5ae5fa02f522",
+      "from_commit": "2d2e1199765364400211d0292656db24a0e0af60",
+      "to_version": "2.2.3",
+      "to_release": "73d6363ffa0bbe7e155cd53ee87fd16c0aa1ff2e1039fd85d2e27e8f8e51fbe9",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Qualify current development fixtures with explicit hashes for their updated tests and shared pytest fixture import."
+    },
+    {
+      "path": "integration_skill/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "5ef832b971877d33711c3c54e3bc86467d86409ca9c9ab5f9736a3a4a0afdc2a",
+      "from_commit": "2d2e1199765364400211d0292656db24a0e0af60",
+      "to_version": "1.2.3",
+      "to_release": "32519cbc1df3b5849c05ad2f604c910a9c094f45579962da6ab2391eb78a6fd2",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Qualify current development fixtures with explicit hashes for their updated tests and shared pytest fixture import."
+    },
+    {
+      "path": "strata_prefill_workbench/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "05ea782f6a93e0694c122637be51c6d0efcbc00eddfbaf5f0a53060dfaa44e84",
+      "from_commit": "2d2e1199765364400211d0292656db24a0e0af60",
+      "to_version": "1.2.3",
+      "to_release": "68dfd837bcee39f0b8cf999182515eabb3b1ccb630cb2724633c4c531147eb59",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Qualify current development fixtures with explicit hashes for their updated tests and shared pytest fixture import."
+    },
+    {
+      "path": "strata_throughput_workbench/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "8d30ea45b73fdbe9655bc7df4d2bea06e9cdcffbc8786fc68294ecfdd4652a41",
+      "from_commit": "2d2e1199765364400211d0292656db24a0e0af60",
+      "to_version": "1.2.3",
+      "to_release": "97321d5e63bcaae318bb1351709bfc1e54ce59c655930d4e6969d161c48f83d7",
+      "changed_files": [
+        "JOB-VERIFICATION.json",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Qualify current development fixtures with explicit hashes for their updated tests and shared pytest fixture import."
+    },
+    {
+      "path": "inference_lab/cc.yaml",
+      "from_version": "1.3.2",
+      "from_release": "951817c5ec13dfbaa80527afb11a26702b8658c907d5066a6cf2a5099c30576f",
+      "from_commit": "2d2e1199765364400211d0292656db24a0e0af60",
+      "to_version": "1.3.3",
+      "to_release": "749031c8f78eb45f3543ede7e6a400d724c183035f096eed679669e9fe4dd162",
+      "changed_files": [
+        "VERIFICATION-UNITS.json",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Qualify current development fixtures with explicit hashes for their updated tests and shared pytest fixture import."
+    }
+  ]
+}

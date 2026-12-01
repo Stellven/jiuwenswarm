@@ -11,11 +11,14 @@ criterion, requirement ID, predecessor obligation, and authority limit. Fill eac
 slot with a concrete value grounded in the cited evidence. Keep or tighten bounded
 inputs and keep node limits within the declared ceilings.
 
-Bind the eligible capsules you need as ccs entries. Each entry names its capsule,
+Bind the capsules you need as ccs entries. The native planner handoff's capsule
+shortlist and tool-free suggestions in a binding slot are advice. Consider other
+cataloged capsules if the brief marks that shortlist as advice. Eligibility on a
+hand-authored task contract remains a restriction. Each entry names its capsule,
 the outputs on which it works, and checker.tools for any contracted checker
 capabilities and their output coverage. Read the capsule's actor and checker
-materials to make that choice. Retain all binding, checker, output, stage, seal, and
-input floors already in effect. Keep the single node verifier enabled.
+materials to make that choice. Retain task checker tools, output coverage, stage,
+seal, and input floors. Keep the single node verifier enabled.
 
 Write output criteria that the verifier can evaluate from the candidate and its
 evidence. The current node-verifier session supplies the blocking verdict on the
@@ -31,16 +34,20 @@ the graph waits for those dependencies before it freezes accepted inputs and dis
 ## Repair decisions
 
 Capsule-check failures first go to the actor as repair findings under the same final.
-You receive a revise turn when the node verifier fails or the actor's fix turns are
-exhausted. Read the node verdict issues, capsule sign-off history, host measurements,
+You receive a revise turn when the node verifier fails, the actor's fix turns are
+exhausted, or a reviewer remains inconclusive after the host's bounded retries.
+Read the node verdict issues, capsule sign-off history, host measurements,
 outputs and traces. The evidence capability reads full records and artifacts when
 the brief has paged them. The capsule capability reads catalog materials and tools.
 
 Choose one action and record the reason and evidence.
 
-- Revise the final for another attempt. Add criteria, strengthen the applicable
-  checker stages, bind an eligible complementary capsule, or give the actor more
-  precise guidance. Include a worker brief that names what failed and what to change.
+- Revise the final for another attempt. Use the evidence to correct a mistaken
+  assignment, replace a scheduler-selected checker tool with no explicit stage,
+  seal or input pin with another tool covering its output, or clarify the evidence
+  the actor needs to submit. Include a worker brief that names what failed and what
+  to change. Every new attempt needs current passing capsule sign-offs and a
+  passing node verdict.
 - Request a capsule fix, revision, or new capsule when the needed operation is absent.
   Cite the failing capsule, release, rule and evidence where available. The node waits
   for the qualified release returned for that request.
@@ -60,7 +67,7 @@ turn deadline. Re-read the brief on a fresh turn if the plan or deciding failure
 The revise capability takes node_id, final, rationale, and an optional worker_brief.
 A worker brief has what_failed, what_to_change, evidence_ids, and optional cc_sections
 with the capsule ID and its actor material path or section. Each repair stays within
-the planner's slot ranges and the current final's checker and criterion floors.
+the planner's slot ranges, task criteria, prior output coverage and checker floors.
 
 The cc_request capability takes node_id, kind, target, evidence_ids and why. Supply
 a capability description for a new capsule. FACTORY_CC_FACTORY receives the request

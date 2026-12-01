@@ -17,8 +17,7 @@ contract, never weaker.
 * Identity stays: node_id, kind, objective, predecessors, inputs and hands_to are unchanged
   (``inputs`` and ``predecessors`` as sequences).
 * Sets: requirement ids, evidence obligations and criteria of an output only grow; the authority
-  ceiling's effects only shrink; ``work.eligible_ccs`` stays the same set. Verifiers are keyed by
-  output and capability. Every output, criterion (verbatim) and verifier stays.
+  ceiling's effects only shrink. Every output, criterion (verbatim) and task checker stays.
 * A verifier keeps its capability, seal and minimum declared stage, and a review is never switched off
   or made weaker (none < advisory < blocking). Each pinned verifier input stays exactly equal
   (opaque nested values and digests included), unless the preliminary contract declares a
@@ -30,8 +29,10 @@ contract, never weaker.
 * node_limits never exceed the preliminary values; limits may be added. Workspace access only narrows.
 * Every slot is filled, within its declared range, and the final contract declares no slots. A
   criteria slot needs at least one criterion that is not already in the preliminary contract.
-* ``ccs`` names the capsules the scheduler binds: known capsules, inside
-  ``work.eligible_ccs`` when the preliminary contract lists them.
+* ``ccs`` names the cataloged capsules the scheduler binds. Hand-authored
+  ``work.eligible_ccs`` limits those choices. The native planner's binding shortlist is advisory.
+  A revision retains prior output coverage and explicit tool floors and can replace a
+  scheduler-selected tool with another tool on that output.
 
 ``diff`` is the readable change list (path, before, after) shown in briefs and boards. ``edits``
 is the lossless record: ordered add/remove/replace operations with array positions, so
@@ -354,7 +355,7 @@ def _direction_problems(path, spec, before, after):
     return []
 
 
-def check_final(prelim, final, *, known_ccs=None):
+def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
     """Every reason the proposed final contract may not replace the preliminary one; empty to admit."""
     if isinstance(prelim, dict) and 'verifiers' in prelim:
         return [V1_CONVERSION_REQUIRED]
@@ -363,14 +364,22 @@ def check_final(prelim, final, *, known_ccs=None):
     found = shape_problems(final)
     if found:
         return found
-    return _compare(prelim, final, known_ccs)
+    return _compare(prelim, final, known_ccs, planner_advice=planner_advice)
+
+
+def check_revision(prelim, previous, final, *, known_ccs):
+    """Check prior commitments after the proposed final passed preliminary admission."""
+    before = dict(previous, stage=PRELIMINARY)
+    if 'bounds' in prelim:
+        before['bounds'] = prelim['bounds']
+    return _compare(before, final, known_ccs, revising=True)
 
 
 def _texts(values):
     return {canonical(v) for v in values or []}
 
 
-def _compare(prelim, final, known_ccs):
+def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
     found = []
     if final.get('stage') != FINAL:
         found.append('the final contract must say stage: final')
@@ -400,7 +409,7 @@ def _compare(prelim, final, known_ccs):
         if lost:
             found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost))
 
-    found.extend(retained_checks(prelim, final, prelim['node_id']))
+    found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising))
 
     before_limits, after_limits = prelim.get('node_limits') or {}, final.get('node_limits') or {}
     for key, value in before_limits.items():
@@ -423,7 +432,7 @@ def _compare(prelim, final, known_ccs):
             found.append(f'authority_ceiling.workspace: may not be wider than {before_ceiling["workspace"]}')
 
     before_work, after_work = prelim.get('work') or {}, final.get('work') or {}
-    if before_work.get('capability') and 'work.capability' not in slots \
+    if not revising and before_work.get('capability') and 'work.capability' not in slots \
             and not same(after_work.get('capability'), before_work['capability']):
         found.append(f'work.capability must stay {before_work["capability"]}')
     bound = [entry['cc'] for entry in final['ccs']]
@@ -431,7 +440,7 @@ def _compare(prelim, final, known_ccs):
         found.append('ccs: the final contract binds at least one capsule')
     else:
         eligible = before_work.get('eligible_ccs')
-        if eligible:
+        if eligible and not (planner_advice or revising):
             outside = [c for c in bound if c not in eligible]
             if outside:
                 found.append('ccs outside work.eligible_ccs: ' + ', '.join(outside))
@@ -439,7 +448,7 @@ def _compare(prelim, final, known_ccs):
             unknown = [c for c in bound if c not in known_ccs]
             if unknown:
                 found.append('ccs names unknown capsules: ' + ', '.join(unknown))
-    if 'eligible_ccs' in after_work and (before_work.get('eligible_ccs') is None
+    if not revising and 'eligible_ccs' in after_work and (before_work.get('eligible_ccs') is None
                                          or _texts(after_work['eligible_ccs']) != _texts(before_work['eligible_ccs'])):
         found.append('work.eligible_ccs stays as the planner set it')
 

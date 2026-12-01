@@ -49,7 +49,7 @@ def test_no_run_yet_and_corrupt_state_are_distinct(planned):
 @pytest.mark.parametrize('state', [
     dict(turns=3, active_s=30, tick=95), dict(turns=9, active_s=30, tick=None), dict(turns=2, started=10),
 ])
-def test_budget_matches_controller_active_paused_and_legacy(store, tmp_path, monkeypatch, state):
+def test_budget_matches_controller_active_paused_and_legacy(store, tmp_path, monkeypatch, state, contract_capsules):
     store.create_task(dict(task_id='budget', objective='o', contract_id=write_contract(tmp_path, preliminary_nodes()),
                            budget=dict(max_turns=8, wall_clock_s=80)))
     task = store.get_task('budget')
@@ -60,7 +60,7 @@ def test_budget_matches_controller_active_paused_and_legacy(store, tmp_path, mon
     assert brief(store, 'budget')['budget_left'] == controller._remaining(task, state)
 
 
-def test_budget_honors_shared_campaign_caps(store, tmp_path, monkeypatch):
+def test_budget_honors_shared_campaign_caps(store, tmp_path, monkeypatch, contract_capsules):
     store.create_task(dict(task_id='owner', objective='o', budget=dict(max_turns=12, wall_clock_s=300), created=1000))
     store.create_task(dict(task_id='sibling', objective='o', constraints=dict(campaign_budget_owner='owner')))
     store.create_task(dict(task_id='child', objective='o', contract_id=write_contract(tmp_path, preliminary_nodes()),
@@ -111,38 +111,52 @@ def test_request_history_follows_node_less_results_to_the_host_request(planned):
     assert actions[-1]['values']['outcome'] == 'revised'
 
 
-def test_verifier_history_counts_finished_node_checks_by_historical_release(planned):
+def test_capsule_and_node_histories_report_their_own_finished_decisions(planned, tmp_path):
+    from jiuwenswarm.ccv2.ccv2 import Host, load
+    import shutil
+    import yaml
+
+    candidate = tmp_path / "release-under-test"
+    shutil.copytree(scheduler_brief.ccs_root() / "thing", candidate)
+    manifest = candidate / "cc.yaml"
+    declaration = load(manifest)
+    host = Host(planned.home / "ccstore")
     assert scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'first admission')['admitted']
-    verifier = 'test.build_thing'
-    for index, version in enumerate(['1.0', '1.1']):
-        pin = dict(version=version, release=str(index) * 64)
-        record(planned, 'node_dispatch_binding', dict(node_id='build', digest=f'bind{index}', final_digest='final',
-                                                       releases={verifier: pin, 'bound.only': dict(pin)}))
-        for outcome in (['pass', 'fail', 'error'] if index == 0 else ['pass']):
-            values = dict(node_id='build', binding=f'bind{index}', output='change', state='finished',
-                          entry=dict(verifier=verifier + '.verify'), passed=outcome == 'pass', outcome=outcome)
-            if outcome != 'error':
-                values['verifier'] = dict(cc=verifier, release=pin['release'], passed=True)
-            record(planned, 'node_check', values, host=False)  # NodeChecks._record has an empty host_run
-        record(planned, 'node_check', dict(values, state='running', passed=False))
-    history = brief(planned)['verifier_history']
-    assert [history[verifier][k] for k in ('passed', 'failed', 'errored')] == [2, 1, 1]
-    assert history[verifier]['releases'] == [
-        dict(release='0' * 64, version='1.0', passed=1, failed=1, errored=1),
-        dict(release='1' * 64, version='1.1', passed=1, failed=0, errored=0)]
-    assert history['bound.only']['passed'] == history['bound.only']['failed'] == history['bound.only']['errored'] == 0
-    assert history[CC]['releases'][0]['version'] == scheduler.catalog()[CC]['version']
-    assert history[CC]['releases'][0]['release'] is None  # admission alone has no release pin
+    releases = []
+    for index, outcomes in enumerate([['pass', 'fail', 'error'], ['pass']]):
+        version = f'1.{index}.0'
+        manifest.write_text(yaml.safe_dump(dict(declaration, version=version), sort_keys=False))
+        pin = dict(version=version, release=host.prepare(candidate))
+        releases.append(pin)
+        binding = f'bind{index}'
+        record(planned, 'node_dispatch_binding', dict(node_id='build', node_contract='build', digest=binding, final_digest='final',
+                                                      releases={CC: pin}))
+        for outcome in outcomes:
+            values = dict(node_id='build', output=f'cc:{CC}', binding=binding, subjects={},
+                          state='finished', passed=outcome == 'pass', outcome=outcome,
+                          findings=[dict(detail=f'capsule {outcome}')])
+            latest = record(planned, 'node_check', values)
+        record(planned, 'node_check', dict(values, state='running'))
+    verdict = record(planned, 'node_check', dict(node_id='build', output='node', subjects={}, state='finished',
+                                                passed=False, outcome='fail', issues=['artifact incomplete']))
+    result = brief(planned)
+    history = result['capsule_history']['build'][CC]
+    assert [history[k] for k in ('pass_count', 'fail_count', 'error_count')] == [2, 1, 1]
+    assert history['releases'] == releases
+    assert history['latest']['id'] == latest and history['latest']['findings'] == [dict(detail='capsule pass')]
+    node = result['node_verdict_history']['build']
+    assert [node[k] for k in ('pass_count', 'fail_count', 'error_count')] == [0, 1, 0]
+    assert node['records'][0]['id'] == verdict and node['records'][0]['issues'] == ['artifact incomplete']
+    admitted = result['capsule_history']['integrate'][CC]
+    assert admitted['pass_count'] == 0 and admitted['releases'][0]['version'] == scheduler.catalog()[CC]['version']
 
 
-def test_legacy_verifier_receipt_resolves_version_from_its_sealed_release(planned):
-    from jiuwenswarm.ccv2.ccv2 import Host
-    capsule = scheduler.catalog()[CC]
-    release = Host(planned.home / 'ccstore').prepare(scheduler_brief.ccs_root() / capsule['folder'])
+def test_host_measurement_alone_grants_no_capsule_signoff_or_node_verdict(planned):
     record(planned, 'node_check', dict(node_id='build', output='sources', state='finished', passed=True,
-                                       verifier=dict(cc=CC, release=release)))
-    assert brief(planned)['verifier_history'][CC]['releases'] == [
-        dict(release=release, version=capsule['version'], passed=1, failed=0, errored=0)]
+                                       verifier=dict(cc=CC, release='0' * 64)))
+    result = brief(planned)
+    assert not result['capsule_history']['build']
+    assert result['node_verdict_history']['build']['records'] == []
 
 
 def test_bad_notes_report_their_file_and_leave_other_notes_readable(planned):
@@ -168,7 +182,7 @@ def test_contract_read_failure_after_node_contract_resolution_aborts_the_brief(p
         brief(planned)
 
 
-def test_revise_paging_preserves_failure_and_the_working_contract(store, tmp_path, monkeypatch):
+def test_revise_paging_preserves_failure_and_the_working_contract(store, tmp_path, monkeypatch, contract_capsules):
     nodes = preliminary_nodes()
     nodes['nodes'][0]['briefing'] = dict(summary='Check the unset path', facts=['Retain stock outputs.'])
     store.create_task(dict(task_id='pf', objective='o', contract_id=write_contract(tmp_path, nodes)))

@@ -36,8 +36,8 @@ notes so far. The agent may then, each action checked by control code here and r
   conflicting ones handed to its worker), request a capsule or a replan. Bounded like a revision: the join's
   revisions plus its merge reopens count against ``max_node_attempts``.
 
-The scheduler never passes a check, changes a verifier, its inputs or the gate, or excuses a failure: none of these
-actions touches a node check, a verifier's pinned inputs (beyond what never-weaker admits) or an attempt record.
+The scheduler records its choice of work for the next attempt. Host admission retains the task's checks and
+checker floors, and closure requires passing judgments on the new binding.
 """
 from __future__ import annotations
 
@@ -136,14 +136,15 @@ def record_fix_turn(host, task_id, item, turn):
 
 
 def latest_failure(host, task_id, node):
-    """A failing node verdict or exhausted actor repair budget for this final."""
-    from .node_check import decisive, node_verdict, requests_for
-    from .scheduler import attempt_generation, effective_contract, _contracts
+    """A failing verdict, exhausted inconclusive review or exhausted actor repair budget."""
+    from .node_check import decisive, node_verdict, requests_for, review_inconclusive, signoffs
+    from .scheduler import attempt_generation, effective_contract, _contracts, _graph
 
     if not node.get('final_contract'):
         return None
     task = host.get_task(task_id)
     final, _ = effective_contract(host, task_id, node, _contracts(host, task), task)
+    verdict = None
     requests = requests_for(host, task_id, node, 'node')
     if requests:
         if 'candidates' in requests[-1]:
@@ -153,6 +154,16 @@ def latest_failure(host, task_id, node):
         if (verdict and verdict['outcome'] == 'fail'
                 and verdict['generation'] == attempt_generation(host, task_id, node)):
             return verdict
+    parts = signoffs(host, task_id, node)
+    reviews = {'cc:' + cc: part for cc, part in parts.items() if review_inconclusive(part)}
+    if verdict and review_inconclusive(verdict):
+        reviews['node'] = verdict
+    if reviews:
+        for request, result, prior_errors in _error_retries(host, task_id, node, _graph(host, task_id), recover=False):
+            review = reviews.get(request['output'])
+            if result and review and result['obs_id'] == review['obs_id'] and prior_errors >= ERROR_RETRIES:
+                return dict(review, reason=f'Review remained inconclusive after {ERROR_RETRIES} retries: '
+                            + review['reason'])
     repair = fix_progress(host, task_id, node, final)
     if repair['findings'] and repair['used'] >= repair['limit']:
         # A pending new sign-off must be allowed to report before the budget decides.
@@ -295,7 +306,7 @@ def _lost_retry(host, task_id, request, previous):
                                    measurements=[], reason='Retried decision worker did not report before its deadline'), [])
 
 
-def _error_retries(host, task_id, node, graph):
+def _error_retries(host, task_id, node, graph, *, recover=True):
     """Match finished results to their generation and request before counting consecutive errors."""
     from .node_check import current_checks, node_request_superseded, requests_for
     from .scheduler import attempt_generation
@@ -305,7 +316,7 @@ def _error_retries(host, task_id, node, graph):
         return
     generation = attempt_generation(host, task_id, node, graph)
     stale = {v['check_id'] for _, v, _ in _records(host, task_id, 'scheduler_check_stale')}
-    for output in {c['output'] for c in errors}:
+    for output in sorted({c['output'] for c in errors}):
         # Late workers can record results after a reopen. Their requests precede the
         # reopen marker, so consult the node's entire request history to identify them.
         history = requests_for(host, task_id, {'node_id': node['node_id']}, output)
@@ -321,7 +332,7 @@ def _error_retries(host, task_id, node, graph):
                 raise ValueError(f'Check {c["obs_id"]} has no matching check request for its generation and sequence')
             if request['generation'] == generation:
                 finished[request['seq']] = c
-            elif c.get('outcome') == 'error' and c['obs_id'] not in stale:
+            elif recover and c.get('outcome') == 'error' and c['obs_id'] not in stale:
                 host_record(host, task_id, 'scheduler_check_stale', dict(node_id=node['node_id'], check_id=c['obs_id'],
                             generation=request['generation'], request_seq=request['seq']), by='scheduler', module=MODULE,
                             limitations='Late error from a superseded final generation.')
@@ -338,7 +349,7 @@ def _error_retries(host, task_id, node, graph):
             if req['key'] != latest['key'] or not previous or previous.get('outcome') != 'error':
                 break
             prior_errors.append(previous)
-        if prior_errors and not result:
+        if recover and prior_errors and not result:
             result = _lost_retry(host, task_id, latest, prior_errors[0])
         if (prior_errors or (result and result.get('outcome') == 'error')) and not (
                 result and (result['passed'] or result.get('outcome') == 'superseded')):
@@ -351,7 +362,7 @@ def retry_check_errors(host, task_id, busy=()):
     Request numbers, the original key and the final generation keep retries bounded across restarts.
     A late result for a superseded request cannot start another retry or exhaust the current check.
     """
-    from .run_pause import pause
+    from .node_check import review_inconclusive
     from .scheduler import _graph
     waiting, failed = set(), set()
     graph = _graph(host, task_id)
@@ -367,6 +378,9 @@ def retry_check_errors(host, task_id, busy=()):
                 waiting.add(key)
                 continue
             if prior_errors >= ERROR_RETRIES:
+                if review_inconclusive(result):
+                    failed.add(result['obs_id'])
+                    continue
                 if _pause_check_error(host, task_id, key, request, result):
                     return waiting | {key}, failed
                 continue
@@ -530,7 +544,7 @@ def _context(host, task_id, node_id):
 def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, by='scheduler-agent', *, turn=None):
     """Admit or refuse revision n+1 of a node's final contract after a failed check (see the module doc)."""
     from .node_contract import check_spec
-    from .node_finalize import EDITS_FORMAT, diff, digest, edits
+    from .node_finalize import EDITS_FORMAT, check_revision, diff, digest, edits
     from .scheduler import FINAL_KIND, _refuse, _attempt_identity, _repeated, assess_proposal, recorded_finals
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
@@ -570,13 +584,8 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
         earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == name]
         previous = next(r for r in reversed(earlier) if r['node_id'] == node_id and r['digest'] == node['final_contract'])
         if not found:
-            # Resolve typed slots against both the planner baseline and the last admitted commitments.
-            from .node_finalize import _compare
-            before = dict(previous['final'], stage='preliminary')
-            if 'bounds' in prelim:
-                before['bounds'] = prelim['bounds']
             try:
-                found = _compare(before, final, set(known))
+                found = check_revision(prelim, previous['final'], final, known_ccs=set(known))
             except Exception as exc:  # match the host-error handling of the preliminary comparison
                 found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
             else:

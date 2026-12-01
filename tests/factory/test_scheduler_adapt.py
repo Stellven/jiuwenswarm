@@ -1,14 +1,18 @@
 """Scheduler decisions survive controller restarts and keep their evidence."""
 import asyncio
 import json
+import shutil
 import sys
 
 import pytest
+import yaml
 
 from jiuwenswarm.factory import halt_policy, run_pause, scheduler, scheduler_actions as actions
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.taskgraph import plan_get
 
+from test_cc_selection import SOURCE, POLICY, UNIT, CC as PREFILL_CC
+from test_cc_qualification import pair_v2
 from test_node_finalize import CC, good_final, planned
 from test_node_contracts import write_contract
 from test_node_kit_fixtures import contract_capsules
@@ -80,50 +84,79 @@ def request(store, kind, cc):
     return actions.request_cc(store, 'rv', 'integrate', packet)
 
 
-def test_new_request_needs_a_specific_missing_capsule(failing, monkeypatch):
+def prefill_registration(store, root, *, existing):
+    """Freeze a real prefill release and its qualification before requesting it."""
+    from jiuwenswarm.ccv2.ccv2 import Host, load
+    from jiuwenswarm.factory import cc_qualification, cc_selection
+
+    if existing:
+        shutil.copytree(SOURCE, root / SOURCE.name)
+    candidate = root.parent / 'candidate'
+    shutil.copytree(SOURCE, candidate)
+    manifest = candidate / 'cc.yaml'
+    declaration = load(manifest)
+    prefix, patch = declaration['version'].rsplit('.', 1)
+    declaration['version'] = f'{prefix}.{int(patch) + 1}'
+    manifest.write_text(yaml.safe_dump(declaration, sort_keys=False))
+    release = Host(store.home / 'ccstore').prepare(candidate)
+    policy = dict(id=POLICY, release=release, capabilities=['apply'], required_units=[UNIT],
+                  allowed_effects=['process.exec'])
+    constraints = store.get_task('rv')['constraints']
+    constraints['cc_qualification'] = dict(policies=[policy])
+    store._db.execute('UPDATE tasks SET constraints=? WHERE task_id=?', (json.dumps(constraints), 'rv'))
+
+    def register(request_id):
+        observed = store.append_observation('rv', dict(kind='profile_pair', values=pair_v2(1024)))
+        verification = cc_qualification.verify_unit(store, 'rv', release, UNIT, observed['obs_id'])
+        return cc_selection.register(store, 'rv', request_id, POLICY, [verification['observation_id']])
+    return register
+
+
+def test_new_request_needs_a_specific_missing_capsule(failing, monkeypatch, contract_capsules):
+    register = prefill_registration(failing, contract_capsules, existing=False)
     monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
     assert not request(failing, 'new', None)['admitted']
     assert not request(failing, 'new', CC)['admitted']
-    result = request(failing, 'new', 'test.wanted')
+    result = request(failing, 'new', PREFILL_CC)
     assert result['admitted']
     dispatch, = records(failing, 'cc_request_dispatch')
     assert dispatch['target'] == 'operator' and dispatch['request_id'] == result['request_id']
-    assert 'awaiting capsule test.wanted' in run_pause.current(failing, 'rv')['reason']
+    assert f'awaiting capsule {PREFILL_CC}' in run_pause.current(failing, 'rv')['reason']
     pending, = actions.open_cc_requests(failing, 'rv')
     assert pending['deadline'] - pending['at'] == actions.CC_REQUEST_DEADLINE_S == 21600
     catalog = scheduler.catalog()
     monkeypatch.setattr(scheduler, 'catalog', lambda: catalog)
     catalog['test.unrelated'] = {}
     assert actions.poll_cc_requests(failing, 'rv') == []
-    catalog['test.wanted'] = {}
+    register(result['request_id'])
     assert actions.poll_cc_requests(failing, 'rv')[0]['request_id'] == result['request_id']
     assert not node(failing).get('hold')
 
 
 @pytest.mark.parametrize('kind', ['fix', 'revise'])
-def test_only_a_digest_change_resolves_a_release_request(failing, monkeypatch, kind):
+def test_only_a_registered_release_resolves_a_release_request(failing, monkeypatch, kind, contract_capsules):
+    register = prefill_registration(failing, contract_capsules, existing=True)
     monkeypatch.setenv('FACTORY_CC_FACTORY', 'true')
-    monkeypatch.setattr(actions, '_release', lambda cc: ('1', 'old-digest'))
-    result = request(failing, kind, CC)
-    monkeypatch.setattr(actions, '_release', lambda cc: ('2', 'old-digest'))
+    result = request(failing, kind, PREFILL_CC)
     assert actions.poll_cc_requests(failing, 'rv') == []
     from jiuwenswarm.factory.taskgraph import operator_patch
     operator_patch(failing, 'rv', 'release', 'integrate', 'operator release')
     assert actions.poll_cc_requests(failing, 'rv') == []
-    monkeypatch.setattr(actions, '_release', lambda cc: ('2', 'new-digest'))
+    register(result['request_id'])
     assert actions.poll_cc_requests(failing, 'rv')[0]['request_id'] == result['request_id']
 
 
-def test_deadline_pauses_a_held_request(failing, monkeypatch):
+def test_deadline_pauses_a_held_request(failing, monkeypatch, contract_capsules):
+    register = prefill_registration(failing, contract_capsules, existing=True)
     monkeypatch.setenv('FACTORY_CC_FACTORY', 'true')
-    result = request(failing, 'fix', CC)
+    result = request(failing, 'fix', PREFILL_CC)
     pending, = actions.open_cc_requests(failing, 'rv')
     monkeypatch.setattr(actions.time, 'time', lambda: pending['at'] + 21601)
     assert actions.poll_cc_requests(failing, 'rv') == []
     reason = run_pause.current(failing, 'rv')['reason']
-    assert 'deadline' in reason and CC in reason and result['request_id'] in reason
+    assert 'deadline' in reason and PREFILL_CC in reason and result['request_id'] in reason
     assert node(failing)['hold'].endswith(result['request_id'])
-    monkeypatch.setattr(actions, '_release', lambda cc: ('2', 'late repair'))
+    register(result['request_id'])
     assert actions.poll_cc_requests(failing, 'rv')[0]['request_id'] == result['request_id']
     assert run_pause.current(failing, 'rv')
 
@@ -238,11 +271,15 @@ def test_revised_settings_and_catalog_release_reach_normal_dispatch(store, tmp_p
 
 def test_smoke_exercises_dispatch_and_each_adaptation(tmp_path, store):
     from scripts.factory import smoke_scheduler as smoke
-    scenarios = (smoke.finalize_dispatch_pass, smoke.check_error_retry, smoke.operator_capsule_pause, smoke.revise_setting)
+    scenarios = (smoke.finalize_dispatch_pass, smoke.check_error_retry, smoke.operator_capsule_pause, smoke.fail_revise_pass)
     root = smoke.make_ccs(tmp_path)
     start = len(smoke.RESULTS)
     try:
-        with smoke.scratch_env(tmp_path):
+        with smoke.scratch_env(tmp_path), pytest.MonkeyPatch.context() as patch:
+            from jiuwenswarm.factory import node_check, scheduler_brief
+            locate = node_check.capsule_folder
+            patch.setattr(node_check, 'capsule_folder', lambda cc, roots=None: locate(cc, roots or [root]))
+            patch.setattr(scheduler_brief, 'ccs_root', lambda: root)
             for scenario in scenarios:
                 scenario(store, tmp_path, root)
         assert all(ok for _, ok in smoke.RESULTS[start:])
@@ -250,7 +287,8 @@ def test_smoke_exercises_dispatch_and_each_adaptation(tmp_path, store):
         del smoke.RESULTS[start:]
 
 
-def test_resolving_a_capsule_clears_the_stuck_revision(failing, monkeypatch):
+def test_resolving_a_capsule_clears_the_stuck_revision(failing, monkeypatch, contract_capsules):
+    register = prefill_registration(failing, contract_capsules, existing=True)
     monkeypatch.setenv('FACTORY_CC_FACTORY', 'true')
     check = fail(failing)
     state = {}
@@ -258,8 +296,8 @@ def test_resolving_a_capsule_clears_the_stuck_revision(failing, monkeypatch):
     c._revise_failed('rv', state)
     assert state['parallel_stuck'] == {'integrate': 'tries'}
     result = actions.request_cc(failing, 'rv', 'integrate', dict(
-        kind='fix', target={'cc': CC}, why='repair checker', evidence_ids=[check]))
-    monkeypatch.setattr(actions, '_release', lambda cc: ('2', 'repaired-digest'))
+        kind='fix', target={'cc': PREFILL_CC}, why='repair checker', evidence_ids=[check]))
+    register(result['request_id'])
     _, resolved = c._scheduler_requests('rv', state)
     assert [r['request_id'] for r in resolved] == [result['request_id']]
     assert not state['parallel_stuck'] and not node(failing).get('final_contract')

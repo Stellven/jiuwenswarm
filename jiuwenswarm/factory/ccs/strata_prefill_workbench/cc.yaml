@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.strata_prefill_workbench
-version: 1.2.2
+version: 1.2.3
 materials:
   checker:
     path: CHECKER.md

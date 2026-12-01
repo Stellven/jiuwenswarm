@@ -132,7 +132,7 @@ def test_the_brief_history_lists_operator_records_and_all_refusals(planned):
     history = scheduler.finalize_brief(planned, 'pf', 'integrate')['history']
     assert history['refusals'][0]['node_id'] == 'integrate' and 'may only narrow' in ' '.join(history['refusals'][0]['problems'])
     assert history['operator']['halts'][0]['reason'] == 'two failed checks'
-    assert history['this_node'] == dict(failures=[], earlier_finals=[], checks=[], capped_runs=[])
+    assert history['this_node'] == dict(failures=[], earlier_finals=[], checks=[], capped_runs=[], traces={})
 
 
 def test_a_large_brief_tightens_its_bounds_and_says_so(planned, monkeypatch):
@@ -147,9 +147,9 @@ def test_a_large_brief_tightens_its_bounds_and_says_so(planned, monkeypatch):
 @pytest.mark.usefixtures('contract_capsules')
 def test_a_cut_capsule_doc_says_how_to_read_it_whole():
     entry = scheduler.catalog()[CC]
-    view = scheduler_brief.capsule_view(CC, entry, file_chars=100)
+    view = scheduler_brief.capsule_view(CC, entry, file_chars=10)
     doc = view['docs'][0]
-    assert len(doc['text']) == 100 and 'factory.scheduler.capsule' in doc['cut'] and doc['path'] in doc['cut']
+    assert len(doc['text']) == 10 and 'factory.scheduler.capsule' in doc['cut'] and doc['path'] in doc['cut']
     assert scheduler_brief.capsule_view(CC, entry, file_chars=0)['docs'][0]['cut'].startswith('Left out')
 
 
@@ -211,5 +211,5 @@ def test_the_scheduler_capsule_declares_every_capability_it_routes():
     folder = Path(scheduler_agent.CAPSULES) / 'scheduler'
     declared = yaml.safe_load((folder / 'cc.yaml').read_text(encoding='utf-8'))
     roles = json.loads((folder / 'roles.json').read_text(encoding='utf-8'))
-    assert set(declared['capabilities']) == set(roles['capabilities']) == {'brief', 'propose', 'capsule', 'evidence', 'revise', 'cc_request', 'replan'}
+    assert set(declared['capabilities']) == set(roles['capabilities']) == {'brief', 'propose', 'capsule', 'evidence', 'revise', 'cc_request', 'replan', 'end_run', 'reopen'}
     assert scheduler_agent.DEFAULT_MODEL == 'gpt-6.2-astra'

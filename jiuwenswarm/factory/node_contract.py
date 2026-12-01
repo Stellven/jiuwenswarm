@@ -130,8 +130,8 @@ def retained_verifiers(previous, proposed, node_id, *, output_field='name'):
     return problems
 
 
-def retained_checks(previous, proposed, node_id):
-    """The floor across final and operator revisions, independent of CC list order."""
+def retained_checks(previous, proposed, node_id, *, planner_advice=False, revising=False):
+    """Keep task checks and the evidence coverage of a previous scheduler final."""
     from .node_finalize import _direction_problems, same
     if ('ccs' in previous) != ('ccs' in proposed):
         return [f'{node_id}: revision changed the node check format']
@@ -142,21 +142,38 @@ def retained_checks(previous, proposed, node_id):
         return retained_verifiers(outputs_of(previous), outputs_of(proposed) if proposed else [], node_id)
     after = {entry['cc']: entry for entry in proposed['ccs']}
     problems = []
+    assigned = {output for entry in proposed['ccs'] for output in entry['outputs']}
     for entry in previous['ccs']:
         cc = entry['cc']
+        if revising or (planner_advice and not entry['checker']['tools']):
+            missing = set(entry['outputs']) - assigned
+            if missing:
+                problems.append(f'{node_id}/{cc}: revision removed checked outputs without a replacement binding: '
+                                + ', '.join(sorted(missing)))
+            continue
         if cc not in after:
             problems.append(f'{node_id}: revision removed bound CC {cc}')
             continue
         if set(entry['outputs']) - set(after[cc]['outputs']):
             problems.append(f'{node_id}/{cc}: revision removed checked outputs')
+    old_tools = {(output, row['tool']): row for output, row in checker_tools(previous)}
     new_tools = {(output, row['tool']): row for output, row in checker_tools(proposed)}
+    replacements = {}
+    if revising:
+        for output, tool in new_tools.keys() - old_tools.keys():
+            replacements[output] = replacements.get(output, 0) + 1
     bounds = previous.get('bounds', {})
     slots = {slot['at'] for slot in previous.get('slots', [])}
-    for output, old in checker_tools(previous):
-        tool = old['tool']
+    for (output, tool), old in old_tools.items():
         where = f'{node_id}/{output}/{tool}'
         new = new_tools.get((output, tool))
         if new is None:
+            # A scheduler-selected tool with no explicit floor can be exchanged for
+            # another tool covering that output. The preliminary comparison independently
+            # retains every task tool, including those without stage, seal or input pins.
+            if revising and replacements.get(output) and not (old.get('stage') or old.get('seal') or old.get('inputs')):
+                replacements[output] -= 1
+                continue
             problems.append(f'{where}: revision removed checker tool for this output')
             continue
         old_seal, new_seal = old.get('seal'), new.get('seal')

@@ -29,6 +29,8 @@ import uuid
 
 import yaml
 
+from .cc_declaration import parse_declaration
+
 from .node_contract import (STAGES, checker_seal_port, checker_tools, dispatched_catalog,
                             duplicate_verifiers, verifier_stage_problem)
 from .store import NotFound
@@ -91,6 +93,14 @@ class RetiredVerifier(CheckError):
 
 class ExecutionError(CheckError):
     """The check could not run (reviewer or verifier infrastructure); retryable, never a verdict."""
+
+
+class InconclusiveDecision(ExecutionError):
+    """A reviewer ran twice and still could not judge the submitted evidence."""
+
+    def __init__(self, role, reply):
+        self.reply = reply
+        super().__init__(f'{role} returned cant_tell twice')
 
 
 class SupersededDecision(CheckError):
@@ -821,7 +831,7 @@ def capsule_folder(cc_id, roots=None):
     for root in roots:
         for declaration in sorted(Path(root).glob('*/cc.yaml')):
             try:
-                if yaml.safe_load(declaration.read_text(encoding='utf-8')).get('id') == cc_id:
+                if parse_declaration(declaration.read_text(encoding='utf-8')).get('id') == cc_id:
                     return declaration.parent
             except (OSError, yaml.YAMLError) as exc:
                 raise CheckError(f'Cannot read capsule declaration {declaration}: {exc}') from exc
@@ -1187,7 +1197,15 @@ def _role_decision(reviewer, role, packet, workspace):
             raise ExecutionError(f'{role} reported failure without evidence of what failed')
         failed = reply['verdict'] == 'fail' or bool(failed_rows) or any(f['severity'] == 'blocker' for f in findings)
         return reply, not failed
-    raise ExecutionError(f'{role} returned cant_tell twice')
+    raise InconclusiveDecision(role, reply)
+
+
+def review_inconclusive(result):
+    """Identify a recorded inconclusive judgment separately from transport or host errors."""
+    reply = result.get('agent_reply')
+    return bool(result['outcome'] == 'error' and reply and (
+        reply['verdict'] == 'cant_tell' or any(row['status'] == 'cant_tell'
+                                             for row in reply.get('outputs', reply.get('rules', [])))))
 
 
 def _has_agent_judgment(row):
@@ -1955,7 +1973,11 @@ class NodeChecks:
                         artifacts.append(aid)
                     else:
                         values['packet_sha256'] = _sha(packet)
-                    reply, passed = _role_decision(reviewer, role, packet, workspace)
+                    inconclusive = None
+                    try:
+                        reply, passed = _role_decision(reviewer, role, packet, workspace)
+                    except InconclusiveDecision as exc:
+                        reply, passed, inconclusive = exc.reply, False, str(exc)
                     values['agent_reply'] = reply
                     field = 'issues' if selector == 'node' else 'findings'
                     values[field].extend(reply[field])
@@ -1968,10 +1990,17 @@ class NodeChecks:
                         values[field].extend(dict(severity='blocker', what=f'Failed checker rule: {row["rule"]}',
                                                   evidence=row['evidence'])
                                              for row in reply['rules'] if row['status'] == 'fail')
+                    detail = next((item['what'] for item in reply[field] if item['what'].strip()), '')
+                    if not detail:
+                        detail = next((row['evidence'] for row in reply.get('outputs', reply.get('rules', []))
+                                       if row['status'] in ('fail', 'cant_tell') and row['evidence'].strip()), '')
+                    detail = ': ' + ' '.join(detail.split())[:300] if detail else ''
                     if any(v.get('truncated') for v in subjects.values()):
                         values.update(outcome='fail', reason=f'{role} had incomplete artifact coverage')
+                    elif inconclusive and values.get('reason') is None:
+                        values.update(outcome='error', reason=inconclusive + detail)
                     elif not passed and values.get('reason') is None:
-                        values.update(outcome='fail', reason=f'{role} failed')
+                        values.update(outcome='fail', reason=f'{role} failed' + detail)
                     elif passed and values.get('reason') is None:
                         values.update(passed=True, outcome='pass', reason='passed')
             require_binding_current(self.store, task_id, node_id, binding)
@@ -1983,7 +2012,7 @@ class NodeChecks:
         except SupersededDecision as exc:
             values.update(passed=False, outcome='superseded', reason=str(exc))
         except Exception as exc:  # Record a retryable infrastructure failure with its reason.
-            values.update(passed=False, outcome='error', reason=f'{type(exc).__name__}: {exc}')
+            values.update(passed=False, outcome='error', reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
         return self._record(task_id, node_id, values, artifacts)
 
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
@@ -2973,7 +3002,7 @@ class NodeChecks:
                     folder = capsule_folder(cc_id, self.ccs_roots)
                 except CheckError:
                     continue
-                declaration = yaml.safe_load((folder / 'cc.yaml').read_text(encoding='utf-8'))
+                declaration = parse_declaration((folder / 'cc.yaml').read_text(encoding='utf-8'))
             found = _materials(folder, declaration, REVIEW_MATERIALS)
             if found:  # the first capsule with a method is the one the change follows
                 materials = {f'{cc_id} {k}': v for k, v in found.items()}

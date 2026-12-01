@@ -148,6 +148,8 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
             return super().start(release, capability, inputs, **options)
 
     class ActorCatalog(Catalog):
+        dispatch_digest = pins['digest'] if pins else None
+
         def scan(self):
             from jiuwenswarm.ccv2.roles import read_audience_roles
 
@@ -182,6 +184,11 @@ def mcp(argv):
     catalog = actor_catalog(args.ccs, args.store, args.grant, args.workspace, Path(os.environ['FACTORY_HOME']),
                             os.environ['FACTORY_TASK_ID'], os.environ.get('FACTORY_NODE_ID'),
                             scheduler=os.environ.get('FACTORY_AGENT_ROLE') == 'scheduler')
+    # This MCP process serves a single profile. Its native subprocesses inherit the exact dispatch it admitted.
+    if catalog.dispatch_digest:
+        os.environ['FACTORY_ACTOR_DISPATCH_DIGEST'] = catalog.dispatch_digest
+    else:
+        os.environ.pop('FACTORY_ACTOR_DISPATCH_DIGEST', None)
     try:
         build(catalog).run()
     finally:

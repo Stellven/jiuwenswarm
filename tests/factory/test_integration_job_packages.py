@@ -45,7 +45,7 @@ def test_self_contained_job_surface(package):
     declaration = load(CCS / package / 'cc.yaml')
     roles = read_audience_roles(declaration, CCS / package)
     assert set(ALIASES) <= set(declaration['capabilities'])
-    assert declaration['version'] == ('2.2.2' if package == 'expert_streaming' else '1.2.2')
+    assert declaration['version'] == ('2.2.3' if package == 'expert_streaming' else '1.2.3')
     assert declaration['id'] == ('engine.expert_streaming' if package == 'expert_streaming' else 'factory.integration_skill')
     for name in ('integrate', 'repair', 'preflight', 'integration_job'):
         material = declaration['materials'][name]
