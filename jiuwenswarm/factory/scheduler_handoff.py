@@ -10,7 +10,7 @@ Who owns what:
 * The **scheduler** (``scheduler.py``, ``scheduler_agent.py``) turns each preliminary node contract into its final
   one right before the node runs, and may only make it stricter. The planner writes every node contract
   preliminary, with its eligible capsules, the bind slot (``ccs``) and one node verifier; a contract that is not preliminary is refused here, never patched.
-* ``finalize_node`` runs one scheduler agent turn for a node (Codex; ``runner`` is injectable for tests), admits an
+* ``finalize_node`` runs one JiuwenSwarm scheduler turn for a node (``runner`` is injectable for tests), admits an
   operator-authored final (recorded ``by='operator'``), or previews a proposal without admitting it. All three go
   through the same never-weaker admission.
 """
@@ -38,7 +38,7 @@ COMMIT = re.compile(r'[0-9a-f]{7,40}')  # a commit hash (short ones are git pref
 
 
 class SchedulerUnavailable(RuntimeError):
-    """The scheduler agent cannot run on this machine (no Codex binary or sign-in); every reason is in ``problems``."""
+    """The scheduler agent cannot start a turn. Every reason is in ``problems``."""
 
     def __init__(self, problems):
         self.problems = list(problems)
@@ -359,8 +359,8 @@ def scheduler_environment(
 
     base_home = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
     git_available = shutil.which('git') is not None
-    codex_problems = [] if has_custom_runner else list(scheduler_agent.unavailable(base_home))
-    codex_available = len(codex_problems) == 0
+    scheduler_problems = [] if has_custom_runner else list(scheduler_agent.unavailable(base_home))
+    scheduler_available = not scheduler_problems
 
     mirror_dir = (os.environ.get('FACTORY_SOURCE_MIRROR_DIR') or '').strip() or None
     mirror_exists = False
@@ -381,16 +381,17 @@ def scheduler_environment(
     problems: list[str] = []
     if not git_available:
         problems.append('git binary not found on PATH')
-    if not codex_available:
-        problems.extend(codex_problems)
+    problems.extend(scheduler_problems)
 
     return {
         'ready': len(problems) == 0,
         'ready_for_rehearse': True,
-        'ready_for_live': git_available and codex_available,
+        'ready_for_live': git_available and scheduler_available,
         'git_available': git_available,
-        'codex_available': codex_available,
-        'codex_problems': codex_problems,
+        'scheduler_available': scheduler_available,
+        'scheduler_problems': scheduler_problems,
+        'codex_available': scheduler_available,  # compatibility with clients that read the old readiness keys
+        'codex_problems': scheduler_problems,
         'custom_runner_injected': has_custom_runner,
         'source_mirror_dir': mirror_dir,
         'source_mirror_exists': mirror_exists,

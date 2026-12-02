@@ -5,7 +5,7 @@ Status: authorized by the operator on 2026-11-12. On M2 it applies to the factor
 ## What changes
 `AGENTS.md` rule 3 and `docs/architecture/README.md` forbid a planner. For the **inference software factory feature only**, the operator authorizes an *iterative, evidence-driven controller*:
 
-- One real JiuwenSwarm agent (Codex subscription SDK) is the decision maker. It repeatedly queries the factory evidence store, records a versioned **decision** (observations, hypothesis, uncertainty, next bounded action, expected evidence, budget, stop condition), invokes Capability Capsules, ingests results, and decides again.
+- JiuwenSwarm agents make scheduling and execution decisions. The scheduler admits work through its scoped tools, and the actor queries the Factory evidence store, records versioned decisions, and invokes Capability Capsules. Separate Jiuwen agents assess capsule work and the node contract. See [Factory controller](CONTROLLER.md) for model API configuration.
 - A plan is a revisable working decision with evidence references. It is **not** a frozen graph and not the M1 intent compiler.
 - The host (`jiuwenswarm/factory/`) enforces authority, durable state, identity and job lifecycle. It does not choose actions.
 - Planning belongs to the planner component. The factory takes its plan through `planner.py` (`factory.plan/1`), checks it against the contract's node contracts and seeds the task graph from it; a stand-in planner that orders the node contracts is supplied until the planner is connected. The factory builds no planner, registry or intent compiler of its own ([INTEGRATION.md](INTEGRATION.md)).

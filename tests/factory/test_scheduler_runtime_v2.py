@@ -302,8 +302,7 @@ def test_scheduler_turn_profiles_keep_parallel_tokens_separate(tmp_path, monkeyp
     import tomllib
     from jiuwenswarm.factory.scheduler_agent import configure
 
-    monkeypatch.delenv('FACTORY_SCHEDULER_LOGIN', raising=False)
-    monkeypatch.setattr('jiuwenswarm.factory.scheduler_agent.login', lambda *_: None)
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY', 'private-model-api-key')
     monkeypatch.setenv('FACTORY_SCHEDULER_NODE_ID', 'one')
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', 'one.fixture')
     first = configure(tmp_path, 'scope')
@@ -312,26 +311,60 @@ def test_scheduler_turn_profiles_keep_parallel_tokens_separate(tmp_path, monkeyp
     second = configure(tmp_path, 'scope')
     assert first.parent != second.parent
     for path, node in [(first, 'one'), (second, 'two')]:
-        env = tomllib.loads(path.read_text())['mcp_servers']['cc']['env']
-        assert env['FACTORY_SCHEDULER_NODE_ID'] == node
-        assert env['FACTORY_SCHEDULER_TURN'] == f'{node}.fixture'
-        assert path.stat().st_mode & 0o077 == 0
+        raw = path.read_text(encoding='utf-8')
+        config = tomllib.loads(raw)['mcp_servers']['cc']
+        assert config['env']['FACTORY_SCHEDULER_NODE_ID'] == node
+        assert 'FACTORY_SCHEDULER_TURN' in config['env_vars']
+        assert f'{node}.fixture' not in raw and 'private-model-api-key' not in raw
+        assert 'FACTORY_AGENT_API_KEY' not in config['env_vars']
+        if os.name != 'nt':
+            assert path.stat().st_mode & 0o077 == 0
 
 
-def test_node_login_uses_the_isolated_profile_path(tmp_path, monkeypatch):
-    from jiuwenswarm.factory.node_worker import _share_login
+def test_scheduler_turn_routes_to_native_runtime_and_keeps_evidence(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory import agent_runtime, scheduler_agent
 
-    shared, node_profile = tmp_path / 'shared', tmp_path / 'node'
-    relative = Path('subscription/codex-home/auth.json')
-    source = shared / relative
-    source.parent.mkdir(parents=True)
-    source.write_text('{}')
+    monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')
+    monkeypatch.setenv('FACTORY_SCHEDULER_TURN', 'private-turn-token')
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY', 'private-model-api-key')
+
+    async def native_stream(request, mcp, *, role):
+        assert role == 'scheduler' and request.params['model_name'] == 'scheduler-model'
+        assert request.session_id == 'scope-scheduler-schedule-2'
+        assert json.loads(request.params['query'])['failed_check'] == 'check-1'
+        config = tomllib.loads(mcp.read_text(encoding='utf-8'))['mcp_servers']['cc']
+        assert config['env']['FACTORY_SCHEDULER_NODE_ID'] == 'schedule'
+        assert [os.environ[key] for key in config['env_vars'] if key == 'FACTORY_SCHEDULER_TURN'] == ['private-turn-token']
+        yield dict(event_type='chat.tool_call', session_id=request.session_id,
+                   tool_call=dict(name='cc.cc_call', tool_call_id='test'))
+        yield dict(event_type='chat.final', session_id=request.session_id, content='revised private-model-api-key')
+
+    monkeypatch.setattr(agent_runtime, 'runtime_stream', native_stream)
+    assert asyncio.run(scheduler_agent.turn(tmp_path, 'scope', 'schedule', 2, mode='revise', check_id='check-1')) == 'ok'
+    entries = [json.loads(line) for line in (tmp_path / 'sessions/scope.scheduler.jsonl').read_text().splitlines()]
+    assert entries[0]['model'] == 'scheduler-model' and entries[-1]['event'] == 'turn.end'
+    assert entries[0]['session_id'] == 'scope-scheduler-schedule-2'
+    assert [entry['event_type'] for entry in entries[1:-1]] == ['chat.tool_call', 'chat.final']
+    assert entries[-2]['content'] == 'revised <redacted>'
+
+
+def test_actor_node_mcp_preserves_other_profiles(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory.controller import configure_agent
+
+    task = dict(task_id='isolated', allowed_effects=['process.exec'])
     monkeypatch.setenv('JIUWENSWARM_DATA_DIR', str(tmp_path / 'already-configured'))
-    _share_login(shared, node_profile)
-    _share_login(shared, node_profile)
-    assert (node_profile / relative).is_symlink()
-    assert (node_profile / relative).resolve() == source
+    monkeypatch.setenv('FACTORY_NODE_ID', 'operator-node')
+    for node_id in ('first', 'second'):
+        checkout = tmp_path / node_id
+        checkout.mkdir()
+        config = configure_agent(task, ['process.exec'], tmp_path, node_id=node_id, cwd=checkout)
+        assert config.name == f'isolated-{node_id}.toml'
+        env = tomllib.loads(config.read_text(encoding='utf-8'))['mcp_servers']['cc']['env']
+        assert env['FACTORY_NODE_ID'] == node_id and env['FACTORY_WORKSPACE'] == str(checkout)
     assert os.environ['JIUWENSWARM_DATA_DIR'] == str(tmp_path / 'already-configured')
+    assert os.environ['FACTORY_NODE_ID'] == 'operator-node'
 
 
 def test_replan_updates_dependency_and_keeps_planner_obligations(tmp_path):
@@ -367,13 +400,18 @@ def test_actor_review_model_matches_host_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'model-configured-for-task')
     monkeypatch.setenv('FACTORY_REVIEW_TIMEOUT', '72')
     monkeypatch.setenv('FACTORY_VERIFY_TIMEOUT', '44')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'https://review.invalid/v1')
     monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-review-key')
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY_FILE', str(tmp_path / 'fixture-review-key-file'))
     config = configure_agent(dict(task_id='review', allowed_effects=['process.exec']), ['process.exec'], tmp_path, 'node')
-    env = tomllib.loads(config.read_text())['mcp_servers']['cc']['env']
+    cc = tomllib.loads(config.read_text())['mcp_servers']['cc']
+    env = cc['env']
     assert env['FACTORY_REVIEW_MODEL'] == 'model-configured-for-task'
     assert env['FACTORY_REVIEW_TIMEOUT'] == '72'
     assert env['FACTORY_VERIFY_TIMEOUT'] == '44'
-    assert 'FACTORY_REVIEW_API_KEY' not in config.read_text()
+    assert {'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE'} <= set(cc['env_vars'])
+    assert 'FACTORY_REVIEW_API_KEY' not in env and 'fixture-review-key' not in config.read_text()
+    assert {'FACTORY_AGENT_API_KEY', 'FACTORY_AGENT_API_KEY_FILE'}.isdisjoint(cc['env_vars'])
 
 
 def test_run_record_rejects_legacy_per_output_verdict(tmp_path):
@@ -437,8 +475,6 @@ def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch,
         ctrl = Controller(store=store, grants=['process.exec'], facade=unavailable)
         result = asyncio.run(ctrl.run(task_id))
         assert result['outcome'] == 'paused' and error in result['stop_reason']
-        if error != 'TURN_FAILED':
-            assert 'private Factory worker profile' in result['stop_reason']
         assert result['budget_used']['turns'] == 0
         assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 0
         dump = store.dump(task_id)
@@ -556,7 +592,9 @@ def test_serial_terminal_decision_precedes_capped_run_halt(tmp_path):
         assert not halt_policy._observations(store, task_id, 'operator_halt')
 
 
-def test_startup_recovers_all_verified_nodes_before_worker_preflight(tmp_path):
+def test_startup_recovers_all_verified_nodes_before_worker_preflight(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
     verified, unfinished, task_id = ['inspect', 'peer'], 'unfinished', 'recover'
     with Store(tmp_path / 'home') as store:
         write_task(store, tmp_path, task_id, [*verified, unfinished])
@@ -569,7 +607,7 @@ def test_startup_recovers_all_verified_nodes_before_worker_preflight(tmp_path):
                 assert decide(checks, task_id, key, selector, evidence['obs_id'])['passed']
 
         status = asyncio.run(Controller(store=store, grants=['process.exec']).run(task_id))
-        assert status['outcome'] == 'paused' and 'no readable ChatGPT sign-in' in status['stop_reason']
+        assert status['outcome'] == 'paused' and 'FACTORY_ACTOR_MODEL' in status['stop_reason']
         assert status['budget_used']['turns'] == 0
         assert all(graph_node(store, task_id, key)['state'] == 'done' for key in verified)
         assert graph_node(store, task_id, unfinished)['state'] != 'done'

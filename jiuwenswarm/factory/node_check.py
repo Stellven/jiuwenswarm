@@ -1216,7 +1216,7 @@ def _role_decision(reviewer, role, packet, workspace):
         raise ExecutionError(f'Node review exceeds {MAX_NODE_REVIEW_BYTES} bytes with complete evidence')
     for attempt in range(2):
         if isinstance(reviewer, JiuwenReviewer):
-            raw = reviewer(prompt, role=role, session_id=packet.get('session_id'))
+            raw = reviewer(prompt, role=role, session_id=packet.get('session_id') if attempt == 0 else None)
         else:
             with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
                 work = Path(private) / 'work'
@@ -1645,18 +1645,25 @@ class JiuwenReviewer:
 
     async def _invoke(self, prompt, role, session_id):
         from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+        from .agent_runtime import read_api_key
+        from .redact import sanitize
 
         agent = ReActAgent(AgentCard(id=f'factory-{role}', name=role))
-        config = ReActAgentConfig().configure_model_client(
-            'OpenAI', os.environ.get(self.api_key_env) or 'not-required', self.base_url, self.model, verify_ssl=True)
+        key = read_api_key(self.api_key_env)
+        config = ReActAgentConfig().configure_model_client('OpenAI', key, self.base_url, self.model, verify_ssl=True)
         config.configure_prompt_template([{'role': 'system', 'content': role}])
         config.model_config_obj.temperature = 0
         config.model_client_config.timeout = self.timeout
         agent.configure(config)
-        reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
+        try:
+            reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
+        except Exception as exc:
+            raise ExecutionError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
+        finally:
+            await agent.clear_session(session_id)
         if reply.get('result_type') != 'answer' or not isinstance(reply.get('output'), str):
             raise ExecutionError(f'Jiuwen {role} did not produce a text verdict')
-        return reply['output']
+        return sanitize(reply['output'], extra_secrets=(key,) if key != 'not-required' else ())
 
 
 def default_reviewer():
@@ -1665,6 +1672,9 @@ def default_reviewer():
     if os.environ.get('FACTORY_REVIEW_CMD'):
         return CommandReviewer(os.environ['FACTORY_REVIEW_CMD'], timeout)
     if os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL'):
+        from .agent_runtime import valid_model_endpoint
+        if not valid_model_endpoint(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL']):
+            raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL must use HTTPS or an HTTP loopback endpoint')
         if not os.environ.get('FACTORY_REVIEW_MODEL'):
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL')
         return JiuwenReviewer(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL'], os.environ['FACTORY_REVIEW_MODEL'], timeout)
@@ -2974,6 +2984,9 @@ class NodeChecks:
         # Mutating os.environ here would race other tasks in the same host process.
         env = dict(os.environ, FACTORY_HOME=str(self.store.home), FACTORY_TASK_ID=request['task_id'])
         env.pop('CC_SESSION', None)
+        from .agent_runtime import REVIEW_PRIVATE_ENV
+        for variable in REVIEW_PRIVATE_ENV:
+            env.pop(variable, None)
         with ExitStack() as stack:
             if 'checkout' in takes:
                 inputs['checkout'] = request['checkout']

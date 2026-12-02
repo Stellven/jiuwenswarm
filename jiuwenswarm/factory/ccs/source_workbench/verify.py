@@ -17,7 +17,7 @@ def verify(workbench, inputs):
         index = Path(scratch) / 'index'
         scratch_git = Path(scratch) / 'objects.git'
         workbench.git('init', '--bare', '--quiet', str(scratch_git))
-        (scratch_git / 'objects/info/alternates').write_text(str(workbench.root / '.git/objects') + '\n')
+        (scratch_git / 'objects/info/alternates').write_text(str(workbench.common_git_dir / 'objects') + '\n')
         head = workbench.git('rev-parse', 'HEAD').strip()
 
         def git(*args, **kwargs):
@@ -49,7 +49,7 @@ if __name__ == '__main__':
         inputs = json.load(sys.stdin)['inputs']
         task = os.environ['FACTORY_TASK_ID']
         with Store(os.environ['FACTORY_HOME']) as store:
-            detail = verify(Workbench(store.scoped(task), task), inputs)
+            detail = verify(Workbench(store.scoped(task), task, checkout=inputs['checkout']), inputs)
         row.update(status='pass', detail=detail)
     except (KeyError, OSError, ValueError, FactoryError) as exc:
         row.update(status='fail', detail=str(exc))

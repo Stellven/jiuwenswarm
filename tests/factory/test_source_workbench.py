@@ -166,6 +166,57 @@ def test_actual_native_cc_transport_without_agent_shell(owned, tmp_path, monkeyp
     assert git(root, 'show', 'HEAD:probe.txt') == 'edited candidate'
 
 
+def test_native_workbench_uses_the_bound_parallel_worktree(owned, tmp_path, monkeypatch):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory.parallel import _register, worktree_root
+
+    store, root = owned
+    task_id = 'parallel'
+    store.create_task(dict(task_id=task_id, objective='Construct isolated source', source={'subpath': 'engine'},
+        allowed_effects=['process.exec', 'workspace.read', 'workspace.write'],
+        constraints={'local_commits': True, 'parallel': {'max_nodes': 2, 'worktrees': True}}))
+    folder = worktree_root(store.home) / task_id
+    folder.mkdir(parents=True)
+    left, right = folder / 'left-fixture', folder / 'right-fixture'
+    head = git(root, 'rev-parse', 'HEAD')
+    for key, checkout in [('left', left), ('right', right)]:
+        git(root, 'worktree', 'add', '--detach', str(checkout), head)
+        _register(store.home, checkout, task_id, key)
+
+    monkeypatch.setenv('FACTORY_HOME', str(store.home))
+    monkeypatch.setenv('FACTORY_TASK_ID', task_id)
+    monkeypatch.setenv('FACTORY_NODE_ID', 'left')
+    monkeypatch.setenv('FACTORY_WORKSPACE', str(left))
+    monkeypatch.setenv('PYTHONPATH', str(ROOT))
+    host = Host(tmp_path / 'ccstore', python=sys.executable,
+                session_grants=['process.exec', 'workspace.read', 'workspace.write'])
+    release = host.prepare(ROOT / 'jiuwenswarm/factory/ccs/source_workbench')
+    candidate = host.call(release, 'write', {'path': 'probe.txt', 'text': 'candidate\n', 'expected_sha256': None})
+    assert candidate['state'] == 'succeeded', candidate
+    assert (left / 'probe.txt').read_text() == 'candidate\n'
+    assert not (right / 'probe.txt').exists() and not (root / 'probe.txt').exists()
+
+    checked = host.call(release, 'verify_change', {'checkout': str(left)})
+    assert checked['outputs']['done'], checked
+    unbound = host.call(release, 'verify_change', {'checkout': str(right)})
+    assert not unbound['outputs']['done'] and 'assigned workbench' in unbound['outputs']['checks'][0]['detail']
+    for other in (root, right):
+        monkeypatch.setenv('FACTORY_WORKSPACE', str(other))
+        with pytest.raises(ScopeDenied, match='registered node worktree'):
+            dispatch(store.scoped(task_id), task_id, 'source_workbench.inspect', {'inputs': {}})
+    monkeypatch.delenv('FACTORY_NODE_ID')
+    monkeypatch.delenv('FACTORY_WORKSPACE')
+    retried = host.call(release, 'verify_change', {'checkout': str(left)})
+    assert retried['outputs']['done'], retried
+
+    monkeypatch.setenv('FACTORY_NODE_ID', 'left')
+    monkeypatch.setenv('FACTORY_WORKSPACE', str(left))
+    committed = host.call(release, 'localcommit', {'paths': ['probe.txt'], 'message': 'node work', 'expected_head': head})
+    assert committed['state'] == 'succeeded', committed
+    assert git(left, 'show', 'HEAD:probe.txt') == 'candidate'
+    assert git(root, 'rev-parse', 'HEAD') == git(right, 'rev-parse', 'HEAD') == head
+
+
 def test_exact_edits_validate_entire_result_before_write(owned):
     store, root = owned
     before = call(store, 'read', path='CMakeLists.txt')

@@ -276,6 +276,71 @@ def test_actor_catalog_preserves_visible_roles_and_refuses_checker_entries(store
         catalog.host.call(row['release'], 'check', {})
 
 
+def test_actor_capsules_admit_registered_and_tool_artifacts_without_reviewer_credentials(store, tmp_path, monkeypatch):
+    from jiuwenswarm.ccv2.ccv2 import file_sha
+    from jiuwenswarm.factory.node_worker import actor_catalog
+
+    package = tmp_path / 'ccs' / 'artifact_fixture'
+    package.mkdir(parents=True)
+    (package / 'cc.yaml').write_text(json.dumps({
+        'cc': '2', 'id': 'factory.artifact_fixture', 'version': '1.0.0',
+        'materials': {'roles': {'path': 'roles.json'}},
+        'bindings': {'default': {'kind': 'native', 'command': ['{python}', '{bundle}/run.py']}},
+        'capabilities': {
+            'create': {'does': 'Produce a fixture artifact', 'takes': {}, 'gives': {'file': 'artifact'},
+                       'needs': ['python'], 'changes': ['process.exec']},
+            'read': {'does': 'Read a fixture artifact', 'takes': {'file': 'artifact'}, 'gives': {'result': 'json'},
+                     'needs': ['python'], 'changes': ['process.exec']},
+        },
+    }), encoding='utf-8')
+    (package / 'roles.json').write_text(json.dumps(dict(
+        format='factory-roles/2', materials={},
+        capabilities={key: {'for': 'actor', 'kind': 'tool'} for key in ('create', 'read')})), encoding='utf-8')
+    (package / 'run.py').write_text('''import json
+import os
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+if request['capability'] == 'create':
+    (Path(request['output_dir']) / 'fixture.txt').write_text('tool artifact')
+    outputs = {'file': {'path': 'fixture.txt'}}
+else:
+    text = Path(request['inputs']['file']['path']).read_text()
+    review_env = [key for key in ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD',
+                                  'FACTORY_REVIEW_OPENAI_BASE_URL')
+                  if key in os.environ]
+    outputs = {'result': {'text': text, 'review_env': review_env}}
+print(json.dumps({'outcome': 'ok', 'outputs': outputs}))
+''', encoding='utf-8')
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    inside, outside = workspace / 'registered.txt', tmp_path / 'foreign.txt'
+    inside.write_text('registered artifact')
+    outside.write_text('another file')
+    for key in ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD',
+                'FACTORY_REVIEW_OPENAI_BASE_URL'):
+        monkeypatch.setenv(key, 'fixture-value')
+    catalog = actor_catalog([package.parent], store.home / 'ccstore', ['process.exec'], workspace, store.home, 't')
+    release = catalog.release_for('factory.artifact_fixture')
+
+    foreign = {'uri': outside.as_uri(), 'sha256': file_sha(outside)}
+    prior_host = Host(store.home / 'ccstore', resources=catalog.host.resources, session_grants=['process.exec'])
+    old = prior_host.call(release, 'read', {'file': foreign}, key='old-unscoped-call')
+    assert old['state'] == 'succeeded', old
+    for key in ('new-scoped-call', 'old-unscoped-call'):
+        with pytest.raises(CCError, match='Use cc_artifact') as blocked:
+            catalog.host.call(release, 'read', {'file': foreign}, key=key)
+        assert blocked.value.code == 'ARTIFACT_NOT_REGISTERED'
+    registered = catalog.host.put_artifact(catalog.workspace_file(str(inside)))
+    created = catalog.host.call(release, 'create', {})
+    assert created['state'] == 'succeeded', created
+    for ref, text in [(registered, 'registered artifact'), (created['outputs']['file'], 'tool artifact')]:
+        read = catalog.host.call(release, 'read', {'file': ref})
+        assert read['outputs']['result'] == {'text': text, 'review_env': []}
+    assert catalog.host.native_environment('factory.node_check', 'start')['FACTORY_REVIEW_API_KEY'] == 'fixture-value'
+
+
 def test_lab_unknown_attempt_is_not_found(setup, tmp_path):
     result = call(tmp_path, 'lab_client', 'status', {'attempt_id': 'not-yet'}, ['process.exec'])
     assert result['state'] == 'failed' and result['reason'] == 'NOT_FOUND', result

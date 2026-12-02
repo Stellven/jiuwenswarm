@@ -67,8 +67,7 @@ services:
 
   # The JiuwenSwarm app (gateway, agent server, web) on http://127.0.0.1:5175, the only local web port.
   #   docker compose -f deploy/factory/compose.yaml --profile studio up -d studio
-  # Sign in to Codex from the web UI; the sign-in state stays in the studio-codex volume across rebuilds.
-  # Model keys go in through the UI (stored in studio-data), never as environment values here.
+  # Factory roles use the configured model API. Model keys can be mounted through an operator compose override.
   studio:
     image: ${STUDIO_IMAGE:-jiuwenswarm-studio:dev}
     build:
@@ -82,6 +81,15 @@ services:
     init: false            # tini is the entrypoint already
     ports:
       - "127.0.0.1:5175:5175"
+    environment:
+      FACTORY_AGENT_OPENAI_BASE_URL: ${FACTORY_AGENT_OPENAI_BASE_URL:-}
+      FACTORY_ACTOR_MODEL: ${FACTORY_ACTOR_MODEL:-}
+      FACTORY_SCHEDULER_MODEL: ${FACTORY_SCHEDULER_MODEL:-}
+      FACTORY_PLANNER_MODEL: ${FACTORY_PLANNER_MODEL:-}
+      FACTORY_REVIEW_OPENAI_BASE_URL: ${FACTORY_REVIEW_OPENAI_BASE_URL:-}
+      FACTORY_REVIEW_MODEL: ${FACTORY_REVIEW_MODEL:-}
+      FACTORY_AGENT_API_KEY_FILE: ${FACTORY_AGENT_API_KEY_FILE:-}
+      FACTORY_REVIEW_API_KEY_FILE: ${FACTORY_REVIEW_API_KEY_FILE:-}
     volumes:
       - studio-data:/home/studio/.jiuwenswarm
       - studio-codex:/home/studio/.jiuwenswarm/subscription/codex-home

@@ -15,7 +15,7 @@ from jiuwenswarm.factory.blobstore import BlobError, BlobStore, safe_relative
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_http import MailboxServer, RemoteError, RemoteMailbox
 from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
-from jiuwenswarm.factory.lab_manager import LabManager
+from jiuwenswarm.factory.lab_manager import LabManager, dispatch
 
 from test_lab_build import RECIPES, repo  # noqa: F401  (fixture)
 from test_lab_manager import lab_task
@@ -137,6 +137,82 @@ def test_release_names_content_only_and_its_problems():
     assert any('launch/digest' in p for p in problems)
     assert any('listed twice' in p for p in problems)
     assert any('absolute host path' in p for p in problems)
+
+
+def test_release_rejects_an_oci_descriptor_with_an_invalid_digest(tmp_path):
+    layout = oci_layout(tmp_path / 'oci')
+    index = layout / 'index.json'
+    document = json.loads(index.read_text())
+    document['manifests'][0]['digest'] = 'sha256:not-a-digest'
+    index.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='Invalid OCI SHA-256 digest'):
+        release.engine_section(layout, 'linux/arm64')
+
+
+def test_release_rejects_oci_index_or_layer_outside_the_layout(tmp_path):
+    layout = oci_layout(tmp_path / 'oci')
+    index = layout / 'index.json'
+    manifest_digest = json.loads(index.read_text())['manifests'][0]['digest'][7:]
+    blobs = layout / 'blobs' / 'sha256'
+    manifest = json.loads((blobs / manifest_digest).read_text())
+    layer = blobs / manifest['layers'][0]['digest'][7:]
+    for path in (index, layer):
+        outside = path.rename(tmp_path / path.name)
+        path.symlink_to(outside)
+        with pytest.raises(ValueError, match='outside its authorized root'):
+            release.engine_section(layout, 'linux/arm64')
+        path.unlink()
+        outside.rename(path)
+
+
+def test_pack_manifest_rejects_a_member_outside_the_pack_root(tmp_path):
+    root = tmp_path / 'pack'
+    (root / 'nested').mkdir(parents=True)
+    outside = tmp_path / 'fixture.gguf'
+    outside.write_bytes(b'fixture')
+    (root / 'nested' / outside.name).symlink_to(outside)
+    manifest = root / 'pack.json'
+    manifest.write_text(json.dumps(dict(format=release.PACK_MANIFEST, files=[
+        dict(name='nested/fixture.gguf', bytes=7, sha256=hashlib.sha256(b'fixture').hexdigest())])))
+    with pytest.raises(ValueError, match='outside its authorized root'):
+        release.pack_section(manifest=manifest)
+
+
+def test_actor_release_keeps_workspace_scope_and_checks_the_path_at_upload(store, tmp_path, monkeypatch):
+    from jiuwenswarm.factory.pack_parts import open_source
+
+    store.create_task(dict(task_id='lt', objective='deliver', contract_id='star-deepseek-v2'))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    monkeypatch.setenv('FACTORY_WORKSPACE', str(workspace))
+    payload = workspace / 'weights.gguf'
+    payload.write_bytes(b'fixture')
+    outside = tmp_path / 'fixture.bin'
+    outside.write_bytes(b'fixture')
+    sealed = dispatch(store.scoped('lt'), 'lt', 'release', dict(pack_files=[str(payload)], shard_parts=False))
+    digest = sealed['release_digest']
+    manager = LabManager(store)
+    document = manager._release('lt', digest)
+    sha = document['pack']['members'][0]['sha256']
+    sources = json.loads(store.artifact_bytes('lt', 'release-sources:' + digest))
+    assert sources[sha]['root'] == str(workspace.resolve())
+    package = dict(release=dict(document=document, digest=digest))
+
+    class MailboxFixture:
+        def blobs_missing(self, request_id, rows):
+            payload.unlink()
+            payload.symlink_to(outside)
+            return [row for row in rows if row['sha256'] == sha]
+
+        def blob_upload(self, request_id, descriptor, source, **_):
+            with open_source(source):
+                pytest.fail('Upload opened a replaced symlink')
+
+    manager.mailbox = MailboxFixture()
+    with pytest.raises(ValueError, match='outside its authorized root'):
+        manager._push_release('lt', 'request', package)
+    monkeypatch.setattr(manager.mailbox, 'blobs_missing', lambda request_id, rows: [])
+    assert manager._push_release('lt', 'request', package)['sent_bytes'] == 0
 
 
 def test_two_machine_delivery_moves_each_blob_once_and_admits_before_launch(factory, server, tmp_path):

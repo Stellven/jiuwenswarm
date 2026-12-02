@@ -982,7 +982,7 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
                              problems=[str(p)[:300] for p in (last.get('problems') or [])[:5]])
     if returncode == 124:
         return 'timeout', detail
-    if returncode == 69:  # scheduler_agent.UNAVAILABLE: no Codex binary or sign-in, the agent never started
+    if returncode == 69:  # scheduler_agent.UNAVAILABLE: model API configuration prevented the turn from starting
         return 'unavailable', detail
     if returncode not in (None, 0):
         return 'transport_error', detail

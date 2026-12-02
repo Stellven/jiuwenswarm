@@ -1,6 +1,6 @@
 # Spark scheduler recovery and delivery replay
 
-Run the Factory controller with a private run-owned Codex profile. Check the scheduler and worker profiles before dispatch. Prefer the original task home and reconcile its evidence before retrying. Keep operator holds and workload limits in force.
+Configure the scheduler, actor and reviewer model APIs as described in [Factory controller](CONTROLLER.md#live-operator-procedure). Prefer the original task home and reconcile its evidence before retrying. Keep operator holds and workload limits in force.
 
 ## Recover a verified node
 

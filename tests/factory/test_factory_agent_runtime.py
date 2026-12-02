@@ -1,0 +1,212 @@
+"""Jiuwen model calls exercise the real scoped Factory MCP and lab mailbox."""
+import ast
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import subprocess
+import sys
+from threading import Thread
+
+import pytest
+
+from jiuwenswarm.factory import agent_runtime
+from jiuwenswarm.factory.lab_manager import LabManager
+
+from test_lab_manager import build, good_report, lab_task
+
+
+def test_model_api_rejects_plaintext_off_loopback_and_credentials_in_url():
+    assert agent_runtime.valid_model_endpoint('https://model.example/v1')
+    assert agent_runtime.valid_model_endpoint('http://127.0.0.1:8080/v1')
+    assert agent_runtime.valid_model_endpoint('http://[::1]:8080/v1')
+    assert not agent_runtime.valid_model_endpoint('http://model.example/v1')
+    assert not agent_runtime.valid_model_endpoint('https://user:secret@model.example/v1')
+    assert not agent_runtime.valid_model_endpoint('https://model.example/v1?api_key=secret')
+
+
+def test_model_api_loads_mounted_key_without_serializing_it(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.redact import sanitize
+
+    key = tmp_path / 'model-key'
+    key.write_text('fixture-from-private-file\n')
+    monkeypatch.setenv(agent_runtime.BASE_URL, 'https://model.example/v1')
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-model')
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY_FILE', str(key))
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY', 'fixture-overridden-key')
+    secret, _, _ = agent_runtime.model_api_settings('actor')
+    assert secret == 'fixture-from-private-file'
+    assert sanitize({'detail': f'request rejected: {secret}'}, extra_secrets=(secret,)) == {
+        'detail': 'request rejected: <redacted>'}
+
+
+@pytest.fixture
+def model_api(monkeypatch):
+    scripted, calls = [], []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append(request)
+            message = scripted[len(calls) - 1](request)
+            finish = 'tool_calls' if 'tool_calls' in message else 'stop'
+            answer = dict(id=f'fixture-{len(calls)}', object='chat.completion', created=1,
+                          model=request['model'], choices=[dict(index=0, finish_reason=finish, message=message)])
+            body = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as server:
+        monkeypatch.setenv(agent_runtime.BASE_URL, f'http://127.0.0.1:{server.server_port}/v1')
+        monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-model')
+        monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')
+        monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', f'http://127.0.0.1:{server.server_port}/v1')
+        monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'review-model')
+        monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield scripted, calls
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def tool_message(call_id, cc, capability, inputs):
+    arguments = json.dumps(dict(cc=cc, capability=capability, inputs=inputs))
+    return dict(role='assistant', content=None, tool_calls=[dict(
+        id=call_id, type='function', function=dict(name='cc_call', arguments=arguments))])
+
+
+def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path, monkeypatch, model_api):
+    from jiuwenswarm.factory import node_check, node_contract, run_records, scheduler, scheduler_actions, scheduler_handoff, taskgraph
+    from jiuwenswarm.factory.lab_agent import LabAgent
+    from jiuwenswarm.factory.node_finalize import draft_final
+    from test_lab_manager import v2
+    from test_lab_release import EXECUTABLE, LAUNCH, oci_layout, pack
+
+    scripted, calls = model_api
+    mailbox = tmp_path / 'mailbox'
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(mailbox))
+    task_id = 'native-delivery'
+    preliminary = dict(node_id='deliver', kind='deliver', stage='preliminary',
+                       objective='Ship the candidate to the LabManager', hands_to='lab_manager',
+                       authority_ceiling=dict(effects=['process.exec', 'workspace.read'], workspace='read'),
+                       outputs=[dict(name='receipt', kind='lab_request', criteria=['Ship the exact candidate.'])],
+                       ccs=[], work=dict(helpful_ccs=['factory.lab_manager']),
+                       slots=[{'id': 'bind', 'at': 'ccs', 'kind': 'ccs', 'from': 'catalog'}], verifier={'review': True})
+    document = v2()
+    document['extensions'][node_contract.EXTENSION] = dict(format=node_contract.FORMAT, nodes=[preliminary])
+    path = tmp_path / 'delivery-contract.json'
+    path.write_text(json.dumps(document))
+    task = store.create_task(dict(task_id=task_id, objective='deliver a lab package', contract_id=str(path),
+                                  allowed_effects=['process.exec', 'workspace.read']))
+    taskgraph.seed_plan(store, task)
+    proposed = draft_final(preliminary)
+    proposed['ccs'] = [dict(cc='factory.lab_manager', outputs=['receipt'], checker={'tools': []})]
+
+    def propose(request):
+        assert any('Ship the candidate to the LabManager' in row['content']
+                   for row in request['messages'] if row['role'] == 'tool')
+        return tool_message('propose', 'factory.scheduler', 'propose',
+                            dict(node_id='deliver', final=proposed, rationale='Bind the LabManager delivery kit'))
+
+    scripted.extend([
+        lambda _: tool_message('brief', 'factory.scheduler', 'brief', dict(node_id='deliver')),
+        propose,
+        lambda _: dict(role='assistant', content='Submitted the node contract.'),
+    ])
+    final = scheduler_handoff.finalize_node(store.home, task_id, node_id='deliver')
+    assert final['admitted'], final['problems']
+    assert final['bound_ccs'] == ['factory.lab_manager']
+    session, = run_records.read_briefs(store.home, task_id)
+    assert session['briefs'] and session['proposals']
+    node, = taskgraph.plan_get(store, task_id)['nodes']
+    scheduler.bind_dispatch(store, task_id, node)
+    stock, candidate = build(store, task_id, 'a' * 64), build(store, task_id, 'e' * 64)
+    subjects = dict(stock=dict(kind='native_build', identity=dict(executable_sha256='a' * 64), build_attempt_id=stock),
+                    cache=dict(kind='native_build', identity=dict(executable_sha256='e' * 64), build_attempt_id=candidate))
+    work = store.home / 'agent-workspace'
+    work.mkdir(exist_ok=True)
+    assets = pack(work)
+    image = oci_layout(work / 'oci')
+    release_args = dict(pack_files=[str(asset) for asset in assets], shard_parts=False,
+                        engine=dict(oci_layout=str(image), platform='linux/arm64', profile='spark-gb10',
+                                    executable=dict(path='/opt/llamacpp/llama-server',
+                                                    sha256=hashlib.sha256(EXECUTABLE).hexdigest())),
+                        launch=dict.fromkeys(('A', 'C3'), LAUNCH['A']))
+
+    def last_output(request):
+        messages = [row['content'] for row in request['messages'] if row['role'] == 'tool']
+        receipt = json.loads(ast.literal_eval(messages[-1])[0]['text'])
+        assert receipt['state'] == 'succeeded', receipt.get('diagnostics')
+        return receipt['outputs']['result']
+
+    def release(request):
+        denied = [row['content'] for row in request['messages'] if row['role'] == 'tool'][-1]
+        assert 'UNKNOWN_CC' in denied
+        return tool_message('release', 'factory.lab_manager', 'release', release_args)
+
+    def compose(request):
+        release = last_output(request)['release_digest']
+        return tool_message('compose', 'factory.lab_manager', 'compose', dict(
+            lab_task=lab_task(subjects), node_id='deliver', release=release))
+
+    def send(request):
+        package = last_output(request)['package_id']
+        return tool_message('send', 'factory.lab_manager', 'send', dict(package_id=package, idem_key='native-agent'))
+
+    scripted.extend([
+        lambda _: tool_message('denied', 'factory.builder', 'build', {}),
+        release,
+        compose,
+        send,
+        lambda _: dict(role='assistant', content='Delivered to the LabManager mailbox.'),
+    ])
+    query = json.dumps(dict(node_id='deliver', instructions='Compose and send the lab package.'))
+    worker = subprocess.run([sys.executable, '-m', 'jiuwenswarm.factory.node_worker'], text=True,
+                            capture_output=True, timeout=120, input=json.dumps(dict(
+                                home=str(store.home), task_id=task_id, node_id='deliver', turn=1,
+                                session_id='delivery-actor', query=query, grants=['process.exec', 'workspace.read'])))
+    assert worker.returncode == 0, worker.stderr
+    assert json.loads(worker.stdout.splitlines()[-1]) == {'error': None}
+    assert [request['model'] for request in calls] == ['scheduler-model'] * 3 + ['actor-model'] * 5
+    assert all('Jiuwen Software Factory ' + role in request['messages'][0]['content']
+               for request, role in zip(calls, ['scheduler'] * 3 + ['actor'] * 5))
+    manager = LabManager(store)
+    request_id, = manager.mailbox.requests()
+    package = manager.mailbox.package(request_id)
+    assert package['origin']['task_id'] == task_id
+    assert store.read(task_id, request_id + ':request')['kind'] == 'lab_request'
+    events = [json.loads(line) for line in (store.home / 'sessions' / (task_id + '.jsonl')).read_text().splitlines()]
+    assert [e['tool_call']['arguments']['capability'] for e in events if e.get('event_type') == 'chat.tool_call'] == [
+        'build', 'release', 'compose', 'send']
+
+    lab = LabAgent(manager.mailbox, 'fixture-test-lab', 'operator', 'spark-gb10')
+    lab.accept(request_id, 'Inspect the package fixture')
+    admission = lab.admit(request_id)
+    assert admission['decision'] == 'admitted', admission
+    assert admission['image']['manifest_digest'] == package['release']['document']['engine']['manifest']['digest']
+    files = tmp_path / 'samples.json'
+    files.write_text('[50, 49, 23, 24]')
+    lab.report(request_id, good_report(), {'samples': files})
+    report = manager.report(task_id, request_id)
+    assert report['valid']
+
+    scripted.extend([
+        lambda _: dict(role='assistant', content=json.dumps(dict(
+            verdict='pass', rules=[dict(rule='exact delivery', status='pass', evidence=request_id)], findings=[]))),
+        lambda _: dict(role='assistant', content=json.dumps(dict(
+            verdict='pass', outputs=[dict(output='receipt', status='pass', evidence=report['evidence_id'])], issues=[]))),
+    ])
+    checks = node_check.NodeChecks(store)
+    subject = {'receipt': {'refs': {'request_id': request_id, 'report_id': report['evidence_id']}}}
+    part = checks.start(task_id, 'deliver', 'cc:factory.lab_manager', candidates=subject,
+                        step_claim='The Test Lab accepted the sealed image and pack.', background=False)
+    verdict = checks.start(task_id, 'deliver', 'node', candidates=subject, background=False)
+    assert part['passed'] and verdict['passed'], (part.get('reason'), verdict.get('reason'))
+    assert part['session_id'] != verdict['session_id']
+    assert [request['messages'][0]['content'] for request in calls[-2:]] == ['checker', 'node_verifier']
+    assert scheduler_actions.complete_verified_node(store, task_id) == 'deliver'

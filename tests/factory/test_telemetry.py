@@ -124,7 +124,7 @@ async def test_turn_stream_metrics(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('model', [None, 'gpt-6.1-sol'])
+@pytest.mark.parametrize('model', [None, 'actor-fixture'])
 async def test_turn_agent_model_is_explicit_only_when_configured(store, monkeypatch, model):
     from jiuwenswarm.factory.controller import Controller
     seen = []
@@ -132,12 +132,12 @@ async def test_turn_agent_model_is_explicit_only_when_configured(store, monkeypa
         seen.append(request.params)
         yield dict(event_type='chat.metadata', usage=dict(input_tokens=1, output_tokens=1))
     if model:
-        monkeypatch.setenv('JIUWENSWARM_CODEX_MODEL', model)
+        monkeypatch.setenv('FACTORY_ACTOR_MODEL', model)
     else:
-        monkeypatch.delenv('JIUWENSWARM_CODEX_MODEL', raising=False)
+        monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
     await Controller(store=store, facade=stream)._turn('t', '{}', 1)
     assert seen[0]['query'] == '{}' and seen[0]['mode'] == 'agent.work.normal'
-    assert seen[0].get('codex_model') == model
+    assert seen[0]['factory_turn'] == 1 and seen[0].get('model_name') == model
 
 
 @pytest.mark.asyncio

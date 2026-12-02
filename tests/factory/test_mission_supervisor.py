@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import pytest
 
@@ -13,9 +12,8 @@ def control(running=False, nonce='nonce'):
 
 
 def supervisor(tmp_path):
-    auth = tmp_path / 'operator-auth.json'
-    auth.write_text('{"test":"not-a-real-credential"}')
-    runner = Supervisor(tmp_path / 'home', 'task', 'sha256:'+'b'*64, tmp_path, tmp_path, auth)
+    workspace = tmp_path / 'workspace'
+    runner = Supervisor(workspace / 'home', 'task', 'sha256:'+'b'*64, workspace, workspace)
     runner.remaining_control_budget = lambda state: dict(turns=32, wall_clock_s=14400)
     return runner
 
@@ -36,18 +34,89 @@ def test_control_ownership_must_match_nonce_and_image(tmp_path):
         runner.inspect_control(dict(name='factory-control-nonce', nonce='wrong', image=info['Image']))
 
 
-def test_launch_mounts_single_auth_readonly_and_has_no_docker_socket(tmp_path):
+def test_launch_passes_native_settings_and_mounts_keys_readonly(tmp_path, monkeypatch):
     runner = supervisor(tmp_path)
+    settings = dict(FACTORY_AGENT_OPENAI_BASE_URL='https://agent.invalid/v1',
+                    FACTORY_ACTOR_MODEL='actor', FACTORY_SCHEDULER_MODEL='scheduler', FACTORY_PLANNER_MODEL='planner',
+                    FACTORY_REVIEW_OPENAI_BASE_URL='https://review.invalid/v1', FACTORY_REVIEW_MODEL='review')
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('JIUWENSWARM_CODEX_MODEL', 'legacy-model')
+    for role in ('agent', 'review'):
+        path = tmp_path / f'{role}.key'
+        key = f'FACTORY_{role.upper()}_API_KEY'
+        path.write_text(f'{role}-fixture-file-value')
+        monkeypatch.setenv(key, f'{role}-fixture-environment-value')
+        monkeypatch.setenv(key + '_FILE', str(path))
     calls = []
     runner.docker = lambda *args, **kw: calls.append(args)
     runner.inspect_control = lambda intent: control(nonce=intent['nonce'])
     runner.launch_control(0)
-    args = list(calls[0])
+    args = calls[0]
     assert 'FACTORY_YIELD_ON_JOBS=1' in args
-    auth = [a for a in args if isinstance(a, str) and str(runner.auth_file) in a]
-    assert len(auth) == 1 and auth[0].endswith(',readonly')
-    assert all('docker.sock' not in str(a) for a in args)
-    assert all('not-a-real-credential' not in str(a) for a in args)
+    assert all(f'{key}={value}' in args for key, value in settings.items())
+    for role in ('agent', 'review'):
+        target = f'/run/secrets/factory_{role}_api_key'
+        assert f'type=bind,src={tmp_path / (role + ".key")},dst={target},readonly' in args
+        assert f'FACTORY_{role.upper()}_API_KEY_FILE={target}' in args
+    assert all(not any(term in arg for term in ('docker.sock', 'codex-home', 'legacy-model', '-fixture-'))
+               for arg in args)
+    assert {'--read-only', '--no-healthcheck', '--cpus=2', '--memory=2g', '--memory-swap=2g',
+            '--pids-limit=256'} <= set(args)
+    assert args[args.index('--entrypoint') + 1] == '/opt/venv/bin/python'
+    assert 'FACTORY_HOST_PYTHON=/opt/venv/bin/python' in args
+
+
+def test_recovery_preserves_exit_proof_without_inspected_api_keys(tmp_path):
+    runner = supervisor(tmp_path)
+    info = control()
+    info['Config']['Env'] = ['FACTORY_AGENT_API_KEY=fixture-agent-key', 'OPENAI_API_KEY=fixture-image-key',
+                             'FACTORY_SCHEDULER_MODEL=scheduler']
+    runner.intent_path.write_text(json.dumps(dict(name='factory-control-nonce', nonce='nonce', image=info['Image'])))
+    calls = []
+
+    def docker(*args, **kwargs):
+        calls.append(args)
+        return type('Result', (), {'returncode': 0, 'stdout': json.dumps([info])})()
+
+    runner.docker = docker
+
+    runner.recover_control()
+
+    receipt = json.loads((runner.root / 'control-exit-nonce.json').read_text())
+    assert receipt['State'] == info['State']
+    assert receipt['Config']['Labels'] == info['Config']['Labels']
+    assert receipt['Config']['Env'] == ['FACTORY_SCHEDULER_MODEL=scheduler']
+    assert calls[-1] == ('rm', '-f', '-v', receipt['Id'])
+
+
+def test_credential_from_workspace_is_refused_before_docker_create(tmp_path, monkeypatch):
+    runner = supervisor(tmp_path)
+    path = runner.workspace / 'agent.key'
+    path.write_text('agent-fixture-file-value')
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY_FILE', str(path))
+    runner.docker = lambda *args, **kw: pytest.fail('Invalid secret configuration must not reach Docker')
+    with pytest.raises(ValueError, match='FACTORY_AGENT_API_KEY_FILE.*outside'):
+        runner.launch_control(0)
+    assert not runner.intent_path.exists()
+
+
+@pytest.mark.parametrize(('key', 'value', 'message'), [
+    ('FACTORY_AGENT_API_KEY', 'fixture-inline-value', 'Use FACTORY_AGENT_API_KEY_FILE'),
+    ('FACTORY_AGENT_OPENAI_BASE_URL', 'https://user:fixture-inline-value@example.invalid/v1', 'omit credentials'),
+    ('FACTORY_REVIEW_OPENAI_BASE_URL', 'https://example.invalid/v1?api_key=fixture-inline-value', 'omit credentials'),
+])
+def test_inline_credential_is_refused_before_docker_create(tmp_path, monkeypatch, key, value, message):
+    runner = supervisor(tmp_path)
+    monkeypatch.delenv('FACTORY_AGENT_API_KEY_FILE', raising=False)
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    monkeypatch.delenv('FACTORY_REVIEW_OPENAI_BASE_URL', raising=False)
+    monkeypatch.setenv(key, value)
+    runner.docker = lambda *args, **kw: pytest.fail('Inline credential must not reach Docker')
+    with pytest.raises(ValueError, match=message) as error:
+        runner.launch_control(0)
+    assert 'fixture-inline-value' not in str(error.value)
+    assert not runner.intent_path.exists()
 
 
 def test_controller_exits_before_lab_barrier_then_restarts_review(tmp_path):
@@ -119,10 +188,13 @@ def test_native_builder_has_no_gpu_network_or_writable_source(tmp_path):
         native_compile_argv('mutable:tag',source,dependency,cache,output,[])
 
 
-def test_explicit_readonly_contract_mount_overrides_workspace(tmp_path):
+def test_explicit_readonly_contract_mount_overrides_workspace(tmp_path, monkeypatch):
     runner = supervisor(tmp_path)
-    contract = tmp_path / 'operator-contract.json'
+    contract = runner.workspace / 'operator-contract.json'
     contract.write_text('{}')
+    for role in ('AGENT', 'REVIEW'):
+        monkeypatch.delenv(f'FACTORY_{role}_API_KEY', raising=False)
+        monkeypatch.delenv(f'FACTORY_{role}_API_KEY_FILE', raising=False)
     runner.read_only_paths = (contract,)
     calls = []
     runner.docker = lambda *args, **kw: calls.append(args)

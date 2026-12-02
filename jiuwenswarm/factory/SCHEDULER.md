@@ -25,6 +25,9 @@ the outputs on which it works, and checker.tools for any contracted checker
 capabilities and their output coverage. Read the capsule's actor and checker
 materials to make that choice. Retain task checker tools, output coverage, stage,
 seal, and input floors. Keep the single node verifier enabled.
+For a source-edit node, bind the eligible source workbench for scoped reads and
+edits when its primary CC does not supply those capabilities. For a delivery
+node, bind the LabManager capsule for release sealing and handoff.
 
 Write output criteria that the verifier can evaluate from the candidate and its
 evidence. The current node-verifier session supplies the blocking verdict on the

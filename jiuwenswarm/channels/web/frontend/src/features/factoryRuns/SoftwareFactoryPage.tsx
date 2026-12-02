@@ -1167,11 +1167,11 @@ function SchedulerStage({
             <span className={`planner-badge ${schedEnv.git_available ? 'is-good' : 'is-bad'}`}>
               {schedEnv.git_available ? 'Git Ready' : 'Git Missing'}
             </span>
-            <span className={`planner-badge ${schedEnv.codex_available ? 'is-good' : 'is-warn'}`}>
-              {schedEnv.codex_available ? 'Scheduler Agent Ready' : 'Scheduler Agent Sign-In Needed'}
+            <span className={`planner-badge ${schedEnv.scheduler_available ? 'is-good' : 'is-warn'}`}>
+              {schedEnv.scheduler_available ? 'Scheduler Model API Ready' : 'Scheduler Model API Needs Configuration'}
             </span>
             {schedEnv.replanner_configured && (
-              <span className="planner-badge is-good">In-Process Replanner Ready</span>
+              <span className="planner-badge is-good">Replanner Enabled</span>
             )}
           </div>
         )}
