@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import PurePosixPath
 import re
+from typing import NamedTuple
 
 from .blobstore import safe_relative
 from .release import PACK_MANIFEST, digest_of
@@ -15,25 +16,43 @@ REPORT_SECTION = 'q2_pack_manifests'
 DELIVERY_KINDS = {'measure', 'deliver'}
 
 
-def compiled_pack_edge(contract):
-    """Find the typed compiler output carried into the Q2 engine build."""
+class AcceptedPack(NamedTuple):
+    manifest_sha256: str
+    members: tuple
+    sources: dict
+    measured_engine: dict | None
+
+
+def _compiled_pack_input(contract):
     if contract.get('contract_id') != 'muse-q2-ttft-v2':
         return None
     from .node_contract import from_contract
-    document = from_contract(contract) or {}
-    sources = {edge['from'] for node in document.get('nodes', [])
-               if node['kind'] == 'build' and any(out['kind'] == 'source_bundle' for out in node['outputs'])
-               for edge in node.get('inputs', []) if edge['name'] == 'compiled_pack'}
-    if len(sources) > 1:
+    nodes = (from_contract(contract) or {}).get('nodes', [])
+    inputs = [(node, edge['from']) for node in nodes if node['kind'] == 'build'
+              and any(out['kind'] == 'source_bundle' for out in node['outputs'])
+              for edge in node.get('inputs', []) if edge['name'] == 'compiled_pack']
+    if len(inputs) > 1:
         raise ValueError('The Q2 engine build must name a single compiled pack producer')
-    return next(iter(sources), None)
+    if not inputs and any(tool['tool'] == COMPILER and tool.get('seal') in {True, 'manifest'}
+                          and tool.get('inputs', {}).get('target') == 'q2_k'
+                          for node in nodes for cc in node.get('ccs', [])
+                          for tool in cc.get('checker', {}).get('tools', [])):
+        raise ValueError('The Q2 engine build must bind the final compiler manifest through its compiled_pack input')
+    return next(iter(inputs), None)
+
+
+def compiled_pack_edge(contract):
+    """Find the typed compiler output carried into the Q2 engine build."""
+    binding = _compiled_pack_input(contract)
+    return binding[1] if binding else None
 
 
 def accepted_pack(store, task, contract, node_id):
-    from .node_check import accepted_entries, accepted_tool_receipts
-    edge = compiled_pack_edge(contract)
-    if edge is None:
+    from .node_check import accepted_entries, accepted_groups, accepted_tool_receipts
+    binding = _compiled_pack_input(contract)
+    if binding is None:
         return None
+    build_spec, edge = binding
     task_id = task['task_id']
     nodes = {item['node_id']: item for item in plan_get(store, task_id)['nodes']}
     consumer = nodes.get(node_id) or {}
@@ -57,16 +76,28 @@ def accepted_pack(store, task, contract, node_id):
     sha256 = hashlib.sha256(data).hexdigest()
     if record['sha256'] != sha256:
         raise ValueError('The sealed Q2 compiler manifest changed')
+    builders = [item for item in nodes.values() if item.get('node_contract') == build_spec['node_id']
+                and item['state'] == 'done']
+    if len(builders) != 1:
+        raise ValueError('The official Q2 release requires its completed engine build node')
+    sources = {}
+    for port in build_spec['outputs']:
+        if port['kind'] == 'source_bundle' and port.get('required', True):
+            for entry in accepted_entries(store, task_id, builders[0], port['name']):
+                sources.update((row['artifact_id'], row) for row in entry['found']['bundles'])
+    if not sources:
+        raise ValueError('The Q2 engine build has no accepted source bundle')
+    measured_engine = None
     if consumer['kind'] == 'deliver':
         predecessors = [nodes[dep] for dep in consumer['depends_on']
                         if nodes[dep]['kind'] == 'measure' and nodes[dep]['state'] == 'done']
         if len(predecessors) != 1:
             raise ValueError('The Q2 delivery needs its accepted measurement predecessor')
         measurement, = predecessors
-        checks = accepted_entries(store, task_id, measurement, measurement['node_contract'] + '_out')
-        ids = {ref for check in checks for ref in check['refs']['evidence_ids']}
-        require_measurement(store, task, measurement, [store.read(task_id, ref) for ref in ids])
-    return sha256, manifest_members(json.loads(data))
+        ids = {ref for _, checks in accepted_groups(store, task_id, measurement, kind='evidence')
+               for check in checks for ref in check['refs']['evidence_ids']}
+        measured_engine = require_measurement(store, task, measurement, [store.read(task_id, ref) for ref in ids])
+    return AcceptedPack(sha256, manifest_members(json.loads(data)), sources, measured_engine)
 
 
 def manifest_members(manifest):
@@ -98,7 +129,7 @@ def isolated_pack_mount(mounts):
 
 
 def require_release(expected, document, lab_task, contract):
-    manifest_sha256, members = expected
+    manifest_sha256, members, sources, measured_engine = expected
     document = document or {}
     pack = document.get('pack') or {}
     actual = tuple((row['name'], row['size'], row['sha256']) for row in pack.get('members', []))
@@ -117,6 +148,32 @@ def require_release(expected, document, lab_task, contract):
     requested = {(test.get('check'), arm) for test in lab_task['tests'] for arm in test['arms']}
     if set(launch) != arms or set(lab_task['arms']) != arms or not wanted <= measured or not checks <= requested:
         raise ValueError('The Q2 package must seal a launch and request all contract metrics and applicable checks')
+    engine = document.get('engine') or {}
+    identity = {key: (engine.get(section) or {}).get(field) for key, section, field in (
+        ('manifest_digest', 'manifest', 'digest'), ('config_digest', 'config', 'digest'),
+        ('executable_sha256', 'executable', 'sha256'),
+    )}
+    if (not engine.get('layers') or not all(re.fullmatch(r'sha256:[0-9a-f]{64}', identity[key] or '')
+                for key in ('manifest_digest', 'config_digest'))
+            or not re.fullmatch(r'[0-9a-f]{64}', identity['executable_sha256'] or '')):
+        raise ValueError('The Q2 release needs a sealed OCI engine with layers, manifest, config and executable')
+    platform = engine.get('platform') or {}
+    if (platform.get('os'), platform.get('architecture')) != ('linux', 'arm64'):
+        raise ValueError('The Q2 release must seal a linux/arm64 engine')
+    if measured_engine is not None and identity != measured_engine:
+        raise ValueError('The Q2 delivery must carry the exact engine admitted for the accepted measurement')
+    source = document.get('source') or {}
+    candidate_arms = [arm['id'] for arm in contract['arms']
+                      if arm['id'] in {'off', 'on'} or arm.get('role') in {'candidate', 'combined'}]
+    for arm in candidate_arms:
+        subject = lab_task['subjects'][lab_task['arms'][arm]['subject']]
+        candidate = subject['identity']
+        bundle = sources.get(candidate.get('artifact_id')) or {}
+        if (subject['kind'] != 'source' or not bundle
+                or (source.get('bundle') or {}).get('sha256') != bundle.get('sha256')
+                or any(source.get(key) != bundle.get(key) or candidate.get(key) != bundle.get(key)
+                       for key in ('base_commit', 'head_tree'))):
+            raise ValueError(f'Q2 arm {arm} must cite the candidate source accepted by the engine build node')
     for arm, spec in launch.items():
         model = '{pack}/' + members[0][0]
         argv = spec['argv']
@@ -134,7 +191,7 @@ def require_release(expected, document, lab_task, contract):
                 or alternatives.intersection(arg.partition('=')[0] for arg in argv)
                 or model_env.intersection(spec.get('env', {}))):
             raise ValueError(f'Q2 arm {arm} must load the exact sealed pack through its read-only mount')
-    return dict(manifest_sha256=manifest_sha256, arms=sorted(arms))
+    return dict(manifest_sha256=manifest_sha256, arms=sorted(arms), engine=identity)
 
 
 def check_package(expected, package, contract):
@@ -185,9 +242,9 @@ def require_measurement(store, task, node, records, evidence=None):
     expected = accepted_pack(store, task, contract, node['node_id'])
     if not expected:
         return
-    digest, _ = expected
+    digest = expected.manifest_sha256
     task_id = task['task_id']
-    matches = []
+    matches = {}
     for record in records:
         values = record.get('values') or {}
         if (record.get('kind') != 'lab_report' or values.get('valid') is not True or values.get('verdict') != 'pass'
@@ -203,12 +260,18 @@ def require_measurement(store, task, node, records, evidence=None):
                 or values.get('contract_sha256') != package['contract']['sha256']):
             continue
         check_package(expected, package, contract)
+        engine = package['compiled_q2_pack']['engine']
+        admitted = values.get('admitted_image') or {}
+        if (any(admitted.get(key) != engine[key] for key in ('manifest_digest', 'config_digest'))
+                or values.get('admitted_executable_sha256') != engine['executable_sha256']):
+            continue
         if evidence is not None and not any(
             file['sha256'] == evidence.get('sha256') and file['artifact_id'] in record['source_artifacts']
             for file in values.get('files', [])
         ):
             continue
-        matches.append(record['obs_id'])
-    if len(set(matches)) != 1:
+        matches[record['obs_id']] = engine
+    if len(matches) != 1:
         raise ValueError('Q2 measurement requires one completed Factory-validated lab report for the accepted pack'
                          ' and the exact cited attachment when a capsule checks metric evidence')
+    return next(iter(matches.values()))

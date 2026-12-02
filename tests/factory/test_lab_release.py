@@ -366,7 +366,7 @@ def test_a_configured_lab_manager_never_falls_back_to_the_local_queue(store, tmp
         LabManager(store)
 
 
-def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monkeypatch):
+def test_muse_q2_pack_provenance_across_release_and_report(store, repo, tmp_path, monkeypatch):
     from jiuwenswarm.factory import contract, muse_q2_pack, node_check, taskgraph
     from jiuwenswarm.factory.ccs.weight_pack_compiler.tests import wpc_gguf_fixture as gguf
 
@@ -397,12 +397,13 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
     artifact = 'verified-manifest'
     store.put_artifact(task_id, artifact, manifest_path, 'application/json', None)
     nodes = [dict(node_id='compiler', node_contract='compiler', kind='build', state='done'),
+             dict(node_id='build-engine', node_contract='build_candidate', kind='build', state='done'),
              dict(node_id='measure_runtime', node_contract='review_q2_runtime', kind='measure', state='proposed'),
              dict(node_id='send_image', node_contract='deliver', kind='deliver', state='proposed',
                   depends_on=['measure_runtime'])]
     monkeypatch.setattr(muse_q2_pack, 'plan_get', lambda *_: dict(nodes=nodes))
     monkeypatch.setattr(taskgraph, 'dispatch_precondition', lambda *_: None)
-    measurement = nodes[1]
+    builder, measurement = nodes[1:3]
     accepted = dict(passed=True, entry=dict(verifier=muse_q2_pack.COMPILER, seal='manifest',
                                            inputs=dict(target='q2_k', hash=True)),
                     verifier=dict(sealed_artifact=artifact), source_artifacts=[artifact])
@@ -412,11 +413,30 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
     box = Mailbox(tmp_path / 'mailbox')
     manager = LabManager(store, box, route='mailbox')
     arms = [arm['id'] for arm in official['arms']]
-    subjects = dict(stock=dict(kind='stock', identity=dict(name='fixture')))
+    checkout, base = repo
+    candidate = manager.source_bundle(task_id, checkout, base, 'hello', include_base=True)
+    subject = candidate['subject']
+    artifact_id = candidate['artifact_id']
+    accepted_source = {**subject['identity'], 'sha256': store.read_artifact(task_id, artifact_id)['sha256']}
+    def accepted_outputs(_store, _task_id, node, output):
+        assert node == builder and output == 'sources'
+        return [dict(found=dict(bundles=[accepted_source]))]
+
+    def accepted_groups(_store, _task_id, node, *, kind):
+        assert node == measurement and kind == 'evidence'
+        yield 'explicit_measurement_port', [dict(refs=dict(evidence_ids=[record['obs_id']]))]
+
+    monkeypatch.setattr(node_check, 'accepted_entries', accepted_outputs)
+    monkeypatch.setattr(node_check, 'accepted_groups', accepted_groups)
+    subjects = dict(stock=dict(kind='stock', identity=dict(name='fixture')), candidate=subject)
+    arm_subjects = {arm: 'stock' if arm == 'reference' else 'candidate' for arm in arms}
+    image = dict(oci_layout=str(oci_layout(root / 'oci')), platform='linux/arm64', profile='spark-gb10',
+                 executable=dict(path='/opt/llamacpp/llama-server', sha256=hashlib.sha256(EXECUTABLE).hexdigest()))
+    release_options = dict(source_artifact=artifact_id, engine=image)
     manifest_options = dict(pack_manifest=manifest_path, pack_root=files[0].parent, shard_parts=False)
     model_args = dict(LAUNCH['A'], argv=['-m', '{pack}/' + files[0].name, '-c', '512'])
     launch = dict.fromkeys(arms, model_args)
-    sealed = manager.release(task_id, launch=launch, **manifest_options)
+    sealed = manager.release(task_id, launch=launch, **release_options, **manifest_options)
     wrong_manifest = root / 'other-manifest.json'
     wrong_manifest.write_text(json.dumps(manifest))
     other = root / 'other'
@@ -432,7 +452,7 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
                                                        pack_root=changed[0].parent)),
         manager.release(task_id, launch=launch, pack_files=files),
     ]
-    lab_task = manager.draft_task(task_id, dict.fromkeys(arms, 'stock'), subjects)['lab_task']
+    lab_task = manager.draft_task(task_id, arm_subjects, subjects)['lab_task']
     node = measurement['node_id']
     for mismatch in others:
         with pytest.raises(ValueError, match='accepted compiler manifest'):
@@ -440,15 +460,22 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
 
     launch_with_other_model = dict(launch)
     launch_with_other_model[arms[-1]] = dict(model_args, argv=[*model_args['argv'], '--hf-repo=other'])
-    wrong_launch = manager.release(task_id, launch=launch_with_other_model, **manifest_options)
+    wrong_launch = manager.release(task_id, launch=launch_with_other_model, **release_options, **manifest_options)
     with pytest.raises(ValueError, match=f'arm {arms[-1]} must load'):
         manager.compose(task_id, lab_task, node_id=node, release=wrong_launch['release_digest'])
 
     shadow = dict(model_args, mounts=[*model_args['mounts'],
                   dict(role='scratch', target='/models/' + files[0].name)])
-    shadow_release = manager.release(task_id, launch=dict.fromkeys(arms, shadow), **manifest_options)
+    shadow_release = manager.release(task_id, launch=dict.fromkeys(arms, shadow), **release_options, **manifest_options)
     with pytest.raises(ValueError, match='must load the exact sealed pack'):
         manager.compose(task_id, lab_task, node_id=node, release=shadow_release['release_digest'])
+
+    no_image = manager.release(task_id, launch=launch, **manifest_options)
+    with pytest.raises(ValueError, match='needs a sealed OCI engine'):
+        manager.compose(task_id, lab_task, node_id=node, release=no_image['release_digest'])
+    all_stock = manager.draft_task(task_id, dict.fromkeys(arms, 'stock'), subjects)['lab_task']
+    with pytest.raises(ValueError, match='must cite the candidate source'):
+        manager.compose(task_id, all_stock, node_id=node, release=sealed['release_digest'])
 
     composed = manager.compose(task_id, lab_task, node_id=node, release=sealed['release_digest'])
     assert composed['release_digest'] == sealed['release_digest']
@@ -497,11 +524,13 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
     with pytest.raises(ValueError, match='accepted measurement predecessor'):
         manager.compose(task_id, lab_task, node_id='send_image', release=sealed['release_digest'])
     measurement['state'] = 'done'
-    def accepted_measurement(_store, _task_id, node, output):
-        assert node == measurement and output == 'review_q2_runtime_out'
-        return [dict(refs=dict(evidence_ids=[record['obs_id']]))]
-
-    monkeypatch.setattr(node_check, 'accepted_entries', accepted_measurement)
+    other_executable = EXECUTABLE + b'different'
+    other_image = dict(image, oci_layout=str(oci_layout(root / 'other-oci', executable=other_executable)),
+                       executable=dict(image['executable'], sha256=hashlib.sha256(other_executable).hexdigest()))
+    replacement = manager.release(task_id, launch=launch, source_artifact=artifact_id, engine=other_image,
+                                  **manifest_options)
+    with pytest.raises(ValueError, match='exact engine admitted'):
+        manager.compose(task_id, lab_task, node_id='send_image', release=replacement['release_digest'])
     delivery = manager.compose(task_id, lab_task, node_id='send_image', release=sealed['release_digest'])
     received = manager.send(task_id, delivery['package_id'], 'fixture-delivery')['request_id']
     agent.accept(received, 'Inspect the same fixture for delivery')
