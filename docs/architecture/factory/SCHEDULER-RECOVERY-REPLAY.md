@@ -1,0 +1,29 @@
+# Spark scheduler recovery and delivery replay
+
+Run the Factory controller with a private run-owned Codex profile. Check the scheduler and worker profiles before dispatch. Prefer the original task home and reconcile its evidence before retrying. Keep operator holds and workload limits in force.
+
+## Recover a verified node
+
+The controller can publish a verified node's graph completion after the actor has left the turn. Replay the graph and check that the scheduler event cites the exact current whole-node verdict and all current capsule sign-offs. Verify the candidate, final-contract and dispatch identities in the run record. A subsequent failed, stale or missing verdict does not qualify. A held node, an active attempt, a dependency gap or an open operator pause prevents automatic completion. A node that needs a fresh verifier invocation still follows its existing closure path. A provider or login failure before work preserves the actor's work budget and records the pause. A recoverable transport failure after work uses a fresh session and leaves prior evidence available.
+
+Run targeted recovery, binding and delivery coverage on Spark with the repository's Linux Python environment and installed TLC jar.
+
+```sh
+FACTORY_TLA2TOOLS=/path/to/tla2tools.jar \
+python -m pytest -o addopts='' -q \
+  tests/factory/test_scheduler_runtime_v2.py \
+  tests/factory/test_scheduler_failloud.py \
+  tests/factory/test_node_check_binding.py \
+  tests/factory/test_lab_release.py \
+  tests/factory/test_e2e_factory_pipeline.py
+```
+
+## Run the retained images
+
+Export `bounded-four/verified-delivery-matrix.json` below a local evidence directory. Keep the four images already admitted on the Spark Docker daemon. The replay resolves each local index, requires its ARM64 child to match the sealed manifest, and runs the immutable index with pulling disabled.
+
+```sh
+python scripts/factory/replay_delivered_images.py /path/to/evidence
+```
+
+The script verifies the Stories260K fixture hash, launches each exact image in an isolated container, and requires two matching 12-token greedy completions. The fixture is about 1.2 MB. The container receives the NVIDIA runtime libraries while inference uses CPU layers. Save the matrix, `integration-replay/actual-inference.json` and corresponding engine logs together. The retained Spark replay completed both calls on each of the Preload, Q2, Compose and Star images. These calls exercise image startup, tokenizer and inference paths with a common fixture. Official model-specific performance, quality and full-workload acceptance require separate results.
