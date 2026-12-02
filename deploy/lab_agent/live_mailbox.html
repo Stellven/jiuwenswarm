@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab handoff · JiuwenSwarm</title>
+<style>
+:root{color-scheme:light;--ink:#182c36;--soft:#526877;--line:#d7e0e4;--paper:#fff;--wash:#f3f6f6;--teal:#00685c;--pale:#e0f3eb;--fail:#a73525;--mono:"IBM Plex Mono",ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--wash);font:16px/1.5 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,summary{font:inherit}button{cursor:pointer}button:disabled{cursor:default}button:focus-visible,summary:focus-visible{outline:3px solid #007fbe;outline-offset:2px}
+.bar{background:#163936;color:#fff}.barin,main{max-width:1200px;margin:auto;padding:0 clamp(18px,4vw,46px)}.barin{display:flex;align-items:center;justify-content:space-between;min-height:55px;gap:16px}.brand{font-size:16px;font-weight:720;letter-spacing:-.03em}.brand span{color:#c2d9d4;margin-left:9px;padding-left:12px;border-left:1px solid #63817b;font-weight:470;letter-spacing:0}.conn{font-size:13px;color:#d6e5e0;display:flex;align-items:center;gap:7px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#8c9c9e;flex:none}.dot.up{background:#80d9ba}.dot.down{background:#ffb88b}
+main{padding-top:36px;padding-bottom:42px}.intro{display:flex;align-items:center;justify-content:space-between;gap:22px}.intro h1{font-size:clamp(32px,4.5vw,52px);line-height:1.07;letter-spacing:-.055em;margin:0 0 9px}.intro p,.hint{margin:0;color:var(--soft)}.start,.follow{border:1px solid var(--teal);border-radius:7px;padding:10px 17px;flex:none;font-weight:650}.start{background:var(--teal);color:#fff}.start:disabled{opacity:.56}.start:enabled:hover{background:#00554b}.follow{padding:5px 10px;background:var(--paper);color:var(--teal);font-size:13px}.follow:hover{background:var(--pale)}
+.runbar{display:flex;align-items:center;flex-wrap:wrap;gap:9px 18px;margin:24px 0 16px}.pill{border-radius:4px;padding:3px 10px;background:#e3e9e9;color:#40545c;font-size:13px;font-weight:650}.pill.running,.pill.completed{background:var(--pale);color:#005246}.pill.failed{background:#fbe6df;color:var(--fail)}.runid{font:12px/1.5 var(--mono);color:var(--soft);overflow-wrap:anywhere}.failure{color:var(--fail);margin:0 0 14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:minmax(250px,.82fr) minmax(360px,1.5fr);gap:18px;align-items:start}.panel{background:var(--paper);border:1px solid var(--line);border-radius:12px;overflow:hidden}.panelhead{display:flex;align-items:center;justify-content:space-between;min-height:65px;padding:14px 20px;gap:10px;border-bottom:1px solid var(--line)}.panelhead h2{font-size:17px;letter-spacing:-.02em;margin:0}.count,.actor,time{color:var(--soft);font-size:12px}.track{margin:0;padding:9px 8px;list-style:none}.step{display:grid;grid-template-columns:13px 1fr;gap:11px;position:relative;align-items:start;text-align:left;width:100%;padding:10px 12px;border:1px solid transparent;background:transparent;border-radius:7px;color:var(--ink)}.step::before{content:"";width:9px;height:9px;border-radius:50%;border:2px solid #bccaca;margin-top:6px;background:white}.step::after{content:"";position:absolute;left:18px;top:31px;bottom:-14px;width:1px;background:var(--line);pointer-events:none}.track li:last-child .step::after{display:none}.step.visited::before{background:var(--teal);border-color:var(--teal)}.step.selected{background:#eaf5f0;border-color:#badacf}.step:enabled:hover{background:#f0f6f4}.step:disabled{color:#6b7d84}.step strong{display:block;font-size:15px;font-weight:640}.step small{display:block;color:var(--soft);font-size:12px;margin-top:2px}.hint{font-size:13px;padding:0 20px 17px}.detail{padding:20px 22px 22px}.empty{min-height:260px;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:7px}.empty strong{font-size:20px;letter-spacing:-.02em}.empty span{color:var(--soft)}.event-meta{display:flex;justify-content:space-between;align-items:center;gap:10px}.actor{color:var(--teal);font-weight:650}.detail h3{margin:10px 0 4px;font-size:clamp(24px,3vw,31px);letter-spacing:-.04em;line-height:1.18}.desc{color:var(--soft);margin:0 0 19px;font-size:15px}.fields{margin:0}.field{display:grid;grid-template-columns:minmax(110px,34%) minmax(0,1fr);gap:12px;padding:8px 0;border-top:1px solid #e7ecec;font-size:14px}.field dt{color:var(--soft)}.field dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}.code{font:12px/1.55 var(--mono)}.feature{margin:14px 0;padding:11px 14px;background:#eff6f9;border:1px solid #d8e5ea;border-radius:7px}.feature small{display:block;color:#455d69;font-size:12px}.feature pre{margin:5px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:600 16px/1.45 var(--mono)}
+details{margin-top:16px;border-top:1px solid var(--line);padding-top:11px}summary{cursor:pointer;color:var(--teal);font-size:14px;font-weight:650}details pre{margin:8px 0 0;font:12px/1.5 var(--mono);overflow:auto;max-height:340px;padding:12px;background:#f1f5f6;border-radius:5px;white-space:pre-wrap;overflow-wrap:anywhere}.notice{margin:16px 0 0;color:var(--soft);font-size:13px}.notice strong{color:var(--ink)}
+[hidden]{display:none!important}@media(max-width:780px){main{padding-top:23px}.grid{grid-template-columns:1fr}.intro{align-items:flex-start}.step{padding:7px 10px}.step::after{left:16px;top:27px;bottom:-11px}.detail{padding:17px}}@media(max-width:485px){.intro{display:block}.start{margin-top:13px}.field{grid-template-columns:100px minmax(0,1fr)}.brand span{margin-left:4px;padding-left:6px}.conn{font-size:12px}}
+</style>
+</head>
+<body>
+<header class="bar"><div class="barin"><div class="brand">JiuwenSwarm <span>System Lab</span></div><div class="conn"><i id="connection-dot" class="dot" aria-hidden="true"></i><span id="connection">Connecting</span></div></div></header>
+<main>
+<div class="intro"><div><h1>Lab handoff</h1><p>Follow a request from the Lab Manager to the Spark Agent and back.</p></div><button type="button" id="start" class="start" disabled>Start a run</button></div>
+<div class="runbar"><span id="status" class="pill" role="status">Connecting</span><span id="run-id" class="runid"></span></div>
+<p id="error" class="failure" role="alert" hidden></p>
+<div class="grid">
+<section class="panel"><div class="panelhead"><h2>Run timeline</h2><span id="count" class="count"></span></div><ol class="track" id="track"></ol><p class="hint">Select a recorded stage to inspect its evidence.</p></section>
+<section class="panel"><div class="panelhead"><h2>Stage details</h2><button type="button" id="follow" class="follow" hidden>Follow latest</button></div>
+<div id="detail" class="detail"></div></section>
+</div>
+<p class="notice"><strong>CPU fixture run.</strong> The mailbox, Agent journal and Manager receipt are live. The model response and prediction metrics are synthetic. A short presentation pause separates stages.</p>
+</main>
+<script>
+"use strict";
+const stages = [
+  ["request","Request sent","Lab Manager","The Manager posted the sealed request to the mailbox."],
+  ["accepted","Release accepted","Spark Agent","The Agent checked the release and published its admission decision."],
+  ["progress","Progress posted","Spark Agent","The mailbox now holds a progress update for the approved attempt."],
+  ["execution","Case executed","Spark Agent","The fixture executor produced a raw response. The Agent scored it and sealed its evidence."],
+  ["report","Report sent","Spark Agent","The Agent posted its structured report and attached the evidence."],
+  ["receipt","Evidence received","Lab Manager","The Manager verified the stored evidence and recorded a custody receipt."],
+  ["acknowledged","Receipt acknowledged","Spark Agent","The Agent recorded the Manager’s receipt and answered the mailbox thread."]
+];
+const meta = new Map(stages.map(row => [row[0],row]));
+const labels = {idle:"Ready",running:"Running",completed:"Completed",failed:"Failed"};
+const el = id => document.getElementById(id);
+let run = {status:"idle",run_id:null,events:[]}, selected = null, sending = false, online = false, pendingError = "", lastPaint = "";
+function node(tag, text, className) {
+  const element = document.createElement(tag);
+  if(text !== undefined && text !== null) element.textContent = String(text);
+  if(className) element.className = className;
+  return element;
+}
+function timeLabel(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value ?? "") : date.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
+}
+function showField(list, key, value, code = false) {
+  if(value === null || value === undefined || value === "" || typeof value === "object") return;
+  const row = node("div",null,"field");
+  row.append(node("dt",key),node("dd",value,code ? "code" : ""));
+  list.append(row);
+}
+function feature(container, label, value) {
+  if(typeof value !== "string") return;
+  const block = node("div",null,"feature");
+  block.append(node("small",label),node("pre",value));
+  container.append(block);
+}
+function messageText(message) {
+  if(typeof message === "string") return message;
+  return message?.body?.note ?? message?.body?.text;
+}
+function renderDetail(event) {
+  const container = el("detail");
+  container.replaceChildren();
+  if(!event) {
+    const empty = node("div",null,"empty");
+    empty.append(node("strong",run.status === "running" ? "Waiting for the Manager" : "Ready for the first request"),
+      node("span",run.status === "running" ? "The first stage appears when the Manager posts the request." : "Click Start a run to watch the handoff."));
+    container.append(empty);
+    return;
+  }
+  const d = event.detail || {}, row = meta.get(event.stage) || [event.stage,event.stage,"",""];
+  const header = node("div",null,"event-meta"), time = node("time",timeLabel(event.at));
+  time.dateTime = event.at;
+  time.title = event.at;
+  header.append(node("span",row[2],"actor"),time);
+  container.append(header,node("h3",row[1]),node("p",row[3],"desc"));
+  const fields = node("dl",null,"fields");
+  const field = (label,value,code) => showField(fields,label,value,code);
+  if(event.stage === "request") {
+    feature(container,"Model input",d.prompt);
+    field("Expected output",d.expected,true); field("Output token limit",d.max_tokens);
+    field("Case",d.case_id,true); field("Target",d.target,true); field("Request",d.request_id,true);
+  } else if(event.stage === "accepted") {
+    field("Admission decision",d.admission?.decision); field("Agent message",messageText(d.message));
+    field("Release digest",d.admission?.release_digest ?? d.release_digest,true);
+  } else if(event.stage === "progress") {
+    field("Agent stage",d.stage); field("Agent message",messageText(d.message));
+    field("Attempt",d.attempt_id,true);
+  } else if(event.stage === "execution") {
+    const raw = d.response || {};
+    feature(container,"Raw model output",raw.response?.content);
+    field("Model input",raw.request?.prompt,true);
+    field("Input tokens",raw.response?.tokens_evaluated); field("Output tokens",raw.response?.tokens_predicted);
+    field("Fixture latency (s)",raw.latency_s);
+    field("Manifest digest",d.manifest_sha256,true);
+  } else if(event.stage === "report") {
+    field("Execution outcome",d.outcome); field("Message",d.message_id,true);
+    if(Array.isArray(d.checks)) field("Checks",d.checks.length);
+    if(Array.isArray(d.results)) field("Reported metrics",d.results.length);
+    if(Array.isArray(d.attachments)) field("Attachments",d.attachments.length);
+  } else if(event.stage === "receipt") {
+    field("Manager verdict",d.verdict); field("Attempt",d.receipt?.attempt_id ?? d.ack?.attempt_id,true);
+    field("Evidence record",d.receipt?.evidence_id,true); field("Receipt digest",d.ack?.receipt_sha256,true);
+  } else if(event.stage === "acknowledged") {
+    field("Transfer state",d.transfer_state); field("Agent message",messageText(d.message));
+    field("Receipt digest",d.receipt_sha256,true);
+  }
+  container.append(fields);
+  const raw = node("details");
+  raw.append(node("summary","View event JSON"),node("pre",JSON.stringify(event,null,2)));
+  container.append(raw);
+}
+function render() {
+  const events = run.events || [], latest = events.at(-1);
+  const active = events.find(event => event.seq === selected) || latest;
+  if(selected !== null && !events.some(event => event.seq === selected)) selected = null;
+  const status = el("status");
+  status.className = "pill " + run.status;
+  status.textContent = (labels[run.status] || run.status) + (run.status === "running" && latest ? " · " + (meta.get(latest.stage)?.[1] || latest.stage) : "");
+  el("run-id").textContent = run.run_id ? "Run " + run.run_id : "";
+  const start = el("start");
+  start.disabled = !online || sending || run.status === "running";
+  start.textContent = run.status === "running" ? "Run in progress" : sending ? "Starting…" : run.run_id ? "Start a fresh run" : "Start a run";
+  const error = pendingError || run.error || "";
+  el("error").textContent = error;
+  el("error").hidden = !error;
+  el("connection-dot").className = "dot " + (online ? "up" : "down");
+  el("connection").textContent = online ? "Connected" : "Reconnecting";
+  el("follow").hidden = selected === null || !events.length;
+  const signature = JSON.stringify([run.run_id,run.status,events.map(e=>[e.stage,e.seq]),selected]);
+  if(lastPaint === signature) return;
+  lastPaint = signature;
+  const byStage = new Map(events.map(event => [event.stage,event]));
+  const extras = [...byStage.keys()].filter(key => !meta.has(key)).map(key => [key,key,"",""]);
+  const items = [...stages,...extras];
+  el("count").textContent = byStage.size + " / " + items.length + " stages";
+  const track = el("track");
+  const previous = document.activeElement?.dataset?.stage;
+  track.replaceChildren();
+  items.forEach(([key,title,actor])=>{
+    const event = byStage.get(key), current = event && event.seq === active?.seq;
+    const li = node("li"), button = node("button",null,"step" + (event ? " visited" : "") + (current ? " selected" : ""));
+    button.type = "button"; button.disabled = !event; button.dataset.stage = key;
+    button.ariaPressed = current ? "true" : "false";
+    const content = node("div"); content.append(node("strong",title),node("small",actor + (event ? " · " + timeLabel(event.at) : "")));
+    button.append(content);
+    if(event) button.onclick = ()=>{selected = event.seq; render();};
+    li.append(button); track.append(li);
+    if(key === previous) button.focus({preventScroll:true});
+  });
+  renderDetail(active);
+}
+function setRun(value) {
+  if(!value || !Array.isArray(value.events) || !(value.status in labels)) throw Error("Invalid run status");
+  if(run.run_id !== value.run_id) selected = null;
+  run = value;
+}
+async function refresh() {
+  try {
+    if(!sending) {
+      const response = await fetch("/api/run",{cache:"no-store"});
+      if(!response.ok) throw Error("Could not read run");
+      const value = await response.json();
+      if(!sending) { setRun(value); online = true; }
+    }
+  } catch { online = false; }
+  render();
+  window.setTimeout(refresh,run.status === "running" ? 320 : 850);
+}
+el("follow").onclick = ()=>{selected = null; render();};
+el("start").onclick = async ()=>{
+  if(sending || run.status === "running") return;
+  sending = true; pendingError = ""; render();
+  try {
+    const response = await fetch("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    if(!response.ok) {
+      if(response.status === 409) throw Error("A run is already in progress. Its stages will appear here.");
+      throw Error("The server could not start this run (HTTP " + response.status + ").");
+    }
+    selected = null;
+    const snapshot = await fetch("/api/run",{cache:"no-store"});
+    if(!snapshot.ok) throw Error("Run started. Reconnecting to read its stages.");
+    setRun(await snapshot.json()); online = true;
+  } catch(error) { pendingError = error.message; }
+  finally { sending = false; render(); }
+};
+refresh();
+</script>
+</body>
+</html>

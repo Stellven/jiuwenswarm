@@ -1,0 +1,28 @@
+{
+  "schema": "spark.lab-asset/1",
+  "asset_id": "fixture-tokenizer",
+  "kind": "tokenizer",
+  "revision": "1",
+  "format": "fixture/1",
+  "creator": "jiuwenswarm offline test",
+  "created_at": "2026-01-01T00:00:00Z",
+  "source": {
+    "kind": "fixture",
+    "snapshot": "examples/inputs/tokenizer.json",
+    "retrieved_at": "2026-01-01T00:00:00Z"
+  },
+  "parents": [],
+  "transform": null,
+  "license": "Apache-2.0",
+  "sensitivity": "public",
+  "retention": "fixture",
+  "files": [
+    {
+      "name": "tokenizer.json",
+      "size": 17,
+      "sha256": "218589323cbe80b7ed077e3ee36f1663e7cb5f8f4e4ad02c938ad8a5c2c5a6b9"
+    }
+  ],
+  "metadata": {},
+  "selection": null
+}

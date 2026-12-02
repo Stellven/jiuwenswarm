@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab Manager → Lab Agent · JiuwenSwarm</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #162f33;
+  --muted: #4e676b;
+  --paper: #fff;
+  --background: #f3f6f5;
+  --line: #d0dcda;
+  --teal: #006858;
+  --pale: #e4f3ec;
+  --mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--ink); background: var(--background); font: 16px/1.5 Inter, system-ui, sans-serif }
+header { background: #183b38; color: white }
+.bar,main { max-width: 1180px; margin: auto; padding-inline: clamp(16px,4vw,44px) }
+.bar { display: flex; justify-content: space-between; align-items: center; gap: 15px; min-height: 52px }
+.brand { font-weight: 700 }
+.connection { font-size: .82rem }
+main { padding-block: 36px }
+.intro { display: flex; justify-content: space-between; align-items: center; gap: 20px }
+h1,h2,p { margin: 0 }
+h1 { font-size: clamp(1.9rem,4.5vw,3.15rem); letter-spacing: -.055em; line-height: 1.1 }
+.intro p { margin: 8px 0; color: var(--muted); max-width: 66ch }
+button { background: var(--teal); color: white; border: 1px solid var(--teal); border-radius: 7px; padding: 11px 18px; font-family: inherit; line-height: 1.35; font-size: .95rem; font-weight: 650; cursor: pointer; flex: none }
+button:hover:enabled { background: #004e42 }
+button:disabled { opacity: .6; cursor: default }
+button:focus-visible,summary:focus-visible { outline: 3px solid #1682ab; outline-offset: 3px }
+.run { display: flex; align-items: center; flex-wrap: wrap; gap: 9px 14px; margin: 16px 0 22px }
+.status { background: #e2e9e7; border-radius: 4px; padding: 4px 10px; font-size: .85rem; font-weight: 650 }
+.status[data-state="completed"],.status[data-state="running"] { color: #00594a; background: var(--pale) }
+.status[data-state="failed"],.error { background: #fff0ec; color: #8e2b1d }
+.error { margin: 0 0 16px; padding: 10px 14px }
+.identifier,time { font: .76rem/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere }
+.attempts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px; align-items: start }
+.attempt { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); overflow: hidden }
+.attempt-head,.io,.events { padding: 18px 20px }
+.attempt-head { border-bottom: 1px solid var(--line) }
+h2 { font-size: 1.35rem; letter-spacing: -.035em }
+.purpose { font-size: .9rem; color: var(--muted); margin-top: 4px }
+.io { display: grid; gap: 10px; background: #f8fbfa; border-bottom: 1px solid var(--line) }
+.io small { display: block; color: var(--muted) }
+.io code { display: block; font: .9rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere }
+details { border-top: 1px solid var(--line); padding: 7px 0 }
+details:first-child { border: 0 }
+summary { cursor: pointer; color: var(--teal); font-weight: 650; overflow-wrap: anywhere }
+.stamp { display: block; color: var(--muted); font-size: .79rem; margin-left: 16px }
+.stamp time { font-size: inherit }
+.fields { margin: 8px 0 }
+.fields div { display: grid; grid-template-columns: minmax(98px,32%) minmax(0,1fr); gap: 8px; padding: 3px 0; font-size: .85rem }
+dt { color: var(--muted) }
+dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap }
+pre { margin: 8px 0 3px; border-radius: 5px; background: #f2f5f5; padding: 9px; max-height: 280px; overflow: auto; font: .77rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere }
+.files { padding-left: 18px; font-size: .85rem; overflow-wrap: anywhere }
+.empty { color: var(--muted); font-size: .9rem }
+@media(max-width:850px) { .attempts { grid-template-columns: 1fr } }
+@media(max-width:600px) { main { padding-block: 23px } .intro { display: block } .intro button { margin-top: 8px } .attempt-head,.io,.events { padding: 14px } }
+</style>
+</head>
+<body>
+<header><div class="bar"><span class="brand">JiuwenSwarm · System Lab</span><span id="connection" class="connection" role="status">Connecting…</span></div></header>
+<main>
+  <div class="intro">
+    <div><h1>Lab Manager → Lab Agent</h1><p>Send two CPU probe requests through the authenticated local HTTP mailbox. The Agent runs in a separate process. This test simulates Docker and uses no GPU.</p></div>
+    <button type="button" id="start" disabled>Run end-to-end test</button>
+  </div>
+  <div class="run"><span class="status" id="status" role="status">Connecting…</span><span class="identifier" id="run-id"></span></div>
+  <p id="error" class="error" role="alert" hidden></p>
+  <div class="attempts" id="attempts"></div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+function element(tag, text, className) {
+  const out = document.createElement(tag);
+  if (className) out.className = className;
+  if (text !== undefined) out.textContent = text;
+  return out;
+}
+const statusLabels = {idle: "Ready to test", running: "Running", completed: "Completed", failed: "Failed"};
+const stageLabels = {dispatch: "Manager dispatched request", agent_report: "Agent returned its report", manager_receipt: "Manager recorded receipt", cleanup: "Manager verified cleanup"};
+let runId;
+let status = "idle";
+let posting = false;
+let connected = false;
+let submitVersion = 0;
+const attempts = new Map();
+const seen = new Set();
+
+function byteValue(text) {
+  if (typeof text !== "string") return "Unavailable";
+  return JSON.stringify(text) + " · " + new TextEncoder().encode(text).length + " bytes";
+}
+function byteLine(label) {
+  const line = element("div");
+  const value = element("code", "Pending");
+  line.append(element("small",label), value);
+  return {line, value};
+}
+function drawAttempts() {
+  attempts.clear();
+  seen.clear();
+  byId("attempts").replaceChildren();
+  for (const [number,title,purpose] of [
+    [1,"1. Baseline", "Record the first observation for comparison."],
+    [2,"2. Screening", "Compare the second observation with the baseline."]
+  ]) {
+    const panel = element("section", undefined, "attempt");
+    const header = element("div", undefined, "attempt-head");
+    header.append(element("h2", title), element("p", purpose, "purpose"));
+    const input = byteLine("Probe input");
+    const output = byteLine("Agent output");
+    const io = element("div", undefined, "io");
+    io.append(input.line, output.line);
+    const events = element("div", undefined, "events");
+    const empty = element("p", "Waiting for dispatch.", "empty");
+    events.append(empty);
+    panel.append(header,io,events);
+    byId("attempts").append(panel);
+    attempts.set(number,{input:input.value,output:output.value,events,empty});
+  }
+}
+function fields(rows) {
+  const list = element("dl", undefined, "fields");
+  for (const [label,value] of rows) {
+    if (value == null) continue;
+    const row = element("div");
+    row.append(element("dt",label),element("dd",String(value)));
+    list.append(row);
+  }
+  return list;
+}
+function addEvent(event) {
+  const d = event.detail;
+  const attempt = attempts.get(d?.number);
+  if (!attempt || seen.has(event.seq)) return;
+  seen.add(event.seq);
+  attempt.empty.remove();
+  const details = element("details");
+  const summary = element("summary",stageLabels[event.stage] || event.stage);
+  const stamp = element("span", undefined, "stamp");
+  const date = new Date(event.at);
+  if (!Number.isNaN(date.getTime())) {
+    const time = element("time", date.toISOString().slice(11,23) + " UTC");
+    time.dateTime = event.at;
+    stamp.append(document.createTextNode("Observed "),time);
+  }
+  let result;
+  if (event.stage === "dispatch") {
+    attempt.input.textContent = byteValue(d.input);
+    result = fields([["Request",d.request_id],["Run",d.run_id],["Attempt",d.attempt_id],["Package",d.package_id],["Target",d.target_id],["Adapter",d.adapter]]);
+  } else if (event.stage === "agent_report") {
+    attempt.output.textContent = byteValue(d.output);
+    result = fields([["Attempt",d.attempt_id],["Execution",d.execution_outcome],["Agent cleanup",d.cleanup_status],
+      ...(d.resources || []).map(r=>[r.kind + " · " + r.state,r.name])]);
+    summary.append(document.createTextNode(" · " + d.execution_outcome));
+  } else if (event.stage === "manager_receipt") {
+    const deltas = Object.entries(d.baseline_deltas || {}).map(([key,v])=>[key,"Baseline " + v.base + ", candidate " + v.candidate + ", delta " + v.delta]);
+    result = fields([["Manager verdict",d.manager_verdict],["Acceptance verdict",d.acceptance_verdict],["Comparison",d.comparison_mode],...deltas,
+      ["Attachments",d.attachment_count],["Receipt SHA-256",d.receipt_sha256],["Manifest SHA-256",d.manifest_sha256]]);
+    summary.append(document.createTextNode(" · " + d.acceptance_verdict));
+  } else if (event.stage === "cleanup") {
+    result = fields([["Cleanup",d.state],["Target",d.target_state]]);
+    summary.append(document.createTextNode(" · " + d.target_state));
+  }
+  summary.append(stamp);
+  details.append(summary);
+  if (result) details.append(result);
+  if (Array.isArray(d.attachments) && d.attachments.length) {
+    const files = element("details");
+    const list = element("ul", undefined, "files");
+    d.attachments.forEach(f=>list.append(element("li", f.name + " · " + f.size + " bytes · " + f.sha256)));
+    files.append(element("summary","Inspect " + d.attachments.length + " attachment hashes"),list);
+    details.append(files);
+  }
+  const raw = element("details");
+  raw.append(element("summary","View event JSON"),element("pre",JSON.stringify(event,null,2)));
+  details.append(raw);
+  attempt.events.append(details);
+}
+function showError(message) {
+  byId("error").textContent = message || "";
+  byId("error").hidden = !message;
+}
+function updateButton() {
+  const start = byId("start");
+  start.disabled = posting || !connected || status === "running";
+  start.textContent = posting ? "Starting…" : status === "running" ? "Running…" : runId ? "Run again" : "Run end-to-end test";
+  byId("connection").textContent = connected ? "Connected" : "Reconnecting…";
+}
+function update(snapshot) {
+  if (!Array.isArray(snapshot.events) || !Object.hasOwn(statusLabels,snapshot.status)) throw Error("Invalid demo response");
+  if (runId !== snapshot.run_id || !attempts.size) {
+    runId = snapshot.run_id;
+    showError("");
+    drawAttempts();
+  }
+  status = snapshot.status;
+  const label = byId("status");
+  label.textContent = statusLabels[status];
+  label.dataset.state = status;
+  byId("run-id").textContent = runId ? "Test " + runId : "";
+  for (const event of snapshot.events) addEvent(event);
+  if (snapshot.error) showError(snapshot.error);
+}
+async function poll() {
+  const version = submitVersion;
+  try {
+    if (!posting) {
+      const r = await fetch("/api/run",{cache:"no-store",signal:AbortSignal.timeout(6500)});
+      if (!r.ok) throw Error("Status unavailable");
+      const state = await r.json();
+      if (version === submitVersion && !posting) {
+        update(state);
+        connected = true;
+      }
+    }
+  } catch {
+    if (version === submitVersion && !posting) connected = false;
+  } finally {
+    updateButton();
+    setTimeout(poll,status === "running" ? 350 : 900);
+  }
+}
+byId("start").addEventListener("click",async ()=>{
+  if (!connected || posting || status === "running") return;
+  posting = true;
+  submitVersion++;
+  updateButton();
+  showError("");
+  try {
+    const r = await fetch("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}",signal:AbortSignal.timeout(10000)});
+    if (r.status === 409) return;
+    if (!r.ok) throw Error("The demo returned HTTP " + r.status + ". Check the server terminal.");
+    update(await r.json());
+  } catch (error) {
+    showError("Could not confirm the start request. Check the connection and run status. " + error.message);
+  } finally {
+    posting = false;
+    updateButton();
+  }
+});
+drawAttempts();
+poll();
+</script>
+</body>
+</html>

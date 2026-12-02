@@ -1,0 +1,36 @@
+{
+  "schema": "spark-agent.operator/1",
+  "target": "spark-gb10",
+  "policy_id": "local-qualification-v1",
+  "port": 8179,
+  "paths": {
+    "journal": "/var/lib/jiuwenswarm-lab/journal/agent.sqlite3",
+    "cache": "/var/lib/jiuwenswarm-lab/cache",
+    "source": "/srv/lab-approved-inputs",
+    "spool": "/var/lib/jiuwenswarm-lab/spool",
+    "scratch": "/var/lib/jiuwenswarm-lab/scratch",
+    "lock": "/var/lib/jiuwenswarm-lab/locks/spark-gb10.lock"
+  },
+  "credential_files": {
+    "control": "/etc/jiuwenswarm-lab/control.key",
+    "reader": "/etc/jiuwenswarm-lab/reader.key",
+    "receipt": "/etc/jiuwenswarm-lab/receipt.key"
+  },
+  "reserve_bytes": 2147483648,
+  "limits": {
+    "queue_s": 120, "staging_s": 120, "startup_s": 120,
+    "case_s": 90, "diagnostic_s": 120, "total_s": 600,
+    "cleanup_s": 30, "transfer_s": 120, "mem_available_floor_bytes": 17179869184,
+    "evidence_bytes": 536870912, "scratch_bytes": 1073741824
+  },
+  "images": [],
+  "adapters": {},
+  "grants": {},
+  "docker": {
+    "owner": "spark-lab-01", "engine_image": "", "client_image": "",
+    "profile_image": "", "engine_commit": "", "model_file": "",
+    "driver_version": "", "nsight_version": "", "device": 0, "gpu_name": "NVIDIA GB10",
+    "cpus": 2, "memory_bytes": 8589934592, "pids": 128,
+    "log_bytes": 4194304, "stop_grace_s": 5
+  }
+}

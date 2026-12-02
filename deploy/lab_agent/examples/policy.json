@@ -1,0 +1,46 @@
+{
+  "target": "offline-fixture",
+  "policy_id": "offline-smoke-1",
+  "limits": {
+    "queue_s": 60,
+    "staging_s": 10,
+    "startup_s": 15,
+    "case_s": 10,
+    "diagnostic_s": 10,
+    "total_s": 60,
+    "cleanup_s": 5,
+    "transfer_s": 30,
+    "mem_available_floor_bytes": 1073741824,
+    "evidence_bytes": 16777216,
+    "scratch_bytes": 16777216
+  },
+  "images": [
+    "fixture.invalid/lab/empty@sha256:26e15f7297d3769319b451ce9dc89ba08305f3d9f71701d939662ba296cfaca4"
+  ],
+  "adapters": {
+    "smoke": "1"
+  },
+  "grants": {
+    "offline-fixture-grant": {
+      "request_sha256": "56131aef593fed329dfa4a00b9d52eebed9ac07d7fabbee744839930188cd416",
+      "not_before": "2026-01-01T00:00:00Z",
+      "expires_at": "2026-01-02T00:00:00Z"
+    }
+  },
+  "docker": {
+    "owner": "offline-fixture",
+    "engine_image": "fixture.invalid/lab/empty@sha256:26e15f7297d3769319b451ce9dc89ba08305f3d9f71701d939662ba296cfaca4",
+    "client_image": "fixture.invalid/lab/empty@sha256:26e15f7297d3769319b451ce9dc89ba08305f3d9f71701d939662ba296cfaca4",
+    "model_file": "fixture-model.txt",
+    "cpus": 1,
+    "memory_bytes": 268435456,
+    "pids": 32,
+    "log_bytes": 1048576,
+    "stop_grace_s": 3,
+    "engine_commit": "ba7edf997592a86b20808ab92d84cf50b84b2985",
+    "driver_version": "fixture",
+    "nsight_version": "fixture",
+    "device": 0,
+    "gpu_name": "fixture-no-device"
+  }
+}

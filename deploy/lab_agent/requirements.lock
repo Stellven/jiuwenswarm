@@ -1,0 +1,2 @@
+# Spark supervisor and fixture receiver: Python 3.11–3.13 standard library only.
+# Execution-image dependencies are built and verified separately.

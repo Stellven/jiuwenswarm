@@ -1,0 +1,142 @@
+# Spark Lab Agent
+
+The Agent accepts an exact, operator-authorized test plan for one engine arm on one Spark. Its persistent worker owns the execution. A caller can disconnect after submission, reconnect with the same attempt ID and retrieve the result. The Agent selects neither test policy nor baselines. The factory can deliver a sealed request through Muk's HTTP mailbox and receive its verified evidence. A direct control client and development receiver are also available.
+
+```text
+Manager or fixture client  —— authenticated /v1 over loopback or SSH forward ——> Spark Agent
+       ↑                                                                         │
+       │                                local SQLite journal, event sequences, asset pins
+       │                                                                         ↓
+verified report + receipt             disposable private network, engine + benchmark client
+       ↑                                                                         │
+       └———— sealed report, raw files, hashes, ranged retrieval ———— local SSD evidence spool
+                 receiver commit → digest-bound ACK → eligible for explicit retirement
+```
+
+To exercise the factory route end to end, follow [the pinned Manager and HTTP mailbox walkthrough](factory.md). The diagram above shows the direct control route.
+
+To check container creation, execution, cleanup and the Manager receipt together, use the [CPU Docker qualification](docker.md#qualify-the-agent-docker-and-mailbox-together). Its offline mode also saves both attempts for inspection.
+
+To test the working-tree v0.4 Manager and Agent together from a browser, run the [two-request CPU probe on port 5175](factory.md#test-the-lab-manager-v04-branch-with-the-spark-agent).
+
+## Watch one fresh mailbox run in a browser
+
+Activate a Python 3.12 environment with PyYAML and jsonschema. From the repository root on Spark, start the single-request viewer:
+
+```bash
+PYTHON=python deploy/lab_agent/start_mailbox_demo.sh --port 5175
+```
+
+In a VS Code Remote SSH window, forward **5175** from the Ports panel and open the forwarded address. Both walkthroughs use this port, so run one viewer at a time. Click **Start a run**. The page follows one new request through the real Manager, HTTP mailbox, Agent journal, returned report and evidence receipt. Click a stage to inspect its data. Refreshing the page reconnects to the same run. Another click after completion starts a new request with its own identifiers.
+
+The engine response and inference metrics come from a CPU fixture. A short presentation pause between actions gives the browser time to show each handoff. The start command prints the local evidence directory. The viewer binds to loopback and exits with Ctrl+C.
+
+## Start with the executable offline demonstration
+
+From the root of the checkout containing this change, use Linux with Python 3.12. The destination must be a **new** directory. All files the demo writes go under that directory. The printed ACK hashes depend on the run. The model output, latency, and engine lifecycle are fixtures. The HTTP server, SQLite transactions, cache, raw artifact hashes, receiver and ACK are real implementations.
+
+```bash
+python3 -B -m deploy.lab_agent.offline_demo "$(mktemp -d)/two-attempts"
+python3 -B -m jiuwenswarm.lab_agent --config deploy/lab_agent/operator.template.json doctor
+python3 -B -m jiuwenswarm.lab_agent --help
+```
+
+The first command prints one completed attempt and one ACK digest for each of two separate requests. Each request is submitted twice to exercise deduplication. Doctor reads configuration and permitted host facts. With the shipped operator template, readiness is false. Check the returned JSON even if the command exits successfully.
+
+[Verification results, coverage and exact changed files](verification.md)
+
+## Implementation inventory
+
+| Files relative to this checkout | Responsibility |
+|---|---|
+| `jiuwenswarm/lab_agent/__main__.py`, `service.py` in the same package | Operator CLI, independent persistent worker, validation, admission, lifecycle, cleanup, report assembly and verification |
+| `jiuwenswarm/lab_agent/policy.py`, `assets.py` | Versioned capability/plan and grant checks, manifest validation, verified local cache, active pins and explicit eviction |
+| `jiuwenswarm/lab_agent/journal.py`, `evidence.py` | Local SQLite reservations and intent log, sequenced events, manifests, ranged evidence and ACK-gated retention |
+| `jiuwenswarm/lab_agent/transport.py`, `client.py`, `receiver.py`, `factory_bridge.py` | Bounded role-separated loopback HTTP, client, development receipt transaction and explicit factory format bridge |
+| `jiuwenswarm/lab_agent/docker_backend.py`, `adapters.py`, `gsm8k.py`, `telemetry.py` | Allowlisted Docker operations, registered tool contracts/parsers, host and cgroup measurements |
+| `deploy/lab_agent/requirements.lock`, `operator.template.json`, `spark-agent.service`, `ssh-forward` | Standard-library supervisor dependency declaration, disabled operator profile, deployment templates |
+| `deploy/lab_agent/Dockerfile.client`, `client-arm64-py312.lock`, `workload_client.py`, `prepare_qualification.py`, `prepare_gsm8k.py`, `qualification.md`, `docker.md` | Separate client build and approved small-model qualification preparation |
+| `deploy/lab_agent/examples/`, `offline_demo.py`, `factory.md` | Golden request/asset/policy/contract/package/report/manifest/ACK, reproducible generators, synthetic transport exercise and factory integration |
+| `tests/unit_tests/lab_agent/` | Lifecycle, policy, parser, recovery, transfer, memory and schema compatibility tests. `factory_reference/` contains the original four schema test oracles. |
+
+The active branch already had a small standalone Lab Agent prototype and its unit test as local work. The deployment entry point is `python -m jiuwenswarm.lab_agent`. The native Spark protocol has explicit request, report, capability, asset and ACK versions. The factory mapping targets the original versioned formats inspected in the M2 Git ref. The optional mailbox worker and factory receiver implement the request and receipt exchange. The Manager team owns production routing, credential distribution and comparison decisions. [Factory exchange and compatibility](factory.md)
+
+## Operator deployment sequence
+
+These are preparation and deployment instructions. Docker access, image setup, service installation and GPU execution each require the site's normal authorization.
+
+1. **Install the reviewed revision on the Spark.** Publish this change through your usual review process first. A fresh clone of the historical base commit alone lacks this implementation. Use the checkout containing the reviewed files at `/opt/jiuwenswarm` (or adjust the unit's working directory and executable together). In that directory:
+
+   ```bash
+   python3.12 -m venv .lab-venv
+   .lab-venv/bin/python -m pip install --no-index --require-hashes -r deploy/lab_agent/requirements.lock
+   .lab-venv/bin/python -m jiuwenswarm.lab_agent --config deploy/lab_agent/operator.template.json doctor
+   ```
+
+2. **Prepare images and policy.** Follow the pinned ARM64 client build instructions, fill in exact engine/client and optional profiler RepoDigests, verify labels and engine commit, and stage the permitted images in an approved setup window. Verify the NVIDIA runtime on the target. A digest proves byte identity; registry provenance and authorization are operator inputs. Give the dedicated service identity access to the local Docker socket using the site's existing privileged-service policy. Docker membership conveys powerful host access. [Build recipe, hardware evidence and limits](qualification.md)
+
+3. **Provide trusted local configuration and durable storage.** Copy the operator template to `/etc/jiuwenswarm-lab/operator.json`. Configure the target, stable owner, fixed host-wide lock, adapter versions, limits, reservation floor, image pins, paths, and exact server-side grants. Keep source, cache, journal (including WAL), scratch and evidence on trusted persistent host paths. Use private operator/service-owned directories on local SSD, with enough room for cached inputs, transfer backlog and scratch. Provision a read-only approved source tree for staging. Fill the three role credential files with distinct cryptographically random alphanumeric values of 32–128 characters, readable by the service, with mode 0600 or 0400. Deliver client copies via the site's secret provisioning. Keep grants, credentials, source bytes and evidence outside Git.
+
+   ```bash
+   AGENT=/opt/jiuwenswarm/.lab-venv/bin/python
+   CONFIG=/etc/jiuwenswarm-lab/operator.json
+   "$AGENT" -m jiuwenswarm.lab_agent --config "$CONFIG" doctor
+   "$AGENT" -m jiuwenswarm.lab_agent --config "$CONFIG" init --confirm-empty
+   ```
+
+   Use `init` **only on a reconciled, freshly provisioned target**. Loss of a previous journal requires recovery. With the service identity and approved staging budgets, stage each input by manifest; repeat for model, tokenizer, chat template and any required dataset. `SOURCE` is the configured source directory; the byte entries must already exist there.
+
+   ```bash
+   "$AGENT" -m jiuwenswarm.lab_agent --config "$CONFIG" stage \
+     --max-bytes "$APPROVED_STAGE_BYTES" --timeout-seconds "$APPROVED_STAGE_SECONDS" "$MANIFEST"
+   ```
+
+4. **Compose and authorize a small request.** The proposal tool requires real package/contract files, four verified manifests and a populated profile. Use the exact command and settings in the qualification guide. Request approval for the resulting digest, target, limits, attempt and time window. Publish the independent grant into the operator profile **before** starting the worker. For two qualification attempts, either provision two exact reviewed grants up front or coordinate an approved policy deployment between attempts. The Agent reads its operator profile at startup. [Qualification proposal](qualification.md)
+
+5. **Start the persistent Agent.** Install the supplied systemd template through normal service management, or run the same entry point in a supervised foreground process for qualification. Run only one worker per physical target, sharing the same stable owner/lock even across operator config upgrades. Template defaults assume remote port 8179, local SSD, and a `spark-lab` service account. Set `TimeoutStopSec` above the approved cleanup and I/O deadlines if those are changed.
+
+   ```bash
+   "$AGENT" -m jiuwenswarm.lab_agent --config "$CONFIG" serve
+   ```
+
+6. **Connect from the Manager.** From a checkout of the same reviewed version on the client, open a dedicated terminal for the tunnel. Set `SPARK_ALIAS` to the operator-provided SSH host alias and `KNOWN_HOSTS` to the file containing the independently verified host key.
+
+   ```bash
+   deploy/lab_agent/ssh-forward "$SPARK_ALIAS" "$KNOWN_HOSTS" 18179
+   ```
+
+   The helper forwards client loopback 18179 to Spark loopback 8179. An existing trusted loopback route can use 8179 directly. HTTP POST of a bounded JSON request and a committed local SQLite transaction provide one delivery protocol over the tunnel. The SSH session owns only the connection. Restrict the SSH identity to local forwarding to `127.0.0.1:8179`, disable interactive sessions, agent/X11 forwarding and reverse listening. For example, review an authorized-key restriction `restrict,port-forwarding,permitopen="127.0.0.1:8179",command="/bin/false"` along with account policy `AllowTcpForwarding local` and `PermitListen none`. The client uses `ssh -NT`. These are templates for the SSH administrator.
+
+7. **Submit, verify and acknowledge.** In a second Manager terminal, set `REQUEST` to the original approved request JSON, `ATTEMPT` to its exact attempt ID, the three `*_KEY` variables to private role-file paths, and `RECEIVER` to the private host-persistent **development receiver** directory. Run from the reviewed repository root. The shell function routes commands over the existing tunnel.
+
+   ```bash
+   lab() { python3.12 -m jiuwenswarm.lab_agent --port 18179 --token-file "$1" "${@:2}"; }
+   lab "$READER_KEY" capabilities
+   lab "$CONTROL_KEY" submit "$REQUEST"
+   lab "$READER_KEY" status "$ATTEMPT"
+   lab "$READER_KEY" events "$ATTEMPT" --after 0
+   ```
+
+   Wait until `stage` is `reported`. If disconnected, reopen the tunnel and request status/events for the same attempt. For a new event page, pass the last delivered sequence to `--after`. Persist receiver-side events before `ack-events ATTEMPT SEQUENCE` using the receipt role. Authorized cancellation uses `lab "$CONTROL_KEY" cancel "$ATTEMPT"`. Then:
+
+   ```bash
+   lab "$READER_KEY" report "$ATTEMPT"
+   lab "$READER_KEY" export "$ATTEMPT" "$RECEIVER" --request-file "$REQUEST" > "$ATTEMPT.ack.json"
+   lab "$RECEIPT_KEY" ack "$ATTEMPT" "$ATTEMPT.ack.json" --receiver "$RECEIVER"
+   lab "$READER_KEY" transfers "$ATTEMPT"
+   lab "$READER_KEY" status "$ATTEMPT"
+   lab "$READER_KEY" capabilities
+   ```
+
+   Export verifies every file against the manifest, re-scores summaries against retrieved native output, and commits the report, receipt and outgoing ACK. Repeat export/ACK with the same identities after a lost connection. Check the matching manifest/receipt digests, execution outcome, report validity, check outcome, clean termination and target readiness separately. A valid failed test can and should be recorded. A completed smoke case with no requested correctness checks carries no model acceptance decision. The receiver's objects and metadata database reside under `$RECEIVER`.
+
+8. **Second run and rollback.** Use a second approved request with distinct request, idempotency and attempt IDs. An authorized retry of the same logical request must instead identify the predecessor in its separate grant. Repeat step 7 through the second receipt. Stop admissions and quiesce the service before upgrade or rollback. Preserve the full journal, matching cache index and bytes, evidence, config and Manager high-watermarks. Keep the previous reviewed code, environment and images. Restore a mutually compatible set under the host lock and compare both hosts' outstanding attempts before opening admission. Never downgrade an unknown journal schema, remove another worker's resources, or generate a replacement journal simply to clear a busy target.
+
+## Operations and measurement boundaries
+
+- `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
+- `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.
+- On incomplete ownership, ambiguous create/start or readiness failure, inspect the attempt, exact Docker IDs and labels, scratch identity, SSD, independent GPU/port health, receipts, and cache pins. With the service stopped, `reconcile --generation N --reason RECORD` verifies live absence and records the operator's resolution of outstanding rows for the sealed owner. A remaining object, an unsealed owner, or a mismatched generation blocks release. The historical report keeps its original readiness verdict. [Manager handoff after recovery](factory.md#persistence-and-operator-recovery)
+- Timestamps on journal/outbox and transfer records include UTC and process-host monotonic clocks. Compare monotonic timestamps within one boot. Measurement windows refer to each adapter's phase. The reported event includes wall time from admission through sealing and any overrun of the requested total. Storage flushes and safety cleanup can outlast a deadline. The Agent preserves the evidence and records the overrun. The unprofiled speed run precedes a separate profiler engine launch when requested. A diagnostic latency or whole-request latency is a different measurement from benchmark TTFT.
+- Keep Linux Agent RSS, same-tick container RSS, cgroup memory, file cache, host MemAvailable, CUDA allocation and device-wide utilization distinct. A sample sum of RSS can include shared pages twice. Missing counters carry null values or reasons. The Linux GB10 host has unified memory. A GPU selector, ordinary container memory limit, or free-memory floor does not establish an exclusive CUDA memory quota.
+- The offline memory test uses a separate actual supervisor PID, matching 10 ms sampling cadence idle/active, a real worker and an 8 MiB synthetic disk producer. It excludes workloads in containers and cache. It is a fixture overhead baseline. To qualify production overhead, repeat matched input/engine/temperature/cadence runs and compare the same phase, raw samples and independent scopes. Qualification of a profiler slowdown needs the same generated work in both runs.
