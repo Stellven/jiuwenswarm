@@ -10,6 +10,7 @@ The host owns tool receipts and reservations. Only the latest reservation can de
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 import hashlib
@@ -24,7 +25,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import uuid
 
 import yaml
@@ -1184,8 +1184,8 @@ def _limited(argv, role):
 
 def _role_prompt(role, packet):
     schema = ROLE_SCHEMAS[role]
-    instruction = ('Check this CC against its checker rules. The candidate copies and checker materials are in '
-                   'the working directory if further inspection is needed. Judge each applicable rule separately '
+    instruction = ('Check this CC against its checker rules. Use the supplied candidate evidence and checker '
+                   'materials. Judge each applicable rule separately '
                    'and cite the observed evidence for each status. A tool row with verified_diff is linked by '
                    'the host to the exact patch bytes and base revision that the tool checked. '
                    'Use passing tool results for the mechanical properties they check, such as whether the '
@@ -1215,10 +1215,13 @@ def _role_decision(reviewer, role, packet, workspace):
     if role == 'node_verifier' and len(prompt.encode()) > MAX_NODE_REVIEW_BYTES:
         raise ExecutionError(f'Node review exceeds {MAX_NODE_REVIEW_BYTES} bytes with complete evidence')
     for attempt in range(2):
-        with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
-            work = Path(private) / 'work'
-            shutil.copytree(workspace, work, symlinks=True)
-            raw = reviewer(prompt, role=role, workspace=work)
+        if isinstance(reviewer, JiuwenReviewer):
+            raw = reviewer(prompt, role=role, session_id=packet.get('session_id'))
+        else:
+            with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
+                work = Path(private) / 'work'
+                shutil.copytree(workspace, work, symlinks=True)
+                raw = reviewer(prompt, role=role, workspace=work)
         try:
             reply = json.loads(raw)
             if role == 'node_verifier' and isinstance(reply, dict) and isinstance(reply.get('issues'), list):
@@ -1630,69 +1633,42 @@ class CommandReviewer:
 
 
 
-class CodexReviewer:
-    """A fresh Codex session with workspace access scoped to the review role."""
-    def __init__(self, model=None, timeout=600, codex='codex'):
-        self.model, self.timeout, self.codex = model, timeout, codex
-        self.identity = 'codex-exec' + (f':{model}' if model else '')
-
-    def __call__(self, prompt, *, role=None, workspace=None):
-        env = _clean_env()
-        with tempfile.TemporaryDirectory(prefix='factory-review-') as empty, \
-                tempfile.TemporaryDirectory(prefix='factory-review-home-') as private:
-            login = None if env.get('CODEX_HOME') else _codex_login()
-            if login is not None and login != Path.home() / '.codex/auth.json':
-                # The sign-in is the app's: a private copy outside the reviewer's sandbox, removed afterwards.
-                os.chmod(private, 0o700)
-                shutil.copyfile(login, Path(private) / 'auth.json')
-                env['CODEX_HOME'] = private
-            schema, reply = Path(empty) / '.schema.json', Path(empty) / '.reply.json'
-            schema.write_text(json.dumps(REVIEW_SCHEMA if role is None else ROLE_SCHEMAS[role]))
-            argv = [self.codex, 'exec', '--ephemeral', '--skip-git-repo-check', '-s',
-                    'workspace-write' if role == 'checker' else 'read-only', '-C', str(workspace or empty),
-                    '-c', 'sandbox_workspace_write.network_access=false',
-                    '--output-schema', str(schema), '-o', str(reply)]
-            if self.model:
-                argv += ['-m', self.model]
-            _review_process(_limited(argv + ['-'], role), prompt, self.timeout, empty, env)
-            if not reply.is_file():
-                raise ExecutionError('Codex reviewer did not produce its requested output file')
-            return reply.read_text(encoding='utf-8')
-
-
-
-class OpenAIReviewer:
-    """Any OpenAI-compatible /chat/completions endpoint, standard library only."""
+class JiuwenReviewer:
+    """Run each review in a fresh Jiuwen agent using the configured model API."""
     def __init__(self, base_url, model, timeout=600, api_key_env='FACTORY_REVIEW_API_KEY'):
-        self.url, self.model, self.timeout, self.api_key_env = base_url.rstrip('/') + '/chat/completions', model, timeout, api_key_env
-        self.identity = f'openai:{base_url.rstrip("/")}|{model}'
+        self.base_url, self.model, self.timeout, self.api_key_env = base_url.rstrip('/'), model, timeout, api_key_env
+        self.identity = f'jiuwen:{self.base_url}|{model}'
 
-    def __call__(self, prompt, *, role='node_verifier', workspace=None):
-        body = json.dumps({'model': self.model, 'temperature': 0, 'messages': [{'role': 'system', 'content': role}, {'role': 'user', 'content': prompt}]}).encode()
-        headers = {'Content-Type': 'application/json'}
-        if os.environ.get(self.api_key_env):
-            headers['Authorization'] = 'Bearer ' + os.environ[self.api_key_env]
-        with urllib.request.urlopen(urllib.request.Request(self.url, body, headers), timeout=self.timeout) as reply:
-            return json.loads(reply.read().decode())['choices'][0]['message']['content']
+    def __call__(self, prompt, *, role='node_verifier', session_id=None):
+        from .ai_planner import _run_coro_sync
+        return _run_coro_sync(self._invoke(prompt, role, session_id or uuid.uuid4().hex))
+
+    async def _invoke(self, prompt, role, session_id):
+        from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+
+        agent = ReActAgent(AgentCard(id=f'factory-{role}', name=role))
+        config = ReActAgentConfig().configure_model_client(
+            'OpenAI', os.environ.get(self.api_key_env) or 'not-required', self.base_url, self.model, verify_ssl=True)
+        config.configure_prompt_template([{'role': 'system', 'content': role}])
+        config.model_config_obj.temperature = 0
+        config.model_client_config.timeout = self.timeout
+        agent.configure(config)
+        reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
+        if reply.get('result_type') != 'answer' or not isinstance(reply.get('output'), str):
+            raise ExecutionError(f'Jiuwen {role} did not produce a text verdict')
+        return reply['output']
 
 
 def default_reviewer():
-    """FACTORY_REVIEW_CMD, then an OpenAI-compatible endpoint, then the codex CLI; else None."""
+    """An explicit review command or a Jiuwen agent pointed at the model API."""
     timeout = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600))
     if os.environ.get('FACTORY_REVIEW_CMD'):
         return CommandReviewer(os.environ['FACTORY_REVIEW_CMD'], timeout)
     if os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL'):
         if not os.environ.get('FACTORY_REVIEW_MODEL'):
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL')
-        return OpenAIReviewer(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL'], os.environ['FACTORY_REVIEW_MODEL'], timeout)
-    if shutil.which('codex') and (os.environ.get('CODEX_HOME') or _codex_login() is not None):
-        return CodexReviewer(os.environ.get('FACTORY_REVIEW_MODEL'), timeout)
+        return JiuwenReviewer(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL'], os.environ['FACTORY_REVIEW_MODEL'], timeout)
     return None
-
-
-def _codex_login():
-    from .scheduler_agent import operator_login
-    return operator_login()
 
 
 # ---- running a check --------------------------------------------------------------------
@@ -2500,7 +2476,7 @@ class NodeChecks:
         if reviewer is None:
             if entry['review'] == ADVISORY:
                 return None
-            raise CheckError('No reviewer is configured (FACTORY_REVIEW_CMD, FACTORY_REVIEW_OPENAI_BASE_URL or codex on PATH)')
+            raise CheckError('No reviewer is configured (FACTORY_REVIEW_OPENAI_BASE_URL and FACTORY_REVIEW_MODEL, or FACTORY_REVIEW_CMD)')
         return reviewer.identity
 
     def _prepare_verifier(self, entry, releases):

@@ -182,6 +182,69 @@ def test_separate_verdict_packets_and_closure(run_node, store):
     update(store, 'parts', node_id='build', state='done', evidence_ids=[part['obs_id'], verdict['obs_id']])
 
 
+def test_model_api_runs_separate_jiuwen_review_agents(run_node, store, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from openjiuwen.core.single_agent import ReActAgent
+
+    from jiuwenswarm.factory import node_check
+    from test_node_check_binding import update
+
+    requests, sessions = [], []
+    invoke = ReActAgent.invoke
+
+    async def record(agent, inputs, **kwargs):
+        sessions.append((agent, inputs['conversation_id']))
+        return await invoke(agent, inputs, **kwargs)
+
+    class ModelEndpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            requests.append((self.path, data))
+            role = data['messages'][0]['content']
+            packet = json.loads(data['messages'][-1]['content'].splitlines()[-1])
+            if role == 'checker':
+                verdict = dict(verdict='pass', rules=[dict(rule='good', status='pass', evidence='a.c')], findings=[])
+            else:
+                verdict = dict(verdict='pass', outputs=[
+                    dict(output=name, status='pass', evidence='a.c') for name in packet['artifacts']], issues=[])
+            answer = dict(id='completion-fixture', object='chat.completion', created=1, model='review-fixture',
+                          choices=[dict(index=0, finish_reason='stop',
+                                        message=dict(role='assistant', content=json.dumps(verdict)))])
+            body = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    monkeypatch.setattr(ReActAgent, 'invoke', record)
+    monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'review-fixture')
+    with ThreadingHTTPServer(('127.0.0.1', 0), ModelEndpoint) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', f'http://127.0.0.1:{server.server_port}/v1')
+            checks, _, _ = run_node
+            checks._reviewer = None
+            part = check(run_node, 'cc:test.build_thing')
+            assert part['passed'], part['reason']
+            verdict = check(run_node, 'node')
+            assert verdict['passed'], verdict['reason']
+            assert part['reviewer'] == verdict['reviewer'] == node_check.default_reviewer().identity
+            update(store, 'parts', node_id='build', state='done', evidence_ids=[part['obs_id'], verdict['obs_id']])
+        finally:
+            server.shutdown()
+            thread.join()
+    assert sessions[0][0] is not sessions[1][0]
+    assert [(agent.card.id, session) for agent, session in sessions] == [
+        ('factory-checker', part['session_id']), ('factory-node_verifier', verdict['session_id'])]
+    assert part['session_id'] != verdict['session_id']
+    assert [path for path, _ in requests] == ['/v1/chat/completions'] * 2
+    assert [entry['messages'][0]['content'] for _, entry in requests] == ['checker', 'node_verifier']
+
+
 def test_failed_tool_stops_checker_and_goes_to_actor(run_node, store):
     from jiuwenswarm.factory.node_check import part_failures
     from test_node_check_binding import node_of

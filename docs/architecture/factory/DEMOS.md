@@ -1,3 +1,14 @@
+## Official demo hardware
+
+| Role | Hardware | Workload |
+|---|---|---|
+| Software Factory | Intel PC server with 192 GB RAM and two 16 GB RTX 4080 Ti GPUs, as listed in the hardware plan | Run the Software Factory and compile inference engines |
+| Test Lab | One DGX Spark | Test delivered inference engines and run LLM inference |
+
+The team may connect two DGX Sparks later to increase available GPU memory in the Test Lab.
+
+## Demo runs
+
 | Demo | What it proves | How to run from the checkout | Mode |
 |---|---|---|---|
 | Scheduler | Exercises finalization, dispatch, capsule check feedback, node verifier failure and revision, error retry, pause and replan requests, parallel nodes, and the Muse scheduler brief. | `python scripts/factory/demos.py --only scheduler` | Offline |

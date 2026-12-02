@@ -6,8 +6,7 @@ Run the Factory controller with a private run-owned Codex profile. Check the sch
 
 The controller can publish a verified node's graph completion after the actor has left the turn. Replay the graph and check that the scheduler event cites the exact current whole-node verdict and all current capsule sign-offs. Verify the candidate, final-contract and dispatch identities in the run record. A subsequent failed, stale or missing verdict does not qualify. A held node, an active attempt, a dependency gap or an open operator pause prevents automatic completion. A node that needs a fresh verifier invocation still follows its existing closure path. A provider or login failure before work preserves the actor's work budget and records the pause. A recoverable transport failure after work uses a fresh session and leaves prior evidence available.
 
-On the Spark recovery fixture, the live capsule checker and node verifier
-signed the patch with SHA-256
+The original Spark recovery fixture used Codex CLI as a temporary stand-in for the model service. Jiuwen issued the capsule check and node verifier requests separately and recorded distinct sessions and receipts. Both reviews passed for the patch with SHA-256
 `1d3dc2c3f2940e3e48930ab1975bb14b641c4f8ccf7b69da75165a4d83d4720c`.
 With the actor absent, the controller advanced graph revision 4 to 5 using the
 two recorded receipt IDs. It used zero actor turns. A second run kept revision
