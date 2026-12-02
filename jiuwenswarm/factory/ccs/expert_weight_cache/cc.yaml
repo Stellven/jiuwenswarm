@@ -1,7 +1,9 @@
 cc: '2'
 id: engine.build_expert_weight_cache
-version: 1.5.0
+version: 1.5.3
 materials:
+  checker:
+    path: CHECKER.md
   direct_seed:
     path: DIRECT-SEED.md
   prefill_hits:
@@ -76,7 +78,7 @@ capabilities:
     - process.exec
   verify:
     does: Check a candidate expert weight cache diff for applicability, source scope,
-      gate and log signatures, and best-effort C++ syntax of new files.
+      gate and log signatures, and C++ syntax of new files.
     takes:
       checkout:
         kind: text
@@ -102,8 +104,7 @@ capabilities:
     gives:
       done:
         kind: json
-        description: Whether all mandatory static checks passed and no syntax error
-          was observed.
+        description: Whether required tools were available, mandatory static checks passed and no syntax error was observed.
         schema:
           type: boolean
       checks:
@@ -120,6 +121,9 @@ capabilities:
             properties:
               name:
                 type: string
+              missing_tool:
+                type: string
+                minLength: 1
               status:
                 enum:
                 - pass

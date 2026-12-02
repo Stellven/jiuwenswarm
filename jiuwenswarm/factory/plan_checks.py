@@ -30,10 +30,20 @@ def _descendants(nodes):
     return result
 
 
+def _tool_rows(node):
+    if 'ccs' in node:
+        from .node_contract import checker_tools
+        yield from checker_tools(node)
+    else:
+        for row in node.get('verifiers', []):
+            if name := row.get('verifier'):
+                yield row['output'], dict(tool=name)
+
+
 def _has_real_artifact(owners):
     """True when at least one step produces a required code diff or capsule-verified evidence artifact."""
     for node in owners:
-        verified = {v['output'] for v in node['verifiers'] if v.get('verifier')}
+        verified = {output for output, _ in _tool_rows(node)}
         for output in node['outputs']:
             if not output.get('required', True):
                 continue
@@ -89,19 +99,24 @@ def hints(nodes, task_input):
 
 
 def catalog_closure(nodes, catalog):
-    from .plan_catalog import capability, is_verifier
+    from .plan_catalog import capability
     found = []
     for key, node in nodes.items():
         work = node.get('work') or {}
         if work.get('capability') and capability(catalog, work['capability']) is None:
             found.append(f'{key}/work/capability: {work["capability"]} is not a capability in the capsule catalog')
-        for capsule in work.get('helpful_ccs', []):
-            if capsule not in catalog['capsules']:
-                found.append(f'{key}/work/helpful_ccs: no capsule {capsule} in the catalog')
-        for verifier in node['verifiers']:
-            name = verifier.get('verifier')
-            if name and not is_verifier(catalog, name):
-                found.append(f'{key}/verifiers/{verifier["output"]}: {name} is not a verify capability in the catalog')
+        for field in ('helpful_ccs', 'eligible_ccs'):
+            for capsule in work.get(field, []):
+                entry = catalog['capsules'].get(capsule)
+                if entry is None:
+                    found.append(f'{key}/work/{field}: no capsule {capsule} in the catalog')
+                elif field == 'eligible_ccs' and entry['checker'] is None:
+                    found.append(f'{key}/work/eligible_ccs: {capsule} has no usable checker kit')
+        for output, row in _tool_rows(node):
+            cc, _, cap = row['tool'].rpartition('.')
+            entry = catalog['capsules'].get(cc) or {}
+            if cap not in (entry.get('checker') or []):
+                found.append(f'{key}/ccs/{output}: {row["tool"]} is not a checker-only tool in the catalog')
     return found
 
 
@@ -123,10 +138,12 @@ def authority(nodes, task_input, catalog):
             found.append(f'{key}/authority_ceiling: effects {sorted(workspace_effects)} contradict workspace {ceiling["workspace"]}')
         if any(o['kind'] == 'diff' for o in node['outputs']) and ceiling['workspace'] != 'write':
             found.append(f'{key}/authority_ceiling: a step that produces a diff needs workspace write')
-        cap = (node.get('work') or {}).get('capability')
-        needed = set((capability(catalog, cap) or {}).get('changes', [])) if cap else set()
-        if needed - effects:
-            found.append(f'{key}/work/capability: {cap} changes {sorted(needed - effects)}, beyond the step\'s ceiling')
+        work_cap = (node.get('work') or {}).get('capability')
+        tools = {row['tool'] for _, row in _tool_rows(node)}
+        for cap in sorted(tools | ({work_cap} if work_cap else set())):
+            needed = set((capability(catalog, cap) or {}).get('changes', []))
+            if needed - effects:
+                found.append(f'{key}: {cap} changes {sorted(needed - effects)}, beyond the step\'s ceiling')
     return found
 
 
@@ -154,22 +171,25 @@ def join_before_build(nodes):
     sinks = [k for k, n in nodes.items()
              if n['kind'] == 'build' and any(o['kind'] in SHIPPED_KINDS for o in n['outputs'])] \
         or [k for k, n in nodes.items() if n['kind'] == 'deliver']
+    candidate_sinks = [s for s in sinks if any(s in below[d] for d in diffs)] or sinks
     for index, u in enumerate(diffs):
         for v in diffs[index + 1:]:
             if v in below[u] or u in below[v]:
                 continue
-            joined = any(n['kind'] == 'integrate' and {u, v} <= lineage[k] and all(sink in below[k] for sink in sinks)
-                         for k, n in nodes.items())
+            joined = any(
+                n['kind'] == 'integrate' and {u, v} <= lineage[k] and all(sink in below[k] for sink in candidate_sinks)
+                for k, n in nodes.items()
+            )
             if not joined:
                 found.append(f'{u} and {v} change code independently; add an integrate step that takes both '
-                             f'changes as inputs and precedes {", ".join(sinks)}')
+                             f'changes as inputs and precedes {", ".join(candidate_sinks)}')
     return found
 
 
 ACCEPTS = {'inspect': {'evidence'}, 'investigate': {'evidence', 'diff'}, 'decide': {'evidence'},
            'integrate': {'evidence', 'diff', 'source_bundle'}, 'build': {'diff', 'evidence', 'source_bundle'},
            'measure': {'image', 'source_bundle', 'evidence'}, 'tune': {'evidence', 'diff'},
-           'accept': {'evidence'}, 'report': {'evidence'}, 'deliver': {'source_bundle', 'image'}}
+           'accept': {'evidence'}, 'report': {'evidence'}, 'deliver': {'source_bundle', 'image', 'evidence'}}
 
 
 def port_types(nodes):
@@ -220,19 +240,98 @@ def budget(nodes, task_input):
     return warnings
 
 
+def _plan_topology_problems(plan) -> list[str]:
+    """Guard malformed or cyclic ``plan.nodes[*].depends_on`` before calling ``planner.check_plan``."""
+    if not isinstance(plan, dict) or not isinstance(plan.get('nodes'), list):
+        return []
+    found: list[str] = []
+    deps_by_node: dict[str, set[str]] = {}
+    seen = {item['node_id'] for item in plan['nodes'] if isinstance(item, dict) and isinstance(item.get('node_id'), str)}
+    for item in plan['nodes']:
+        if not isinstance(item, dict):
+            continue
+        nid = item.get('node_id')
+        nc = item.get('node_contract', nid)
+        if not isinstance(nid, str) or not isinstance(nc, str):
+            found.append(f'{nid!r}: node_id and node_contract must be strings')
+            continue
+        depends = item.get('depends_on', [])
+        if not isinstance(depends, list) or any(not isinstance(d, str) or d not in seen for d in depends):
+            found.append(f'{nid}/depends_on: every entry must be a planned node string')
+            continue
+        if nid in depends:
+            found.append(f'{nid}/depends_on: node cannot depend on itself')
+            continue
+        deps_by_node[nid] = set(depends)
+    if not found and deps_by_node:
+        pending = {nid: set(deps) for nid, deps in deps_by_node.items()}
+        done: set[str] = set()
+        while pending:
+            ready = [nid for nid, deps in pending.items() if deps <= done]
+            if not ready:
+                found.append(f'plan depends_on contains a cycle: {", ".join(sorted(pending))}')
+                break
+            for nid in ready:
+                done.add(nid)
+                del pending[nid]
+    return found
+
+
+def seam_warnings(task_input):
+    """Non-silent warnings for ``intent.contract/2`` withheld verdicts, unmet needs, target defects, and stale descriptions."""
+    if not isinstance(task_input, dict) or task_input.get('schema') != 'intent.contract/2':
+        return []
+    from .requirements import (
+        engine_info,
+        is_stale_description_status,
+        open_info,
+        withheld_verdicts,
+    )
+    warnings = []
+    withheld = withheld_verdicts(task_input)
+    if withheld:
+        ob_ids = [w['id'] for w in withheld]
+        u_ids = sorted({u for w in withheld for u in w['withheld']})
+        modes = sorted({w['until_then'] for w in withheld})
+        warnings.append(
+            f"withheld_verdict: obligations {', '.join(ob_ids)} have withheld pass/fail verdicts pending "
+            f"{', '.join(u_ids)} (until_then={', '.join(modes)})"
+        )
+    op = open_info(task_input)
+    unmet_needs = [str(n.get('id') or '?') for n in op['needs'] if n.get('met') is not True]
+    if unmet_needs:
+        warnings.append(
+            f"open_needs: prerequisite calibration/evidence needs {', '.join(unmet_needs)} are not yet marked met=true"
+        )
+    if op['target_defects']:
+        defects_about = [str(d.get('about') or 'target') for d in op['target_defects']]
+        warnings.append(
+            f"target_defects: {len(op['target_defects'])} baseline/target defect(s) flagged ({', '.join(defects_about[:5])})"
+        )
+    eng_status = engine_info(task_input).get('description_status', '')
+    if is_stale_description_status(eng_status):
+        warnings.append(f"engine_description_status: {eng_status}; inspect_engine must verify source anchors against pinned commit")
+    return warnings
+
+
 def run_detailed(document, plan, task_input, catalog, contract=None):
     """Run legacy M1 ``binding.plan_checks`` (bridged) + M2 8-rule checks, returning full audit details."""
     from .m1_verifier_bridge import run_m1_plan_checks
     from .node_contract import obligation_problems, problems as structure
+    from .node_finalize import preliminary_problems
     from .planner import check_plan
     from .requirements import contract_ids, contract_of, ids
     check_contract = contract or contract_of(task_input)
-    found = structure(document, check_contract)
+    found = structure(document, check_contract, roots=catalog.get('roots'))
     if found:
         return dict(problems=found, warnings=[], m1_bridge=None)
-    if contract is None:
-        for n in document['nodes']:
+    for n in document['nodes']:
+        found += preliminary_problems(n)
+        if contract is None or n.get('stage') == 'preliminary':
             found += obligation_problems(n)
+    topo_probs = _plan_topology_problems(plan)
+    if topo_probs:
+        return dict(problems=found + topo_probs, warnings=[], m1_bridge=None)
     found += check_plan(plan, document)
     m1_bridge = run_m1_plan_checks(document, plan, task_input, catalog, contract=check_contract)
     found += m1_bridge['problems']
@@ -245,7 +344,7 @@ def run_detailed(document, plan, task_input, catalog, contract=None):
     found += join_before_build(nodes)
     found += port_types(nodes)
     found += purpose(nodes)
-    warns = budget(nodes, task_input)
+    warns = budget(nodes, task_input) + seam_warnings(task_input)
     return dict(problems=found, warnings=warns, m1_bridge=m1_bridge)
 
 
@@ -256,7 +355,15 @@ def run(document, plan, task_input, catalog, contract=None):
 
 
 def _signature(node):
-    return (node['kind'], frozenset(v.get('verifier') for v in node['verifiers'] if v.get('verifier')))
+    return (node['kind'], frozenset(row['tool'] for _, row in _tool_rows(node)))
+
+
+def _verification_shape(node):
+    if 'verifier' in node:
+        review = node['verifier']['review']
+    else:
+        review = any(row.get('review') for row in node.get('verifiers', []))
+    return dict(review=review, tools=sorted((output, row['tool']) for output, row in _tool_rows(node)))
 
 
 def compare(reference, planned):
@@ -280,7 +387,7 @@ def compare(reference, planned):
             differences.append(dict(field='predecessors', reference=sorted(a.get('predecessors', [])), planned=mapped))
         for field, value in (('outputs', lambda n: sorted(f"{o['name']}:{o['kind']}" for o in n['outputs'])),
                              ('requirement_ids', lambda n: sorted(n.get('requirement_ids', []))),
-                             ('verifiers', lambda n: sorted(f"{v['output']}:{v.get('verifier') or ''}:{bool(v.get('review'))}" for v in n['verifiers'])),
+                             ('verifiers', _verification_shape),
                              ('node_limits', lambda n: n.get('node_limits', {})),
                              ('authority_ceiling', lambda n: {k: sorted(v) if isinstance(v, list) else v
                                                               for k, v in (n.get('authority_ceiling') or {}).items()})):

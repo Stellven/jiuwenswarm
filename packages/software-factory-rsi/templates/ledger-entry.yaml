@@ -1,0 +1,30 @@
+# One entry per change tried, accepted or not. Aggregate results only; no hidden case identities.
+id: led/<target>/<n>
+change_ref: chg/...
+opportunity_ref: opp/...
+session_ref: <rsi-session or null>
+memory_entry_ref: mem/...           # the RSI memory entry this attempt belongs to; section 9
+policy_version: <version>           # the policy version in force; section 10
+
+target: {kind: <cc|verifier|planner|rsi_skill|rsi_code|removal>, name: <name>, parent: <version>, child: <version or null>}
+part_declared: <skill|tool|mcp|declaration|check|planner_skill|plan_policy|library_workflow>
+part_from_diff: <same vocabulary; this one is authoritative>
+hypothesis: <one sentence>
+
+reached: <critic_review|liveness|evaluation|fresh_runs|live>
+outcome: <critic_rejected|invalid|no_improvement|qualified|promoted|rolled_back|retired>
+reason: <guard crossed, floor missed, cost rule, reject class, ...>
+
+measured:                           # null when no valid measurement exists; null is not 0
+  pass_rate_change: <fraction or null>
+  cost_change: <relative, or null>
+  timing_change: <relative, or null>
+  guards: [{guard: <id>, value: <v>, limit: <l>, held: <true|false>}]
+  hardened_verifier_gap: <advantage under strict verifier minus advantage under normal, or null>
+
+predictions:
+  affected_predicted: <count>
+  affected_hit: <count>
+  unpredicted_regressions: <count>
+
+recorded_at: <UTC>

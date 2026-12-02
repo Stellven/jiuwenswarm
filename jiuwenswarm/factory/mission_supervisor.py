@@ -10,18 +10,27 @@ import argparse
 import fcntl
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import subprocess
 import time
+from urllib.parse import urlsplit
 import uuid
 
+from .agent_runtime import BASE_URL, MODEL
 from .contract import atomic_json
 from .store import Store
 
 ACTIVE = {'queued', 'running', 'cancel_requested', 'unknown'}
 FINAL = {'accept', 'reject', 'report_inconclusive', 'stop_missing_prerequisite', 'partial', 'cancelled', 'paused'}
+REVIEW_BASE_URL = 'FACTORY_REVIEW_OPENAI_BASE_URL'
+MODEL_SETTINGS = (BASE_URL, *MODEL.values(), REVIEW_BASE_URL, 'FACTORY_REVIEW_MODEL')
+STUDIO_PYTHON = '/opt/venv/bin/python'
+MODEL_SECRET_FILES = {
+    'FACTORY_AGENT_API_KEY': '/run/secrets/factory_agent_api_key',
+    'FACTORY_REVIEW_API_KEY': '/run/secrets/factory_review_api_key',
+}
 
 
 def boot_id():
@@ -50,18 +59,21 @@ def mission_root(home, task):
 
 
 class Supervisor:
-    def __init__(self, home, task, image, workspace, source, auth_file, *, grants=(),
+    def __init__(self, home, task, image, workspace, source, *, grants=(),
                  bridge_dir=None, jobq_dir=None, jobq_bin=None, deadline_s=14400,
-                 read_only_paths=()):
+                 read_only_paths=(), python_bin=STUDIO_PYTHON):
         self.home, self.workspace, self.source = map(lambda p: Path(p).resolve(), (home, workspace, source))
-        self.task, self.image, self.auth_file = task, image, Path(auth_file).resolve()
+        self.task, self.image = task, image
         if not re.fullmatch(r'[A-Za-z0-9_-]+', task) or not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
             raise ValueError('Task and immutable agent image required')
         if not self.home.is_relative_to(self.workspace) or not self.source.is_relative_to(self.workspace):
             raise ValueError('Factory home/source must be inside the owned workspace')
         if not 0 < deadline_s <= 14400:
             raise ValueError('Supervisor deadline must be at most four hours')
+        if not PurePosixPath(python_bin).is_absolute():
+            raise ValueError('Control image Python path must be absolute')
         self.grants = list(grants)
+        self.python_bin = python_bin
         self.bridge_dir, self.jobq_dir, self.jobq_bin = bridge_dir, jobq_dir, jobq_bin
         self.read_only_paths = tuple(Path(p).resolve() for p in read_only_paths)
         self.deadline_s = deadline_s
@@ -81,11 +93,18 @@ class Supervisor:
         if found.returncode:
             return None
         info = json.loads(found.stdout)[0]
-        labels = info['Config'].get('Labels') or {}
+        config = info['Config']
+        labels = config.get('Labels') or {}
         if (info['Image'] != intent['image'] or info['Name'] != '/' + intent['name']
                 or labels.get('factory.mission.nonce') != intent['nonce']
                 or labels.get('factory.task') != self.task):
             raise ValueError('Control container ownership changed')
+        # Image defaults and containers created by an earlier supervisor can
+        # contain credentials. Keep the exit evidence safe to store.
+        if config.get('Env') is not None:
+            sensitive_suffixes = ('_API_KEY', '_TOKEN', '_PASSWORD', '_SECRET')
+            config['Env'] = [entry for entry in config['Env']
+                             if not entry.partition('=')[0].upper().endswith(sensitive_suffixes)]
         return info
 
     def recover_control(self):
@@ -101,7 +120,7 @@ class Supervisor:
                 if info is None or info['State']['Running'] or info['State'].get('Pid', 0):
                     raise RuntimeError('Could not prove recovered control stopped')
             atomic_json(self.root / ('control-exit-' + intent['nonce'] + '.json'), info)
-            self.docker('rm', '-f', info['Id'])
+            self.docker('rm', '-f', '-v', info['Id'])
             atomic_json(self.root / ('control-recovery-' + intent['nonce'] + '.json'),
                         dict(container_id=info['Id'], was_running=was_running, removed=True))
             return info
@@ -136,12 +155,7 @@ class Supervisor:
     def launch_control(self, generation):
         nonce = uuid.uuid4().hex
         intent = dict(name='factory-control-' + nonce, nonce=nonce, image=self.image, task_id=self.task)
-        atomic_json(self.intent_path, intent)
-        auth_target = self.home / 'agent-data/subscription/codex-home/auth.json'
-        auth_target.parent.mkdir(parents=True, exist_ok=True)
-        if not self.auth_file.is_file():
-            raise ValueError('Operator authentication file missing')
-        argv = ['create', '--pull=never', '--name', intent['name'], '--read-only',
+        argv = ['create', '--pull=never', '--name', intent['name'], '--read-only', '--no-healthcheck',
                 '--workdir', '/tmp',
                 '--user', f'{os.getuid()}:{os.getgid()}', '--cap-drop=ALL',
                 '--security-opt=no-new-privileges', '--pids-limit=256', '--cpus=2',
@@ -149,8 +163,7 @@ class Supervisor:
                 '--log-opt', 'max-size=8m', '--log-opt', 'max-file=2',
                 '--label', 'factory.mission.nonce=' + nonce, '--label', 'factory.task=' + self.task,
                 '--mount', f'type=bind,src={self.workspace},dst={self.workspace}',
-                '--mount', f'type=bind,src={self.source},dst=/factory,readonly',
-                '--mount', f'type=bind,src={self.auth_file},dst={auth_target},readonly']
+                '--mount', f'type=bind,src={self.source},dst=/factory,readonly']
         readonly = set(self.read_only_paths)
         if self.jobq_dir:
             readonly.add(Path(self.jobq_dir).resolve())
@@ -161,7 +174,7 @@ class Supervisor:
             argv += ['--mount', f'type=bind,src={path},dst={path},readonly']
         environment = dict(FACTORY_HOME=str(self.home), FACTORY_WORKSPACE=str(self.home / 'agent-workspace'),
                            FACTORY_TASK_ID=self.task, FACTORY_YIELD_ON_JOBS='1',
-                           FACTORY_HOST_PYTHON='/usr/bin/python3', PYTHONPATH='/factory:/opt/factory-site',
+                           FACTORY_HOST_PYTHON=self.python_bin, PYTHONPATH='/factory:/opt/factory-site',
                            HOME='/tmp', JIUWENSWARM_SKIP_DOTENV='1')
         if self.bridge_dir:
             environment['FACTORY_BRIDGE_DIR'] = str(self.bridge_dir)
@@ -169,15 +182,34 @@ class Supervisor:
             environment['JOBQ_DIR'] = str(self.jobq_dir)
         if self.jobq_bin:
             environment['FACTORY_JOBQ_BIN'] = str(self.jobq_bin)
-        for key in ('FACTORY_NATIVE_BUILDER_IMAGE', 'JIUWENSWARM_CODEX_MODEL'):
+        for key in ('FACTORY_NATIVE_BUILDER_IMAGE', *MODEL_SETTINGS):
             if key in os.environ:
                 environment[key] = os.environ[key]
+        for key in (BASE_URL, REVIEW_BASE_URL):
+            if url := environment.get(key):
+                try:
+                    endpoint = urlsplit(url)
+                except ValueError:
+                    raise ValueError(f'{key} must be a valid model API URL') from None
+                if endpoint.username is not None or endpoint.query or endpoint.fragment:
+                    raise ValueError(f'{key} must omit credentials, query parameters and fragments')
+        for key, target in MODEL_SECRET_FILES.items():
+            file_key = key + '_FILE'
+            if filename := os.environ.get(file_key):
+                path = Path(filename).resolve()
+                if not path.is_file() or path.is_relative_to(self.workspace):
+                    raise ValueError(f'{file_key} must name a file outside the Factory workspace')
+                argv += ['--mount', f'type=bind,src={path},dst={target},readonly']
+                environment[file_key] = target
+            elif os.environ.get(key):
+                raise ValueError(f'Use {file_key} to authenticate the mission controller')
         for key, value in environment.items():
             argv += ['--env', key + '=' + value]
-        argv += ['--entrypoint', '/usr/bin/python3', self.image, '-m', 'jiuwenswarm.factory.cli',
+        argv += ['--entrypoint', self.python_bin, self.image, '-m', 'jiuwenswarm.factory.cli',
                  '--home', str(self.home), 'resume' if generation else 'run', self.task]
         for grant in self.grants:
             argv += ['--grant', grant]
+        atomic_json(self.intent_path, intent)
         self.docker(*argv)
         info = self.inspect_control(intent)
         if info is None:
@@ -329,12 +361,11 @@ class Supervisor:
                     restart_allowed = self.control_failure(info, progress)
                 else:
                     atomic_json(self.control_state_path, progress)
-                # Docker exit includes every process in that container, including
-                # its agent app-server and MCP children. No attach client remains.
+                # Docker exit includes the native controller and its MCP children.
                 for attempt in self.attempts():
                     if attempt['state'] in ACTIVE and attempt['kind'] == 'lab':
                         self.publish_quiet(attempt['attempt_id'], info)
-                self.docker('rm', info['Id'])
+                self.docker('rm', '-v', info['Id'])
                 intent = None
                 generation += 1
                 if not restart_allowed:
@@ -367,12 +398,13 @@ class Supervisor:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for field in ('home', 'task', 'image', 'workspace', 'source', 'auth-file'):
+    for field in ('home', 'task', 'image', 'workspace', 'source'):
         p.add_argument('--' + field, required=True)
     for field in ('bridge-dir', 'jobq-dir', 'jobq-bin'):
         p.add_argument('--' + field)
     p.add_argument('--grant', action='append', default=[])
     p.add_argument('--read-only-path', action='append', default=[])
+    p.add_argument('--python-bin', default=STUDIO_PYTHON, help='absolute Python executable path in the control image')
     p.add_argument('--deadline-s', type=float, default=14400)
     args = vars(p.parse_args())
     args['grants'] = args.pop('grant')

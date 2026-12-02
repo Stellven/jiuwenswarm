@@ -1,18 +1,59 @@
 {
   "capabilities": {
-    "analyze": "tool",
-    "compare": "tool",
-    "schedule": "tool",
-    "verify": "tool"
+    "analyze": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "compare": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "schedule": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "examples": "reference",
-    "fixture": "reference",
-    "method": "method",
-    "skill": "skill",
-    "sources": "reference",
-    "verification_units": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "examples": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "fixture": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

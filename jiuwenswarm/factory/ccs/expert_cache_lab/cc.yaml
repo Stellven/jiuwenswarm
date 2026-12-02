@@ -1,7 +1,11 @@
 cc: '2'
 id: engine.expert_cache_lab
-version: 1.0.1
+version: 1.0.2
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   integration:
@@ -26,12 +30,39 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reconstruct the capsule result from its original inputs and compare the complete product.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - replay
+          - predict
+          - validate
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   validate:
     does: Validate bounded inline multi-request expert events.
     takes:

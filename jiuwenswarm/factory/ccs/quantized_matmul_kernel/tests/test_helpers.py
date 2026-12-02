@@ -15,7 +15,7 @@ GOOD_STATS = "calls=5120 vector_path=3000 tile_path=2000 fallback_path=120 switc
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"

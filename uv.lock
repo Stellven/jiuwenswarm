@@ -4795,6 +4795,15 @@ wheels = [
 ]
 
 [[package]]
+name = "rfc8785"
+version = "0.1.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/2f/fa1d2e740c490191b572d33dbca5daa180cb423c24396b856f5886371d8b/rfc8785-0.1.4.tar.gz", hash = "sha256:e545841329fe0eee4f6a3b44e7034343100c12b4ec566dc06ca9735681deb4da", size = 14321, upload-time = "2024-09-27T16:33:31.206Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4d/78/119878110660b2ad709888c8a1614fce7e2fab39080ab960656dc8605bf6/rfc8785-0.1.4-py3-none-any.whl", hash = "sha256:520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48", size = 9240, upload-time = "2024-09-27T16:33:29.683Z" },
+]
+
+[[package]]
 name = "rich"
 version = "15.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5759,6 +5768,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "greenlet" },
     { name = "httpx", extra = ["http2", "socks"] },
+    { name = "jinja2" },
     { name = "json-repair" },
     { name = "jsonschema" },
     { name = "lark-oapi" },
@@ -5784,6 +5794,7 @@ dependencies = [
     { name = "python-socks" },
     { name = "python-telegram-bot" },
     { name = "pyyaml" },
+    { name = "rfc8785" },
     { name = "ruamel-yaml" },
     { name = "skillnet-ai" },
     { name = "slack-bolt" },
@@ -5947,6 +5958,7 @@ requires-dist = [
     { name = "httpx", extras = ["http2", "socks"], specifier = ">=0.27,<1.0" },
     { name = "httpx", extras = ["socks"], marker = "extra == 'harmony'", specifier = ">=0.27" },
     { name = "import-linter", marker = "extra == 'test'", specifier = ">=2,<3" },
+    { name = "jinja2", specifier = "==3.1.6" },
     { name = "json-repair", specifier = ">=0.30.0,<0.60" },
     { name = "json-repair", marker = "extra == 'harmony'", specifier = ">=0.30.0" },
     { name = "jsonschema", specifier = "==4.26.0" },
@@ -6002,6 +6014,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "pyyaml", marker = "extra == 'harmony'", specifier = ">=6.0" },
     { name = "pyyaml", marker = "extra == 'test'", specifier = ">=6.0" },
+    { name = "rfc8785", specifier = "==0.1.4" },
     { name = "ruamel-yaml", specifier = ">=0.18.0,<0.20" },
     { name = "ruamel-yaml", marker = "extra == 'harmony'", specifier = ">=0.18.0" },
     { name = "skillnet-ai", specifier = "==0.0.16" },

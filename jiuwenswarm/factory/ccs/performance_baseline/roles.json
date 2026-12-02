@@ -1,24 +1,83 @@
 {
   "capabilities": {
-    "ceilings": "tool",
-    "experiments": "tool",
-    "inspect": "tool",
-    "inspect_gguf": "tool",
-    "native_experiment": "tool",
-    "replay": "tool",
-    "verify_vectors": "tool"
+    "ceilings": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "experiments": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect_gguf": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "native_experiment": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "replay": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_vectors": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "build_recipe": "reference",
-    "component": "component",
-    "method": "method",
-    "native_oracle": "reference",
-    "native_provenance": "reference",
-    "oracle": "reference",
-    "roles": "reference",
-    "skill": "skill",
-    "verification": "reference",
-    "numerical_replay": "reference"
+    "build_recipe": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "layout_sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "native_oracle": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "native_provenance": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "numerical_replay": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "oracle": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

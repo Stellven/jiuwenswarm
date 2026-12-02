@@ -13,11 +13,39 @@ export type IntentEnvironment = {
 
 export type IntentPreset = {
   id: string;
+  slug?: string;
   title?: string;
-  source?: 'ontology_example' | 'shipped_contract' | string;
+  source?: 'compiler_example' | 'ontology_example' | 'shipped_contract' | string;
+  text?: string;
   objective?: string;
   target?: string;
+  target_profile?: string;
+  target_machine?: string;
+  engine?: string;
+  repo?: string;
+  revision?: string;
+  obligations_count?: number;
   has_sheet?: boolean;
+  planner_problems?: string[];
+};
+
+export type SchedulerMode = 'live' | 'rehearse';
+
+export type SchedulerEnvironment = {
+  ready: boolean;
+  ready_for_rehearse: boolean;
+  ready_for_live: boolean;
+  git_available: boolean;
+  scheduler_available: boolean;
+  scheduler_problems: string[];
+  custom_runner_injected?: boolean;
+  source_mirror_dir?: string | null;
+  source_mirror_exists?: boolean;
+  tlc_available?: boolean;
+  replanner_configured: boolean;
+  replanner_spec?: string | null;
+  lab_mailbox_dir?: string;
+  problems: string[];
 };
 
 export type IntentState = 'pending' | 'running' | 'succeeded' | 'failed' | 'rejected' | 'interrupted';
@@ -147,6 +175,113 @@ export type ScheduledNodeView = {
   }>;
 };
 
+export type FinalReleaseView = {
+  schema?: string;
+  artifact_id?: string;
+  release_digest: string;
+  created?: number;
+  source_bundle?: {
+    name?: string;
+    sha256?: string;
+    bytes?: number;
+    base_commit?: string;
+    head_tree?: string;
+    patch_sha256?: string;
+    recipe?: string;
+    target_platform?: string;
+    repository?: string;
+  } | null;
+  image?: {
+    manifest_digest?: string;
+    config_digest?: string;
+    index_digest?: string;
+    platform?: JsonRecord;
+    profile?: string;
+    requires?: JsonRecord;
+    executable_path?: string;
+    executable_sha256?: string;
+    entrypoint?: string[];
+    repository?: string;
+  } | null;
+  pack?: {
+    sha256?: string;
+    members?: number;
+    bytes?: number;
+    first?: string;
+    manifest_sha256?: string | null;
+  } | null;
+  launch?: {
+    digest?: string;
+    arms: Record<string, { argv?: string[]; env?: Record<string, string>; limits?: JsonRecord; mounts?: unknown }>;
+  } | null;
+  contract?: { id?: string; sha256?: string } | null;
+  run_record_blob?: { name?: string; sha256?: string; size?: number } | null;
+};
+
+export type FinalLabReportView = {
+  schema: string;
+  evidence_id: string;
+  created?: number;
+  request_id?: string;
+  package_id?: string;
+  lab_task_id?: string;
+  valid: boolean;
+  verdict?: 'pass' | 'fail' | 'incomplete' | 'invalid' | string;
+  outcome?: 'completed' | 'partial' | 'failed' | string;
+  summary?: string;
+  lab?: { name?: string; kind?: string; version?: string } | null;
+  release_digest?: string | null;
+  admission_id?: string | null;
+  admitted_image?: JsonRecord | null;
+  admitted_executable_sha256?: string | null;
+  admitted_launch_digest?: string | null;
+  arms: string[];
+  metrics: string[];
+  per_arm_metrics: Record<
+    string,
+    Record<string, { value?: number | null; unit?: string; test_id?: string; samples_count?: number | null }>
+  >;
+  results: JsonRecord[];
+  checks: Array<{ test_id?: string; check?: string; arm?: string; verdict?: string; summary?: string; detail?: string }>;
+  not_run: Array<{ test_id?: string; reason?: string }>;
+  problems: string[];
+};
+
+export type TerminalDecisionView = {
+  status: 'accepted' | 'rejected' | 'paused' | 'partial' | 'running' | 'pending';
+  controller_outcome?: string | null;
+  stop_reason?: string | null;
+  summary?: string | null;
+  action_type?: string | null;
+  decision_rev?: number | null;
+  evidence_refs: string[];
+  decided_at?: number | null;
+};
+
+export type FinalOutputsView = {
+  release: FinalReleaseView | null;
+  lab_report: FinalLabReportView | null;
+  terminal_decision: TerminalDecisionView;
+  run_record: {
+    available: boolean;
+    schema?: string;
+    contract_id?: string;
+    contract_sha256?: string;
+    release_digest?: string | null;
+    nodes_count?: number;
+    checks_count?: number;
+    planner_handoff?: JsonRecord | null;
+    error?: string;
+  };
+  audit_links: {
+    graph_json_url?: string | null;
+    planner_bundle_url?: string | null;
+    planner_footage_url?: string | null;
+    intent_footage_url?: string | null;
+    run_record_url: string;
+  };
+};
+
 export type ScheduledRunDetail = {
   run_id: string;
   task_id: string;
@@ -174,14 +309,23 @@ export type ScheduledRunDetail = {
       tlc?: { passed?: boolean; spec_sha256?: string; runs?: Array<{ run: string; passed: boolean; distinct_states?: number }> };
     } | null;
   };
+  checkout?: {
+    prepared?: boolean;
+    origin?: string;
+    path?: string;
+    commit?: string;
+    reason?: string;
+  } | null;
+  final_outputs?: FinalOutputsView;
 };
 
 export type FinalizeNodeResponse = {
   node_id: string;
   admitted: boolean;
+  validated?: boolean;
   preview_only: boolean;
   brief: JsonRecord;
-  proposal: JsonRecord;
+  proposal: JsonRecord | null;
   final_record?: JsonRecord | null;
   diff?: DiffEntry[];
   edits?: JsonRecord | null;
@@ -211,13 +355,21 @@ export const intentApi = {
   runs: () => fetchJson<{ runs: IntentSummary[]; busy: string[] }>('/api/factory/intent', '/runs'),
   detail: (id: string) => fetchJson<IntentDetail>('/api/factory/intent', `/runs/${encodeURIComponent(id)}`),
   contractYamlUrl: (id: string) => `${getApiBase()}/api/factory/intent/runs/${encodeURIComponent(id)}/contract.yaml`,
+  footageUrl: (id: string) => `${getApiBase()}/api/factory/intent/runs/${encodeURIComponent(id)}/footage?format=jsonl`,
   startPreset: (presetId: string) =>
     fetchJson<{ id: string }>('/api/factory/intent', '/runs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ preset_id: presetId }),
     }),
-  startRequest: (payload: { text: string; slug?: string; target?: string; input_json?: JsonRecord }) =>
+  startRequest: (payload: {
+    text: string;
+    slug?: string;
+    target?: string;
+    repo?: string;
+    revision?: string;
+    input_json?: JsonRecord;
+  }) =>
     fetchJson<{ id: string }>('/api/factory/intent', '/runs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -226,18 +378,31 @@ export const intentApi = {
 };
 
 export const schedulerApi = {
+  environment: () => fetchJson<SchedulerEnvironment>('/api/factory/scheduler', '/environment'),
   runs: () => fetchJson<{ runs: ScheduledRunSummary[]; active_controllers: string[] }>('/api/factory/scheduler', '/runs'),
   detail: (runId: string) => fetchJson<ScheduledRunDetail>('/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}`),
-  initFromPlan: (planId: string, intentRunId?: string | null) =>
-    fetchJson<{ run_id: string; task_id: string; next_work: NextWork }>('/api/factory/scheduler', '/init', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        plan_id: planId,
-        mode: 'rehearse',
-        ...(intentRunId ? { intent_run_id: intentRunId } : {}),
-      }),
-    }),
+  runRecordUrl: (runId: string) =>
+    `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/run-record?download=true`,
+  initFromPlan: (
+    planId: string,
+    intentRunId?: string | null,
+    mode: SchedulerMode = 'live',
+    prepareCheckout?: boolean,
+  ) =>
+    fetchJson<{ run_id: string; task_id: string; mode?: string; checkout?: JsonRecord; next_work: NextWork }>(
+      '/api/factory/scheduler',
+      '/init',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          plan_id: planId,
+          mode,
+          ...(intentRunId ? { intent_run_id: intentRunId } : {}),
+          ...(typeof prepareCheckout === 'boolean' ? { prepare_checkout: prepareCheckout } : {}),
+        }),
+      },
+    ),
   initFromGraph: (graphJson: JsonRecord, intentRunId?: string | null) =>
     fetchJson<{ run_id: string; task_id: string; next_work: NextWork }>('/api/factory/scheduler', '/init', {
       method: 'POST',

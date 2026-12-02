@@ -11,22 +11,16 @@ change:
     - ggml/src/ggml-cuda/mmvq.cu
     - ggml/src/ggml-cuda/mmvq.cuh
     - ggml/src/ggml-cuda/qmm-switch.cuh
-  kind: observability
-supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
-  models: Quantized MoE and dense checkpoints on an NVIDIA GPU, first IQ2_XXS on compute capability 12.1.
-  dtype: any
 configuration:
   env:
     LLAMA_QMM_SWITCH: '1'
-    LLAMA_QMM_SWITCH_TABLE: 'iq2_xxs:121:4'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Set LLAMA_QMM_SWITCH_TABLE to the override rows from a sweep, for example iq2_xxs:121:4. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Set LLAMA_QMM_SWITCH_TABLE to the override rows from a sweep, for example iq2_xxs:121:4. Target DGX Spark, Grace aarch64 and GB10 sm_121. Quantized MoE and dense checkpoints on an NVIDIA GPU, first IQ2_XXS on compute capability 12.1.
 engagement_checks:
   - 'INFO on first eligible use: quantized_matmul_kernel: active arch=<n> formats=<n>'
   - 'INFO on bypass or failure: quantized_matmul_kernel: inactive (<reason>)'
-  - 'INFO at CUDA backend teardown: quantized_matmul_kernel: stats calls=<n> vector_path=<n> tile_path=<n> fallback_path=<n> switch_changed=<n>'
+  - 'INFO at final retirement of the counter owner: quantized_matmul_kernel: stats calls=<n> vector_path=<n> tile_path=<n> fallback_path=<n> switch_changed=<n>'
 correctness_obligations:
   - >-
     With LLAMA_QMM_SWITCH unset, take the stock path and do no component work beyond one cached getenv check. Emit zero

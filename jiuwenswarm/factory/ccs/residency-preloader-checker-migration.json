@@ -1,0 +1,22 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7",
+      "from_commit": "9686fda41871d58152fe04c6132479eec5e36bfa",
+      "to_version": "1.0.1",
+      "to_release": "ed3f71376b357e71c7e4449b02efc55133606ac9ea9d2386ef4d8ccc8f1db3b4",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py",
+        "tests/test_residency_preloader.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Assign actor materials and verify ranking and activation through the capsule checker"
+    }
+  ]
+}

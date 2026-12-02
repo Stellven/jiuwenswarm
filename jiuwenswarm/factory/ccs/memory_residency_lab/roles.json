@@ -1,16 +1,51 @@
 {
   "capabilities": {
-    "native_experiment": "tool",
-    "plan": "tool",
-    "verify": "tool"
+    "native_experiment": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "plan": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "component": "component",
-    "examples": "reference",
-    "guide": "skill",
-    "method": "method",
-    "sources": "reference",
-    "verification": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "examples": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sources": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

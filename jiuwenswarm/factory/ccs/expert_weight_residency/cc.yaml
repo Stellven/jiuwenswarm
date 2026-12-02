@@ -1,8 +1,11 @@
 {
   "cc": "2",
   "id": "engine.expert_weight_residency_builder",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "materials": {
+    "checker": {
+      "path": "CHECKER.md"
+    },
     "method": {
       "path": "METHOD.md"
     },
@@ -29,6 +32,9 @@
     },
     "cpu_fixture": {
       "path": "native/test-residency.cpp"
+    },
+    "product_check": {
+      "path": "check.py"
     }
   },
   "bindings": {
@@ -37,6 +43,13 @@
       "command": [
         "{python}",
         "{bundle}/run.py"
+      ]
+    },
+    "check": {
+      "kind": "native",
+      "command": [
+        "{python}",
+        "{bundle}/check.py"
       ]
     }
   },
@@ -48,6 +61,38 @@
       },
       "gives": {
         "result": "json"
+      },
+      "needs": [
+        "python"
+      ],
+      "changes": [
+        "process.exec"
+      ]
+    },
+    "check": {
+      "does": "Reconstruct the capsule result from its original inputs and compare the complete product.",
+      "using": "check",
+      "takes": {
+        "operation": {
+          "kind": "text",
+          "schema": {
+            "enum": [
+              "plan"
+            ]
+          }
+        },
+        "source": {
+          "kind": "json",
+          "description": "Original actor input ports."
+        },
+        "product": {
+          "kind": "json",
+          "description": "Complete actor output ports for this operation."
+        }
+      },
+      "gives": {
+        "done": "json",
+        "checks": "json"
       },
       "needs": [
         "python"

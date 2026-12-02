@@ -135,10 +135,7 @@ def gate_silence(patch, read_postimage, gate, prefix):
     unknown = []
     found = False
     for path, lines in added_lines(patch).items():
-        try:
-            source = read_postimage(path)
-        except OSError:
-            source = None
+        source = read_postimage(path)
         if source is None:
             unknown.append(f"{path} (postimage unavailable)")
             continue

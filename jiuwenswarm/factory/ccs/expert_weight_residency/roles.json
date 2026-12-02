@@ -1,17 +1,59 @@
 {
-  "format": "factory-roles/1",
   "capabilities": {
-    "plan": "tool"
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "plan": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "integration": "skill",
-    "component": "component",
-    "sources": "reference",
-    "runtime": "reference",
-    "roles": "reference",
-    "fixture": "reference",
-    "residency_header": "reference",
-    "cpu_fixture": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "component": {
+      "for": "both",
+      "kind": "component"
+    },
+    "cpu_fixture": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "fixture": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "integration": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "residency_header": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "runtime": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sources": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

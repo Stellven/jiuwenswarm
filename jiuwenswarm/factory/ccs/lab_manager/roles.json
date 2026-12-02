@@ -1,18 +1,67 @@
 {
   "capabilities": {
-    "ask": "tool",
-    "cancel": "tool",
-    "compose": "tool",
-    "draft_task": "tool",
-    "reply": "tool",
-    "report": "tool",
-    "send": "tool",
-    "source_bundle": "tool",
-    "status": "tool"
+    "ask": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "cancel": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "compose": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "draft_task": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "release": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "reply": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "report": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "send": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "source_bundle": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "status": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "roles": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }

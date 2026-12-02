@@ -8,8 +8,11 @@ subscription, the same sign-in its chat uses; reads never call it.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
+import ipaddress
 import json
+import os
 import re
 import sys
 import time
@@ -47,21 +50,80 @@ def _sanitize_codex_payload(payload: dict) -> dict:
     return cleaned
 
 
+LOCAL_DEV_PROXY_PORTS = frozenset({5175, 5173})
+
+
+def _env_set(var_name: str) -> set[str]:
+    raw = os.environ.get(var_name) or ''
+    return {item.strip().lower().rstrip('/') for item in raw.split(',') if item.strip()}
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    cleaned = host.strip().strip('[]').lower()
+    if cleaned in {'localhost', 'testclient', 'testserver'}:
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def _extract_hostname(netloc: str) -> str:
+    if not netloc:
+        return ''
+    try:
+        return (urlsplit(f'http://{netloc}').hostname or '').lower()
+    except ValueError:
+        return ''
+
+
 def check_origin(request: Request):
+    """Shared cross-site guard for Stage 1 (Intent), Stage 2 (Planner), and Stage 3 (Scheduler)."""
     origin = request.headers.get('origin')
+    client_host = (request.client.host if request.client else '') or ''
+    trusted_proxies = _env_set('FACTORY_TRUSTED_PROXIES')
+    peer_is_trusted = (not client_host) or _is_loopback_host(client_host) or client_host.strip('[]').lower() in trusted_proxies
+
     if not origin:
+        if peer_is_trusted:
+            return
+        raise HTTPException(403, 'Requests without an Origin header are accepted only from loopback or FACTORY_TRUSTED_PROXIES')
+
+    try:
+        parsed = urlsplit(origin)
+        origin_host = (parsed.hostname or '').lower()
+        origin_port = parsed.port
+    except ValueError:
+        raise HTTPException(403, 'Factory action requires a valid same-origin request') from None
+
+    if parsed.scheme not in {'http', 'https'} or not parsed.netloc or not origin_host:
+        raise HTTPException(403, 'Factory action requires a valid same-origin request')
+
+    raw_host_header = request.headers.get('host') or ''
+    allowed_netlocs = {h.strip().lower() for h in raw_host_header.split(',') if h.strip()}
+    if peer_is_trusted:
+        raw_xfh = request.headers.get('x-forwarded-host') or ''
+        allowed_netlocs |= {h.strip().lower() for h in raw_xfh.split(',') if h.strip()}
+
+    trusted_origins = _env_set('FACTORY_TRUSTED_ORIGINS')
+    if parsed.netloc.lower() in allowed_netlocs or origin.strip().lower().rstrip('/') in trusted_origins:
         return
-    parsed = urlsplit(origin)
-    host = request.headers.get('x-forwarded-host') or request.headers.get('host') or ''
-    if parsed.netloc == host:
-        return
-    # Allow local Vite/browser dev-proxy loopback origins talking to a loopback backend
-    origin_host = (parsed.hostname or '').lower()
-    server_host = host.split(':', 1)[0].strip('[]').lower()
-    loopback = {'127.0.0.1', 'localhost', '::1'}
-    if origin_host in loopback and (server_host in loopback or not server_host):
-        return
-    raise HTTPException(403, 'Planning requires a same-origin request')
+
+    primary_host = next((h.strip() for h in (raw_host_header or '').split(',') if h.strip()), '')
+    server_host = _extract_hostname(primary_host)
+    configured_dev_port = os.environ.get('FRONTEND_PORT', '').strip()
+    allowed_ports = set(LOCAL_DEV_PROXY_PORTS)
+    if configured_dev_port.isdigit():
+        allowed_ports.add(int(configured_dev_port))
+    if _is_loopback_host(origin_host) and (not primary_host or _is_loopback_host(server_host)):
+        if origin_port is None or origin_port in allowed_ports:
+            return
+    raise HTTPException(403, 'Factory action requires a same-origin request')
 
 
 async def read_json_body(request: Request, max_bytes: int = MAX_BODY):
@@ -150,9 +212,30 @@ class FactoryPlannerService:
         except tla_check.TlaUnavailable as exc:
             return dict(tlc=False, reason=str(exc), capsules_count=caps_count)
 
+    def _available_requirements(self) -> dict[str, tuple[dict, str, str]]:
+        """All shipped ``intent.contract/2`` contracts plus verified Intent Compiler example contracts."""
+        from jiuwenswarm.factory import intent_compiler
+        import yaml
+        entries = dict(req.shipped_with_raw())
+        examples_root = intent_compiler.ontology_root() / 'compiler' / 'examples'
+        if examples_root.is_dir():
+            for folder in sorted(p for p in examples_root.iterdir() if p.is_dir()):
+                con_p = folder / 'contract.yaml'
+                if not con_p.is_file():
+                    continue
+                try:
+                    raw_yaml = con_p.read_text(encoding='utf-8')
+                    doc = yaml.safe_load(raw_yaml)
+                except (OSError, yaml.YAMLError):
+                    continue
+                cid = req.input_id(doc)
+                if isinstance(doc, dict) and cid and cid not in entries:
+                    entries[cid] = (doc, raw_yaml, f'{folder.name}/contract.yaml')
+        return entries
+
     def requirements(self):
         result = []
-        for rid, (document, raw_yaml, filename) in req.shipped_with_raw().items():
+        for rid, (document, raw_yaml, filename) in sorted(self._available_requirements().items()):
             found = req.problems(document)
             meta = req.summary_metadata(document)
             result.append(dict(
@@ -179,14 +262,21 @@ class FactoryPlannerService:
         return status
 
     def listing(self):
-        return dict(runs=[self._status(r['id'], r) | {'id': r['id']} for r in ai_planner.runs(self.root)],
-                    busy=sorted(self.active))
+        active_ids = sorted(list(self.active))
+        return sanitize(dict(
+            runs=[self._status(r['id'], r) | {'id': r['id']} for r in ai_planner.runs(self.root)],
+            busy=active_ids,
+        ))
 
     def detail(self, plan_id):
         directory = self._directory(plan_id)
         status = self._status(plan_id, _read_json(directory / 'status.json') or {})
         rounds = []
-        for folder in sorted((directory / 'rounds').glob('*'), key=lambda p: int(p.name) if p.name.isdigit() else 0):
+        round_dirs = sorted(
+            (p for p in (directory / 'rounds').glob('*') if p.is_dir() and p.name.isdigit()),
+            key=lambda p: int(p.name),
+        )
+        for folder in round_dirs:
             result = _read_json(folder / 'result.json')
             reply = folder / 'reply.txt'
             round_tla = folder / 'tla' / 'Graph.tla'
@@ -201,8 +291,11 @@ class FactoryPlannerService:
         graph_tla_info = None
         parsed_tla = None
         if tla_path.is_file():
-            tla_text = tla_path.read_text(encoding='utf-8')
-            graph_tla_info, parsed_tla = _inspect_graph_tla(tla_path, tla_text)
+            try:
+                tla_text = tla_path.read_text(encoding='utf-8')
+                graph_tla_info, parsed_tla = _inspect_graph_tla(tla_path, tla_text)
+            except (OSError, ValueError):
+                graph_tla_info, parsed_tla = None, None
         contract = _read_json(directory / 'contract.json')
         verification = _read_json(directory / 'verification.json')
         graph = _read_json(directory / 'graph.json')
@@ -211,7 +304,7 @@ class FactoryPlannerService:
             ((contract or {}).get('extensions') or {}).get('factory.node-contracts')
             or (parsed_tla['node_contracts'] if parsed_tla else None)
         )
-        json_outputs = {
+        outputs = {
             name: str(directory / name)
             for name in (
                 'contract.json', 'plan.json', 'graph.json', 'verification.json',
@@ -219,7 +312,8 @@ class FactoryPlannerService:
             )
             if (directory / name).is_file()
         }
-        outputs = json_outputs or ({'graph.tla': str(tla_path)} if tla_path.is_file() else {})
+        if tla_path.is_file():
+            outputs['graph.tla'] = str(tla_path)
         task_input_yaml_path = directory / 'task_input.yaml'
         task_input_raw = task_input_yaml_path.read_text(encoding='utf-8') if task_input_yaml_path.is_file() else None
         task_input_doc = None
@@ -240,7 +334,7 @@ class FactoryPlannerService:
             cc_request=_read_json(directory / 'cc_request.json'),
             cc_resolution=_read_json(directory / 'cc_resolution.json'),
             ir=_read_json(directory / 'ir.json') or next(
-                (_read_json(f / 'ir.json') for f in sorted((directory / 'rounds').glob('*'), reverse=True)
+                (_read_json(f / 'ir.json') for f in reversed(round_dirs)
                  if (f / 'ir.json').is_file()), None),
             derivation=_read_json(directory / 'derivation.json'),
             graph_tla_info=graph_tla_info,
@@ -266,8 +360,20 @@ class FactoryPlannerService:
             raise HTTPException(404, 'Verified graph.json not available')
         return graph_path.read_text(encoding='utf-8')
 
+    def bundle_json(self, plan_id):
+        directory = self._directory(plan_id)
+        status = _read_json(directory / 'status.json') or {}
+        verification = _read_json(directory / 'verification.json') or {}
+        if status.get('state') != 'succeeded' or not verification.get('passed'):
+            raise HTTPException(404, 'Verified 4-file deliverable bundle not available')
+        try:
+            bundle = ai_planner.deliverable_bundle(directory)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return json.dumps(sanitize(bundle), indent=2, ensure_ascii=False) + '\n'
+
     def round_file(self, plan_id, number, name):
-        if name not in ROUND_FILES:
+        if number < 1 or name not in ROUND_FILES:
             raise HTTPException(404, 'Unknown round file')
         path = self._directory(plan_id) / 'rounds' / str(number) / ROUND_FILES[name]
         if not path.is_file():
@@ -299,7 +405,10 @@ class FactoryPlannerService:
                 repo_root = str(Path(__file__).resolve().parents[4])
                 if repo_root not in sys.path:
                     sys.path.insert(0, repo_root)
-                from benchmarks.planner_tlc_ablation.report_gen import render_html
+                try:
+                    from benchmarks.planner_tlc_ablation.report_gen import render_html
+                except ImportError:
+                    raise HTTPException(404, 'Ablation report renderer is not available in this installation') from None
                 return render_html(results)
         raise HTTPException(404, 'Ablation HTML report not generated yet')
 
@@ -354,28 +463,49 @@ class FactoryPlannerService:
 
     def start(self, payload):
         from jiuwenswarm.factory import intent_compiler
-        allowed_keys = {'requirements_id', 'contract_yaml', 'yaml_text', 'requirements', 'intent_run_id'}
+        content_keys = {'requirements_id', 'contract_yaml', 'yaml_text', 'requirements'}
+        allowed_keys = content_keys | {'intent_run_id'}
         if not isinstance(payload, dict) or not payload or not (allowed_keys & set(payload)) or (set(payload) - allowed_keys - {'cc_root'}):
             raise HTTPException(400, 'Expected intent_run_id, requirements_id, contract_yaml, yaml_text, or requirements')
-        source_keys = allowed_keys & set(payload)
-        if len(source_keys) != 1:
+        explicit_content_keys = content_keys & set(payload)
+        if len(explicit_content_keys) > 1:
             raise HTTPException(400, 'Provide exactly one TaskInput source')
         intent_run_id = None
-        cc_root = payload.get('cc_root')
-        if 'intent_run_id' in payload:
-            intent_run_id = str(payload['intent_run_id'] or '').strip()
+        if 'intent_run_id' in payload and payload['intent_run_id'] is not None:
+            intent_run_id = str(payload['intent_run_id']).strip()
             if not intent_compiler.INTENT_ID.fullmatch(intent_run_id):
                 raise HTTPException(404, 'Unknown intent compilation run')
+        cc_root = payload.get('cc_root')
+        if cc_root is not None:
+            if not isinstance(cc_root, str) or not cc_root.strip():
+                raise HTTPException(400, 'cc_root must be a non-empty directory path string')
+            cc_root_path = Path(cc_root).expanduser().resolve()
+            if not cc_root_path.is_dir():
+                raise HTTPException(422, f'cc_root directory not found: {cc_root}')
+            cc_root = str(cc_root_path)
+        if not explicit_content_keys:
+            if not intent_run_id:
+                raise HTTPException(400, 'Expected intent_run_id, requirements_id, contract_yaml, yaml_text, or requirements')
             intent_dir = (self.intent_root / intent_run_id).resolve()
             con_path = intent_dir / 'contract.yaml'
+            intent_status = _read_json(intent_dir / 'status.json') or {}
             if intent_dir.parent != self.intent_root or not con_path.is_file():
                 raise HTTPException(404, f'Verified contract.yaml not found for intent run {intent_run_id}')
+            if intent_status.get('state') and intent_status.get('state') != 'succeeded':
+                raise HTTPException(
+                    409,
+                    f"Intent run {intent_run_id} is in state {intent_status.get('state')!r}, not 'succeeded'",
+                )
             try:
                 document = req.load(con_path)
             except ValueError as exc:
                 raise HTTPException(422, dict(message='Invalid intent.contract/2 YAML', problems=[str(exc)])) from None
         elif 'requirements_id' in payload:
-            document = req.shipped().get(payload['requirements_id'])
+            req_id = payload['requirements_id']
+            if not isinstance(req_id, str) or not req_id.strip():
+                raise HTTPException(400, 'requirements_id must be a non-empty string')
+            entry = self._available_requirements().get(req_id)
+            document = copy.deepcopy(entry[0]) if entry is not None else None
             if document is None:
                 raise HTTPException(404, 'Unknown requirements')
         elif 'contract_yaml' in payload or 'yaml_text' in payload:
@@ -405,15 +535,18 @@ class FactoryPlannerService:
 
         async def go():
             try:
+                chosen_invoke = self.invoke or intent_compiler.default_model_invoke()
                 await ai_planner.synthesize(
                     document,
                     directory,
-                    invoke=self.invoke,
+                    invoke=chosen_invoke,
                     cc_root=cc_root,
                     intent_run_id=intent_run_id,
                 )
             except Exception as exc:  # never leave a run that claims to be running
-                ai_planner.PlanningRun(directory).update(state='failed', error=sanitize(str(exc))[:400])
+                ai_planner.PlanningRun.load(directory).update(
+                    state='failed', phase=None, error=sanitize(str(exc))[:400], finished=time.time(),
+                )
             finally:
                 self.active.pop(plan_id, None)
         self.active[plan_id] = asyncio.get_running_loop().create_task(go())
@@ -423,17 +556,33 @@ class FactoryPlannerService:
         directory = self._directory(plan_id)
         if plan_id in self.active or self.active:
             raise HTTPException(409, 'A planning run is already in progress')
+        current_status = self._status(plan_id, _read_json(directory / 'status.json') or {})
+        if current_status.get('state') not in {'awaiting_cc', 'interrupted'}:
+            raise HTTPException(
+                409,
+                f"Cannot resume planning run in state {current_status.get('state')!r}; expected 'awaiting_cc' or 'interrupted'",
+            )
         environment = self.environment()
         if not environment['tlc']:
             raise HTTPException(503, 'TLC is unavailable, so no graph can be proven: ' + environment['reason'])
         cc_root = payload.get('cc_root') if isinstance(payload, dict) else None
-        ai_planner.PlanningRun(directory).update(state='pending')
+        if cc_root is not None:
+            if not isinstance(cc_root, str) or not cc_root.strip():
+                raise HTTPException(400, 'cc_root must be a non-empty directory path string')
+            cc_root_path = Path(cc_root).expanduser().resolve()
+            if not cc_root_path.is_dir():
+                raise HTTPException(422, f'cc_root directory not found: {cc_root}')
+            cc_root = str(cc_root_path)
+        ai_planner.PlanningRun.load(directory).update(state='pending', error=None)
 
         async def go():
             try:
-                await ai_planner.resume(directory, invoke=self.invoke, cc_root=cc_root)
+                chosen_invoke = self.invoke or intent_compiler.default_model_invoke()
+                await ai_planner.resume(directory, invoke=chosen_invoke, cc_root=cc_root)
             except Exception as exc:
-                ai_planner.PlanningRun(directory).update(state='failed', error=sanitize(str(exc))[:400])
+                ai_planner.PlanningRun.load(directory).update(
+                    state='failed', phase=None, error=sanitize(str(exc))[:400], finished=time.time(),
+                )
             finally:
                 self.active.pop(plan_id, None)
 
@@ -466,11 +615,15 @@ def attach_planner_routes(app: FastAPI, *, service=None):
         payload = {}
         try:
             raw = await request.body()
+            if len(raw) > MAX_BODY:
+                raise HTTPException(413, 'Login request exceeds limit')
             if raw and raw.strip():
                 payload = json.loads(raw)
         except ValueError:
             raise HTTPException(400, 'Expected a JSON login payload') from None
-        raw_device = payload.get('device_code') if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, 'Expected a JSON login object')
+        raw_device = payload.get('device_code')
         if raw_device is not None and not isinstance(raw_device, bool):
             raise HTTPException(400, 'device_code must be a boolean')
         device_arg = raw_device
@@ -482,15 +635,22 @@ def attach_planner_routes(app: FastAPI, *, service=None):
         except CodexError as exc:
             code = str(exc)
             if code == 'LOGIN_PENDING':
-                pending = await svc.status()
-                if (
-                    device_arg is not None
-                    and pending.get('login_attempt_id')
-                    and bool(pending.get('user_code')) != device_arg
-                ):
-                    await svc.cancel_login(pending['login_attempt_id'])
-                    return _sanitize_codex_payload(await svc.login(device_code=device_arg))
-                return _sanitize_codex_payload(pending)
+                try:
+                    pending = await svc.status()
+                    if (
+                        device_arg is not None
+                        and pending.get('login_attempt_id')
+                        and bool(pending.get('user_code')) != device_arg
+                    ):
+                        await svc.cancel_login(pending['login_attempt_id'])
+                        return _sanitize_codex_payload(await svc.login(device_code=device_arg))
+                    return _sanitize_codex_payload(pending)
+                except CodexError as retry_exc:
+                    retry_code = str(retry_exc)
+                    retry_status = 409 if retry_code in {'BUSY', 'PROFILE_IN_USE', 'STALE_OPERATION'} else 503 if 'CLI' in retry_code or 'START' in retry_code else 422
+                    raise HTTPException(retry_status, sanitize(retry_code)[:300]) from None
+                except OSError as retry_exc:
+                    raise HTTPException(503, sanitize(str(retry_exc))[:300]) from None
             status_code = 409 if code in {'BUSY', 'PROFILE_IN_USE'} else 503 if 'CLI' in code or 'START' in code else 422
             raise HTTPException(status_code, sanitize(code)[:300]) from None
         except OSError as exc:
@@ -500,12 +660,16 @@ def attach_planner_routes(app: FastAPI, *, service=None):
     async def codex_cancel(request: Request):
         check_origin(request)
         payload = await read_json_body(request)
+        if not isinstance(payload, dict):
+            raise HTTPException(400, 'Expected a JSON object')
         from jiuwenswarm.server.runtime.codex_subscription.service import get_service
         from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
         try:
             return _sanitize_codex_payload(await get_service().cancel_login(payload.get('login_attempt_id')))
         except CodexError as exc:
             raise HTTPException(409, sanitize(str(exc))[:300]) from None
+        except OSError as exc:
+            raise HTTPException(503, sanitize(str(exc))[:300]) from None
 
     @app.post(PREFIX + '/codex/logout')
     async def codex_logout(request: Request):
@@ -516,6 +680,8 @@ def attach_planner_routes(app: FastAPI, *, service=None):
             return _sanitize_codex_payload(await get_service().logout())
         except CodexError as exc:
             raise HTTPException(409, sanitize(str(exc))[:300]) from None
+        except OSError as exc:
+            raise HTTPException(503, sanitize(str(exc))[:300]) from None
 
     @app.get(PREFIX + '/requirements')
     async def requirements():
@@ -561,6 +727,15 @@ def attach_planner_routes(app: FastAPI, *, service=None):
             headers={'Content-Disposition': 'attachment; filename="graph.json"'},
         )
 
+    @app.get(PREFIX + '/runs/{plan_id}/bundle.json')
+    async def bundle_json(plan_id: str):
+        text = await call(service.bundle_json, plan_id)
+        return Response(
+            content=text,
+            media_type='application/json; charset=utf-8',
+            headers={'Content-Disposition': f'attachment; filename="{plan_id}-bundle.json"'},
+        )
+
     @app.get(PREFIX + '/runs/{plan_id}/rounds/{number}/{name}')
     async def round_file(plan_id: str, number: int, name: str):
         return await call(service.round_file, plan_id, number, name)
@@ -589,10 +764,18 @@ def attach_planner_routes(app: FastAPI, *, service=None):
     @app.post(PREFIX + '/runs/{plan_id}/resume', status_code=202)
     async def resume(plan_id: str, request: Request):
         check_origin(request)
-        try:
-            payload = await read_json_body(request)
-        except HTTPException:
+        raw = await request.body()
+        if len(raw) > MAX_BODY:
+            raise HTTPException(413, 'Request body is too large')
+        if not raw.strip():
             payload = {}
+        else:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                raise HTTPException(400, 'Expected a JSON object') from None
+            if not isinstance(payload, dict):
+                raise HTTPException(400, 'Expected a JSON object')
         return service.resume(plan_id, payload)
 
     return service

@@ -29,14 +29,14 @@ FAULTS = {"gate-default-on.diff": {"gate_default_off"}, "fill-after-matmul.diff"
 STATIC = "native CC execution"
 
 
-def call(**inputs):
-    proc = subprocess.run([sys.executable, str(CAPSULE / "run.py")], capture_output=True, text=True,
+def call(env=None, **inputs):
+    proc = subprocess.run([sys.executable, str(CAPSULE / "run.py")], capture_output=True, text=True, env=env,
                           input=json.dumps({"capability": "verify", "inputs": inputs}))
     assert proc.returncode == 0, proc.stderr
     response = json.loads(proc.stdout)
     assert response["outcome"] == "ok", response
     for c in response["outputs"]["checks"]:
-        assert set(c) == {"name", "status", "stage", "detail"}
+        assert set(c) - {"missing_tool"} == {"name", "status", "stage", "detail"}
         assert c["stage"] in {"fixture", "native CC execution", "compile", "runtime acceptance"}
     return response["outputs"]
 
@@ -266,3 +266,65 @@ def test_runtime_acceptance_on_tiny_pack(tmp_path, diff, bad):
         assert out["done"] and out["stage_reached"] == "runtime acceptance", out
     else:
         assert not out["done"] and bad <= failed(out), out
+
+
+def test_absent_cmake_is_a_missing_tool_not_a_skip(checkout, tmp_path):
+    """Without cmake the candidate cannot be built: the row names the tool, so node checks retry it as an error."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    env = {**os.environ, "PATH": str(bin_dir)}
+    out = call(env=env, checkout=str(checkout), diff_path=str(FIXTURES / "good.diff"))
+    compile_row = next(c for c in out["checks"] if c["name"] == "compile")
+    assert compile_row["status"] == "skipped" and compile_row["missing_tool"] == "cmake", compile_row
+    assert not out["done"]
+
+
+def test_absent_git_is_a_missing_tool(checkout, tmp_path):
+    out = call(env={**os.environ, "PATH": str(tmp_path)}, checkout=str(checkout))
+    assert not out["done"]
+    assert [(row["status"], row.get("missing_tool")) for row in out["checks"]] == [("skipped", "git")]
+
+
+@pytest.mark.parametrize("scope_installed", [False, True])
+def test_memory_cap_failure_stops_before_running_stock(checkout, tmp_path, monkeypatch, scope_installed):
+    run = run_module()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "git").symlink_to(shutil.which("git"))
+    marker = tmp_path / "child-ran"
+    for name in run.TARGETS:
+        executable = tools / name
+        executable.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+        executable.chmod(0o755)
+    if scope_installed:
+        scope = tools / "systemd-run"
+        scope.write_text("#!/bin/sh\necho 'scope creation refused' >&2\nexit 1\n")
+        scope.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setattr(run, "build", lambda *args: run.check("compile", "pass", "fixture build", run.COMPILE))
+    (tmp_path / run.DEFAULT_PACK).touch()
+    out = run.do_verify(dict(checkout=str(checkout), diff_path=str(FIXTURES / "good.diff"),
+                             tiny_dir=str(tmp_path), stock_bin=str(tools), mem_cap="16G"))
+    assert not marker.exists(), "stock executable ran outside the requested memory cap"
+    assert not out["done"]
+    runtime = [row for row in out["checks"] if row["stage"] == run.RUNTIME]
+    if scope_installed:
+        assert any(row["status"] == "fail" and "scope creation refused" in row["detail"] for row in runtime)
+    else:
+        assert any(row["status"] == "skipped" and row.get("missing_tool") == "systemd-run" for row in runtime)
+
+
+def test_requested_cap_applies_to_build(checkout, tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "git").symlink_to(shutil.which("git"))
+    marker = tmp_path / "cmake-ran"
+    cmake = tools / "cmake"
+    cmake.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    cmake.chmod(0o755)
+    out = call(env={**os.environ, "PATH": str(tools)}, checkout=str(checkout),
+               diff_path=str(FIXTURES / "good.diff"), mem_cap="256M")
+    assert not marker.exists() and not out["done"]
+    compile_row = next(row for row in out["checks"] if row["name"] == "compile")
+    assert compile_row["status"] == "skipped" and compile_row["missing_tool"] == "systemd-run"

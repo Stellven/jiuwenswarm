@@ -21,7 +21,7 @@ configuration:
     LLAMA_WORKSPACE_BUDGET_MIB: '2048'
   source: >-
     Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
-    Set LLAMA_WORKSPACE_BUDGET_MIB to request a budget when no ledger grant is supplied; the effective budget is clamped to admission. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
+    Set LLAMA_WORKSPACE_BUDGET_MIB to cap a net grant from the capacity owner. Without a grant, report inactive and use stock. The component schema fixes the supported host field; the DGX Spark target comes from the task contract.
 engagement_checks:
   - 'INFO on first eligible use: workspace_allocator: active budget_mib=<n> n_ubatch=<n>'
   - 'INFO on bypass or failure: workspace_allocator: inactive (<reason>)'

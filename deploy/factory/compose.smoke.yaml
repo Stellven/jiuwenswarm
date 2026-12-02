@@ -1,0 +1,80 @@
+# Single-machine loopback delivery smoke, run by deploy/factory/smoke.sh (not by hand).
+#
+# A lab manager and the factory on one host, each with its own volume: they share no filesystem,
+# only the HTTP endpoint on a private network, exactly as on two machines.
+#   FACTORY_IMAGE   the image under test
+#   SMOKE_SECRETS   a directory holding factory_lab_token and lab_token (smoke.sh makes a fresh one)
+#   SMOKE_CPUS, SMOKE_MEMORY   caps per container (default 2 CPUs, 1g)
+# Every object carries org.jiuwenswarm.factory=1 and org.jiuwenswarm.factory.smoke=1;
+# "docker compose -p <project> -f compose.smoke.yaml down -v" removes all of them.
+
+x-smoke: &smoke
+  image: ${FACTORY_IMAGE:?set FACTORY_IMAGE}
+  init: false            # tini is the entrypoint already
+  cpus: ${SMOKE_CPUS:-2}
+  mem_limit: ${SMOKE_MEMORY:-1g}
+  labels:
+    org.jiuwenswarm.factory: "1"
+    org.jiuwenswarm.factory.smoke: "1"
+    org.jiuwenswarm.factory.task: container-smoke
+
+services:
+  lab-manager:
+    <<: *smoke
+    command: ["python", "-m", "jiuwenswarm.factory.lab_http", "--mailbox", "/var/lib/lab/mailbox",
+              "--host", "0.0.0.0", "--port", "8790",
+              "--factory-token-file", "/run/secrets/factory_lab_token", "--lab-token-file", "/run/secrets/lab_token"]
+    volumes:
+      - lab-state:/var/lib/lab
+    secrets: [factory_lab_token, lab_token]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u;t=open('/run/secrets/lab_token').read().strip();u.urlopen(u.Request('http://127.0.0.1:8790/v1/health',headers={'Authorization':'Bearer '+t}),timeout=3)"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+
+  factory:
+    <<: *smoke
+    command: ["python", "deploy/factory/smoke_delivery.py", "loopback"]
+    environment:
+      FACTORY_HOME: /var/lib/factory/smoke
+      FACTORY_LAB_MANAGER_URL: http://lab-manager:8790
+      FACTORY_LAB_TOKEN_FILE: /run/secrets/factory_lab_token
+      SMOKE_SHARD_MIB: ${SMOKE_SHARD_MIB:-2}
+    volumes:
+      - factory-home:/var/lib/factory
+    secrets: [factory_lab_token]
+    depends_on:
+      lab-manager:
+        condition: service_healthy
+
+  # In-image checks without the loopback (smoke.sh runs the same commands as its toolchain and scheduler steps):
+  #   docker compose -p <project> -f compose.smoke.yaml run --rm checks     (FACTORY_IMAGE and SMOKE_SECRETS set as above)
+  checks:
+    <<: *smoke
+    profiles: ["checks"]
+    read_only: true
+    tmpfs: ["/tmp:rw,exec,size=512m", "/home/factory:rw,size=16m"]
+    command: ["sh", "-c", "sh deploy/factory/smoke_toolchain.sh && python scripts/factory/smoke_scheduler.py"]
+
+networks:
+  default:
+    labels:
+      org.jiuwenswarm.factory: "1"
+      org.jiuwenswarm.factory.smoke: "1"
+
+volumes:
+  lab-state:
+    labels:
+      org.jiuwenswarm.factory: "1"
+      org.jiuwenswarm.factory.smoke: "1"
+  factory-home:
+    labels:
+      org.jiuwenswarm.factory: "1"
+      org.jiuwenswarm.factory.smoke: "1"
+
+secrets:
+  factory_lab_token:
+    file: ${SMOKE_SECRETS:?set SMOKE_SECRETS}/factory_lab_token
+  lab_token:
+    file: ${SMOKE_SECRETS:?set SMOKE_SECRETS}/lab_token

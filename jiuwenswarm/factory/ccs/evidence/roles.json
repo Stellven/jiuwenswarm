@@ -1,15 +1,55 @@
 {
   "capabilities": {
-    "plan_get": "tool",
-    "plan_next": "tool",
-    "plan_patch": "tool",
-    "publish": "tool",
-    "query": "tool",
-    "read": "tool"
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "plan_get": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "plan_next": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "plan_patch": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "publish": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "query": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "read": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "skill": "skill",
-    "verification": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "skill": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "verification": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

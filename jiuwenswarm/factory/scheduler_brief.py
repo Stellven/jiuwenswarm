@@ -7,10 +7,12 @@
 * ``plan``: every node of the task graph, with this node marked, and this node's direct neighbours;
 * ``briefing``: the planner's notes for this node (node contract field ``briefing``);
 * ``preliminary``, ``draft_final`` and ``inputs`` (as before);
+* ``limits_left`` for this node and ``budget_left`` for the run;
 * ``upstream``: for each done node, its admitted final contract with rationale and diff, its accepted node checks
   in full, the evidence records it cites and its capped runs;
-* ``history``: operator records (graph changes, notes, excuses, halts, inputs, host readings), every refused
-  proposal of the task, and for this node contract earlier finals, failures with their checks and capped runs;
+* ``history``: operator records, refused proposals, earlier finals and failures, and this node's scheduler
+  turns, outcomes, capsule requests and replans;
+* Capsule sign-off and node verdict histories by node, including pinned release identities;
 * ``machine``: the machine state file and the job queue (this task's attempts and the shared jobq);
 * ``capsules``: for each capsule the scheduler may bind, its cc.yaml, docs (SKILL.md and its skill and method
   materials), verification units, file list and where this run bound it before.
@@ -19,7 +21,8 @@ Every file and record is bounded (``FILE_CHARS``, ``RECORD_CHARS``); a cut one s
 reads it whole: ``factory.scheduler.capsule`` for capsule files, ``factory.scheduler.evidence`` for records. The
 whole brief, serialized as UTF-8 JSON, is kept under ``BRIEF_CHARS`` bytes: first by tightening those bounds step by
 step (``trimmed`` says how far), then by paging history and upstream detail, oldest first (``paged`` lists what
-was left out and how to read it). The preliminary contract and the identities of the node's inputs are never dropped.
+was left out and how to read it). Required context includes the preliminary contract, input identities and, on
+a revise turn, the failure and the contracts being revised. ``bounds.over_budget`` reports when it cannot fit.
 
 ``inputs`` resolve against this node's own graph dependencies and the accepted output each done dependency cites
 (``node_check.accepted_output``); a sibling implementing the same contract does not count.
@@ -29,6 +32,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import time
 
 FILE_CHARS = 60000           # one capsule file in the brief, and one read of factory.scheduler.capsule
 RECORD_CHARS = 8000          # one evidence record or check detail in the brief
@@ -93,7 +98,7 @@ def doc_paths(folder, declaration):
     materials, roles = declaration.get('materials') or {}, _roles(folder)
     for role in ('skill', 'method'):
         paths += [str(m['path']) for name, m in materials.items()
-                  if roles.get(name) == role and isinstance(m, dict) and m.get('path')]
+                  if (roles.get(name) or {}).get('kind') == role and isinstance(m, dict) and m.get('path')]
     if not paths:
         paths = [name for name in ('METHOD.md', 'README.md') if (folder / name).is_file()]
     return list(dict.fromkeys(p for p in paths if (folder / p).is_file()))
@@ -185,8 +190,14 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
 def capsule_read(cc_id, path=None, offset=0):
     """factory.scheduler.capsule: the files of one catalog capsule, or one text file from it (FILE_CHARS from
     ``offset``). Read-only; the path stays inside the capsule folder."""
-    from .scheduler import catalog
+    from .scheduler import catalog, selected_catalog
     known = catalog()
+    keys = ('FACTORY_HOME', 'FACTORY_TASK_ID', 'FACTORY_SCHEDULER_NODE_ID')
+    if os.environ.get('FACTORY_AGENT_ROLE') == 'scheduler' and all(os.environ.get(k) for k in keys):
+        from .store import Store
+        home, task_id, node_id = (os.environ[k] for k in keys)
+        with Store(home) as host:
+            known.update(selected_catalog(host, task_id, node_id))
     if not isinstance(cc_id, str) or cc_id not in known:
         raise ValueError(f'Unknown capsule: {cc_id}')
     root = (ccs_root() / known[cc_id]['folder']).resolve()
@@ -293,19 +304,20 @@ def capped_runs(host, task_id, node_id, limit):
 
 
 def _checks(host, task_id, node_id, limit):
-    """Every node check of a graph node (passed or not), with its verifier checks."""
+    """Capsule sign-offs, the node verdict, and host measurements with readable evidence links."""
     from .node_check import checks_for
+
     out = []
-    for c in checks_for(host, task_id, node_id):
-        verifier = c.get('verifier') or {}
-        out.append(dict(id=c['obs_id'], output=c.get('output', 'change'), state=c.get('state'), passed=c.get('passed'),
-                        verifier=f"{verifier.get('cc')}.{verifier.get('capability')}" if verifier.get('cc') else None,
-                        stage_reached=verifier.get('stage_reached'),
-                        not_done_because=verifier.get('not_done_because'),
-                        review=_bounded(c.get('review'), limit, _evidence_how(c['obs_id'])) if c.get('review') else None,
-                        checks=[dict(name=k.get('name'), status=k.get('status'), detail=_cut_text(k.get('detail'), limit,
-                                     _evidence_how(c['obs_id']))['text'])
-                                for k in (verifier.get('checks') or [])]))
+    for row in checks_for(host, task_id, node_id):
+        record_id = row['obs_id']
+        verdict = row.get('output') == 'node'
+        role = 'node_verdict' if verdict else 'capsule_check' if 'subjects' in row else 'host_measurement'
+        details = {k: row[k] for k in ('findings', 'issues', 'agent_reply', 'measurements', 'tool_rows',
+                   'subjects', 'candidates', 'signoffs', 'source_artifacts', 'found', 'entry') if k in row}
+        out.append(dict(id=record_id, role=role, output=row.get('output'), cc=row.get('cc'),
+                        release=row.get('release'), state=row['state'], passed=row['passed'],
+                        outcome=row.get('outcome'), reason=row.get('reason'),
+                        details=_bounded(details, limit, _evidence_how(record_id))))
     return out
 
 
@@ -315,8 +327,8 @@ def _task_view(task, contract, contracts):
     record = {k: task[k] for k in ('task_id', 'objective', 'constraints', 'allowed_effects', 'target', 'budget',
                                    'contract_id', 'source', 'resources', 'operator_labels', 'initial_run_config')
               if task.get(k) not in (None, '', {}, [])}
-    body = {k: v for k, v in dict(contract or {}).items() if k != 'extensions'}
-    extensions = {k: v for k, v in ((contract or {}).get('extensions') or {}).items() if k != 'factory.node-contracts'}
+    body = {k: v for k, v in contract.items() if k != 'extensions'}
+    extensions = {k: v for k, v in (contract.get('extensions') or {}).items() if k != 'factory.node-contracts'}
     if extensions:
         body['extensions'] = extensions
     return dict(record=record, contract=body, node_contracts=(contracts or {}).get('nodes', []))
@@ -327,7 +339,7 @@ def _plan_view(host, task_id, graph, contracts, node_id, prelim):
     from .scheduler import effective_contract
     plan = []
     for item in graph['nodes']:
-        contract = effective_contract(host, task_id, item, contracts)[0] if item.get('node_contract') else None
+        contract = effective_contract(host, task_id, item, contracts)[0] if item['state'] not in {'cancelled', 'superseded'} else None
         view = {k: item[k] for k in ('node_id', 'kind', 'state', 'depends_on', 'node_contract', 'final_contract', 'hold',
                                      'reason', 'outcome', 'retry_from', 'evidence_ids', 'attempt_ids') if item.get(k)}
         view['objective'] = (contract or {}).get('objective') or item.get('title')
@@ -360,18 +372,18 @@ def _upstream(host, task_id, graph, contracts, direct, limits):
     finals = {(r['node_id'], r['digest']): r for r in recorded_finals(host, task_id)}
     out = {}
     for item in graph['nodes']:
-        if item['state'] != 'done' or not item.get('node_contract'):
+        if item['state'] != 'done' or not item.get('final_contract'):
             continue
         final, _ = effective_contract(host, task_id, item, contracts)
         record = finals.get((item['node_id'], item.get('final_contract')))
         limit = limits[0] if item['node_id'] in direct else limits[1]
         out[item['node_id']] = dict(
-            node_contract=item['node_contract'], outcome=item.get('outcome'),
+            node_contract=item.get('node_contract') or item['node_id'], outcome=item.get('outcome'),
             **({'direct_predecessor': True} if item['node_id'] in direct else {}),
             final_contract=item.get('final_contract'), contract=final,
             **({'finalized': dict(rationale=record['rationale'], diff=record['diff'], by=record.get('by'),
                                   cc_versions=record.get('cc_versions'))} if record else {}),
-            bound_ccs=((final or {}).get('work') or {}).get('bound_ccs'),
+            bound_ccs=[c['cc'] for c in final['ccs']],
             accepted_checks=accepted_checks(host, task_id, item['node_id'], limit=500, detail_chars=limit),
             evidence=[_record(host, task_id, rid, limit) for rid in item.get('evidence_ids', [])],
             capped_runs=capped_runs(host, task_id, item['node_id'], limit))
@@ -382,16 +394,56 @@ def _operator_notes(host, task_id, limit):
     from .operator_notes import directory
     notes = []
     try:
-        for path in directory(host.home, task_id).glob('*.json'):
+        paths = sorted(directory(host.home, task_id).iterdir())
+    except FileNotFoundError:  # no inbox has been created
+        return notes
+    for path in paths:
+        if path.suffix != '.json':
+            continue
+        try:
             value = json.loads(path.read_text(encoding='utf-8'))
-            notes.append(dict(note_id=value.get('note_id'), created=value.get('created'),
-                              **_cut_text(value.get('text'), limit, 'The operator inbox holds the whole note.')))
-    except (OSError, ValueError):
-        pass
+            if not isinstance(value, dict) or value.get('task_id') != task_id:
+                raise ValueError('Expected an operator note for this task')
+            if not isinstance(value.get('note_id'), str) or not value['note_id'] or not isinstance(value.get('text'), str) \
+                    or not value['text'].strip() or type(value.get('created')) not in (int, float):
+                raise ValueError('Expected a note ID, creation time and nonempty text')
+            notes.append(dict(note_id=value['note_id'], created=value['created'],
+                              **_cut_text(value['text'], limit, 'The operator inbox holds the whole note.')))
+        except (OSError, ValueError) as exc:
+            notes.append(dict(file=path.name, error=str(exc)))
     return sorted(notes, key=lambda n: (n.get('created') or 0, n.get('note_id') or ''))
 
 
-def _history(host, task_id, graph, node, prelim, limit):
+def _host_observations(host, task_id, kinds):
+    rows = host._db.execute('SELECT obs_id, kind, "values", host_run FROM observations WHERE task_id=? '
+                            f'AND kind IN ({", ".join("?" for _ in kinds)}) ORDER BY rowid', (task_id, *kinds))
+    for obs_id, kind, values, host_run in rows:
+        if json.loads(host_run):
+            yield obs_id, kind, json.loads(values)
+
+
+def _scheduler_history(host, task_id, node_id, limit):
+    from .scheduler import TURN_KIND, TURN_END_KIND
+    from .scheduler_actions import CC_REQUEST_KIND, CC_RESOLVED_KIND, END_KIND, FIX_TURN_KIND, REPLAN_KIND, REPLAN_DONE_KIND
+    kinds = (TURN_KIND, TURN_END_KIND, CC_REQUEST_KIND, 'cc_request_dispatch', CC_RESOLVED_KIND,
+             REPLAN_KIND, REPLAN_DONE_KIND, END_KIND, FIX_TURN_KIND)
+    turns, actions, requests = [], [], set()
+    for obs_id, kind, values in _host_observations(host, task_id, kinds):
+        if kind in ('cc_request_dispatch', CC_RESOLVED_KIND, REPLAN_DONE_KIND):
+            if values['request_id'] not in requests:
+                continue
+        elif values['node_id'] != node_id:
+            continue
+        if kind in (CC_REQUEST_KIND, REPLAN_KIND):
+            requests.add(obs_id)
+        if kind == TURN_KIND:
+            values = {k: values[k] for k in ('turn_id', 'mode', 'attempt', 'check_id', 'issued', 'deadline') if k in values}
+        records = turns if kind in (TURN_KIND, TURN_END_KIND) else actions
+        records.append(dict(id=obs_id, kind=kind, values=_bounded(values, limit, _evidence_how(obs_id))))
+    return dict(scheduler_turns=turns, scheduler_actions=actions)
+
+
+def _history(host, task_id, graph, node, limit):
     from .scheduler import FINAL_KIND, REFUSAL_KIND, operator_inputs, _failures
     operator = dict(
         graph_changes=[dict(rev=h['rev'], patch=_bounded(h.get('patch'), limit, ''), created=h.get('created'))
@@ -405,17 +457,20 @@ def _history(host, task_id, graph, node, prelim, limit):
     refusals = [dict(id=o, node_id=v['node_id'], by=v.get('by', 'scheduler-agent'), problems=v['problems'],
                      rationale=_cut_text(v.get('rationale'), limit, _evidence_how(o))['text'])
                 for o, v, _, _ in _observations(host, task_id, REFUSAL_KIND)]
-    failures, _ = _failures(host, task_id, graph, node['node_contract'])
+    contract_name = node.get('node_contract') or node['node_id']
+    failures, _ = _failures(host, task_id, graph, contract_name)
     for failure in failures:
         failure['checks'] = _checks(host, task_id, failure['node_id'], limit)
         failure['capped_runs'] = capped_runs(host, task_id, failure['node_id'], limit)
     finals = [dict(id=o, node_id=v['node_id'], digest=v['digest'], by=v.get('by'), rationale=v['rationale'], diff=v['diff'],
                    final=_bounded(v['final'], 4 * limit, _evidence_how(o)), cc_versions=v.get('cc_versions'))
-              for o, v, _, _ in _observations(host, task_id, FINAL_KIND) if v['node_contract'] == node['node_contract']]
+              for o, v, _, _ in _observations(host, task_id, FINAL_KIND) if v['node_contract'] == contract_name]
     this = dict(failures=failures, earlier_finals=finals,
                 checks=_checks(host, task_id, node['node_id'], limit),
+                traces=_node_traces(host, task_id, node),
                 capped_runs=capped_runs(host, task_id, node['node_id'], limit))
-    return dict(operator=operator, refusals=refusals, this_node=this)
+    return dict(operator=operator, refusals=refusals, this_node=this,
+                **_scheduler_history(host, task_id, node['node_id'], limit))
 
 
 def _queue(host, task_id):
@@ -449,29 +504,140 @@ def _machine():
         return {'unavailable': str(exc)}
 
 
+def _run_state(home, task_id):
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
+        raise ValueError(f'Invalid controller task ID: {task_id}')
+    path = home / 'sessions' / f'{task_id}.state.json'
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise ValueError(f'Cannot read run state {path}: {exc}') from exc
+    # Standalone scheduler turns persist their retry counters before a controller run has started.
+    if isinstance(state, dict) and ('finalize_tries' in state or 'revise_tries' in state) and \
+            state.keys().isdisjoint(('started', 'turns', 'active_s', 'tick')):
+        return None
+    if not isinstance(state, dict) or type(state.get('turns')) is not int or state['turns'] < 0:
+        raise ValueError(f'Run state {path} requires a nonnegative turn count')
+    return state
+
+
+def _active_seconds(state, now):
+    """Controller time accounting at a single instant, including checkpoints predating active_s."""
+    if 'active_s' in state:
+        elapsed = state['active_s']
+        if state.get('tick') is not None:
+            elapsed += now - state['tick']
+        return elapsed
+    if 'started' not in state:
+        raise ValueError('Run state has neither accumulated active seconds nor a start time')
+    return max(0, now - state['started']) if state['started'] is not None else 0
+
+
+def _remaining_budget(budget, turns, elapsed):
+    if 'max_turns' not in budget or 'wall_clock_s' not in budget:
+        raise ValueError('Run budget requires max_turns and wall_clock_s')
+    return dict(turns=max(0, budget['max_turns'] - turns),
+                wall_clock_s=max(0, budget['wall_clock_s'] - elapsed))
+
+
+def _run_budget(host, task):
+    task_id = task['task_id']
+    state = _run_state(host.home, task_id)
+    if state is None:
+        return 'no run yet'
+    now = time.time()
+    from .run_pause import unworked_turns
+    charged = state['turns'] - len(unworked_turns(host, task_id))
+    left = _remaining_budget(task['budget'], charged, _active_seconds(state, now))
+    owner_id = task['constraints'].get('campaign_budget_owner')
+    if owner_id:
+        owner = host.get_task(owner_id)
+        turns = charged
+        for other_id, constraints in host._db.execute('SELECT task_id, constraints FROM tasks WHERE task_id != ?',
+                                                       (task_id,)):
+            if other_id == owner_id or json.loads(constraints).get('campaign_budget_owner') == owner_id:
+                other = _run_state(host.home, other_id)
+                if other is not None:
+                    turns += other['turns'] - len(unworked_turns(host, other_id))
+        campaign = _remaining_budget(owner['budget'], turns, now - owner['created'])
+        left = {key: min(left[key], campaign[key]) for key in left}
+    return left
+
+
 def _bound_in_run(host, task_id, graph, contracts, node_id):
     """Capsule id -> earlier nodes of this task that bound it, with how they ended."""
     from .scheduler import effective_contract
     used = {}
     for item in graph['nodes']:
-        if item['node_id'] == node_id or not item.get('node_contract'):
+        if item['node_id'] == node_id or not item.get('final_contract') or item['state'] in {'cancelled', 'superseded'}:
             continue
         contract, needs_final = effective_contract(host, task_id, item, contracts)
         if needs_final or not contract:
             continue
-        for cc in (contract.get('work') or {}).get('bound_ccs') or []:
+        for cc in (entry['cc'] for entry in contract['ccs']):
             used.setdefault(cc, []).append(dict(
-                node_id=item['node_id'], node_contract=item['node_contract'], state=item['state'],
+                node_id=item['node_id'], node_contract=item.get('node_contract') or item['node_id'], state=item['state'],
                 **({'outcome': item['outcome']} if item.get('outcome') else {}),
                 **({'reason': item['reason']} if item.get('reason') else {})))
     return used
 
 
-def _capsules(known, eligible, used, file_chars):
+def _decision_history(host, task_id, graph):
+    """Per-node capsule release histories and node verdict histories, including failed generations."""
+    from .final_binding import BINDING_KIND
+    from .node_check import checks_for
+    from .scheduler import recorded_finals
+
+    bindings = {values['digest']: values['releases']
+                for _, _, values in _host_observations(host, task_id, (BINDING_KIND,))}
+    finals = recorded_finals(host, task_id)
+    capsule_history, verdict_history = {}, {}
+    for node in graph['nodes']:
+        key = node['node_id']
+        counts = capsule_history[key] = {}
+        verdicts = verdict_history[key] = dict(pass_count=0, fail_count=0, error_count=0, records=[])
+        for final in (f for f in finals if f['node_id'] == key):
+            for entry in final['final']['ccs']:
+                cc = entry['cc']
+                counts.setdefault(cc, dict(pass_count=0, fail_count=0, error_count=0, releases=[]))
+                release = final.get('cc_releases', {}).get(cc)
+                version = final.get('cc_versions', {}).get(cc)
+                release_row = dict(release=release, version=version)
+                if release_row not in counts[cc]['releases']:
+                    counts[cc]['releases'].append(release_row)
+        for row in checks_for(host, task_id, key):
+            if 'subjects' not in row or row['state'] != 'finished':
+                continue
+            if row['output'] == 'node':
+                count = row['outcome'] + '_count'
+                verdicts[count] = verdicts.get(count, 0) + 1
+                verdicts['records'].append(dict(id=row['obs_id'], verdict=row['outcome'],
+                                                reason=row.get('reason'),
+                                                issues=_bounded(row.get('issues', []), 1500, _evidence_how(row['obs_id']))))
+                continue
+            cc = row['output'].removeprefix('cc:')
+            pin = bindings.get(row['binding'], {}).get(cc, {})
+            summary = counts.setdefault(cc, dict(pass_count=0, fail_count=0, error_count=0, releases=[]))
+            summary[row['outcome'] + '_count'] += 1
+            release = dict(release=row.get('release') or pin.get('release'), version=pin.get('version'))
+            if release not in summary['releases']:
+                summary['releases'].append(release)
+            summary['latest'] = dict(id=row['obs_id'], verdict=row['outcome'], **release,
+                                     findings=_bounded(row.get('findings', []), 2000, _evidence_how(row['obs_id'])))
+    return capsule_history, verdict_history
+
+
+def _capsules(known, eligible, used, file_chars, *, advisory=False):
     out = {}
     for cc, entry in known.items():
         if eligible and cc not in eligible:
-            continue
+            if not advisory:
+                continue
+            if cc not in used:
+                out[cc] = dict(entry, reading=f'Read the capsule with factory.scheduler.capsule {{"id": "{cc}"}}.')
+                continue
         try:
             item = capsule_view(cc, entry, file_chars)
         except Exception as exc:  # noqa: BLE001 - a broken capsule folder must not stop the brief
@@ -481,13 +647,31 @@ def _capsules(known, eligible, used, file_chars):
     return out
 
 
+def _node_traces(host, task_id, node):
+    from .node_check import _attempt_traces, checks_for
+
+    finals = [(obs_id, values, created) for obs_id, values, _, created in _observations(host, task_id, 'node_contract_final')
+              if values['node_id'] == node['node_id'] and values['digest'] == node.get('final_contract')]
+    if not finals:
+        return {}
+    obs_id, _, since = finals[-1]
+    claims = {c['output'].removeprefix('cc:'): c.get('step_claim')
+              for c in checks_for(host, task_id, node['node_id'])
+              if c.get('generation', {}).get('final') == node['final_contract'] and c['output'].startswith('cc:')}
+    return _bounded(_attempt_traces(host, task_id, node, since, claims), 4 * RECORD_CHARS,
+                    'Read the node verdict packet artifact for its verifier inputs. ' + _evidence_how(obs_id))
+
+
 def _failure_view(host, task_id, node, contracts):
     """For a revise turn: the current final (start the revision from it) and everything about the failure."""
     from .run_manager import actions as manager_actions
     from .scheduler import effective_contract
     from .scheduler_actions import attempts_used, latest_failure, max_attempts, revisions
-    current, _ = effective_contract(host, task_id, node, contracts)
+    current, needs_final = effective_contract(host, task_id, node, contracts)
+    if needs_final:
+        raise ValueError(f'Cannot read the current final {node["final_contract"]} for node {node["node_id"]}')
     failed = latest_failure(host, task_id, node)
+    conflict = merge_conflict_view(host, task_id, node) if failed is None else None
     node_id = node['node_id']
     rows = host._db.execute('SELECT attempt_id, kind, state, request, started, ended, result_refs FROM attempts '
                             'WHERE task_id=?', (task_id,))
@@ -495,25 +679,48 @@ def _failure_view(host, task_id, node, contracts):
                 for a, k, s, r, st, en, refs in rows if json.loads(r or '{}').get('node_id') == node_id]
     return dict(current_final=current, draft_final=current, failure=dict(
         failed_check=failed['obs_id'] if failed else None,
-        structured=_bounded((failed or {}).get('failure'), 4 * RECORD_CHARS, _evidence_how((failed or {}).get('obs_id', ''))),
+        issues=(failed or {}).get('issues', []),
+        capsule_findings=(failed or {}).get('repair', {}).get('findings', (failed or {}).get('findings', [])),
+        reason=(failed or {}).get('reason'),
+        decision=_bounded((failed or {}).get('agent_reply'), RECORD_CHARS, _evidence_how((failed or {}).get('obs_id', ''))),
         check=_record(host, task_id, failed['obs_id'], RECORD_CHARS) if failed else None,
         evidence=[_record(host, task_id, aid, RECORD_CHARS) for aid in (failed or {}).get('source_artifacts', [])[:12]],
         checks=_checks(host, task_id, node_id, RECORD_CHARS),
         revisions=[{k: r.get(k) for k in ('revision', 'previous_digest', 'digest', 'failed_check', 'reason', 'worker_brief',
                                           'obs_id')} for r in revisions(host, task_id, node_id)],
         attempts_used=attempts_used(host, task_id, node_id), max_attempts=max_attempts(host.get_task(task_id)),
-        attempts=attempts, capped_runs=capped_runs(host, task_id, node_id, RECORD_CHARS),
+        attempts=attempts, traces=_node_traces(host, task_id, node),
+        capped_runs=capped_runs(host, task_id, node_id, RECORD_CHARS),
         fix_notes=[{k: a.get(k) for k in ('type', 'text', 'evidence_ids', 'checkpoint', 'obs_id')}
                    for a in manager_actions(host, task_id) if a.get('node_id') == node_id],
         actions=('scheduler.revise: revision n+1 of the final with a worker_brief; scheduler.cc_request: a capsule '
-                 'fix, revision or new capsule; scheduler.replan: the plan is wrong. Never weaker than the preliminary '
-                 'contract; a check is never passed, a verifier or its inputs never changed, a failure never excused.')))
+                 'fix, revision or new capsule; scheduler.replan: adjust the plan; scheduler.end_run: end execution with evidence'
+                 + ('; scheduler.reopen {node_id, predecessor, rationale, worker_brief}: reopen one done predecessor '
+                    'named in the merge conflict with a brief for its worker (a revised final of this join instead '
+                    'runs it with the diffs that apply and hands it the conflicting ones)' if conflict else '')
+                 + '. Retain every criterion and every required capsule check.'),
+        **({'merge_conflict': conflict} if conflict else {})))
+
+
+def merge_conflict_view(host, task_id, node):
+    """The node's open merge conflict (parallel execution with worktrees): which predecessor diffs applied, which
+    one failed and why, which were not tried, and the reopens made for it so far; None without one."""
+    from .parallel import open_conflict
+    from .scheduler_actions import merge_reopens
+    conflict = open_conflict(host, task_id, node['node_id'], node)
+    if conflict is None:
+        return None
+    return dict(record=conflict['obs_id'], base=conflict.get('base'), applied=conflict.get('applied'),
+                failed=_bounded(conflict.get('failed'), RECORD_CHARS, _evidence_how(conflict['obs_id'])),
+                remaining=conflict.get('remaining'),
+                reopens=[{k: r.get(k) for k in ('predecessor', 'reason', 'worker_brief', 'attempt', 'obs_id')}
+                         for r in merge_reopens(host, task_id, node['node_id'])])
 
 
 def finalize_brief(store, task_id, node_id):
     from .contract import load_for_task
-    from .node_finalize import draft_final, is_preliminary
-    from .scheduler import _contracts, _graph, _resolve, catalog, contract_node_named
+    from .node_finalize import draft_final
+    from .scheduler import ContractUnavailable, _contracts, _graph, _resolve, catalog, preliminary_for, remaining_limits
     host = getattr(store, '_store', store)
     if hasattr(store, '_check'):
         store._check(task_id)
@@ -523,23 +730,34 @@ def finalize_brief(store, task_id, node_id):
     if node is None:
         raise ValueError('Unknown plan node: ' + node_id)
     contracts = _contracts(host, task)
-    prelim = contract_node_named(contracts, node.get('node_contract'))
-    if not is_preliminary(prelim):
-        raise ValueError(f'Node {node_id} has no preliminary node contract')
+    prelim = preliminary_for(task, node, contracts)
     try:
-        contract = load_for_task(task, task['contract_id'])
-    except (OSError, ValueError):
-        contract = None
+        contract = load_for_task(task, task['contract_id']) if task.get('contract_id') else {}
+    except (OSError, ValueError) as exc:
+        raise ContractUnavailable(f'Cannot read task contract {task["contract_id"]} for the scheduler brief: {exc}') from exc
     plan, neighbours = _plan_view(host, task_id, graph, contracts, node_id, prelim)
     known = catalog()
+    from .scheduler import planner_binding_advice, selected_catalog
+    known.update({cc: dict(pin, purpose='Qualified capsule for this node')
+                  for cc, pin in selected_catalog(host, task_id, node_id).items()})
+    planner_advice = planner_binding_advice(host, task, prelim)
     eligible = (prelim.get('work') or {}).get('eligible_ccs')
     used = _bound_in_run(host, task_id, graph, contracts, node_id)
+    capsules, verdicts = _decision_history(host, task_id, graph)
     fixed = dict(schema='factory.finalize-brief/2', task_id=task_id, node_id=node_id, state=node['state'],
                  task=_task_view(task, contract, contracts), plan=plan, neighbours=neighbours,
                  briefing=prelim.get('briefing'), preliminary=prelim, draft_final=draft_final(prelim),
-                 inputs=_resolve(host, task, prelim, graph['nodes'], node))
+                 inputs=_resolve(host, task, prelim, graph['nodes'], node),
+                 budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
+                 **({'planner_binding_advice': True} if planner_advice else {}))
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
+    limits = fixed['draft_final'].get('node_limits', {})
+    fixed['limits_left'] = remaining_limits(host, task_id, node_id, limits)
+    from .scheduler_actions import worker_brief_for
+    reopened = worker_brief_for(host, task_id, node)
+    if reopened and reopened.get('merge_conflict'):  # reopened for a merge conflict at a join: what to change
+        fixed['merge_reopen'] = reopened
     if (contracts or {}).get('staged_release'):
         from .node_check import VERIFIER_GRANTS
         fixed['host_verifier'] = dict(
@@ -548,11 +766,11 @@ def finalize_brief(store, task_id, node_id):
                        'verifier under these independent grants. Preserve the worker authority ceiling.')
     direct = set(node.get('depends_on', []))
     for level, (file_chars, record_chars, other_chars) in enumerate(LEVELS):
-        history = _history(host, task_id, graph, node, prelim, record_chars)
+        history = _history(host, task_id, graph, node, record_chars)
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(known, eligible, used, file_chars),
+            capsules=_capsules(known, eligible, used, file_chars, advisory=planner_advice),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
                         brief_chars=BRIEF_CHARS,
                         **({'trimmed': f'Bounds tightened {level} step(s) to keep the brief under {BRIEF_CHARS} '
@@ -561,8 +779,10 @@ def finalize_brief(store, task_id, node_id):
                     'factory.scheduler.evidence {"id", "offset"?} reads any record of this task in full.',
             rule='The final contract may be more concrete or stricter than the preliminary one, never weaker. '
                  'Fill every slot, keep every criterion word for word, keep limits at or under the ceiling, '
-                 'bind capsules in work.bound_ccs. If the preliminary contract cannot be met as written, do not '
-                 'propose; report it as a spec gap.',
+                 'bind capsules in ccs, declare checker.tools, and keep the single node verifier. If the preliminary contract cannot be met as written, do not '
+                 'propose; report it as a spec gap.'
+                 + (' The native planner capsule shortlist is advice. The catalog includes other binding choices.'
+                    if planner_advice else ''),
             # Kept at the top level as in brief 1: refusals of this node, earlier finals and failures of this node
             # contract, operator inputs, constraints and resources.
             refusals=[dict(problems=r['problems'], rationale=r['rationale'], by=r['by'])
@@ -587,9 +807,14 @@ PAGED_LISTS = (('history', 'operator', 'host_readings'), ('history', 'operator',
                ('history', 'operator', 'excused_attempts'), ('history', 'refusals'),
                ('history', 'this_node', 'capped_runs'), ('history', 'this_node', 'checks'),
                ('history', 'this_node', 'failures'), ('history', 'this_node', 'earlier_finals'),
-               ('refusals',), ('failures',), ('earlier_finals',))
+               ('history', 'scheduler_turns'), ('history', 'scheduler_actions'),
+               ('refusals',), ('failures',), ('earlier_finals',),
+               ('failure', 'checks'), ('failure', 'attempts'), ('failure', 'capped_runs'),
+               ('failure', 'revisions'), ('failure', 'fix_notes'))
 # Kept whatever the budget: what the node is and the identities of what it takes.
-CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'inputs', 'bounds', 'reading', 'rule')
+CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'inputs', 'limits_left', 'budget_left',
+        'bounds', 'reading', 'rule')
+REVISE_CORE = ('failure', 'current_final', 'draft_final', 'briefing')
 
 
 def _at(brief, path):
@@ -602,7 +827,8 @@ def _at(brief, path):
 
 
 def _ids(items):
-    return [str(i.get('id') or i.get('node_id') or i.get('rev') or '') for i in items if isinstance(i, dict)][:20]
+    return [str(i.get('id') or i.get('obs_id') or i.get('attempt_id') or i.get('node_id') or i.get('rev') or '')
+            for i in items if isinstance(i, dict)][:20]
 
 
 def _upstream_ids(upstream):
@@ -651,6 +877,7 @@ def _fit(brief, budget):
     detail, keeping record ids and how to read them. The core (CORE) is never dropped."""
     import copy
     brief = copy.deepcopy(brief)
+    protected = CORE + REVISE_CORE if 'failure' in brief else CORE
     paged = []
     brief['bounds'] = dict(brief.get('bounds') or {}, paged=paged, paging=(
         f'The brief was over {budget} bytes; the parts listed in paged were cut or reduced to ids. '
@@ -663,8 +890,9 @@ def _fit(brief, budget):
         if not isinstance(items, list) or not items:
             continue
         total, entry = len(items), None
-        while items and not fits():
-            keep = len(items) // 2
+        minimum = 1 if path[0] == 'failure' else 0
+        while len(items) > minimum and not fits():
+            keep = max(minimum, len(items) // 2)
             dropped = items[:len(items) - keep]
             del items[:len(items) - keep]
             if entry is None:
@@ -675,16 +903,15 @@ def _fit(brief, budget):
         if fits():
             return brief
     for key, reduce in REDUCERS:
-        if brief.get(key) not in (None, {}, []):
+        if key not in protected and brief.get(key) not in (None, {}, []):
             brief[key] = reduce(brief[key])
             paged.append(dict(at=key, reduced_to='ids'))
             if fits():
                 return brief
-    for key in [k for k in list(brief) if k not in CORE]:  # last resort: only the core stays
+    for key in [k for k in brief if k not in protected]:
         brief.pop(key)
         paged.append(dict(at=key, dropped=True))
         if fits():
             return brief
-    brief['bounds']['over_budget'] = (f'The preliminary contract and the input identities alone are {_size(brief)} '
-                                      f'bytes, over the {budget}-byte budget; they are never cut.')
+    brief['bounds']['over_budget'] = f'Required scheduler context and paging details exceed the {budget}-byte budget.'
     return brief

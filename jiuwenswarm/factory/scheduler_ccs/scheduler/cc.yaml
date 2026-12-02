@@ -140,9 +140,34 @@ capabilities:
       node_id: text
       reason: text
       evidence_ids: json
+      plan_patch:
+        kind: json
+        optional: true
+        description: Bounded graph patch with add, update dependencies, and cancel operations. The planner's coverage and criteria are retained.
     gives:
       result: json
     needs:
     - python
     changes:
     - process.exec
+  reopen:
+    does: Reopen a predecessor named in a failed source merge and provide actor repair guidance.
+    takes:
+      node_id: text
+      predecessor: text
+      rationale: text
+      worker_brief: json
+    gives:
+      result: json
+    needs: [python]
+    changes: [process.exec]
+  end_run:
+    does: End execution when the failed node cannot be completed. Record the reason and evidence and stop before delivery.
+    takes:
+      node_id: text
+      reason: text
+      evidence_ids: json
+    gives:
+      result: json
+    needs: [python]
+    changes: [process.exec]

@@ -4,13 +4,17 @@ import json
 
 
 def checked_trace(store, task_id, checkpoint, nodes):
-    from .node_check import accepted_output
+    from .node_check import accepted_tool_receipts
 
     host = getattr(store, '_store', store)
     trace = nodes.get(checkpoint['node_id'])
     if trace is None:
         raise ValueError('Dispatch checkpoint node is missing')
-    check = accepted_output(host, task_id, trace, checkpoint['output'])
+    entries = accepted_tool_receipts(host, task_id, trace, checkpoint['output'])
+    seals = [entry for entry in entries if entry['entry'].get('seal')]
+    if len(seals) != 1:
+        raise ValueError('Dispatch checkpoint requires exactly one accepted entry that seals its result')
+    check, = seals
     verifier = check.get('verifier') or {}
     artifact = verifier.get('sealed_artifact')
     if not artifact or artifact not in check.get('source_artifacts', []):

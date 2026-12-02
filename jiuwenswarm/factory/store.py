@@ -171,7 +171,10 @@ class Store:
         return self._decode(table, row)
 
     def get_task(self, task_id):
-        return self._get('tasks', task_id, task_id)
+        result = self._get('tasks', task_id, task_id)
+        from .contract import register_task_base
+        register_task_base(result.get('task_id'), self.home, result.get('contract_id'))
+        return result
 
     def _record_contract_revision(self, task, candidate, values):
         """Repin a task and append the operator receipt inside the graph revision transaction."""
@@ -537,7 +540,7 @@ class ScopedStore:
     def append_observation(self, task_id, record):
         self._agent_id(record.get('obs_id'))
         if 'host_run' in record or record.get('kind') in {'build_result', 'lab_result', 'evaluation', 'admission', 'operator_intervention', 'taskgraph_patch', 'branch_workbench_operation', 'lab_request', 'lab_report', 'lab_answer', 'node_check',
-                                                                            'node_contract_final', 'node_contract_refusal', 'prior_artifact', 'host_reading', 'capped_run', 'operator_halt', 'operator_input', 'attempt_excused', 'operator_pause', 'operator_contract_revision'}:
+                                                                            'node_contract_final', 'node_contract_refusal', 'prior_artifact', 'host_reading', 'capped_run', 'operator_halt', 'operator_input', 'attempt_excused', 'operator_pause', 'actor_turn_unavailable', 'operator_contract_revision'}:
             raise ScopeDenied('Observation fields are reserved for the host')
         self._check(task_id, write=True)
         return self._store.append_observation(task_id, record)

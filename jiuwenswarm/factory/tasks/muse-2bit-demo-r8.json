@@ -9,8 +9,8 @@
   "push_or_publish": false,
   "model_runs": true,
   "model_execution": "Use capped_runner for production replays, builds and every model load. Every load requires the machine gate, 96 GiB cap and operator approval.",
-  "build_jobs": "Builds use at most resources.build_jobs parallel jobs (the box is shared). Verifiers that compile take jobs of at most 4.",
-  "no_full_rehash": "Do not ask a verifier to hash a whole pack (pass hash: false): reading 500 GB takes the disk for an hour. The checkpoint shard digests come from the hub's download metadata (operator input checkpoint_digests); pack headers are checked live.",
+  "build_jobs": "Builds use at most resources.build_jobs parallel jobs (the box is shared). Capsule checker tools that compile take jobs of at most 4.",
+  "pack_integrity": "The recipe checker streams the live source members to verify their SHA-256. Replay and header census checks use the original manifest. Checkpoint shard digests come from the hub download metadata.",
   "agent_tools": "Codex's own shell cannot start on this machine (its sandbox needs user namespaces the box does not allow). Read, edit and commit the owned checkout with factory.source_workbench (read, edit, write, localcommit); run everything else with capsule capabilities and factory.capped_runner. Do not retry the shell.",
   "operator_records": "The operator imports a few inputs as records of kind operator_input (the checkpoint digests from the hub download metadata, the earlier lab measurements) and records a host_reading at each run start (free disk, available memory, the cgroup now and the memory cap policy). Capped runs end with host records of kind capped_run. Find them with factory.evidence.query kinds [\"operator_input\", \"host_reading\", \"capped_run\"] and cite their ids.",
   "workspace_files": "Write working files under resources.verifier_inputs.work_dir. Linked production packs and manifests are read-only.",
@@ -23,7 +23,9 @@
    "build_base_engine": "muse-nvfp4-v4/Muse-Spark-Open-816B-A42B-muse-nvfp4-v4-00001-of-00011.gguf",
    "requant_2bit": "muse-2bit-v4/Muse-Spark-Open-816B-A42B-muse-2bit-v4-00001-of-00011.gguf",
    "size_prefill_batch": "muse-2bit-v4/Muse-Spark-Open-816B-A42B-muse-2bit-v4-00001-of-00011.gguf"
-  }
+  },
+  "contract_revision": "muse-2bit-demo-r8-rev9",
+  "contract_sha256": "290334292bdc7558d3d20159ea126b1ef462a551b050d4acaaa48db670ae040d"
  },
  "allowed_effects": [
   "process.exec",
@@ -82,7 +84,7 @@
   "need_available_gib": 100,
   "gate_wait_s": 28800,
   "verifier_inputs": {
-   "note": "Inputs of the capsule verifiers; tiny packs and checkpoints are small test fixtures, not the model.",
+   "note": "Inputs of the capsule checker tools; tiny packs and checkpoints are small test fixtures, not the model.",
    "reader_python": "${FACTORY_MUSE_SPIKES}/spike-muse-tiny/.venv/bin/python",
    "reader_tiny_checkpoint": "${FACTORY_MUSE_CAPS}/tiny/ckpt/nvfp4",
    "wiring_tiny_dir": "${FACTORY_MUSE_CAPS}/tiny",

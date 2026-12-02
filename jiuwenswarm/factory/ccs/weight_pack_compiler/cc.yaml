@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_weight_pack_compiler
-version: 2.2.0
+version: 2.3.3
 materials:
   guide:
     path: GUIDE.md
@@ -148,7 +148,7 @@ capabilities:
   verify_recipe:
     does: Gate a pack recipe before any conversion against the caller's target and the source headers (never
       the recipe's own claims) - recipe target equal to the requested target, the recipe's tensor table equal to
-      the source headers, source sha256 present, routed experts changed from their source type to the target,
+      the source headers, live source SHA-256 verified, routed experts changed from their source type to the target,
       every other tensor at its source header type, GB10 kernel types only, whole-block rows, imatrix named below
       3.5 bpw, --allow-requantize present, the argv replayed through a model of stock type selection realizing
       every target, byte estimate consistent and the temporary peak inside the disk grant.
@@ -185,6 +185,16 @@ capabilities:
     - python
     changes:
     - workspace.read
+  inspect_pack:
+    does: Read a current split GGUF pack's headers and tensor census without loading tensors or writing files.
+    takes:
+      pack: {kind: text}
+    gives:
+      done: $done
+      checks: $checks
+      manifest: {kind: json, optional: true}
+    needs: [python]
+    changes: [workspace.read]
   verify_pack:
     does: Gate a written pack against the source pack headers and the caller's target - every shard present
       and readable, routed experts at the target type and changed from their source type, every other tensor at
@@ -192,6 +202,8 @@ capabilities:
       to the source, total bytes inside expect_bytes_range; with a recipe also its target equal to the requested
       one, its source the source_pack, size near its estimate, its shard layout and imatrix recorded. Fails
       closed. Returns the pack manifest (size, mtime, header digest; sha256 with hash).
+      For explicit retained evidence, the pinned prior verification and quantization receipt must name
+      the current content-addressed pack. The checker hashes each current shard and confirms its header and cache identity.
     takes:
       pack:
         kind: text
@@ -204,6 +216,7 @@ capabilities:
         kind: text
         description: First shard of the source pack - the reference for every tensor type and the carried scale
           bytes.
+        optional: true
       expect_bytes_range:
         kind: json
         description: Inclusive [min, max] total bytes of the pack (the contract pins it).
@@ -222,6 +235,17 @@ capabilities:
         optional: true
         schema:
           type: boolean
+      retained:
+        kind: json
+        optional: true
+        description: Operator-admitted retained-pack-proof artifact with path and sha256. Requires the task store and local lab blob cache.
+        schema:
+          type: object
+          properties:
+            path: {type: string}
+            sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+          required: [path, sha256]
+          additionalProperties: false
     gives:
       done: $done
       checks: $checks

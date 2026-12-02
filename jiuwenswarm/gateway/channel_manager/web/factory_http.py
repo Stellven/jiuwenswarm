@@ -262,20 +262,19 @@ def _compact_review(value):
     return keep
 
 
-def _check_entries(task, node, contract_node):
-    """The node's checked outputs as the host sees them (node_check.effective_spec), else its node contract's."""
-    from jiuwenswarm.factory.node_check import outputs_of
+def _check_spec(task, node, contract_node):
+    """The check declared on the graph node or its contract."""
     spec = node.get('check')
     if not spec:
         constraints = task.get('constraints')
         defaults = constraints.get('node_checks') if isinstance(constraints, dict) else None
         spec = defaults.get(node.get('kind')) if isinstance(defaults, dict) else None
     if spec:
-        return outputs_of(spec)
+        return spec
     if contract_node:
         from jiuwenswarm.factory.node_contract import check_spec
-        return check_spec(contract_node)['outputs']
-    return []
+        return check_spec(contract_node)
+    return None
 
 
 def _reopened_at(graph):
@@ -303,6 +302,7 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
     """Compact per-node checking record: the node contract's work (CCs, capability), the verified
     outputs and their node_check observations, newest last. Only host records; nothing is inferred."""
     from jiuwenswarm.factory.node_contract import from_contract
+    from jiuwenswarm.factory.node_check import outputs_of, tool_entries
     task = data['tasks'][0]
     tid = task['task_id']
     document = from_contract(data.get('_contract') or {}) or {}
@@ -319,10 +319,16 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
         if only_node is not None and key != only_node:
             continue
         contract_node = contract_nodes.get(node.get('node_contract'))
+        entries, tools, node_review = [], [], None
         try:
-            entries = _check_entries(task, node, contract_node)
+            spec = _check_spec(task, node, contract_node) or {}
+            if spec:
+                entries = outputs_of(spec)
+            if 'ccs' in spec:
+                tools = list(tool_entries(spec))
+                node_review = spec['verifier']['review']
         except (ValueError, KeyError, TypeError):
-            entries = []
+            entries, tools = [], []
         if not entries and not contract_node and key not in rows:
             continue
         verifiers = {v.get('output'): v for v in (contract_node or {}).get('verifiers', []) if isinstance(v, dict)}
@@ -334,6 +340,7 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
         outputs = []
         for name in names:
             entry = next((e for e in entries if e['name'] == name), None)
+            output_tools = [tool for tool in tools if tool['name'] == name]
             checks = []
             history = [r for r in rows.get(key, []) if r['values'].get('output', 'change') == name]
             for row in history[-limit:] if limit else history:
@@ -341,21 +348,24 @@ def node_check_view(data, graph, *, limit=MAX_CHECKS, only_node=None):
                 checks.append(dict(
                     obs_id=row['obs_id'], created=row.get('created'), state=values.get('state'),
                     passed=bool(values.get('passed')), reason=values.get('reason'), kind=values.get('kind'),
-                    same_settings=entry is not None and values.get('entry') == entry,
+                    same_settings=entry is not None and values.get('entry') in [entry, *output_tools],
                     superseded=key in reopened and (row.get('created') or 0) < reopened[key],
                     cited=row['obs_id'] in node.get('evidence_ids', []), reused_from=values.get('reused_from'),
                     seconds=(values.get('seconds') or {}).get('total'),
                     verifier=_compact_verifier(values.get('verifier')), review=_compact_review(values.get('review')),
                     found=sorted(values['found']) if isinstance(values.get('found'), dict) else None,
                     artifacts=row.get('source_artifacts') or []))
-            spec = entry or {}
-            pinned = spec.get('inputs') or (verifiers.get(name) or {}).get('inputs')
+            declaration = output_tools[0] if len(output_tools) == 1 else entry or {}
+            review = declaration.get('review')
+            if node_review is not None and declaration.get('kind') in ('diff', 'evidence'):
+                review = node_review
+            pinned = declaration.get('inputs') or (verifiers.get(name) or {}).get('inputs')
             outputs.append(dict(
-                name=name, kind=spec.get('kind') or (checks[-1]['kind'] if checks else None),
-                required=spec.get('required', True) if entry else False, declared=entry is not None,
-                verifier=spec.get('verifier'), stage=spec.get('stage'), review=bool(spec.get('review')),
-                review_mode=('advisory' if spec.get('review') == 'advisory' else 'blocking' if spec.get('review') else None),
-                inputs=pinned or None, criteria=list(spec.get('criteria') or []), checks=checks))
+                name=name, kind=declaration.get('kind') or (checks[-1]['kind'] if checks else None),
+                required=declaration.get('required', True) if entry else False, declared=entry is not None,
+                verifier=declaration.get('verifier'), stage=declaration.get('stage'), review=bool(review),
+                review_mode=('advisory' if review == 'advisory' else 'blocking' if review else None),
+                inputs=pinned or None, criteria=list(declaration.get('criteria') or []), checks=checks))
         work = (contract_node or {}).get('work') or {}
         view[key] = dict(
             node_contract=node.get('node_contract'), objective=(contract_node or {}).get('objective'),
@@ -587,7 +597,10 @@ class FactoryHttpService:
             temporary = Path(directory)
             self.copy_store(path, temporary)
             data = snapshot(temporary, item['task_id'])
-            self.validate_contract(data['tasks'][0].get('contract_id'))
+            cid = data['tasks'][0].get('contract_id')
+            self.validate_contract(cid, home=path)
+            from jiuwenswarm.factory.contract import register_task_base
+            register_task_base(item['task_id'], path, cid)
             transcript = (_inside(path, f"sessions/{item['task_id']}.jsonl")
                           if include_transcript and not item.get('live_demo') else None)
             relative = f"sessions/{item['task_id']}.state.json"
@@ -623,12 +636,14 @@ class FactoryHttpService:
                 continue  # SQLite can checkpoint and remove the WAL between the two reads.
         raise ValueError('Factory evidence changed during read; retry')
 
-    def validate_contract(self, contract):
+    def validate_contract(self, contract, home=None):
         if not contract:
             return
         contract_path = Path(contract)
         if '/' not in contract and not contract.endswith('.json'):
             contract_path = CONTRACTS / (contract + '.json')
+        elif home is not None and not contract_path.is_absolute():
+            contract_path = Path(home) / contract_path
         resolved = contract_path.resolve()
         permitted = (*self.roots, CONTRACTS.resolve())
         if not any(resolved.is_relative_to(root) for root in permitted):
@@ -751,7 +766,7 @@ class FactoryHttpService:
                 if target.is_file() and self.cached_hash(target) == expected:
                     candidates.append((target, relative, expected))
         elif active and task.get('contract_id'):
-            sources = self.live_contract_sources(data)
+            sources = self.live_contract_sources(data, home=path)
             candidates.extend((target, None, digest) for target, digest in sources)
             if sources:
                 current, expected = sources[0]
@@ -771,14 +786,17 @@ class FactoryHttpService:
                                   path=relative, sha256=digest, version=document.get('version'))))
         return factory_planner.project(data, graph, contracts, observation_path, allow_run_contract=allow_run_contract)
 
-    def live_contract_sources(self, data):
+    def live_contract_sources(self, data, home=None):
         task = data['tasks'][0]
         constraints = task.get('constraints') or {}
         reference = constraints.get('contract_revision') or task.get('contract_id')
         if not reference:
             return []
-        self.validate_contract(reference)
-        current = Path(reference) if '/' in reference or reference.endswith('.json') else CONTRACTS / (reference + '.json')
+        self.validate_contract(reference, home=home)
+        if '/' in reference or reference.endswith('.json'):
+            current = (Path(home) / reference) if (home is not None and not Path(reference).is_absolute()) else Path(reference)
+        else:
+            current = CONTRACTS / (reference + '.json')
         candidates = [(current, constraints.get('contract_sha256'))]
         for row in factory_nodes.recent_rows(data, 'operator_contract_revision'):
             for filename, digest_key in (('previous_file', 'previous_sha256'), ('contract_file', 'contract_sha256')):
@@ -790,13 +808,13 @@ class FactoryHttpService:
                             candidates.append((target, expected))
         return list(dict.fromkeys(candidates))
 
-    def live_contract_versions(self, item, data):
+    def live_contract_versions(self, item, data, home=None):
         if not item.get('live_demo') or not data.get('_contract'):
             return [], {}
         amendments = {row['values'].get('contract_sha256'): row['values']
                       for row in factory_nodes.recent_rows(data, 'operator_contract_revision')}
         versions, files = {}, {}
-        for target, expected in self.live_contract_sources(data):
+        for target, expected in self.live_contract_sources(data, home=home):
             if not expected or not target.is_file() or target.stat().st_size > MAX_FILE:
                 continue
             raw = target.read_bytes()
@@ -824,7 +842,7 @@ class FactoryHttpService:
         plan = taskgraph.from_records(data)
         state = self._state(item, path, data, plan)
         files = self.files(item, path, data)
-        contract_versions, version_files = self.live_contract_versions(item, data)
+        contract_versions, version_files = self.live_contract_versions(item, data, home=path)
         files.extend({key: value for key, value in row.items() if key not in {'content', 'truncated'}}
                      for row in version_files.values())
         planner_plan = self.planner_plan(item, path, data, plan, files)
@@ -1276,7 +1294,7 @@ class FactoryHttpService:
         item, path = self.resolve(run_id)
         data = self.load(item, path)
         if relative.startswith('contract-versions/') and item.get('live_demo'):
-            _, versions = self.live_contract_versions(item, data)
+            _, versions = self.live_contract_versions(item, data, home=path)
             if relative in versions:
                 return sanitize(versions[relative])
         if relative == factory_planner.ARTIFACT_PATH:

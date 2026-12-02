@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Download, ExternalLink, KeyRound, LogOut, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { GraphViewer } from '../views/GraphViewer';
@@ -16,6 +16,7 @@ import {
   type PlannerEnvironment,
   type PlanRound,
   type PlanIr,
+  type PlanStep,
   type PlanSummary,
   type RequirementsEntry,
   type Selection,
@@ -110,6 +111,7 @@ export function PlannerPage({
   embedded = false,
   upstreamIntentId,
   upstreamContractYaml,
+  autoLaunchedPlanId,
   onSendToScheduler,
   onPlanStarted,
   onPlanSucceeded,
@@ -119,6 +121,7 @@ export function PlannerPage({
   embedded?: boolean;
   upstreamIntentId?: string;
   upstreamContractYaml?: string;
+  autoLaunchedPlanId?: string;
   onSendToScheduler?: (planId: string, detail: PlanDetail) => void;
   onPlanStarted?: (planId: string) => void;
   onPlanSucceeded?: (planId: string, detail: PlanDetail) => void;
@@ -155,15 +158,16 @@ export function PlannerPage({
   }, [codexAuth.state, refreshCodexStatus]);
 
   useEffect(() => {
-    if (initialTab) setActiveTab(initialTab);
+    setActiveTab(initialTab ?? 'live');
   }, [initialTab]);
 
   useEffect(() => {
+    if (embedded) return;
     void plannerApi
       .requirements()
       .then((res) => setEnvironment(res.environment))
       .catch(() => {});
-  }, []);
+  }, [embedded]);
 
   const switchTab = (tab: PlannerTab) => {
     setActiveTab(tab);
@@ -234,6 +238,7 @@ export function PlannerPage({
             refreshCodexStatus={refreshCodexStatus}
             upstreamIntentId={upstreamIntentId}
             upstreamContractYaml={upstreamContractYaml}
+            autoLaunchedPlanId={autoLaunchedPlanId}
             onSendToScheduler={onSendToScheduler}
             onPlanStarted={onPlanStarted}
             onPlanSucceeded={onPlanSucceeded}
@@ -327,13 +332,18 @@ function CodexAuthCard({
 
   return (
     <div className="planner-custom-editor" data-testid="factory-planner-codex-card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-        <strong style={{ fontSize: 12.5 }}>
-          <KeyRound size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} aria-hidden />
-          Codex Subscription
+      <div className="planner-codex-header">
+        <strong className="planner-codex-title">
+          <KeyRound size={13} style={{ flexShrink: 0 }} aria-hidden />
+          <span>Codex Subscription</span>
         </strong>
         <span
           className={`planner-badge ${status.state === 'ready' ? 'is-good' : status.state === 'signing_in' ? 'is-info' : 'is-warn'}`}
+          title={
+            status.state === 'ready'
+              ? `Signed in${status.plan ? ` · ${status.plan}` : ''}`
+              : undefined
+          }
         >
           {status.state === 'ready'
             ? `Signed in${status.plan ? ` · ${status.plan}` : ''}`
@@ -442,6 +452,7 @@ function LivePlannerView({
   refreshCodexStatus,
   upstreamIntentId,
   upstreamContractYaml,
+  autoLaunchedPlanId,
   onSendToScheduler,
   onPlanStarted,
   onPlanSucceeded,
@@ -454,6 +465,7 @@ function LivePlannerView({
   refreshCodexStatus: () => Promise<void>;
   upstreamIntentId?: string;
   upstreamContractYaml?: string;
+  autoLaunchedPlanId?: string;
   onSendToScheduler?: (planId: string, detail: PlanDetail) => void;
   onPlanStarted?: (planId: string) => void;
   onPlanSucceeded?: (planId: string, detail: PlanDetail) => void;
@@ -470,7 +482,12 @@ function LivePlannerView({
   const [capsules, setCapsules] = useState<CapsuleCard[]>([]);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
-  const [notifiedSuccessId, setNotifiedSuccessId] = useState('');
+  const [resuming, setResuming] = useState(false);
+  const [pollTrigger, setPollTrigger] = useState(0);
+  const notifiedSuccessIdRef = useRef('');
+  const sawLiveIdsRef = useRef<Set<string>>(new Set());
+  const customYamlDirtyRef = useRef(false);
+  const lastUpstreamYamlRef = useRef<string | undefined>(upstreamContractYaml);
   const selected = plan || runs[0]?.id || '';
 
   const capsuleNameById = useMemo(
@@ -516,12 +533,30 @@ function LivePlannerView({
   );
 
   useEffect(() => {
-    if (upstreamContractYaml) {
+    if (upstreamContractYaml && upstreamContractYaml !== lastUpstreamYamlRef.current) {
+      lastUpstreamYamlRef.current = upstreamContractYaml;
+      customYamlDirtyRef.current = false;
       setCustomYaml(upstreamContractYaml);
-    } else if (chosenEntry?.raw_yaml) {
+      return;
+    }
+    if (!customYamlDirtyRef.current && chosenEntry?.raw_yaml) {
       setCustomYaml(chosenEntry.raw_yaml);
     }
   }, [chosenEntry, upstreamContractYaml]);
+
+  useEffect(() => {
+    if (!busy.length) return;
+    const timer = window.setInterval(() => {
+      void refreshRuns();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [busy.length, refreshRuns]);
+
+  useEffect(() => {
+    if (autoLaunchedPlanId) {
+      sawLiveIdsRef.current.add(autoLaunchedPlanId);
+    }
+  }, [autoLaunchedPlanId]);
 
   useEffect(() => {
     if (!selected) {
@@ -529,37 +564,51 @@ function LivePlannerView({
       return;
     }
     let stopped = false;
-    let timer: number;
+    let timer: number | undefined;
+    setDetail((prev) => (prev?.id === selected ? prev : null));
     const tick = async () => {
       try {
         const next = await plannerApi.detail(selected);
         if (stopped) return;
         setDetail(next);
+        setError('');
         if (LIVE.has(next.status.state)) {
-          timer = window.setTimeout(tick, 2000);
+          sawLiveIdsRef.current.add(next.id);
+          timer = window.setTimeout(() => void tick(), 2000);
         } else {
           void refreshRuns();
-          if (next.status.state === 'succeeded' && onPlanSucceeded && notifiedSuccessId !== next.id) {
-            setNotifiedSuccessId(next.id);
+          if (
+            next.status.state === 'succeeded' &&
+            onPlanSucceeded &&
+            sawLiveIdsRef.current.has(next.id) &&
+            notifiedSuccessIdRef.current !== next.id
+          ) {
+            notifiedSuccessIdRef.current = next.id;
             onPlanSucceeded(next.id, next);
           }
         }
       } catch (err) {
-        if (!stopped) setError(String(err instanceof Error ? err.message : err));
+        if (!stopped) {
+          setError(String(err instanceof Error ? err.message : err));
+          if (sawLiveIdsRef.current.has(selected)) {
+            timer = window.setTimeout(() => void tick(), 3000);
+          }
+        }
       }
     };
     void tick();
     return () => {
       stopped = true;
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [selected, refreshRuns, onPlanSucceeded, notifiedSuccessId]);
+  }, [selected, refreshRuns, onPlanSucceeded, pollTrigger]);
 
   const startPreset = async () => {
     setStarting(true);
     setError('');
     try {
       const { id } = await plannerApi.start(chosen);
+      sawLiveIdsRef.current.add(id);
       await refreshRuns();
       onPlanStarted?.(id);
       window.location.hash = planRunHref(id, embedded);
@@ -578,6 +627,7 @@ function LivePlannerView({
       const { id } = upstreamIntentId
         ? await plannerApi.startFromIntent(upstreamIntentId)
         : await plannerApi.startCustomYaml(upstreamContractYaml ?? '');
+      sawLiveIdsRef.current.add(id);
       await refreshRuns();
       onPlanStarted?.(id);
       window.location.hash = planRunHref(id, embedded);
@@ -593,6 +643,7 @@ function LivePlannerView({
     setError('');
     try {
       const { id } = await plannerApi.startCustomYaml(customYaml, upstreamIntentId);
+      sawLiveIdsRef.current.add(id);
       await refreshRuns();
       onPlanStarted?.(id);
       window.location.hash = planRunHref(id, embedded);
@@ -603,10 +654,26 @@ function LivePlannerView({
     }
   };
 
+  const handleResumeRun = async (planId: string) => {
+    setResuming(true);
+    setError('');
+    try {
+      await plannerApi.resume(planId);
+      sawLiveIdsRef.current.add(planId);
+      await refreshRuns();
+      setPollTrigger((n) => n + 1);
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+    } finally {
+      setResuming(false);
+    }
+  };
+
   const handleYamlUpload = async (file: File | undefined) => {
     if (!file) return;
     try {
       const text = await file.text();
+      customYamlDirtyRef.current = true;
       setCustomYaml(text);
       setError('');
     } catch (err) {
@@ -789,7 +856,11 @@ function LivePlannerView({
                 type="file"
                 accept=".yaml,.yml"
                 style={{ display: 'none' }}
-                onChange={(e) => void handleYamlUpload(e.target.files?.[0])}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  void handleYamlUpload(file);
+                }}
                 data-testid="factory-planner-upload-yaml"
               />
             </label>
@@ -797,14 +868,20 @@ function LivePlannerView({
           <textarea
             className="planner-json-textarea"
             value={customYaml}
-            onChange={(e) => setCustomYaml(e.target.value)}
+            onChange={(e) => {
+              customYamlDirtyRef.current = true;
+              setCustomYaml(e.target.value);
+            }}
             spellCheck={false}
           />
           <div className="planner-btn-row">
             <button
               type="button"
               className="planner-btn"
-              onClick={() => setCustomYaml(composeSampleYaml)}
+              onClick={() => {
+                customYamlDirtyRef.current = true;
+                setCustomYaml(composeSampleYaml);
+              }}
               data-testid="factory-planner-load-compose"
             >
               {t('factoryPlanner.customInput.loadMuseSpark')}
@@ -822,7 +899,10 @@ function LivePlannerView({
               <button
                 type="button"
                 className="planner-btn"
-                onClick={() => setCustomYaml(chosenEntry.raw_yaml ?? '')}
+                onClick={() => {
+                  customYamlDirtyRef.current = false;
+                  setCustomYaml(chosenEntry.raw_yaml ?? '');
+                }}
               >
                 {t('factoryPlanner.customInput.reset')}
               </button>
@@ -849,7 +929,13 @@ function LivePlannerView({
       <section className="factory-main" data-testid="factory-planner-main">
         {error && <div className="factory-error" role="alert">{error}</div>}
         {detail ? (
-          <PlanView detail={detail} capsuleNameById={capsuleNameById} onSendToScheduler={onSendToScheduler} />
+          <PlanView
+            detail={detail}
+            capsuleNameById={capsuleNameById}
+            onSendToScheduler={onSendToScheduler}
+            onResume={(id) => void handleResumeRun(id)}
+            resuming={resuming || busy.length > 0}
+          />
         ) : (
           <div className="factory-planner-view">
             <PipelineStepper detail={null} />
@@ -874,13 +960,18 @@ function PipelineStepper({ detail }: { detail: PlanDetail | null }) {
   const hasReq = Boolean(detail?.requirements || detail?.status.requirements_id);
   const hasSelection = Boolean(detail?.selection);
   const hasIr = Boolean(detail?.ir);
-  const hasCompile = Boolean(detail?.derivation?.length || detail?.plan);
+  const hasCompile = Boolean(
+    detail?.derivation?.length
+    || detail?.plan
+    || (lastRound && (lastRound.layer === 'static' || lastRound.layer === 'tla' || lastRound.layer === 'passed')),
+  );
   const staticFailed = lastRound?.layer === 'static' || lastRound?.layer === 'ir' || lastRound?.layer === 'parse';
   const tlcFailed = lastRound?.layer === 'tla';
   const hasVerifiedJson = Boolean(detail?.outputs?.['graph.json']);
-  const hasGraphTla = Boolean(detail?.outputs?.['graph.tla'] || detail?.graph_tla_info?.present);
+  const hasGraphTla = Boolean(detail?.outputs?.['graph.tla'] && detail?.graph_tla_info?.present);
   const hasDeliverable = hasVerifiedJson || hasGraphTla;
   const succeeded = state === 'succeeded';
+  const awaitingCc = state === 'awaiting_cc';
 
   const steps: Array<{ id: string; title: string; state: StepState; detail: string }> = [
     {
@@ -892,16 +983,18 @@ function PipelineStepper({ detail }: { detail: PlanDetail | null }) {
     {
       id: 'selection',
       title: t('factoryPlanner.pipeline.selection'),
-      state: hasSelection ? 'done' : isRunning && hasReq ? 'active' : 'pending',
-      detail: detail?.selection
-        ? `${detail.selection.candidates.length} cc`
-        : 'CC Library',
+      state: awaitingCc ? 'error' : hasSelection ? 'done' : isRunning && hasReq ? 'active' : 'pending',
+      detail: awaitingCc
+        ? `Missing ${(detail?.status.missing_capabilities ?? detail?.cc_request?.missing_capabilities ?? []).length || 1} CC`
+        : detail?.selection
+          ? `${detail.selection.candidates.length} cc`
+          : 'CC Library',
     },
     {
       id: 'ir',
       title: t('factoryPlanner.pipeline.planIr'),
       state: hasIr ? 'done' : isRunning && phase === 'model' ? 'active' : state === 'rejected' ? 'error' : 'pending',
-      detail: detail?.ir?.steps?.length ? `${detail.ir.steps.length} steps` : 'Autonomous Steps',
+      detail: Array.isArray(detail?.ir?.steps) && detail.ir.steps.length ? `${detail.ir.steps.length} steps` : 'Autonomous Steps',
     },
     {
       id: 'compile',
@@ -912,7 +1005,7 @@ function PipelineStepper({ detail }: { detail: PlanDetail | null }) {
     {
       id: 'static',
       title: t('factoryPlanner.pipeline.staticChecks'),
-      state: succeeded || hasDeliverable || (lastRound && !staticFailed)
+      state: succeeded || hasDeliverable || (lastRound && !staticFailed && lastRound.layer !== 'missing_capabilities' && lastRound.layer !== 'unrealizable')
         ? 'done'
         : staticFailed
           ? 'error'
@@ -931,7 +1024,7 @@ function PipelineStepper({ detail }: { detail: PlanDetail | null }) {
           : isRunning && phase === 'checking'
             ? 'active'
             : 'pending',
-      detail: detail?.verification
+      detail: Array.isArray(detail?.verification?.runs) && detail.verification.runs.length
         ? `${detail.verification.runs.map((r) => r.run).join(' + ')}`
         : 'Internal Safety + Delivery',
     },
@@ -967,10 +1060,14 @@ function PlanView({
   detail,
   capsuleNameById,
   onSendToScheduler,
+  onResume,
+  resuming = false,
 }: {
   detail: PlanDetail;
   capsuleNameById: Map<string, string>;
   onSendToScheduler?: (planId: string, detail: PlanDetail) => void;
+  onResume?: (planId: string) => void;
+  resuming?: boolean;
 }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
@@ -978,8 +1075,12 @@ function PlanView({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingGraph, setDownloadingGraph] = useState(false);
 
+  useEffect(() => {
+    setDownloadError(null);
+  }, [detail.id]);
+
   const handleDownloadGraphJson = useCallback(async () => {
-    if (status.state !== 'succeeded' || detail.verification?.passed === false) {
+    if (status.state !== 'succeeded' || !detail.verification?.passed) {
       setDownloadError('graph.json is only available after static checks and TLC verification pass.');
       return;
     }
@@ -1009,8 +1110,8 @@ function PlanView({
                       verification: {
                         static_checks: { passed: true, warnings: status.warnings ?? [] },
                         tlc: {
-                          passed: detail.verification.passed,
-                          runs: detail.verification.runs,
+                          passed: Boolean(detail.verification.passed),
+                          runs: detail.verification.runs ?? [],
                           ...(detail.verification.spec_sha256 ? { spec_sha256: detail.verification.spec_sha256 } : {}),
                         },
                       },
@@ -1036,7 +1137,7 @@ function PlanView({
     } finally {
       setDownloadingGraph(false);
     }
-  }, [detail.graph, detail.id, detail.verification, status.state, status.warnings]);
+  }, [detail.graph, detail.id, detail.outputs, detail.verification, status.state, status.warnings]);
 
   const graph = useMemo(() => (detail.graph ? detectGraph(detail.graph) : null), [detail.graph]);
   const caught = detail.rounds.filter((round) => round.problems.length > 0).length;
@@ -1071,6 +1172,47 @@ function PlanView({
       </header>
       {status.error && <p className="factory-error" role="alert">{status.error}</p>}
 
+      {(status.state === 'awaiting_cc' || status.state === 'interrupted') && (
+        <section className="factory-planner-block" data-testid="factory-planner-awaiting-cc">
+          <div className="factory-detail-header" style={{ marginBottom: 8 }}>
+            <div>
+              <h3 style={{ margin: 0 }}>
+                {status.state === 'awaiting_cc' ? 'Awaiting Capability Capsule(s)' : 'Planning Interrupted'}
+              </h3>
+              <p className="factory-muted" style={{ margin: '4px 0 0' }}>
+                {status.state === 'awaiting_cc'
+                  ? 'Install or register the missing CCv2 bundle(s) in the CC Library, then resume planning.'
+                  : 'Planning stopped before completion; you can resume this run cleanly.'}
+              </p>
+            </div>
+            {onResume && (
+              <button
+                type="button"
+                className="planner-btn is-primary"
+                disabled={resuming}
+                onClick={() => onResume(detail.id)}
+                data-testid="factory-planner-resume-btn"
+              >
+                {resuming ? 'Resuming…' : 'Resume Planning'}
+              </button>
+            )}
+          </div>
+          {((status.missing_capabilities ?? detail.cc_request?.missing_capabilities ?? []).length > 0) && (
+            <p style={{ margin: '6px 0' }}>
+              <strong>Missing capabilities:</strong>{' '}
+              {(status.missing_capabilities ?? detail.cc_request?.missing_capabilities ?? []).map((cap, idx) => (
+                <code key={`${cap}-${idx}`} style={{ marginRight: 6 }}>{cap}</code>
+              ))}
+            </p>
+          )}
+          {((status.blocked_obligations ?? detail.cc_request?.blocked_obligations ?? []).length > 0) && (
+            <p className="factory-muted" style={{ margin: '4px 0 0' }}>
+              Blocked obligations: {(status.blocked_obligations ?? detail.cc_request?.blocked_obligations ?? []).join(', ')}
+            </p>
+          )}
+        </section>
+      )}
+
       {status.state === 'succeeded' && (
         <section className="factory-planner-value" data-testid="factory-planner-value">
           <h3>{t('factoryPlanner.value.title')}</h3>
@@ -1081,7 +1223,7 @@ function PlanView({
             <Tile label={t('factoryPlanner.value.states')} value={formatCount(states)} />
             <Tile label={t('factoryPlanner.value.duration')} value={`${seconds(status.started, status.finished) ?? '—'} s`} />
           </div>
-          {detail.verification && <Proof runs={detail.verification.runs} />}
+          {Array.isArray(detail.verification?.runs) && <Proof runs={detail.verification.runs} />}
         </section>
       )}
 
@@ -1112,16 +1254,28 @@ function PlanView({
               </button>
             )}
             {hasVerifiedJson ? (
-              <button
-                type="button"
-                disabled={downloadingGraph}
-                onClick={() => void handleDownloadGraphJson()}
-                className="planner-btn"
-                data-testid="factory-planner-download-graph-json"
-              >
-                <Download size={14} aria-hidden />
-                {t('factoryPlanner.downloadGraphJson')}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={downloadingGraph}
+                  onClick={() => void handleDownloadGraphJson()}
+                  className="planner-btn"
+                  data-testid="factory-planner-download-graph-json"
+                >
+                  <Download size={14} aria-hidden />
+                  {t('factoryPlanner.downloadGraphJson')}
+                </button>
+                <a
+                  href={plannerApi.bundleJsonUrl(detail.id)}
+                  download={`${detail.id}-bundle.json`}
+                  className="planner-btn"
+                  data-testid="factory-planner-download-bundle"
+                  title="Download 4-file Stage 3 deliverable bundle (graph, contract, plan, task)"
+                >
+                  <Download size={14} aria-hidden />
+                  4-File Bundle
+                </a>
+              </>
             ) : (
               <a
                 href={plannerApi.graphTlaUrl(detail.id)}
@@ -1163,13 +1317,13 @@ function PlanView({
           <div className="factory-planner-graph"><GraphViewer graph={graph} /></div>
         </section>
       )}
-      {detail.verification && <ExecutionContract model={detail.verification.execution_model} />}
+      {detail.verification?.execution_model && <ExecutionContract model={detail.verification.execution_model} />}
       {detail.comparison && <ComparisonView comparison={detail.comparison} />}
 
       <section className="factory-planner-block">
         <h3>{t('factoryPlanner.rounds')}</h3>
         <ol className="factory-planner-rounds" data-testid="factory-planner-rounds">
-          {detail.rounds.map((round) => <RoundView key={round.round} plan={detail.id} round={round} />)}
+          {detail.rounds.map((round) => <RoundView key={`${detail.id}-${round.round}`} plan={detail.id} round={round} />)}
         </ol>
       </section>
 
@@ -1220,13 +1374,33 @@ function Decisions({
 }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
-  const chosen = new Map((ir?.selected_capsules ?? []).map((b) => [b.capsule, b]));
-  const preflight = new Map((ir?.preflight ?? []).map((p) => [p.unit, p]));
+  const selectedCaps = Array.isArray(ir?.selected_capsules)
+    ? ir.selected_capsules.filter((b): b is { capsule: string; why: string } => Boolean(b && typeof b === 'object' && typeof b.capsule === 'string'))
+    : [];
+  const preflightItems = Array.isArray(ir?.preflight)
+    ? ir.preflight.filter((p): p is { unit?: string; part?: string; add: boolean; why: string } => Boolean(p && typeof p === 'object'))
+    : [];
+  const irUnits = Array.isArray(ir?.units)
+    ? ir.units.filter((u): u is { id: string; capsules: string[] } => Boolean(u && typeof u === 'object' && typeof u.id === 'string'))
+    : [];
+  const irSteps = Array.isArray(ir?.steps)
+    ? ir.steps.filter((s): s is PlanStep => Boolean(s && typeof s === 'object' && typeof s.id === 'string'))
+    : [];
+  const irPriority = Array.isArray(ir?.priority)
+    ? ir.priority.filter((pair): pair is string[] => Array.isArray(pair) && pair.length >= 2)
+    : [];
+  const chosen = new Map(selectedCaps.map((b) => [b.capsule, b]));
+  const preflight = new Map<string, { unit?: string; part?: string; add: boolean; why: string }>();
+  for (const p of preflightItems) {
+    if (typeof p.unit === 'string' && p.unit) preflight.set(p.unit, p);
+    if (typeof p.part === 'string' && p.part) preflight.set(p.part, p);
+  }
   const selectedUnits = new Set(
-    ir?.units?.map((u) => u.id)
-      ?? (ir?.selected_capsules ?? []).map((s) => selection.candidates.find((c) => c.capsule === s.capsule)?.unit).filter(Boolean)
+    irUnits.length > 0
+      ? irUnits.map((u) => u.id)
+      : selectedCaps.map((s) => selection.candidates.find((c) => c.capsule === s.capsule)?.unit).filter(Boolean)
   );
-  const shownRisks = selection.risks.filter((r) => selectedUnits.size === 0 || selectedUnits.has(r.unit));
+  const shownRisks = (selection.risks ?? []).filter((r) => selectedUnits.size === 0 || selectedUnits.has(r.unit));
 
   const renderCapsuleLink = (capsuleId: string) => {
     const resolvedName = capsuleNameById.get(capsuleId);
@@ -1244,10 +1418,10 @@ function Decisions({
     <section className="factory-planner-block" data-testid="factory-planner-decisions">
       <h3>{t('factoryPlanner.decisions.title')}</h3>
       <p className="factory-muted">{t('factoryPlanner.decisions.lead')}</p>
-      {ir?.unrealizable && (
+      {ir?.unrealizable && typeof ir.unrealizable === 'object' && (
         <p className="factory-error">{ir.unrealizable.why}</p>
       )}
-      {ir?.steps && ir.steps.length > 0 && (
+      {irSteps.length > 0 && (
         <>
           <h4>{t('factoryPlanner.decisions.steps')}</h4>
           <table className="factory-planner-table">
@@ -1261,26 +1435,30 @@ function Decisions({
               </tr>
             </thead>
             <tbody>
-              {ir.steps.map((step) => (
-                <tr key={step.id} className="factory-planner-picked">
-                  <td><code>{step.id}</code></td>
-                  <td><code>{step.kind}</code></td>
-                  <td className="factory-muted">{step.depends_on?.length ? step.depends_on.join(', ') : '—'}</td>
-                  <td>
-                    {step.capsules?.length ? (
-                      <div className="factory-planner-step-ccs">
-                        {step.capsules.map((cid, idx) => (
-                          <span key={`${step.id}-${cid}`}>
-                            {idx > 0 ? ', ' : ''}
-                            {renderCapsuleLink(cid)}
-                          </span>
-                        ))}
-                      </div>
-                    ) : '—'}
-                  </td>
-                  <td>{step.objective}</td>
-                </tr>
-              ))}
+              {irSteps.map((step, sIdx) => {
+                const deps = Array.isArray(step.depends_on) ? step.depends_on : [];
+                const caps = Array.isArray(step.capsules) ? step.capsules.filter((c): c is string => typeof c === 'string') : [];
+                return (
+                  <tr key={`${step.id}-${sIdx}`} className="factory-planner-picked">
+                    <td><code>{step.id}</code></td>
+                    <td><code>{step.kind}</code></td>
+                    <td className="factory-muted">{deps.length ? deps.join(', ') : '—'}</td>
+                    <td>
+                      {caps.length ? (
+                        <div className="factory-planner-step-ccs">
+                          {caps.map((cid, idx) => (
+                            <span key={`${step.id}-${cid}-${idx}`}>
+                              {idx > 0 ? ', ' : ''}
+                              {renderCapsuleLink(cid)}
+                            </span>
+                          ))}
+                        </div>
+                      ) : '—'}
+                    </td>
+                    <td>{step.objective}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </>
@@ -1316,10 +1494,10 @@ function Decisions({
         <>
           <h4>{t('factoryPlanner.decisions.preflight')}</h4>
           <ul className="factory-planner-problems">
-            {shownRisks.map((risk) => {
-              const decision = preflight.get(risk.unit);
+            {shownRisks.map((risk, rIdx) => {
+              const decision = preflight.get(risk.unit) ?? preflight.get(risk.capsule);
               return (
-                <li key={risk.unit}>
+                <li key={`${risk.unit}-${risk.capsule}-${rIdx}`}>
                   <strong>{risk.unit}</strong>: {risk.detail} →{' '}
                   {decision ? `${decision.add ? t('factoryPlanner.decisions.add') : t('factoryPlanner.decisions.skip')} — ${decision.why}` : '—'}
                 </li>
@@ -1360,29 +1538,32 @@ function Decisions({
           </ul>
         </>
       )}
-      {ir?.units && ir.units.length > 0 && (
+      {irUnits.length > 0 && (
         <>
           <h4>{t('factoryPlanner.decisions.units')}</h4>
           <ul className="factory-planner-options">
-            {ir.units.map((u) => (
-              <li key={u.id}>
-                <code>{u.id}</code>:{' '}
-                {u.capsules.map((cid, idx) => (
-                  <span key={cid}>
-                    {idx > 0 ? ', ' : ''}
-                    {renderCapsuleLink(cid)}
-                  </span>
-                ))}
-              </li>
-            ))}
+            {irUnits.map((u, uIdx) => {
+              const uCaps = Array.isArray(u.capsules) ? u.capsules.filter((c): c is string => typeof c === 'string') : [];
+              return (
+                <li key={`${u.id}-${uIdx}`}>
+                  <code>{u.id}</code>:{' '}
+                  {uCaps.map((cid, idx) => (
+                    <span key={`${cid}-${idx}`}>
+                      {idx > 0 ? ', ' : ''}
+                      {renderCapsuleLink(cid)}
+                    </span>
+                  ))}
+                </li>
+              );
+            })}
           </ul>
         </>
       )}
-      {ir?.priority && ir.priority.length > 0 && (
+      {irPriority.length > 0 && (
         <>
           <h4>{t('factoryPlanner.decisions.priority')}</h4>
           <ul className="factory-planner-options">
-            {ir.priority.map((pair, idx) => (
+            {irPriority.map((pair, idx) => (
               <li key={`${pair.join('-')}-${idx}`}>{pair[0]} → {pair[1]}</li>
             ))}
           </ul>
@@ -1435,14 +1616,14 @@ function Proof({ runs }: { runs: TlcRun[] }) {
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   return (
     <div className="factory-planner-proof">
-      {runs.map((run) => (
+      {(runs ?? []).map((run) => (
         <div key={run.run}>
           <p>
             <strong>{t(`factoryPlanner.tlcRun.${run.run}`)}</strong>{' · '}
             {t('factoryPlanner.tlcStats', { states: formatCount(run.distinct_states), seconds: run.seconds })}
           </p>
           <ul className="factory-planner-chips">
-            {run.checked.map((name) => <li key={name} title={t(`factoryPlanner.property.${name}`, name)}>✓ {name}</li>)}
+            {(run.checked ?? []).map((name) => <li key={name} title={t(`factoryPlanner.property.${name}`, name)}>✓ {name}</li>)}
           </ul>
         </div>
       ))}
@@ -1453,18 +1634,20 @@ function Proof({ runs }: { runs: TlcRun[] }) {
 function ExecutionContract({ model }: { model: ExecutionModel }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
+  const limits = model?.limits ?? {};
+  const exclusive = model?.exclusive ?? {};
   return (
     <section className="factory-planner-block" data-testid="factory-planner-contract">
       <h3>{t('factoryPlanner.contractTitle')}</h3>
-      <p className="factory-muted">{t('factoryPlanner.maxParallel', { n: model.max_parallel })}</p>
+      <p className="factory-muted">{t('factoryPlanner.maxParallel', { n: model?.max_parallel ?? '—' })}</p>
       <table className="factory-planner-table">
         <thead><tr><th>{t('factoryPlanner.node')}</th><th>{t('factoryPlanner.limit')}</th><th>{t('factoryPlanner.exclusive')}</th></tr></thead>
         <tbody>
-          {Object.keys(model.limits).map((node) => (
+          {Object.keys(limits).map((node) => (
             <tr key={node}>
               <td><code>{node}</code></td>
-              <td>{model.limits[node]}</td>
-              <td>{(model.exclusive[node] ?? []).join(', ') || '—'}</td>
+              <td>{limits[node]}</td>
+              <td>{(exclusive[node] ?? []).join(', ') || '—'}</td>
             </tr>
           ))}
         </tbody>
@@ -1511,18 +1694,36 @@ function RoundView({ plan, round }: { plan: string; round: PlanRound }) {
   const [open, setOpen] = useState<'prompt' | 'reply' | 'tla' | null>(null);
   const [text, setText] = useState<RoundText | null>(null);
   const [error, setError] = useState('');
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setOpen(null);
+    setText(null);
+    setError('');
+  }, [plan, round.round]);
+
   const show = async (name: 'prompt' | 'reply' | 'tla') => {
     if (open === name) {
+      reqSeqRef.current += 1;
       setOpen(null);
+      setText(null);
+      setError('');
       return;
     }
+    const seq = ++reqSeqRef.current;
     setOpen(name);
     setText(null);
     setError('');
     try {
-      setText(await plannerApi.roundText(plan, round.round, name));
+      const next = await plannerApi.roundText(plan, round.round, name);
+      if (reqSeqRef.current === seq) {
+        setText(next);
+      }
     } catch (err) {
-      setError(String(err instanceof Error ? err.message : err));
+      if (reqSeqRef.current === seq) {
+        setError(String(err instanceof Error ? err.message : err));
+      }
     }
   };
   const layer = round.error ? 'error' : round.layer ?? (round.finished ? 'passed' : 'pending');
@@ -1534,16 +1735,16 @@ function RoundView({ plan, round }: { plan: string; round: PlanRound }) {
         {round.nodes ? ` · ${t('factoryPlanner.roundNodes', { n: round.nodes })}` : ''}
       </p>
       {round.error && <p className="factory-error">{round.error}</p>}
-      {round.problems.length > 0 && (
+      {(round.problems ?? []).length > 0 && (
         <>
           <p className="factory-muted">{t('factoryPlanner.problems')}</p>
-          <ul className="factory-planner-problems">{round.problems.map((p) => <li key={p}>{p}</li>)}</ul>
+          <ul className="factory-planner-problems">{round.problems.map((p, idx) => <li key={`${idx}-${p}`}>{p}</li>)}</ul>
         </>
       )}
-      {round.warnings.length > 0 && (
-        <ul className="factory-planner-warnings">{round.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+      {(round.warnings ?? []).length > 0 && (
+        <ul className="factory-planner-warnings">{round.warnings.map((w, idx) => <li key={`${idx}-${w}`}>{w}</li>)}</ul>
       )}
-      {round.verification?.runs.map((run) => (
+      {(round.verification?.runs ?? []).map((run) => (
         <p key={run.run} className="factory-muted">
           TLC {t(`factoryPlanner.tlcRun.${run.run}`)} · {run.passed ? '✓' : '✗'} ·{' '}
           {t('factoryPlanner.tlcStats', { states: formatCount(run.distinct_states), seconds: run.seconds })}

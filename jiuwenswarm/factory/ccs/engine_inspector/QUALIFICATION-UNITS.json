@@ -1,0 +1,16 @@
+{
+  "format": "factory-verification-units/1",
+  "implementation_modules": [
+    "jiuwenswarm.factory.ccs.engine_inspector.measure"
+  ],
+  "units": [
+    {
+      "id": "executable-measurement-v1",
+      "capabilities": [
+        "measure_executable"
+      ],
+      "checker": "factory.executable_measurement.v1",
+      "claim": "The shipped measurement implementation can read this task\u2019s admitted OCI executable and reproduce the pinned SHA-256. Actor dispatch and its independent checker are evaluated by the running node."
+    }
+  ]
+}

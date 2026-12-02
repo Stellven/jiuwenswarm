@@ -3,14 +3,27 @@
 !jiuwenswarm/__init__.py
 !jiuwenswarm/factory/
 !jiuwenswarm/ccv2/
+# The agent request schema the controller turns are written in (stdlib only).
+!jiuwenswarm/common/__init__.py
+!jiuwenswarm/common/schema/
+!jiuwenswarm/common/mode_matrix.py
+!jiuwenswarm/common/work_mode.py
 !deploy/spark/
 !deploy/factory/
 !tests/__init__.py
 !tests/conftest.py
 !tests/benchmark_case_assets.py
 !tests/factory/
+# Smoke scripts that run inside the image (deploy/factory/smoke.sh).
+!scripts/factory/smoke_*.py
+# Offline demo entry point and the scripts it invokes.
+!scripts/factory/demos.py
+!scripts/factory/drill_repair.py
+!scripts/factory/make_muse_2bit_demo_r8.py
 # Contract inputs named by repo_path.
 !ops/spark/prompts/
 **/__pycache__/
 **/*.pyc
 **/.pytest_cache/
+deploy/factory/secrets/
+deploy/factory/workspace/

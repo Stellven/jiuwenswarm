@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_muse_nvfp4_reader
-version: 1.2.1
+version: 1.3.3
 materials:
   guide:
     path: GUIDE.md
@@ -94,10 +94,11 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   inspect_scale_layout:
+    guarantees: [fresh_verdict]
     does: Read a ModelOpt NVFP4 checkpoint's index and shard headers (never tensor data) and return the
       role-by-role scale inventory - packed weight, block scale, global scale_2 and input scale with dtypes and
-      shapes, quantized and excluded layers, layout problems and findings. A helper for the worker; verify_pack
-      only cross-checks it against the checkpoint.
+      shapes, quantized and excluded layers, layout problems and findings. The source pin gate requires every
+      indexed header. Use scale_inventory for an exploratory inventory of selected headers.
     takes:
       index:
         kind: text
@@ -126,8 +127,8 @@ capabilities:
   scale_inventory:
     does: Read a ModelOpt NVFP4 checkpoint's index and shard headers (never tensor data) and return the
       role-by-role scale inventory - packed weight, block scale, global scale_2 and input scale with dtypes and
-      shapes, quantized and excluded layers, layout problems and findings. A helper for the worker; verify_pack
-      only cross-checks it against the checkpoint.
+      shapes, quantized and excluded layers, layout problems and findings. The source pin gate requires every
+      indexed header. Use scale_inventory for an exploratory inventory of selected headers.
     takes:
       index:
         kind: text

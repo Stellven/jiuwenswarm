@@ -5,6 +5,7 @@ TaskInput-compiled graphs (1-capsule, multi-capsule M1/M2/M3, and Muse mixed CCs
 Needs Java 11+ and tla2tools.jar (FACTORY_TLA2TOOLS or third_party/tlaplus).
 """
 import copy
+import json
 
 import pytest
 
@@ -151,7 +152,9 @@ def test_compiled_single_and_multi_capsule_plans_are_proven(tmp_path):
 
 
 def test_muse_reviewed_and_compiled_graphs_are_proven(tmp_path):
-    c = contract.load('muse-q2-ttft-v2')
+    task_path = SHIPPED.parent / 'tasks' / 'muse-q2-ttft.json'
+    task = json.loads(task_path.read_text(encoding='utf-8'))
+    c = contract.load_for_task(task, task['contract_id'])
     reviewed = copy.deepcopy(c['extensions']['factory.node-contracts'])
     res_rev = tla_check.check(reviewed, tmp_path / 'muse-reviewed')
     assert res_rev['passed'] and res_rev['runs'][0]['distinct_states'] > 1000

@@ -90,6 +90,7 @@ def inventory(index_path, headers=None, url=None, url_shards=()):
     for no in url_shards:
         shard = shard_for(f"{int(no):05d}", shards)
         read[shard] = read_remote_header(url.rstrip("/") + "/" + shard)
+    problems = []
     tensors = {}
     for shard, header in read.items():
         for name, meta in header.items():
@@ -102,10 +103,36 @@ def inventory(index_path, headers=None, url=None, url_shards=()):
             layer = int(m["layer"])
             layers.add(layer)
             slot = experts.setdefault(layer, {}).setdefault(m["proj"], {})
+            if shard in read and name not in read[shard]:
+                problems.append(f"{name} is absent from its indexed header {shard}")
             slot[ROLE[m["suffix"]]] = tensors.get(name, {"file": shard})
-    quantized = sorted(l for l, p in experts.items() if all("block_scale" in v for v in p.values()))
+    quantized = sorted(layer for layer, projections in experts.items()
+                       if any("block_scale" in slot or "global_scale" in slot or
+                              slot.get("packed_weight", {}).get("dtype") == "U8"
+                              for slot in projections.values()))
     excluded = sorted(l for l in experts if l not in quantized)
 
+    for layer, projs in experts.items():
+        if set(projs) != {"gate_up", "down"}:
+            problems.append(f"layer {layer}: incomplete stacked expert projections")
+    for layer in quantized:
+        for proj, slot in experts[layer].items():
+            w, s, s2 = slot.get("packed_weight", {}), slot.get("block_scale", {}), slot.get("global_scale", {})
+            for role in ("packed_weight", "block_scale", "global_scale"):
+                if role not in slot:
+                    problems.append(f"layer {layer} {proj}: missing {role} in the index")
+            if "shape" not in w or "shape" not in s:
+                continue
+            e, rows, packed = w["shape"]
+            if w["dtype"] != "U8" or s["dtype"] != "F8_E4M3" or s["shape"] != [e, rows, packed * 2 // 16]:
+                problems.append(f"layer {layer} {proj}: weight {w['dtype']} {w['shape']}, block scale {s['dtype']} {s['shape']}")
+            inp = slot.get("input_scale", {})
+            if "shape" in inp and (inp["dtype"] != "F32" or inp["shape"] not in ([e], [e, 2] if proj == "gate_up" else [e, 1])):
+                problems.append(f"layer {layer} {proj}: invalid input scale {inp}")
+            if "shape" in s2:
+                want = [e, 2] if proj == "gate_up" else [e]
+                if s2["shape"] != want or s2["dtype"] != "F32":
+                    problems.append(f"layer {layer} {proj}: weight_scale_2 {s2['dtype']} {s2['shape']}, expected F32 {want}")
     roles, findings = {}, []
     for layer, projs in sorted(experts.items()):
         for proj, slot in projs.items():
@@ -116,19 +143,6 @@ def inventory(index_path, headers=None, url=None, url_shards=()):
                 sig = f"{meta['dtype']} {meta['shape']}"
                 roles.setdefault(key, {}).setdefault(sig, 0)
                 roles[key][sig] += 1
-    problems = []
-    for layer in quantized:
-        for proj, slot in experts[layer].items():
-            w, s, s2 = slot.get("packed_weight", {}), slot.get("block_scale", {}), slot.get("global_scale", {})
-            if "shape" not in w or "shape" not in s:
-                continue
-            e, rows, packed = w["shape"]
-            if w["dtype"] != "U8" or s["dtype"] != "F8_E4M3" or s["shape"] != [e, rows, packed * 2 // 16]:
-                problems.append(f"layer {layer} {proj}: weight {w['dtype']} {w['shape']}, block scale {s['dtype']} {s['shape']}")
-            if "shape" in s2:
-                want = [e, 2] if proj == "gate_up" else [e]
-                if s2["shape"] != want or s2["dtype"] != "F32":
-                    problems.append(f"layer {layer} {proj}: weight_scale_2 {s2['dtype']} {s2['shape']}, expected F32 {want}")
     seen = {k: v for k, v in roles.items()}
     if any(k == "gate_up.global_scale" and any("[" in s and ", 2]" in s for s in v) for k, v in seen.items()):
         findings.append("gate_up_proj_weight_scale_2 is [E, 2]: column 0 scales the gate half, column 1 the up half "

@@ -305,3 +305,25 @@ def test_operator_hold_release_and_reopen_keep_upstream(graph_store):
     graph = patch(store, {'update': [{'node_id': 'b', 'state': 'ready', 'attempt_ids': ['retry']}]}, graph['rev'])
     assert reconcile_patch(graph, {'job': dict(job, state='failed'), 'retry': dict(retry, state='running')})['update'][0]['state'] == 'running'
     assert replay('t', graph['history']) == graph == plan_get(graph_store, 't')
+
+
+def test_historical_check_replays_but_new_stageless_checks_are_refused(graph_store):
+    check = {'verifier': 'test.build_thing.verify'}
+    addition = {'add': [node('legacy', check=check)]}
+    with pytest.raises(ValueError, match='requires a stage'):
+        patch(graph_store, addition)
+    # Import the observation as a prior host wrote it, before stages were required.
+    graph_store.append_observation('t', dict(kind='taskgraph_patch', values=dict(
+        rev=1, parent_rev=0, origin='decision', decision_rev=1, patch=addition)))
+    graph = plan_get(graph_store, 't')
+    assert graph['nodes'][0]['check'] == check
+    assert from_records(graph_store.dump('t')) == graph
+
+    from jiuwenswarm.factory import scheduler
+    from jiuwenswarm.factory.node_check import CheckError, NodeChecks
+    reason = r'Node legacy.*requires a stage.*test\.build_thing\.verify'
+    with pytest.raises(ValueError, match=reason):
+        with scheduler.admitted(graph_store, 't', 'builder.submit', {'node_id': 'legacy', 'idem_key': 'k'}):
+            pytest.fail('historical check admitted at dispatch')
+    with pytest.raises(CheckError, match=reason):
+        NodeChecks(graph_store).start('t', 'legacy', background=False)

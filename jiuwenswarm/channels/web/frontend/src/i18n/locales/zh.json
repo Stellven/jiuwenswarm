@@ -5174,6 +5174,8 @@
       "static": "静态检查未通过",
       "tla": "TLC 找到反例",
       "init": "init 关口拒绝",
+      "missing_capabilities": "缺少能力胶囊",
+      "unrealizable": "需求不可实现",
       "passed": "已证明",
       "error": "模型调用失败",
       "pending": "进行中"
@@ -5267,7 +5269,7 @@
   "softwareFactory": {
     "title": "软件工厂",
     "subtitle": "端到端形式化流水线 · 意图编译器 → 任务图规划器 → 分阶段调度器",
-    "autoChain": "自动串联推进阶段",
+    "autoChain": "一键端到端自动推进",
     "views": {
       "pipeline": "流水线工作台",
       "capsules": "能力胶囊库",
@@ -5283,7 +5285,7 @@
       "planner": {
         "num": "02",
         "title": "形式化规划器",
-        "subtitle": "70 胶囊能力选择 + M1/M2 静态 + 双遍 TLC → graph.json"
+        "subtitle": "{{catalogLabel}} 能力选择 + M1/M2 静态 + 双遍 TLC → graph.json"
       },
       "scheduler": {
         "num": "03",
@@ -5304,6 +5306,12 @@
       "decisionsLabel": "可选：自定义 decisions.json 覆盖",
       "compileBtn": "编译并校验意图契约",
       "compiling": "正在编译…",
+      "oneClickE2EBtn": "一键运行端到端流水线 (意图 → 规划 → 实时调度)",
+      "autoFillTitle": "一键填充官方任务示例 (4 项标准任务)",
+      "targetField": "目标硬件配置",
+      "slugField": "契约标识",
+      "repoField": "引擎代码仓库",
+      "revisionField": "锁定提交 SHA",
       "history": "意图编译记录",
       "empty": "暂无编译记录。请选择预设或输入自然语言需求开始编译。",
       "zeroFindings": "check_core.py · 0 项问题",
@@ -5318,16 +5326,16 @@
     },
     "scheduler": {
       "title": "分阶段运行时调度器",
-      "description": "零下游 JVM 接收经 TLC 证明的 graph.json，结合 70 个实时能力胶囊完成节点终态绑定并驱动执行。",
+      "description": "接收经 TLC 证明的四文件交付包，结合实时 {{catalogLabel}} 能力胶囊库完成节点终态绑定并驱动执行。",
       "incomingTitle": "从已验证 TaskGraph 初始化调度",
       "selectPlan": "已通过验证的规划记录",
-      "noVerifiedPlans": "暂无已完成的规划记录 —— 请先在第二阶段生成或上传已验证的 graph.json。",
+      "noVerifiedPlans": "暂无已完成的规划记录 —— 请先在第二阶段生成或粘贴已验证的四文件交付包。",
       "initBtn": "初始化调度运行",
       "initializing": "正在初始化…",
-      "uploadGraph": "或粘贴 / 上传已验证的 graph.json",
-      "initCustomBtn": "导入自定义 graph.json",
+      "uploadGraph": "或粘贴四文件交付包 ({graph, contract, plan, task})",
+      "initCustomBtn": "导入四文件交付包",
       "history": "已调度工厂运行",
-      "empty": "暂无调度运行。请从第二阶段发送已验证的 graph.json 初始化。",
+      "empty": "暂无调度运行。请从第二阶段发送已验证的交付包初始化。",
       "provenance": "形式化溯源链",
       "finalizeNext": "终态收敛下一个就绪节点",
       "finalizing": "正在收敛…",
@@ -5354,7 +5362,16 @@
       "diffTitle": "分阶段节点契约收敛 · Preliminary → Admitted Final Contract",
       "boundCcs": "已绑定能力胶囊 (Bound CCs)",
       "fieldDiff": "准入契约字段变更 (Diff)",
-      "briefTitle": "实时调度收敛简报 (Finalize Brief)"
+      "briefTitle": "实时调度收敛简报 (Finalize Brief)",
+      "modeLabel": "调度执行模式",
+      "modeLive": "live (独立源码检出 + 控制器 + 实验室评测)",
+      "modeRehearse": "rehearse (脱离前置依赖预演收敛)",
+      "finalDeliverables": {
+        "title": "工厂最终交付物与终态裁决",
+        "releaseTitle": "密封发布包 (factory.release/1)",
+        "labTitle": "实验室测量与核验 (factory.lab-report/1)",
+        "auditTitle": "审计账本与因果决策录像"
+      }
     }
   }
 }

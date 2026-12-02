@@ -9,12 +9,13 @@ import tarfile
 
 import pytest
 import jsonschema
-import yaml
 
-from jiuwenswarm.ccv2.ccv2 import load
 from jiuwenswarm.ccv2.agent_mcp import Catalog
+from jiuwenswarm.ccv2.ccv2 import load
+from jiuwenswarm.ccv2.roles import read_audience_roles
 from jiuwenswarm.factory import ab, components, contract, story, telemetry
 from jiuwenswarm.factory.api import dispatch
+from jiuwenswarm.factory.config import source
 from jiuwenswarm.factory.controller import Controller, configure_agent, validate_action
 from jiuwenswarm.factory.manager import Manager, AdmissionError, UploadConflict
 from jiuwenswarm.factory.monitor import engine_stack
@@ -30,10 +31,12 @@ IMAGE = 'sha256:' + 'a' * 64
 def test_component_materials_and_discovery(tmp_path):
     for name in NAMES:
         folder = CCS / 'expert_streaming/components' / name
-        load(folder / 'cc.yaml')
-        declaration = yaml.safe_load((folder / 'cc.yaml').read_text())
-        assert declaration['cc'] == '2' and 'bindings' not in declaration and 'capabilities' not in declaration
-        assert set(declaration) == {'cc', 'id', 'version', 'materials'}
+        declaration = load(folder / 'cc.yaml')
+        assert declaration['cc'] == '2'
+        roles = read_audience_roles(declaration, folder)
+        assert roles['capabilities'] == {'verify': {'kind': 'tool', 'for': 'checker'}}
+        assert roles['materials']['checker']['for'] == 'checker'
+        assert roles['materials']['component'] == {'kind': 'component', 'for': 'both'}
         for material in declaration['materials'].values():
             path = (folder / material['path']).resolve()
             assert path.is_relative_to(folder) and path.is_file()
@@ -53,7 +56,8 @@ def test_component_materials_and_discovery(tmp_path):
 
 
 def checkout():
-    candidates = [Path.home() / 'projects/siminfeng/ref/llama.cpp',
+    candidates = [Path(source('FACTORY_LLAMA_SOURCE')),
+                  Path.home() / 'projects/siminfeng/ref/llama.cpp',
                   Path.home() / '.jiuwenswarm-factory/agent-workspace/llama.cpp']
     for path in candidates:
         if path.is_dir() and subprocess.run(['git', '-C', str(path), 'cat-file', '-e', 'cf34d3113^{commit}'], capture_output=True).returncode == 0:

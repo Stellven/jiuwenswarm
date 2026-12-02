@@ -1,7 +1,9 @@
 cc: '2'
 id: factory.builder
-version: 1.1.3
+version: 1.3.1
 materials:
+  checker:
+    path: CHECKER.md
   methodology:
     path: JOB.md
   verification_units:
@@ -10,12 +12,22 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  verifier:
+    kind: native
+    command: ['{python}', '{bundle}/verify.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  verify_build:
+    using: verifier
+    does: Check the node-owned successful build and its retained executable and source identities. With image_start, cross-check the isolated version probe against the compiled binary.
+    takes: {attempt_id: text, node_id: text, target: text, build_target: text, image_start: {kind: json, optional: true}, image_output: {kind: text, optional: true}}
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read]
   submit:
     does: Submit a durable build job. For Spark llama-server image delivery, set request.verify_image
       to true to retain a GPU-free, network-isolated version and executable digest check. Inspect

@@ -90,10 +90,30 @@ def has_default_off(source, gate):
     ))
 
 
+# Classify the driver diagnostic separately from preprocessor include failures.
+def missing_compiler_tool(stderr):
+    match = re.search(
+        r"^[^:\n]+: (?:fatal )?error: (?:cannot execute ['‘]([^'’\n]+)['’]: "
+        r"(?:exec\w*: )?No such file or directory|cannot find ['‘]([^'’\n]+)['’])$",
+        stderr, re.MULTILINE,
+    )
+    return Path(match[1] or match[2]).name if match else None
+
+
+def missing_include(stderr):
+    errors = [line for line in stderr.splitlines() if "error:" in line]
+    if len(errors) == 1:
+        return re.fullmatch(r".+:\d+:\d+: fatal error: (.+): No such file or directory", errors[0])
+    return None
+
+
 def syntax_check(checkout, new_files, scratch, add):
+    if not new_files:
+        add("new_file_syntax", "skipped", "No new files", "compile")
+        return
     compiler = shutil.which("g++")
-    if not compiler or not new_files:
-        add("new_file_syntax", "skipped", "g++ unavailable" if not compiler else "No new files", "compile")
+    if compiler is None:
+        add("new_file_syntax", "skipped", "C++ syntax checking requires g++.", "compile", missing_tool="g++")
         return
 
     for path, source in new_files.items():
@@ -116,10 +136,11 @@ def syntax_check(checkout, new_files, scratch, add):
             env={**os.environ, "LC_ALL": "C"},
         )
         detail = diagnostic(result)
-        missing_header = re.search(r"fatal error: .+: No such file or directory", detail)
-        errors = [line for line in detail.splitlines() if "error:" in line]
+        if result.returncode and (tool := missing_compiler_tool(detail)):
+            add(f"new_file_syntax:{path}", "skipped", detail, "compile", missing_tool=tool)
+            return
         status = "pass" if result.returncode == 0 else "fail"
-        if missing_header and len(errors) == 1:
+        if result.returncode and missing_include(detail):
             status = "skipped"
         add(f"new_file_syntax:{path}", status, detail or "g++ -fsyntax-only", "compile")
 
@@ -144,11 +165,19 @@ def silence_postimage(checkout, scratch, patch, paths):
 def verify(inputs):
     checks = []
 
-    def add(name, status, detail, stage=NATIVE):
-        checks.append(dict(name=name, status=status, stage=stage, detail=detail))
+    def add(name, status, detail, stage=NATIVE, *, missing_tool=None):
+        row = dict(name=name, status=status, stage=stage, detail=detail)
+        if missing_tool is not None:
+            row["missing_tool"] = missing_tool
+        checks.append(row)
 
     def result():
-        return {"checks": checks, "done": bool(checks) and all(c["status"] != "fail" for c in checks)}
+        done = bool(checks) and all(c["status"] != "fail" and "missing_tool" not in c for c in checks)
+        return {"checks": checks, "done": done}
+
+    if shutil.which("git") is None:
+        add("git_checkout", "skipped", "Git is required to inspect the checkout.", missing_tool="git")
+        return result()
 
     try:
         checkout = Path(inputs["checkout"]).expanduser().resolve(strict=True)

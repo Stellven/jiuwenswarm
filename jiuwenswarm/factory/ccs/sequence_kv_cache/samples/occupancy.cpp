@@ -16,7 +16,8 @@ void note_decode_end(bool enabled, occupancy & o, const std::vector<std::int64_t
     for (const std::int64_t p : seq_pos_max) o.pos_peak = std::max(o.pos_peak, p + 1);
 }
 
-void note_seq_rm(bool enabled, occupancy & o, std::int64_t p0, std::int64_t p1) {
+// Resolve the live owner by memory handle; report only after stock seq_rm succeeds.
+void note_seq_rm(bool enabled, bool removed, occupancy & o, std::int64_t p0, std::int64_t p1) {
     if (!enabled) return;
-    if (p0 <= 0 && p1 < 0) ++o.seq_releases;   // a whole sequence
+    if (removed && p0 <= 0 && p1 < 0) ++o.seq_releases;   // a whole sequence
 }

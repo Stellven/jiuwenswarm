@@ -1,0 +1,56 @@
+# What RSI sends the lab. One intervention.
+id: exp/<short-name>/<n>
+opportunity_ref: opp/...
+kind: <engine|factory>              # engine: two configurations. factory: baseline vs revised CC/verifier/Planner
+
+question: <one sentence>
+layer: <L0|L1|L2|L3|L4|M|L5|L6>     # engine layer the question sits in (architecture document, section 1)
+competing_explanations:
+  - {explanation: <text>, rejected_if: <result>}
+
+arms:
+  A: <baseline, exact identity>
+  B: <treatment, exact identity>
+  differs_in: <the single intervention>
+
+held_equal: [image digest, model, tokenizer, quantization, budgets, generation settings, warm-up]
+environment_record: required        # per run: image digest, model version, driver, CUDA and OS versions, launch options, any setting changed for profiling
+machine_calibration_ref: <calibration record of the Spark used>   # machine ceilings; required when a result is a share of a ceiling. Not the session's timing-noise calibration
+
+run_size: <smoke|standard|full>     # smoke: liveness and pilots, never scored. standard: engine experiments. full: qualification and promotion
+
+workloads:
+  development: <ref>
+  confirmation: <ref, unseen, reserved>
+  excluded: <anything used to train or tune>
+
+target:   {quantity: <id>, direction: <higher|lower>, margin: <value>, status: proposed}
+guards:
+  - {quantity: <id>, limit: <value>}
+
+required_returns:                   # telemetry items the lab must return; an unavailable item returns null with status unavailable
+  - {layer: <L0..L6|M>, item: <telemetry item>, tier: <T1|T2|T3|CAL>, needs: <none | launch option or permission | diagnostic image | calibration record>}
+
+protocol:
+  pilot: [A-vs-A noise, collector overhead, valid/wrong/partial controls]
+  blocks: <count, set after pilot>
+  order: alternate
+  record_separately: [first_request, warmed, startup]   # startup time is excluded from speed results
+  warmup_discard: <measured count>    # from L0 "first request vs steady state", measured in the pilot; same for both arms
+  repeats: {speed: <at least 3, as paired blocks>, correctness_at_temperature_0: 1}
+  health_check: [gpu_clock, power, temperature, per_core_cpu, available_memory]   # before any scored run; GPU clock first
+  profiler_attached: false            # scored runs. Never true for a scored run
+  counting: [all requests sent in the denominator, speeds from our own token counts]
+  retry_policy: <frozen; new attempt IDs; keep interrupted attempts>
+
+captures:                           # separate short runs, same image and configuration as the arm; never scored
+  - {arm: <A|B>, layer: <L0..L6|M>, items: [<telemetry item>], tool: <name>, tier: <T2|T3>, needs: <launch option or permission | diagnostic image>}
+
+budget:
+  wall_s: <n>
+  gpu_s: <n>
+  spark_time_estimate: {A: <h>, B: <h>, captures: <h>, basis: <document estimate | measured smoke run>}   # factory experiment: fresh attempts x evaluation size, per arm
+stop_rules: [<rule>, ...]
+
+needs_from_lab: [<e.g. checkpoint/resume>]   # the bundle marks any that were unavailable or manual
+frozen_at: <UTC>                              # set before scoring; nothing above changes after

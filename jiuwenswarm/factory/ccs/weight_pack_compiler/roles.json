@@ -1,25 +1,87 @@
 {
   "capabilities": {
-    "plan_recipe": "tool",
-    "publish_manifest": "tool",
-    "verify_pack": "tool",
-    "verify_recipe": "tool"
+    "inspect_pack": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "plan_recipe": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "publish_manifest": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_pack": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_recipe": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "guide": "skill",
-    "helper_reader": "reference",
-    "helper_recipe": "reference",
-    "helpers": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "pack_verifier": "reference",
-    "recipe_verifier": "reference",
-    "sample_quantize_run": "reference",
-    "sample_recipe_entry": "reference",
-    "source_map": "reference",
-    "stock_quantize_model": "reference",
-    "test_fixture": "reference",
-    "validation": "method"
+    "guide": {
+      "for": "actor",
+      "kind": "skill"
+    },
+    "helper_reader": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "helper_recipe": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "helpers": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "pack_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "recipe_verifier": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sample_quantize_run": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_recipe_entry": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "source_map": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "stock_quantize_model": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "test_fixture": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "method"
+    }
   }
 }

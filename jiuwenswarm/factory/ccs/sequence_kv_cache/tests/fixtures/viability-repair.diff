@@ -1,0 +1,211 @@
+Test fixture only. Apply after the Nov 23 viability diff at stock 9048bad8d.
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 57e41d138..39e295de0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -426,10 +426,4 @@ llama_context::llama_context(
+     }
+
+-    bool kv_gate_present = false;
+-    llama_kv_admission_enabled(&kv_gate_present);
+-    if (kv_gate_present && !hparams.vocab_only) {
+-        kv_ledger = std::make_unique<llama_kv_ledger>(model, params, cparams);
+-    }
+-
+     LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
+     LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
+@@ -547,22 +541,41 @@ llama_context::llama_context(
+         };
+
+-        memory.reset(model.create_memory(params_mem, cparams));
+-        if (kv_gate_present && kv_ledger) {
+-            if (kv_ledger->active && llama_kv_ledger::allocated(memory.get()) > kv_ledger->budget) {
+-                const uint32_t step = 256 * (cparams.kv_unified ? 1 : cparams.n_seq_max);
+-                if (cparams.n_ctx > step) {
+-                    kv_ledger->resize(cparams, cparams.n_ctx - step);
+-                    memory.reset();
+-                    memory.reset(model.create_memory(params_mem, cparams));
+-                }
+-                if (llama_kv_ledger::allocated(memory.get()) > kv_ledger->budget) {
+-                    kv_ledger->active = false;
+-                    kv_ledger->reason = "estimate mismatch";
+-                    kv_ledger->resize(cparams, kv_ledger->requested);
+-                    memory.reset();
+-                    memory.reset(model.create_memory(params_mem, cparams));
++        bool present = false;
++        llama_kv_admission_enabled(&present);
++        if (present) {
++            const auto stock_ctx = cparams.n_ctx;
++            const auto stock_seq = cparams.n_ctx_seq;
++            try {
++                kv_ledger = std::make_unique<llama_kv_ledger>(model, params, cparams);
++                if (kv_ledger->active) {
++                    const uint32_t step = 256 * (cparams.kv_unified ? 1 : cparams.n_seq_max);
++                    for (int attempt = 0; attempt < 2; ++attempt) {
++                        memory.reset(model.create_memory(params_mem, cparams));
++                        if (!memory) {
++                            throw std::runtime_error("KV creation returned null");
++                        }
++                        if (kv_ledger->allocated(memory.get()) <= kv_ledger->budget) {
++                            break;
++                        }
++                        memory.reset();
++                        if (attempt || cparams.n_ctx <= step) {
++                            throw std::runtime_error("estimate mismatch");
++                        }
++                        kv_ledger->resize(cparams, cparams.n_ctx - step);
++                    }
++                    kv_ledger->finish(memory.get(), cparams);
++                } else {
++                    LLAMA_LOG_INFO("sequence_kv_cache: inactive (%s)\n", kv_ledger->reason);
+                 }
++            } catch (const std::exception & error) {
++                kv_ledger.reset();
++                memory.reset();
++                cparams.n_ctx = stock_ctx;
++                cparams.n_ctx_seq = stock_seq;
++                LLAMA_LOG_INFO("sequence_kv_cache: inactive (%s)\n", error.what());
+             }
+-            kv_ledger->finish(memory.get(), cparams);
++        }
++        if (!memory) {
++            memory.reset(model.create_memory(params_mem, cparams));
+         }
+     }
+diff --git a/src/llama-kv-ledger.cpp b/src/llama-kv-ledger.cpp
+index e84fd1b12..2997df830 100644
+--- a/src/llama-kv-ledger.cpp
++++ b/src/llama-kv-ledger.cpp
+@@ -6,4 +6,9 @@
+ #include "llama-model.h"
+
++#include <charconv>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
+ #include <algorithm>
+ #include <cerrno>
+@@ -15,4 +20,55 @@
+ #include <set>
+
++// Test fixture: clamp an external reservation using the Linux unified pool.
++static size_t byte_count(const std::string & text) {
++    size_t value;
++    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
++    if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) {
++        throw std::runtime_error("invalid memory accounting value");
++    }
++    return value;
++}
++
++static size_t physical_remaining() {
++    std::ifstream meminfo("/proc/meminfo");
++    std::string line, amount, unit;
++    size_t available = 0;
++    while (std::getline(meminfo, line)) {
++        if (line.rfind("MemAvailable:", 0) == 0) {
++            std::istringstream fields(line.substr(13));
++            if (!(fields >> amount >> unit) || unit != "kB" || byte_count(amount) > SIZE_MAX / 1024) {
++                throw std::runtime_error("invalid MemAvailable");
++            }
++            available = byte_count(amount) * 1024;
++            break;
++        }
++    }
++    if (!available) throw std::runtime_error("no available host memory");
++    std::ifstream membership("/proc/self/cgroup");
++    while (std::getline(membership, line)) {
++        if (line.rfind("0::/", 0) != 0) continue;
++        const auto relative = std::filesystem::path(line.substr(4));
++        for (const auto & part : relative) {
++            if (part == "..") throw std::runtime_error("unsupported cgroup namespace");
++        }
++        const std::filesystem::path root("/sys/fs/cgroup");
++        auto group = root / relative;
++        while (true) {
++            std::ifstream limit(group / "memory.max");
++            if (!(limit >> amount)) throw std::runtime_error("cgroup limit unavailable");
++            if (amount != "max") {
++                const size_t maximum = byte_count(amount);
++                std::ifstream usage(group / "memory.current");
++                if (!(usage >> amount)) throw std::runtime_error("cgroup usage unavailable");
++                const size_t current = byte_count(amount);
++                available = std::min(available, maximum - std::min(maximum, current));
++            }
++            if (group == root) return available;
++            group = group.parent_path();
++        }
++    }
++    throw std::runtime_error("cgroup v2 required for this capacity probe");
++}
++
+ bool llama_kv_admission_enabled(bool * present) {
+     static const char * gate = std::getenv("LLAMA_KV_ADMISSION");
+@@ -41,40 +97,14 @@ llama_kv_ledger::llama_kv_ledger(const llama_model & model, const llama_context_
+     }
+
+-    // There is no shared admission service at this pin. An explicit grant is optional.
+     const char * grant = std::getenv("LLAMA_KV_ADMISSION_BYTES");
+-    if (grant) {
+-        char * end = nullptr;
+-        errno = 0;
+-        const unsigned long long value = std::strtoull(grant, &end, 10);
+-        if (errno || end == grant || *end || *grant == '-' || value > std::numeric_limits<size_t>::max()) {
+-            reason = "invalid byte grant";
+-            return;
+-        }
+-        budget = size_t(value);
+-    } else {
+-        std::set<ggml_backend_dev_t> devices;
+-        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+-            if (model.hparams.has_kv(il)) {
+-                devices.insert(cp.offload_kqv ? model.dev_layer(il) :
+-                    ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+-            }
+-        }
+-        size_t free_min = std::numeric_limits<size_t>::max();
+-        for (auto dev : devices) {
+-            size_t free_bytes = 0, total_bytes = 0;
+-            if (dev) {
+-                ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+-            }
+-            free_min = std::min(free_min, free_bytes);
+-        }
+-        // Compute buffers do not exist yet. Reserve 4 GiB for headroom and future compute.
+-        size_t reserve = size_t(4) << 30;
+-        for (const auto & entry : model.memory_breakdown()) {
+-            const size_t bytes = entry.second;
+-            reserve = bytes > std::numeric_limits<size_t>::max() - reserve ?
+-                std::numeric_limits<size_t>::max() : reserve + bytes;
+-        }
+-        budget = devices.empty() || free_min <= reserve ? 0 : free_min - reserve;
++    const char * compute = std::getenv("LLAMA_KV_COMPUTE_RESERVED_BYTES");
++    if (!grant || !compute) {
++        reason = "missing KV grant or future compute reservation";
++        return;
+     }
++    const size_t available = physical_remaining();
++    const size_t after_compute = available - std::min(available, byte_count(compute));
++    const size_t headroom = size_t(4) << 30;
++    budget = std::min(byte_count(grant), after_compute - std::min(after_compute, headroom));
+
+     reason = "no capacity";
+@@ -139,11 +169,13 @@ void llama_kv_ledger::finish(llama_memory_t mem, const llama_cparams & cp) {
+     admitted = cp.n_ctx;
+     if (active) {
++        {
++            std::lock_guard<std::mutex> lock(ledger_mutex());
++            ledgers()[mem] = this;
++            owner = mem;
++        }
+         LLAMA_LOG_INFO("sequence_kv_cache: active budget_mib=%zu n_ctx=%u\n", budget / (1024*1024), admitted);
+         if (admitted < requested) {
+             LLAMA_LOG_INFO("sequence_kv_cache: reduced n_ctx_requested=%u n_ctx_admitted=%u\n", requested, admitted);
+         }
+-        owner = mem;
+-        std::lock_guard<std::mutex> lock(ledger_mutex());
+-        ledgers()[mem] = this;
+     } else {
+         LLAMA_LOG_INFO("sequence_kv_cache: inactive (%s)\n", reason);

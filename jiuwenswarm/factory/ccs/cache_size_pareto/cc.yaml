@@ -1,7 +1,9 @@
 cc: '2'
 id: analysis.cache_size_pareto
-version: 1.0.0
+version: 1.0.2
 materials:
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   source_map:
@@ -38,6 +40,8 @@ capabilities:
       evidence: artifact
       report: json
     gives:
+      done: json
+      checks: json
       verification: json
     needs: [python]
     changes: [process.exec]

@@ -12,6 +12,15 @@ try:
                               'jiuwenswarm.factory.api', packet['capability']],
                              input=json.dumps(packet), capture_output=True, text=True, timeout=49)
     result = json.loads(process.stdout)
+    if packet['capability'] == 'cc_qualification.verify_unit' and result['outcome'] == 'ok':
+        outputs = result['outputs']
+        unit = outputs['verification']
+        status = {'passed': 'pass', 'failed': 'fail'}[unit['verdict']]
+        detail = f"Host checker {unit['checked_by']} evaluated saved task evidence {unit['evidence_id']}."
+        if status == 'fail':
+            detail += ' ' + ' '.join(unit['reasons'])
+        outputs.update(done=status == 'pass', checks=[
+            dict(name=unit['unit']['id'], stage='fixture', status=status, detail=detail)])
 except subprocess.TimeoutExpired:
     result = {'outcome': 'error', 'error': {'code': 'TIMEOUT', 'message': 'Bounded domain qualification timed out'}}
 except (ValueError, TypeError):

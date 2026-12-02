@@ -18,7 +18,12 @@ def dispatch(packet):
     if packet['capability'] == 'analyze':
         return {'report': report}
     if packet['capability'] == 'verify':
-        return {'verification': {'done': report == inputs['report']}}
+        saved = json.dumps(inputs['report'], sort_keys=True, allow_nan=False)
+        matches = saved == json.dumps(report, sort_keys=True, allow_nan=False)
+        check = dict(name='prefetch_readiness', stage='native CC execution', status='pass' if matches else 'fail',
+                     detail=f'Submitted report {"matches" if matches else "differs from"} the recomputed expert prefetch readiness summary.')
+        verification = {'done': matches}
+        return {'verification': verification, 'done': matches, 'checks': [check]}
     raise ValueError('Unknown native predictor analysis capability')
 
 

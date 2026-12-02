@@ -1,0 +1,276 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "batch_layout_mapper/cc.yaml",
+      "from_version": "1.1.5",
+      "from_release": "cd85903d9f20bf5d0dd3cf6cfa83a5d42e97ccbf7e56b4031aa6de035af620e2",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.7",
+      "to_release": "01a0ec450f2ca3cdf3f51c1a3185f4313046e86b75167404b7b1bdc5333175b9",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.1.6"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "ef2babd3850fbf1b7e424a9f3bf19d54b99a6a704f0eea12da7c7d804d44c376",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "7ea6f1287505a833f205716962152e8bfef1561dd32cdc358e8f74f76294fb92",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "bb3f77f830016960eedc855ef0e94270430933bb69a513b68be0d20fd33ea30e",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "45794e0eaf56abca4615ef61508f485b1daa5751ab7b24f439bf37039be3b20d",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "expert_demand_predictor/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "b386341bc070f4b17c0c4869c81e9bc8bfa3872d6366bece8d887ae51c981f80",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.2.4",
+      "to_release": "059fac054395e0343919db148b073df340e1ff55790b643a4b97f81352725e40",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.2.3"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "expert_precision_bank/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "91b551e01b68fb8b59e705dbde611b0dacff4e5c6ce1b586e0ddcd2eb39ecb38",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "c36daf8f9c35d7bc0462c603fc66efbe1b9693429e431bae1bf9c7e5b63b3ef3",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "expert_weight_cache/cc.yaml",
+      "from_version": "1.5.0",
+      "from_release": "92ff5ee83a21bc295c374a22588158775c2c88994897d4fa4e961b53c1bb9a7f",
+      "from_commit": "8f40ab9cf20ca3731d31f86f8d81c7cfd413feff",
+      "to_version": "1.5.2",
+      "to_release": "4e0615db5e5b5b117b638b699d3f128c0c071ff2790791965e6978885cec1b22",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.5.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "host_expert_store/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "669f23e061cc0ba9f97f9463a5c5d6959c259d85b293d7ca8603cb6f24e89815",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "983373bff87213d13638d0f25390a77193e10c0f11b0a80b7b173fea8a9b5717",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "observability_event_recorder/cc.yaml",
+      "from_version": "1.1.5",
+      "from_release": "38ac94c1c0a4d841b52fd2282e4ec09453287ed5a168b71ea7bb687d9fd2592f",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.7",
+      "to_release": "b8cee3db73ece3833b91082540cbe349568acc63057f51b8b5d27d983f23b687",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.1.6"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "37730190f22feb09470cef98972e1dcf008e807cda80895424684b96ae0db436",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "277b3e3528a4352c2345d82372c778483e985e4cd04bcff1b36d9bbd8be74235",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "9dc04b6bc0f5358f7e094aabd4006aa4490fe9a6ebb815023f72829738b885fa",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "22e1b4ea873f3755f8ec65fe8e88712811eef16c37dc936310739e6e0706f8d2",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "sequence_kv_cache/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "525f20f439f8e1b8e0479062a5506033f0b25157efb4953343942f21298e90f4",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "f34d6098d9bc760db7b85f1dc20ba6d88f9089243bd8a8bef9cd2d00df0a0c08",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "speculative_decoder/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "9dcf7ece034a147c6e0befddb4531d0efccf565c57983199351b9cbd782ab1bd",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "2505d42f0615e55c12e19e90e8c40676d8592c947286bd95d3083d594866acb5",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "weight_placement_planner/cc.yaml",
+      "from_version": "1.2.2",
+      "from_release": "1ffc9f38ddfc31e22b28420b0e9d065891381c6b90c0568c00338e9e4fb4a5c6",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.2.4",
+      "to_release": "4597c76b3dede65335dafea515ef79203f6d075e9ed4af0f109efe2915897752",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.2.3"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "workspace_allocator/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "79bf155a4d801a2f76971595b24482c4c99e31a3f7c7e9645e31fc6113fffe08",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.2",
+      "to_release": "3684c80490e5dd3f673169ff031b599407b43b436428bb1f79b9a99fdfb8b011",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        "1.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.0",
+      "from_release": "531070b8c3422ad55c821046dbdb1a7cd54733cab08e4c1a18763b452a6f56fd",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "2.0.2",
+      "to_release": "107cc5ccd10d13282920d5075b14b18df2e523f1a644f40dc75ab7d833352398",
+      "changed_files": [
+        "cc.yaml",
+        "helpers/checkout.py",
+        "run.py",
+        "tests/test_fill_capabilities.py"
+      ],
+      "unrecorded_versions": [
+        "2.0.1"
+      ],
+      "reason": "Verifiers report missing tools (compiler, compiler frontends, git, cmake, systemd-run) as structured missing_tool rows, preserve the stage reached, and never run uncapped when a cap is requested.",
+      "retired_reason": "This release cannot distinguish a missing verifier tool from a candidate verdict."
+    }
+  ]
+}

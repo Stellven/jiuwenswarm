@@ -32,6 +32,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+from pathlib import Path
 
 FORMAT = 'factory.plan/1'
 NODE_FIELDS = {'node_id', 'node_contract', 'depends_on', 'title'}
@@ -99,17 +100,39 @@ def check_plan(plan, node_contracts):
     return found
 
 
+def _logical_contract_ref(task) -> str:
+    """Resolve a portable logical contract identifier for ``node['inputs']`` without host paths."""
+    raw = str(task.get('contract_id') or '').strip()
+    if not raw:
+        return ''
+    if '/' in raw or '\\' in raw or raw.endswith('.json'):
+        try:
+            from .contract import load_for_task
+            loaded = load_for_task(task, raw)
+            cid = str(loaded.get('contract_id') or '').strip()
+            if cid:
+                return cid
+        except Exception:
+            pass
+        stem = Path(raw.replace('\\', '/')).name
+        if stem.endswith('.json'):
+            stem = stem[:-5]
+        return stem or 'contract'
+    return raw
+
+
 def graph_nodes(task, plan, node_contracts):
     """Task graph nodes (for the seed patch) from a checked plan."""
     from .node_contract import check_spec
     contracts = {n['node_id']: n for n in node_contracts['nodes']}
+    logical_cid = _logical_contract_ref(task)
     nodes = []
     for item in plan['nodes']:
         name = item.get('node_contract', item['node_id'])
         contract = contracts[name]
         node = dict(node_id=item['node_id'], kind=contract['kind'], title=item.get('title') or contract['objective'],
                     capability=(contract.get('work') or {}).get('capability'),
-                    inputs=[task['task_id'], f'contract:{task["contract_id"]}'],
+                    inputs=[task['task_id'], f'contract:{logical_cid}'],
                     depends_on=list(item.get('depends_on', [])), node_contract=name, check=check_spec(contract),
                     reason=f'Planned by {plan.get("planner", "an unnamed planner")} from node contract {name}.')
         if contract['kind'] == 'build':
@@ -168,7 +191,6 @@ def contract_gate(host, task_id, after, *, task=None):
         return
     by_id = {c['node_id']: c for c in contracts['nodes']}
     from .final_binding import FINAL_KIND
-    from .node_finalize import is_preliminary
     # A finalized node carries the checks of ITS OWN admitted final (this graph node, the digest pinned on it);
     # an unfinalized one carries its contract's checks. A sibling's or an earlier final's checks never count.
     final_checks = {}
@@ -188,7 +210,7 @@ def contract_gate(host, task_id, after, *, task=None):
             raise ValueError(f'Node {node["node_id"]}: no node contract {name}')
         contract = by_id[name]
         expected = check_spec(contract)
-        if node.get('final_contract') and is_preliminary(contract):
+        if node.get('final_contract'):
             expected = final_checks.get((node['node_id'], node['final_contract']))
         if node['kind'] != contract['kind'] or expected is None or node.get('check') != expected:
             raise ValueError(f'Node {node["node_id"]} must keep the kind and checks of node contract {name}'

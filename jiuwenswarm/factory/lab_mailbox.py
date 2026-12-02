@@ -42,6 +42,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 from .blobstore import BlobError, BlobStore
 
@@ -149,6 +150,11 @@ def fold(request_id, messages, invalid=()):
                 answered=answered, open_questions=[q for q in questions if q not in answered])
 
 
+def request_published(thread):
+    """The sender posts this message after transferring the sealed payload."""
+    return any(m['sender'] == 'factory' and m['type'] == 'request' for m in thread['messages'])
+
+
 def check_message(sender, kind, body, thread):
     """Raise unless ``sender`` may post ``kind`` on a request in this thread."""
     if sender not in SENDERS or kind not in SENDERS[sender]:
@@ -157,12 +163,14 @@ def check_message(sender, kind, body, thread):
         raise MailboxError('Message body must be an object')
     state = thread['state']
     if sender == 'factory':
-        if kind == 'request' and any(m['type'] == 'request' for m in thread['messages']):
+        if kind == 'request' and request_published(thread):
             raise MailboxError('The request message is already posted')
-        if kind != 'request' and not any(m['type'] == 'request' for m in thread['messages']):
+        if kind != 'request' and not request_published(thread):
             raise MailboxError('Post the request first')
         if kind == 'cancel' and state in TERMINAL:
             raise MailboxError(f'Request is already {state}')
+    elif not request_published(thread):
+        raise MailboxError('Wait for the factory request message before acting on the package')
     elif kind == 'answer':
         question = (body or {}).get('question')
         if question not in {m['id'] for m in thread['messages'] if m['type'] == 'question'}:
@@ -326,7 +334,7 @@ class Mailbox:
             found = {}
             if isinstance(package.get('release'), dict):
                 from .release import blobs
-                found = {row['sha256']: row for row in blobs(package['release']['document'])}
+                found = {row['sha256']: row for row in blobs(package['release']['document'], parts=True)}
             self._release_blobs[request_id] = found
         return self._release_blobs[request_id]
 
@@ -341,6 +349,12 @@ class Mailbox:
     def blobs_missing(self, request_id, wanted):
         """The named blobs the cache lacks (with bytes already staged), so a sender moves only those."""
         rows = [self._authorized(request_id, item['sha256']) for item in wanted]
+        if any(row.get('role') == 'pack' for row in rows):
+            self.assemble_shards(request_id)  # a shard whose parts all arrived earlier is installed (or started)
+            failed = [f'{row.get("name") or row["sha256"][:16]}: {self._assembly_errors[row["sha256"]]}'
+                      for row in rows if row['sha256'] in self._assembly_errors]
+            if failed:
+                raise MailboxError('Shards whose parts did not install: ' + '; '.join(failed))
         return self.blobs.missing(rows)
 
     def blob_size(self, request_id, sha256):
@@ -352,9 +366,68 @@ class Mailbox:
         if size != row['size']:
             raise MailboxError('Blob size differs from the release')
         try:
-            return self.blobs.receive(sha256, size, offset, stream, length)
+            have = self.blobs.receive(sha256, size, offset, stream, length)
         except BlobError as exc:
             raise MailboxError(str(exc)) from None
+        if row.get('role') == 'pack-part' and have == size:
+            self.assemble_shards(request_id, wait=False)
+        return have
+
+    # Assembly of a shard from its parts reads, hashes and writes the whole shard (tens of GB for a large model).
+    # The HTTP server sets ``background`` so that work never runs inside a request: an upload or a blobs_missing
+    # answer starts it and returns; the sender polls blobs_missing until the shards are installed.
+    background = False
+    _assembling: dict[str, threading.Lock] = {}  # one lock per shard digest, shared by every request thread
+    _assembly_errors: dict[str, str] = {}  # shard digest -> why its parts did not install (kept until it installs)
+    _assembling_guard = threading.Lock()
+
+    def assemble_shards(self, request_id, wait=True):
+        """Install every shard of the request's release whose parts are all here (pack_parts.assemble: the
+        concatenation must hash to the shard digest). Returns the names of the shards not installed yet.
+
+        One thread assembles a given shard; the others never repeat it. In ``background`` mode the assembly runs on
+        its own thread and this returns at once. Otherwise, with ``wait`` a caller blocks until an assembly in
+        progress ends; without it (an upload that just finished a part) that shard counts as not installed yet."""
+        package = self.package(request_id)
+        members = ((package.get('release') or {}).get('document') or {}).get('pack', {}).get('members', [])
+        missing = []
+        for member in members:
+            if self.blobs.has(member['sha256'], member['size']):
+                continue
+            parts = member.get('parts') or []
+            if not parts or not all(self.blobs.has(p['sha256'], p['size']) for p in parts):
+                missing.append(member['name'])
+                continue
+            if self.background:
+                threading.Thread(target=self._assemble_one, args=(member, False), daemon=True,
+                                 name=f'assemble-{member["sha256"][:12]}').start()
+                missing.append(member['name'])
+            elif not self._assemble_one(member, wait):
+                missing.append(member['name'])
+        return missing
+
+    def _assemble_one(self, member, wait):
+        """Assemble one shard under its lock; True once it is installed. A failure is kept for blobs_missing."""
+        from .pack_parts import PackError, assemble
+        with self._assembling_guard:
+            lock = self._assembling.setdefault(member['sha256'], threading.Lock())
+        if not lock.acquire(blocking=wait):
+            return False
+        try:
+            done = assemble(self.blobs, member)
+            if done:
+                self._assembly_errors.pop(member['sha256'], None)
+            return done
+        except PackError as exc:
+            self._assembly_errors[member['sha256']] = str(exc)
+            if not self.background:
+                raise MailboxError(str(exc)) from None
+            return False
+        finally:
+            lock.release()
+            if self.blobs.has(member['sha256'], member['size']):
+                with self._assembling_guard:
+                    self._assembling.pop(member['sha256'], None)
 
     def blob_upload(self, request_id, descriptor, source, progress=None):
         """Local counterpart of the HTTP upload: copy a file into the cache. Returns bytes moved."""
@@ -365,6 +438,8 @@ class Mailbox:
             self.blobs.put_file(source, descriptor['sha256'])
         except BlobError as exc:
             raise MailboxError(str(exc)) from None
+        if self.release_blobs(request_id)[descriptor['sha256']].get('role') == 'pack-part':
+            self.assemble_shards(request_id, wait=False)
         return descriptor['size']
 
     def blob_download(self, request_id, descriptor, store, progress=None):

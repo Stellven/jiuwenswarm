@@ -9,14 +9,19 @@ NMSE_LIMIT = 5e-4             # the default matmul tolerance used by tests/test-
 
 def groupings(n_experts, n_tokens, n_used):
     """Token-to-expert assignments that stress expert-ID grouping: even, all-in-one, and a group left empty."""
+    if not 1 <= n_used <= n_experts or n_tokens < 1:
+        raise ValueError("routing requires tokens and distinct valid experts per token")
     even = [[(t + k) % n_experts for k in range(n_used)] for t in range(n_tokens)]
-    single = [[0] * n_used for _ in range(n_tokens)]
-    skewed = [[min(n_experts - 1, (t * (k + 1)) % max(1, n_experts - 1)) for k in range(n_used)] for t in range(n_tokens)]
+    single = [[0] for _ in range(n_tokens)]
+    pool = max(n_used, n_experts - 1)
+    skewed = [[(k + (t if t % 4 == 0 else 0)) % pool for k in range(n_used)] for t in range(n_tokens)]
     return {"even": even, "single_expert": single, "skewed": skewed}
 
 
 def boundary_cases(block_elems=256, threshold=MMVQ_MAX_BATCH_SIZE, n_experts=8, n_used=2, rows=64):
     """Cases at the block edge, the vector-to-tile switch and the tile edge. Returns a list of dicts."""
+    if not 1 <= threshold <= MMVQ_MAX_BATCH_SIZE:
+        raise ValueError("threshold exceeds the compiled switch range")
     batches = sorted({1, max(1, threshold - 1), threshold, threshold + 1, MMVQ_MAX_BATCH_SIZE,
                       MMVQ_MAX_BATCH_SIZE + 1, 16, 33})
     cases = []
@@ -24,7 +29,7 @@ def boundary_cases(block_elems=256, threshold=MMVQ_MAX_BATCH_SIZE, n_experts=8, 
         for batch in batches:
             for name, assignment in groupings(n_experts, batch, n_used).items():
                 path = "vector" if batch <= threshold else "tile"
-                cases.append({"k": k, "rows": rows, "batch": batch, "n_experts": n_experts, "n_used": n_used,
+                cases.append({"k": k, "rows": rows, "batch": batch, "n_experts": n_experts, "n_used": len(assignment[0]),
                               "grouping": name, "assignment": assignment, "expected_path": path})
     return cases
 

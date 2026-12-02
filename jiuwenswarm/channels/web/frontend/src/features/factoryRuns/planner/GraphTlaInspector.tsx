@@ -17,35 +17,51 @@ export function GraphTlaInspector({
   const [loadingFull, setLoadingFull] = useState(false);
   const [copied, setCopied] = useState(false);
   const [loadErr, setLoadErr] = useState('');
+  const [pendingLine, setPendingLine] = useState<number | null>(null);
   const codeWrapRef = useRef<HTMLDivElement | null>(null);
+  const activePlanRef = useRef(planId);
 
   useEffect(() => {
+    activePlanRef.current = planId;
     setFullSource(null);
     setExpanded(false);
+    setLoadingFull(false);
     setLoadErr('');
+    setPendingLine(null);
   }, [planId]);
 
   const loadFullSource = async (): Promise<string | null> => {
     if (fullSource !== null) return fullSource;
+    const requestedPlanId = planId;
     setLoadingFull(true);
     setLoadErr('');
     try {
-      const text = await plannerApi.graphTlaText(planId);
+      const text = await plannerApi.graphTlaText(requestedPlanId);
+      if (activePlanRef.current !== requestedPlanId) return null;
       setFullSource(text);
       return text;
     } catch (err) {
-      setLoadErr(String(err instanceof Error ? err.message : err));
+      if (activePlanRef.current === requestedPlanId) {
+        setLoadErr(String(err instanceof Error ? err.message : err));
+      }
       return null;
     } finally {
-      setLoadingFull(false);
+      if (activePlanRef.current === requestedPlanId) {
+        setLoadingFull(false);
+      }
     }
   };
 
   const handleToggleFull = async () => {
-    if (!expanded && fullSource === null) {
-      await loadFullSource();
+    if (!expanded) {
+      if (fullSource === null) {
+        const text = await loadFullSource();
+        if (text === null) return;
+      }
+      setExpanded(true);
+      return;
     }
-    setExpanded((v) => !v);
+    setExpanded(false);
   };
 
   const handleCopy = async () => {
@@ -62,24 +78,29 @@ export function GraphTlaInspector({
 
   const displayedText = useMemo(() => {
     if (expanded && fullSource !== null) return fullSource;
-    return fullSource ?? info?.preview ?? '';
+    return info?.preview ?? (expanded ? fullSource ?? '' : '');
   }, [expanded, fullSource, info?.preview]);
 
-  const lines = useMemo(() => displayedText.split('\n'), [displayedText]);
+  const lines = useMemo(() => (displayedText ? displayedText.split('\n') : []), [displayedText]);
+
+  useEffect(() => {
+    if (pendingLine === null || pendingLine > lines.length) return;
+    const wrap = codeWrapRef.current;
+    if (!wrap) return;
+    const target = wrap.querySelector(`[data-line="${pendingLine}"]`) as HTMLElement | null;
+    if (target) {
+      wrap.scrollTop = Math.max(0, target.offsetTop - wrap.offsetTop - 16);
+      setPendingLine(null);
+    }
+  }, [pendingLine, lines.length, expanded]);
 
   const jumpToLine = async (lineNumber: number) => {
     if (lineNumber > lines.length && fullSource === null) {
-      await loadFullSource();
+      const loaded = await loadFullSource();
+      if (loaded === null) return;
     }
     setExpanded(true);
-    window.requestAnimationFrame(() => {
-      const wrap = codeWrapRef.current;
-      if (!wrap) return;
-      const target = wrap.querySelector(`[data-line="${lineNumber}"]`) as HTMLElement | null;
-      if (target) {
-        wrap.scrollTop = Math.max(0, target.offsetTop - wrap.offsetTop - 16);
-      }
-    });
+    setPendingLine(lineNumber);
   };
 
   return (

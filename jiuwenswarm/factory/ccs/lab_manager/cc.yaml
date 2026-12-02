@@ -1,19 +1,48 @@
 cc: '2'
 id: factory.lab_manager
-version: 1.1.0
+version: 1.1.2
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   method:
     path: LAB-MANAGER.md
   roles:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Check the returned lab report against its retained evidence, including each cited file digest.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - report
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   source_bundle:
     does: Bundle a checkout in your workspace as the diff from a base commit the lab can fetch
       (any repository, branch or fork), with a lab build recipe and source dependencies. The
@@ -45,6 +74,23 @@ capabilities:
       result: json
     needs: [python]
     changes: [process.exec]
+  release:
+    does: Seal a task release from the retained source, engine, pack and workload. The result identifies the release by digest.
+    takes:
+      source_artifact: {kind: text, optional: true}
+      pack_manifest: {kind: text, optional: true}
+      pack_files: {kind: json, optional: true}
+      pack_root: {kind: text, optional: true}
+      engine: {kind: json, optional: true}
+      launch: {kind: json, optional: true}
+      workload: {kind: json, optional: true}
+      regenerate: {kind: json, optional: true}
+      contract_id: {kind: text, optional: true}
+      shard_parts: {kind: json, optional: true}
+    gives:
+      result: json
+    needs: [python]
+    changes: [process.exec, workspace.read]
   compose:
     does: Check a lab task (factory.lab-task/1, as an object or YAML text) against the task's
       pinned contract, verify each subject against its build receipt, and seal the lab task,
@@ -53,16 +99,19 @@ capabilities:
       lab_task: json
       contract_id: {kind: text, optional: true}
       node_id: {kind: text, optional: true}
+      release: {kind: text, optional: true}
     gives:
       result: json
     needs: [python]
     changes: [process.exec]
   send:
     does: Post a composed lab package to the lab mailbox for any lab agent to take. The same
-      package and idem_key always name the same request.
+      package and idem_key always name the same request. Set wait_for_report to pause this
+      delivery dispatch until the lab responds and require a passing report for its output.
     takes:
       package_id: text
       idem_key: text
+      wait_for_report: {kind: json, optional: true}
     gives:
       result: json
     needs: [python]

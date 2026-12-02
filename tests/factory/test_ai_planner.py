@@ -10,6 +10,8 @@ import copy
 import json
 import os
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -17,6 +19,7 @@ import pytest
 
 from jiuwenswarm.ccv2 import ccv2
 from jiuwenswarm.factory import ai_planner, cli, plan_catalog, plan_checks, plan_compile, plan_ir, plan_select, requirements as req, tla_check
+from jiuwenswarm.factory.node_contract import checker_tools
 from jiuwenswarm.factory.planner import contract_plan
 from jiuwenswarm.factory.taskgraph import seed_plan
 
@@ -28,6 +31,34 @@ MUSE_INPUT = REPO / 'jiuwenswarm/factory/requirements/muse-q2-ttft-v2.contract.y
 
 def nodes_of(document):
     return {n['node_id']: n for n in document['nodes']}
+
+
+def test_scheduler_replan_defaults_to_the_jiuwen_model_api(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:8000/v1')
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY', 'test-key')
+    monkeypatch.setenv('FACTORY_PLANNER_MODEL', 'planner-model')
+
+    async def invoke(messages):
+        assert messages == [{'role': 'system', 'content': 'Build a plan'}, {'role': 'user', 'content': 'Repair the plan'}]
+        return SimpleNamespace(content='{}', tool_calls=None, response_model='planner-model', usage_metadata=None)
+
+    def init_model(provider, name, api_key, base_url, **options):
+        assert (provider, name, api_key, base_url) == ('OpenAI', 'planner-model', 'test-key', 'http://127.0.0.1:8000/v1')
+        assert options == dict(timeout=ai_planner.TIMEOUT_S, max_retries=0, verify_ssl=True)
+        return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setitem(sys.modules, 'openjiuwen.core.foundation.llm', SimpleNamespace(init_model=init_model))
+
+    async def synthesize(_task_input, _directory, *, invoke, initial_feedback, **_):
+        assert 'need a new plan' in initial_feedback['problems'][0]
+        reply = await invoke('Repair the plan', 'Build a plan')
+        assert reply['text'] == '{}' and reply['identity']['effective'] == 'planner-model'
+        return dict(state='failed', error='test stops before TLC')
+
+    monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
+    task = dict(task_id='replan-subject', _base_dir=tmp_path)
+    with pytest.raises(RuntimeError, match='test stops before TLC'):
+        ai_planner.replan_for_scheduler(task, dict(contract_id='replan-subject'), None, dict(reason='need a new plan'))
 
 
 def standalone_task_input():
@@ -180,11 +211,26 @@ def _write_residency_preloader_cc(cc_root: Path, *, cc_id: str = 'engine.residen
         'correctness_obligations:\n  - Default-off byte-identical output; offline N-ranking preloading when enabled.\n',
         encoding='utf-8',
     )
+    (bundle / 'CHECKER.md').write_text(
+        'Check that the preloader uses the ranked experts and leaves defaults unchanged.\n', encoding='utf-8',
+    )
+    (bundle / 'roles.json').write_text(json.dumps({
+        'format': 'factory-roles/2',
+        'capabilities': {'verify': {'kind': 'tool', 'for': 'checker'}},
+        'materials': {
+            'guide': {'kind': 'skill', 'for': 'actor'},
+            'method': {'kind': 'method', 'for': 'actor'},
+            'ontology': {'kind': 'reference', 'for': 'both'},
+            'spec': {'kind': 'component', 'for': 'both'},
+            'checker': {'kind': 'reference', 'for': 'checker'},
+        },
+    }), encoding='utf-8')
     manifest = bundle / 'cc.yaml'
     manifest.write_text(
         f"cc: '2'\nid: {cc_id}\nversion: 1.0.0\n"
         'materials:\n  guide:\n    path: GUIDE.md\n  method:\n    path: METHOD.md\n'
         '  ontology:\n    path: ONTOLOGY.yaml\n  spec:\n    path: components/residency_preloader/component.yaml\n'
+        '  roles:\n    path: roles.json\n  checker:\n    path: CHECKER.md\n'
         "bindings:\n  default:\n    kind: native\n    command:\n      - '{python}'\n      - '-c'\n      - 'print(1)'\n"
         'capabilities:\n  verify:\n    does: Verify offline-ranked residency-policy expert preloader diff, default-off switch parity, and activation markers.\n'
         '    takes:\n      checkout: text\n    gives:\n      done: json\n    needs: [python]\n    changes: [workspace.read, process.exec]\n',
@@ -252,6 +298,12 @@ def test_single_capsule_compiles_without_merge_and_seeds(store, tmp_path):
     assert plan_checks.run(document, plan, task_input, plan_catalog.load()) == ([], [])
 
     nodes = nodes_of(document)
+    assert document['format'] == 'factory.node-contracts/2'
+    assert all(node['verifier']['review'] for node in nodes.values())
+    inspect = nodes['inspect_engine']
+    assert inspect['stage'] == 'preliminary' and inspect['ccs'] == []
+    assert inspect['work']['eligible_ccs'] == ['factory.engine_inspector', 'factory.source_workbench']
+    assert inspect['slots'][0]['at'] == 'ccs'
     assert set(nodes) == {'inspect_engine', 'integrate_cache', 'build_candidate', 'deliver_to_lab'}
     assert 'combine' not in nodes
     assert nodes['build_candidate']['predecessors'] == ['integrate_cache']
@@ -277,10 +329,36 @@ def test_single_capsule_compiles_without_merge_and_seeds(store, tmp_path):
     assert len(seeded['nodes']) == 4 and seeded['history'][0]['planner'] == ai_planner.PLANNER
 
 
-def test_official_compose_ttft_contract_end_to_end(store, tmp_path):
-    """6-compose-ttft-features escalates residency-policy gap to cc_request.json -> awaiting_cc,
-    reloads once CCv2 preloader lands, compiles decoupled Plan IR, passes M1+M2+TLC, and seeds."""
+def _ccs_without_preloader(tmp_path: Path) -> Path:
+    """Create a symlinked CC root omitting ``expert_residency_preloader`` to exercise ``awaiting_cc`` -> ``resume``."""
+    base = tmp_path / 'ccs_without_preloader'
+    base.mkdir(parents=True, exist_ok=True)
+    for item in plan_catalog.CCS.iterdir():
+        if item.name == 'expert_residency_preloader':
+            continue
+        dest = base / item.name
+        if not dest.exists():
+            dest.symlink_to(item.resolve())
+    return base
+
+
+def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch):
+    """6-compose-ttft-features resolves out-of-the-box with shipped expert_residency_preloader, AND
+    escalates residency-policy gap to cc_request.json -> awaiting_cc -> resume when preloader is absent."""
     compose = req.load(COMPOSE_INPUT)
+
+    # 0. Shipped 71-CC library resolves all 3 parts of 6-compose-ttft-features with zero gaps
+    shipped_sel = plan_select.context(compose, plan_catalog.reload(None))
+    assert shipped_sel['missing_capabilities'] == []
+    assert shipped_sel['cc_resolution']['part_to_capsule'] == {
+        'residency-policy': 'engine.build_expert_residency_preloader',
+        'expert-fetch': 'routing.build_expert_demand_predictor',
+        'telemetry': 'observability.build_runtime_event_recorder',
+    }
+
+    # Exercise the awaiting_cc -> resume lifecycle against a pre-preloader catalog
+    monkeypatch.setattr(plan_catalog, 'CCS', _ccs_without_preloader(tmp_path))
+    plan_catalog.reload(None)
     sel_gap = plan_select.context(compose)
     # Expert-fetch & telemetry resolve automatically from catalog; residency-policy requires offline preloading
     assert sel_gap['cc_resolution']['part_to_capsule'] == {
@@ -375,6 +453,16 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path):
         ai_planner.synthesize(compose, sync_dir, invoke=invoke_decoupled, request_cc=sync_cc_builder, cc_root=sync_root)
     )
     assert len(requests_seen) == 1 and sync_status['state'] == 'succeeded' and sync_status['nodes'] == 10
+    # Simulate installing the generated bundle into the factory's trusted runtime catalog.
+    from jiuwenswarm.factory import node_check
+    capsule_folder = node_check.capsule_folder
+
+    def installed_capsule(cc_id, roots=None):
+        if cc_id == 'engine.residency_preloader' and roots is None:
+            return capsule_folder(cc_id, [sync_root])
+        return capsule_folder(cc_id, roots)
+
+    monkeypatch.setattr(node_check, 'capsule_folder', installed_capsule)
     task = store.create_task(dict(task_id='compose-e2e', objective='o', contract_id=str(sync_dir / 'contract.json')))
     seeded = seed_plan(store, task, json.loads((sync_dir / 'plan.json').read_text(encoding='utf-8')))
     assert len(seeded['nodes']) == 10
@@ -466,8 +554,9 @@ def test_static_checks_catch_planning_mistakes():
     assert any('criterion c-ttft' in p for p in plan_checks.run(bad, plan, task_input, cat)[0])
 
     bad = copy.deepcopy(doc)
-    nodes_of(bad)['integrate_cache']['verifiers'][0]['verifier'] = 'engine.build_expert_weight_cache.approve'
-    assert any('is not a verify capability' in p for p in plan_checks.run(bad, plan, task_input, cat)[0])
+    _, check = next(checker_tools(nodes_of(bad)['integrate_cache']))
+    check['tool'] = 'engine.build_expert_weight_cache.approve'
+    assert any('must be a checker-only capability' in p for p in plan_checks.run(bad, plan, task_input, cat)[0])
 
     bad = copy.deepcopy(doc)
     nodes_of(bad)['inspect_engine']['authority_ceiling']['effects'].append('gpu.use')
@@ -499,11 +588,11 @@ def test_muse_mixed_builder_and_tool_ccs_compile():
     nodes = nodes_of(doc)
     assert 'preflight_cache' in nodes['integrate_cache']['predecessors']
     assert 'build_compiler' in nodes
-    assert {v['verifier'] for v in nodes['build_compiler']['verifiers']} == {
+    assert {row['tool'] for _, row in checker_tools(nodes['build_compiler'])} == {
         'weights.build_weight_pack_compiler.verify_recipe',
         'weights.build_weight_pack_compiler.verify_pack',
     }
-    assert {v['verifier'] for v in nodes['integrate_reader']['verifiers']} == {
+    assert {row['tool'] for _, row in checker_tools(nodes['integrate_reader'])} == {
         'weights.build_muse_nvfp4_reader.verify',
         'weights.build_muse_nvfp4_reader.verify_pack',
     }
@@ -517,6 +606,23 @@ def test_loosened_limits_are_refused():
     ir['limits'] = {'build_candidate': {'build_attempts': 9}}
     with pytest.raises(plan_compile.CompileError, match='limits may only tighten'):
         plan_compile.compile_plan(ir, sel, task_input)
+
+
+def test_every_compiled_capsule_verifier_requires_a_stage():
+    from jiuwenswarm.factory.node_check import STAGES
+
+    muse = req.load(MUSE_INPUT)
+    selection = plan_select.context(muse)
+    check_candidate = dict(id='check_candidate', kind='accept', objective='Check candidate fixture evidence.',
+                           depends_on=['build_candidate'], capsules=['engine.gpu_kernel_lab'])
+    ir = multi_ir(selection, ['weights.build_muse_nvfp4_reader', 'weights.build_weight_pack_compiler'],
+                  extra_steps=[check_candidate])
+    document, _, _ = plan_compile.compile_plan(ir, selection, muse)
+    for node in document['nodes']:
+        for _, entry in checker_tools(node):
+            assert entry.get('stage') in STAGES, (node['node_id'], entry)
+    (_, entry), = checker_tools(nodes_of(document)['check_candidate'])
+    assert (entry['tool'], entry['stage']) == ('engine.gpu_kernel_lab.verify_candidate', 'native CC execution')
 
 
 def test_parse_reply():
@@ -564,7 +670,8 @@ def test_autonomous_steps_custom_cc_binding_and_validation(tmp_path):
     nodes = nodes_of(doc)
     assert 'profile_kernels' in nodes
     assert nodes['profile_kernels']['work']['helpful_ccs'][0] == 'analysis.quant_kernel_profile'
-    assert nodes['profile_kernels']['verifiers'][0]['verifier'].startswith('analysis.quant_kernel_profile.')
+    _, check = next(checker_tools(nodes['profile_kernels']))
+    assert check['tool'].startswith('analysis.quant_kernel_profile.')
 
     bad_cc = copy.deepcopy(ir)
     bad_cc['steps'][0]['capsules'].append('nonexistent.fake_capsule')
@@ -656,16 +763,14 @@ def test_task_driven_selection_ignores_hints_and_compiles_decoupled_ir(tmp_path)
         'merge': {'option': 'M2', 'why': 'Serial merge of interfering feature clusters'},
         'steps': [
             {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp checkout.', 'depends_on': []},
-            {'id': 'preflight_cache', 'kind': 'investigate', 'parts': ['residency-policy'], 'objective': 'Preflight cache.', 'depends_on': ['inspect_engine']},
-            {'id': 'preflight_fetch', 'kind': 'investigate', 'parts': ['expert-fetch'], 'objective': 'Preflight predictor.', 'depends_on': ['inspect_engine']},
-            {'id': 'preflight_telemetry', 'kind': 'investigate', 'parts': ['telemetry'], 'objective': 'Preflight recorder.', 'depends_on': ['inspect_engine']},
-            {'id': 'preflight_placement', 'kind': 'investigate', 'parts': ['placement'], 'objective': 'Preflight placement.', 'depends_on': ['inspect_engine']},
-            {'id': 'preflight_layout', 'kind': 'investigate', 'parts': ['batch-layout'], 'objective': 'Preflight mapper.', 'depends_on': ['inspect_engine']},
-            {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_cache']},
-            {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_fetch']},
-            {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_telemetry']},
-            {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_placement']},
-            {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_layout']},
+            {'id': 'preflight_portability', 'kind': 'investigate',
+             'parts': ['residency-policy', 'expert-fetch', 'telemetry', 'placement', 'batch-layout'],
+             'objective': 'Check the five feature capsules on the target hardware.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_cache', 'kind': 'integrate', 'parts': ['residency-policy'], 'objective': 'Integrate cache.', 'depends_on': ['preflight_portability']},
+            {'id': 'integrate_fetch', 'kind': 'integrate', 'parts': ['expert-fetch'], 'objective': 'Integrate predictor.', 'depends_on': ['preflight_portability']},
+            {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'], 'objective': 'Integrate recorder.', 'depends_on': ['preflight_portability']},
+            {'id': 'integrate_placement', 'kind': 'integrate', 'parts': ['placement'], 'objective': 'Integrate placement.', 'depends_on': ['preflight_portability']},
+            {'id': 'integrate_layout', 'kind': 'integrate', 'parts': ['batch-layout'], 'objective': 'Integrate mapper.', 'depends_on': ['preflight_portability']},
             {'id': 'combine', 'kind': 'merge', 'objective': 'Merge integrated changes.', 'depends_on': [
                 'integrate_cache', 'integrate_fetch', 'integrate_telemetry', 'integrate_placement', 'integrate_layout',
             ]},
@@ -773,10 +878,12 @@ def test_model_missing_capabilities_escalates_and_catalog_reloads(tmp_path, monk
     ]
 
 
-def test_http_awaiting_cc_and_resume_endpoint(tmp_path):
+def test_http_awaiting_cc_and_resume_endpoint(tmp_path, monkeypatch):
     """HTTP detail exposes cc_request + cc_resolution, and POST .../resume completes awaiting_cc runs."""
     from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService, attach_planner_routes
 
+    monkeypatch.setattr(plan_catalog, 'CCS', _ccs_without_preloader(tmp_path))
+    plan_catalog.reload(None)
     compose = req.load(COMPOSE_INPUT)
     runs_root = tmp_path / 'runs'
     cc_root = tmp_path / 'http_cc_root'
@@ -843,7 +950,12 @@ def test_planner_http_boundaries(tmp_path, monkeypatch):
     attach_planner_routes(app, service=FactoryPlannerService(tmp_path / 'runs'))
     api = TestClient(app)
     listing = api.get('/api/factory/planner/requirements').json()
-    assert [r['id'] for r in listing['requirements']] == ['6-compose-ttft-features', 'muse-q2-ttft-v2', 'star-deepseek-v2']
+    assert [r['id'] for r in listing['requirements']] == [
+        '6-compose-ttft-features',
+        'muse-nvfp4-preload',
+        'muse-q2-ttft-v2',
+        'star-deepseek-v2',
+    ]
     assert all(r['problems'] == [] for r in listing['requirements'])
     assert all(r['schema'] == 'intent.contract/2' and r['raw_yaml'] for r in listing['requirements'])
     assert 'tlc' in listing['environment']

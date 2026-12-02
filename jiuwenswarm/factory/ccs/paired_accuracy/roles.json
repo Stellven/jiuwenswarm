@@ -1,13 +1,35 @@
 {
   "capabilities": {
-    "order": "tool",
-    "verify": "tool"
+    "order": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "ontology": "reference",
-    "statistics": "reference",
-    "validation": "method"
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "statistics": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "method"
+    }
   }
 }

@@ -1,15 +1,47 @@
 {
   "capabilities": {
-    "plan": "tool",
-    "verify": "tool"
+    "plan": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_capped": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "ontology": "reference",
-    "sample_baseline_log": "reference",
-    "sample_planned_log": "reference",
-    "sample_rows": "reference",
-    "validation": "method"
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "ontology": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "sample_baseline_log": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_planned_log": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "sample_rows": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "validation": {
+      "for": "checker",
+      "kind": "method"
+    }
   }
 }

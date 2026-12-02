@@ -1,7 +1,11 @@
 cc: '2'
 id: engine.strata_prefill_chunk
-version: 1.3.1
+version: 1.3.2
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   skill:
     path: SKILL.md
   verification_units:
@@ -16,12 +20,38 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Recompute the chunk counts or the single-setting profile change.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - coverage
+          - apply
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   apply:
     does: Produce a candidate changing only the native Strata positive prefill chunk
       size.

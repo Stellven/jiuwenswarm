@@ -51,6 +51,7 @@ OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
 ID = re.compile(r'^[a-z][a-z0-9_]{0,31}$')
 UNIT_ID = re.compile(r'^[a-z][a-z0-9_]{0,19}$')
 TEXT = 600
+MAX_STEPS = 16
 
 
 def _text(value):
@@ -64,10 +65,12 @@ def _match_tokens(raw: str) -> set[str]:
 def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) -> list[str]:
     helpers = ((selection.get('cc_resolution') or {}).get('helper_ccs_by_kind') or {})
     skind = step.get('kind', '')
+    raw_needs = step.get('needs')
+    safe_needs = [str(x) for x in raw_needs] if isinstance(raw_needs, list) else []
     reqs_text = ' '.join([
         str(step.get('objective') or ''),
         str(step.get('feature') or ''),
-        *[str(x) for x in (step.get('needs') or [])],
+        *safe_needs,
     ]).lower()
     req_toks = _match_tokens(reqs_text)
     bound: list[str] = []
@@ -94,6 +97,20 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
     """Resolve primary builder/tool CC(s) for a decoupled step using ``parts``/``needs``/``feature``."""
     cc_res = selection.get('cc_resolution') or {}
     part_to_cap = cc_res.get('part_to_capsule') or {}
+    unchanged_parts = {
+        *(str(p) for p in (selection.get('relied_on_parts') or []) if isinstance(p, str) and p),
+        *(str(p) for p in (selection.get('acted_through_parts') or []) if isinstance(p, str) and p),
+        *(
+            str(p['part'])
+            for p in (selection.get('unchanged_parts') or [])
+            if isinstance(p, dict) and p.get('part')
+        ),
+        *(
+            str(s['part'])
+            for s in (selection.get('stays') or [])
+            if isinstance(s, dict) and s.get('part') and s['part'] not in part_to_cap
+        ),
+    }
     gaps = {g['part']: g for g in (cc_res.get('gaps') or [])}
     candidates = selection.get('candidates') or []
     by_cap = {c['capsule']: c for c in candidates}
@@ -102,11 +119,15 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
     errors: list[str] = []
     sid = step.get('id', '?')
     skind = step.get('kind', '')
-    raw_parts = list(step.get('parts') or [])
-    raw_needs = list(step.get('needs') or [])
-    raw_feature = str(step.get('feature') or '')
+    raw_parts_val = step.get('parts')
+    raw_needs_val = step.get('needs')
+    raw_parts = raw_parts_val if isinstance(raw_parts_val, list) else []
+    raw_needs = [str(x) for x in raw_needs_val if isinstance(x, str)] if isinstance(raw_needs_val, list) else []
+    raw_feature = str(step.get('feature') or '') if isinstance(step.get('feature'), str) else ''
 
     for part in raw_parts:
+        if not isinstance(part, str) or not part.strip():
+            continue
         if part in part_to_cap:
             cid = part_to_cap[part]
             if cid not in matched:
@@ -116,8 +137,17 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
                 f'steps/{sid}/parts: missing CC Library capability for {part!r}; '
                 f'emit missing_capabilities instead'
             )
+        elif part in unchanged_parts:
+            if skind in {'integrate', 'build'}:
+                errors.append(
+                    f"steps/{sid}/parts: {part!r} is an unchanged boundary part ('stays'); "
+                    f'only changed parts {sorted(part_to_cap)} take code integration'
+                )
         else:
-            errors.append(f'steps/{sid}/parts: unknown or unresolved task scope part {part!r}')
+            errors.append(
+                f'steps/{sid}/parts: unknown or unresolved task scope part {part!r}; '
+                f'valid changed parts are {sorted(part_to_cap)}'
+            )
 
     if not matched and (raw_needs or raw_feature):
         qtoks = _match_tokens(' '.join([*raw_needs, raw_feature]))
@@ -191,8 +221,8 @@ def resolve_ir(ir, selection, catalog=None):
 
             if explicit_caps is not None:
                 bound = list(explicit_caps)
-                primaries = [c for c in bound if c in offered]
-                helpers = [c for c in bound if c not in offered]
+                primaries = [c for c in bound if isinstance(c, str) and c in offered]
+                helpers = [c for c in bound if isinstance(c, str) and c not in offered]
             else:
                 primaries, p_errs = _match_primary_for_step(step, selection)
                 problems.extend(p_errs)
@@ -217,8 +247,8 @@ def resolve_ir(ir, selection, catalog=None):
             step_bindings.append({
                 'step_id': sid,
                 'kind': skind,
-                'requested_parts': list(step.get('parts') or []),
-                'requested_needs': list(step.get('needs') or []),
+                'requested_parts': list(step['parts']) if isinstance(step.get('parts'), list) else [],
+                'requested_needs': list(step['needs']) if isinstance(step.get('needs'), list) else [],
                 'requested_feature': step.get('feature'),
                 'resolved_primary_ccs': primaries,
                 'resolved_helper_ccs': helpers,
@@ -236,7 +266,7 @@ def resolve_ir(ir, selection, catalog=None):
             ]
         # Verify all resolved task changed parts were actually realized by at least one execution step
         if isinstance(steps_raw, list):
-            bound_all = {c for b in step_bindings for c in b['bound_ccs']}
+            bound_all = {c for b in step_bindings for c in b['bound_ccs'] if isinstance(c, str)}
             missing_parts = [
                 r['part']
                 for r in cc_res.get('resolved', [])
@@ -254,7 +284,7 @@ def resolve_ir(ir, selection, catalog=None):
             if isinstance(item, dict) and 'part' in item and 'unit' not in item:
                 copy_item = dict(item)
                 part_val = copy_item.pop('part')
-                copy_item['unit'] = part_to_unit.get(part_val, part_val)
+                copy_item['unit'] = part_to_unit.get(part_val, part_val) if isinstance(part_val, str) else part_val
                 fixed_pf.append(copy_item)
             else:
                 fixed_pf.append(item)
@@ -264,7 +294,7 @@ def resolve_ir(ir, selection, catalog=None):
     if isinstance(norm.get('priority'), list):
         fixed_prio = []
         for pair in norm['priority']:
-            if isinstance(pair, list) and len(pair) == 2:
+            if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str) and isinstance(pair[1], str):
                 fixed_prio.append([part_to_unit.get(pair[0], pair[0]), part_to_unit.get(pair[1], pair[1])])
             else:
                 fixed_prio.append(pair)
@@ -301,7 +331,17 @@ def units_of(ir, selection):
     if ir.get('units'):
         return {u['id']: build_entry(u['capsules'])
                 for u in ir['units'] if isinstance(u, dict) and isinstance(u.get('capsules'), list)}
-    return {unit_name(cap): build_entry([cap]) for cap in selected}
+    result = {}
+    for cap in selected:
+        base = by_cap.get(cap, {}).get('unit') or unit_name(cap)
+        uid = base
+        idx = 2
+        while uid in result:
+            suffix = f'_{idx}'
+            uid = base[:20 - len(suffix)] + suffix
+            idx += 1
+        result[uid] = build_entry([cap])
+    return result
 
 
 def diff_units(units):
@@ -409,10 +449,22 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
 
     if len(valid_steps) != len(steps_raw):
         return
+    if len(valid_steps) > MAX_STEPS:
+        found.append(
+            f'steps: {len(valid_steps)} steps exceeds the {MAX_STEPS}-step TaskGraph bound '
+            '(causing TLC interleaving explosion and exceeding turn budgets); consolidate hardware preflights '
+            'into one preflight_portability step, omit stock reference/instrument build steps, and keep '
+            'post-build verification to at most 1-2 steps before deliver'
+        )
 
     for step in valid_steps:
         sid = step['id']
-        for dep in step['depends_on']:
+        deps = step.get('depends_on')
+        if not isinstance(deps, list):
+            continue
+        for dep in deps:
+            if not isinstance(dep, str):
+                continue
             if dep == sid:
                 found.append(f'steps/{sid}/depends_on: step cannot depend on itself')
             elif dep not in seen_ids:
@@ -427,10 +479,16 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
         found.append('steps: must contain exactly one deliver step')
     else:
         did = delivers[0]['id']
-        if any(did in (s.get('depends_on') or []) for s in valid_steps):
+        if any(isinstance(s.get('depends_on'), list) and did in s['depends_on'] for s in valid_steps):
             found.append(f'steps/{did}: deliver step must be the terminal leaf with no downstream steps')
 
-    bound_caps = {c for s in valid_steps for c in (s.get('capsules') or [])}
+    bound_caps = {
+        c
+        for s in valid_steps
+        if isinstance(s.get('capsules'), list)
+        for c in s['capsules']
+        if isinstance(c, str)
+    }
     missing_selected = [c for c in selected if c not in bound_caps]
     if missing_selected:
         found.append(f'steps: selected_capsules {missing_selected} are not bound to any step')
@@ -447,8 +505,8 @@ def problems(ir, selection, catalog=None):
         unr = ir['unrealizable']
         if not isinstance(unr, dict) or set(unr) != {'why'} or not _text(unr.get('why')):
             found.append('unrealizable must be {"why": "..."}')
-        if ir.get('selected_capsules'):
-            found.append('unrealizable cannot be combined with selected_capsules')
+        if ir.get('selected_capsules') or 'missing_capabilities' in ir or ir.get('steps'):
+            found.append('unrealizable cannot be combined with selected_capsules, missing_capabilities, or steps')
         return found
 
     if 'missing_capabilities' in ir:
@@ -476,7 +534,7 @@ def problems(ir, selection, catalog=None):
     selected = []
     seen = set()
     for item in selected_list:
-        if not isinstance(item, dict) or set(item) != {'capsule', 'why'} or not _text(item.get('why')):
+        if not isinstance(item, dict) or set(item) != {'capsule', 'why'} or not isinstance(item.get('capsule'), str) or not _text(item.get('why')):
             found.append(f'selected_capsules {item!r}: needs exactly capsule and a why of at most {TEXT} characters')
             continue
         cap = item['capsule']
@@ -495,8 +553,13 @@ def problems(ir, selection, catalog=None):
     slices = {c['capsule']: set(c['features']['slices']) for c in selection['candidates']}
     if 'units' in norm_ir:
         units_raw = norm_ir['units']
-        grouped = [c for u in units_raw if isinstance(u, dict) for c in u.get('capsules', [])] if isinstance(units_raw, list) else []
-        if not isinstance(units_raw, list) or sorted(grouped) != sorted(selected):
+        if not isinstance(units_raw, list) or not all(
+            isinstance(u, dict) and isinstance(u.get('capsules'), list) and all(isinstance(c, str) for c in u['capsules'])
+            for u in units_raw
+        ):
+            return ['units must place every selected capsule in exactly one unit']
+        grouped = [c for u in units_raw for c in u['capsules']]
+        if sorted(grouped) != sorted(selected):
             return ['units must place every selected capsule in exactly one unit']
         for unit in units_raw:
             if set(unit) != {'id', 'capsules'} or not isinstance(unit['id'], str) or not UNIT_ID.fullmatch(unit['id']):
@@ -511,7 +574,7 @@ def problems(ir, selection, catalog=None):
                     found.append(f'unit {unit["id"]}: tool capsules cannot share a unit with another capsule')
                 elif not (slices[a] & slices[b]):
                     found.append(f'unit {unit["id"]}: {a} and {b} share no ontology slice, so they integrate separately')
-        if len({u.get('id') for u in units_raw if isinstance(u, dict)}) != len(units_raw):
+        if len({u['id'] for u in units_raw if isinstance(u.get('id'), str)}) != len(units_raw):
             found.append('unit ids must be unique')
         if found:
             return found
@@ -525,11 +588,12 @@ def problems(ir, selection, catalog=None):
         found.append('preflight must be a list of {unit, add, why}')
     else:
         for item in pf:
+            unit_key = item.get('unit') if isinstance(item, dict) else None
             if not isinstance(item, dict) or set(item) != {'unit', 'add', 'why'} or not isinstance(item.get('add'), bool) \
-                    or not _text(item.get('why')) or item.get('unit') not in units:
+                    or not _text(item.get('why')) or not isinstance(unit_key, str) or unit_key not in units:
                 found.append(f'preflight {item!r}: needs unit (one of {sorted(units)}), add (true/false) and why')
                 continue
-            decided[item['unit']] = item['add']
+            decided[unit_key] = item['add']
     for unit in sorted(risky_units - set(decided)):
         found.append(f'preflight {unit}: decide whether to add a preflight step for its hardware risk, and why')
 
@@ -537,7 +601,7 @@ def problems(ir, selection, catalog=None):
     if len(diffs) >= 2:
         merge = norm_ir.get('merge')
         offered_merges = options_for(units, selection, catalog=catalog)
-        if not isinstance(merge, dict) or set(merge) != {'option', 'why'} or not _text(merge.get('why')):
+        if not isinstance(merge, dict) or set(merge) != {'option', 'why'} or not isinstance(merge.get('option'), str) or not _text(merge.get('why')):
             found.append('merge must be {"option": ..., "why": ...}')
         elif merge['option'] not in offered_merges:
             found.append(f'merge option {merge["option"]} is not offered for these units; '
@@ -550,14 +614,24 @@ def problems(ir, selection, catalog=None):
         found.append('priority must be a list of [unit_a, unit_b] pairs')
     else:
         for pair in prio:
-            if not (isinstance(pair, list) and len(pair) == 2 and all(p in units for p in pair) and pair[0] != pair[1]):
+            if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(p, str) and p in units for p in pair) and pair[0] != pair[1]):
                 found.append(f'priority {pair!r}: must be [unit, unit] with two different units of {sorted(units)}')
 
-    for key, items in (norm_ir.get('criteria') or {}).items():
-        if not isinstance(items, list) or not all(_text(i) for i in items):
-            found.append(f'criteria/{key}: a list of sentences of at most {TEXT} characters')
-    for key, limits in (norm_ir.get('limits') or {}).items():
-        _validate_step_limits(key, limits, found)
+    criteria_map = norm_ir.get('criteria')
+    if criteria_map is not None:
+        if not isinstance(criteria_map, dict):
+            found.append('criteria must be an object mapping step id to a list of sentences')
+        else:
+            for key, items in criteria_map.items():
+                if not isinstance(items, list) or not all(_text(i) for i in items):
+                    found.append(f'criteria/{key}: a list of sentences of at most {TEXT} characters')
+    limits_map = norm_ir.get('limits')
+    if limits_map is not None:
+        if not isinstance(limits_map, dict):
+            found.append('limits must be an object mapping step id to limit overrides')
+        else:
+            for key, limits in limits_map.items():
+                _validate_step_limits(key, limits, found)
 
     steps_raw = norm_ir.get('steps')
     _validate_steps(steps_raw, catalog_capsules, selected, found, require_capsules=not decoupled)

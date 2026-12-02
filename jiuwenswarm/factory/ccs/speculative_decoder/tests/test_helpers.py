@@ -15,7 +15,7 @@ GOOD_STATS = "drafts=420 tokens_drafted=1260 tokens_accepted=730 depth_changes=3
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"
@@ -68,10 +68,10 @@ class HelpersTest(unittest.TestCase):
         sys.path.insert(0, str(HELPERS))
         import depth_controller as dc
         high, low = dc.DepthController(initial_acceptance=0.9), dc.DepthController(initial_acceptance=0.05)
-        self.assertEqual(high.depth(), 8)
+        self.assertEqual(high.depth(), 6)
         self.assertEqual(low.depth(), 1)
         mid = dc.DepthController(initial_acceptance=0.3)
-        self.assertEqual(mid.depth(), 2)
+        self.assertEqual(mid.depth(), 1)  # one guaranteed target token per round
         self.assertEqual(dc.DepthController(marginal_cost=0.0, initial_acceptance=0.2).depth(), 8)
         self.assertEqual(dc.DepthController(marginal_cost=50.0, initial_acceptance=0.9).depth(), 1)
         for a in (0.01, 0.2, 0.5, 0.8, 0.99):

@@ -21,6 +21,13 @@ def client(catalog=None):
     return TestClient(app)
 
 
+def cache_release():
+    root = CCS / 'expert_weight_cache'
+    version = load(root / 'cc.yaml')['version']
+    retained = root / '.cc-state' / f'{version}.manifest.json'
+    return version, hashlib.sha256(retained.read_bytes()).hexdigest()
+
+
 def test_catalog_detail_and_file_use_retained_release_pins():
     api = client()
     catalog = api.get(PREFIX).json()
@@ -30,8 +37,7 @@ def test_catalog_detail_and_file_use_retained_release_pins():
     assert all(row['kind'] == 'builder' and row['integrity'] == 'verified' for row in stars)
     assert all(row['expected_digest'] == row['digest'] for row in stars)
     cache = next(row for row in stars if row['name'] == 'expert_weight_cache')
-    assert cache['version'] == '1.5.0'
-    assert cache['expected_digest'] == '92ff5ee83a21bc295c374a22588158775c2c88994897d4fa4e961b53c1bb9a7f'
+    assert (cache['version'], cache['expected_digest']) == cache_release()
     assert 'files' not in stars[0]
     kinds = {capsule['id']: capsule['kind'] for capsule in capsules}
     assert kinds['factory.builder'] == 'factory-support'
@@ -78,7 +84,7 @@ def test_cache_method_drift_uses_the_exact_current_retained_inventory(tmp_path):
     api = client(CapsuleCatalog(root=tmp_path))
     detail = api.get(f'{PREFIX}/{name}').json()
     assert detail['integrity'] == 'mismatch'
-    assert detail['expected_digest'] == '92ff5ee83a21bc295c374a22588158775c2c88994897d4fa4e961b53c1bb9a7f'
+    assert detail['expected_digest'] == cache_release()[1]
     files = {row['path']: row for row in detail['files']}
     assert files[document]['integrity'] == 'mismatch'
     assert files[document]['expected_sha256'] == original

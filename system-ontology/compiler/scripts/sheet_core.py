@@ -1,5 +1,6 @@
 """Ontology-free single-file human review sheet renderer for `intent.contract/2` (v5.2)."""
 import pathlib
+import sys
 import textwrap
 
 import yaml
@@ -26,9 +27,10 @@ def render_sheet(contract_path, out_path=None):
     def status_tag(o):
         v = o['verdict']
         deps = o.get('depends_on', [])
+        unmet_deps = [d for d in deps if d.startswith('O') or (d.startswith('N-') and needs.get(d, {}).get('met') is not True)]
         dep_s = f'; depends_on {", ".join(deps)}' if deps else ''
         if 'rule' in v:
-            return f'EXECUTABLE TODAY (instrument: {v["instrument"]})' if not deps else f'RULE READY AFTER DEPS (instrument: {v["instrument"]}{dep_s})'
+            return f'EXECUTABLE TODAY (instrument: {v["instrument"]})' if not unmet_deps else f'RULE READY AFTER DEPS (instrument: {v["instrument"]}{dep_s})'
         if 'opinion' in v:
             return f'REVIEW OPINION by {v["reviewer"]}{dep_s}'
         if 'withheld' in v:
@@ -43,7 +45,11 @@ def render_sheet(contract_path, out_path=None):
     put(f'Target: {c["basis"]["target"]["spec"]} ({c["basis"]["target"]["checked"]})')
     put()
     heading('OBJECTIVE & SUBJECT')
-    put(f'Engine: {s["engine"]["name"]} @ {s["engine"]["revision"][:12]} ({s["engine"]["description_status"]})', 2)
+    lw = s['engine'].get('local_workspace')
+    lw_s = ''
+    if lw:
+        lw_s = f' | local_workspace: {lw["resource_id"]} (dirty={lw["dirty"]}' + (f', changed={lw["changed_files_count"]}' if 'changed_files_count' in lw else '') + ')'
+    put(f'Engine: {s["engine"]["name"]} @ {s["engine"]["revision"][:12]} ({s["engine"]["description_status"]}){lw_s}', 2)
     put(f'Model: {s["model"]["description"]} (checkpoint: {s["model"]["checkpoint"]["value"]}) | Machine: {s["machine"]["hardware"]}, {s["machine"]["environment"]}', 2)
     prof = s['model'].get('profile') or {}
     if prof:
@@ -87,6 +93,40 @@ def render_sheet(contract_path, out_path=None):
         put(f'Mechanism: {r["mechanism"]} ({r["on_this_target"]}); unknown: {unk}', 2)
     if 'not_also' in ob:
         put(f'Boundary (not {ob["not_also"]["kind"]}): {ob["not_also"]["because"]}', 2)
+    ws_res = c.get('workspace_resources') or {}
+    if ws_res:
+        put()
+        heading('WORKSPACE RESOURCES (logical IDs & digests only; zero host paths)')
+        for d in ws_res.get('documents', []):
+            extra = []
+            if 'page_count' in d:
+                extra.append(f'{d["page_count"]}p')
+            if 'char_count' in d:
+                extra.append(f'{d["char_count"]} chars')
+            extra_s = f' ({", ".join(extra)})' if extra else ''
+            note_s = f' - {d["note"]}' if d.get('note') else ''
+            put(f'[doc] {d["id"]} | role={d["role"]} | {d["format"]} | sha256={d["sha256"][:12]} | {d["size_bytes"]} B{extra_s}{note_s}', 2)
+        for ds in ws_res.get('datasets', []):
+            extra = []
+            if 'usage_scope' in ds:
+                extra.append(f'scope={ds["usage_scope"]}')
+            if 'record_count' in ds:
+                extra.append(f'records={ds["record_count"]}')
+            if ds.get('is_smoke_fixture'):
+                extra.append('smoke_fixture')
+            if ds.get('satisfies_need'):
+                extra.append(f'satisfies={ds["satisfies_need"]}')
+            extra_s = ' | ' + ', '.join(extra) if extra else ''
+            put(f'[dataset] {ds["id"]} | role={ds["role"]} | {ds["format"]} | sha256={ds["sha256"][:12]} | {ds["size_bytes"]} B{extra_s}', 2)
+            if ds.get('scope_note'):
+                put(f'Scope note: {ds["scope_note"]}', 6)
+        cd = ws_res.get('code_dir')
+        if cd:
+            if cd.get('is_git'):
+                st = f'dirty ({cd.get("changed_files_count", "?")} changed)' if cd.get('dirty') else 'clean'
+                put(f'[code_dir] {cd["id"]} | role={cd["role"]} | git {cd.get("branch", "?")} @ {str(cd.get("head_commit", "?"))[:12]} | {st} | digest={str(cd.get("tree_or_diff_sha256", ""))[:12]}', 2)
+            else:
+                put(f'[code_dir] {cd["id"]} | role={cd["role"]} | non-git ({cd.get("file_count", "?")} files) | manifest={str(cd.get("manifest_sha256", ""))[:12]}', 2)
     put()
     heading(f'SCOPE ON ENGINE (node types from draft {c["basis"]["node_types"]["draft"]}, embedded in contract)')
     put(f'Means: {c["scope"]["means"]}' + ('; changed_parts: open' if c['scope'].get('changed_parts') == 'open' else '') + (f'; acted_through: {c["scope"]["acted_through_status"]}' if 'acted_through_status' in c['scope'] else ''), 2)
@@ -160,7 +200,9 @@ def render_sheet(contract_path, out_path=None):
     put()
     heading('OPEN NEEDS, UNDECIDED ITEMS & TARGET DEFECTS')
     for n in c['open']['needs']:
-        put(f'{n["id"]} [{n["need"]}, met={n["met"]}]: {n["says"]} -> settled by: {n["settled_by"]}', 2)
+        supplied = n.get('supplied')
+        binding = f', supplied={supplied["resource_id"]} ({supplied["status"]})' if supplied else ''
+        put(f'{n["id"]} [{n["need"]}, met={n["met"]}{binding}]: {n["says"]} -> settled by: {n["settled_by"]}', 2)
     for u in c['open']['undecided']:
         q = f' Q: {u["question"]}' if 'question' in u else ''
         put(f'{u["id"]} [{u["in"]}, owner={u["owner"]}]: {" / ".join(u["says"])}{q}', 2)
@@ -183,3 +225,13 @@ def render_sheet(contract_path, out_path=None):
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
     return out_p, len(lines)
+
+
+if __name__ == '__main__':
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+    if len(sys.argv) not in (2, 3):
+        print('Usage: python -B sheet_core.py <contract.yaml> [out_sheet.txt]', file=sys.stderr)
+        raise SystemExit(2)
+    out_p, n_lines = render_sheet(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None)
+    print(f'wrote {out_p} ({n_lines} lines, zero ontology reads)')

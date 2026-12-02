@@ -13,13 +13,19 @@ import re
 
 import yaml
 
-from . import contract_v2
+from . import contract_v2, targets
 
 FORMAT = 'intent.contract/2'
 FORMATS = frozenset({FORMAT})
 LEGACY_FORMATS = frozenset({'factory.task-input/1', 'factory.requirements/1'})
 SCHEMA = Path(__file__).with_name('schemas') / 'intent-contract-2.schema.json'
 SHIPPED = Path(__file__).with_name('requirements')
+PINNED_COMMIT_SHA = re.compile(r'^[0-9a-fA-F]{40}$')
+
+
+def is_pinned_commit_sha(raw: str | None) -> bool:
+    """True iff ``raw`` is an immutable 40-character hexadecimal Git commit SHA."""
+    return bool(isinstance(raw, str) and PINNED_COMMIT_SHA.fullmatch(raw.strip()))
 
 _BETTER_MAP = {
     'lower_is_better': 'lower',
@@ -131,7 +137,7 @@ def target_info(document):
     else:
         sm = ''
 
-    memory_gb = machine.get('memory_gb')
+    memory_gb = _safe_memory_gb(machine.get('memory_gb'))
     pools = platform.get('allocatable_pools') if isinstance(platform.get('allocatable_pools'), list) else []
     if memory_gb is None and pools:
         first_pool = pools[0] if isinstance(pools[0], dict) else {}
@@ -193,6 +199,255 @@ def scope_parts(document):
     return changed, relied_on, parts
 
 
+def stays_info(document) -> list[dict]:
+    """Extract preserved invariants (``stays``) from ``scope.parts[*].stays`` and top-level/objective ``stays``."""
+    if not isinstance(document, dict):
+        return []
+    out: list[dict] = []
+    scope = document.get('scope') if isinstance(document.get('scope'), dict) else {}
+    for part in (scope.get('parts') or []):
+        if not isinstance(part, dict):
+            continue
+        pname = str(part.get('node_type') or part.get('part') or '').strip()
+        raw_stays = part.get('stays')
+        if isinstance(raw_stays, dict) and raw_stays:
+            forms = [str(x) for x in (raw_stays.get('forms') or []) if str(x).strip()]
+            choices = [str(x) for x in (raw_stays.get('choices') or []) if str(x).strip()]
+            quote = str(raw_stays.get('because_quote') or raw_stays.get('because') or '').strip()
+            clauses = [*forms, *choices]
+            detail = '; '.join(clauses) if clauses else (quote or 'preserve unchanged default behavior')
+            if quote and clauses:
+                summary = f"{pname}: keep {detail} ({quote})"
+            else:
+                summary = f"{pname}: keep {detail}" if pname else detail
+            out.append({
+                'part': pname,
+                'role': str(part.get('role') or ''),
+                'forms': forms,
+                'choices': choices,
+                'because_quote': quote,
+                'summary': summary,
+            })
+        elif isinstance(raw_stays, str) and raw_stays.strip():
+            txt = raw_stays.strip()
+            out.append({
+                'part': pname,
+                'role': str(part.get('role') or ''),
+                'forms': [txt],
+                'choices': [],
+                'because_quote': '',
+                'summary': f"{pname}: keep {txt}" if pname else txt,
+            })
+
+    itt = (objective_info(document).get('in_target_terms') or {})
+    extra_sources = [
+        scope.get('stays'),
+        itt.get('stays') if isinstance(itt, dict) else None,
+        document.get('stays'),
+    ]
+    for src in extra_sources:
+        if isinstance(src, list):
+            for item in src:
+                if isinstance(item, dict):
+                    pname = str(item.get('part') or item.get('node_type') or 'boundary').strip()
+                    forms = [str(x) for x in (item.get('forms') or []) if str(x).strip()]
+                    choices = [str(x) for x in (item.get('choices') or []) if str(x).strip()]
+                    stmt = str(item.get('statement') or item.get('summary') or item.get('invariant') or '').strip()
+                    quote = str(item.get('because_quote') or item.get('because') or '').strip()
+                    detail = stmt or '; '.join([*forms, *choices]) or quote
+                    if detail:
+                        out.append({
+                            'part': pname,
+                            'role': 'stays',
+                            'forms': forms or ([stmt] if stmt else []),
+                            'choices': choices,
+                            'because_quote': quote,
+                            'summary': f"{pname}: {detail}" if pname and not detail.startswith(pname) else detail,
+                        })
+                elif isinstance(item, str) and item.strip():
+                    out.append({
+                        'part': 'boundary',
+                        'role': 'stays',
+                        'forms': [item.strip()],
+                        'choices': [],
+                        'because_quote': '',
+                        'summary': item.strip(),
+                    })
+        elif isinstance(src, str) and src.strip():
+            out.append({
+                'part': 'boundary',
+                'role': 'stays',
+                'forms': [src.strip()],
+                'choices': [],
+                'because_quote': '',
+                'summary': src.strip(),
+            })
+    return out
+
+
+def acted_through_info(document) -> dict:
+    """Extract ``acted_through`` boundary parts and ``scope.acted_through_status``."""
+    if not isinstance(document, dict):
+        return {'status': '', 'parts': [], 'part_names': []}
+    scope = document.get('scope') if isinstance(document.get('scope'), dict) else {}
+    parts = [
+        dict(p)
+        for p in (scope.get('parts') or [])
+        if isinstance(p, dict) and p.get('role') == 'acted_through'
+    ]
+    top_at = document.get('acted_through')
+    if isinstance(top_at, list):
+        for item in top_at:
+            if isinstance(item, dict):
+                parts.append(dict(item))
+            elif isinstance(item, str) and item.strip():
+                parts.append({'node_type': item.strip(), 'role': 'acted_through'})
+    names = list(dict.fromkeys(
+        str(p.get('node_type') or p.get('part') or '').strip()
+        for p in parts
+        if str(p.get('node_type') or p.get('part') or '').strip()
+    ))
+    status = str(scope.get('acted_through_status') or document.get('acted_through_status') or '').strip()
+    return {'status': status, 'parts': parts, 'part_names': names}
+
+
+def withheld_verdicts(document) -> list[dict]:
+    """Extract obligations (or contract-level verdicts) whose pass/fail verdict is ``withheld``."""
+    if not isinstance(document, dict):
+        return []
+    out: list[dict] = []
+    for ob in obligations_list(document):
+        verdict = ob.get('verdict')
+        if not isinstance(verdict, dict) or not verdict.get('withheld'):
+            continue
+        raw_w = verdict['withheld']
+        w_ids = [str(x) for x in raw_w if str(x).strip()] if isinstance(raw_w, list) else [str(raw_w).strip()]
+        out.append({
+            'id': str(ob.get('id') or ''),
+            'form': str(ob.get('form') or ''),
+            'statement': str(ob.get('statement') or ''),
+            'arms': [str(a) for a in (ob.get('arms') or []) if str(a).strip()],
+            'withheld': w_ids,
+            'until_then': str(verdict.get('until_then') or 'report'),
+            'rule_once_decided': str(verdict.get('rule_once_decided') or ''),
+            'instrument': str(verdict.get('instrument') or ''),
+        })
+    top_verdict = document.get('verdict')
+    if isinstance(top_verdict, dict) and top_verdict.get('withheld'):
+        raw_w = top_verdict['withheld']
+        w_ids = [str(x) for x in raw_w if str(x).strip()] if isinstance(raw_w, list) else [str(raw_w).strip()]
+        out.append({
+            'id': 'contract_verdict',
+            'form': 'verdict',
+            'statement': str(top_verdict.get('rule_once_decided') or top_verdict.get('reason') or 'Contract verdict withheld pending open decision.'),
+            'arms': [],
+            'withheld': w_ids,
+            'until_then': str(top_verdict.get('until_then') or 'report'),
+            'rule_once_decided': str(top_verdict.get('rule_once_decided') or ''),
+            'instrument': str(top_verdict.get('instrument') or ''),
+        })
+    return out
+
+
+def misfit_info(document) -> list[dict]:
+    """Extract hardware/model capacity misfits from ``subject.misfit`` (or top-level ``misfit``)."""
+    if not isinstance(document, dict):
+        return []
+    subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
+    raw = subject.get('misfit') if isinstance(subject.get('misfit'), list) else document.get('misfit')
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get('id') or f'M{idx + 1}')
+        what = item.get('what') if isinstance(item.get('what'), dict) else {}
+        dnf = item.get('does_not_fit') if isinstance(item.get('does_not_fit'), dict) else {}
+        data_desc = str(what.get('data') or item.get('summary') or mid)
+        size = what.get('size') if isinstance(what.get('size'), dict) else {}
+        alloc = dnf.get('allocatable') if isinstance(dnf.get('allocatable'), dict) else {}
+        pool = str(dnf.get('pool') or '')
+        size_txt = f"{size.get('value')} {size.get('unit') or ''}".strip() if size.get('value') is not None else ''
+        alloc_txt = f"{alloc.get('value')} {alloc.get('unit') or ''}".strip() if alloc.get('value') is not None else ''
+        summary = data_desc
+        if size_txt and pool:
+            summary = f"{mid}: {data_desc} ({size_txt}) exceeds {pool}" + (f" ({alloc_txt})" if alloc_txt else "")
+        out.append({
+            'id': mid,
+            'what': dict(what),
+            'does_not_fit': dict(dnf),
+            'summary': summary,
+        })
+    return out
+
+
+def is_stale_description_status(status: str | None) -> bool:
+    """True when ``subject.engine.description_status`` indicates stale/mismatched/unverified ontology anchors."""
+    low = str(status or '').strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in ('stale', 'outdated', 'mismatch', 'unknown', 'unverified', 'missing', 'behind', 'drift'))
+
+
+def workspace_resources_info(document) -> list[dict]:
+    """Normalize optional ``workspace_resources`` / ``local_workspace`` declarations into host-free descriptors."""
+    if not isinstance(document, dict):
+        return []
+    subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
+    raw = (
+        document.get('workspace_resources')
+        or document.get('local_workspace')
+        or subject.get('workspace_resources')
+        or subject.get('local_workspace')
+    )
+    items: list[tuple[str | None, dict]] = []
+    if isinstance(raw, dict):
+        if 'resources' in raw and isinstance(raw['resources'], list):
+            for entry in raw['resources']:
+                if isinstance(entry, dict):
+                    items.append((None, entry))
+        else:
+            for k, entry in raw.items():
+                if isinstance(entry, dict):
+                    items.append((str(k), entry))
+    elif isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                items.append((None, entry))
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for idx, (key_hint, entry) in enumerate(items):
+        raw_id = str(entry.get('id') or key_hint or f'resource_{idx + 1}')
+        rid = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_id).strip('_.-') or f'resource_{idx + 1}'
+        if not rid[0].isalnum():
+            rid = f'r_{rid}'
+        rid = rid[:64]
+        while rid in seen:
+            rid = f'{rid[:58]}_{idx + 1}'
+        seen.add(rid)
+        rec: dict = {
+            'id': rid,
+            'kind': _safe_contract_text(str(entry.get('kind') or 'artifact'), 'artifact'),
+            'description': _safe_contract_text(str(entry.get('description') or entry.get('summary') or rid), rid),
+            'media_type': _safe_contract_text(str(entry.get('media_type') or 'application/octet-stream'), 'application/octet-stream'),
+            'mutable': bool(entry.get('mutable', False)),
+        }
+        if entry.get('repo_path'):
+            clean_rel = str(entry['repo_path']).lstrip('/').replace('\\', '/')
+            if not contract_v2.HOST_PATH.search(clean_rel) and re.fullmatch(r'[A-Za-z0-9._-][A-Za-z0-9._/-]*', clean_rel):
+                rec['repo_path'] = clean_rel
+        if isinstance(entry.get('sha256'), str) and re.fullmatch(r'[a-f0-9]{64}', entry['sha256'].lower()):
+            rec['sha256'] = entry['sha256'].lower()
+        if isinstance(entry.get('size'), int) and entry['size'] >= 0:
+            rec['size'] = entry['size']
+        if entry.get('for_need'):
+            rec['for_need'] = _safe_contract_text(str(entry['for_need']), rid)
+        out.append(rec)
+    return out
+
+
 def obligations_list(document):
     """Return the list of obligation mappings from ``obligations``."""
     raw = (document.get('obligations') or []) if isinstance(document, dict) else []
@@ -221,6 +476,17 @@ def open_info(document):
     }
 
 
+def _sanitize_extension_value(value):
+    """Recursively scrub host paths from ``extensions`` values for portable contracts."""
+    if isinstance(value, str):
+        return contract_v2.HOST_PATH.sub('<host-path>', value)
+    if isinstance(value, list):
+        return [_sanitize_extension_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _sanitize_extension_value(v) for k, v in value.items()}
+    return value
+
+
 def summary_metadata(document):
     """Compact JSON-ready summary used by HTTP API and UI views."""
     engine = engine_info(document)
@@ -228,6 +494,11 @@ def summary_metadata(document):
     target = target_info(document)
     ec = constraints_info(document)
     changed, relied_on, _ = scope_parts(document)
+    stays = stays_info(document)
+    acted_through = acted_through_info(document)
+    withheld = withheld_verdicts(document)
+    misfit = misfit_info(document)
+    ws_resources = workspace_resources_info(document)
     obs = obligations_list(document)
     meas = measurement_info(document)
     op = open_info(document)
@@ -245,6 +516,12 @@ def summary_metadata(document):
         'notes': ec['operational_notes'],
         'changed_parts': [p.get('node_type') for p in changed if p.get('node_type')],
         'relied_on_parts': [p.get('node_type') for p in relied_on if p.get('node_type')],
+        'acted_through_parts': acted_through['part_names'],
+        'acted_through': acted_through,
+        'stays': stays,
+        'withheld_verdicts': withheld,
+        'misfit': misfit,
+        'workspace_resources': ws_resources,
         'obligations_count': len(obs),
         'obligations': [
             {
@@ -254,6 +531,8 @@ def summary_metadata(document):
                 'judged_by': o.get('judged_by'),
                 'deliverable_kind': (o.get('deliverable') or {}).get('kind')
                 if isinstance(o.get('deliverable'), dict) else None,
+                'withheld': (o.get('verdict') or {}).get('withheld')
+                if isinstance(o.get('verdict'), dict) else None,
             }
             for o in obs
         ],
@@ -267,6 +546,49 @@ def summary_metadata(document):
         'open': op,
         'proposals': [dict(p) for p in (document.get('proposals') or []) if isinstance(p, dict)],
     }
+
+
+def _safe_contract_text(text: str, fallback: str = 'value') -> str:
+    """Normalize text for ``factory.contract/2`` projection (non-empty and free of host paths)."""
+    cleaned = contract_v2.HOST_PATH.sub('<host-path>', str(text or '')).strip()
+    return cleaned or fallback
+
+
+def _safe_arm_id(raw: str, idx: int) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9+._-]+', '_', str(raw or '').strip()).strip('_+.-')
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f'arm_{idx + 1}'
+    return cleaned[:64]
+
+
+def _safe_metric_id(raw: str, idx: int) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(raw or '').strip()).strip('_.-')
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f'metric_{idx + 1}'
+    return cleaned[:128]
+
+
+def _safe_positive_int(raw, default: int = 1) -> int:
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return max(1, raw)
+    m = re.search(r'\d+', str(raw or ''))
+    if m:
+        return max(1, int(m.group(0)))
+    return default
+
+
+def _safe_memory_gb(raw) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if raw > 0 else None
+    m = re.search(r'\d+(?:\.\d+)?', str(raw))
+    if m:
+        val = float(m.group(0))
+        return val if val > 0 else None
+    return None
 
 
 def _arm_role(arm: dict, index: int, total: int) -> str:
@@ -312,16 +634,23 @@ def to_contract(document):
 
     arms_in = meas['arms']
     arms_out = []
+    arm_id_map = {}
+    used_arm_ids = set()
     ref_arm_id = None
     for idx, arm in enumerate(arms_in):
-        aid = str(arm['id'])
+        raw_aid = str(arm['id'])
+        aid = _safe_arm_id(raw_aid, idx)
+        while aid in used_arm_ids:
+            aid = f'{aid[:58]}_{idx + 1}'
+        used_arm_ids.add(aid)
+        arm_id_map[raw_aid] = aid
         role = _arm_role(arm, idx, len(arms_in))
         if role in {'reference', 'baseline'} and ref_arm_id is None:
             ref_arm_id = aid
         entry = {
             'id': aid,
             'role': role,
-            'summary': str(arm.get('is') or arm.get('settings') or aid)[:500] or aid,
+            'summary': _safe_contract_text(str(arm.get('is') or arm.get('settings') or aid)[:500], aid),
         }
         if role in {'candidate', 'combined'} and ref_arm_id and ref_arm_id != aid:
             entry['from'] = ref_arm_id
@@ -331,16 +660,19 @@ def to_contract(document):
     default_applies = non_ref_arms[:1] or ([arms_out[0]['id']] if arms_out else [])
 
     metrics_out = {}
-    for mid, spec in meas['observed'].items():
+    for idx, (raw_mid, spec) in enumerate(meas['observed'].items()):
+        mid = _safe_metric_id(raw_mid, idx)
+        while mid in metrics_out:
+            mid = f'{mid[:120]}_{idx + 1}'
         defn = spec.get('definition') if isinstance(spec.get('definition'), dict) else {}
-        unit = str(spec.get('unit') or defn.get('unit') or defn.get('reported_unit') or 'value').strip() or 'value'
+        unit = _safe_contract_text(str(spec.get('unit') or defn.get('unit') or defn.get('reported_unit') or 'value'), 'value')
         better = _BETTER_MAP.get(str(spec.get('polarity') or 'none'), 'none')
         how = str(spec.get('quantity') or mid)
         if defn.get('timing_start') or defn.get('timing_end'):
             how = f"{how}: {defn.get('timing_start', '')} -> {defn.get('timing_end', '')}".strip(' :->')
         elif defn.get('pool'):
             how = f"{how} on {defn['pool']}"
-        metrics_out[mid] = {'unit': unit, 'better': better, 'how': how or mid}
+        metrics_out[mid] = {'unit': unit, 'better': better, 'how': _safe_contract_text(how, mid)}
 
     if not metrics_out:
         metrics_out['primary_metric'] = {'unit': 'value', 'better': 'none', 'how': 'Measured task outcome'}
@@ -353,47 +685,131 @@ def to_contract(document):
     checks_out = []
     valid_arm_set = {a['id'] for a in arms_out}
     for ob in obs:
-        raw_arms = [str(a) for a in (ob.get('arms') or []) if str(a) in valid_arm_set]
-        applies_to = raw_arms or default_applies or ['candidate']
+        raw_arms = [arm_id_map.get(str(a), str(a)) for a in (ob.get('arms') or [])]
+        matched_arms = [a for a in raw_arms if a in valid_arm_set]
+        applies_to = matched_arms or default_applies or ['candidate']
         checks_out.append({
             'id': str(ob['id']),
-            'does': str(ob['statement']).strip() or str(ob['id']),
+            'does': _safe_contract_text(str(ob['statement']), str(ob['id'])),
             'applies_to': applies_to,
         })
 
-    covers = [f"{p.get('node_type')} ({p.get('role')})" for p in (changed + relied_on) if p.get('node_type')]
+    safe_obj = _safe_contract_text(obj, cid)
+    stays = stays_info(document)
+    acted_through = acted_through_info(document)
+    withheld = withheld_verdicts(document)
+    misfit = misfit_info(document)
+    op = open_info(document)
+    ws_resources = workspace_resources_info(document)
+
+    covers = [_safe_contract_text(f"{p.get('node_type')} ({p.get('role')})", 'scope') for p in (changed + relied_on) if p.get('node_type')]
     if not covers:
-        covers = [obj[:300]]
+        covers = [safe_obj[:300]]
+
+    excludes_list = [n for n in [_safe_contract_text(n, '') for n in ec['operational_notes'] if str(n or '').strip()] if n][:2]
+    for s in stays:
+        s_txt = _safe_contract_text(f"Preserved boundary ({s['summary']})", '')
+        if s_txt and s_txt not in excludes_list:
+            excludes_list.append(s_txt)
+    if not excludes_list:
+        excludes_list = ['Only the scoped engine components and contract checks.']
+
+    acceptance_rules = [safe_obj]
+    for s in stays:
+        s_rule = _safe_contract_text(f"Boundary invariant [stays:{s['part']}]: {s['summary']}", '')
+        if s_rule and s_rule not in acceptance_rules:
+            acceptance_rules.append(s_rule)
+    for w in withheld:
+        u_str = ','.join(w['withheld'])
+        w_rule = _safe_contract_text(
+            f"Withheld verdict gate [{w['id']} -> {u_str} (until_then={w['until_then']})]: "
+            f"{w['rule_once_decided'] or w['statement']}",
+            '',
+        )
+        if w_rule and w_rule not in acceptance_rules:
+            acceptance_rules.append(w_rule)
+    for n in op['needs']:
+        nid = str(n.get('id') or 'need')
+        n_rule = _safe_contract_text(
+            f"Prerequisite need [{nid} ({n.get('need') or 'input'}, met={n.get('met')})]: {n.get('says') or nid}",
+            '',
+        )
+        if n_rule and n_rule not in acceptance_rules:
+            acceptance_rules.append(n_rule)
 
     raw_ckpt = model['checkpoint'] or model['manifest'] or model['name']
     safe_file = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_ckpt.rsplit('/', 1)[-1]).strip('_') or 'model.safetensors'
 
-    workload_def = meas['workload'].get('definition') or 'Run contract measurement workload.'
+    workload_def = _safe_contract_text(str(meas['workload'].get('definition') or 'Run contract measurement workload.'), 'Run contract measurement workload.')
+    engine_fields = {
+        k: _safe_contract_text(v, '')
+        for k, v in (('name', engine['name']), ('source', engine['source']), ('revision', engine['revision']))
+        if v
+    }
+    engine_fields = {k: v for k, v in engine_fields.items() if v}
+    safe_target_requires = {k: _safe_contract_text(v, str(k)) for k, v in target_requires.items()}
+
+    provenance_notes = [_safe_contract_text(f'Derived from {FORMAT} ({cid}).', 'Derived from intent.contract/2.')]
+    if engine['description_status']:
+        provenance_notes.append(_safe_contract_text(f"Engine description status: {engine['description_status']}", 'Engine description status recorded.'))
+    if acted_through['status']:
+        provenance_notes.append(_safe_contract_text(f"Acted-through status: {acted_through['status']}", 'Acted-through status recorded.'))
+
+    extensions: dict = {
+        'factory.intent-seam': _sanitize_extension_value({
+            'format': 'factory.intent-seam/1',
+            'stays': stays,
+            'withheld_verdicts': withheld,
+            'open': op,
+            'misfit': misfit,
+            'acted_through': acted_through,
+            'engine_description_status': engine['description_status'],
+            'engine_description_stale': is_stale_description_status(engine['description_status']),
+        }),
+    }
+    pinned_inputs: dict = {}
+    if ws_resources:
+        extensions['factory.workspace-resources'] = _sanitize_extension_value({
+            'format': 'factory.workspace-resources/1',
+            'resources': ws_resources,
+        })
+        for r in ws_resources:
+            if not r.get('mutable') and 'sha256' in r and 'size' in r:
+                entry_in = {
+                    'media_type': r['media_type'],
+                    'sha256': r['sha256'],
+                    'size': r['size'],
+                    'description': r['description'],
+                }
+                if r.get('repo_path'):
+                    entry_in['repo_path'] = r['repo_path']
+                pinned_inputs[r['id']] = entry_in
+
     contract = {
         'schema': contract_v2.SCHEMA_ID,
         'contract_id': cid,
-        'version': int(document.get('contract', {}).get('version') or 1),
-        'title': obj[:200],
-        'purpose': obj,
+        'version': _safe_positive_int((document.get('contract') or {}).get('version'), 1),
+        'title': safe_obj[:200],
+        'purpose': safe_obj,
         'scope': {
             'covers': covers,
-            'excludes': ec['operational_notes'][:1] or ['Only the scoped engine components and contract checks.'],
+            'excludes': excludes_list,
         },
         'target': {
             'profile': target['profile'],
-            'requires': target_requires,
+            'requires': safe_target_requires,
         },
         'subject': {
-            'engine': {k: v for k, v in (('name', engine['name']), ('source', engine['source']), ('revision', engine['revision'])) if v},
+            'engine': engine_fields or {'name': 'llama.cpp'},
             'model': {
-                'name': model['name'],
+                'name': _safe_contract_text(model['name'], 'target-model'),
                 'files': [{'name': safe_file, 'size': 0, 'sha256': None}],
             },
         },
         'workload': {
             'tool': 'bench',
             'argv': [],
-            'requests': [{'id': 'workload_main', 'params': {'definition': str(workload_def)[:400]}}],
+            'requests': [{'id': 'workload_main', 'params': {'definition': workload_def[:400]}}],
         },
         'arms': arms_out,
         'measurement': {
@@ -402,27 +818,31 @@ def to_contract(document):
             'protocol': {
                 'repeats': 1,
                 'order': 'ABBA' if len(arms_out) >= 2 else 'sequential',
-                'notes': '; '.join(str(x) for x in meas['held_equal'][:3]) or 'Projected from intent.contract/2 measurement.',
+                'notes': _safe_contract_text('; '.join(str(x) for x in meas['held_equal'][:3]), 'Projected from intent.contract/2 measurement.'),
             },
         },
         'correctness': {
             'equivalence': 'approximate',
             'checks': checks_out,
         },
-        'acceptance': {'rules': [obj]},
+        'acceptance': {'rules': acceptance_rules},
         'execution': {
             'by': 'lab_agent',
             'notes': 'Planned from intent.contract/2 YAML; executable downstream contract envelope.',
         },
         'provenance': {
-            'notes': [f'Derived from {FORMAT} ({cid}).'],
+            'notes': provenance_notes,
         },
+        'extensions': extensions,
     }
+    if pinned_inputs:
+        contract['inputs'] = pinned_inputs
     if ref_arm_id:
         contract['correctness']['reference'] = {'arm': ref_arm_id}
-    if target.get('memory_gb'):
+    mem_gb = _safe_memory_gb(target.get('memory_gb'))
+    if mem_gb:
         contract['limits'] = {
-            'memory_bytes': max(1, int(float(target['memory_gb']) * 1_000_000_000)),
+            'memory_bytes': max(1, int(mem_gb * 1_000_000_000)),
             'wall_clock_s': max(1, int(ec['budget']['wall_clock_s'])),
         }
     return contract
@@ -506,6 +926,14 @@ def problems(document):
         if aid in seen_arms:
             found.append(f'measurement/arms/{aid}: duplicate arm id')
         seen_arms.add(aid)
+
+    tinfo = target_info(document)
+    if tinfo['profile'] not in targets.PROFILES:
+        supported = ', '.join(sorted(targets.PROFILES))
+        found.append(
+            f"subject/machine: unsupported target hardware profile {tinfo['profile']!r} "
+            f"(derived from {tinfo['name']!r}); supported factory profiles are [{supported}]"
+        )
 
     return found
 

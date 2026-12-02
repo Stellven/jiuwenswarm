@@ -10,6 +10,16 @@ set_turn_env()
 PREFIX = 'scheduler'
 packet = json.load(sys.stdin)
 cap = packet['capability']
+if cap == 'end_run' or (cap == 'replan' and 'plan_patch' in packet['inputs']):
+    from jiuwenswarm.factory.scheduler_actions import scheduler_capsule_action
+    from jiuwenswarm.factory.store import FactoryError
+    try:
+        result = scheduler_capsule_action(os.environ['FACTORY_HOME'], os.environ['FACTORY_TASK_ID'],
+                                          cap, packet['inputs'], os.environ.get('FACTORY_SCHEDULER_TURN'))
+        print(json.dumps(dict(outcome='ok', outputs=dict(result=result))))
+    except (ValueError, FactoryError) as exc:
+        print(json.dumps(dict(outcome='error', error=dict(code='INVALID_INPUT', message=str(exc)))))
+    sys.exit()
 packet['capability'] = PREFIX + '.' + cap
 try:
     process = subprocess.run([os.environ.get('FACTORY_PYTHON', sys.executable), '-m', 'jiuwenswarm.factory.api', packet['capability']],

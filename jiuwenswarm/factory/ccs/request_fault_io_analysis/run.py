@@ -17,7 +17,11 @@ def dispatch(packet):
         return {'report': report}
     if capability in {'verify', 'verify_calibration'}:
         saved = json.dumps(inputs['report'], sort_keys=True, allow_nan=False)
-        return {'verified': saved == json.dumps(report, sort_keys=True)}
+        matches = saved == json.dumps(report, sort_keys=True, allow_nan=False)
+        subject = 'calibration_intervals' if capability == 'verify_calibration' else 'request_fault_io'
+        check = dict(name=subject, stage='native CC execution', status='pass' if matches else 'fail',
+                     detail=f'Submitted report {"matches" if matches else "differs from"} the recomputed {subject} report.')
+        return {'verified': matches, 'done': matches, 'checks': [check]}
     raise ValueError('Unknown request fault and I/O capability')
 
 

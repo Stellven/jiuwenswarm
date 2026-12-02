@@ -1,7 +1,13 @@
 cc: '2'
 id: factory.cc_workflow_lab
-version: 1.0.1
+version: 1.0.2
 materials:
+  reference_implementation:
+    path: workflow.py
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   skill:
@@ -16,12 +22,38 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reconcile every package total and failure or recompute the declared workflow costs.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - analyze_receipts
+          - design_workflow
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   analyze_receipts:
     does: Summarize up to 128 supplied CPU invocation observations.
     takes:

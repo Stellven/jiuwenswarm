@@ -1,4 +1,4 @@
-"""Verifier for a written pack: shards, census against the recipe or source, carried `.scale` bytes, size.
+"""Capsule checks for a written pack: shards, source census, carried `.scale` bytes and size.
 
 Fails closed: an unreadable shard or header, a missing source pack, target or byte range is a failing check,
 never a skip. The requested target and byte range come from the caller (the contract) and every tensor type is
@@ -6,7 +6,10 @@ judged against the source pack headers; the recipe is used only for its target (
 layout, the size estimate and the imatrix. Also builds the pack manifest (`factory.pack-manifest/1`); per-file
 sha256 only with hash=True.
 """
+import hashlib
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -100,6 +103,10 @@ def verify_pack(pack_path, recipe, source_pack, expect_bytes_range, target, hash
             or f"same {len(out)} tensor names and shapes as the {basis}")
 
     if source is not None:
+        architecture = source["metadata"].get("general.architecture")
+        actual = pack["metadata"].get("general.architecture")
+        add("architecture_preserved", isinstance(architecture, str) and bool(architecture) and actual == architecture,
+            f"source architecture {architecture!r}, pack architecture {actual!r}")
         scales = [n for n in source["tensors"] if carried(n)]
         absent = [n for n in scales if n not in out]
         add("scale_tensors_present", not absent, f"dropped: {absent[:10]}" if absent
@@ -148,3 +155,89 @@ def verify_pack(pack_path, recipe, source_pack, expect_bytes_range, target, hash
 
 def load_recipe(path):
     return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+
+
+def admitted_pack_proof(proof_pin):
+    """Read the historical comparison vouched for by this task's operator."""
+    from jiuwenswarm.factory.store import Store
+
+    home = Path(os.environ['FACTORY_HOME'])
+    task_id = os.environ['FACTORY_TASK_ID']
+    digest = proof_pin['sha256']
+    proof = Path(proof_pin['path']).read_bytes()
+    if hashlib.sha256(proof).hexdigest() != digest:
+        raise ValueError('retained proof digest mismatch')
+    if not (home / 'factory.sqlite').is_file():
+        raise ValueError('retained proof requires a factory task store')
+    with Store(home) as store:
+        cursor = 0
+        while True:
+            page = store.query(task_id, kinds=['operator_input'], since=cursor)
+            if not page['items']:
+                break
+            cursor = page['cursor']
+            for item in page['items']:
+                record = store.read(task_id, item['id'])
+                provenance = record['values'].get('provenance') or {}
+                if (provenance.get('retained_pack_proof_sha256') == digest
+                        and 'retained-pack-proof' in record['source_artifacts']):
+                    if store.artifact_bytes(task_id, 'retained-pack-proof') != proof:
+                        raise ValueError('retained proof differs from the admitted artifact')
+                    return json.loads(proof)
+    raise ValueError('retained proof was not admitted by the operator for this task')
+
+
+def verify_retained_pack(pack_path, recipe, bounds, target, proof_pin):
+    """Recheck a digest-bound prior result in the verified local lab cache."""
+    from jiuwenswarm.factory.lab_mailbox import open_mailbox
+
+    def require(condition, reason):
+        if not condition:
+            raise ValueError(reason)
+
+    proof = admitted_pack_proof(proof_pin)
+    quant = proof['quantization']
+    origin = quant['provenance']
+    output = quant['output']
+    prior = proof['verification']
+    observed = prior['values']
+    require(prior['task_id'] == quant['run_id'] and prior['obs_id'] == origin['verification_observation']
+            and observed['attempt_id'] == origin['attempt_id'] and observed['verifier_done'] is True,
+            'retained verification is not the passing quantization output')
+    require(re.fullmatch(r'[0-9a-f]{40}', quant['inputs']['producer_commit'])
+            and re.fullmatch(r'[0-9a-f]{64}', origin['result_artifact_sha256']),
+            'retained quantization producer identity is missing')
+    required = {'pack_readable', 'target_matches', 'expert_types', 'non_expert_types', 'tensor_set',
+                'scale_tensors_present', 'scale_tensors_identical', 'source_is_recipe_source', 'total_bytes'}
+    rows = observed['verifier_checks']
+    require(required <= {row['name'] for row in rows if row['status'] == 'pass'}
+            and all(row['status'] == 'pass' for row in rows), 'prior source-to-pack checks did not pass')
+    require(canonical_target(target) == canonical_target(quant['inputs']['target']) == canonical_target(recipe['target'])
+            and recipe['source']['digest'] == quant['inputs']['source_digest'], 'retained proof names another recipe or source')
+    pack = load_pack(pack_path, hash_files=True)
+    measured = manifest_of(pack)
+    keys = ('name', 'bytes', 'header_sha256')
+    def identity(files, fields):
+        return [tuple(row[key] for key in fields) for row in files]
+    expected = output['files']
+    require(identity(measured['files'], keys) == identity(expected, keys), 'current shard header or size differs')
+    require(identity(observed['hashed_shard_manifest']['files'], (*keys, 'sha256')) ==
+            identity(expected, (*keys, 'sha256')), 'prior verification names another hashed pack')
+    require(bounds[0] <= measured['total_bytes'] == output['bytes'] <= bounds[1]
+            and measured['tensors'] == output['tensors'] and measured['census'] == output['census'],
+            'current byte range or tensor census differs')
+    cache = getattr(open_mailbox(), 'blobs', None)
+    require(cache is not None, 'retained verification requires a local verified lab blob cache')
+    root = Path(pack_path)
+    if not root.is_dir():
+        root = root.parent
+    for shard in expected:
+        digest = shard['sha256']
+        require(cache.has(digest, shard['bytes']) and os.path.samefile(root / shard['name'], cache.path(digest)),
+                f"current shard {shard['name']} is not the verified cache blob")
+    require(identity(measured['files'], (*keys, 'sha256')) == identity(expected, (*keys, 'sha256')),
+            'current shard SHA-256 differs')
+    detail = (f"Current full SHA-256s, headers and cache identity match {len(expected)} shards. "
+              f"Source comparison reused from {prior['task_id']}:{prior['obs_id']} "
+              f"for producer {quant['inputs']['producer_commit']} and attempt {origin['attempt_id']}.")
+    return [dict(name='retained_pack_identity', status='pass', stage=STAGE, detail=detail)], measured

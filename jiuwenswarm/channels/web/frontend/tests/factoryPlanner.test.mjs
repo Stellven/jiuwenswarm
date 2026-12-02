@@ -169,6 +169,73 @@ test('Unified Studio and embedded PlannerPage preserve studio routes and guard a
     stage: 'planner',
     planId: 'plan-20261130-xyz',
   });
+
+  // Trailing slashes, legacy ?intent=, and planner-only tab=ablation resolve cleanly
+  assert.deepEqual(readFactoryEntry('#software-factory/planner/'), {
+    view: 'softwareFactory',
+    stage: 'planner',
+  });
+  assert.deepEqual(readFactoryEntry('#factory/planner?intent=intent-42'), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    intentId: 'intent-42',
+  });
+  assert.deepEqual(readFactoryEntry('#software-factory/intent?tab=ablation'), {
+    view: 'softwareFactory',
+    stage: 'intent',
+  });
+  assert.deepEqual(readFactoryEntry('#software-factory/planner?tab=ablation'), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    tab: 'ablation',
+  });
+
+  // Awaiting-CC resume flow is wired in PlannerPage and plannerApi
+  assert.match(plannerPage, /plannerApi\.resume\(/);
+  assert.match(plannerPage, /factory-planner-resume-btn/);
 });
+
+test('Dynamic CC count, Planner bundle download, port 5175, and 1280px Codex badge guard', () => {
+  const plannerPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'PlannerPage.tsx'), 'utf8');
+  const plannerCss = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'planner.css'), 'utf8');
+  const viteConfig = readFileSync(path.join(ROOT, 'vite.config.ts'), 'utf8');
+
+  assert.doesNotMatch(JSON.stringify(en.softwareFactory), /70-CC/);
+  assert.doesNotMatch(JSON.stringify(zh.softwareFactory), /70 胶囊|70 个/);
+  assert.match(en.softwareFactory.stages.planner.subtitle, /\{\{catalogLabel\}\}/);
+  assert.match(en.softwareFactory.scheduler.description, /\{\{catalogLabel\}\}/);
+  assert.match(plannerPage, /factory-planner-download-bundle/);
+  assert.match(plannerPage, /planner-codex-header/);
+  assert.match(plannerCss, /\.planner-codex-header\s*\{[\s\S]*?flex-wrap:\s*wrap/);
+  assert.match(viteConfig, /portFromEnv\('FRONTEND_PORT',\s*5175\)/);
+});
+
+test('One-Click E2E auto-run, 4 official Auto-Fill task chips, live scheduler mode, and final deliverables UI', () => {
+  const sfPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'SoftwareFactoryPage.tsx'), 'utf8');
+  const sfApi = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'softwareFactoryApi.ts'), 'utf8');
+  const plannerPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'planner', 'PlannerPage.tsx'), 'utf8');
+
+  for (const taskId of [
+    '6-compose-ttft-features',
+    'muse-nvfp4-preload',
+    'muse-q2-ttft-v2',
+    'star-deepseek-v2',
+  ]) {
+    assert.match(sfPage, new RegExp(taskId));
+  }
+  assert.match(sfPage, /sf-intent-autofill-/);
+  assert.match(sfPage, /sf-intent-one-click-e2e-btn/);
+  assert.match(sfPage, /sf-scheduler-mode-select/);
+  assert.match(sfPage, /sf-scheduler-final-outputs/);
+  assert.match(sfPage, /sf-final-release/);
+  assert.match(sfPage, /sf-final-lab-report/);
+  assert.match(sfPage, /sf-final-audit-links/);
+  assert.match(sfPage, /schedulerApi\.startController/);
+  assert.match(plannerPage, /autoLaunchedPlanId/);
+  assert.match(sfApi, /mode:\s*SchedulerMode\s*=\s*'live'/);
+  assert.match(sfApi, /runRecordUrl/);
+  assert.match(sfApi, /environment:\s*\(\)\s*=>\s*fetchJson<SchedulerEnvironment>\('\/api\/factory\/scheduler',\s*'\/environment'\)/);
+});
+
 
 

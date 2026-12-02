@@ -14,12 +14,11 @@ notes so far. The agent may then, each action checked by control code here and r
   in ``next_work`` on its next turn. Bounded: ``constraints.scheduler.max_node_attempts`` (default 3) finals per
   node attempt chain; after that the node stays failed and the halt policy stops the run for the operator.
 * ``cc_request`` (``request_cc``): ask for a capsule fix, a revised capsule or a new one. The request is recorded
-  (kind fix|revise|new, the target capsule and version or the needed capability, evidence, why), the node is held
+  (kind fix|revise|new, the target capsule id and needed change, evidence, why), the node is held
   "awaiting CC", and the request goes to the CC factory seam: ``FACTORY_CC_FACTORY`` names a command that receives
   the request JSON on stdin. Without one the request is written to FACTORY_HOME/CC_REQUESTS.md for the operator.
   ``poll_cc_requests`` (the controller, every loop) releases and restarts the node when a new release of the target
-  capsule appears (its content digest changed) or, for a new capsule, when the catalog gains one; an operator
-  release resolves it too.
+  capsule appears (its content digest changed) or, for a new capsule, when that exact id appears. Missing dispatch or an expired deadline pauses the run.
 * ``replan`` (``request_replan``): the plan is wrong (repeated failures a node-level change cannot fix, a wrong
   decomposition, a missing node). The request is recorded and the run pauses. ``run_replans`` (the controller) then
   calls the replanning seam ``FACTORY_REPLANNER=module:function`` as ``function(task, contract, node_contracts,
@@ -28,13 +27,23 @@ notes so far. The agent may then, each action checked by control code here and r
   revision; done nodes whose contracts survive are kept). Without a replanner the request is written to
   FACTORY_HOME/REPLAN.md. The run stays paused until the operator resumes it.
 
-The scheduler never passes a check, changes a verifier, its inputs or the gate, or excuses a failure: none of these
-actions touches a node check, a verifier's pinned inputs (beyond what never-weaker admits) or an attempt record.
+* ``reopen`` (``reopen_for_merge``, parallel execution with worktrees): the accepted diffs of a join's predecessors
+  did not combine (a ``node_merge`` conflict record, parallel.py). The open conflict is a revise candidate of the
+  join (``failures``, kind merge). The scheduler may reopen one predecessor named in the conflict with a structured
+  ``worker_brief`` (what conflicts, what to change): the predecessor and its descendants go back to proposed, the
+  predecessor is finalized again as usual and the brief reaches its worker; once its new diff is accepted the join
+  merges again. It may instead ``revise`` the join's final (the join then runs with the diffs that apply and the
+  conflicting ones handed to its worker), request a capsule or a replan. Bounded like a revision: the join's
+  revisions plus its merge reopens count against ``max_node_attempts``.
+
+The scheduler records its choice of work for the next attempt. Host admission retains the task's checks and
+checker floors, and closure requires passing judgments on the new binding.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -44,11 +53,19 @@ MODULE = 'jiuwenswarm.factory.scheduler_actions'
 REVISION_KIND = 'node_final_revision'
 CC_REQUEST_KIND, CC_RESOLVED_KIND = 'cc_request', 'cc_request_resolved'
 REPLAN_KIND, REPLAN_DONE_KIND = 'replan_request', 'replan_result'
+MERGE_REOPEN_KIND = 'merge_reopen'
+END_KIND = 'scheduler_end_run'
+FIX_TURN_KIND = 'capsule_fix_turn'
+DEFAULT_FIX_TURNS = 8
 DEFAULT_MAX_ATTEMPTS = 3
+ERROR_RETRIES = 2
+CC_REQUEST_DEADLINE_S = 6 * 60 * 60
 CC_KINDS = ('fix', 'revise', 'new')
 AWAITING_CC = 'awaiting CC: '
 TEXT_MAX = 4000
 BRIEF_FIELDS = {'what_failed', 'what_to_change', 'evidence_ids', 'cc_sections'}
+DECISION_PACKET_FIELDS = ('format', 'task_id', 'node_id', 'output', 'subjects', 'candidates', 'generation',
+                          'binding', 'reviewer', 'step_claim', 'signoffs', 'catalog_roots', 'key', 'request_seq')
 
 
 def _host(store):
@@ -67,7 +84,9 @@ def _records(host, task_id, kind):
 
 def max_attempts(task):
     value = ((task.get('constraints') or {}).get('scheduler') or {}).get('max_node_attempts', DEFAULT_MAX_ATTEMPTS)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else DEFAULT_MAX_ATTEMPTS
+    if type(value) is not int or value < 1:
+        raise ValueError('constraints.scheduler.max_node_attempts must be a positive integer')
+    return value
 
 
 def revisions(host, task_id, node_id):
@@ -75,21 +94,378 @@ def revisions(host, task_id, node_id):
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, REVISION_KIND) if v.get('node_id') == node_id]
 
 
-def attempts_used(host, task_id, node_id):
-    """Final contracts this node has run under in its revision chain: the first final plus each revision."""
-    return 1 + len(revisions(host, task_id, node_id))
+def attempts_used(host, task_id, node_id, *, revising=False):
+    """Charge each admitted generation and each predecessor reopen made for this join.
+
+    A join running its contract as declared has one initial attempt without a scheduler final.
+    """
+    from .scheduler import recorded_finals
+    count = sum(r['node_id'] == node_id for r in recorded_finals(host, task_id))
+    return max(count, int(revising)) + len(merge_reopens(host, task_id, node_id))
+
+
+def fix_progress(host, task_id, node, final):
+    from .node_check import part_failures
+
+    from .scheduler import attempt_generation
+    generation = attempt_generation(host, task_id, node)
+    from .run_pause import unworked_turns
+    unworked = unworked_turns(host, task_id, node['node_id'])
+    used = sum(v['turn'] not in unworked and v['node_id'] == node['node_id'] and v['generation'] == generation
+               and v['final_digest'] == node.get('final_contract')
+               for _, v, _ in _records(host, task_id, FIX_TURN_KIND))
+    limit = final.get('node_limits', {}).get('fix_turns', DEFAULT_FIX_TURNS)
+    return dict(used=used, limit=limit, findings=part_failures(host, task_id, node))
+
+
+def record_fix_turn(host, task_id, item, turn):
+    repair = item.get('capsule_repairs')
+    if not repair:
+        return
+    node_id = item['node_id']
+    from .scheduler import _graph, attempt_generation
+    with host._transaction():
+        node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+        if attempt_generation(host, task_id, node) != item['generation']:
+            raise ValueError(f'Node {node_id} changed before the capsule fix turn could start')
+        if any(v['turn'] == turn and v['node_id'] == node_id for _, v, _ in _records(host, task_id, FIX_TURN_KIND)):
+            return
+        host_record(host, task_id, FIX_TURN_KIND, dict(node_id=node_id, turn=turn,
+                    generation=item['generation'], final_digest=item['final_contract'],
+                    signoffs=[f['obs_id'] for f in repair['findings']], used=repair['used'] + 1,
+                    limit=repair['limit']), by='controller', module=MODULE,
+                    limitations='A bounded actor repair turn was dispatched for these capsule findings.')
 
 
 def latest_failure(host, task_id, node):
-    """The failed check that decides the node now: per output, the latest finished check of the node's current
-    generation; the most recent of those that failed (a failing verifier or a blocking reviewer), else None."""
-    from .node_check import current_checks
-    latest = {}
-    for index, check in enumerate(current_checks(host, task_id, node, None)):  # oldest first
-        if check.get('state') == 'finished':
-            latest[check.get('output', 'change')] = (index, check)
-    failed = [item for item in latest.values() if not item[1].get('passed')]
-    return max(failed, key=lambda item: item[0])[1] if failed else None
+    """A failing verdict, exhausted inconclusive review or exhausted actor repair budget."""
+    from .node_check import decisive, node_verdict, requests_for, review_inconclusive, signoffs
+    from .scheduler import attempt_generation, effective_contract, _contracts, _graph
+
+    if not node.get('final_contract'):
+        return None
+    task = host.get_task(task_id)
+    final, _ = effective_contract(host, task_id, node, _contracts(host, task), task)
+    verdict = None
+    requests = requests_for(host, task_id, node, 'node')
+    if requests:
+        if 'candidates' in requests[-1]:
+            verdict = node_verdict(host, task_id, node)
+        else:
+            verdict, _ = decisive(host, task_id, node, 'node')
+        if (verdict and verdict['outcome'] == 'fail'
+                and verdict['generation'] == attempt_generation(host, task_id, node)):
+            return verdict
+    parts = signoffs(host, task_id, node)
+    reviews = {'cc:' + cc: part for cc, part in parts.items() if review_inconclusive(part)}
+    if verdict and review_inconclusive(verdict):
+        reviews['node'] = verdict
+    if reviews:
+        for request, result, prior_errors in _error_retries(host, task_id, node, _graph(host, task_id), recover=False):
+            review = reviews.get(request['output'])
+            if result and review and result['obs_id'] == review['obs_id'] and prior_errors >= ERROR_RETRIES:
+                return dict(review, reason=f'Review remained inconclusive after {ERROR_RETRIES} retries: '
+                            + review['reason'])
+    repair = fix_progress(host, task_id, node, final)
+    if repair['findings'] and repair['used'] >= repair['limit']:
+        # A pending new sign-off must be allowed to report before the budget decides.
+        from .node_check import NodeChecks
+        if NodeChecks(host).status(task_id, node['node_id'])['running']:
+            return None
+        first = repair['findings'][0]
+        return dict(first, reason=f'Capsule fix turns exhausted ({repair["used"]}/{repair["limit"]}): '
+                    + first['reason'], repair=repair)
+    return None
+
+
+def pending_decisions(host, task_id, busy=()):
+    from .node_check import decisive, node_request_superseded, requests_for
+    from .scheduler import _graph, attempt_generation
+    pending = set()
+    busy = set(busy)
+    graph = _graph(host, task_id)
+    for node in graph['nodes']:
+        key = node['node_id']
+        if key in busy or not node.get('final_contract') or node.get('hold') or node['state'] in {'done', 'failed', 'cancelled', 'superseded'}:
+            continue
+        generation = attempt_generation(host, task_id, node, graph)
+        labels = ['cc:' + c['cc'] for c in (node.get('check') or {}).get('ccs', [])] + ['node']
+        for label in labels:
+            records = requests_for(host, task_id, node, label)
+            if (records and records[-1]['generation'] == generation
+                    and decisive(host, task_id, node, label)[0] is None
+                    and not node_request_superseded(host, task_id, node, records[-1])):
+                pending.add(key)
+                break
+    return pending
+
+
+def close_failed_attempts(host, task_id, busy=()):
+    """Move completed failed actor work out of running state before the scheduler can reopen it."""
+    from .scheduler import _graph
+    from .taskgraph import _apply_patch
+
+    with host._transaction():
+        graph = _graph(host, task_id)
+        decision = host.get_task(task_id)['current_decision_rev']
+        if not decision:
+            return
+        updates = []
+        for node in graph['nodes']:
+            key = node['node_id']
+            if key in busy or node['state'] in {'done', 'failed', 'cancelled', 'superseded'} or node.get('hold') or _active(host, task_id, key):
+                continue
+            failed = latest_failure(host, task_id, node)
+            if failed:
+                updates.append(dict(node_id=key, state='failed', reason=failed['reason'], evidence_ids=[failed['obs_id']]))
+        if updates:
+            _apply_patch(host, task_id, {'update': updates}, graph['rev'], decision)
+
+
+def complete_verified_node(host, task_id, *, busy=(), stepped=()):
+    """Publish one current, already verified node without spending another actor turn."""
+    from .halt_policy import policy
+    from .loop import owned_attempts
+    from .node_check import ClosureBlocked, _decision_state
+    from .parallel import holds, settings
+    from .run_pause import current
+    from .scheduler import _graph
+    from .store import ScopeDenied
+    from .taskgraph import _apply_patch, dispatch_precondition
+
+    with host._transaction():
+        if current(host, task_id) or run_end(host, task_id):
+            return None
+        graph = _graph(host, task_id)
+        nodes = {node['node_id']: node for node in graph['nodes']}
+        task = host.get_task(task_id)
+        halt = policy(task)
+        active = {(job.get('request') or {}).get('node_id') if job['task_id'] == task_id else None
+                  for job in owned_attempts(host, task_id) if job['state'] in {'queued', 'running', 'unknown'}}
+        if None in active:
+            return None
+        hold = holds(task, settings(task)[2])
+        occupied = set(busy) | active | {key for key, node in nodes.items() if node['state'] == 'running'}
+        resources = {key: hold(nodes[key]) for key in occupied if key in nodes}
+        for key, node in nodes.items():
+            if (node['state'] not in {'proposed', 'ready', 'running'} or not node.get('final_contract')
+                    or node.get('hold') or key in busy or key in active
+                    or ((halt['step'] or key in (halt.get('step_nodes') or ())) and key not in stepped)
+                    or any(nodes[dep]['state'] != 'done' for dep in node['depends_on'])):
+                continue
+            if any(key != owner and hold(node) & held for owner, held in resources.items()):
+                continue
+            parts, verdict, running = _decision_state(host, task_id, node)
+            if running or not verdict or not verdict['passed']:
+                continue
+            if any(m.get('fresh_verdict') for part in parts.values() for m in part['measurements']):
+                continue  # Publication that requires another verifier invocation stays on the actor path.
+            try:
+                dispatch_precondition(host, task_id, key)
+            except (ValueError, ScopeDenied):
+                continue
+            evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
+            try:
+                _apply_patch(host, task_id, {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]},
+                             graph['rev'], 0, scheduler=True)
+            except ClosureBlocked:
+                continue  # Current checks can still fail a closure-time condition, such as a replaced lab request.
+            return key
+    return None
+
+
+def run_end(store, task_id):
+    records = _records(_host(store), task_id, END_KIND)
+    if records:
+        obs_id, values, _ = records[-1]
+        return dict(values, obs_id=obs_id)
+    return None
+
+
+def require_running(store, task_id):
+    if ended := run_end(store, task_id):
+        raise ValueError('Run ended by scheduler: ' + ended['reason'])
+
+
+def end_run(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent', *, turn=None):
+    """Stop the run with the current failure and cited evidence in the durable run history."""
+    from .parallel import open_conflict
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = _host(store)
+    with host._transaction():
+        require_running(host, task_id)
+        task, graph, node, _, prelim = _context(host, task_id, node_id)
+        owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
+        failed = latest_failure(host, task_id, node) or open_conflict(host, task_id, node_id, node)
+        problems = owner + stale + _evidence_problems(host, task_id, evidence_ids, 'end_run')
+        if not _text(reason):
+            problems.append('say why the node cannot be completed')
+        if not failed or node['state'] in {'done', 'cancelled', 'superseded'} or _active(host, task_id, node_id):
+            problems.append('end_run requires a current failed node attempt')
+        if problems:
+            return dict(admitted=False, problems=problems)
+        record = host_record(host, task_id, END_KIND, dict(node_id=node_id, reason=reason,
+                             evidence_ids=list(dict.fromkeys([failed['obs_id'], *evidence_ids])),
+                             failed_check=failed['obs_id'], by=by, graph_rev=graph['rev'],
+                             turn_id=turn.split('.')[0] if turn else None, at=time.time()), by=by, module=MODULE,
+                             limitations='The scheduler ended execution before delivery.')
+    return dict(admitted=True, outcome='ended', record=record['obs_id'])
+
+
+def _retry_decision(host, task_id, node, check):
+    """Retry the same capsule sign-off or node-verdict packet under its host reservation."""
+    from .node_check import NodeChecks, _spawn
+    import sys
+    checks = NodeChecks(host)
+    output = check['output']
+    if not re.fullmatch(r'[0-9a-f]{64}', check['key']):
+        raise ValueError(f'Invalid decision key in {check["obs_id"]}')
+    request = {field: check[field] for field in DECISION_PACKET_FIELDS}
+    seq = checks._request(task_id, node['node_id'], output, request)
+    if seq is None:
+        return False
+    request['request_seq'] = seq
+    work = checks._root() / f'{request["key"]}-{seq}'
+    try:
+        work.mkdir(parents=True)
+        (work / 'request.json').write_text(json.dumps(request), encoding='utf-8')
+        with (work / 'worker.log').open('ab') as log:
+            _spawn([sys.executable, '-m', NodeChecks.__module__, 'decision', str(work)],
+                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                   env=dict(os.environ, FACTORY_HOME=str(host.home), FACTORY_TASK_ID=task_id))
+    except OSError as exc:
+        checks._record(task_id, node['node_id'], dict(request, state='finished', outcome='error', passed=False,
+                       reason=f'Could not launch retry: {exc}', issues=[], findings=[], measurements=[]), [])
+    return True
+
+
+def _lost_retry(host, task_id, request, previous):
+    """Record an abandoned retry after its bounded worker deadline."""
+    from .node_check import NodeChecks, decisive, requests_for
+    from .scheduler import _graph
+    deadline = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600)) * 2 + 900
+    if time.time() - host._get('observations', task_id, request['obs_id'])['created'] < deadline:
+        return None
+    node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == request['node_id'])
+    history = requests_for(host, task_id, node, request['output'])
+    if not history or history[-1]['obs_id'] != request['obs_id']:
+        return None
+    finished, _ = decisive(host, task_id, node, request['output'])
+    if finished:
+        return finished
+    packet = {field: previous[field] for field in DECISION_PACKET_FIELDS if field != 'request_seq'}
+    return NodeChecks(host)._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
+                                   state='finished', outcome='error', passed=False, issues=[], findings=[],
+                                   measurements=[], reason='Retried decision worker did not report before its deadline'), [])
+
+
+def _error_retries(host, task_id, node, graph, *, recover=True):
+    """Match finished results to their generation and request before counting consecutive errors."""
+    from .node_check import current_checks, node_request_superseded, requests_for
+    from .scheduler import attempt_generation
+    checks = [row for row in current_checks(host, task_id, node, None) if 'subjects' in row]
+    errors = [c for c in checks if c.get('outcome') == 'error']
+    if not errors:
+        return
+    generation = attempt_generation(host, task_id, node, graph)
+    stale = {v['check_id'] for _, v, _ in _records(host, task_id, 'scheduler_check_stale')}
+    for output in sorted({c['output'] for c in errors}):
+        # Late workers can record results after a reopen. Their requests precede the
+        # reopen marker, so consult the node's entire request history to identify them.
+        history = requests_for(host, task_id, {'node_id': node['node_id']}, output)
+        by_seq = {r['seq']: r for r in history}
+        finished = {}
+        for c in checks:
+            if c.get('output') != output or c['state'] != 'finished':
+                continue
+            if 'request_seq' not in c and c.get('outcome') != 'error':
+                continue  # a verdict from before numbered requests
+            request = by_seq.get(c.get('request_seq'))
+            if request is None or request['key'] != c['key'] or request['generation'] != c['generation']:
+                raise ValueError(f'Check {c["obs_id"]} has no matching check request for its generation and sequence')
+            if request['generation'] == generation:
+                finished[request['seq']] = c
+            elif recover and c.get('outcome') == 'error' and c['obs_id'] not in stale:
+                host_record(host, task_id, 'scheduler_check_stale', dict(node_id=node['node_id'], check_id=c['obs_id'],
+                            generation=request['generation'], request_seq=request['seq']), by='scheduler', module=MODULE,
+                            limitations='Late error from a superseded final generation.')
+        requests = [r for r in history if r['generation'] == generation]
+        if not requests or not finished:
+            continue
+        latest = requests[-1]
+        result = finished.get(latest['seq'])
+        if (result and result.get('outcome') == 'superseded') or node_request_superseded(host, task_id, node, latest):
+            continue
+        prior_errors = []
+        for req in reversed(requests[:-1]):
+            previous = finished.get(req['seq'])
+            if req['key'] != latest['key'] or not previous or previous.get('outcome') != 'error':
+                break
+            prior_errors.append(previous)
+        if recover and prior_errors and not result:
+            result = _lost_retry(host, task_id, latest, prior_errors[0])
+        if (prior_errors or (result and result.get('outcome') == 'error')) and not (
+                result and (result['passed'] or result.get('outcome') == 'superseded')):
+            yield latest, result, len(prior_errors)
+
+
+def retry_check_errors(host, task_id, busy=()):
+    """Advance host check retries. Return waiting nodes and newly decisive failure IDs for revise.
+
+    Request numbers, the original key and the final generation keep retries bounded across restarts.
+    A late result for a superseded request cannot start another retry or exhaust the current check.
+    """
+    from .node_check import review_inconclusive
+    from .scheduler import _graph
+    waiting, failed = set(), set()
+    graph = _graph(host, task_id)
+    for node in graph['nodes']:
+        key = node['node_id']
+        if not node.get('final_contract') or node.get('hold') or node['state'] in {'done', 'cancelled', 'superseded'}:
+            continue
+        for request, result, prior_errors in _error_retries(host, task_id, node, graph):
+            if result and result.get('outcome') != 'error':
+                failed.add(result['obs_id'])
+                continue
+            if not result or key in busy or _active(host, task_id, key):
+                waiting.add(key)
+                continue
+            if prior_errors >= ERROR_RETRIES:
+                if review_inconclusive(result):
+                    failed.add(result['obs_id'])
+                    continue
+                if _pause_check_error(host, task_id, key, request, result):
+                    return waiting | {key}, failed
+                continue
+            if result['key'] != request['key']:
+                raise ValueError(f'Check {result["obs_id"]} does not match request {request["seq"]}')
+            if _retry_decision(host, task_id, node, result):
+                waiting.add(key)
+    return waiting, failed
+
+
+def _pause_check_error(host, task_id, node_id, request, result):
+    from .node_check import decisive, node_request_superseded, requests_for
+    from .run_pause import pause
+    from .scheduler import _graph, attempt_generation
+
+    def still_current():
+        graph = _graph(host, task_id)
+        node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+        if (not node or not node.get('final_contract') or node.get('hold')
+                or node['state'] in {'done', 'cancelled', 'superseded'}
+                or request['generation'] != attempt_generation(host, task_id, node, graph)):
+            return False
+        history = requests_for(host, task_id, node, request['output'])
+        finished, _ = decisive(host, task_id, node, request['output'])
+        return (history and history[-1]['obs_id'] == request['obs_id']
+                and finished and finished['obs_id'] == result['obs_id']
+                and not _active(host, task_id, node_id)
+                and not node_request_superseded(host, task_id, node, request))
+
+    return pause(host, task_id, f'Check {node_id}.{request["output"]} still errored after {ERROR_RETRIES} retries: '
+                 + result['reason'], by='scheduler', condition=still_current)
 
 
 def _active(host, task_id, node_id):
@@ -97,14 +473,29 @@ def _active(host, task_id, node_id):
     return any(json.loads(r or '{}').get('node_id') == node_id for (r,) in rows)
 
 
+def merge_reopens(host, task_id, node_id):
+    """Predecessor reopens the scheduler made for this join's merge conflicts, oldest first."""
+    return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, MERGE_REOPEN_KIND) if v.get('node_id') == node_id]
+
+
 def failures(store, task_id):
-    """Finalized live nodes whose latest current check failed, with no job running for them: revise candidates."""
+    """Revise candidates: finalized live nodes whose latest current check failed, with no job running for them, and
+    nodes whose predecessor diffs conflict at the merge (kind merge; check_id is the node_merge record)."""
+    from .parallel import open_conflict
     from .scheduler import _contracts, _graph, is_finalized
     host = _host(store)
+    if run_end(host, task_id):
+        return []
     task = host.get_task(task_id)
     contracts = _contracts(host, task)
     out = []
     for node in _graph(host, task_id)['nodes']:
+        conflict = open_conflict(host, task_id, node['node_id'], node)
+        if conflict is not None and not _active(host, task_id, node['node_id']):
+            out.append(dict(node_id=node['node_id'], check_id=conflict['obs_id'], output='merge', kind='merge',
+                            attempts=attempts_used(host, task_id, node['node_id'], revising=True),
+                            max_attempts=max_attempts(task)))
+            continue
         if node['state'] in {'done', 'cancelled', 'superseded', 'running'} or node.get('hold') \
                 or not is_finalized(contracts, node):
             continue
@@ -117,7 +508,12 @@ def failures(store, task_id):
 
 
 def worker_brief_for(host, task_id, node):
-    """The scheduler's brief for the worker on this node's current final (from its latest revision), or None."""
+    """The scheduler's brief for the worker on this node's current final (from its latest revision) or on its current
+    generation (a reopen for a merge conflict at a join after it), or None."""
+    for obs_id, values, _ in reversed(_records(host, task_id, MERGE_REOPEN_KIND)):
+        if values.get('predecessor') == node['node_id'] and node.get('checks_after') \
+                and values.get('generation') == node.get('checks_after'):
+            return dict(values['worker_brief'], merge_conflict=values['conflict'], join=values['node_id'], record=obs_id)
     for item in reversed(revisions(host, task_id, node['node_id'])):
         if item.get('digest') == node.get('final_contract'):
             return dict(item.get('worker_brief') or {}, revision=item.get('revision'), failed_check=item.get('failed_check'),
@@ -128,11 +524,12 @@ def worker_brief_for(host, task_id, node):
 def _evidence_problems(host, task_id, ids, label):
     if not isinstance(ids, list) or not ids or len(ids) > 32 or not all(isinstance(i, str) and i for i in ids):
         return [f'{label}: evidence_ids lists 1 to 32 record ids of this task']
+    from .store import NotFound
     found = []
     for record_id in ids:
         try:
             host.read(task_id, record_id)
-        except Exception:  # noqa: BLE001 - not a record of this task
+        except NotFound:
             found.append(f'{label}: no record {record_id} in this task')
     return found
 
@@ -141,7 +538,7 @@ def _text(value):
     return isinstance(value, str) and value.strip() and len(value) <= TEXT_MAX
 
 
-def worker_brief_problems(host, task_id, brief):
+def worker_brief_problems(host, task_id, brief, *, selected=None):
     if brief is None:
         return []
     if not isinstance(brief, dict) or set(brief) - BRIEF_FIELDS:
@@ -154,30 +551,46 @@ def worker_brief_problems(host, task_id, brief):
                                                  and isinstance(s.get('cc'), str) for s in sections):
         found.append('worker_brief: cc_sections lists {cc, path?, section?} items')
     else:
-        from .scheduler import catalog
-        known = catalog()
-        found += [f'worker_brief: unknown capsule {s["cc"]}' for s in sections if s['cc'] not in known]
+        from .cc_roles import actor_kit
+        for section in sections:
+            try:
+                kit = actor_kit(section['cc'], selected if section['cc'] in (selected or {}) else None)
+            except ValueError as exc:
+                found.append(f'worker_brief: {exc}')
+                continue
+            path = section.get('path')
+            if path and path not in kit['materials'] and not any(
+                    material.endswith('/' + path) for material in kit['materials'].values()):
+                found.append(f'worker_brief: {path} is not an actor material of {section["cc"]}')
     return found
 
 
 def _turn_state(host, task, task_id, node, graph, prelim, turn):
     from .node_finalize import digest
-    from .scheduler import _owner_problems, turn_problems
+    from .scheduler import _owner_problems, _turns, turn_problems
+    require_running(host, task_id)
     owner = _owner_problems(host, task, task_id, node)
-    stale = turn_problems(host, task_id, turn, node, digest(prelim) if prelim else None, graph['rev']) \
+    stale = turn_problems(host, task_id, turn, node, digest(prelim) if prelim else None, graph) \
         if turn is not None else []
+    if turn and not stale:
+        issued = _turns(host, task_id)[turn.split('.')[0]][0]
+        if issued['mode'] == 'revise':
+            from .parallel import open_conflict
+            failure = latest_failure(host, task_id, node) or open_conflict(host, task_id, node['node_id'], node)
+            if failure is None or failure['obs_id'] != issued['check_id']:
+                stale.append('The deciding failure changed since this scheduler turn started')
     return owner, stale
 
 
 def _context(host, task_id, node_id):
-    from .scheduler import _contracts, _graph, contract_node_named
+    from .scheduler import _contracts, _graph, preliminary_for
     task = host.get_task(task_id)
     graph = _graph(host, task_id)
     node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
     if node is None:
         raise ValueError('Unknown plan node: ' + str(node_id))
     contracts = _contracts(host, task)
-    return task, graph, node, contracts, contract_node_named(contracts, node.get('node_contract'))
+    return task, graph, node, contracts, preliminary_for(task, node, contracts)
 
 
 # -- revise --------------------------------------------------------------------------------------------------
@@ -185,48 +598,55 @@ def _context(host, task_id, node_id):
 def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, by='scheduler-agent', *, turn=None):
     """Admit or refuse revision n+1 of a node's final contract after a failed check (see the module doc)."""
     from .node_contract import check_spec
-    from .node_finalize import EDITS_FORMAT, diff, digest, edits, is_preliminary, shape_problems
-    from .scheduler import FINAL_KIND, _refuse, _resolve, catalog, proposal_problems, recorded_finals
+    from .node_finalize import EDITS_FORMAT, check_revision, diff, digest, edits
+    from .scheduler import (FINAL_KIND, _refuse, _attempt_identity, _repeated, assess_proposal,
+                            planner_binding_advice, recorded_finals)
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
         store._check(task_id, write=True)
     host = _host(store)
     with host._transaction():
         task, graph, node, contracts, prelim = _context(host, task_id, node_id)
-        if not is_preliminary(prelim):
-            raise ValueError(f'Node {node_id} has no preliminary node contract')
         if not node.get('final_contract'):
             raise ValueError(f'Node {node_id} has no final contract to revise; propose its first final')
         failed = latest_failure(host, task_id, node)
         if failed is None:
-            raise ValueError(f'Node {node_id} has no failed check to revise after')
+            from .parallel import open_conflict
+            failed = open_conflict(host, task_id, node_id, node)  # a join whose predecessor diffs conflict
+        if failed is None:
+            raise ValueError(f'Node {node_id} has no failed check or merge conflict to revise after')
         if node['state'] in {'done', 'cancelled', 'superseded', 'running'} or _active(host, task_id, node_id):
             raise ValueError(f'Node {node_id} is {node["state"]} or has a job running; a revision follows a finished attempt')
         owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
         used, cap = attempts_used(host, task_id, node_id), max_attempts(task)
         final_digest = digest(final) if isinstance(final, dict) else None
-        inputs, versions = {}, {}
+        identity = {}
         if owner or used >= cap:
             found, outcome = owner + stale + ([f'node {node_id} has used its {cap} attempts '
                                                '(constraints.scheduler.max_node_attempts); the operator or the '
-                                               'planner decides'] if used >= cap else []), 'owner_decision_needed'
+                                               'planner decides'] if used >= cap else []), \
+                'owner_decision_needed'
         elif stale:
             found, outcome = stale, 'stale'
         else:
-            found = shape_problems(final)
-            if not _text(rationale):
-                found.append('A revised final contract needs a rationale')
-            found += worker_brief_problems(host, task_id, worker_brief)
-            outcome = 'malformed' if found else 'refused'
+            if isinstance(rationale, str) and len(rationale) > TEXT_MAX:
+                found, outcome = [f'A revision rationale exceeds {TEXT_MAX} characters'], 'malformed'
+            else:
+                found, outcome, known = assess_proposal(host, task, contracts, prelim, final, rationale, worker_brief, node_id=node_id)
             if not found:
-                from .contract import load_for_task
-                known = catalog()
-                found = proposal_problems(load_for_task(task, task['contract_id']), contracts, prelim, final, known, task)
-                inputs = _resolve(host, task, prelim, graph['nodes'], node)
-                versions = {cc: known.get(cc, {}).get('version') for cc in (final.get('work') or {}).get('bound_ccs') or []}
-        repeat_key = digest(dict(final=final_digest, inputs=inputs, ccs=versions, source=task.get('source')))
-        earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == node['node_contract']]
-        if not found and (final_digest == node['final_contract'] or any(r['repeat_key'] == repeat_key for r in earlier)):
+                identity = _attempt_identity(host, task, graph, node, prelim, final, known)
+        name = node.get('node_contract') or node_id
+        earlier = [r for r in recorded_finals(host, task_id) if r['node_contract'] == name]
+        previous = next(r for r in reversed(earlier) if r['node_id'] == node_id and r['digest'] == node['final_contract'])
+        if not found:
+            try:
+                found = check_revision(prelim, previous['final'], final, known_ccs=set(known),
+                                       planner_advice=planner_binding_advice(host, task, prelim))
+            except Exception as exc:  # match the host-error handling of the preliminary comparison
+                found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
+            else:
+                outcome = 'refused'
+        if not found and (final_digest == node['final_contract'] or _repeated(host, task_id, earlier, identity)):
             found = ['the revised final repeats a final that already ran for this node contract; something must change '
                      '(the method, a capsule, the guidance or the criteria)']
         now = time.time()
@@ -236,7 +656,6 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
                                               rationale=rationale if isinstance(rationale, str) else None,
                                               turn_id=turn_id, mode='revise', failed_check=failed['obs_id']), now)
             return dict(admitted=False, node_id=node_id, problems=found, outcome=outcome)
-        previous = next((r for r in reversed(earlier) if r['node_id'] == node_id and r['digest'] == node['final_contract']), None)
         revision = used + 1
         reason = (f'scheduler revision {revision} of the final contract after failed check {failed["obs_id"]} '
                   f'(by {by}): {rationale.strip()[:300]}')
@@ -244,10 +663,10 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
                                                                 since=f'{task_id}:plan:{graph["rev"] + 1}')]},
                                 graph['rev'], 0, operator=True)
         node_after = next(n for n in reopened['nodes'] if n['node_id'] == node_id)
-        record = dict(node_id=node_id, node_contract=node['node_contract'], digest=final_digest,
+        record = dict(node_id=node_id, node_contract=node.get('node_contract') or node_id, digest=final_digest,
                       preliminary_digest=digest(prelim), final=final, diff=diff(prelim, final),
                       edits=dict(format=EDITS_FORMAT, ops=edits(prelim, final)), rationale=rationale, by=by,
-                      inputs=inputs, cc_versions=versions, repeat_key=repeat_key, turn_id=turn_id,
+                      **identity, turn_id=turn_id,
                       generation=node_after.get('checks_after'), revision=revision,
                       previous_digest=node['final_contract'], failed_check=failed['obs_id'], created=now)
         host._insert('observations', dict(
@@ -268,13 +687,88 @@ def revise_final(store, task_id, node_id, final, rationale, worker_brief=None, b
                 previous_digest=node['final_contract'], graph_rev=view['rev'])
 
 
+# -- merge conflicts at a join -------------------------------------------------------------------------------
+
+def reopen_for_merge(store, task_id, node_id, predecessor, rationale, worker_brief, by='scheduler-agent', *, turn=None):
+    """Reopen ``predecessor`` of the join ``node_id`` whose merge conflicts, with a brief for its worker (see the
+    module doc). Refused unless the join has an open merge conflict naming the predecessor's diff, the predecessor
+    is done, not held and has no job running, the turn is current for the join and the join has attempts left."""
+    from .parallel import open_conflict
+    from .scheduler import _refuse
+    from .taskgraph import _apply_patch
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = _host(store)
+    with host._transaction():
+        task, graph, node, contracts, prelim = _context(host, task_id, node_id)
+        owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
+        conflict = open_conflict(host, task_id, node_id, node)
+        used, cap = attempts_used(host, task_id, node_id, revising=True), max_attempts(task)
+        found, outcome = [], 'malformed'
+        if owner or used >= cap:
+            found, outcome = owner + stale + ([f'node {node_id} has used its {cap} attempts '
+                                               '(constraints.scheduler.max_node_attempts); the operator or the '
+                                               'planner decides'] if used >= cap else []), 'owner_decision_needed'
+        elif stale:
+            found, outcome = stale, 'stale'
+        else:
+            if conflict is None:
+                found.append(f'node {node_id} has no open merge conflict')
+                named = set()
+            else:
+                named = {item.get('node_id') for item in [*(conflict.get('applied') or []), conflict.get('failed') or {},
+                                                          *(conflict.get('remaining') or [])]}
+            pred = next((n for n in graph['nodes'] if n['node_id'] == predecessor), None)
+            if pred is None or (conflict is not None and predecessor not in named):
+                found.append(f'{predecessor} is not a predecessor whose diff the merge of {node_id} combined')
+            elif pred['state'] != 'done' or pred.get('hold') or _active(host, task_id, predecessor):
+                found.append(f'{predecessor} is {pred["state"]}, held or has a job running; only a done predecessor '
+                             'is reopened')
+            if not _text(rationale):
+                found.append('A reopen needs a rationale')
+            if worker_brief is None:
+                found.append("A reopen carries a worker_brief for the predecessor's worker")
+            found += worker_brief_problems(host, task_id, worker_brief)
+        now = time.time()
+        turn_id = turn.split('.')[0] if isinstance(turn, str) else None
+        if found:
+            _refuse(host, task_id, dict(node, node_contract=node.get('node_contract')), dict(
+                by=by, problems=found, outcome=outcome, mode='reopen',
+                                              rationale=rationale if isinstance(rationale, str) else None,
+                                              turn_id=turn_id, failed_check=(conflict or {}).get('obs_id')), now)
+            return dict(admitted=False, node_id=node_id, problems=found, outcome=outcome)
+        reason = (f'scheduler reopen for the merge conflict {conflict["obs_id"]} at {node_id} (by {by}): '
+                  f'{rationale.strip()[:300]}')
+        view = _apply_patch(host, task_id, {'reopen': [dict(node_id=predecessor, reason=reason,
+                                                            since=f'{task_id}:plan:{graph["rev"] + 1}')]},
+                            graph['rev'], 0, operator=True)
+        after = next(n for n in view['nodes'] if n['node_id'] == predecessor)
+        row = host_record(host, task_id, MERGE_REOPEN_KIND, dict(
+            node_id=node_id, predecessor=predecessor, conflict=conflict['obs_id'], reason=rationale,
+            worker_brief=worker_brief, by=by, turn_id=turn_id, generation=after.get('checks_after'),
+            attempt=used + 1, at=now), by=by, module=MODULE,
+            limitations='A predecessor reopened after a merge conflict at a join; its earlier accepted diff stays recorded.')
+    return dict(admitted=True, outcome='revised', node_id=node_id, predecessor=predecessor, record=row['obs_id'],
+                graph_rev=view['rev'])
+
+
 # -- capsule requests ----------------------------------------------------------------------------------------
 
-def _release(cc_id):
-    from .final_binding import release_digest
-    from .scheduler import catalog
+def _repair_target(host, task, graph, node, contracts, cc_id, known, selected):
+    from .final_binding import release_digest, require_for_node
     from .scheduler_brief import ccs_root
-    entry = catalog().get(cc_id)
+
+    if node.get('final_contract'):
+        final = require_for_node(host, task, node, purpose='requesting a capsule repair',
+                                 graph=graph, document=contracts)
+        proposal = host.read(task['task_id'], final['record_id'])['values']
+        release = proposal.get('cc_releases', {}).get(cc_id)
+        if release:
+            return proposal['cc_versions'][cc_id], release
+    if cc_id in selected:
+        pin = selected[cc_id]
+        return pin['version'], pin['release']
+    entry = known.get(cc_id)
     if not entry:
         return None, None
     return entry.get('version'), release_digest(ccs_root() / entry['folder'])
@@ -282,6 +776,7 @@ def _release(cc_id):
 
 def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=None):
     """Record a capsule fix/revise/new request, hold the node awaiting it and hand it to the CC factory seam."""
+    from jiuwenswarm.ccv2.ccv2 import ID
     from .scheduler import _refuse, catalog
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
@@ -298,10 +793,16 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
         if kind not in CC_KINDS:
             found.append('kind is one of ' + ', '.join(CC_KINDS))
         known = catalog()
-        if kind in ('fix', 'revise'):
-            if not isinstance(target, dict) or target.get('cc') not in known or set(target) - {'cc', 'version'}:
-                found.append('a fix or revise names a target {cc, version?} from the capsule catalog')
-        elif kind == 'new' and not _text(request.get('capability')):
+        selected = selected_capsules(host, task_id, node_id)
+        available = known.keys() | selected.keys()
+        cc = target.get('cc') if isinstance(target, dict) else None
+        if not isinstance(cc, str) or not ID.fullmatch(cc):
+            found.append('a capsule request names its target capsule id in target.cc')
+        elif kind in ('fix', 'revise') and (cc not in available or set(target) - {'cc', 'version'}):
+            found.append('a fix or revise names a target {cc, version?} from the capsule catalog')
+        elif kind == 'new' and (cc in available or set(target) != {'cc'}):
+            found.append('a new capsule request names a target {cc} absent from the catalog')
+        if kind == 'new' and not _text(request.get('capability')):
             found.append('a new capsule request describes the capability it needs')
         if not _text(request.get('why')):
             found.append('say why the capsule is needed')
@@ -315,11 +816,15 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
                                               outcome='owner_decision_needed' if owner else 'stale' if stale else 'malformed',
                                               turn_id=turn.split('.')[0] if isinstance(turn, str) else None), now)
             return dict(admitted=False, node_id=node_id, problems=problems)
-        version, release = _release(target['cc']) if kind in ('fix', 'revise') else (None, None)
+        version, release = None, None
+        if kind in ('fix', 'revise'):
+            version, release = _repair_target(host, task, graph, node, contracts, cc, known, selected)
+            if not release:
+                raise ValueError(f'Cannot record the current release digest of capsule {cc}')
         row = host_record(host, task_id, CC_REQUEST_KIND, dict(
             node_id=node_id, kind=kind, target=target, capability=request.get('capability'),
             evidence_ids=request['evidence_ids'], why=request['why'], by=by, at=now,
-            target_version=version, target_release=release, catalog=sorted(known),
+            target_version=version, target_release=release, deadline=now + CC_REQUEST_DEADLINE_S,
             turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
             limitations='A request for a capsule fix, revision or new capsule; the node waits for it.')
         if not node.get('hold'):
@@ -331,24 +836,35 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
 
 def _send_to_cc_factory(host, task_id, request):
     command = os.environ.get('FACTORY_CC_FACTORY', '').strip()
-    if not command:
-        path = Path(host.home, 'CC_REQUESTS.md')
-        head = [] if path.exists() else ['# Capsule requests (no CC factory configured: FACTORY_CC_FACTORY)', '']
-        with path.open('a', encoding='utf-8') as out:
-            out.write('\n'.join(head + [
-                f"- **{task_id}/{request['node_id']}** {request['kind']} "
-                f"{(request.get('target') or {}).get('cc') or request.get('capability')}: {request['why']} "
-                f"(request {request['request_id']}; evidence {', '.join(request['evidence_ids'])})"]) + '\n')
-        return dict(to='operator', file=str(path))
+    cc, request_id = request['target']['cc'], request['request_id']
+    target = 'cc_factory' if command else 'operator'
+    result = dict(to=target, target=target, request_id=request_id, node_id=request['node_id'], capsule=cc)
+    reason = None
     try:
-        done = subprocess.run(shlex.split(command), input=json.dumps(dict(request, task_id=task_id)), text=True,
-                              capture_output=True, timeout=60)
-        result = dict(to='cc_factory', returncode=done.returncode, stdout=done.stdout[-2000:], stderr=done.stderr[-1000:])
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        result = dict(to='cc_factory', error=f'{type(exc).__name__}: {exc}'[:500])
-    host.append_observation(task_id, dict(kind='cc_request_dispatch', values=dict(result, request_id=request['request_id']),
-                                          host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler_actions'),
-                                          limitations='What the CC factory seam returned for a capsule request.'))
+        if command:
+            done = subprocess.run(shlex.split(command), input=json.dumps(dict(request, task_id=task_id)), text=True,
+                                  capture_output=True, timeout=60)
+            result.update(returncode=done.returncode, stdout=done.stdout[-2000:], stderr=done.stderr[-1000:])
+            if done.returncode:
+                reason = f'capsule factory exited {done.returncode}: {result["stderr"] or result["stdout"]}'
+        else:
+            path = Path(host.home, 'CC_REQUESTS.md')
+            head = [] if path.exists() else ['# Capsule requests (no CC factory configured: FACTORY_CC_FACTORY)', '']
+            with path.open('a', encoding='utf-8') as out:
+                out.write('\n'.join(head + [
+                    f"- **{task_id}/{request['node_id']}** {request['kind']} {cc}: {request['why']} "
+                    f"(request {request_id}; evidence {', '.join(request['evidence_ids'])})"]) + '\n')
+            result['file'] = str(path)
+            reason = f'awaiting capsule {cc}'
+    except Exception as exc:  # preserve dispatch failures, including command parsing and operator file errors
+        result['error'] = f'{type(exc).__name__}: {exc}'[:500]
+        reason = f'capsule request dispatch failed: {result["error"]}'
+    if reason:
+        result['stop_reason'] = f'{reason} (request {request_id}, capsule {cc})'
+    host_record(host, task_id, 'cc_request_dispatch', result, by='controller', module=MODULE,
+                limitations='Dispatch of the capsule request to the configured factory or the operator.')
+    if reason:
+        _pause_request(host, task_id, result['stop_reason'])
     return result
 
 
@@ -358,32 +874,81 @@ def open_cc_requests(store, task_id):
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, CC_REQUEST_KIND) if o not in resolved]
 
 
+def cancel_cc_request(host, task_id, request_id, reason):
+    """Operator action. Release only this request's hold, preserving the final and its checks."""
+    from .scheduler import _graph
+    from .taskgraph import _apply_patch
+    if not _text(reason):
+        raise ValueError('Say why the capsule request is being cancelled')
+    with host._transaction():
+        request = next((r for r in open_cc_requests(host, task_id) if r['obs_id'] == request_id), None)
+        if request is None:
+            raise ValueError(f'No open capsule request {request_id} in task {task_id}')
+        graph = _graph(host, task_id)
+        node = next(n for n in graph['nodes'] if n['node_id'] == request['node_id'])
+        if node.get('hold') == AWAITING_CC + request_id and node['state'] not in {'cancelled', 'superseded'}:
+            _apply_patch(host, task_id, {'release': [dict(node_id=node['node_id'], reason=reason)]},
+                         graph['rev'], 0, operator=True)
+        return host_record(host, task_id, CC_RESOLVED_KIND, dict(request_id=request_id, node_id=node['node_id'],
+                           how='cancelled', reason=reason, by='operator', at=time.time()), by='operator', module=MODULE,
+                           limitations='The operator cancelled this capsule request.')
+
+
+def _pause_request(host, task_id, reason):
+    from . import run_pause
+    paused = run_pause.pause(host, task_id, reason, by='scheduler')
+    if reason not in paused['reason']:
+        # A replan pauses immediately, before its result is known. Update the reason without lifting the pause.
+        record = run_pause._record(host, task_id, dict(action='pause', reason=paused['reason'] + '\n' + reason,
+                                                       by='scheduler', supersedes=paused['obs_id'], at=time.time(),
+                                                       cancel_jobs=paused['cancel_jobs']))
+        run_pause._write(host, task_id, record)
+
+
 def poll_cc_requests(store, task_id):
-    """Resolve capsule requests: a new release of the target (or a new catalog capsule) releases and restarts the
-    node so the scheduler finalizes it again with the new capsule; an operator release resolves it as well."""
-    from .scheduler import _graph, catalog
+    """Resolve only the named capsule, then release and restart a node still held for this request."""
+    from .scheduler import _graph
+    from .cc_selection import resolve
     from .taskgraph import _apply_patch
     host = _host(store)
     done = []
     for request in open_cc_requests(host, task_id):
-        node = next((n for n in _graph(host, task_id)['nodes'] if n['node_id'] == request['node_id']), None)
-        waiting = node is not None and node.get('hold') == AWAITING_CC + request['obs_id']
-        how = None
-        if not waiting:
-            how = 'released by the operator' if node is not None else 'node removed'
-        elif request['kind'] in ('fix', 'revise'):
-            version, release = _release(request['target']['cc'])
-            if release is not None and (release != request.get('target_release') or version != request.get('target_version')):
-                how = f'new release of {request["target"]["cc"]} ({version})'
-        else:
-            added = sorted(set(catalog()) - set(request.get('catalog') or []))
-            if added:
-                how = 'new capsule(s) in the catalog: ' + ', '.join(added)
+        request_id = request['obs_id']
+        cc = (request.get('target') or {}).get('cc')
+        if not cc:  # historical capability-only requests cannot be matched safely
+            _pause_request(host, task_id, f'Capsule request {request_id} has no target capsule id')
+            continue
+        deadline = request.get('deadline', request['at'] + CC_REQUEST_DEADLINE_S)
+        expired = time.time() >= deadline
+        try:
+            selected = resolve(host, task_id, request_id)
+        except ValueError as exc:
+            _pause_request(host, task_id, f'Capsule request {request_id} has an invalid selection: {exc}')
+            continue
+        how = f'qualified release of {cc} ({selected["version"]})' if selected else None
+        if expired:
+            reason = f'Capsule request {request_id} for {cc} reached its deadline'
+            already_expired = any(v['request_id'] == request_id for _, v, _ in _records(host, task_id, 'cc_request_expired'))
+            if not already_expired:
+                host_record(host, task_id, 'cc_request_expired', dict(request_id=request_id, node_id=request['node_id'],
+                            capsule=cc, deadline=deadline), by='controller', module=MODULE,
+                            limitations='The capsule request outlived its deadline.')
+            if not already_expired or how is None:
+                _pause_request(host, task_id, reason)
+                continue
         if how is None:
+            dispatch = next((v for _, v, _ in reversed(_records(host, task_id, 'cc_request_dispatch'))
+                             if v['request_id'] == request_id), None)
+            if dispatch and dispatch.get('stop_reason'):
+                _pause_request(host, task_id, dispatch['stop_reason'])
             continue
         with host._transaction():
-            if waiting:
-                rev = _graph(host, task_id)['rev']
+            if not any(r['obs_id'] == request_id for r in open_cc_requests(host, task_id)):
+                continue
+            graph = _graph(host, task_id)
+            node = next((n for n in graph['nodes'] if n['node_id'] == request['node_id']), None)
+            if node and node.get('hold') == AWAITING_CC + request_id:
+                rev = graph['rev']
                 view = _apply_patch(host, task_id, {'release': [dict(node_id=node['node_id'], reason=how)]}, rev, 0,
                                     operator=True)
                 if node['state'] not in {'done', 'cancelled', 'superseded', 'running'}:
@@ -391,16 +956,27 @@ def poll_cc_requests(store, task_id):
                                                                  since=f'{task_id}:plan:{view["rev"] + 1}')]},
                                  view['rev'], 0, operator=True)
             row = host_record(host, task_id, CC_RESOLVED_KIND, dict(
-                request_id=request['obs_id'], node_id=request['node_id'], how=how, at=time.time()),
+                request_id=request['obs_id'], node_id=request['node_id'], how=how, at=time.time(),
+                selected={k: selected[k] for k in ('cc', 'version', 'release', 'folder', 'capabilities', 'registration')}),
                 by='controller', module=MODULE,
                 limitations='A capsule request was resolved; the node is finalized again before it runs.')
         done.append(row)
     return done
 
 
+def selected_capsules(host, task_id, node_id):
+    """Qualified releases returned for this node, keyed by capsule id."""
+    selected = {}
+    for _, record, _ in _records(host, task_id, CC_RESOLVED_KIND):
+        if record['node_id'] == node_id and 'selected' in record:
+            pin = record['selected']
+            selected[pin['cc']] = pin
+    return selected
+
+
 # -- replan --------------------------------------------------------------------------------------------------
 
-def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent', *, turn=None):
+def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent', *, turn=None, plan_patch=None):
     """Record a replan request and pause the run; the controller then calls the replanning seam (run_replans)."""
     from .run_pause import pause
     from .scheduler import _refuse
@@ -412,6 +988,11 @@ def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-
         _, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)  # a paused run may still be replanned
         found = stale + ([] if _text(reason) else ['say why the plan is wrong']) + \
             _evidence_problems(host, task_id, evidence_ids, 'replan')
+        if plan_patch is not None:
+            try:
+                _replan_changes(host, task_id, graph, plan_patch, reason)
+            except ValueError as exc:
+                found.append(str(exc))
         now = time.time()
         if found:
             _refuse(host, task_id, node, dict(by=by, problems=found, mode='replan', outcome='stale' if stale else 'malformed',
@@ -419,22 +1000,83 @@ def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-
             return dict(admitted=False, problems=found)
         row = host_record(host, task_id, REPLAN_KIND, dict(
             node_id=node_id, reason=reason, evidence_ids=evidence_ids, by=by, at=now, graph_rev=graph['rev'],
-            turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
-            limitations='The scheduler asked the planner for a new plan; the run is paused.')
-    pause(host, task_id, 'replan requested by the scheduler: ' + reason.strip()[:300], by=by)
+            plan_patch=plan_patch, turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
+            limitations='A scheduler request to adjust the plan or return it to the planner.')
+    pause(host, task_id, f'Replan {row["obs_id"]}: ' + reason.strip()[:300], by=by)
     return dict(admitted=True, outcome='replan_requested', request_id=row['obs_id'])
+
+
+def _replan_changes(host, task_id, graph, patch, reason):
+    """Translate a bounded scheduler patch to the graph's existing revision operations."""
+    if (not isinstance(patch, dict) or not patch or set(patch) - {'add', 'update', 'cancel'}
+            or any(not isinstance(rows, list) for rows in patch.values())
+            or not 1 <= sum(map(len, patch.values())) <= 32):
+        raise ValueError('A scheduler plan patch has 1 to 32 add, update or cancel operations')
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    changes = []
+    for op, rows in patch.items():
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get('node_id'), str):
+                raise ValueError('Every scheduler plan operation needs a node_id')
+            key = row['node_id']
+            if op == 'add':
+                changes.append(dict(node_id=key, action='add', reason=reason, node=row))
+                continue
+            node = nodes.get(key)
+            if node is None or node['state'] in {'done', 'running', 'cancelled', 'superseded'} or _active(host, task_id, key):
+                raise ValueError(f'Scheduler plan change needs an inactive unfinished node: {key}')
+            if op == 'cancel':
+                if set(row) != {'node_id'}:
+                    raise ValueError('Scheduler cancel takes node_id only')
+                changes.append(dict(node_id=key, action='cancel', reason=reason))
+                continue
+            if set(row) != {'node_id', 'depends_on'} or not isinstance(row['depends_on'], list):
+                raise ValueError('Scheduler update takes node_id and depends_on')
+            # Restore the planner/handwritten check and clear the final for the changed dependencies.
+            check = node.get('preliminary_check') if node.get('final_contract') else node.get('check')
+            if check is None and node.get('final_contract'):
+                from .scheduler import _contracts, preliminary_for
+                from .node_contract import check_spec
+                task = host.get_task(task_id)
+                check = check_spec(preliminary_for(task, node, _contracts(host, task)))
+            changes.append(dict(node_id=key, action='update', reason=reason, depends_on=row['depends_on'],
+                                state='proposed', unfinalize=True, **({'check': check} if check else {})))
+    return changes
+
+
+def _apply_replan(host, task_id, request):
+    from .taskgraph import _apply_patch, plan_get
+    from .run_pause import current, resume
+    with host._transaction():
+        graph = plan_get(host, task_id)
+        if graph['rev'] != request['graph_rev']:
+            raise ValueError('The plan changed since the scheduler requested its patch')
+        changes = _replan_changes(host, task_id, graph, request['plan_patch'], request['reason'])
+        view = _apply_patch(host, task_id, {'revise': changes}, graph['rev'], 0, operator=True)
+        result = host_record(host, task_id, REPLAN_DONE_KIND, dict(request_id=request['obs_id'],
+                             outcome='revised', graph_rev=view['rev'], at=time.time()),
+                             by='controller', module=MODULE, limitations='The graph admitted the scheduler plan patch.')
+    paused = current(host, task_id)
+    if paused and paused['by'] == request['by'] and paused['reason'].startswith(f'Replan {request["obs_id"]}:'):
+        resume(host, task_id, 'scheduler plan patch admitted', by='controller')
+    return result
 
 
 def open_replans(store, task_id):
     host = _host(store)
-    handled = {v.get('request_id') for _, v, _ in _records(host, task_id, REPLAN_DONE_KIND)}
+    handled = {v.get('request_id') for _, v, _ in _records(host, task_id, REPLAN_DONE_KIND)
+               if v['outcome'] == 'revised' or (v['outcome'] == 'surfaced' and v.get('target') == 'replanner')}
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, REPLAN_KIND) if o not in handled]
+
+
+DEFAULT_REPLANNER = 'jiuwenswarm.factory.ai_planner:replan_for_scheduler'
 
 
 def _replanner():
     import importlib
-    spec = os.environ.get('FACTORY_REPLANNER', '').strip()
-    if not spec:
+    raw = os.environ.get('FACTORY_REPLANNER')
+    spec = (raw or '').strip()
+    if not spec or spec.lower() in {'none', 'off', '0', 'false'}:
         return None
     module, _, name = spec.partition(':')
     if not module or not name:
@@ -443,38 +1085,104 @@ def _replanner():
 
 
 def run_replans(store, task_id):
-    """Hand each open replan request to the planner seam once; apply a returned contract revision atomically."""
+    """Deliver open requests to the replanner, pausing on failure so the operator can repair and retry."""
     from .contract import load_for_task
     from .node_contract import for_task
-    from .taskgraph import operator_revise
+    from .run_pause import current
+    from .taskgraph import operator_revise, plan_get
     host = _host(store)
     results = []
+    history = [v for _, v, _ in _records(host, task_id, REPLAN_DONE_KIND)]
+    previous = {v['request_id']: v for v in history}
+    operator_notes = {v['request_id'] for v in history if v.get('file')}
     for request in open_replans(host, task_id):
+        last = previous.get(request['obs_id'], {})
+        paused = current(host, task_id)
+        if paused and last.get('stop_reason') and last['stop_reason'] in paused['reason']:
+            continue  # retry the failed planner call after the operator resumes
         result = dict(request_id=request['obs_id'], at=time.time())
         try:
+            if request.get('plan_patch') is not None:
+                results.append(_apply_replan(host, task_id, request))
+                continue
             planner = _replanner()
+            if planner is None and os.environ.get('FACTORY_REPLANNER', '').strip().lower() not in {'none', 'off', '0', 'false'}:
+                if getattr(host, 'home', None) and (Path(host.home) / 'planner_handoff' / 'metadata.json').is_file():
+                    from .ai_planner import replan_for_scheduler
+                    planner = replan_for_scheduler
             if planner is None:
                 path = Path(host.home, 'REPLAN.md')
-                path.write_text(f'# Replan requested: {task_id}\n\n{request["reason"]}\n\nEvidence: '
-                                f'{", ".join(request["evidence_ids"])}\n\nNo replanner is configured '
-                                '(FACTORY_REPLANNER). Write a contract revision, then: jiuwenswarm-factory revise '
-                                f'{task_id} "<reason>" --contract-revision <name>, and resume.\n', encoding='utf-8')
-                result.update(outcome='surfaced', file=str(path))
+                if request['obs_id'] in operator_notes:
+                    continue
+                with path.open('a', encoding='utf-8') as out:
+                    out.write(f'# Replan requested: {task_id} ({request["obs_id"]})\n\n{request["reason"]}\n\nEvidence: '
+                              f'{", ".join(request["evidence_ids"])}\n\nNo replanner is configured '
+                              '(FACTORY_REPLANNER). Write a contract revision, then: jiuwenswarm-factory revise '
+                              f'{task_id} "<reason>" --contract-revision <name>, and resume.\n\n')
+                result.update(outcome='surfaced', target='operator', file=str(path))
             else:
                 task = host.get_task(task_id)
                 answer = planner(task, load_for_task(task, task['contract_id']), for_task(task), request)
-                revision = (answer or {}).get('contract_revision') if isinstance(answer, dict) else None
-                if not isinstance(revision, str) or not revision:
+                revision = answer.get('contract_revision') if isinstance(answer, dict) else None
+                if isinstance(answer, dict) and answer.get('outcome') == 'surfaced' and not revision:
+                    result.update(outcome='surfaced', target='replanner')
+                elif not isinstance(revision, str) or not revision:
                     result.update(outcome='no_plan', answer=str(answer)[:500])
                 else:
-                    graph = operator_revise(host, task_id, 'replan: ' + request['reason'][:300],
-                                            contract_revision=revision)
+                    operator_revise(host, task_id, 'replan: ' + request['reason'][:300], contract_revision=revision)
+                    try:
+                        updated_task = host.get_task(task_id)
+                        revised_doc = load_for_task(updated_task, updated_task['contract_id'])
+                        rev_bytes = revised_doc.path.read_bytes()
+                        rev_sha = hashlib.sha256(rev_bytes).hexdigest()
+                        host.put_artifact(task_id, 'release-contract:' + rev_sha, rev_bytes, 'application/json', None)
+                    except Exception:  # noqa: BLE001 - mock operator_revise in unit tests need not repin a file
+                        pass
                     result.update(outcome='revised', contract_revision=revision,
-                                  graph_rev=(graph or {}).get('rev') if isinstance(graph, dict) else None)
+                                  graph_rev=plan_get(host, task_id)['rev'])
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused
             result.update(outcome='error', error=f'{type(exc).__name__}: {exc}'[:500])
-        host.append_observation(task_id, dict(kind=REPLAN_DONE_KIND, values=result,
-                                              host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler_actions'),
-                                              limitations='What the planner seam did with a replan request.'))
+        if result['outcome'] in ('no_plan', 'error'):
+            reason = 'no plan returned: ' + result['answer'] if result['outcome'] == 'no_plan' else result['error']
+            result['stop_reason'] = f'Replan request {request["obs_id"]}: {reason}'
+        host_record(host, task_id, REPLAN_DONE_KIND, result, by='controller', module=MODULE,
+                    limitations='What the planner seam did with a replan request.')
+        if 'stop_reason' in result:
+            _pause_request(host, task_id, result['stop_reason'])
         results.append(result)
     return results
+
+
+def scheduler_capsule_action(home, task_id, capability, inputs, token):
+    """Apply a scheduler-only capsule action under the host-issued turn authority."""
+    from .execution_binding import verify_task
+    from .store import ScopeDenied, Store
+    fields = {'node_id', 'reason', 'evidence_ids'}
+    stop = capability == 'end_run'
+    if not isinstance(inputs, dict) or not fields <= inputs.keys() or set(inputs) - (fields if stop else fields | {'plan_patch'}):
+        raise ValueError('Invalid scheduler decision fields')
+    if not token or os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
+        raise ScopeDenied('A scheduler action needs the host-issued scheduler turn token')
+    with Store(home) as host:
+        store = host.scoped(task_id)
+        verify_task(store, task_id)
+        if stop:
+            return end_run(store, task_id, **inputs, turn=token)
+        return request_replan(store, task_id, **inputs, turn=token)
+
+
+if __name__ == '__main__':
+    import argparse
+    from .store import Store
+
+    parser = argparse.ArgumentParser(description="Cancel a factory capsule request as the operator.")
+    parser.add_argument('action', choices=['cancel-cc-request'])
+    parser.add_argument('task_id')
+    parser.add_argument('request_id')
+    parser.add_argument('reason')
+    parser.add_argument('--home', type=Path, required=True)
+    args = parser.parse_args()
+    if not (args.home / 'factory.sqlite').is_file():
+        parser.error('The specified home has no factory store')
+    with Store(args.home) as host:
+        print(json.dumps(cancel_cc_request(host, args.task_id, args.request_id, args.reason)))

@@ -1,0 +1,521 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory.node-contracts/2",
+  "title": "Node contracts of a task contract",
+  "description": "Each node binds capsule checkers and declares a single node verifier for its outputs together.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "nodes"
+  ],
+  "properties": {
+    "format": {
+      "const": "factory.node-contracts/2"
+    },
+    "staged_release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "factory_stage",
+        "runtime_stage",
+        "release_gate"
+      ],
+      "properties": {
+        "factory_stage": {
+          "$ref": "#/$defs/port"
+        },
+        "runtime_stage": {
+          "$ref": "#/$defs/port"
+        },
+        "release_gate": {
+          "$ref": "#/$defs/id"
+        },
+        "runtime_evidence": {
+          "enum": [
+            "capped_run",
+            "lab_report"
+          ],
+          "description": "Where the runtime stage's evidence comes from: a graph-local capped run, or the lab report the lab manager ingested and validated (node_check.runtime_evidence_source)."
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+    },
+    "port": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}\\.[a-z][a-z0-9_]{0,31}$"
+    },
+    "capability": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){2,}$",
+      "description": "A capsule capability: <capsule id>.<capability>, for example engine.build_expert_weight_cache.verify."
+    },
+    "capsule": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 600
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "kind",
+        "objective",
+        "outputs",
+        "hands_to",
+        "ccs",
+        "verifier"
+      ],
+      "properties": {
+        "node_id": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "enum": [
+            "inspect",
+            "integrate",
+            "build",
+            "measure",
+            "tune",
+            "investigate",
+            "decide",
+            "accept",
+            "report",
+            "deliver"
+          ],
+          "description": "Task graph node kind. deliver hands the engine to the lab manager."
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "One plain sentence: what this node does for the task. Copied to the task graph node title."
+        },
+        "requirement_ids": {
+          "type": "array",
+          "maxItems": 40,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Contract arms, checks and metrics (by id) this node serves."
+        },
+        "predecessors": {
+          "type": "array",
+          "maxItems": 31,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "description": "Nodes that must be done before this one starts. Includes every node an input comes from."
+        },
+        "inputs": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "from"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/id"
+              },
+              "from": {
+                "type": "string",
+                "pattern": "^([a-z][a-z0-9_]{0,31}\\.[a-z][a-z0-9_]{0,31}|contract:[A-Za-z0-9_.-]+|task:(source|objective|target))$",
+                "description": "<node>.<output> of a predecessor, contract:<input name>, or task:source|objective|target."
+              },
+              "required": {
+                "type": "boolean",
+                "default": true
+              }
+            }
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "kind"
+            ],
+            "if": {"required": ["require_report"]},
+            "then": {"properties": {"kind": {"const": "lab_request"}}},
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/id"
+              },
+              "kind": {
+                "enum": [
+                  "diff",
+                  "source_bundle",
+                  "image",
+                  "lab_request",
+                  "evidence",
+                  "release"
+                ],
+                "description": "diff: source changes in the owned checkout. source_bundle: a stored lab source bundle. image: an engine image from a recorded build. lab_request: a request sent through the lab manager. evidence: factory records (observations, artifacts)."
+              },
+              "required": {
+                "type": "boolean",
+                "default": true
+              },
+              "require_report": {
+                "type": "boolean",
+                "description": "For a lab_request, wait for and verify the passing report for the current dispatch and request before accepting this output."
+              },
+              "criteria": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                  "$ref": "#/$defs/text"
+                },
+                "description": "Acceptance criteria for this output in the node verdict."
+              }
+            }
+          }
+        },
+        "evidence_obligations": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "captured_input_and_output",
+              "invocation_observation",
+              "mandatory_checks",
+              "semantic_assessment"
+            ]
+          }
+        },
+        "node_limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "time_s": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "turns": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "build_attempts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "gpu_launches": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fix_turns": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "authority_ceiling": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "effects": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              },
+              "description": "Most effects work in this node may use; intersected with the task's allowed_effects."
+            },
+            "workspace": {
+              "enum": [
+                "none",
+                "read",
+                "write"
+              ]
+            }
+          }
+        },
+        "work": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "helpful_ccs": {
+              "type": "array",
+              "maxItems": 12,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/capsule"
+              },
+              "description": "Advisory capsules for the actor."
+            },
+            "capability": {
+              "$ref": "#/$defs/capability"
+            },
+            "eligible_ccs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 24,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/capsule"
+              },
+              "description": "Preliminary contracts: the capsules the scheduler may bind. Absent: any capsule in the catalog."
+            }
+          }
+        },
+        "hands_to": {
+          "type": "string",
+          "pattern": "^([a-z][a-z0-9_]{0,31}|lab_manager)$",
+          "description": "The node that uses this node's outputs next, or lab_manager for the delivery node."
+        },
+        "briefing": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The planner's notes for the scheduler (and the worker): why this node is in the plan, known facts and prior results with where they came from, pitfalls, and how to pick slot values. Advice, not a requirement: the criteria, verifiers and limits are what bind. The scheduler may keep or extend it in the final contract.",
+          "properties": {
+            "summary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000,
+              "description": "Why this node exists in the plan and what it must get right."
+            },
+            "facts": {
+              "type": "array",
+              "maxItems": 24,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "description": "Known facts and prior results, each with where it came from."
+            },
+            "pitfalls": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "description": "What went wrong before or is easy to get wrong."
+            },
+            "how_to_fill": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "description": "How to pick the slot values: which evidence, which capsule, which bound."
+            }
+          }
+        },
+        "stage": {
+          "enum": [
+            "preliminary",
+            "final"
+          ],
+          "description": "preliminary: written by the planner, finalized by the scheduler just before the node runs (node_finalize.py). final, or absent: ready to run as written."
+        },
+        "slots": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Preliminary contracts: what the scheduler fills at run time.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "at",
+              "kind",
+              "from"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^(ccs[.][a-z][a-z0-9_.]+[.]checker[.]tools[.][a-z][a-z0-9_]{0,31}[.][a-z][a-z0-9_]*[.]inputs[.][a-z][a-z0-9_]{0,63}|outputs[.][a-z][a-z0-9_]{0,31}[.]criteria|node_limits[.][a-z_]+|ccs|work[.]capability)$",
+                "description": "Where the value goes in the final contract."
+              },
+              "kind": {
+                "enum": [
+                  "range",
+                  "number",
+                  "integer",
+                  "text",
+                  "ccs",
+                  "criteria"
+                ]
+              },
+              "within": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number"
+                },
+                "description": "Allowed [low, high] for a number, or the outer limit of a range."
+              },
+              "from": {
+                "$ref": "#/$defs/text",
+                "description": "Where the scheduler gets the value: a predecessor output, a measurement, the machine state."
+              }
+            }
+          }
+        },
+        "bounds": {
+          "type": "object",
+          "maxProperties": 16,
+          "description": "Directions for tightening pinned inputs keyed by ccs.<cc>.checker.tools.<output>.<capability>.inputs.<port>.",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "enum": [
+                  "inside",
+                  "lower",
+                  "higher"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "direction",
+                  "unit"
+                ],
+                "properties": {
+                  "direction": {
+                    "enum": [
+                      "inside",
+                      "lower",
+                      "higher"
+                    ]
+                  },
+                  "unit": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "ccs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cc",
+              "outputs",
+              "checker"
+            ],
+            "properties": {
+              "cc": {
+                "$ref": "#/$defs/capsule"
+              },
+              "outputs": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/$defs/id"
+                }
+              },
+              "checker": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tools"],
+                "properties": {
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["tool", "outputs"],
+                      "properties": {
+                        "tool": {
+                          "$ref": "#/$defs/capability"
+                        },
+                        "outputs": {
+                          "type": "array",
+                          "minItems": 1,
+                          "uniqueItems": true,
+                          "items": {
+                            "$ref": "#/$defs/id"
+                          },
+                          "description": "Bound outputs this checker tool must check."
+                        },
+                        "stage": {
+                          "enum": [
+                            "fixture",
+                            "native CC execution",
+                            "compile",
+                            "runtime acceptance",
+                            "hardware measurement"
+                          ]
+                        },
+                        "inputs": {
+                          "type": "object",
+                          "minProperties": 1,
+                          "maxProperties": 32,
+                          "description": "Pinned inputs for this tool row. Conflicting candidate inputs are refused."
+                        },
+                        "seal": {
+                          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/id"}],
+                          "description": "Store the unique declared JSON evidence output, or the explicitly named evidence output, as a host artifact."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "verifier": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "review"
+          ],
+          "properties": {
+            "review": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    }
+  }
+}

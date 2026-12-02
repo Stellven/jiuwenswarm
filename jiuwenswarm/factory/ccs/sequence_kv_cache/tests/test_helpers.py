@@ -15,7 +15,7 @@ GOOD_STATS = "kv_bytes=2147483648 n_ctx_requested=32768 n_ctx_admitted=32768 pos
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"

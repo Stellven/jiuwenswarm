@@ -272,27 +272,31 @@ def read_briefs(home, task_id):
     path = Path(home) / 'sessions' / f'{task_id}.scheduler.jsonl'
     if not path.is_file():
         return []
-    sessions, calls, turn = {}, {}, {}
+    sessions, calls, turns, latest_turn = {}, {}, {}, {}
     with path.open(encoding='utf-8') as source:
         for line in source:
             try:
                 e = json.loads(line)
             except ValueError:
                 continue
-            if e.get('event') == 'turn.start':
-                turn = dict(node_id=e.get('node_id'), model=e.get('model'), attempt=e.get('attempt'), t=e.get('t'))
-                continue
             sid = e.get('session_id')
+            if e.get('event') == 'turn.start':
+                latest_turn = dict(node_id=e.get('node_id'), model=e.get('model'), attempt=e.get('attempt'))
+                if sid:
+                    turns[sid] = latest_turn
+                continue
             if not sid:
                 continue
+            # Existing transcripts omit the session ID from their turn headers.
+            turn = turns.get(sid, latest_turn)
             session = sessions.setdefault(sid, dict(session=sid, node_id=turn.get('node_id'), model=turn.get('model'),
                                                     attempt=turn.get('attempt'), t=e.get('t'), briefs=[], proposals=[], said=None))
             kind = e.get('event_type')
             if kind == 'chat.tool_call':
                 call = e.get('tool_call') or {}
-                calls[call.get('tool_call_id')] = call
+                calls[sid, call.get('tool_call_id')] = call
             elif kind == 'chat.tool_result':
-                call = calls.get(e.get('tool_call_id')) or {}
+                call = calls.get((sid, e.get('tool_call_id'))) or {}
                 args = call.get('arguments') or {}
                 if call.get('name') != 'cc.cc_call':
                     continue

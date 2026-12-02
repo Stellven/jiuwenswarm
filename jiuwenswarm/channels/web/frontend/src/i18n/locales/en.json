@@ -5178,6 +5178,8 @@
       "static": "Rejected by static checks",
       "tla": "TLC found a counterexample",
       "init": "Refused by the init gate",
+      "missing_capabilities": "Missing capability capsule(s)",
+      "unrealizable": "Requirement unrealizable",
       "passed": "Proven",
       "error": "Model call failed",
       "pending": "In progress"
@@ -5271,7 +5273,7 @@
   "softwareFactory": {
     "title": "Software Factory",
     "subtitle": "End-to-End Formal Pipeline · Intent Compiler → TaskGraph Planner → Staged Scheduler",
-    "autoChain": "Auto-advance pipeline",
+    "autoChain": "One-Click E2E Auto-Run",
     "views": {
       "pipeline": "Pipeline Studio",
       "capsules": "CC Library",
@@ -5287,7 +5289,7 @@
       "planner": {
         "num": "02",
         "title": "Formal Planner",
-        "subtitle": "70-CC synthesis + M1/M2 static + 2-pass TLC → graph.json"
+        "subtitle": "{{catalogLabel}} synthesis + M1/M2 static + 2-pass TLC → graph.json"
       },
       "scheduler": {
         "num": "03",
@@ -5308,6 +5310,12 @@
       "decisionsLabel": "Optional Grounded decisions.json Override",
       "compileBtn": "Compile & Verify Intent",
       "compiling": "Compiling…",
+      "oneClickE2EBtn": "One-Click Run E2E (Intent → Planner → Live Scheduler)",
+      "autoFillTitle": "Auto-Fill Official Tasks (4 Verified Benchmarks)",
+      "targetField": "Target Spec",
+      "slugField": "Contract Slug",
+      "repoField": "Engine Repository",
+      "revisionField": "Pinned Commit SHA",
       "history": "Compiled Intent Runs",
       "empty": "No intent compilations yet. Choose a preset or enter a request to compile.",
       "zeroFindings": "check_core.py · 0 findings",
@@ -5322,16 +5330,16 @@
     },
     "scheduler": {
       "title": "Staged Runtime Scheduler",
-      "description": "Ingest TLC-proven graph.json with zero downstream JVM, finalize preliminary node contracts against the live 70-CC catalog, and dispatch execution.",
+      "description": "Ingest TLC-proven 4-file deliverables, finalize preliminary node contracts against the live {{catalogLabel}} catalog, and dispatch execution.",
       "incomingTitle": "Initialize from Verified TaskGraph",
       "selectPlan": "Verified Planner Run",
-      "noVerifiedPlans": "No succeeded Planner runs yet — run Stage 2 or upload a verified graph.json below.",
+      "noVerifiedPlans": "No succeeded Planner runs yet — run Stage 2 or paste a 4-file deliverable bundle below.",
       "initBtn": "Initialize Scheduler Run",
       "initializing": "Initializing…",
-      "uploadGraph": "Or Paste / Upload Verified graph.json",
-      "initCustomBtn": "Ingest Custom graph.json",
+      "uploadGraph": "Or Paste 4-File Deliverable Bundle ({graph, contract, plan, task})",
+      "initCustomBtn": "Ingest Deliverable Bundle",
       "history": "Scheduled Factory Runs",
-      "empty": "No scheduled runs yet. Send a verified graph.json from Stage 2 to initialize.",
+      "empty": "No scheduled runs yet. Send a verified deliverable bundle from Stage 2 to initialize.",
       "provenance": "Formal Provenance",
       "finalizeNext": "Finalize Next Ready Node",
       "finalizing": "Finalizing…",
@@ -5358,7 +5366,16 @@
       "diffTitle": "Staged Node Finalization · Preliminary → Admitted Final Contract",
       "boundCcs": "Bound Capability Capsules",
       "fieldDiff": "Admitted Contract Diff",
-      "briefTitle": "Live Scheduler Finalize Brief"
+      "briefTitle": "Live Scheduler Finalize Brief",
+      "modeLabel": "Execution Mode",
+      "modeLive": "live (Isolated Checkout + Controller + Lab)",
+      "modeRehearse": "rehearse (Ahead-of-Dependency Finalize Preview)",
+      "finalDeliverables": {
+        "title": "Factory Final Deliverables & Terminal Verdict",
+        "releaseTitle": "Sealed Release (factory.release/1)",
+        "labTitle": "Lab Measurement & Checks (factory.lab-report/1)",
+        "auditTitle": "Audit Ledger & Causal Footage"
+      }
     }
   }
 }

@@ -1,7 +1,11 @@
 cc: '2'
 id: factory.branch_workbench
-version: 1.1.1
+version: 1.1.2
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   skill:
@@ -16,12 +20,39 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Read the task graph and compare its branch allocations, frontier or complete measurement vectors.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - status
+          - ready
+          - compare
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   create:
     does: Create an agent-chosen task branch with bounded CPU/GPU allocation; no execution.
     takes:

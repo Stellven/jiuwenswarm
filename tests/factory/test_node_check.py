@@ -192,7 +192,7 @@ def test_background_worker_and_command_reviewer(setup, tmp_path, monkeypatch):
     store, ccs, checkout = setup
     script = tmp_path / 'review.py'
     script.write_text('import json, os, sys\nprompt = sys.stdin.read()\n'
-                      'leaked = [k for k in os.environ if k.startswith(("FACTORY_", "JIUWENSWARM_"))]\n'
+                      'leaked = [k for k in os.environ if k.startswith(("FACTORY_", "JIUWENSWARM_")) and k != "FACTORY_REVIEW_ROLE"]\n'
                       'print(json.dumps(dict(verdict="pass" if not leaked and "+int a = 5;" in prompt else "fail", '
                       'summary=os.getcwd() + " " + ",".join(leaked), findings=[])))\n')
     monkeypatch.setenv('FACTORY_REVIEW_CMD', f'{sys.executable} {script}')
@@ -212,18 +212,16 @@ def test_background_worker_and_command_reviewer(setup, tmp_path, monkeypatch):
     assert latest['review']['reviewer'].startswith('cmd:') and 'factory-review-' in latest['review']['summary']
 
 
-def test_codex_reviewer_runs_a_fresh_read_only_session(tmp_path, monkeypatch):
-    fake = tmp_path / 'codex'
-    fake.write_text('#!' + sys.executable + '\nimport json, sys\nargs = sys.argv[1:]\n'
-                    'open(args[args.index("-o") + 1], "w").write(json.dumps(dict(verdict="pass", summary=" ".join(args), findings=[])))\n')
-    fake.chmod(0o755)
-    reply = node_check.CodexReviewer(model='small', codex=str(fake))('review this')
-    args = parse_review(reply)['summary']
-    assert all(flag in args for flag in ('exec --ephemeral', '-s read-only', '--output-schema', '-m small'))
+def test_reviewer_never_discovers_codex_from_path(monkeypatch):
+    for name in ('FACTORY_REVIEW_CMD', 'FACTORY_REVIEW_OPENAI_BASE_URL'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('CODEX_HOME', '/test/codex-home')
+    monkeypatch.setattr(node_check.shutil, 'which', lambda _: '/test/bin/codex')
+    assert node_check.default_reviewer() is None
 
 
 def test_contract_pinned_verifier_inputs():
-    entry = dict(name='q2_pack', kind='evidence', verifier='weights.build_x.verify_pack',
+    entry = dict(name='q2_pack', kind='evidence', verifier='weights.build_x.verify_pack', stage='native CC execution',
                  inputs={'target': 'q2_k', 'expect_bytes_range': [250, 320]})
     validate_spec({'outputs': [entry]})
     assert node_check.pin_inputs(entry, {'pack': 'p'}) == {'pack': 'p', 'target': 'q2_k', 'expect_bytes_range': [250, 320]}
@@ -327,9 +325,9 @@ def test_an_advisory_review_of_evidence_and_the_status_shows_the_mode(advisory):
 
 
 def test_advisory_spec_validation():
-    validate_spec(dict(verifier='a.b.verify', review='advisory'))
+    validate_spec(dict(verifier='a.b.verify', stage='compile', review='advisory'))
     validate_spec({'outputs': [dict(name='r', kind='evidence', review='advisory')]})
-    for bad in (dict(review='advisory'), dict(verifier='a.b.verify', review='maybe'),
+    for bad in (dict(review='advisory'), dict(verifier='a.b.verify', stage='compile', review='maybe'),
                 {'outputs': [dict(name='i', kind='image', review='advisory')]}):
         with pytest.raises(ValueError):
             validate_spec(bad)

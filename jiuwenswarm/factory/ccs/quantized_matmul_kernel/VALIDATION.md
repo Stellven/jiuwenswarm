@@ -10,8 +10,7 @@ grants and prints a receipt.
 cd "$(git rev-parse --show-toplevel)"
 PY="${FACTORY_PYTHON:-python}"
 CC="$PWD/jiuwenswarm/factory/ccs/quantized_matmul_kernel"
-mkdir -p "$CC/.cc-state"
-STATE="$(mktemp -d "$CC/.cc-state/authoring.XXXXXX")"
+STATE="$(mktemp -d)"
 "$PY" -B - "$FACTORY_LLAMA_SOURCE" "$CC/tests/fixtures/good.diff" \
   > "$STATE/verify-inputs.json" <<'PYTHON'
 import json
@@ -25,8 +24,7 @@ TMPDIR="$STATE" "$PY" -B -m jiuwenswarm.ccv2.ccv2 run "$CC" verify \
 cat "$STATE/verify-receipt.json"
 ```
 
-Retain the receipt with the task. Remove the temporary sealed copy before running the factory inventory, which
-walks all capsule subdirectories.
+Retain the receipt with the task. The sealed fixture copy is disposable.
 
 ```bash
 rm -r "$STATE/host"
@@ -50,7 +48,7 @@ can successfully execute the verifier and return `done: false`.
 
 ## What the verifier cannot see
 
-The verifier reads added lines. It does not verify the supplied checkout's commit pin; check the pin before
+The checker locates additions in the applied postimage and inspects their enclosing code. See CHECKER.md for each rule and its evidence requirements. It does not verify the supplied checkout's commit pin; check the pin before
 beginning. It cannot establish:
 
 - whether the kernels are numerically correct at the boundaries (backend op test on the GPU);

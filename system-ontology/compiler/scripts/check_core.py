@@ -6,16 +6,19 @@ Imports NOTHING from ground_core.py or assemble_core.py. Re-reads the ontology, 
 node types, evidence files, request JSON, checks.yaml, and contract.schema.json from disk.
 """
 import argparse
+from collections import Counter
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
-import os
 import pathlib
 import re
-import subprocess
 import sys
 
 import jsonschema
 import yaml
+
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REFS_DIR = SCRIPT_DIR.parent / 'references'
@@ -67,7 +70,10 @@ def main():
 
     # --- SHAPE ---
     for err in sorted(jsonschema.Draft202012Validator(schema).iter_errors(c), key=lambda e: list(e.absolute_path)):
-        bad('SHAPE', '/' + '/'.join(map(str, err.absolute_path)), err.message[:220])
+        path = '/' + '/'.join(map(str, err.absolute_path))
+        bad('SHAPE', path, err.message[:220])
+        if re.fullmatch(r'/open/needs/\d+/met', path):
+            bad('SCOPE_HONESTY', path, 'need satisfaction requires a boolean')
     if findings:
         for ch, p, m in findings:
             print(f'[{ch}] {p}: {m}')
@@ -82,7 +88,7 @@ def main():
         print(f'[PIN] /basis/target/spec: unknown target {target_id}')
         raise SystemExit(1)
 
-    nt_doc = yaml.safe_load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'))
+    nt_doc = yaml.load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
     TYPES = {t['id']: t for t in nt_doc['types']}
     REQS = {r['id']: r for r in target['contract']['requirements']}
     POLARITY = {k: dict(v) for k, v in checks.get('quantity_polarity', {}).items()}
@@ -99,11 +105,10 @@ def main():
             pol_entry['absolute_relation'] = 'at_most' if pol_entry['better'] == 'lower' else 'at_least'
     OPEN_CANDIDATES = checks.get('open_means_primary_candidates', {})
 
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
-    so_text = subprocess.run(
-        [sys.executable, '-B', 'tools/so_check.py', '--root', str(onto), 'check', target_id],
-        cwd=onto, capture_output=True, text=True, encoding='utf-8', env=env,
-    ).stdout.replace('\r\n', '\n')
+    output = io.StringIO()
+    with redirect_stdout(output):
+        so_check.cmd_check(ws, argparse.Namespace(spec=target_id))
+    so_text = output.getvalue()
     head = so_text.split('Left to the factory')[0].split('Mechanism matching')[0].split('Conclusion:')[0]
     blocking_part = head.split('Non-blocking issues', 1)[0]
     BLOCKING = []
@@ -145,7 +150,7 @@ def main():
         for path in sorted(inv_dir.glob('*.yaml')):
             if path.name.startswith('check-'):
                 continue
-            doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not isinstance(doc, dict):
                 continue
             eng = str(doc.get('engine', ''))
@@ -167,7 +172,7 @@ def main():
         if not map_dir.is_dir():
             continue
         for path in sorted(map_dir.glob('check-*.yaml')):
-            doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not isinstance(doc, dict):
                 continue
             eng = str(doc.get('engine', ''))
@@ -355,6 +360,87 @@ def main():
     if c.get('execution_constraints') != (_exp_ec or None):
         bad('SOURCE', '/execution_constraints', 'execution_constraints must match request constraints/notes exactly')
 
+    _exp_ws_res = req.get('workspace_resources') or None
+    if c.get('workspace_resources') != _exp_ws_res:
+        bad('SOURCE', '/workspace_resources', 'workspace_resources does not match request.json')
+
+    _req_cd = _exp_ws_res.get('code_dir') if isinstance(_exp_ws_res, dict) else None
+    if _req_cd:
+        _exp_lw = {'resource_id': _req_cd['id'], 'dirty': bool(_req_cd.get('dirty', False))}
+        if 'changed_files_count' in _req_cd:
+            _exp_lw['changed_files_count'] = int(_req_cd['changed_files_count'])
+    else:
+        _exp_lw = None
+    if c['subject']['engine'].get('local_workspace') != _exp_lw:
+        bad('SOURCE', '/subject/engine/local_workspace', 'local_workspace does not match request workspace_resources.code_dir')
+    if INV_FRESH:
+        expected_description = f'described at pinned revision ({inv_rev[:8]})'
+    elif inv_rev:
+        expected_description = f'stale (stored description is at {inv_rev[:8]}, pinned is {revision[:8]})'
+    else:
+        expected_description = 'no stored engine description'
+    local_unverified = bool(_req_cd and (not _req_cd.get('is_git') or _req_cd.get('dirty')))
+    if local_unverified:
+        expected_description += (' + local uncommitted drift (unverified)' if _req_cd['is_git']
+                                 else ' + unversioned local snapshot (unverified)')
+        local_need = needs.get('N-local-diff', {})
+        if local_need.get('need') != 'description' or local_need.get('met') is not False:
+            bad('SCOPE_HONESTY', '/open/needs/N-local-diff', 'unverified workspace requires an open description need')
+        if c['scope'].get('acted_through_status') != 'omitted: local code_dir has unverified changes (requires N-local-diff)':
+            bad('SCOPE_HONESTY', '/scope/acted_through_status', 'local workspace requires inspection before deriving acted_through')
+    if c['subject']['engine']['description_status'] != expected_description:
+        bad('SOURCE', '/subject/engine/description_status', f'expected "{expected_description}"')
+
+    datasets = (req.get('workspace_resources') or {}).get('datasets', [])
+    bindings = {ds['satisfies_need']: ds for ds in datasets if ds.get('satisfies_need')}
+    dataset_ids = Counter(ds['id'] for ds in datasets)
+    claims = Counter(ds['satisfies_need'] for ds in datasets if ds.get('satisfies_need'))
+    need_ids = Counter(n['id'] for n in c['open']['needs'])
+    dataset_by_id = {ds['id']: ds for ds in datasets}
+    qualification_counts = Counter()
+    for i, ob in enumerate(obligations):
+        source = ob['from']
+        if source.get('origin') != 'request' or source.get('field') != 'workspace_resources.datasets':
+            continue
+        path = f'/obligations/{i}'
+        rid = source.get('item')
+        ds = dataset_by_id.get(rid)
+        if ds is None:
+            bad('SOURCE', path + '/from/item', f'unknown request dataset {rid!r}')
+            continue
+        qualification_counts[rid] += 1
+        need = needs.get(ds.get('satisfies_need'), {})
+        if (ds.get('usage_scope') != 'production_candidate' or need.get('need') != 'input'
+                or need.get('supplied') != {'resource_id': rid, 'status': 'needs_qualification'}):
+            bad('SCOPE_HONESTY', path, f'{rid} is not bound to an input pending qualification')
+        elif ob['form'] != 'invariant' or ob['judged_by'] != 'inspection' or 'rule' not in ob['verdict']:
+            bad('SOURCE', path, f'{rid} requires a qualification invariant with an inspection rule')
+        elif ob.get('depends_on') or ob['id'] not in re.findall(r'\bO[0-9]+\b', need['settled_by']):
+            bad('DEPENDENCY', path, f'{rid} requires an independent qualification referenced by its input')
+    for nid, ds in bindings.items():
+        if dataset_ids[ds['id']] != 1 or claims[nid] != 1 or need_ids[nid] != 1:
+            bad('SOURCE', '/open/needs', f'{nid} requires exactly one matching request dataset and one open need')
+    for i, need in enumerate(c['open']['needs']):
+        nid = need['id']
+        path = f'/open/needs/{i}'
+        ds = bindings.get(nid)
+        supplied_input = ds is not None or 'supplied' in need
+        if need['met'] is True and (supplied_input or nid != 'N-baseline'):
+            bad('SCOPE_HONESTY', path + '/met', f'{nid} must remain unmet at compilation')
+        if supplied_input and (need['need'] != 'input' or nid in ('N-baseline', 'N-desc', 'N-local-diff') or nid.startswith(('N-inst-', 'N-mech-'))):
+            bad('SCOPE_HONESTY', path, f'dataset cannot bind non-input need {nid}')
+        if not ds:
+            if 'supplied' in need:
+                bad('SOURCE', path + '/supplied', f'no request dataset binds {nid}')
+            continue
+        scope = ds.get('usage_scope', 'smoke_only')
+        status = 'needs_qualification' if scope == 'production_candidate' else scope
+        rid = ds['id']
+        if need.get('supplied') != {'resource_id': rid, 'status': status}:
+            bad('SOURCE', path + '/supplied', f'expected dataset {rid} with status {status}')
+        if status == 'needs_qualification' and qualification_counts[rid] != 1:
+            bad('SOURCE', '/obligations', f'{rid} requires exactly one runtime qualification by inspection')
+
     rests = c['objective'].get('rests_on')
     if rests:
         mid = rests['mechanism']
@@ -395,6 +481,8 @@ def main():
                 bad('SCOPE_HONESTY', path + '/in_engine', f'in_engine mismatch for {p["node_type"]} at {inv_rev[:8]}: expected {exp_ie}, got {p.get("in_engine")}')
         if p['role'] == 'acted_through' and not INV_FRESH:
             bad('SCOPE_HONESTY', path, f'cannot assert acted_through from stale inventory {inv_rev} for pinned {revision[:8]}')
+        if p['role'] == 'acted_through' and local_unverified:
+            bad('SCOPE_HONESTY', path, 'cannot assert acted_through from an unverified local workspace')
         if p['role'] != 'changed' and ('change' in p or 'stays' in p):
             bad('SOURCE', path, 'only a changed part may have change/stays')
         ch = p.get('change') or {}
@@ -414,7 +502,7 @@ def main():
             bad('SOURCE', path + '/stays/because_quote', 'quote not found in request description')
 
     EXPECTED_THROUGH = set()
-    if INV_FRESH and KIND['engine_changed'] and changed:
+    if INV_FRESH and not local_unverified and KIND['engine_changed'] and changed:
         for tid in changed:
             if not TYPES.get(tid, {}).get('indirect_effect'):
                 continue
@@ -435,8 +523,8 @@ def main():
 
     if KIND['engine_changed'] and not INV_FRESH and 'N-desc' not in needs:
         bad('SCOPE_HONESTY', '/open/needs', f'engine_changed contract with stale inventory ({inv_rev} != {revision[:8]}) must carry N-desc')
-    if KIND['engine_changed'] and INV_FRESH and 'N-desc' in needs and 'stale' in str(needs['N-desc'].get('says', '')).lower():
-        bad('SCOPE_HONESTY', '/open/needs/N-desc', f'inventory at {inv_rev[:8]} matches pinned {revision[:8]}; do not attach stale N-desc')
+    if KIND['engine_changed'] and INV_FRESH and 'N-desc' in needs:
+        bad('SCOPE_HONESTY', '/open/needs/N-desc', f'inventory at {inv_rev[:8]} matches pinned {revision[:8]}; do not attach N-desc (use N-local-diff for local uncommitted/unversioned drift)')
     if c['scope']['means'] == 'open':
         if c['scope'].get('changed_parts') != 'open':
             bad('KIND', '/scope/changed_parts', 'open means requires changed_parts: open')
@@ -501,6 +589,8 @@ def main():
     EVIDENCE = {e['id']: e for e in ws.of_kind('evidence')}
     comp_ids = [eid for eid, ev in EVIDENCE.items() if not screen_ev(ev, list(meas['observed']))]
     ref_ev = meas['reference_evidence']
+    if needs.get('N-baseline', {}).get('met') and not (isinstance(ref_ev, list) and set(ref_ev).intersection(comp_ids)):
+        bad('SCOPE_HONESTY', '/open/needs/N-baseline/met', 'met baseline requires comparable reference evidence')
     if isinstance(ref_ev, list):
         for eid in ref_ev:
             if eid not in comp_ids:
@@ -547,6 +637,13 @@ def main():
             used_u.add(w)
             if w not in undecided:
                 bad('SOURCE', p + '/verdict/withheld', f'undeclared undecided item {w}')
+        u_in_ob = set(re.findall(r'\bU-[a-z0-9-]+\b', json.dumps({'statement': o.get('statement', ''), 'observe': o.get('observe', ''), 'verdict': v}, ensure_ascii=False)))
+        for uid in sorted(u_in_ob):
+            if uid not in undecided:
+                bad('SOURCE', p, f'undeclared undecided item {uid} referenced in obligation')
+        u_in_rule = sorted(set(re.findall(r'\bU-[a-z0-9-]+\b', str(v.get('rule', '')))))
+        if u_in_rule:
+            bad('BINDING', p + '/verdict/rule', f'verdict.rule cites undecided item(s) {u_in_rule}; use verdict.withheld instead')
         deps = o.get('depends_on', [])
         for d in deps:
             if d.startswith('N-'):
@@ -591,7 +688,11 @@ def main():
         compares_baseline = (
             (o['form'] == 'bound' and o['bound']['basis'] == 'relative_to_ref')
             or (f.get('item') == 'OPT-OFF')
-            or (o['judged_by'] == 'comparison' and ('reference' in o.get('arms', []) or 'baseline' in (o.get('observe', '') + ' ' + str(v)).lower()))
+            or (
+                kind != 'characterize'
+                and o['judged_by'] == 'comparison'
+                and ('reference' in o.get('arms', []) or 'baseline' in (o.get('observe', '') + ' ' + str(v)).lower())
+            )
         )
         if compares_baseline and not isinstance(ref_ev, list):
             needs_baseline_any = True
@@ -644,9 +745,11 @@ def main():
             elif 'field' in f:
                 node = req
                 try:
-                    for step in f['field'].split('/'):
+                    field = f['field']
+                    steps = field.split('/') if '/' in field or field in req else field.split('.')
+                    for step in steps:
                         node = node[int(step)] if isinstance(node, list) else node[step]
-                except (KeyError, IndexError, ValueError):
+                except (KeyError, IndexError, ValueError, TypeError):
                     bad('SOURCE', p + '/from/field', f'request has no field {f["field"]}')
 
         if f['origin'] == 'node_type_rule' and f.get('item') != 'MUST-DECLARED':
@@ -665,7 +768,10 @@ def main():
             if floor is not None and 'withheld' in v:
                 bad('BINDING', p + '/verdict', f'target allows {floor}; do not withhold')
             lv = o.get('levels') or {}
-            if KIND['means'] == 'named' and not INV_FRESH:
+            if KIND['means'] == 'named' and local_unverified:
+                if lv != {'status': 'unbounded until N-local-diff (local code_dir is unverified)'}:
+                    bad('LEVEL', p + '/levels', 'unverified code_dir cannot establish an output-level bound')
+            elif KIND['means'] == 'named' and not INV_FRESH:
                 if 'can_reach' in lv or 'through' in lv or 'unbounded until N-desc' not in str(lv.get('status', '')):
                     bad('LEVEL', p + '/levels', f'stale inventory ({inv_rev} != {revision[:8]}): output_level cannot assert can_reach/through')
             elif KIND['means'] == 'named' and INV_FRESH:
@@ -848,6 +954,9 @@ def main():
     if rests:
         for u in rests['unknown_preconditions']:
             used_n.add(u['need'])
+    if local_unverified:
+        used_n.add('N-local-diff')
+    used_n.update(bindings)
     for n in c['open']['needs']:
         if n['id'] not in used_n:
             bad('USED', f'/open/needs/{n["id"]}', 'need is not referenced')
@@ -868,6 +977,8 @@ def main():
         if (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
             continue
         for rule in checks['forbidden_in_a_contract']:
+            if rule['id'] == 'link' and path == '/workspace_resources/code_dir/origin_url':
+                continue
             hit = re.search(rule['pattern'], cleaned)
             if hit:
                 bad('FORBIDDEN', path, f'holds {rule["what"]}: "{hit.group(0).strip()}"')

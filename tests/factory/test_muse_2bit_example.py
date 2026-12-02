@@ -7,7 +7,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 TASK_ID = 'muse-2bit-demo-r8'
-CONTRACT = REPO / f'jiuwenswarm/factory/contracts/{TASK_ID}.json'
+CONTRACT = REPO / f'jiuwenswarm/factory/contracts/{TASK_ID}-rev9.json'
 TASK = REPO / f'jiuwenswarm/factory/tasks/{TASK_ID}.json'
 PLAN = REPO / f'jiuwenswarm/factory/tasks/{TASK_ID}.plan.json'
 
@@ -33,7 +33,7 @@ def test_generator_check_mode_is_clean():
 
 def test_contract_and_node_contracts_validate():
     from jiuwenswarm.factory import contract as contract_mod, contract_v2, node_contract
-    contract = contract_mod.load(TASK_ID)
+    contract = contract_mod.load_for_task(json.loads(TASK.read_bytes()), TASK_ID)
     assert contract['schema'] == 'factory.contract/2' and contract['contract_id'] == TASK_ID
     assert contract_v2.problems(contract) == []
     document = node_contract.from_contract(contract)
@@ -46,7 +46,7 @@ def test_contract_and_node_contracts_validate():
 
 def test_plan_and_task_match_the_contract():
     from jiuwenswarm.factory import contract as contract_mod, node_contract, planner
-    contract = contract_mod.load(TASK_ID)
+    contract = contract_mod.load_for_task(json.loads(TASK.read_bytes()), TASK_ID)
     document = node_contract.from_contract(contract)
     plan = json.loads(PLAN.read_text(encoding='utf-8'))
     assert planner.check_plan(plan, document) == []

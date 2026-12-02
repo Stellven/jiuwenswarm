@@ -1,10 +1,47 @@
 {
   "capabilities": {
-    "inspect": "tool",
-    "inspect_strata": "tool",
-    "preflight": "tool",
-    "verify_effective_config": "tool"
+    "inspect": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "inspect_strata": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "measure_executable": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "preflight": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_effective_config": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_executable": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "verify_source": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
-  "materials": {}
+  "format": "factory-roles/2",
+  "materials": {
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
+      "kind": "reference"
+    }
+  }
 }

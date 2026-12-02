@@ -1,18 +1,48 @@
 cc: '2'
 id: factory.lab_client
-version: 1.2.4
+version: 1.2.5
 materials:
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   llama_spark:
     path: LLAMA-SPARK.md
   roles:
     path: roles.json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Match the result to the attempt, terminal evaluation and retained evidence of this task.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - result
+          - ab_result
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   submit:
     does: Admit an image object with exactly tag and immutable id, plus a separate
       build_attempt_id, and submit a fixed lab evaluation through the GPU queue. run_config

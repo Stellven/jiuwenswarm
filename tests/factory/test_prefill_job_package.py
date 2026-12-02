@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
+from jiuwenswarm.ccv2.roles import read_audience_roles
 from jiuwenswarm.factory import prefill_workbench
 from jiuwenswarm.factory.store import Store
 from test_strata_prefill import v2
@@ -52,12 +53,11 @@ def job(tmp_path, monkeypatch):
 
 def test_actual_host_prefill_job_evidence_method_component_qualification_chain(job):
     host, release, home, contract, call = job
-    declaration = host.describe(release)
-    assert declaration['version'] == '1.1.1'
-    from jiuwenswarm.ccv2.roles import read_roles
-    roles = read_roles(declaration, PACKAGE)
-    assert roles['materials']['component'] == 'component'
-    assert roles['materials']['integration'] == 'skill'
+    declaration, bundle = host.release(release)
+    assert declaration['version'] == '1.2.3'
+    roles = read_audience_roles(declaration, bundle)
+    assert roles['materials']['component'] == {'kind': 'component', 'for': 'both'}
+    assert roles['materials']['integration'] == {'kind': 'skill', 'for': 'actor'}
     assert call('inspect')['result']['execution_performed'] is False
     published = call('publish', type='observation', record=dict(obs_id='seed', kind='report',
         values={'status': 'success'}))

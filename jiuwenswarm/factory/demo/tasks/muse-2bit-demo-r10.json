@@ -20,8 +20,8 @@
   },
   "constraints": {
     "contract_immutable": true,
-    "contract_revision": "muse-2bit-demo-r10",
-    "contract_sha256": "e7f1b7928cd8cc8a3d1d86755850f0d51ec89413eda1ed7dcb798d8cbada9ae7",
+    "contract_revision": "muse-2bit-demo-r10-nodes2-rev2",
+    "contract_sha256": "cbb6ef6abaa73d3edcf24ea6935cdbd0351cbf472a2fde83422542e03002ccd6",
     "model_runs": false,
     "approved_capped_recipes": {},
     "local_commits": false,
@@ -36,7 +36,11 @@
         "deliver_to_lab"
       ],
       "build_node": "build_image"
-    }
+    },
+    "muse_r10_dispatch": true,
+    "extension_modules": [
+      "jiuwenswarm.factory.demo.muse_r10_gate"
+    ]
   },
   "operator_labels": {
     "run": "Run 3 (AQBCD), owner 018 candidate 1.",

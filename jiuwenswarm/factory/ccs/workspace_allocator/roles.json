@@ -1,27 +1,30 @@
 {
+  "format": "factory-roles/2",
   "capabilities": {
-    "verify": "tool"
+    "compare_budget": {"kind": "tool", "for": "actor"},
+    "verify": {"kind": "tool", "for": "checker"}
   },
-  "format": "factory-roles/1",
   "materials": {
-    "churn_verifier": "reference",
-    "gate_sample": "reference",
-    "gate_verifier": "reference",
-    "guide": "skill",
-    "helpers": "reference",
-    "info_markers_sample": "reference",
-    "marker_checker": "reference",
-    "method": "method",
-    "ontology": "reference",
-    "output_comparer": "reference",
-    "reserve_hook_sample": "reference",
-    "source_map": "reference",
-    "stats_checker": "reference",
-    "task": "reference",
-    "ubatch_search_sample": "reference",
-    "validation": "reference",
-    "verifier": "reference",
-    "workspace_allocator": "component",
-    "workspace_budget": "reference"
+    "checker": {"kind": "method", "for": "checker"},
+    "churn_verifier": {"kind": "reference", "for": "checker"},
+    "gate_sample": {"kind": "reference", "for": "actor"},
+    "gate_verifier": {"kind": "reference", "for": "checker"},
+    "guide": {"kind": "skill", "for": "actor"},
+    "helpers": {"kind": "reference", "for": "actor"},
+    "info_markers_sample": {"kind": "reference", "for": "actor"},
+    "marker_checker": {"kind": "reference", "for": "both"},
+    "method": {"kind": "method", "for": "actor"},
+    "ontology": {"kind": "reference", "for": "both"},
+    "output_comparer": {"kind": "reference", "for": "both"},
+    "reserve_hook_sample": {"kind": "reference", "for": "actor"},
+    "safety_checks": {"kind": "reference", "for": "checker"},
+    "source_map": {"kind": "reference", "for": "both"},
+    "stats_checker": {"kind": "reference", "for": "both"},
+    "task": {"kind": "reference", "for": "actor"},
+    "ubatch_search_sample": {"kind": "reference", "for": "actor"},
+    "validation": {"kind": "reference", "for": "checker"},
+    "verifier": {"kind": "reference", "for": "checker"},
+    "workspace_allocator": {"kind": "component", "for": "actor"},
+    "workspace_budget": {"kind": "reference", "for": "both"}
   }
 }

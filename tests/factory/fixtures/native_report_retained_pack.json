@@ -1,0 +1,90 @@
+{
+  "node_id": "report_retained_pack",
+  "kind": "report",
+  "stage": "preliminary",
+  "objective": "Independently validate the current pack and image against the original native pack verification, quantization evidence and engine build evidence.",
+  "requirement_ids": [
+    "linked_shard_count",
+    "prompt_tokens_per_second",
+    "release_evidence"
+  ],
+  "predecessors": [
+    "inspect_engine"
+  ],
+  "inputs": [
+    {
+      "name": "release_identity",
+      "from": "inspect_engine.release_identity"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "release_evidence",
+      "kind": "evidence",
+      "criteria": [
+        "Independently validate the retained pack verification and image identity against the original quantization and engine build evidence.",
+        "Retain the original passing native pack verification with the exact verifier and recipe versions, source identity, quantization producer, and cited receipt and artifact digests.",
+        "Independently match the current manifest and all eleven shards to the original verification and quantization evidence, and match the retained image and executable to the original engine build evidence.",
+        "Recheck the current pack with verify_pack under the matching original recipe where practical and record the result or the specific constraint that prevented the recheck.",
+        "Use verification operations only and preserve the retained pack bytes."
+      ]
+    }
+  ],
+  "evidence_obligations": [
+    "captured_input_and_output"
+  ],
+  "node_limits": {
+    "turns": 10
+  },
+  "authority_ceiling": {
+    "effects": [
+      "process.exec",
+      "workspace.read"
+    ],
+    "workspace": "read"
+  },
+  "work": {
+    "helpful_ccs": [
+      "weights.build_weight_pack_compiler",
+      "factory.source_workbench"
+    ],
+    "eligible_ccs": [
+      "weights.build_weight_pack_compiler",
+      "factory.source_workbench"
+    ]
+  },
+  "ccs": [
+    {
+      "cc": "weights.build_weight_pack_compiler",
+      "outputs": [
+        "release_evidence"
+      ],
+      "checker": {
+        "tools": [
+          {
+            "tool": "weights.build_weight_pack_compiler.verify_pack",
+            "outputs": [
+              "release_evidence"
+            ],
+            "stage": "native CC execution"
+          }
+        ]
+      }
+    }
+  ],
+  "verifier": {
+    "review": true
+  },
+  "hands_to": "build_candidate",
+  "slots": [
+    {
+      "id": "bind",
+      "at": "ccs",
+      "kind": "ccs",
+      "from": "Choose from work.eligible_ccs using the catalog and prior node evidence."
+    }
+  ],
+  "briefing": {
+    "summary": "Independently validate the current pack and image against the original native pack verification, quantization evidence and engine build evidence."
+  }
+}

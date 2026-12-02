@@ -240,8 +240,12 @@ def main():
         if packet['capability'] == 'analyze':
             outputs = {'analysis': analysis}
         elif packet['capability'] == 'verify':
-            outputs = {'verification': {'done': analysis == inputs['analysis'],
-                                        'method': 'exact deterministic recomputation from retained inputs'}}
+            saved = json.dumps(inputs['analysis'], sort_keys=True, allow_nan=False)
+            matches = saved == json.dumps(analysis, sort_keys=True, allow_nan=False)
+            check = dict(name='timing_analysis', stage='native CC execution', status='pass' if matches else 'fail',
+                         detail=f'Submitted report {"matches" if matches else "differs from"} the recomputed Spark timing summary.')
+            verification = {'done': matches, 'method': 'exact deterministic recomputation from retained inputs'}
+            outputs = {'verification': verification, 'done': matches, 'checks': [check]}
         else:
             raise ValueError('Unsupported capability')
         reply = {'outcome': 'ok', 'outputs': outputs}

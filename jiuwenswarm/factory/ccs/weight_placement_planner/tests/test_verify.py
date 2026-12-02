@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,6 +54,46 @@ class VerifyTests(unittest.TestCase):
         path.write_text((FIXTURES / "good.diff").read_text().replace(old, new))
         return str(path)
 
+    def verify_with_path(self, path):
+        packet = {"capability": "verify", "inputs": {
+            "checkout": str(self.root), "diff_path": str(FIXTURES / "good.diff"),
+        }}
+        child = subprocess.run(
+            [sys.executable, "-B", str(CAPSULE / "run.py")], input=json.dumps(packet),
+            env={**os.environ, "PATH": str(path)}, text=True, capture_output=True, check=True,
+        )
+        reply = json.loads(child.stdout)
+        self.assertEqual(reply["outcome"], "ok")
+        return reply["outputs"]
+
+    def test_missing_compiler(self):
+        tools = self.root / "tools-on-path"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        output = self.verify_with_path(tools)
+        missing = [row for row in output["checks"] if "missing_tool" in row]
+        self.assertEqual([row["missing_tool"] for row in missing], ["g++"], output)
+        self.assertEqual(missing[0]["status"], "skipped")
+        self.assertEqual(missing[0]["stage"], "compile")
+        self.assertTrue(missing[0]["detail"].strip())
+        self.assertFalse(output["done"])
+        self.assertTrue(any(row["stage"] == "native CC execution" and row["status"] == "pass"
+                            for row in output["checks"]))
+        self.assertFalse(any(row["stage"] == "compile" and row["status"] == "pass"
+                             for row in output["checks"]))
+
+    def test_missing_git(self):
+        tools = self.root / "empty-path"
+        tools.mkdir()
+        output = self.verify_with_path(tools)
+        self.assertFalse(output["done"])
+        self.assertEqual(len(output["checks"]), 1, output)
+        row = output["checks"][0]
+        self.assertEqual(row["missing_tool"], "git")
+        self.assertEqual(row["stage"], "native CC execution")
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(row["detail"].strip())
+
     def test_verifier_rejects_marker_in_unset_branch(self):
         code = (FIXTURES / "gate-silence-positive.diff").read_text()
         branch = '+    if (!value) LLAMA_LOG_INFO("weight_placement_planner: unexpected");\n'
@@ -74,7 +115,7 @@ class VerifyTests(unittest.TestCase):
                 fixture = f"gate-silence-{kind}.diff"
                 out = verify({"checkout": str(self.root), "diff_path": str(FIXTURES / fixture)})
                 done, checks = out["done"], {item["name"]: item for item in out["checks"]}
-                self.assertTrue(done, checks)
+                self.assertEqual(done, shutil.which("g++") is not None, checks)
                 self.assertEqual(checks["gate_unset_silence"]["status"], expected, checks)
                 if kind == "negative":
                     self.assertIn("No preceding local", checks["gate_unset_silence"]["detail"])
@@ -97,10 +138,11 @@ class VerifyTests(unittest.TestCase):
 
     def test_good(self):
         done, checks = self.check("good")
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         self.assertEqual(checks["git_apply_check"], "pass")
         expected = "pass" if shutil.which("g++") else "skipped"
-        self.assertEqual(checks["new_cpp_syntax:src/llama-placement-plan.cpp"], expected)
+        key = "new_cpp_syntax:src/llama-placement-plan.cpp" if shutil.which("g++") else "new_cpp_syntax"
+        self.assertEqual(checks[key], expected)
 
     def test_missing_marker(self):
         done, checks = self.check("missing_marker")
@@ -123,7 +165,7 @@ class VerifyTests(unittest.TestCase):
         self.git("add", "common/arg.cpp")
         before = self.git("status", "--porcelain").stdout
         done, checks = self.check()
-        self.assertTrue(done, checks)
+        self.assertEqual(done, shutil.which("g++") is not None, checks)
         self.assertEqual(self.git("status", "--porcelain").stdout, before)
 
     def test_commented_marker_and_extra_marker(self):
@@ -164,4 +206,4 @@ class VerifyTests(unittest.TestCase):
         )
         response = json.loads(result.stdout)
         self.assertEqual(response["outcome"], "ok")
-        self.assertTrue(response["outputs"]["done"], response)
+        self.assertEqual(response["outputs"]["done"], shutil.which("g++") is not None, response)

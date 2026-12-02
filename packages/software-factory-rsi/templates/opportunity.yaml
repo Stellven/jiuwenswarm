@@ -1,0 +1,53 @@
+# RSI opportunity with its diagnosis. Field names follow rsi-opportunity where one exists.
+id: opp/<short-name>/<n>
+trigger: <rsi_selected|verifier_requested>   # RSI selects its own targets; the Verifier may also ask for diagnostics
+diagnostic_request_ref: <diag/... or null>   # set when the trigger is verifier_requested
+policy_version: <version>
+budget_ref: <the budget this draws on>
+autonomy_level: <A1..A4 at the time>
+
+symptom:
+  quantity: <e.g. decode_rate>
+  unit: <unit>
+  boundary: <what is counted>
+  workload: <ref>
+  observed: <value>
+  baseline: <what it is compared with>      # required
+  runs: [<run_id>, ...]                     # at least 3
+  tasks: [<task>, ...]                      # at least 2 distinct
+
+reproduction:
+  symptom_reproduced: <true|false>
+  parent_ref: <exact CC version>
+  environment_ref: <frozen environment>
+  headroom: <fraction or null>              # null is not 0
+  headroom_minimum: <copied from target profile>
+  parent_mandatory_passed: <true|false>
+
+diagnosis:
+  engine_location: {layer: <L0|L1|L2|L3|L4|M|L5|L6>, aspect: <policy|binding|state|...>, stage: <id>, operation: <id>}
+  telemetry:                                  # the items that located the layer; names follow the architecture document
+    - {item: <e.g. GPU idle share within a step>, value: <value with unit, or null>, tool: <tool>, tier: <T1|T2|T3|CAL>, status: <measured|unavailable>}
+                                              # unavailable means value is null, never 0; a T3 item needs a diagnostic image
+  mechanism: <one sentence>
+  alternative_causes:
+    - {cause: measurement artefact, rejected_by: <observation>}
+    - {cause: <second cause>, rejected_by: <observation>}
+  experiment_refs: [<evidence bundle>, ...]
+  factory_trace:
+    planner: {version: <version>, workflow: <created|chosen>, library_workflow: <name@version or null>, subworkflows: [<id>, ...]}
+    resolved_by: {node: <id>, cc: <name@version>}
+    information_available: <inputs, skill text, knowledge entries>
+    checked_by: <check bundle or none>
+  success_habits:                             # from good runs; the change must preserve these
+    - <behavior, with trace ref>
+  ledger_checked: <refs to earlier entries on this target, or none>
+  memory_entry: {ref: <mem/...>, cited_or_opened: <cited|opened>}   # every diagnosis cites an entry or opens one; section 9
+  attribution: <implementation|harness|upstream_input|binding_composition>
+  planner_cause: <null | workflow_choice | library_workflow | workflow_creation | subworkflow_split | cc_assignment>
+  authorized_component: <the one object that may change>
+  proposed_direction: <one sentence, stated without naming the task>
+  falsification_checks: [<result that would disprove it>, ...]
+
+decision: <START|NO_ATTEMPT|NEEDS_REVIEW>
+decided_at: <UTC, whole seconds>

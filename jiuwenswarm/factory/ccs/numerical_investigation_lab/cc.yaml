@@ -1,7 +1,13 @@
 cc: '2'
 id: factory.numerical_investigation_lab
-version: 1.0.2
+version: 1.0.3
 materials:
+  reference_implementation:
+    path: components.py
+  product_check:
+    path: check.py
+  checker:
+    path: CHECKER.md
   component:
     path: COMPONENT.json
   method:
@@ -16,12 +22,39 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  check:
+    kind: native
+    command: ['{python}', '{bundle}/check.py']
   default:
     kind: native
     command:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
+  check:
+    does: Reconstruct the capsule result from its original inputs and compare the complete product.
+    using: check
+    takes:
+      operation:
+        kind: text
+        schema:
+          enum:
+          - compare_logits
+          - first_divergence
+          - replay_spec
+      source:
+        kind: json
+        description: Original actor input ports.
+      product:
+        kind: json
+        description: Complete actor output ports for this operation.
+    gives:
+      done: json
+      checks: json
+    needs:
+    - python
+    changes:
+    - process.exec
   replay_spec:
     does: Freeze a bounded common-history next-token replay specification and a predeclared
       numerical policy without executing an engine.

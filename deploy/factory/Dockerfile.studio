@@ -1,0 +1,153 @@
+# syntax=docker/dockerfile:1.7
+# JiuwenSwarm studio: the full app (gateway + agent server + web) with the built frontend, on port 5175.
+#   docker buildx build -f deploy/factory/Dockerfile.studio --target studio -t jiuwenswarm-studio:dev --load .
+# Multi-arch (linux/amd64, linux/arm64). Context: the repository root, filtered by Dockerfile.studio.dockerignore.
+#
+# Python dependencies come from uv.lock (exact versions and hashes) into /opt/venv; the frontend is built with npm ci.
+# Download caches live in BuildKit cache mounts, never in the image. No mirrors are baked in: pass
+#   --build-arg PYPI_INDEX_URL=<simple index> --build-arg NPM_REGISTRY=<registry>   (both empty by default).
+# Git-sourced packages in uv.lock (openjiuwen and intelli-router, both on gitcode.com) carry no hash; their locked
+# commit pins them and they are installed without dependencies (those come hashed from the lock). Where the git host
+# refuses git clients, hand in checkouts of the locked commits, one directory per package name:
+#   --build-context gitdeps=<dir>   with <dir>/openjiuwen = agent-core, <dir>/intelli-router = agent-protocol/intelli_router
+# deploy/factory/studio_lock_git.py lists the packages, repositories, commits and subdirectories.
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.5@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1
+# The same pins as deploy/factory/Dockerfile: Docker CLI (client only) and the stable TLA+ tools by SHA-256.
+ARG DOCKER_CLI_IMAGE=docker:29-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25
+ARG TLA2TOOLS_VERSION=1.7.4
+ARG TLA2TOOLS_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
+FROM ${DOCKER_CLI_IMAGE} AS docker-cli
+FROM ${UV_IMAGE} AS uv
+FROM ${NODE_IMAGE} AS node
+# Empty unless --build-context gitdeps=<dir> replaces it.
+FROM scratch AS gitdeps
+
+# ---- frontend: npm ci on the lock file, then vite build. Only the files the build reads, so Python edits do not
+# rebuild it. vite reads ../../../extensions/*/frontend, factory/ccs/atlas-names.json and the agent templates.
+FROM node AS frontend
+ARG NPM_REGISTRY=""
+WORKDIR /build/jiuwenswarm/channels/web/frontend
+COPY jiuwenswarm/channels/web/frontend/package.json jiuwenswarm/channels/web/frontend/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi \
+ && npm ci --no-fund --no-audit
+WORKDIR /build
+COPY jiuwenswarm/scripts/ ./jiuwenswarm/scripts/
+COPY jiuwenswarm/resources/agent/ ./jiuwenswarm/resources/agent/
+COPY jiuwenswarm/extensions/ ./jiuwenswarm/extensions/
+COPY jiuwenswarm/factory/ccs/atlas-names.json ./jiuwenswarm/factory/ccs/atlas-names.json
+COPY jiuwenswarm/channels/web/frontend/ ./jiuwenswarm/channels/web/frontend/
+WORKDIR /build/jiuwenswarm/channels/web/frontend
+RUN npm run build
+
+# ---- runtime OS layer shared by the dependency build and the final image.
+FROM ${PYTHON_IMAGE} AS runtime
+ARG UID=10001
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && apt-get update \
+ && mkdir -p /usr/share/man/man1 \
+ && apt-get install -y --no-install-recommends git ca-certificates tini \
+      openjdk-17-jre-headless build-essential cmake ninja-build ccache binutils \
+ && git config --system --add safe.directory '*' \
+ && useradd --uid ${UID} --create-home --shell /bin/bash studio \
+ && java -version && mkdir -m 0755 -p /opt/tla
+# The factory runs in the app: the planner's TLC check (Java 17 and a pinned tla2tools.jar), node workers' builds
+# (C/C++ toolchain, CMake, Ninja, ccache) and lab builds (Docker CLI with buildx, client only), as in Dockerfile.
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+ARG TLA2TOOLS_VERSION
+ARG TLA2TOOLS_SHA256
+ADD --chmod=0644 --checksum=sha256:${TLA2TOOLS_SHA256} \
+    https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar /opt/tla/tla2tools.jar
+ENV FACTORY_TLA2TOOLS=/opt/tla/tla2tools.jar
+# The standalone Codex CLI (CODEX_VERSION) remains available for app and maintenance workflows. Node.js runs it.
+# Here, before the dependency venv, so a lock change does not reinstall it.
+ARG CODEX_VERSION=0.172.0
+ARG NPM_REGISTRY=""
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi \
+ && npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" && codex --version
+
+# ---- dependencies: everything in uv.lock except the project itself; changes only when the lock or extras change.
+FROM runtime AS deps
+ARG PYPI_INDEX_URL=""
+# Optional extras from pyproject.toml. "codex" brings the pinned Codex App Server binary the web chat signs in with.
+ARG STUDIO_EXTRAS="codex"
+ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never
+WORKDIR /opt/studio
+COPY deploy/factory/studio_lock_git.py /usr/local/bin/studio_lock_git.py
+COPY pyproject.toml uv.lock ./
+COPY packages/jiuwenswarm-tui/ ./packages/jiuwenswarm-tui/
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,from=gitdeps,target=/opt/gitdeps,rw \
+    set -eu \
+ && index=""; if [ -n "$PYPI_INDEX_URL" ]; then index="--default-index $PYPI_INDEX_URL"; fi \
+ && extras=""; for e in $STUDIO_EXTRAS; do extras="$extras --extra $e"; done \
+ && export="uv export --frozen --no-dev --no-default-groups --no-emit-project $extras" \
+ && git_needed=$($export --no-hashes | sed -n 's/^\([A-Za-z0-9_.-]*\) @ git+.*/\1/p') \
+ && skip=""; for name in $(python /usr/local/bin/studio_lock_git.py uv.lock names); do skip="$skip --no-emit-package $name"; done \
+ && $export $skip -o /opt/studio/requirements.lock.txt \
+ && uv venv /opt/venv --python /usr/local/bin/python \
+ && uv pip install --python /opt/venv/bin/python --require-hashes $index -r /opt/studio/requirements.lock.txt \
+ && specs=""; if [ -n "$git_needed" ]; then specs=$(python /usr/local/bin/studio_lock_git.py uv.lock specs /opt/gitdeps $git_needed); fi \
+ && echo "git packages: $specs" \
+ && if [ -n "$specs" ]; then uv pip install --python /opt/venv/bin/python --no-deps $index $specs; fi
+# The factory's own pinned requirements on top (all three match the lock; rfc8785 is in pyproject.toml too), so the
+# gateway's factory routes find what jiuwenswarm.ccv2 imports even when built from an older lock.
+COPY deploy/factory/requirements.txt /opt/studio/requirements-factory.txt
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    index=""; if [ -n "$PYPI_INDEX_URL" ]; then index="--default-index $PYPI_INDEX_URL"; fi \
+ && uv pip install --python /opt/venv/bin/python $index -r /opt/studio/requirements-factory.txt
+
+# ---- the project as a wheel (with the built web bundle as package data).
+FROM deps AS wheel
+ARG PYPI_INDEX_URL=""
+COPY LICENSE OPEN_SOURCE_SOFTWARE_NOTICE.md ./
+COPY jiuwenbox/ ./jiuwenbox/
+COPY jiuwenswarm/ ./jiuwenswarm/
+COPY --from=frontend /build/jiuwenswarm/channels/web/frontend/dist/ ./jiuwenswarm/channels/web/frontend/dist/
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    index=""; if [ -n "$PYPI_INDEX_URL" ]; then index="--default-index $PYPI_INDEX_URL"; fi \
+ && uv build --wheel --no-sources $index --out-dir /wheels . \
+ && test -f "$(ls /wheels/*.whl)"
+
+# ---- studio: the dependency venv (one large, stable layer), then only the project wheel on top.
+FROM runtime AS studio
+COPY --from=deps /opt/venv /opt/venv
+ARG SOURCE=""
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="jiuwenswarm-studio" \
+      org.opencontainers.image.description="JiuwenSwarm app (gateway, agent server, web) on port 5175" \
+      org.opencontainers.image.source="${SOURCE}" org.opencontainers.image.revision="${REVISION}" \
+      org.jiuwenswarm.factory="1"
+RUN --mount=type=bind,from=wheel,source=/wheels,target=/wheels \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --python /opt/venv/bin/python --no-deps --no-cache --offline --compile-bytecode /wheels/*.whl \
+ && mkdir -p /home/studio/.jiuwenswarm/subscription/codex-home /workspace \
+ && chown -R studio:studio /home/studio/.jiuwenswarm /workspace
+COPY --chmod=0755 deploy/factory/studio-entrypoint.sh /usr/local/bin/studio-entrypoint
+# 5175 is the only port published; gateway, agent server and web socket stay inside the container.
+# JIUWENSWARM_FRONTEND_PORT moves the default instance's base port (start_services writes it into config/.env,
+# which the web server reads); FRONTEND_PORT covers a direct jiuwenswarm-web run.
+ENV FRONTEND_HOST=0.0.0.0 FRONTEND_PORT=5175 JIUWENSWARM_FRONTEND_PORT=5175 HOME=/home/studio
+USER studio
+WORKDIR /home/studio
+VOLUME ["/home/studio/.jiuwenswarm"]
+EXPOSE 5175
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/studio-entrypoint"]
+CMD ["jiuwenswarm-start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python", "-c", "import urllib.request as u;u.urlopen('http://127.0.0.1:5175/',timeout=4)"]

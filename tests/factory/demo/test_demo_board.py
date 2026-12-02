@@ -9,6 +9,7 @@ import pytest
 
 from jiuwenswarm.factory.demo import demo_board as board
 from jiuwenswarm.factory.node_finalize import diff, digest
+from test_node_kit_fixtures import contract_capsules
 
 T0 = 1_800_000_000.0
 TASK = 'synthetic-board'
@@ -306,6 +307,7 @@ def test_operator_argv_is_narrow(tmp_path):
         board.operator_argv(tmp_path, TASK, dict(action='release', node='a; rm -rf /'))
 
 
+@pytest.mark.usefixtures('contract_capsules')
 def test_board_reads_cli_pause_revise_and_step_resume(store, tmp_path, monkeypatch):
     from jiuwenswarm.factory import cli, taskgraph
     from jiuwenswarm.factory.controller import Controller

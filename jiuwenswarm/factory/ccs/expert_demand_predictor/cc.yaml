@@ -1,7 +1,9 @@
 cc: '2'
 id: routing.build_expert_demand_predictor
-version: 1.2.2
+version: 1.2.5
 materials:
+  checker:
+    path: CHECKER.md
   spark_profile:
     path: SPARK-PROFILE.md
   guide:
@@ -56,7 +58,7 @@ bindings:
 capabilities:
   verify:
     does: Check a candidate patch or uncommitted worktree changes for scope, default-off
-      gate, activation literals and best-effort C++ syntax.
+      gate, activation literals and C++ syntax. A missing required tool blocks completion.
     takes:
       checkout: text
       diff_path:

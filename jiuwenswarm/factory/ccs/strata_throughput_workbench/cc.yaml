@@ -1,7 +1,9 @@
 cc: '2'
 id: engine.strata_throughput_workbench
-version: 1.1.2
+version: 1.2.3
 materials:
+  checker:
+    path: CHECKER.md
   method:
     path: METHOD.md
   verification_units:
@@ -75,6 +77,8 @@ capabilities:
       value: json
       candidate_profile: json
     gives:
+      done: {kind: json, schema: {type: boolean}}
+      checks: json
       result: json
     needs:
     - python
@@ -270,3 +274,26 @@ capabilities:
     - python
     changes:
     - process.exec
+  verify:
+    does: Run this release's declared development pytest suites on host fixtures.
+    takes: {}
+    gives:
+      done:
+        kind: json
+        schema: {type: boolean}
+      checks:
+        kind: json
+        schema:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [name, stage, status, detail]
+            properties:
+              name: {type: string}
+              stage: {enum: [fixture]}
+              status: {enum: [pass, fail, skipped]}
+              detail: {type: string}
+              missing_tool: {type: string, minLength: 1}
+    needs: [python]
+    changes: [process.exec]

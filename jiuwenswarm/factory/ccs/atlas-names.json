@@ -729,6 +729,15 @@
       "component": "Workspace allocator",
       "target": "llama.cpp",
       "summary": "Compute-buffer budget by measure-only reservation and micro-batch admission."
+    },
+    "expert_residency_preloader": {
+      "capsule_id": "engine.build_expert_residency_preloader",
+      "title": "Expert residency preloader builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Expert residency preloader",
+      "target": "llama.cpp",
+      "summary": "Preloads top offline-ranked MoE experts from N-ranking into bounded expert-cache before generation under residency-policy with an independent default-off switch (LLAMA_EXPERT_PRELOAD) and warming slot arbitration."
     }
   }
 }

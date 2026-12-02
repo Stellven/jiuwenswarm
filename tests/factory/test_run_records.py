@@ -114,6 +114,28 @@ def test_read_briefs_reads_sections_proposals_and_closing_words(tmp_path):
     assert session['said'].startswith('Refused')
 
 
+def test_read_briefs_attributes_interleaved_turns_to_their_sessions(tmp_path):
+    def call(sid, capability):
+        return dict(event_type='chat.tool_call', session_id=sid, tool_call=dict(
+            name='cc.cc_call', tool_call_id='shared-id', arguments=dict(capability=capability)))
+
+    def result(sid, **outputs):
+        value = json.dumps(dict(state='succeeded', outputs=outputs))
+        return dict(event_type='chat.tool_result', session_id=sid, tool_call_id='shared-id',
+                    result=dict(result=dict(content=[dict(text=value)])))
+
+    lines = [dict(event='turn.start', session_id='one', node_id='a', model='model-a', attempt=1),
+             dict(event='turn.start', session_id='two', node_id='b', model='model-b', attempt=2),
+             call('one', 'brief'), call('two', 'propose'), result('one', brief=dict(schema='factory.finalize-brief/2')),
+             result('two', result=dict(admitted=True))]
+    sessions = tmp_path / 'sessions'
+    sessions.mkdir()
+    (sessions / f'{TASK}.scheduler.jsonl').write_text('\n'.join(map(json.dumps, lines)), encoding='utf-8')
+    a, b = run_records.read_briefs(tmp_path, TASK)
+    assert (a['node_id'], a['model'], a['attempt']) == ('a', 'model-a', 1) and len(a['briefs']) == 1
+    assert (b['node_id'], b['model'], b['attempt']) == ('b', 'model-b', 2) and b['proposals'][0]['admitted']
+
+
 def test_tool_text_decodes_only_tool_results():
     payload = dict(result=dict(content=[dict(text=json.dumps({'ok': 1}))]))
     assert run_records.tool_text(json.dumps(payload)) == {'ok': 1}

@@ -1,0 +1,277 @@
+Test fixture only. Apply after the Nov 23 viability diff at stock 9048bad8d.
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d40db6a53..5b9492a45 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -852,56 +852,73 @@ void llama_context::sched_reserve() {
+
+     if (gate) {
+-        if (!workspace_ledger) {
+-            workspace_ledger.reset(new llama_workspace_ledger);
+-            workspace_ledger->requested = cparams.n_ubatch;
+-            workspace_ledger->admitted = cparams.n_ubatch;
+-        }
+-        auto & ledger = *workspace_ledger;
+-        ledger.active = false;
+-        const char * reason = nullptr;
+-        if (!enabled) {
+-            reason = "invalid gate";
+-        } else if (model.no_alloc() || !cparams.causal_attn || llama_model_has_encoder(&model) ||
+-                cparams.embeddings || cparams.training) {
+-            reason = "ineligible context";
+-        } else if (n_seqs != 1 || model.devices.size() > 1) {
+-            reason = "unsupported sequence or device pool";
+-        } else {
+-            auto dev = model.devices.empty() ? ggml_backend_get_device(backend_ptrs.back()) : model.devices.front().dev;
+-            size_t free_bytes = 0, total_bytes = 0;
+-            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+-            ledger.budget = llama_workspace_ledger::capacity(free_bytes);
+-            if (!ledger.budget) {
+-                reason = "no capacity";
++        const auto stock_outputs = this->n_outputs;
++        try {
++            if (!workspace_ledger) {
++                workspace_ledger.reset(new llama_workspace_ledger);
++                workspace_ledger->requested = cparams.n_ubatch;
++                workspace_ledger->admitted = cparams.n_ubatch;
++            }
++            auto & ledger = *workspace_ledger;
++            cparams.n_ubatch = ledger.requested;
++            n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
++            ledger.admitted = ledger.requested;
++            ledger.active = false;
++            const char * reason = nullptr;
++            if (!enabled) {
++                reason = "invalid gate";
++            } else if (model.no_alloc() || !cparams.causal_attn || llama_model_has_encoder(&model) ||
++                    cparams.embeddings || cparams.training) {
++                reason = "ineligible context";
++            } else if (n_seqs != 1 || model.devices.size() > 1) {
++                reason = "unsupported sequence or device pool";
+             } else {
+-                // Account for buffers retained by the stock pp/tg/pp reservation sequence.
+-                std::vector<size_t> tg_sizes(backend_ptrs.size(), 0);
+-                graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), true, tg_sizes.data());
+-                const uint32_t choice = ledger.admit(cparams.n_batch, ledger.requested, [&](uint32_t u) {
+-                    std::vector<size_t> sizes(backend_ptrs.size(), 0);
+-                    const uint32_t tokens = std::min(cparams.n_ctx, u);
+-                    graph_reserve(tokens, n_seqs, std::min(tokens, cparams.n_outputs_max), mctx.get(), true, sizes.data());
+-                    size_t sum = 0;
+-                    for (size_t i = 0; i < sizes.size(); ++i) {
+-                        const size_t size = std::max(sizes[i], tg_sizes[i]);
+-                        if (size > SIZE_MAX - sum) {
+-                            return SIZE_MAX;
++                ledger.budget = llama_workspace_ledger::capacity();
++                if (!ledger.budget) {
++                    reason = "no capacity";
++                } else {
++                    // Account for buffers retained by the stock pp/tg/pp reservation sequence.
++                    std::vector<size_t> tg_sizes(backend_ptrs.size(), 0);
++                    if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), true, tg_sizes.data())) {
++                        throw std::runtime_error("graph measurement failed");
++                    }
++                    const uint32_t choice = ledger.admit(cparams.n_batch, ledger.requested, [&](uint32_t u) {
++                        std::vector<size_t> sizes(backend_ptrs.size(), 0);
++                        const uint32_t tokens = std::min(cparams.n_ctx, u);
++                        if (!graph_reserve(tokens, n_seqs, std::min(tokens, cparams.n_outputs_max), mctx.get(), true, sizes.data())) {
++                            throw std::runtime_error("graph measurement failed");
++                        }
++                        size_t sum = 0;
++                        for (size_t i = 0; i < sizes.size(); ++i) {
++                            const size_t size = std::max(sizes[i], tg_sizes[i]);
++                            if (size > SIZE_MAX - sum) {
++                                throw std::overflow_error("workspace size overflow");
++                            }
++                            sum += size;
+                         }
+-                        sum += size;
++                        return sum;
++                    });
++                    if (choice) {
++                        cparams.n_ubatch = choice;
++                        n_tokens = std::min(cparams.n_ctx, choice);
++                        ledger.admitted = choice;
++                        ledger.active = true;
++                    } else {
++                        reason = "nothing fits";
+                     }
+-                    return sum;
+-                });
+-                if (choice) {
+-                    cparams.n_ubatch = choice;
+-                    n_tokens = std::min(cparams.n_ctx, choice);
+-                    ledger.admitted = choice;
+-                    ledger.active = true;
+-                } else {
+-                    reason = "nothing fits";
+                 }
+             }
+-        }
+-        if (reason) {
+-            ledger.decision(reason);
++            if (reason) {
++                ledger.decision(reason);
++            }
++        } catch (const std::exception & error) {
++            this->n_outputs = stock_outputs;
++            if (workspace_ledger) {
++                cparams.n_ubatch = workspace_ledger->requested;
++                n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
++                workspace_ledger->admitted = cparams.n_ubatch;
++                workspace_ledger->decision(error.what());
++            } else {
++                LLAMA_LOG_INFO("workspace_allocator: inactive (%s)\n", error.what());
++            }
+         }
+     }
+@@ -914,5 +931,5 @@ void llama_context::sched_reserve() {
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+         if (!gf) {
+-            if (gate) {
++            if (workspace_ledger) {
+                 ++workspace_ledger->alloc_failures;
+             }
+@@ -926,5 +943,5 @@ void llama_context::sched_reserve() {
+                 });
+                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+-                if (gate && !gf) {
++                if (workspace_ledger && !gf) {
+                     ++workspace_ledger->alloc_failures;
+                 }
+@@ -951,5 +968,5 @@ void llama_context::sched_reserve() {
+         auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+         if (!gf) {
+-            if (gate) {
++            if (workspace_ledger) {
+                 ++workspace_ledger->alloc_failures;
+             }
+@@ -981,5 +998,5 @@ void llama_context::sched_reserve() {
+
+         if (!gf) {
+-            if (gate) {
++            if (workspace_ledger) {
+                 ++workspace_ledger->alloc_failures;
+             }
+@@ -1001,5 +1018,5 @@ void llama_context::sched_reserve() {
+     }
+
+-    if (gate && workspace_ledger->active) {
++    if (workspace_ledger) {
+         size_t total = 0;
+         for (size_t bytes : backend_buf_exp_size) {
+diff --git a/src/llama-workspace-ledger.cpp b/src/llama-workspace-ledger.cpp
+index de38c6dd7..1ad8ab988 100644
+--- a/src/llama-workspace-ledger.cpp
++++ b/src/llama-workspace-ledger.cpp
+@@ -2,4 +2,9 @@
+ #include "llama-impl.h"
+
++#include <charconv>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
+ #include <algorithm>
+ #include <cerrno>
+@@ -8,17 +13,61 @@
+ #include <vector>
+
+-size_t llama_workspace_ledger::capacity(size_t free_bytes) {
+-    // Optional explicit ledger grant, in bytes. An invalid grant admits no capacity.
+-    if (const char * grant = std::getenv("LLAMA_WORKSPACE_BUDGET_BYTES")) {
+-        char * end = nullptr;
+-        errno = 0;
+-        const auto bytes = std::strtoull(grant, &end, 10);
+-        if (*grant < '0' || *grant > '9' || *end || errno || bytes > std::numeric_limits<size_t>::max()) {
+-            return 0;
++// Test fixture: clamp an external reservation using the Linux unified pool.
++static size_t byte_count(const std::string & text) {
++    size_t value;
++    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
++    if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) {
++        throw std::runtime_error("invalid memory accounting value");
++    }
++    return value;
++}
++
++static size_t physical_remaining() {
++    std::ifstream meminfo("/proc/meminfo");
++    std::string line, amount, unit;
++    size_t available = 0;
++    while (std::getline(meminfo, line)) {
++        if (line.rfind("MemAvailable:", 0) == 0) {
++            std::istringstream fields(line.substr(13));
++            if (!(fields >> amount >> unit) || unit != "kB" || byte_count(amount) > SIZE_MAX / 1024) {
++                throw std::runtime_error("invalid MemAvailable");
++            }
++            available = byte_count(amount) * 1024;
++            break;
+         }
+-        return size_t(bytes);
+     }
+-    const size_t headroom = size_t(4) * 1024 * 1024 * 1024;
+-    return free_bytes > headroom ? free_bytes - headroom : 0;
++    if (!available) throw std::runtime_error("no available host memory");
++    std::ifstream membership("/proc/self/cgroup");
++    while (std::getline(membership, line)) {
++        if (line.rfind("0::/", 0) != 0) continue;
++        const auto relative = std::filesystem::path(line.substr(4));
++        for (const auto & part : relative) {
++            if (part == "..") throw std::runtime_error("unsupported cgroup namespace");
++        }
++        const std::filesystem::path root("/sys/fs/cgroup");
++        auto group = root / relative;
++        while (true) {
++            std::ifstream limit(group / "memory.max");
++            if (!(limit >> amount)) throw std::runtime_error("cgroup limit unavailable");
++            if (amount != "max") {
++                const size_t maximum = byte_count(amount);
++                std::ifstream usage(group / "memory.current");
++                if (!(usage >> amount)) throw std::runtime_error("cgroup usage unavailable");
++                const size_t current = byte_count(amount);
++                available = std::min(available, maximum - std::min(maximum, current));
++            }
++            if (group == root) return available;
++            group = group.parent_path();
++        }
++    }
++    throw std::runtime_error("cgroup v2 required for this capacity probe");
++}
++
++size_t llama_workspace_ledger::capacity() {
++    const char * grant = std::getenv("LLAMA_WORKSPACE_BUDGET_BYTES");
++    if (!grant) throw std::runtime_error("missing compute grant");
++    const size_t available = physical_remaining();
++    const size_t headroom = size_t(4) << 30;
++    return std::min(byte_count(grant), available - std::min(available, headroom));
+ }
+
+@@ -40,9 +89,5 @@ uint32_t llama_workspace_ledger::admit(uint32_t n_batch, uint32_t limit,
+     }
+     std::sort(candidates.rbegin(), candidates.rend());
+-    int measured = 0;
+     for (uint32_t u : candidates) {
+-        if (measured++ == 8) {
+-            break;
+-        }
+         if (measure(u) <= budget) {
+             return u;
+@@ -69,5 +114,5 @@ void llama_workspace_ledger::record(size_t bytes) {
+     peak_bytes = std::max(peak_bytes, bytes);
+     ++reserves;
+-    decision(nullptr);
++    if (active) decision(nullptr);
+ }
+
+diff --git a/src/llama-workspace-ledger.h b/src/llama-workspace-ledger.h
+index 2ef7cd786..b94277dcf 100644
+--- a/src/llama-workspace-ledger.h
++++ b/src/llama-workspace-ledger.h
+@@ -17,5 +17,5 @@ struct llama_workspace_ledger {
+
+     ~llama_workspace_ledger();
+-    static size_t capacity(size_t free_bytes);
++    static size_t capacity();
+     uint32_t admit(uint32_t n_batch, uint32_t limit, const std::function<size_t(uint32_t)> & measure) const;
+     void decision(const char * reason);

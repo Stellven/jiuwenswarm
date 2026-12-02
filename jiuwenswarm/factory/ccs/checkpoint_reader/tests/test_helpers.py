@@ -15,7 +15,7 @@ GOOD_STATS = "tensors=291 shards=2 bytes_indexed=4096 expert_tensors=3 rejected=
 
 class HelpersTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=HERE)
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name)
         self.log = self.scratch / "server.log"

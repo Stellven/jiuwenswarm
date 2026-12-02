@@ -8,15 +8,9 @@ Control code (``scheduler.finalize`` / ``node_finalize.check_final``) admits or 
 contract may be more concrete or stricter than the preliminary one, never weaker.
 
 It is a separate agent from the one that works the node: its own JiuwenSwarm profile, its own
-session and its own capsule root (``scheduler_ccs``), with only the scheduler capsule. The model is
-Codex through the JiuwenSwarm ``codex_subscription`` transport.
-
-Model: the scheduler decides what every node runs under, so it gets the STRONGEST model available.
-``FACTORY_SCHEDULER_MODEL`` (or ``--model``) picks it; the default ``DEFAULT_MODEL`` is the strongest
-model this setup is known to have (Codex 0.171 on the Spark lists it; pick a newer binary with
-``FACTORY_SCHEDULER_CODEX_BIN``). To choose: list the models the configured Codex binary offers
-(``codex models``) and set the most capable one. The worker and the reviewer keep their own models
-(``FACTORY_REVIEW_*`` and the controller's agent settings); this setting never changes them.
+session and its own capsule root (``scheduler_ccs``), with only the scheduler capsule. JiuwenSwarm
+owns the turn and tool calls, using the model configured by ``FACTORY_SCHEDULER_MODEL`` (or
+``--model``) at ``FACTORY_AGENT_OPENAI_BASE_URL``.
 
 Two turn modes: ``finalize`` (the first final of a preliminary node contract) and ``revise`` (after a
 failed check of the node: revise the final for the next attempt with a brief for the worker, request
@@ -27,7 +21,7 @@ transport or MCP configuration)::
 
     python -m jiuwenswarm.factory.scheduler_agent --home <factory home> --task <task> --node <node>
 
-Each task has its own profile (``<home>/scheduler-agent/<task>``: workspace, data, capsule store and
+Each task has its own profile (``<home>/scheduler-agent/<task>``: workspace, capsule store and
 ``mcp.toml``), so two runs in one factory home never share a task-specific configuration. The
 controller issues one turn token per turn (``scheduler.issue_turn``) and passes it as
 ``FACTORY_SCHEDULER_TURN``; admission rechecks it. The subprocess deadline is capped by the run's
@@ -38,20 +32,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL = 'gpt-6.2-astra'  # the strongest model this setup has (Codex 0.171 on the Spark); override with
-# FACTORY_SCHEDULER_MODEL when a stronger one is available.
 TURN_TIMEOUT_S = 900
+UNAVAILABLE = 69  # EX_UNAVAILABLE: the model API is not configured, so the turn never started
 CAPSULES = Path(__file__).with_name('scheduler_ccs')
 
 
@@ -62,49 +55,46 @@ def profile(home, task_id):
     return Path(home).resolve() / 'scheduler-agent' / task_id
 
 
-def configure(home, task_id):
+def unavailable(home, task_id=None):
+    """Report missing scheduler model API configuration before a turn starts."""
+    from .agent_runtime import runtime_problems
+
+    return runtime_problems('scheduler')
+
+
+def configure(home, task_id, node_id=None):
     """This agent's own JiuwenSwarm profile and MCP configuration for one task; returns the MCP file."""
     home = Path(home).resolve()
     base = profile(home, task_id)
-    workspace, data = base / 'workspace', base / 'data'
-    for directory in (base, workspace, data, base / 'ccstore'):
+    node_id = node_id or os.environ.get('FACTORY_SCHEDULER_NODE_ID')
+    if node_id:
+        base = base / 'nodes' / hashlib.sha256(node_id.encode()).hexdigest()[:24]
+    workspace = base / 'workspace'
+    for directory in (workspace, base / 'ccstore'):
         directory.mkdir(parents=True, exist_ok=True)
-    auth = data / 'subscription' / 'codex-home' / 'auth.json'
-    if not auth.is_file():  # the operator's Codex login, shared read-only by copy
-        for source in (home / 'agent-data/subscription/codex-home/auth.json', Path.home() / '.codex/auth.json'):
-            if source.is_file():
-                auth.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                # Created private (0600) before any credential byte is written.
-                fd = os.open(auth, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, 'wb') as out, open(source, 'rb') as src:
-                    shutil.copyfileobj(src, out)
-                os.chmod(auth, 0o600)
-                break
-    args = ['-m', 'jiuwenswarm.ccv2.agent_mcp', '--ccs', str(CAPSULES), '--store', str(base / 'ccstore'),
+    args = ['-m', 'jiuwenswarm.factory.node_worker', 'mcp', '--ccs', str(CAPSULES), '--store', str(base / 'ccstore'),
             '--workspace', str(workspace), '--grant', 'process.exec']
     env = {'FACTORY_HOME': str(home), 'FACTORY_TASK_ID': task_id, 'FACTORY_WORKSPACE': str(workspace),
            'FACTORY_AGENT_ROLE': 'scheduler',
            'PYTHONPATH': os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))])),
            'CCV2_PYTHON': sys.executable, 'FACTORY_PYTHON': sys.executable, 'PATH': os.environ.get('PATH', '')}
-    for key in ('FACTORY_MACHINE_STATE', 'FACTORY_READ_TASKS', 'JOBQ_DIR', 'FACTORY_SCHEDULER_PREVIEW',
-                'FACTORY_SCHEDULER_TURN'):  # the turn token binds this turn's proposals (scheduler.issue_turn)  # JOBQ_DIR: the brief lists the queue
+    if node_id:
+        env['FACTORY_SCHEDULER_NODE_ID'] = node_id
+    for key in ('FACTORY_MACHINE_STATE', 'FACTORY_READ_TASKS', 'JOBQ_DIR', 'FACTORY_SCHEDULER_PREVIEW'):
         if key in os.environ:
             env[key] = os.environ[key]
     quote = json.dumps
-    mcp = base / 'mcp.toml'
-    mcp.write_text('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
+    token = os.environ.get('FACTORY_SCHEDULER_TURN')
+    suffix = '-' + hashlib.sha256(token.encode()).hexdigest()[:24] if token else ''
+    mcp = base / f'mcp{suffix}.toml'
+    fd = os.open(mcp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as config:
+        config.write('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
                    + 'args = ' + json.dumps(args) + '\n'
-                   + 'env_vars = ["FACTORY_TURN", "HOME", "TMP", "TEMP"]\n'
+                   + 'env_vars = ["FACTORY_SCHEDULER_TURN", "HOME", "TMP", "TEMP"]\n'
                    + 'startup_timeout_sec = 60\ntool_timeout_sec = 120\n'
                    + 'default_tools_approval_mode = "approve"\n[mcp_servers.cc.env]\n'
-                   + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()), encoding='utf-8')
-    os.environ.update(env | {'JIUWENSWARM_DATA_DIR': str(data), 'JIUWENSWARM_AGENT_SDK': 'codex_subscription',
-                             'JIUWENSWARM_CODEX_AGENT': '1', 'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp),
-                             'JIUWENSWARM_CODEX_AGENT_CWD': str(workspace), 'JIUWENSWARM_SKIP_DOTENV': '1'})
-    # The bundled Codex (0.163.0) may not list the configured scheduler model; FACTORY_SCHEDULER_CODEX_BIN names a
-    # newer binary. This is the only setter of JIUWENSWARM_CODEX_BIN (codex_subscription/transport.py).
-    if os.environ.get('FACTORY_SCHEDULER_CODEX_BIN'):
-        os.environ['JIUWENSWARM_CODEX_BIN'] = os.environ['FACTORY_SCHEDULER_CODEX_BIN']
+                   + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()))
     return mcp
 
 
@@ -116,7 +106,7 @@ def query(task_id, node_id, attempt, mode='finalize', check_id=None):
         message['host_observation'] = ('A check of this node failed. Read the brief (its failure section: the failed '
                                        'checks and evidence, the diff, the verifier output, the earlier finals, '
                                        'attempts and fix notes). Then revise the final for the next attempt with a '
-                                       'brief for the worker, request a capsule, or ask for a replan, as SCHEDULER.md '
+                                       'brief for the worker, request a capsule, replan, or end the run, as SCHEDULER.md '
                                        'says. Never propose anything weaker than the preliminary contract.')
         return json.dumps(message, ensure_ascii=False)
     if os.environ.get('FACTORY_SCHEDULER_PREVIEW') == '1':
@@ -135,28 +125,31 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
     """One scheduler agent turn for one node. ``stream`` is injectable for offline tests."""
     from jiuwenswarm.common.schema.agent import AgentRequest
     from jiuwenswarm.common.schema.message import ReqMethod
+    from .redact import sanitize
     from .telemetry import emit as telemetry_emit
-    live = None
-    if stream is None:
-        from jiuwenswarm.server.runtime.agent_adapter.interface import JiuWenSwarm
-        live = JiuWenSwarm()
-        live._sdk_name = 'codex_subscription'
-        stream = live.process_message_stream
+    model_name = (model or os.environ.get('FACTORY_SCHEDULER_MODEL', '')).strip()
     params = {'query': query(task_id, node_id, attempt, mode, check_id), 'mode': 'agent.work.normal',
-              'codex_model': model or os.environ.get('FACTORY_SCHEDULER_MODEL', DEFAULT_MODEL)}
+              'model_name': model_name}
     request = AgentRequest(request_id=f'{task_id}-scheduler-{node_id}-{attempt}-{uuid.uuid4().hex}', channel_id='web',
                            session_id=f'{task_id}-scheduler-{node_id}-{attempt}', req_method=ReqMethod.CHAT_SEND,
-                           params=params)
+                           params=params, is_stream=True)
     log = Path(home).resolve() / 'sessions' / f'{task_id}.scheduler.jsonl'
     log.parent.mkdir(parents=True, exist_ok=True)
     started, outcome, calls = clock(), 'error', {}
     try:
         with log.open('a', encoding='utf-8') as out:
             def emit(payload):
-                out.write(json.dumps({'t': clock(), **payload}, ensure_ascii=False, default=str) + '\n')
+                out.write(json.dumps(sanitize({'t': clock(), **payload}), ensure_ascii=False, default=str) + '\n')
                 out.flush()
-            emit({'event': 'turn.start', 'node_id': node_id, 'attempt': attempt, 'model': params['codex_model']})
-            async for chunk in stream(request):
+            emit({'event': 'turn.start', 'session_id': request.session_id, 'node_id': node_id,
+                  'attempt': attempt, 'model': model_name})
+            if stream is None:
+                from .agent_runtime import runtime_stream
+
+                chunks = runtime_stream(request, configure(home, task_id, node_id), role='scheduler')
+            else:
+                chunks = stream(request)
+            async for chunk in chunks:
                 payload = getattr(chunk, 'payload', chunk)
                 payload = payload if isinstance(payload, dict) else {'raw': str(payload)}
                 emit(payload)
@@ -171,10 +164,7 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
     finally:
         telemetry_emit(Path(home).resolve(), 'scheduler.turn', task_id, node_id=node_id, attempt=attempt,
                        duration_ms=(clock() - started) * 1000, tool_calls=calls, outcome=outcome,
-                       model=params['codex_model'])
-        if live is not None:
-            from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-            await get_service().transport.close()
+                       model=model_name)
     return outcome
 
 
@@ -187,14 +177,15 @@ def turn_seconds(budget_s=None):
         return TURN_TIMEOUT_S, TURN_TIMEOUT_S + GRACE_S
     budget_s = max(1.0, float(budget_s))
     grace = min(GRACE_S, budget_s / 4)
-    return max(1.0, min(TURN_TIMEOUT_S, budget_s - grace)), budget_s
+    turn_s = max(1.0, min(TURN_TIMEOUT_S, budget_s - grace))
+    return turn_s, min(budget_s, turn_s + grace)
 
 
-def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None, mode='finalize', check_id=None):
-    """Run one scheduler turn in its own process (own profile, transport and MCP server).
-
-    ``turn``: the host-issued turn token; ``timeout``: the run's remaining budget, which caps the deadline.
-    Returns the process return code (124 on timeout)."""
+def _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id):
+    missing = unavailable(home, task_id)
+    if missing:
+        print('scheduler agent not available: ' + '; '.join(missing), file=sys.stderr)
+        return None
     turn_s, process_s = turn_seconds(timeout)
     argv = [sys.executable, '-m', 'jiuwenswarm.factory.scheduler_agent', '--home', str(home), '--task', task_id,
             '--node', node_id, '--attempt', str(attempt), '--timeout', str(turn_s), '--mode', mode]
@@ -204,9 +195,36 @@ def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None
     if turn:
         env['FACTORY_SCHEDULER_TURN'] = turn
     env['PYTHONPATH'] = os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))]))
+    return argv, env, process_s
+
+
+def run_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None, mode='finalize', check_id=None):
+    """Run one scheduler turn in its own process using the host-issued token and deadline."""
+    command = _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id)
+    if command is None:
+        return UNAVAILABLE
+    argv, env, process_s = command
     try:
         return subprocess.run(argv, env=env, timeout=process_s).returncode
     except subprocess.TimeoutExpired:
+        return 124
+
+
+async def async_subprocess(home, task_id, node_id, attempt=1, *, turn=None, timeout=None, mode='finalize', check_id=None):
+    """Schedule one subprocess and reap it when the parallel run ends."""
+    command = _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id)
+    if command is None:
+        return UNAVAILABLE
+    argv, env, process_s = command
+    process = await asyncio.create_subprocess_exec(*argv, env=env)
+    try:
+        return await asyncio.wait_for(process.wait(), timeout=process_s)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return 124
 
 
@@ -218,10 +236,15 @@ def main(argv=None):
     parser.add_argument('--attempt', type=int, default=1)
     parser.add_argument('--mode', choices=('finalize', 'revise'), default='finalize')
     parser.add_argument('--check', help='the failed node check of a revise turn')
-    parser.add_argument('--model', help=f'Codex model (default FACTORY_SCHEDULER_MODEL or {DEFAULT_MODEL})')
+    parser.add_argument('--model', help='scheduler model API identifier (default FACTORY_SCHEDULER_MODEL)')
     parser.add_argument('--timeout', type=float, default=TURN_TIMEOUT_S, help='turn deadline in seconds')
     args = parser.parse_args(argv)
-    configure(args.home, args.task)
+    if args.model:
+        os.environ['FACTORY_SCHEDULER_MODEL'] = args.model
+    missing = unavailable(args.home, args.task)
+    if missing:
+        print('scheduler agent not available: ' + '; '.join(missing), file=sys.stderr)
+        return UNAVAILABLE
 
     async def bounded():
         return await asyncio.wait_for(turn(args.home, args.task, args.node, args.attempt, model=args.model,

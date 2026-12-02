@@ -1,7 +1,9 @@
 cc: '2'
 id: factory.capped_runner
-version: 1.5.0
+version: 1.7.1
 materials:
+  checker:
+    path: CHECKER.md
   methodology:
     path: METHOD.md
   verification:
@@ -10,10 +12,45 @@ materials:
     path: roles.json
     media_type: application/json
 bindings:
+  verifier:
+    kind: native
+    command: ['{python}', '{bundle}/verify.py']
   default:
     kind: native
     command: ['{python}', '{bundle}/run.py']
 capabilities:
+  verify_run:
+    using: verifier
+    does: Read a host capped_run observation for this node. Verify the recipe, cap, measured memory and retained request rows for a smoke or the pinned production receipt and manifest for a replay.
+    takes:
+      evidence_ids: {kind: json, description: One host observation ID or an ordered list of IDs.}
+      node_id: text
+      runs: {kind: json, description: Ordered contract policies for serve with memory_cap or convert/quantize with replay_job and producer.}
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read]
+  verify_build:
+    using: verifier
+    does: Check the cited binary against the node's successful capped build receipt, requested source revision, target and CUDA architecture.
+    takes:
+      binary: text
+      evidence_ids: json
+      node_id: text
+      runs: json
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read]
+  verify_fixture:
+    using: verifier
+    does: Bind the capped fixture receipt to the exact host-supplied candidate patch and sealed verifier release.
+    takes:
+      checkout: text
+      diff_path: {kind: text, optional: true}
+      node_id: text
+      runs: json
+    gives: {done: json, checks: json}
+    needs: [python]
+    changes: [workspace.read, process.exec]
   start:
     does: Start one capped run as a durable job of the task - recipe build (the owned checkout at a commit, CUDA
       sm_121), convert (the agent's converter on the task's checkpoint), quantize (a weight pack compiler recipe),

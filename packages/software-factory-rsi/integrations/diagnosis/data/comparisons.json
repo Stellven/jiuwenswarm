@@ -1,0 +1,229 @@
+{
+  "sources": [
+    {
+      "id": "comp-strata-spark",
+      "evidence_form": "reported_benchmark",
+      "title": "STRATA DGX Spark Linux guide and measured defaults",
+      "url": "https://github.com/Niko1221/Strata/blob/40fa01b31ec0768e7ab230ac65527c6d28617515/docs/DGX_SPARK_LINUX.md",
+      "path": "sources/comparisons/strata-spark.md",
+      "revision": "40fa01b31ec0768e7ab230ac65527c6d28617515",
+      "capture": "full",
+      "sha256": "7d15d24b0c8e1dcaee176098a291d64091069823988404188b7313a150224813"
+    },
+    {
+      "id": "comp-flashinfer-3152",
+      "evidence_form": "reported_benchmark",
+      "title": "FlashInfer PR 3152 author benchmark and commands",
+      "url": "https://github.com/flashinfer-ai/flashinfer/pull/3152",
+      "path": "sources/comparisons/flashinfer-3152-body.md",
+      "revision": "PR body updated 2026-05-05T17:19:10Z; PR head 010a611e1d2b7799f0e1507bd7c768c3ce8369d3",
+      "capture": "excerpt",
+      "sha256": "f5a39f2867b8ffbe3df19e37266f77fe2c3b2e1f11dda9cc1bcd55b54555a477"
+    }
+  ],
+  "records": [
+    {
+      "id": "comp-strata-qwen-4k-on",
+      "source_id": "comp-strata-spark",
+      "kind": "run",
+      "title": "STRATA Qwen IQ3_S 4K prompt, GB10 defaults on",
+      "finding": "The release-candidate benchmark reports median prompt throughput of 1296 tokens/s and decode throughput of 45.5 tokens/s with the defaults table on.",
+      "locator": "Speeds, row Qwen3.8-Flash-Next IQ3_S / on, 4K prompt column",
+      "limitations": "Aggregate of four samples per cell. All experts fit in cache in this Qwen setup. The table toggles multiple settings; individual kernel effects are unresolved.",
+      "model": "Qwen3.8-Flash-Next",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ3_S",
+      "workload": "4K fresh prompt, 256-token response, 64K context, temperature 0, on/off/off/on blocks",
+      "symptom": "Prompt throughput and decode respond differently to the same tuning change.",
+      "engine_revision": "0.2.7.1 release candidate",
+      "measurements": [
+        {
+          "metric": "prefill_throughput",
+          "value": 1296,
+          "unit": "tokens/s"
+        },
+        {
+          "metric": "decode_throughput",
+          "value": 45.5,
+          "unit": "tokens/s"
+        }
+      ]
+    },
+    {
+      "id": "comp-strata-qwen-4k-off",
+      "source_id": "comp-strata-spark",
+      "kind": "run",
+      "title": "STRATA Qwen IQ3_S 4K prompt, GB10 defaults off",
+      "finding": "The release-candidate benchmark reports median prompt throughput of 1203 tokens/s and decode throughput of 48.5 tokens/s with the defaults table off.",
+      "locator": "Speeds, row Qwen3.8-Flash-Next IQ3_S / off, 4K prompt column",
+      "limitations": "Aggregate of four samples per cell. All experts fit in cache in this Qwen setup. The table toggles multiple settings; individual kernel effects are unresolved.",
+      "model": "Qwen3.8-Flash-Next",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ3_S",
+      "workload": "4K fresh prompt, 256-token response, 64K context, temperature 0, on/off/off/on blocks",
+      "symptom": "Prompt throughput and decode respond differently to the same tuning change.",
+      "engine_revision": "0.2.7.1 release candidate",
+      "measurements": [
+        {
+          "metric": "prefill_throughput",
+          "value": 1203,
+          "unit": "tokens/s"
+        },
+        {
+          "metric": "decode_throughput",
+          "value": 48.5,
+          "unit": "tokens/s"
+        }
+      ]
+    },
+    {
+      "id": "comp-strata-qwen-32k-on",
+      "source_id": "comp-strata-spark",
+      "kind": "run",
+      "title": "STRATA Qwen IQ3_S 32K prompt, GB10 defaults on",
+      "finding": "The release-candidate benchmark reports median prompt throughput of 1735 tokens/s and decode throughput of 46.5 tokens/s with the defaults table on.",
+      "locator": "Speeds, row Qwen3.8-Flash-Next IQ3_S / on, 32K prompt column",
+      "limitations": "Aggregate of four samples per cell. All experts fit in cache in this Qwen setup. The table toggles multiple settings; individual kernel effects are unresolved.",
+      "model": "Qwen3.8-Flash-Next",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ3_S",
+      "workload": "32K fresh prompt, 256-token response, 64K context, temperature 0, on/off/off/on blocks",
+      "symptom": "Prompt throughput and decode respond differently to the same tuning change.",
+      "engine_revision": "0.2.7.1 release candidate",
+      "measurements": [
+        {
+          "metric": "prefill_throughput",
+          "value": 1735,
+          "unit": "tokens/s"
+        },
+        {
+          "metric": "decode_throughput",
+          "value": 46.5,
+          "unit": "tokens/s"
+        }
+      ]
+    },
+    {
+      "id": "comp-strata-qwen-32k-off",
+      "source_id": "comp-strata-spark",
+      "kind": "run",
+      "title": "STRATA Qwen IQ3_S 32K prompt, GB10 defaults off",
+      "finding": "The release-candidate benchmark reports median prompt throughput of 1276 tokens/s and decode throughput of 45.2 tokens/s with the defaults table off.",
+      "locator": "Speeds, row Qwen3.8-Flash-Next IQ3_S / off, 32K prompt column",
+      "limitations": "Aggregate of four samples per cell. All experts fit in cache in this Qwen setup. The table toggles multiple settings; individual kernel effects are unresolved.",
+      "model": "Qwen3.8-Flash-Next",
+      "engine": "STRATA",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "IQ3_S",
+      "workload": "32K fresh prompt, 256-token response, 64K context, temperature 0, on/off/off/on blocks",
+      "symptom": "Prompt throughput and decode respond differently to the same tuning change.",
+      "engine_revision": "0.2.7.1 release candidate",
+      "measurements": [
+        {
+          "metric": "prefill_throughput",
+          "value": 1276,
+          "unit": "tokens/s"
+        },
+        {
+          "metric": "decode_throughput",
+          "value": 45.2,
+          "unit": "tokens/s"
+        }
+      ]
+    },
+    {
+      "id": "comp-flashinfer-qwen-c1",
+      "source_id": "comp-flashinfer-3152",
+      "kind": "run",
+      "title": "Small-tile FP4 GEMM on Spark, Qwen concurrency 1",
+      "finding": "Author reports 1.21x throughput and 1.21x inter-token latency speedups after adding small-N tile support.",
+      "locator": "PR body, Description, benchmark table concurrency 1 and matching vllm bench serve command",
+      "limitations": "Author-reported ratios on Qwen. No absolute latency, sustained throughput, or per-kernel attribution in the benchmark table.",
+      "model": "Qwen3-30B-A3B",
+      "engine": "vLLM",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "NVFP4",
+      "workload": "Random serving workload, 1024 input and 1024 output tokens, 10 prompts, 1 warmup, max concurrency 1",
+      "symptom": "Low-concurrency MoE throughput and inter-token latency; small matrix shapes.",
+      "engine_revision": "vLLM 2463f00; FlashInfer PR 3152 vs fb3bb44c63d594f1452eea1af18b81d7b7693d48",
+      "measurements": [
+        {
+          "metric": "throughput_speedup",
+          "value": 1.21,
+          "unit": "x"
+        },
+        {
+          "metric": "inter_token_latency_speedup",
+          "value": 1.21,
+          "unit": "x"
+        }
+      ]
+    },
+    {
+      "id": "comp-flashinfer-qwen-c2",
+      "source_id": "comp-flashinfer-3152",
+      "kind": "run",
+      "title": "Small-tile FP4 GEMM on Spark, Qwen concurrency 2",
+      "finding": "Author reports 1.13x throughput and 1.14x inter-token latency speedups after adding small-N tile support.",
+      "locator": "PR body, Description, benchmark table concurrency 2 and matching vllm bench serve command",
+      "limitations": "Author-reported ratios on Qwen. No absolute latency, sustained throughput, or per-kernel attribution in the benchmark table.",
+      "model": "Qwen3-30B-A3B",
+      "engine": "vLLM",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "NVFP4",
+      "workload": "Random serving workload, 1024 input and 1024 output tokens, 10 prompts, 1 warmup, max concurrency 2",
+      "symptom": "Low-concurrency MoE throughput and inter-token latency; small matrix shapes.",
+      "engine_revision": "vLLM 2463f00; FlashInfer PR 3152 vs fb3bb44c63d594f1452eea1af18b81d7b7693d48",
+      "measurements": [
+        {
+          "metric": "throughput_speedup",
+          "value": 1.13,
+          "unit": "x"
+        },
+        {
+          "metric": "inter_token_latency_speedup",
+          "value": 1.14,
+          "unit": "x"
+        }
+      ]
+    },
+    {
+      "id": "comp-flashinfer-qwen-c4",
+      "source_id": "comp-flashinfer-3152",
+      "kind": "run",
+      "title": "Small-tile FP4 GEMM on Spark, Qwen concurrency 4",
+      "finding": "Author reports 1.27x throughput and 1.26x inter-token latency speedups after adding small-N tile support.",
+      "locator": "PR body, Description, benchmark table concurrency 4 and matching vllm bench serve command",
+      "limitations": "Author-reported ratios on Qwen. No absolute latency, sustained throughput, or per-kernel attribution in the benchmark table.",
+      "model": "Qwen3-30B-A3B",
+      "engine": "vLLM",
+      "hardware": "DGX Spark GB10",
+      "nodes": 1,
+      "quantization": "NVFP4",
+      "workload": "Random serving workload, 1024 input and 1024 output tokens, 10 prompts, 1 warmup, max concurrency 4",
+      "symptom": "Low-concurrency MoE throughput and inter-token latency; small matrix shapes.",
+      "engine_revision": "vLLM 2463f00; FlashInfer PR 3152 vs fb3bb44c63d594f1452eea1af18b81d7b7693d48",
+      "measurements": [
+        {
+          "metric": "throughput_speedup",
+          "value": 1.27,
+          "unit": "x"
+        },
+        {
+          "metric": "inter_token_latency_speedup",
+          "value": 1.26,
+          "unit": "x"
+        }
+      ]
+    }
+  ]
+}

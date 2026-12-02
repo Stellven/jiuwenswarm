@@ -1,0 +1,186 @@
+Test fixture only. Apply on top of the November 23 viability patch, never to a product build.
+The positive control injects a host-owned admission interface; the stock pin supplies no shared ledger.
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 2ff68dedb..5462f8377 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -635,9 +635,6 @@ llama_context::~llama_context() {
+     synchronize();
+
+     if (llama_host_expert_store_requested()) {
+-        if (!host_expert_store) {
+-            host_expert_store = std::make_unique<llama_host_expert_store>(cparams.moe_cache_size > 0);
+-        }
+         host_expert_store.reset();
+     }
+
+@@ -3166,9 +3163,14 @@ ggml_status llama_context::graph_compute(
+ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+     auto * lctx = static_cast<llama_context *>(user_data);
+
+-    const bool host_store_requested = llama_host_expert_store_requested();
++    const bool host_store_requested = llama_host_expert_store_requested() && !lctx->host_store_failed;
+     if (host_store_requested && !lctx->host_expert_store) {
+-        lctx->host_expert_store = std::make_unique<llama_host_expert_store>(lctx->cparams.moe_cache_size > 0);
++        try {
++            lctx->host_expert_store = std::make_unique<llama_host_expert_store>(lctx->cparams.moe_cache_size > 0);
++        } catch (const std::exception & e) {
++            LLAMA_LOG_INFO("host_expert_store: inactive (%s)\n", e.what());
++            lctx->host_store_failed = true;
++        }
+     }
+
+     // the slot maps of the MoE cache
+@@ -3213,8 +3215,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         st.ids = ids;
+     }
+
+-    if (host_store_requested && selection_changed) {
+-        lctx->host_expert_store->record(lctx->model, src, st.used);
++    if (host_store_requested && lctx->host_expert_store && selection_changed) {
++        try {
++            lctx->host_expert_store->record(lctx->model, src, st.used);
++        } catch (const std::exception & e) {
++            lctx->host_expert_store->inactive(e.what());
++        }
+     }
+
+     // group consecutive experts and copy them together
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 5a1d146bc..3bb9a782f 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -426,6 +426,7 @@ private:
+     };
+
+     copy_experts_info copy_experts;
++    bool host_store_failed = false;
+     std::unique_ptr<llama_host_expert_store> host_expert_store;
+
+     // graph reallocations during inference where the backend assignments did not change, split by whether the
+diff --git a/src/llama-host-expert-store.cpp b/src/llama-host-expert-store.cpp
+index 03a3f5dac..8cf9eab70 100644
+--- a/src/llama-host-expert-store.cpp
++++ b/src/llama-host-expert-store.cpp
+@@ -15,32 +15,7 @@ bool llama_host_expert_store_requested() {
+ }
+
+ static size_t host_capacity() {
+-    size_t free = 0, total = 0;
+-    auto dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+-    if (!dev) {
+-        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+-    }
+-    if (dev) {
+-        ggml_backend_dev_memory(dev, &free, &total);
+-    }
+-#if defined(__linux__)
+-    // The stock CPU backend reports total RAM as free. Clamp to actual availability.
+-    FILE * info = std::fopen("/proc/meminfo", "r");
+-    if (!info) {
+-        return 0;
+-    }
+-    char line[256];
+-    size_t available = 0;
+-    while (std::fgets(line, sizeof(line), info)) {
+-        if (std::sscanf(line, "MemAvailable: %zu kB", &available) == 1) {
+-            break;
+-        }
+-    }
+-    std::fclose(info);
+-    free = std::min(free, available * 1024);
+-#endif
+-    const size_t headroom = size_t(4) * 1024 * 1024 * 1024;
+-    return free > headroom ? free - headroom : 0;
++    return host_grant_remaining ? host_grant_remaining() : 0;
+ }
+
+ void llama_host_expert_store::inactive(const char * reason) {
+@@ -155,6 +130,10 @@ void llama_host_expert_store::record(const llama_model & model, const ggml_tenso
+             }
+             bytes += range.size;
+         }
++        if (bytes > resident.budget) {
++            ++resident.misses;
++            continue;
++        }
+         if (!resident.entries.count({layer, int(e)}) && host_capacity() < bytes) {
+             inactive("no capacity");
+             return;
+@@ -194,16 +173,10 @@ llama_host_expert_store::~llama_host_expert_store() {
+     if (active && !announced) {
+         inactive("no eligible expert copy");
+     }
+-    llama_memory_ranges ranges;
+     for (const auto & item : resident.entries) {
+-        ranges.insert(ranges.end(), item.second.ranges.begin(), item.second.ranges.end());
+-    }
+-    size_t pages = 0, present = 0;
+-    if (llama_resident_pages(ranges, pages, present)) {
+-        LLAMA_LOG_INFO("host expert residency: pages=%zu resident=%zu (mincore, includes shared boundary pages)\n", pages, present);
+-    }
+-    if (!llama_prefetch(ranges, false) && active) {
+-        inactive("advise failure");
++        if (!llama_prefetch(item.second.ranges, false) && active) {
++            inactive("advise failure");
++        }
+     }
+     LLAMA_LOG_INFO("host_expert_store: stats hits=%llu misses=%llu evictions=%llu advised_bytes=%zu peak_bytes=%zu\n",
+         (unsigned long long) resident.hits, (unsigned long long) resident.misses,
+diff --git a/src/llama-host-expert-store.h b/src/llama-host-expert-store.h
+index 9d1e73427..038827e06 100644
+--- a/src/llama-host-expert-store.h
++++ b/src/llama-host-expert-store.h
+@@ -74,6 +74,8 @@ struct llama_host_resident_set {
+     }
+ };
+
++// Test host supplies remaining bytes under its shared, cgroup-bounded grant.
++inline size_t (*host_grant_remaining)() noexcept = nullptr;
+ struct llama_host_expert_store {
+     llama_host_resident_set resident;
+     bool active = false, announced = false;
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 17226a28d..c256258e6 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -1206,28 +1206,3 @@ bool llama_prefetch(const llama_memory_ranges & ranges, bool willneed) {
+     return ranges.empty();
+ #endif
+ }
+-
+-bool llama_resident_pages(const llama_memory_ranges & ranges, size_t & pages, size_t & present) {
+-#if defined(__linux__)
+-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+-    if (!page) {
+-        return false;
+-    }
+-    for (const auto & range : ranges) {
+-        std::vector<unsigned char> vec(range.size / page);
+-        if (mincore(const_cast<void *>(range.addr), range.size, vec.data())) {
+-            return false;
+-        }
+-        pages += vec.size();
+-        for (auto value : vec) {
+-            present += (value & 1) != 0;
+-        }
+-    }
+-    return true;
+-#else
+-    GGML_UNUSED(ranges);
+-    GGML_UNUSED(pages);
+-    GGML_UNUSED(present);
+-    return false;
+-#endif
+-}
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index f78dee7eb..559034e57 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -95,4 +95,4 @@ size_t llama_path_max();
+ bool llama_mapped_range(llama_memory_range input, llama_memory_range & aligned);
+ // Advice for already aligned and validated ranges; false means unsupported or failed.
+ bool llama_prefetch(const llama_memory_ranges & ranges, bool willneed);
+-bool llama_resident_pages(const llama_memory_ranges & ranges, size_t & pages, size_t & present);
++

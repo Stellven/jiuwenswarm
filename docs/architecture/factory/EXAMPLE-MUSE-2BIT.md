@@ -8,10 +8,10 @@ baseline.
 
 | File | What it is |
 |---|---|
-| `jiuwenswarm/factory/contracts/muse-2bit-demo-r8.json` | The contract (`factory.contract/2`, revision 8): arms, metrics, acceptance rules and eight preliminary node contracts |
+| `jiuwenswarm/factory/contracts/muse-2bit-demo-r8-rev9.json` | The contract (`factory.contract/2`, revision 9 of this example, pinned by filename and SHA-256): arms, metrics, acceptance rules and eight preliminary node contracts |
 | `jiuwenswarm/factory/tasks/muse-2bit-demo-r8.json` | The task: constraints, capsules, resources and operator inputs |
 | `jiuwenswarm/factory/tasks/muse-2bit-demo-r8.plan.json` | The plan (`factory.plan/1`), one entry per node contract |
-| `scripts/factory/make_muse_2bit_demo_r8.py` | Checks the contract, rewrites it in canonical form and writes the task and plan; `--check` exits 1 if any file would change |
+| `scripts/factory/make_muse_2bit_demo_r8.py` | Validates the authored contract and derives the pinned task and plan; `--check` exits 1 if any file would change |
 | `ops/spark/prompts/muse/{512,2048}.txt`, `calibration.jsonl` | Prompt inputs pinned by size and SHA-256 in the contract (`.gitattributes` keeps their bytes) |
 | `tests/factory/test_muse_2bit_example.py` | The generator reproduces the files; contract, node contracts, plan and task pass the factory validators |
 
@@ -22,18 +22,16 @@ upstream evidence, binds capsules, may only make it stricter) right before it ru
 
 | Node | Kind | Does | Verified by |
 |---|---|---|---|
-| `pin_inputs` | inspect | Pins the stock tree, checkpoint, imatrix and prompts by digest; records disk grant and memory cap | review |
-| `ingest_nvfp4` | integrate | Converter for the stacked NVFP4 experts and their scale planes, tested on a tiny checkpoint; the full conversion is replayed from its production receipt | `weights.build_muse_nvfp4_reader.verify` (runtime acceptance), `.verify_pack` |
-| `wire_expert_scales` | integrate | Applies the per-expert NVFP4 global scales in the Muse graph | `weights.build_expert_scale_wiring.verify` (runtime acceptance) |
-| `build_base_engine` | build | Builds E0 (stock plus scale wiring), one capped NVFP4 smoke | review |
-| `requant_2bit` | build | Plans and verifies the mixed-precision recipe; the quantization is replayed from its production receipt; E0 smoke on the 2-bit pack | `weights.build_weight_pack_compiler.verify_recipe`, `.verify_pack` |
-| `size_prefill_batch` | tune | Plans `-b`/`-ub` and the MoE cache size from a default-batch load log, confirms on one capped load | `engine.size_prefill_batch.verify` (runtime acceptance) |
-| `build_image` | build | `factory.builder` image of the owned checkout, start check without a model, run configuration for the lab | host image check |
-| `deliver_to_lab` | deliver | The gate: ships image, run configuration and both pack manifests to the lab manager, only if every upstream check passed and the digests match | lab manager |
+| `pin_inputs` | inspect | Pins the stock tree, checkpoint, imatrix and prompts by digest; records disk grant and memory cap | Reader and engine inspector sign-offs |
+| `ingest_nvfp4` | integrate | Checks the converter on a tiny checkpoint and replays the full conversion from its production receipt | Reader, source workbench and capped runner sign-offs |
+| `wire_expert_scales` | integrate | Applies the per-expert NVFP4 global scales in the Muse graph | Scale wiring, source workbench and capped runner sign-offs |
+| `build_base_engine` | build | Builds E0 and checks its capped NVFP4 smoke run | Capped runner build and smoke checks plus host source bundle validation |
+| `requant_2bit` | build | Plans the mixed-precision recipe and checks the production replay and eight-request smoke | Weight pack compiler and capped runner sign-offs |
+| `size_prefill_batch` | tune | Sizes the batch and MoE cache from a default-batch load log and one capped load | Prefill sizer and capped runner sign-offs |
+| `build_image` | build | Checks startup without a model and prepares run configuration for the lab | Builder sign-off and host image check |
+| `deliver_to_lab` | deliver | Ships the accepted image, run configuration and pack manifests to the lab manager | Lab manager sign-off and host delivery check |
 
-Arms: **A** is E0 on the NVFP4 pack, measured on Nov 25 and cited, not rerun. **B** is the image on the 2-bit pack
-at the default batch. **P** is B with the planned prefill batch. Capsule reviews are advisory. The capsule
-verifiers and host checks decide.
+Arms: **A** is the November 25 E0 measurement on NVFP4. **B** uses the image and 2-bit pack at the default batch. **P** uses the planned batch. Submit each bound CC with `factory.node_check.start` using `cc:<id>` and its candidate outputs. Submit `node` with the complete candidate after every sign-off passes. The tool policies and operator limits are recorded in the [Muse capsule audit](MUSE-CC-AUDIT.md).
 
 ## Inputs
 
@@ -51,7 +49,7 @@ environment first, then `SOURCE_DEFAULTS`). Set these variables for your host.
 
 The two full weight production steps (conversion and quantization) are not rerun. Their original capped runner
 attempts (`1a040f71...` and `b117d0f1...`, named in the contract) are replayed. The replay checks the recorded
-manifest, shard sizes and header census without rehashing the packs. Regenerating or inspecting the example
+manifest, shard sizes and header census. The recipe checker streams its source members to verify their pinned SHA-256 values. Regenerating or inspecting the example
 needs none of these inputs. Executing it needs all of them.
 
 ## Regenerate and check

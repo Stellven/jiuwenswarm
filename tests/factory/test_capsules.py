@@ -3,14 +3,16 @@ import json
 from pathlib import Path
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+from xml.etree import ElementTree
 
 import jsonschema
 import pytest
 import yaml
 
-from jiuwenswarm.ccv2.ccv2 import Host, load
+from jiuwenswarm.ccv2.ccv2 import CCError, Host, load
 from jiuwenswarm.ccv2.agent_mcp import Catalog
 from jiuwenswarm.factory.store import Store
 
@@ -32,17 +34,49 @@ def test_declarations_and_materials(name):
 
 
 SELF_TESTED = sorted(path.name for path in CCS.iterdir()
-                     if any(path.glob('test_*.py')) or any(path.glob('tests/test_*.py')))
+                     if any(path.glob('test_*.py')) or (path / 'tests').is_dir())
+
+
+def run_capsule_suite(folder, tmp_path):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT), TMPDIR=str(tmp_path))
+    report = tmp_path / 'capsule-suite.xml'
+    command = [sys.executable, '-m', 'pytest', '-q', '-rs', '-p', 'no:cacheprovider', '-o', 'addopts=',
+               f'--junitxml={report}', '--rootdir', '.', '.']
+    process = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True, timeout=300)
+    assert process.returncode != pytest.ExitCode.NO_TESTS_COLLECTED, f'{folder.name} collected zero tests\n{process.stdout}'
+    assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-2000:]
+    assert ElementTree.parse(report).find('.//testcase') is not None, f'{folder.name} collected zero tests'
+    return '\n'.join(line for line in process.stdout.splitlines() if line.startswith('SKIPPED '))
 
 
 @pytest.mark.parametrize('name', SELF_TESTED)
-def test_capsule_self_tests_pass(name, tmp_path):
+def test_capsule_self_tests_pass(name, tmp_path, capsys):
     """Each capsule's own helper/verifier tests run from the capsule directory and pass."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT), TMPDIR=str(tmp_path))
-    process = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-o', 'addopts=',
-                              '--rootdir', '.', '.'], cwd=CCS / name, env=env, capture_output=True, text=True,
-                             timeout=300)
-    assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-2000:]
+    # Some self-tests create temporary Git fixtures beside their test files.
+    folder = tmp_path / name
+    shutil.copytree(CCS / name, folder, ignore=shutil.ignore_patterns('__pycache__', '.pytest_cache'))
+    skips = run_capsule_suite(folder, tmp_path)
+    if skips:
+        with capsys.disabled():
+            print(f'\n{name}\n{skips}', flush=True)
+
+
+def test_capsule_suite_reports_skip_reason(tmp_path):
+    suite = tmp_path / 'skipping'
+    suite.mkdir()
+    (suite / 'test_tool.py').write_text("import pytest\ndef test_tool(): pytest.skip('needs g++')\n")
+    assert 'needs g++' in run_capsule_suite(suite, tmp_path)
+
+
+@pytest.mark.parametrize('override_exit_code', [False, True])
+def test_capsule_suite_requires_collected_tests(tmp_path, override_exit_code):
+    suite = tmp_path / 'empty'
+    suite.mkdir()
+    (suite / 'test_empty.py').touch()
+    if override_exit_code:
+        (suite / 'conftest.py').write_text('def pytest_sessionfinish(session): session.exitstatus = 0\n')
+    with pytest.raises(AssertionError, match='empty collected zero tests'):
+        run_capsule_suite(suite, tmp_path)
 
 
 @pytest.fixture
@@ -186,26 +220,125 @@ def test_preflight_flags_and_id_cache(setup, tmp_path, monkeypatch):
 def test_catalog_factory_capsules(tmp_path):
     catalog = Catalog([CCS, CCS / 'expert_streaming/components'], tmp_path / 'catalog')
     rows = catalog.scan()
-    assert len(list(CCS.glob('*/cc.yaml'))) == 70
-    assert len(rows) == 78 and not catalog.errors
+    assert not catalog.errors
     by_id = {row['cc']: row for row in rows}
-    assert set(by_id) == {'observability.build_runtime_event_recorder', 'placement.build_weight_placement_planner', 'engine.build_expert_weight_cache', 'routing.build_expert_demand_predictor', 'engine.build_batch_layout_mapper', 'engine.expert_weight_residency_builder', 'engine.expert_weight_streaming_builder', 'engine.performance_baseline', 'engine.expert_streaming', 'engine.strata_verified_drafting', 'engine.strata_prefill_chunk', 'engine.strata_prefill_workbench', 'engine.strata_throughput_workbench', 'engine.expert_cache_lab', 'engine.ssd_streaming_lab', 'engine.heterogeneous_placement_lab', 'engine.precision_lab', 'engine.kv_reuse_lab', 'engine.serving_scheduler_lab', 'factory.methodology_transfer_lab', 'engine.memory_residency_lab', 'engine.gpu_kernel_lab', 'factory.branch_workbench', 'factory.cc_workflow_lab', 'factory.evidence_digest_lab', 'factory.numerical_investigation_lab', 'factory.source_workbench', 'factory.capped_runner', 'analysis.expert_routing_profile', 'factory.spark_gap_analysis', 'analysis.request_fault_io', 'analysis.quant_kernel_profile', 'analysis.cache_size_pareto', 'analysis.expert_prefetch_readiness',
+    assert len(rows) == len(by_id)
+    assert set(by_id) == {'observability.build_runtime_event_recorder', 'placement.build_weight_placement_planner', 'engine.build_expert_weight_cache', 'engine.build_expert_residency_preloader', 'routing.build_expert_demand_predictor', 'engine.build_batch_layout_mapper', 'engine.expert_weight_residency_builder', 'engine.expert_weight_streaming_builder', 'engine.performance_baseline', 'engine.expert_streaming', 'engine.strata_verified_drafting', 'engine.strata_prefill_chunk', 'engine.strata_prefill_workbench', 'engine.strata_throughput_workbench', 'engine.expert_cache_lab', 'engine.ssd_streaming_lab', 'engine.heterogeneous_placement_lab', 'engine.precision_lab', 'engine.kv_reuse_lab', 'engine.serving_scheduler_lab', 'factory.methodology_transfer_lab', 'engine.memory_residency_lab', 'engine.gpu_kernel_lab', 'factory.branch_workbench', 'factory.cc_workflow_lab', 'factory.evidence_digest_lab', 'factory.numerical_investigation_lab', 'factory.source_workbench', 'factory.capped_runner', 'analysis.expert_routing_profile', 'factory.spark_gap_analysis', 'analysis.request_fault_io', 'analysis.quant_kernel_profile', 'analysis.cache_size_pareto', 'analysis.expert_prefetch_readiness',
                           'weights.build_weight_pack_compiler', 'weights.build_muse_nvfp4_reader',
                           'weights.build_checkpoint_reader', 'backend.build_cpu_weight_repack', 'weights.build_expert_precision_bank', 'tool.expert_precision_pack', 'engine.build_host_expert_store', 'memory.build_prefix_state_cache', 'backend.build_quantized_matmul_kernel', 'memory.build_sequence_kv_cache', 'decode.build_speculative_decoder', 'memory.build_workspace_allocator',
                           'weights.build_expert_scale_wiring', 'engine.size_prefill_batch', 'engine.build_expert_fill', 'eval.paired_accuracy'} | {'factory.' + name for name in NAMES + ['methodology_ab','methodology_diagnosis','methodology_out_of_core','methodology_ablation','methodology_followup','lab_lifecycle','standard_benchmark','deep_profile','engine_factory_loop','expert_prediction','methodology_hypothesis','inference_lab','cc_qualification'] + ['components.' + n for n in ['mmap_advice', 'router_prefetch', 'expert_fill', 'expert_pregate', 'thread_names', 'expert_readiness', 'inflight_join', 'phase_stats']]}
-    assert set(by_id['factory.engine_inspector']['capabilities']) == {'inspect', 'inspect_strata', 'preflight', 'verify_effective_config'}
+    assert set(by_id['factory.engine_inspector']['capabilities']) == {
+        'inspect', 'inspect_strata', 'measure_executable', 'preflight', 'verify_effective_config',
+        'verify_executable', 'verify_source'}
     assert 'factory.source_workbench' in by_id
-    assert set(by_id['factory.source_workbench']['capabilities']) == {'inspect', 'read', 'write', 'edit', 'localcommit'}
-    assert set(by_id['factory.builder']['capabilities']) == {'submit', 'status', 'cancel', 'result'}
-    assert set(by_id['factory.lab_client']['capabilities']) == {'submit', 'status', 'cancel', 'result', 'ab_submit', 'ab_status', 'ab_result', 'intake'}
-    assert set(by_id['factory.lab_manager']['capabilities']) == {'source_bundle', 'draft_task', 'compose', 'send', 'status', 'cancel', 'ask', 'reply', 'report'}
+    assert set(by_id['factory.source_workbench']['capabilities']) == {'inspect', 'read', 'write', 'edit', 'localcommit', 'verify_change'}
+    assert set(by_id['factory.builder']['capabilities']) == {'submit', 'status', 'cancel', 'result', 'verify_build'}
+    assert set(by_id['factory.lab_client']['capabilities']) == {
+        'submit', 'status', 'cancel', 'result', 'ab_submit', 'ab_status', 'ab_result', 'intake', 'check',
+    }
+    assert set(by_id['factory.lab_manager']['capabilities']) == {
+        'source_bundle', 'release', 'draft_task', 'compose', 'send', 'status', 'cancel', 'ask', 'reply', 'report', 'check',
+    }
     assert set(by_id['factory.node_check']['capabilities']) == {'start', 'status'}
-    assert set(by_id['factory.evidence']['capabilities']) == {'query', 'read', 'publish', 'plan_get', 'plan_next', 'plan_patch'}
+    assert set(by_id['factory.evidence']['capabilities']) == {
+        'query', 'read', 'publish', 'plan_get', 'plan_next', 'plan_patch', 'check',
+    }
+    for cc in ('factory.lab_client', 'factory.lab_manager', 'factory.evidence'):
+        capabilities = by_id[cc]['capabilities']
+        assert capabilities['check']['audience'] == 'checker'
+        assert all(cap['audience'] in ('actor', 'both') for name, cap in capabilities.items() if name != 'check')
+    component = by_id['factory.components.expert_fill']
+    assert component['material_kinds']['component'] == 'component'
+    assert component['material_audiences']['component'] == 'both'
     from jiuwenswarm.factory.job_packages import ROUTES
     assert set(by_id['engine.strata_prefill_workbench']['capabilities']) == set(ROUTES['engine.strata_prefill_workbench'])
     assert set(by_id['factory.cc_qualification']['capabilities']) == {'inspect_package','verify_unit','assess_admission'}
     assert set(by_id['factory.inference_lab']['capabilities']) == set(ROUTES['factory.inference_lab'])
     assert set(by_id['factory.integration_skill']['capabilities']) == set(ROUTES['factory.integration_skill'])
+
+
+def test_actor_catalog_preserves_visible_roles_and_refuses_checker_entries(store, tmp_path):
+    from jiuwenswarm.factory.node_worker import actor_catalog
+
+    catalog = actor_catalog([CCS], store.home / 'ccstore', ['process.exec'], tmp_path, store.home, 't')
+    by_id = {row['cc']: row for row in catalog.scan()}
+    row = by_id['engine.expert_cache_lab']
+    assert row['material_kinds']['component'] == 'component'
+    assert row['material_kinds']['integration'] == 'skill'
+    assert row['material_audiences']['component'] == 'both'
+    assert row['capabilities']['replay']['audience'] == 'actor'
+    assert 'checker' not in row['materials']
+    assert 'checker' not in row['material_audiences']
+    assert 'check' not in row['capabilities']
+    with pytest.raises(CCError, match='checker'):
+        catalog.material(row['cc'], 'checker')
+    with pytest.raises(CCError, match='check'):
+        catalog.host.call(row['release'], 'check', {})
+
+
+def test_actor_capsules_admit_registered_and_tool_artifacts_without_reviewer_credentials(store, tmp_path, monkeypatch):
+    from jiuwenswarm.ccv2.ccv2 import file_sha
+    from jiuwenswarm.factory.node_worker import actor_catalog
+
+    package = tmp_path / 'ccs' / 'artifact_fixture'
+    package.mkdir(parents=True)
+    (package / 'cc.yaml').write_text(json.dumps({
+        'cc': '2', 'id': 'factory.artifact_fixture', 'version': '1.0.0',
+        'materials': {'roles': {'path': 'roles.json'}},
+        'bindings': {'default': {'kind': 'native', 'command': ['{python}', '{bundle}/run.py']}},
+        'capabilities': {
+            'create': {'does': 'Produce a fixture artifact', 'takes': {}, 'gives': {'file': 'artifact'},
+                       'needs': ['python'], 'changes': ['process.exec']},
+            'read': {'does': 'Read a fixture artifact', 'takes': {'file': 'artifact'}, 'gives': {'result': 'json'},
+                     'needs': ['python'], 'changes': ['process.exec']},
+        },
+    }), encoding='utf-8')
+    (package / 'roles.json').write_text(json.dumps(dict(
+        format='factory-roles/2', materials={},
+        capabilities={key: {'for': 'actor', 'kind': 'tool'} for key in ('create', 'read')})), encoding='utf-8')
+    (package / 'run.py').write_text('''import json
+import os
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+if request['capability'] == 'create':
+    (Path(request['output_dir']) / 'fixture.txt').write_text('tool artifact')
+    outputs = {'file': {'path': 'fixture.txt'}}
+else:
+    text = Path(request['inputs']['file']['path']).read_text()
+    review_env = [key for key in ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD',
+                                  'FACTORY_REVIEW_OPENAI_BASE_URL')
+                  if key in os.environ]
+    outputs = {'result': {'text': text, 'review_env': review_env}}
+print(json.dumps({'outcome': 'ok', 'outputs': outputs}))
+''', encoding='utf-8')
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    inside, outside = workspace / 'registered.txt', tmp_path / 'foreign.txt'
+    inside.write_text('registered artifact')
+    outside.write_text('another file')
+    for key in ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD',
+                'FACTORY_REVIEW_OPENAI_BASE_URL'):
+        monkeypatch.setenv(key, 'fixture-value')
+    catalog = actor_catalog([package.parent], store.home / 'ccstore', ['process.exec'], workspace, store.home, 't')
+    release = catalog.release_for('factory.artifact_fixture')
+
+    foreign = {'uri': outside.as_uri(), 'sha256': file_sha(outside)}
+    prior_host = Host(store.home / 'ccstore', resources=catalog.host.resources, session_grants=['process.exec'])
+    old = prior_host.call(release, 'read', {'file': foreign}, key='old-unscoped-call')
+    assert old['state'] == 'succeeded', old
+    for key in ('new-scoped-call', 'old-unscoped-call'):
+        with pytest.raises(CCError, match='Use cc_artifact') as blocked:
+            catalog.host.call(release, 'read', {'file': foreign}, key=key)
+        assert blocked.value.code == 'ARTIFACT_NOT_REGISTERED'
+    registered = catalog.host.put_artifact(catalog.workspace_file(str(inside)))
+    created = catalog.host.call(release, 'create', {})
+    assert created['state'] == 'succeeded', created
+    for ref, text in [(registered, 'registered artifact'), (created['outputs']['file'], 'tool artifact')]:
+        read = catalog.host.call(release, 'read', {'file': ref})
+        assert read['outputs']['result'] == {'text': text, 'review_env': []}
+    assert catalog.host.native_environment('factory.node_check', 'start')['FACTORY_REVIEW_API_KEY'] == 'fixture-value'
 
 
 def test_lab_unknown_attempt_is_not_found(setup, tmp_path):

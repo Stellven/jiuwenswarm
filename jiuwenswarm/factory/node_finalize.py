@@ -10,28 +10,29 @@ The rule is strict: a final contract may be more concrete or stricter than its p
 contract, never weaker.
 
 * The proposal is validated first (``shape_problems``): it is one schema-valid node contract with
-  unique output, verifier and input names and only finite numbers. A malformed proposal is refused
+  unique ports and verifier entries and only finite numbers. A malformed proposal is refused
   before anything is compared.
 * Values compare by JSON type (``same``): ``true`` is not ``1``, ``1`` is not ``1.0``, and object
   key order does not matter. Unless a rule below says otherwise a field stays exactly equal.
 * Identity stays: node_id, kind, objective, predecessors, inputs and hands_to are unchanged
   (``inputs`` and ``predecessors`` as sequences).
 * Sets: requirement ids, evidence obligations and criteria of an output only grow; the authority
-  ceiling's effects only shrink; ``work.eligible_ccs`` stays the same set. Outputs and verifiers are
-  keyed by output name. Every output, criterion (verbatim) and verifier stays.
-* A verifier keeps every field it has (capability, stage, seal), and a review is never switched off
+  ceiling's effects only shrink. Every output, criterion (verbatim) and task checker stays.
+* A verifier keeps its capability, seal and minimum declared stage, and a review is never switched off
   or made weaker (none < advisory < blocking). Each pinned verifier input stays exactly equal
   (opaque nested values and digests included), unless the preliminary contract declares a
   direction for it in ``bounds`` and the pinned value is a declared numeric quantity: a number, a
   [low, high] range, or ``{"value": <number or range>, "unit": "<unit>"}``. A bound may declare
   the unit (``{"direction": "lower", "unit": "ms"}``); the unit and the value's form never change.
   ``inside``: the range may only narrow; ``lower``: the value may only go down; ``higher``: only up.
-  Endpoints are allowed. New verifier inputs come only through a slot.
+  Endpoints are allowed. Hand-authored contracts use slots for new checker inputs. Native planner advice permits the scheduler to pin additional declared checker inputs.
 * node_limits never exceed the preliminary values; limits may be added. Workspace access only narrows.
 * Every slot is filled, within its declared range, and the final contract declares no slots. A
   criteria slot needs at least one criterion that is not already in the preliminary contract.
-* ``work.bound_ccs`` names the capsules the scheduler binds: known capsules, inside
-  ``work.eligible_ccs`` when the preliminary contract lists them.
+* ``ccs`` names the cataloged capsules the scheduler binds. Hand-authored
+  ``work.eligible_ccs`` limits those choices. The native planner's binding shortlist is advisory.
+  A revision retains prior output coverage and explicit tool floors and can replace a
+  scheduler-selected tool with another tool on that output.
 
 ``diff`` is the readable change list (path, before, after) shown in briefs and boards. ``edits``
 is the lossless record: ordered add/remove/replace operations with array positions, so
@@ -47,7 +48,10 @@ import copy
 import hashlib
 import json
 import math
-from pathlib import Path
+from functools import lru_cache
+
+from .node_contract import (SCHEMA, V1_CONVERSION_REQUIRED, cc_problems,
+                            checker_tools, retained_checks)
 
 PRELIMINARY, FINAL = 'preliminary', 'final'
 IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to')
@@ -56,8 +60,6 @@ WORKSPACE_RANK = {'none': 0, 'read': 1, 'write': 2}
 SLOT_KINDS = ('range', 'number', 'integer', 'text', 'ccs', 'criteria')
 EDITS_FORMAT = 'factory.json-edits/1'
 MAX_SHAPE_PROBLEMS = 20
-SCHEMA = Path(__file__).with_name('schemas') / 'node-contract-1.schema.json'
-_node_validator = None
 
 
 def is_preliminary(contract_node):
@@ -101,17 +103,6 @@ def _range(value):
     return isinstance(value, list) and len(value) == 2 and all(map(_number, value)) and value[0] <= value[1]
 
 
-def _review_rank(value):
-    """none (absent or false) < advisory < blocking (true); anything else ranks below none."""
-    if value is True:
-        return 2
-    if isinstance(value, str) and value == 'advisory':
-        return 1
-    if value is None or value is False:
-        return 0
-    return -1
-
-
 def _bound(spec):
     """(direction, unit or None) of a bounds entry: "lower" or {"direction": "lower", "unit": "ms"}."""
     if isinstance(spec, str):
@@ -141,15 +132,45 @@ def _by(items, key):
 
 # -- paths ---------------------------------------------------------------------------------------------------
 
-def resolve(node, path):
+def _input_verifier(node, output, key):
+    """Resolve an output-addressed input on the declaration that owns its slot or bound."""
+    capsules = [v for v in node['verifiers'] if v['output'] == output and v.get('verifier')]
+    if not capsules:
+        raise ValueError(f'no verifier for output {output} with input {key}')
+    pinned = [v for v in capsules if key in v.get('inputs', {})]
+    owners = pinned or capsules
+    if len(owners) != 1:
+        raise ValueError(f'ambiguous input {key} on output {output}: several capsule verifiers')
+    return owners[0]['verifier']
+
+
+def _checker_path(path):
+    prefix, sep, key = path.partition('.inputs.')
+    cc, tools, selector = prefix.removeprefix('ccs.').partition('.checker.tools.')
+    output, dot, capability = selector.partition('.')
+    if path.startswith('ccs.') and sep and tools and cc and dot and key and '.' not in key:
+        return output, f'{cc}.{capability}', key
+    return None
+
+
+def resolve(node, path, *, declared_in=None):
     """Value at a slot/bound path, or a KeyError. Paths:
 
-    ``verifiers.<output>.inputs.<key>``, ``outputs.<output>.criteria``, ``node_limits.<key>``,
-    ``work.bound_ccs``, ``work.capability``.
+    ``ccs.<cc>.checker.tools.<output>.<capability>.inputs.<key>``, ``outputs.<output>.criteria``, ``node_limits.<key>``,
+    ``ccs``, ``work.capability``.
     """
     parts = path.split('.')
+    if path == 'ccs':
+        return [c['cc'] for c in node['ccs']]
+    if parsed := _checker_path(path):
+        output, tool, key = parsed
+        for name, row in checker_tools(node):
+            if (name, row['tool']) == (output, tool):
+                return row.get('inputs', {})[key]
+        raise KeyError(path)
     if parts[0] == 'verifiers' and len(parts) == 4 and parts[2] == 'inputs':
-        verifier = _by(node.get('verifiers'), 'output').get(parts[1])
+        owner = _input_verifier(node if declared_in is None else declared_in, parts[1], parts[3])
+        verifier = next((v for v in node['verifiers'] if v['output'] == parts[1] and v.get('verifier') == owner), None)
         if verifier is None or parts[3] not in (verifier.get('inputs') or {}):
             raise KeyError(path)
         return verifier['inputs'][parts[3]]
@@ -169,15 +190,22 @@ def resolve(node, path):
 def path_problems(node, path):
     """Problems with a slot/bound path against a preliminary contract's structure."""
     parts = path.split('.')
-    if parts[0] == 'verifiers' and len(parts) == 4 and parts[2] == 'inputs':
-        if parts[1] not in _by(node.get('verifiers'), 'output'):
-            return [f'{path}: no verifier for output {parts[1]}']
+    if parsed := _checker_path(path):
+        output, tool, _ = parsed
+        if 'ccs' in node and any((name, row['tool']) == (output, tool) for name, row in checker_tools(node)):
+            return []
+        return [f'{path}: no checker tool {tool} for {output}']
+    if 'verifiers' in node and parts[0] == 'verifiers' and len(parts) == 4 and parts[2] == 'inputs':
+        try:
+            _input_verifier(node, parts[1], parts[3])
+        except ValueError as exc:
+            return [f'{path}: {exc}']
         return []
     if parts[0] == 'outputs' and len(parts) == 3 and parts[2] == 'criteria':
         return [] if parts[1] in _by(node.get('outputs'), 'name') else [f'{path}: no output {parts[1]}']
-    if parts[0] == 'node_limits' and len(parts) == 2 and parts[1] in ('time_s', 'turns', 'build_attempts', 'gpu_launches'):
+    if parts[0] == 'node_limits' and len(parts) == 2 and parts[1] in ('time_s', 'turns', 'build_attempts', 'gpu_launches', 'fix_turns'):
         return []
-    if path in ('work.bound_ccs', 'work.capability'):
+    if path in (('ccs' if 'ccs' in node else 'work.bound_ccs'), 'work.capability'):
         return []
     return [f'{path}: not a slot or bound path']
 
@@ -196,15 +224,16 @@ def preliminary_problems(node):
         within = slot.get('within')
         if within is not None and not _range(within):
             found.append(f'{node["node_id"]}/slots/{slot["id"]}: within must be [low, high]')
-        if slot['kind'] == 'ccs' and slot['at'] != 'work.bound_ccs':
-            found.append(f'{node["node_id"]}/slots/{slot["id"]}: a ccs slot fills work.bound_ccs')
+        cc_slot = 'ccs' if 'ccs' in node else 'work.bound_ccs'
+        if slot['kind'] == 'ccs' and slot['at'] != cc_slot:
+            found.append(f'{node["node_id"]}/slots/{slot["id"]}: a ccs slot fills {cc_slot}')
         if slot['kind'] == 'criteria' and not slot['at'].startswith('outputs.'):
             found.append(f'{node["node_id"]}/slots/{slot["id"]}: a criteria slot fills outputs.<output>.criteria')
     for path, spec in (node.get('bounds') or {}).items():
         where = f'{node["node_id"]}/bounds/{path}'
         problems = path_problems(node, path)
         found += [f'{node["node_id"]}/bounds: {p}' for p in problems]
-        if not path.startswith('verifiers.'):
+        if not (_checker_path(path) if 'ccs' in node else path.startswith('verifiers.')):
             found.append(f'{where}: bounds direct pinned verifier inputs only')
             continue
         direction, unit = _bound(spec)
@@ -237,25 +266,27 @@ def preliminary_problems(node):
 
 # -- proposal shape ------------------------------------------------------------------------------------------
 
-def _validator():
-    global _node_validator
-    if _node_validator is None:
-        import jsonschema
-        schema = json.loads(SCHEMA.read_text(encoding='utf-8'))
-        _node_validator = jsonschema.Draft202012Validator(
-            {'$schema': schema['$schema'], '$defs': schema['$defs'], '$ref': '#/$defs/node'})
-    return _node_validator
+@lru_cache(maxsize=2)
+def _validator(schema_path):
+    import jsonschema
+    schema = json.loads(schema_path.read_text(encoding='utf-8'))
+    return jsonschema.Draft202012Validator(
+        {'$schema': schema['$schema'], '$defs': schema['$defs'], '$ref': '#/$defs/node'})
 
 
 def shape_problems(final):
     """Why a proposal is not one well-formed node contract; checked before any comparison."""
     if not isinstance(final, dict):
         return ['the final contract must be an object']
-    errors = sorted(_validator().iter_errors(final), key=lambda e: [str(p) for p in e.absolute_path])
+    if 'verifiers' in final:
+        return [V1_CONVERSION_REQUIRED]
+    errors = sorted(_validator(SCHEMA).iter_errors(final), key=lambda e: [str(p) for p in e.absolute_path])
     found = [(f'final {"/".join(map(str, e.absolute_path)) or "(contract)"}: {e.message}')[:300]
              for e in errors[:MAX_SHAPE_PROBLEMS]]
     found += [f'final {p}: numbers must be finite (no NaN or infinity)' for p in non_finite(final)[:MAX_SHAPE_PROBLEMS]]
-    for field, key in (('outputs', 'name'), ('verifiers', 'output'), ('inputs', 'name')):
+    if not errors:
+        found.extend(cc_problems(final))
+    for field, key in (('outputs', 'name'), ('inputs', 'name')):
         items = final.get(field)
         if isinstance(items, list):
             names = [item.get(key) for item in items if isinstance(item, dict)]
@@ -324,24 +355,31 @@ def _direction_problems(path, spec, before, after):
     return []
 
 
-def check_final(prelim, final, *, known_ccs=None):
+def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
     """Every reason the proposed final contract may not replace the preliminary one; empty to admit."""
+    if isinstance(prelim, dict) and 'verifiers' in prelim:
+        return [V1_CONVERSION_REQUIRED]
     if not is_preliminary(prelim):
         return ['the node contract is not preliminary; it needs no finalization']
     found = shape_problems(final)
     if found:
         return found
-    try:
-        return _compare(prelim, final, known_ccs)
-    except Exception as exc:  # noqa: BLE001 - a comparison never escapes the refusal path
-        return [f'the final contract could not be compared: {type(exc).__name__}: {exc}'[:300]]
+    return _compare(prelim, final, known_ccs, planner_advice=planner_advice)
+
+
+def check_revision(prelim, previous, final, *, known_ccs, planner_advice=False):
+    """Check prior commitments after the proposed final passed preliminary admission."""
+    before = dict(previous, stage=PRELIMINARY)
+    if 'bounds' in prelim:
+        before['bounds'] = prelim['bounds']
+    return _compare(before, final, known_ccs, planner_advice=planner_advice, revising=True)
 
 
 def _texts(values):
     return {canonical(v) for v in values or []}
 
 
-def _compare(prelim, final, known_ccs):
+def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
     found = []
     if final.get('stage') != FINAL:
         found.append('the final contract must say stage: final')
@@ -355,7 +393,6 @@ def _compare(prelim, final, known_ccs):
         if missing:
             found.append(f'{label} dropped: ' + ', '.join(sorted(json.loads(m) for m in missing)))
     slots = {s['at']: s for s in prelim.get('slots', [])}
-    bounds = prelim.get('bounds') or {}
 
     before_outputs, after_outputs = _by(prelim.get('outputs'), 'name'), _by(final.get('outputs'), 'name')
     for name, output in before_outputs.items():
@@ -367,36 +404,14 @@ def _compare(prelim, final, known_ccs):
             found.append(f'output {name}: kind must stay {output.get("kind")}')
         if output.get('required', True) is not False and after.get('required', True) is False:
             found.append(f'output {name}: a required output stays required')
+        if output.get('require_report') and not after.get('require_report'):
+            found.append(f'output {name}: the passing lab report remains required')
         kept = _texts(after.get('criteria'))
         lost = [c for c in output.get('criteria', []) if canonical(c) not in kept]
         if lost:
             found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost))
 
-    before_verifiers, after_verifiers = _by(prelim.get('verifiers'), 'output'), _by(final.get('verifiers'), 'output')
-    for name, verifier in before_verifiers.items():
-        after = after_verifiers.get(name)
-        if after is None:
-            found.append(f'verifier for {name} dropped')
-            continue
-        for field in sorted(set(verifier) - {'output', 'inputs', 'review'}):  # capability, stage, seal: exact
-            if not same(after.get(field), verifier[field]):
-                found.append(f'verifier for {name}: {field} must stay {canonical(verifier[field])}')
-        if _review_rank(after.get('review')) < _review_rank(verifier.get('review')):
-            found.append(f'verifier for {name}: the review stays on' if not after.get('review') else
-                         f'verifier for {name}: the review stays blocking (true); advisory would be weaker')
-        before_inputs, after_inputs = verifier.get('inputs') or {}, after.get('inputs') or {}
-        for key, value in before_inputs.items():
-            path = f'verifiers.{name}.inputs.{key}'
-            if key not in after_inputs:
-                found.append(f'{path}: pinned input dropped')
-            elif path in bounds:
-                found += _direction_problems(path, bounds[path], value, after_inputs[key])
-            elif not same(after_inputs[key], value):
-                found.append(f'{path}: pinned input must stay {canonical(value)[:200]} (no direction declared)')
-        for key in sorted(set(after_inputs) - set(before_inputs)):
-            path = f'verifiers.{name}.inputs.{key}'
-            if path not in slots:  # an unknown parameter could loosen the verifier's own default
-                found.append(f'{path}: new verifier inputs come only through a slot')
+    found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising))
 
     before_limits, after_limits = prelim.get('node_limits') or {}, final.get('node_limits') or {}
     for key, value in before_limits.items():
@@ -419,29 +434,29 @@ def _compare(prelim, final, known_ccs):
             found.append(f'authority_ceiling.workspace: may not be wider than {before_ceiling["workspace"]}')
 
     before_work, after_work = prelim.get('work') or {}, final.get('work') or {}
-    if before_work.get('capability') and 'work.capability' not in slots \
+    if not revising and before_work.get('capability') and 'work.capability' not in slots \
             and not same(after_work.get('capability'), before_work['capability']):
         found.append(f'work.capability must stay {before_work["capability"]}')
-    bound = after_work.get('bound_ccs')
-    if not isinstance(bound, list) or not bound:
-        found.append('work.bound_ccs: the final contract binds at least one capsule')
+    bound = [entry['cc'] for entry in final['ccs']]
+    if not bound:
+        found.append('ccs: the final contract binds at least one capsule')
     else:
         eligible = before_work.get('eligible_ccs')
-        if eligible:
+        if eligible and not (planner_advice or revising):
             outside = [c for c in bound if c not in eligible]
             if outside:
-                found.append('work.bound_ccs outside work.eligible_ccs: ' + ', '.join(outside))
+                found.append('ccs outside work.eligible_ccs: ' + ', '.join(outside))
         if known_ccs is not None:
             unknown = [c for c in bound if c not in known_ccs]
             if unknown:
-                found.append('work.bound_ccs names unknown capsules: ' + ', '.join(unknown))
-    if 'eligible_ccs' in after_work and (before_work.get('eligible_ccs') is None
+                found.append('ccs names unknown capsules: ' + ', '.join(unknown))
+    if not revising and 'eligible_ccs' in after_work and (before_work.get('eligible_ccs') is None
                                          or _texts(after_work['eligible_ccs']) != _texts(before_work['eligible_ccs'])):
         found.append('work.eligible_ccs stays as the planner set it')
 
     for path, slot in slots.items():
         try:
-            value = resolve(final, path)
+            value = resolve(final, path, declared_in=prelim)
         except KeyError:
             found.append(f'slot {slot["id"]}: {path} is not filled')
             continue
@@ -467,9 +482,16 @@ def diff(before, after, path=''):
             else:
                 changes += diff(before[key], after[key], sub)
         return changes
+    if isinstance(before, list) and isinstance(after, list) and path.endswith('.checker.tools'):
+        def by_output_and_tool(rows):
+            return {f'{output}.{row["tool"].rpartition(".")[2]}':
+                    {key: value for key, value in row.items() if key != 'outputs'}
+                    for row in rows for output in row['outputs']}
+
+        return diff(by_output_and_tool(before), by_output_and_tool(after), path)
     if isinstance(before, list) and isinstance(after, list) and before and after \
             and all(isinstance(x, dict) for x in before + after):
-        key = next((k for k in ('output', 'name', 'id') if all(k in x for x in before + after)), None)
+        key = next((k for k in ('cc', 'output', 'name', 'id') if all(k in x for x in before + after)), None)
         if key:
             return diff({x[key]: x for x in before}, {x[key]: x for x in after}, path)
     return [] if same(before, after) else [dict(path=path, before=before, after=after)]
@@ -477,8 +499,16 @@ def diff(before, after, path=''):
 
 def _list_identity(before, after):
     """How list items are matched: by a unique name field shared by every object, else by typed value."""
-    for key in ('output', 'name', 'id'):
-        items = before + after
+    items = before + after
+    if items and all(isinstance(x, dict) and isinstance(x.get('tool'), str)
+                     and isinstance(x.get('outputs'), list) and all(isinstance(o, str) for o in x['outputs'])
+                     for x in items):
+        def tool_identity(row):
+            return canonical([row['tool'], sorted(row['outputs'])])
+
+        if all(len({tool_identity(row) for row in side}) == len(side) for side in (before, after)):
+            return tool_identity
+    for key in ('cc', 'output', 'name', 'id'):
         if items and all(isinstance(x, dict) and isinstance(x.get(key), str) for x in items):
             if all(len({x[key] for x in side}) == len(side) for side in (before, after)):
                 return lambda x, key=key: 'key:' + x[key]

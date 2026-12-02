@@ -6,7 +6,8 @@ import struct
 import jsonschema
 import pytest
 
-from jiuwenswarm.ccv2.ccv2 import load
+from jiuwenswarm.ccv2.ccv2 import Host, load
+from jiuwenswarm.gateway.channel_manager.web.capsule_catalog import CapsuleCatalog
 from jiuwenswarm.factory import ab, components
 from jiuwenswarm.factory.config import expand_sources
 from jiuwenswarm.factory.controller import Controller, validate_keep_evidence
@@ -17,9 +18,11 @@ CAPSULE = ROOT / 'ccs/expert_streaming'
 FIXTURE = Path(__file__).parent / 'fixtures/expert_streaming/stderr.txt'
 
 
-def test_capsule_materials_and_components():
+def test_capsule_materials_and_components(tmp_path):
     cc = load(CAPSULE / 'cc.yaml')
-    assert cc['id'] == 'engine.expert_streaming' and cc['version'] == '2.1.2'
+    assert cc['id'] == 'engine.expert_streaming'
+    pin = CapsuleCatalog().release_pins()['expert_streaming/cc.yaml']
+    assert Host(tmp_path / 'store', session_grants=[]).seal(CAPSULE) == pin['new_release']
     from jiuwenswarm.factory.job_packages import ROUTES
     assert set(cc['capabilities']) == set(ROUTES['engine.expert_streaming'])
     for material in cc['materials'].values():

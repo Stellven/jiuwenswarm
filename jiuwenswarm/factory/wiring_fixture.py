@@ -31,6 +31,23 @@ RECIPE = 'wire_fixture'
 ATTEMPT_KIND = 'wire_fixture'
 ONCE_KEY = 'wire-expert-scales-fixture-v1'
 FILES = {'tiny-bf16.gguf', 'tiny-nvfp4-f32.gguf', 'tiny-deqref-f32.gguf'}
+SOURCE_STAGES = {'fixture', 'native CC execution'}
+SOURCE_INPUTS = {'base', 'build', 'require_stage', 'require_nvfp4_guard', 'runtime_even_if_static_fails',
+                 'kld_max', 'slice_tol'}
+
+
+def is_source_only_check(request):
+    """An admitted static diff check that cannot build or open model fixtures."""
+    verifier = request.get('verifier') or {}
+    entry = request.get('entry') or {}
+    pins = entry.get('inputs') or {}
+    effective = request.get('verifier_inputs', pins)
+    return (verifier.get('cc') == CC and verifier.get('capability') == CAPABILITY
+            and request.get('kind') == 'diff' and entry.get('stage') in SOURCE_STAGES
+            and pins.get('build') is False and effective.get('build') is False
+            and effective.get('require_stage') in SOURCE_STAGES
+            and effective.get('runtime_even_if_static_fails', False) is False
+            and set(pins) <= SOURCE_INPUTS and set(effective) <= SOURCE_INPUTS)
 
 
 def is_fixture_check(request):
@@ -41,36 +58,54 @@ def is_fixture_check(request):
 
 
 def approved(home, request):
-    """True when an operator approval names this request's task and node (it is validated again on use)."""
+    """Digest of the validated approval for this request, or None when approval is absent."""
+    if not is_fixture_check(request):
+        return None
+    try:
+        policy = _policy(home)
+    except FileNotFoundError:
+        return None
+    if (policy['task_id'], policy['node_id']) == (request['task_id'], request['node_id']):
+        return _digest(policy)
+    return None
+
+
+def _digest(policy):
+    return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+
+def _policy(home):
     path = Path(home) / POLICY_FILE
-    if not is_fixture_check(request) or not path.exists():
-        return False
     try:
-        policy = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return True  # present but unreadable: _policy refuses it explicitly
-    return (not isinstance(policy, dict)
-            or (policy.get('task_id'), policy.get('node_id')) == (request.get('task_id'), request.get('node_id')))
-
-
-def _policy(home, task_id=None, node_id=None):
-    path = home / POLICY_FILE
-    try:
-        mode = path.lstat()
-        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o022:
-            raise CheckError(f'{POLICY_FILE} must be a regular file owned and writable only by the operator')
-        policy = json.loads(path.read_text(encoding='utf-8'))
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            mode = os.fstat(stream.fileno())
+            if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o022:
+                raise CheckError(f'{POLICY_FILE} must be a regular file owned and writable only by the operator')
+            policy = json.load(stream)
+    except FileNotFoundError:
+        raise
     except (OSError, ValueError) as exc:
         raise CheckError(f'Cannot read operator fixture approval {POLICY_FILE}: {exc}') from exc
     pins = policy.get('files') if isinstance(policy, dict) else None
     if (not isinstance(pins, dict) or set(pins) != FILES
             or any(not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v) for v in pins.values())
             or set(policy) != {'task_id', 'node_id', 'loads', 'files'} or policy['loads'] != LOADS
-            or not isinstance(policy['task_id'], str) or not isinstance(policy['node_id'], str)
-            or task_id is not None and (policy['task_id'], policy['node_id']) != (task_id, node_id)):
+            or not isinstance(policy['task_id'], str) or not isinstance(policy['node_id'], str)):
         raise CheckError(f'{POLICY_FILE} must authorize seven CPU fixture loads of one task node and pin all three '
                          'fixture digests')
-    return pins
+    return policy
+
+
+def _request_policy(home, request):
+    try:
+        policy = _policy(home)
+    except FileNotFoundError as exc:
+        raise CheckError(f'Cannot read operator fixture approval {POLICY_FILE}: {exc}') from exc
+    if (policy['task_id'], policy['node_id']) != (request['task_id'], request['node_id']):
+        raise CheckError(f'{POLICY_FILE} authorizes one task node and does not match this request')
+    if 'policy_sha256' in request and _digest(policy) != request['policy_sha256']:
+        raise CheckError(f'{POLICY_FILE} changed after the check was requested')
+    return policy['files']
 
 
 def _approved_request(store, request, work):
@@ -95,7 +130,7 @@ def _approved_request(store, request, work):
                 raise CheckError('A fixture resolves outside the approved directory')
     except (ScopeDenied, ValueError) as exc:
         raise CheckError(str(exc)) from exc
-    pins = _policy(store.home, task_id, node_id)
+    pins = _request_policy(store.home, request)
     options = dict(tiny_dir=str(tiny_dir), require_stage=STAGE, jobs=4)
     given = dict(request['verifier_inputs'])
     expected = options | dict(base=request['head'])
@@ -117,7 +152,7 @@ def submit(store, request, work):
     argv = [python, '-m', 'jiuwenswarm.factory.capped_run', '_exec', task_id, '{attempt_id}']
     env = {k: v for k, v in os.environ.items() if k in {
         'PATH', 'HOME', 'PYTHONPATH', 'LD_LIBRARY_PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'}}
-    env['FACTORY_HOME'] = str(store.home)
+    env.update(FACTORY_HOME=str(store.home), FACTORY_TASK_ID=request['task_id'])
     jobs = Jobs(store)
     try:
         # The GPU queue serializes this CPU scope against full loads. Its attempt kind stays outside model_run.
@@ -139,8 +174,10 @@ def submit(store, request, work):
 
 def run_job(run):
     """Run the whole sealed verifier inside the owned scope, including all seven model subprocesses."""
+    check = run.req['check']
     if (run.attempt['kind'] != ATTEMPT_KIND or run.attempt['idem_key'] != ONCE_KEY
-            or run.req['files'] != _policy(run.store.home, run.task_id, run.req['node_id'])):
+            or (check['task_id'], check['node_id']) != (run.task_id, run.req['node_id'])
+            or run.req['files'] != _request_policy(run.store.home, check)):
         raise CheckError('Scale-wiring job does not match the operator authorization')
     try:
         (run.dir / 'fixture-started').touch(exist_ok=False)
@@ -156,7 +193,7 @@ def run_job(run):
         raise capped_run.RunError('MACHINE_BUSY', 'GPU processes appeared after the scale-wiring gate passed')
     command = [sys.executable, '-m', 'jiuwenswarm.factory.wiring_fixture', run.task_id, run.attempt['attempt_id']]
     prefix = f"factory-wire-fixture-{run.attempt['attempt_id'][:8]}-"
-    env = dict(FACTORY_TASK_ID=run.task_id, FACTORY_WIRING_FIXTURE_SCOPE=prefix,
+    env = dict(FACTORY_HOME=str(run.store.home), FACTORY_TASK_ID=run.task_id, FACTORY_WIRING_FIXTURE_SCOPE=prefix,
                CUDA_VISIBLE_DEVICES='', HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='')
     code, seconds = run.run(command, 'verifier.log', env=env, unit='wire-fixture')
     if code:
@@ -187,7 +224,8 @@ def _scoped_verify(task_id, attempt_id):
         checks = NodeChecks(store)
         checks._same_work(request['check'])
         receipt = checks._call_verifier(request['check'], work, approved_inputs=inputs)
-        detail = {key: receipt[key] for key in ('call', 'state', 'reason', 'diagnostics', 'outputs') if key in receipt}
+        fields = ('call', 'release', 'capability', 'state', 'reason', 'diagnostics', 'assessment', 'outputs')
+        detail = {key: receipt[key] for key in fields}
         (work / 'verifier.json').write_text(json.dumps(detail), encoding='utf-8')
 
 

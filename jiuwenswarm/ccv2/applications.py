@@ -171,7 +171,7 @@ class Applications:
             def spawn():
                 nonlocal ports
                 if binding['kind'] == 'native':
-                    self.spawn_native(record, binding, bundle, app, command, directory)
+                    self.spawn_native(record, binding, bundle, app, command, directory, declaration['id'])
                 else:
                     self.spawn_image(record, binding, app, command, bundle, indir, grants, ports)
                 record['provenance']['command'] = command
@@ -213,7 +213,7 @@ class Applications:
             record['readiness'] = 'failed'
             return self.save(record)
 
-    def spawn_native(self, record, binding, bundle, app, command, directory):
+    def spawn_native(self, record, binding, bundle, app, command, directory, cc_id):
         psutil = self.process_api()
         host, c = self.host, self.core
         manifest = json.loads((bundle.parent/'manifest.json').read_bytes())
@@ -224,7 +224,8 @@ class Applications:
         flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
         with Path(record['logs']['stdout']).open('wb') as out, Path(record['logs']['stderr']).open('wb') as err:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=directory,
-                                       env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1'), **flags)
+                                       env=dict(host.native_environment(cc_id, record['capability']),
+                                                PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1'), **flags)
         self.processes[record['id']] = process
         record['identity'] = {'kind': 'native', 'pid': process.pid, 'created': psutil.Process(process.pid).create_time()}
 

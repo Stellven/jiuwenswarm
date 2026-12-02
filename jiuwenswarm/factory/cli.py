@@ -63,9 +63,12 @@ def format_status(value, plain=False, evidence=None):
 def readonly_status(data, *, home=None):
     """Build status from a snapshot, reading the operator inbox when a factory home is supplied."""
     from .story import ACTIVE
+    from .run_pause import ACTOR_UNAVAILABLE
     import time
     task = data['tasks'][0]
     state = data['_meta'].get('controller_state', {})
+    unworked = {row['values']['turn'] for row in data.get('observations', [])
+                if row.get('kind') == ACTOR_UNAVAILABLE and row.get('host_run')}
     latest = max(data.get('decisions', []), key=lambda d: d['rev'], default=None)
     active = [a for a in data.get('attempts', []) if a['state'] in ACTIVE]
     return dict(task_id=task['task_id'], objective=task['objective'],
@@ -74,7 +77,7 @@ def readonly_status(data, *, home=None):
                            for a in data.get('artifacts', [])], evaluations=data.get('evaluations', []),
                 readiness=dict(decision_published=latest is not None, jobs_idle=not active,
                                evaluations_present=bool(data.get('evaluations'))),
-                budget_used=dict(turns=state.get('turns', 0), wall_clock_s=state['active_s'] if 'active_s' in state else max(0,
+                budget_used=dict(turns=state.get('turns', 0) - len(unworked), wall_clock_s=state['active_s'] if 'active_s' in state else max(0,
                     (state.get('finished') or time.time()) - state['started']) if state.get('started') is not None else 0),
                 pending_attempts=state.get('pending_attempts', []), pending_questions=state.get('pending_questions', []),
                 stop_reason=state.get('stop_reason'), **_operator_view(data, state, home))
@@ -117,8 +120,8 @@ def _operator_lines(value):
 
 
 async def auth(command, home):
-    from .controller import configure_agent, scrub
-    configure_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
+    from .controller import configure_legacy_codex_agent, scrub
+    configure_legacy_codex_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
     from jiuwenswarm.server.runtime.codex_subscription.service import get_service
     service = get_service()
     try:
@@ -247,7 +250,7 @@ def _lab_agent_args(argv):
             home, index = raw[index].split('=', 1)[1], index + 1
         else:
             return None
-    if index < len(raw) and raw[index] in {'lab-agent', 'lab-server'}:
+    if index < len(raw) and raw[index] in {'lab-agent', 'lab-server', 'cleanup'}:
         return home, raw[index], raw[index + 1:]
     return None
 
@@ -258,6 +261,9 @@ def main(argv=None):
     if lab is not None:
         # The lab agent and server have their own options; argparse would swallow them as ours.
         import os
+        if lab[1] == 'cleanup':
+            from .cleanup import main as cleanup_main
+            raise SystemExit(cleanup_main(lab[2], home=lab[0]))
         if lab[0]:
             os.environ['FACTORY_HOME'] = lab[0]
         if lab[1] == 'lab-server':
@@ -268,8 +274,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', help='factory home (default FACTORY_HOME or ~/.jiuwenswarm-factory)')
     sub = parser.add_subparsers(dest='command', required=True)
-    init = sub.add_parser('init', help='initialize an operator task JSON')
+    init = sub.add_parser('init', help='initialize an operator task or a stored planner run')
     init.add_argument('task_file')
+    init.add_argument('--planner-run', action='store_true', help='admit the stored planner bundle at graph.json')
     for name in ('run', 'resume', 'status', 'show', 'cancel'):
         command = sub.add_parser(name)
         command.add_argument('task_id')
@@ -293,7 +300,7 @@ def main(argv=None):
     ask.add_argument('--branch', help='owned checkout branch for this task (default: direct-<UTC time>)')
     ask.add_argument('--max-turns', type=int)
     ask.add_argument('--wall-clock', type=int, help='seconds')
-    ask.add_argument('--model', help='agent model (sets JIUWENSWARM_CODEX_MODEL, e.g. gpt-6.1-sol)')
+    ask.add_argument('--model', help='Factory actor model (overrides FACTORY_ACTOR_MODEL)')
     ask.add_argument('--grant', action='append', help='operator grant (repeatable; default: the template allowed_effects)')
     ask.add_argument('--dry-run', action='store_true', help='print the task JSON and exit')
     ask.add_argument('--plain', action='store_true')
@@ -304,6 +311,7 @@ def main(argv=None):
     note = sub.add_parser('note', help='operator: queue an instruction for the agent\'s next turn')
     note.add_argument('task_id')
     note.add_argument('text')
+    note.add_argument('--node', help='the plan node the instruction is for (default: the whole task)')
     excuse = sub.add_parser('excuse', help='operator: an attempt failed for a host reason; it does not use its node limits')
     excuse.add_argument('task_id')
     excuse.add_argument('attempt_id')
@@ -338,6 +346,10 @@ def main(argv=None):
     story.add_argument('--demo', action='store_true', help='presentation view: reasons shown, job/upload noise hidden, colour-coded claims')
     capsules = sub.add_parser('capsules', help='list factory Capability Capsules')
     capsules.add_argument('--plain', action='store_true')
+    record = sub.add_parser('run-record', help='export the stored run record and its canonical SHA-256')
+    record.add_argument('task_id')
+    record.add_argument('--home', default=argparse.SUPPRESS)
+    record.add_argument('--out', help='write the JSON to this file')
     export = sub.add_parser('export', help='export a read-only sanitized evidence bundle')
     export.add_argument('task_id')
     export.add_argument('--out', required=True)
@@ -376,6 +388,9 @@ def main(argv=None):
     lab_server = sub.add_parser('lab-server', help='serve the lab mailbox over HTTP for a lab on another machine (see lab-server --help)',
                                 add_help=False)
     lab_server.add_argument('lab_args', nargs=argparse.REMAINDER)
+    cleanup = sub.add_parser('cleanup', help='remove what finished factory work left behind; dry run unless --apply '
+                                             '(see cleanup --help)', add_help=False)
+    cleanup.add_argument('cleanup_args', nargs=argparse.REMAINDER)
     monitor = sub.add_parser('monitor', help='serve the read-only live factory monitor')
     monitor.add_argument('--port', type=int, default=8787)
     monitor.add_argument('--bind', default='127.0.0.1')
@@ -408,11 +423,27 @@ def main(argv=None):
         export_main([args.task_id, '--out', args.out] + (['--home', args.home] if args.home else [])
                     + [arg for path in args.extra_file for arg in ('--extra-file', path)])
         return
-    if args.command in {'story', 'capsules', 'status', 'plan'}:
+    if args.command in {'story', 'capsules', 'status', 'plan', 'run-record'}:
         from .store import FactoryError
         import sqlite3
         try:
-            if args.command == 'plan':
+            if args.command == 'run-record':
+                from pathlib import Path
+                from .controller import factory_home
+                from .release import canonical, digest_of
+                from .run_record import run_record
+                from .store import Store
+                home = Path(args.home or factory_home()).expanduser()
+                if not (home / 'factory.sqlite').is_file():
+                    raise ValueError(f'No factory.sqlite in {home}')
+                with Store(home) as store:
+                    document = run_record(store, args.task_id)
+                output = canonical(dict(record=document, sha256=digest_of(document)))
+                if args.out:
+                    Path(args.out).write_text(output + '\n', encoding='utf-8')
+                else:
+                    print(output)
+            elif args.command == 'plan':
                 from .story import load_source
                 from .taskgraph import from_records, render_text, to_dot, to_json
                 from .redact import sanitize
@@ -463,7 +494,7 @@ def main(argv=None):
             print(json.dumps(dict(run=str(directory), **{k: status.get(k) for k in ('state', 'round', 'nodes', 'cc_request_id', 'missing_capabilities', 'error', 'warnings')}),
                              indent=2, ensure_ascii=False))
             if status['state'] == 'succeeded' and (directory / 'task.json').is_file():
-                print(f'deliverable: {directory / "task.json"} · seed it with: jiuwenswarm-factory init {directory / "task.json"}')
+                print(f'deliverable: {directory / "graph.json"} · seed it with: jiuwenswarm-factory init --planner-run {directory / "graph.json"}')
             raise SystemExit(0 if status['state'] in {'succeeded', 'awaiting_cc'} else 1)
         if args.command == 'resume-plan':
             from .ai_planner import main_resume
@@ -471,7 +502,7 @@ def main(argv=None):
             print(json.dumps(dict(run=str(directory), **{k: status.get(k) for k in ('state', 'round', 'nodes', 'cc_request_id', 'missing_capabilities', 'error', 'warnings')}),
                              indent=2, ensure_ascii=False))
             if status['state'] == 'succeeded' and (directory / 'task.json').is_file():
-                print(f'deliverable: {directory / "task.json"} · seed it with: jiuwenswarm-factory init {directory / "task.json"}')
+                print(f'deliverable: {directory / "graph.json"} · seed it with: jiuwenswarm-factory init --planner-run {directory / "graph.json"}')
             raise SystemExit(0 if status['state'] in {'succeeded', 'awaiting_cc'} else 1)
         if args.command == 'ask':
             task_file, task = ask_task(args, home)
@@ -480,7 +511,7 @@ def main(argv=None):
                 return
             if args.model:
                 import os
-                os.environ['JIUWENSWARM_CODEX_MODEL'] = args.model
+                os.environ['FACTORY_ACTOR_MODEL'] = args.model
             controller = Controller(home, grants=args.grant or task['allowed_effects'])
             task_id = controller.init_task(task_file)
             print(f'task {task_id} · branch {task["source"]["branch"]} · follow with: jiuwenswarm-factory story {task_id} --follow --demo',
@@ -488,6 +519,14 @@ def main(argv=None):
             result = asyncio.run(controller.run(task_id))
             print(format_status(scrub(result), args.plain, controller._snapshot(task_id)))
             return
+        if args.command == 'init':
+            from pathlib import Path
+            task_file = Path(args.task_file).expanduser()
+            if args.planner_run or (task_file.name == 'task.json' and (task_file.parent / 'plan-record.json').is_file()):
+                from .scheduler_handoff import ingest_graph_for_scheduler
+                graph_file = task_file if args.planner_run else task_file.with_name('graph.json')
+                print(ingest_graph_for_scheduler(graph_file, home, mode='live')['task_id'])
+                return
         controller = Controller(home, grants=getattr(args, 'grant', []))
         if args.command == 'init':
             print(controller.init_task(args.task_file))
@@ -502,7 +541,7 @@ def main(argv=None):
             result = asyncio.run(getattr(controller, args.command)(args.task_id))
             print(format_status(scrub(result), args.plain, controller._snapshot(args.task_id)))
         elif args.command == 'note':
-            controller.add_note(args.task_id, args.text)
+            controller.add_note(args.task_id, args.text, node_id=args.node)
         elif args.command == 'excuse':
             from .scheduler import excuse
             print(json.dumps(excuse(controller.store, args.task_id, args.attempt_id, args.reason), indent=2))

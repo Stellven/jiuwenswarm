@@ -1,16 +1,17 @@
-// Illustration to adapt: page-aligned advice over a range of a mapping, clamped to the mapping.
+// Illustration: caller has already proved ownership of a live regular-file mapping.
 #include <cstddef>
 #include <cstdint>
 #include <sys/mman.h>
 #include <unistd.h>
 
-// Returns bytes advised. WILLNEED admits a range; DONTNEED releases clean pages of a file mapping.
-std::size_t advise_range(void * base, std::size_t map_size, std::size_t begin, std::size_t end, int advice) {
-    const std::size_t page = (std::size_t) sysconf(_SC_PAGESIZE);
-    begin = begin / page * page;
-    end   = (end + page - 1) / page * page;
-    if (end > map_size) end = map_size;
-    if (begin >= end) return 0;
-    if (posix_madvise((char *) base + begin, end - begin, advice) != 0) return 0;
-    return end - begin;
+// Preserve errno on syscall failure so the caller can report it and use stock.
+bool advise_range(void * base, std::size_t mapped, std::size_t begin, std::size_t end, int advice) {
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || !base || begin >= end || end > mapped) return false;
+    const std::size_t page = static_cast<std::size_t>(page_size);
+    if (reinterpret_cast<std::uintptr_t>(base) % page) return false;
+    begin -= begin % page;
+    const auto padding = (page - end % page) % page;
+    if (padding > mapped - end) return false;
+    return madvise(static_cast<char *>(base) + begin, end + padding - begin, advice) == 0;
 }

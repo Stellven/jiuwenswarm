@@ -1,0 +1,58 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 1485 >>
+stream
+BT
+/F1 10 Tf
+50 740 Td
+15 TL
+(Muse-Spark-Open-816B-A42B-NVFP4 on NVIDIA DGX Spark: Startup Preloading Brief) Tj
+(Document ID: doc-nvfp4-brief | Target: spec/muse-spark-open-on-dgx-spark/target) '
+(Engine Pin: llama.cpp @ 9048bad8d6e3a0f9f1726e238e451181c7e02613) '
+() '
+(1. Hardware and Memory Misfit Context \(M1\)) '
+(NVIDIA DGX Spark provides unified memory \(mem0\) whose allocatable capacity is far) '
+(smaller than the full NVFP4 MoE weight footprint of Muse-Spark-Open-816B-A42B-NVFP4.) '
+(Because inactive MoE experts must reside in host/backing storage and stream on demand,) '
+(cold-start and early steady-state TTFT are dominated by expert cache misses.) '
+() '
+(2. Startup Expert Preloading Constraints) '
+(- Preload only top-frequency MoE experts from an offline per-layer ranking table \(N-ranking\).) '
+(- Enforce the doc-preload-note fill cap: at most 80% of configured GPU expert cache budget) '
+(  and within allocatable mem0 headroom, leaving at least 20% for runtime miss admission.) '
+(- Preloaded experts remain evictable under runtime recency-frequency pressure \(no hard lock\).) '
+(- Default off: off-mode must preserve reference parity and zero preloaded residency.) '
+() '
+(3. Verification Scope Honesty) '
+(Cold-start TTFT and steady-state c-ttft must improve over arm reference without regressing) '
+(c-mem, c-context, or c-quality. Smoke fixtures validate compilation and wiring only and) '
+(never substitute for full DGX Spark delivery benchmarks.) '
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000000317 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1853
+%%EOF

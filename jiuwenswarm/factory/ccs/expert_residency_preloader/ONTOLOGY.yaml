@@ -1,0 +1,61 @@
+id: satay.expert-residency-preloader-ontology
+version: '1.0'
+status: provisional
+entities:
+  component: Offline-ranked pre-generation expert residency preloader for residency-policy.
+  engine_revision: Pinned llama.cpp revision 9048bad8d6e3a0f9f1726e238e451181c7e02613.
+  ranking_input: Offline calibration N-ranking mapping (layer, expert_id) to selection frequency.
+  source_tree: Owned checkout for the engine revision.
+  contract: Residency-policy default-off parity, validated offline ranking preload, bounded cache headroom, and lease safety.
+  observation_point: Structured INFO markers emitted when LLAMA_EXPERT_PRELOAD=1.
+  regions:
+    L4.selected_expert: selected_expert
+    M.expert_weight_range: expert_weight_range
+    M.read_request: read_request
+    M.readiness: pre-generation residency readiness
+    M.memory_budget: bounded cache slot partition and memory budget
+relations:
+  modifies_region: component -> engine region
+  ingests_ranking: component -> ranking_input
+  populates_cache: component -> M.readiness
+  arbitrates_slots: component -> M.memory_budget
+observation_points:
+  active: 'expert_residency_preloader: active'
+  inactive: 'expert_residency_preloader: inactive ('
+  stats: 'expert_residency_preloader: stats'
+quantities:
+  preload.seeded_experts:
+    unit: count
+    phase: startup
+    source: {line: 'expert_residency_preloader: active', field: seeded}
+    region: M.readiness
+    distinct_from: []
+  preload.seeded_bytes:
+    unit: bytes
+    phase: startup
+    source: {line: 'expert_residency_preloader: active', field: bytes}
+    region: M.memory_budget
+    distinct_from: []
+  preload.retained_experts:
+    unit: count
+    phase: run
+    source: {line: 'expert_residency_preloader: stats', field: retained}
+    region: M.readiness
+    distinct_from: [preload.seeded_experts]
+  preload.warming_headroom_slots:
+    unit: count
+    phase: startup
+    source: {line: 'expert_residency_preloader: stats', field: warming_headroom_slots}
+    region: M.memory_budget
+    distinct_from: [preload.seeded_experts]
+  preload.evictions_deferred:
+    unit: count
+    phase: run
+    source: {line: 'expert_residency_preloader: stats', field: evictions_deferred}
+    region: M.memory_budget
+    distinct_from: []
+slices:
+  expert_weight_readiness:
+    purpose: Stage offline-ranked hot MoE experts from N-ranking into expert-cache before generation while reserving headroom for ahead-of-need warming and demand reads.
+    regions: [L4.selected_expert, M.expert_weight_range, M.read_request, M.readiness, M.memory_budget]
+    quantities: [preload.seeded_experts, preload.seeded_bytes, preload.retained_experts, preload.warming_headroom_slots, preload.evictions_deferred]

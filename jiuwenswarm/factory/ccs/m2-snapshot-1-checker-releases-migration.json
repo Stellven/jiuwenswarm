@@ -1,0 +1,1761 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "batch_layout_mapper/cc.yaml",
+      "from_version": "1.1.7",
+      "from_release": "01a0ec450f2ca3cdf3f51c1a3185f4313046e86b75167404b7b1bdc5333175b9",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.1.8",
+      "to_release": "c02e8c98bc8e3b764679ed20c5906b39b599463e02a67c908bd91df9d6cf251c",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/check_markers.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.7",
+          "release": "0a58b8850f37530d24052ec161ff8d70828648a63862cdbc1b8afaa3200f5c3a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "branch_workbench/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "b7965729d9084002d6590807c48b71e6a75b37fc2471252591852f0cb99a7591",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.2",
+      "to_release": "524c255e50d3a48084f3d4d72c0e172b40dc9fe1c56393b29b4b9b09b23a934e",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "396e8bc27b00bfad3366e9e06643be5f559019e5c7cb28abd30c813e4fe0790e"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "builder/cc.yaml",
+      "from_version": "1.3.0",
+      "from_release": "ad439457d67d417a6e1f23c9fb618dede1805ae97d5ab27a4bd909170e1fd311",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "1.3.1",
+      "to_release": "e8f4d95d83745cf53e951e96ac3db51c94632041617e2833a5b809f8fd29c63d",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.3.0",
+          "release": "29a1de75a3a74b0192bd0bd31a418b5dc8badb95c8e8de28ba62620a659b5d03"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "cache_size_pareto/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "9cbd2cc9141182b4a0ff768447718f77f3ee2327c329b63a54c92fe4da27d009",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.0.2",
+      "to_release": "336aab7406548fd47fd0ba93d88ab0e08ab7f14c363b73e07ab6568bbeda3bf3",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "9b6362dcbff0ac55d3b11791e9f261233b65312f7fb34218d3ea497dd63bcb2e"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "capped_runner/cc.yaml",
+      "from_version": "1.7.0",
+      "from_release": "fe3d40a00dd6bf2d7503d0e43eae9cd20bc79fe807369c5d4e2e5a11aa1c83bd",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "1.7.1",
+      "to_release": "595e487dddcb71afe68998c068cacf309de7f8e8f89339924fcb90a27a0c5bfa",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.7.0",
+          "release": "47b16b0d131989b1a7d1d105545638781d2a3b616489c027bedb8d08b88cf4c8"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "cc_qualification/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "8b8530d11b8bb45fc2b92f605aa91eefe47600886f9752de9b04705b34b7d3ef",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.1.3",
+      "to_release": "887cb049b8a0f413b4be2c7691d0660b2efbbfeb611e33fb36bdb1dc81f1f6b5",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.2",
+          "release": "4d008bad7b01bcf37a6ee25dedec66fa641dbee8dff3e4bc386bcd61ac4a1b9c"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "cc_workflow_lab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "2c86c6195194bbc40dceb705c0af2854d6de72761cf480eb77da6ab38f0ab230",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "179132463cfd433d56707c466c135aca58f1720966a81199005e4cb114bea617",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "8e85de851ed3c8b8548bb3434269367a6bbdef04ab37459a98865ecc0b38de11"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "7ea6f1287505a833f205716962152e8bfef1561dd32cdc358e8f74f76294fb92",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "05268aeff58474d0cfc609908d94098d9c23b5e5c5c4b3cd469f1f08c365e389",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/checkpoint_reader/component.yaml",
+        "helpers/validate_ranges.py",
+        "helpers/verify_candidate.py",
+        "roles.json",
+        "run.py",
+        "samples/expert_slice.cpp",
+        "samples/range_index.cpp",
+        "tasks/checkpoint_reader.json",
+        "tests/fixtures/viability-correction.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "d161e34e5b9b198b22588252d44be25c82aea5e6e7fda5eed0f49d49348dcb65"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "45794e0eaf56abca4615ef61508f485b1daa5751ab7b24f439bf37039be3b20d",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "b614bbfb8310fba852e68cd1e9cd0bb63913982976b94c35dfc5a0e1b8340cad",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/cpu_weight_repack/component.yaml",
+        "helpers/verify_candidate.py",
+        "roles.json",
+        "run.py",
+        "samples/cap_check.cpp",
+        "tasks/cpu_weight_repack.json",
+        "tests/fixtures/batched-dot.cpp",
+        "tests/fixtures/viability-correction.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "2bfab3e78a9e54f9aaf7c0bc7d7d7e0394bd8c848b3901a3365743c381b7e41a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "deep_profile/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "9c856d031f24ef6b1de8a0d2eac9de0c1f0dcb836b743db4475fc05ffd6b905e",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "b9fb11960cf9e0c64e69c1a8d4b0eb7847714806265aa2cfbc64df0d16211036",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "33b2d47d8ae0620f2bda067af157d1554c29e29e525648a17df07023126abd77"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "engine_factory_loop/cc.yaml",
+      "from_version": "1.3.0",
+      "from_release": "c1dd194d442eb4f6e24e06c987c3f17a9080e732d4c39972e3b92d6b62d84495",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.3.1",
+      "to_release": "77e5c5c174a2baa3158357ed74fb4acb7cc3266ba3b71a3ef675cd4b52cba195",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.3.0",
+          "release": "41296118088a8b5dad7a447dca3870f9fc4f60841f88501abd1bab83e63eb309"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "18f96fd8c7f85232ecf57e6983a09c0906b0a1d6e0e7f4bf57fdb8359c363149",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "1.2.2",
+      "to_release": "7ed700d8fb85906bcfebf895e49e7d25c26fba0664f5d0bf828b201a24954783",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.1",
+          "release": "fb1b24af4c36b5cb4d955d2c1b3cba1390f7054452daecbb21b28634ae94b885"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "evidence/cc.yaml",
+      "from_version": "1.2.0",
+      "from_release": "16d54285c9d229b6fdb9dd19a52bad4ee3e951ae033c0df86995e00bb862b1d1",
+      "from_commit": "eec46ecd1db5b7f36382c739b07d35868ddd429d",
+      "to_version": "1.2.1",
+      "to_release": "1e989b700f8635001aeb6d647bb046d1c395a32cd2bd57b28e76c26be6ea2b1c",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.0",
+          "release": "46c9fd207c309234eff6bfbd620a2d585de96e5058c2b4b6975e2e9ef7952d64"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "evidence_digest_lab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "8f66ebe0356ba3fb349f4499ab672b986484182a8bd46460e8fe5d8a57deeed3",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "46fb4a75a0596f9a6ba7ebd6ff7c34a7a6a2386dddac3b211011f9fbd7ee25a7",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "902518d28b731a76634f842503e051b3e7354cfc04dcac7a8d95eb581c9fcd32"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_cache_lab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "4803c5ce4e77f6f7805423fa683fdf6877ca073e16ceaab97122fffe25cc81f4",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "f2a2fb5362ecf49c460c5fe55e9c984738ff2cf609feef9b8332ea9d6b8b1a9f",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "d6dd815733bd3a031111eeac40ebf73e94de57fa9d9112d3f5adba3290007469"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_demand_predictor/cc.yaml",
+      "from_version": "1.2.4",
+      "from_release": "059fac054395e0343919db148b073df340e1ff55790b643a4b97f81352725e40",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.2.5",
+      "to_release": "ccaad3191ec1702d9bc77eaefeb9795c7076bfe3345d088a2f187570e49bf440",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/check_markers.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.4",
+          "release": "9e08899ac263cc7bdbb5dd923eb8b97d79d74d0d0abce558a180c92d0e58c552"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.2",
+      "from_release": "107cc5ccd10d13282920d5075b14b18df2e523f1a644f40dc75ab7d833352398",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "2.0.3",
+      "to_release": "d74b0cfd0938fe3a5c8df169e83a13cfbb70fca193abd1d8ed695bf5b3047d5c",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "2.0.2",
+          "release": "d36688a0e9970900766cf4463ce62432b92c99e14942f40472107c53753360d1"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_precision_bank/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "c36daf8f9c35d7bc0462c603fc66efbe1b9693429e431bae1bf9c7e5b63b3ef3",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "63f64c918ec7fb2d159d4f1f39aaa64144c78436054539e0c3392856c27569e4",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/check_stats.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "174022ecb9b87894e08513ce62f21180ec892930eeb68b500b2bdff385e7c528"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_precision_pack/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "7fc8dde14d23f6586ee4e165b637c581ca55d09674a934ada73f4f8c3bb9d0a8",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.1",
+      "to_release": "f3bb08fb4cdc59296260cc922ca06117fc6c0cb2ecf7f9f494ffdb65652e8747",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/pack_verify.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.0",
+          "release": "4aba644fb087797ad0099152e0d7d5d23e3f88df465752f362cf5bf43e32ed53"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_prediction/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "760dbebe8bca95f1c28383f573ea38652c8d3989a2b824b4dcf75dfa0633aa0f",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "f99d4c747ea2e36153c56d5503d83bd5843ad7181d9cef856eab6c4b9dbdd15c",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "7877289dc4af336f72cbced4703fe9b4c5d9adf0335b769e950ceb9da8703002"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_prefetch_readiness/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "e725bd8d4aaee2bb06870dff1a197327c3b1202c64e0165ef13cbe3efc59b8a5",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.0.2",
+      "to_release": "3431542da506437368087a5963888be27b09afddb0a978e323504a4d16371131",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "c5ae25da715ba3ebe5bb783e0cbb890b6266633321ac9abf8c254fd0a2b7f2d6"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_scale_wiring/cc.yaml",
+      "from_version": "1.3.0",
+      "from_release": "265dd5e68fd759b2e1d538f36bf2a2ce11c6b153ecdebcb496d66a522a64300b",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "1.3.1",
+      "to_release": "abb7bc159f234b341c4492e100902d4674619252c2d4b0a60027e6dba85a7dd2",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.3.0",
+          "release": "e574ac51fa9006bbf82c61f198fcc47176833e9b7aaa8478c0e149ad0a69fb36"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/cc.yaml",
+      "from_version": "2.2.1",
+      "from_release": "0f8bdf3e0f01c5818281eb9f34b705667c14071ff6468f76b5b8ad8d03472b6a",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "2.2.2",
+      "to_release": "5e2c0e55fcb7b3c8fbe21b0270d26d9081abe6dfc1cec33a632b5ae5fa02f522",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "component_checker.py",
+        "components/expert_fill/CHECKER.md",
+        "components/expert_fill/cc.yaml",
+        "components/expert_fill/roles.json",
+        "components/expert_pregate/CHECKER.md",
+        "components/expert_pregate/cc.yaml",
+        "components/expert_pregate/roles.json",
+        "components/expert_readiness/CHECKER.md",
+        "components/expert_readiness/cc.yaml",
+        "components/expert_readiness/roles.json",
+        "components/inflight_join/CHECKER.md",
+        "components/inflight_join/cc.yaml",
+        "components/inflight_join/roles.json",
+        "components/mmap_advice/CHECKER.md",
+        "components/mmap_advice/cc.yaml",
+        "components/mmap_advice/roles.json",
+        "components/phase_stats/CHECKER.md",
+        "components/phase_stats/cc.yaml",
+        "components/phase_stats/roles.json",
+        "components/router_prefetch/CHECKER.md",
+        "components/router_prefetch/cc.yaml",
+        "components/router_prefetch/roles.json",
+        "components/thread_names/CHECKER.md",
+        "components/thread_names/cc.yaml",
+        "components/thread_names/roles.json",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "2.2.1",
+          "release": "e5b3f603e938b74f51c78bf98429a2e233f37bdc10a00ea190771aa5b2577cfe"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/expert_fill/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "71d4163bf8799f3a59ee98f4a69001954972c4fd283fb4275e7049ddb987eeae",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.2",
+      "to_release": "401ff8a579f5ec9936a0cc66cc8f543070c37ee13ad6d46c70f70f80ccaaae10",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "2f4f5e074dfcbc68b889cb0c856b0834e2a3b2d7186c22237a9598247372d19b"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/expert_pregate/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "d30a28e2614e517443d6557be1baab19f8b8360c14bdb0293eaeccb1b5940cf2",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.2",
+      "to_release": "ac3d34b55981650780d8da584c9b57d8d56512a58b61775b0e9237384afaf2c7",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "fa9f758edb951766fb03757ceed513649078a4757b42d8b33dafc05fdb8cbbcb"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/expert_readiness/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "40c7bde0b590de842c82541d6e28f6b3a83f66d71cfcd233f2807b8ec4caa63a",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "6fac3af6b51243eb4bd347b3262037ffff2b54e11ac8028252854498c098c187",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "0d27f81a228029508a894458ee2c4426e881c82230a2d0a19c2071065dd00344"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/inflight_join/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "e199389ed6c31247aaff3ac7d53ff4b83909c2600b5641891eba2e4ec83791a9",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "8640f2a8466c8649e60d1a66a38d958f4a247f2c01682839aa868d302161c88d",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "27cbd9434eca8180ea58687af66eefe59684b240805bdcdf71e329ea176a0731"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/mmap_advice/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "4c11c033259a0cba670614a588afcbda8b81a6994274b709f73938c74f788636",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.2",
+      "to_release": "967d36df234900dbba0b48d375bf2f0a5443fb96fbe76024450afd550cc94b3b",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "b439350ab1374790a9b335c63cf5d080cd0f49a934ac9bb4c74de2cd239a8703"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/phase_stats/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "68b91f5dca73123897e16df6544f4cbf3a94998382b27f7284b3063e0f1dcf12",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "ab9652b8356718f7a524b93b9bf546a3c4180fdad4d8db0146acd143957bc154",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "d328802cc19b3d68bfa6e5babb7c5d76f655db3904c84fbb02b8d53335790e21"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/router_prefetch/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "60be02e53da9377662ff09577c4ce57a44cb577e8df6e08353a0d16c62f1f1e9",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.2",
+      "to_release": "d4085a649064ff530e3a8a394d9fb73845d27d7c3b9b626eed841ed0932a048c",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "b8804e057860642db0bcf62410e169e8be048b1265cff943fc1954e69e68ee8b"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_streaming/components/thread_names/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "412cb6af6f6c32e5125a8099b8eeeea569ace271ba9fbc98b5ce43dc3be73dec",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.2",
+      "to_release": "59e7fd16824c47a7eff50a0d12a5ec3377deed6d7b8175e8c22e208b318b7e66",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "cc605498e17adcf0161641049fc01caa0cb758ef7e17a97aeb13b94ab4f1e0ed"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_weight_cache/cc.yaml",
+      "from_version": "1.5.2",
+      "from_release": "4e0615db5e5b5b117b638b699d3f128c0c071ff2790791965e6978885cec1b22",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.5.3",
+      "to_release": "de7bf613234d7a1df7514f719d1beebfc1a48649c4be78d51306f9c7295efdb0",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/check_cache_stats.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.5.2",
+          "release": "ed6c1b777a21ce7f28dc1a28e6da850d59bc1feea39dd4351711b07f85c7039f"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_weight_residency/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "e220b16e30a1afbe9b7482f2c617c7f700b34fee6755e1c3ffa97f9a211a4dd1",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "c2dbf13a7dd803a90b516bfcdc5b8c1f507dbbbb59be4dfedfd78065564560e8",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "88c11ae9d878d5cc1f99d6ab91ada0a54065ac0e8e702a22722424811c60d70a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "expert_weight_streaming/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "fbbda7097d9adcf64083a587de978a19acfc223837a7053ce83c14558d013bd1",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.4",
+      "to_release": "6140f43526f503c592fe0b8c2ff73405d26286233787f48021a2a6d481f01402",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.3",
+          "release": "9a1c564a2ac0e1d854105eef2d9a2ada2125d8f629d83170c9be10d043fa28fe"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "gpu_kernel_lab/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "4a4afb6c1ea090204ded024460f7ce5276e271eb059d3c5f74c3e98f133c99c1",
+      "from_commit": "8f40ab9cf20ca3731d31f86f8d81c7cfd413feff",
+      "to_version": "1.1.3",
+      "to_release": "665684370b8bc52a3f0f4de38179c104615a91c6952eac39e5b4006abfc83539",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.2",
+          "release": "b29bf5b91bb81b83e866f649e40188cae0360cf3ddd6dbe3cf41cfe280b45f54"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "heterogeneous_placement_lab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "d363b3ed1ea9837cbcbed2e3780f1a0b06904a4a26106492331db0c2489fe751",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "80c7469ef905d68270d93233f65d415e6f68830a981ee756a8e0e435e42c0bdf",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "951f76019edf85c9d71e89e767891b733703f3f9e7a3e67ce7cdd1cda476b08f"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "host_expert_store/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "983373bff87213d13638d0f25390a77193e10c0f11b0a80b7b173fea8a9b5717",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "32e850d68f847dcce63b969838de14c89136286bd928dd7ad59697e047751bf3",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/host_expert_store/component.yaml",
+        "helpers/replay_policy.py",
+        "helpers/verify_candidate.py",
+        "roles.json",
+        "run.py",
+        "samples/advise_ranges.cpp",
+        "samples/resident_set.cpp",
+        "tasks/host_expert_store.json",
+        "tests/fixtures/viability-correction.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "0f33c4ffc28974c7503d433e89bff7b97785ad0328665bc738137c593ee4dcd2"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "inference_lab/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "c59b488887734f5529c7c1710b0d1e3eb5d1184b8e9bd58b500be4cbe181987d",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.3.2",
+      "to_release": "951817c5ec13dfbaa80527afb11a26702b8658c907d5066a6cf2a5099c30576f",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.3.1",
+          "release": "ff5ac126492998c335a8e5678959a585c252d64f49273ce7263d0a32c3eccf42"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "integration_skill/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "9dc08d67ec00b122b6fbcd9adbef4db6b739f27a794cf8bd76b4ebc19412589c",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.2.2",
+      "to_release": "5ef832b971877d33711c3c54e3bc86467d86409ca9c9ab5f9736a3a4a0afdc2a",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.1",
+          "release": "f3aa0511db22f9cc87499268189d23d70991f7b816c9667e8ea4a38a779ff5eb"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "lab_client/cc.yaml",
+      "from_version": "1.2.4",
+      "from_release": "4a2a5fbea39883c6909130e63d324de1971be250e2244da1b5eb10cddeb16199",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.2.5",
+      "to_release": "1d3bfc224e263f3e5e02aeea9fada9fb648be07e448d710112aaa02001208f2b",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.4",
+          "release": "2850e796e7f7968a206e979dbde907ef2d780a4931eb9795eb220bf352b50f2f"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "lab_lifecycle/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "a3f9c37d458364d72258791f1948ef00dd0a3a94ff2789ba591c391fe7c06f2d",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "7f95207ae88727f70d26d61b2df0f799eb529940e393dca321d408778f8a4731",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "4b23bdaf51227f99f7a33b09cefdcca93b0c63b7888b4d8a222aab1dcb9c04f3"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.0",
+      "from_release": "631176fc7df4d2dc88096b29e8eb82fa6ca840985a0c715c9cdf47b67a9298a1",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.1",
+      "to_release": "bbbe819366ef97838993e3fcb4603cae69c8203f9c7664cad1a5f816537ea9eb",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.0",
+          "release": "50f47860f2ab19690de520922b458b8a2f669b65ef731bb87f80f98083efae3a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "memory_residency_lab/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "3ef395e21419f4f357eb930f020f3cdeb65fc0cd39e028ee7e8291ca725e0031",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.0.4",
+      "to_release": "0decd17ca4abbf1ad5efef13ce791b9610ebb32214d257785da772ae81191cfd",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.3",
+          "release": "5bef3bb74a6342db98e0b1dcafe2f1bef62f40124cfdd0fdae212732804e3605"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_ab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "d79c65bc23ac1f466c332aee0ceeee020a6ed355802473544c713ade97b60ac6",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "87955a36fe35b7cc48afff6e3dd0790f24b22f022add2d2e5ef04879eab9372c",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "7d7571f7968d53944fbce11e4129a9856e5516cb5abe46d5eff0d3e33e83b7dd"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_ablation/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "7f377acaeb9dcfdd9faee40bae551828e349089251107fb600146f0ab83e043b",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "7d0c3b78b54abe5afb05b2d969a653bc3de4f536e1cde0ad8e78188c91dc3c58",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "092224e84f6e88c1720fd31481262313e6a25d76f75ff35e96ee4c43508d6a08"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_diagnosis/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "0f978937f88ad608c9550123109ee660fa1264a7b50e72c6f75c5b6019fbb914",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "6337d630ac513e0633d705588a8f7da56ecf1f1e9aa3de122132d44619e92e47",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "27292cfcf41718d093bf55121b82a7eb6c5c7c0b52870b0303b70446579d32ae"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_followup/cc.yaml",
+      "from_version": "1.1.3",
+      "from_release": "992d1605016bc386c67cee93046f3f975d1b361c2c1f51bc2f26335437bc31ec",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.1.4",
+      "to_release": "dc05e4a20030cd988664694e3860ccd1b5f884d139dc9a66713a6368f5ac9e7f",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.3",
+          "release": "b7f419257afb0d2aaa1f01ac5888702369b15d9986929a9a8ef5c38b42393363"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_hypothesis/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "d2c235dadcd26193be090f556abc584da291aec01d8f5b160c8752e01463d729",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "8ce283c2a3ca058840d8262873d4395f7898990076ed8217d6131c34098d621f",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "c19bac79f0d3a33a0afa031a387e7c7703eeb50bf2dba3cba5c40c7f6a51e6e4"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_out_of_core/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "8c274390719fce6cb6fa02067ebe5a842aa3dcc5b7764e6a54537348a9865028",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "6f8efc469d1a7795e3051123f08b56754758c1f1183ac768fe48b0452e65099a",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "9c505a150a5f4eab4e3e8dce113c37358e02bab531a6bf0d5ea5c3e1a0dc7009"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "methodology_transfer_lab/cc.yaml",
+      "from_version": "0.1.1",
+      "from_release": "8291f7beecae0d948c53387ce252dbb61e6c47482fcbb03629e1040f64d29b9a",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "0.1.2",
+      "to_release": "e8a0ebe409d9f3d5ffc72f51016947eb4443aa4f8c6f2bbdd601c1c711612577",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "0.1.1",
+          "release": "d577dbd2032af86d09f734449e967185caddd82b416b1273972d1c7ee2aede8b"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "numerical_investigation_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "8aea632ef405aced0d7d795062e161827c60807fa8d361c41665dacead25218a",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.3",
+      "to_release": "bed87093769abf63ac8bfc3cfdc4d4f06a9401d21a09557e5964d7b0f70a5fd3",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "33da25b7561d1b26f94bf2d67545f428dba0cdea7df5f593ac83811c5aa19e5d"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "observability_event_recorder/cc.yaml",
+      "from_version": "1.1.7",
+      "from_release": "b8cee3db73ece3833b91082540cbe349568acc63057f51b8b5d27d983f23b687",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.1.8",
+      "to_release": "148ea68094e8fad026383eaea0486e3dfb292f67143bfec69f8909ac3ea5004c",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/check_jsonl.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.7",
+          "release": "cbbbfd47b5b11752906f4baa8c6bb2ab89d22796e0ba7dc7b5b06222c4eb143d"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "paired_accuracy/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "f0213809391a03757c5e40ac8c71c4ed6777aaf2d64605f0e01e0368c7362ab9",
+      "from_commit": "3563cc86cda2a4310a50f2f8bd5b8deacfc2c3c5",
+      "to_version": "1.0.1",
+      "to_release": "a914063163311ff1e7f3fe4271e3e9aec23c66d07fe197fadae3b718e3044352",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.0",
+          "release": "ad3891f6f3aaa8383ee22548de5d3cdbbcd960f4c608ccc42dc2db406d1c6e4b"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "performance_baseline/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "5104ae5594bb85aee84cc069947bf57053506591018e7edba15dd449aa1a8125",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.1.2",
+      "to_release": "7906d4c44f755078bd17dd91cfced015143a2199da7abc9c1929c29a2cb7e300",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "7915107aa5bd8178d5188fec40be0e8c3da3b8b940b1fff51a7b5ccad7d4d657"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "precision_lab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "5e570d53f6d19208f94efc198882f8606b98b17e51fd05e0ab52c371dcce09e8",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "f0401d9e506bef3ea7009165308ed4d4699f0e4272081009e94cfd5f7255ffa2",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "850e5cca602054053246c97a66b288f7851cc154df9641b2d31d3bd28dc382d0"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "prefill_batch_sizing/cc.yaml",
+      "from_version": "1.5.0",
+      "from_release": "a8381698f0e121c8ae19acf7030095f8c9feb324a56a11c7b9e9f7f212b3df0e",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "1.5.1",
+      "to_release": "d233094a5ee39cb9f0493f079d51d71b528a6d6cac277c06e26edb82b9127786",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.5.0",
+          "release": "c133ea23b64a718e11b2f6568b78c7c6b254ecafb2be2f7e862e0630d4326974"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "277b3e3528a4352c2345d82372c778483e985e4cd04bcff1b36d9bbd8be74235",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "4e0c9719cd3656dc0613ecaebe7bab832faab2d92dc74b388c506db4b8c6c30f",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/prefix_state_cache/component.yaml",
+        "helpers/README.md",
+        "helpers/replay_prefix.py",
+        "helpers/verify_candidate.py",
+        "roles.json",
+        "run.py",
+        "samples/admit_cap.cpp",
+        "tasks/prefix_state_cache.json",
+        "tests/fixtures/viability-correction.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "48e36d80ee7a9da63de256c0b888a064028a362807b7eaba204926f1aee48a2a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "quant_kernel_profile/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "ba843750c74fea9afc855d7d09d628cf95aa3e9a3c395a15f23fe7445fdf5bfa",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.0.2",
+      "to_release": "d50bd2b5da4788290864d6ac9a45d215dd76da5ffa882a86dbd08d3f883a6b29",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "28a83beb225fefc33a60631f7e4059eeea2e025650188bfaf71e8be4c8507a0a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "22e1b4ea873f3755f8ec65fe8e88712811eef16c37dc936310739e6e0706f8d2",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "4fe1d7dcfbd89756b9a1f226a6c8269067e10163a553578151da716fafcf9efb",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/quantized_matmul_kernel/component.yaml",
+        "helpers/README.md",
+        "helpers/check_stats.py",
+        "helpers/switch_sweep.py",
+        "helpers/verify_candidate.py",
+        "roles.json",
+        "run.py",
+        "samples/switch_table.cpp",
+        "tasks/quantized_matmul_kernel.json",
+        "tests/fixtures/viability-correction.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "b90b77b8f0563658b64c512de4cdad4956bc077673f9973164dd7416f33a1be7"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "request_fault_io_analysis/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "1b89aee84ee08c7d2be829892f51c0240613d363212405ef9e00ead22baf7317",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.1.3",
+      "to_release": "b9b952d657be4065fe92f9845444ba200bdefa83ef81de9608f0378b287fef36",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.2",
+          "release": "72a0d0cfff533122aca0a7409ef40b36fdd0694d58873c539901f2fa5ecb3b79"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "routing_profile_analysis/cc.yaml",
+      "from_version": "1.5.2",
+      "from_release": "3139174d1588c576807894c987a32a8979b74cce9fcfc6d0fa9979b16f4e668a",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.5.3",
+      "to_release": "c32da23f18be2b23c90d21113454b563fb709d9712dc6771caf6495e656ebf00",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.5.2",
+          "release": "f2537dad8ea1699a915102abe274fbf3dfbbcdc7578f726796826438270658f9"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "sequence_kv_cache/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "f34d6098d9bc760db7b85f1dc20ba6d88f9089243bd8a8bef9cd2d00df0a0c08",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "c18186cf3926b06c6fb77c2e179d7c316e7bf7b13631367437bf79870a2a44a8",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/sequence_kv_cache/component.yaml",
+        "helpers/README.md",
+        "helpers/capsule_checks.py",
+        "helpers/check_stats.py",
+        "helpers/kv_ledger.py",
+        "helpers/verify_gate.py",
+        "roles.json",
+        "run.py",
+        "samples/kv_estimate.cpp",
+        "samples/occupancy.cpp",
+        "tasks/sequence_kv_cache.json",
+        "tests/fixtures/viability-repair.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "c1d3cd2d036a72f0081ef13e402f09f5e3a0a682764b4f74396bf93080a61c8b"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "serving_scheduler_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "465c842779f8ddd2d3b78508502e8c19d9c7518f2479da8564c6ae33a6962f8b",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.0.3",
+      "to_release": "616614ddb5aafd6b4ada6e6077d89eeebaa70d2764e3cfdaf479d6b99d9edd30",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "d166fa78de41d9b4348d0bfff7b6df2cf7eddc432ab149388ef767048c062a80"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "source_workbench/cc.yaml",
+      "from_version": "1.1.1",
+      "from_release": "9d81eea908d71322164d0929ad15fdd45ff5eed00edae60cc32f41b923e2eedf",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "1.1.2",
+      "to_release": "6c951d5ef25c9d379011210ea3c7268c9ca898a068e5bd483e21fc6e204c4bfb",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.1.1",
+          "release": "8c4db3b08dccee0a3a9acf3fa265c57bafa020c4312389658bf5b6227f24bb2a"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "spark_gap_analysis/cc.yaml",
+      "from_version": "1.8.4",
+      "from_release": "006269fb2e5a696d67dcc7b5d773981d101994edecf8eb4787e7af92385eee1e",
+      "from_commit": "cf4d7b34bab3daf4d571f53761950c2077413a51",
+      "to_version": "1.8.5",
+      "to_release": "34582452d7efa6b517a9ad9ed884fe29e569a72409aa0c5cd5112e8aab72a91d",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.8.4",
+          "release": "c4e29b7fb19cfa19bb3360cd8b326bf3b186631004000544306890cc47691f09"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "speculative_decoder/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "2505d42f0615e55c12e19e90e8c40676d8592c947286bd95d3083d594866acb5",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "60da38e9f372337860d0dee4bbedc20e5783d5375b5a988e939435eb108ad9d7",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "helpers/capsule_checks.py",
+        "helpers/depth_controller.py",
+        "helpers/verify_gate.py",
+        "roles.json",
+        "run.py",
+        "samples/apply_depth.cpp",
+        "samples/depth_choice.cpp",
+        "tasks/speculative_decoder.json",
+        "tests/fixtures/viability-repair.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "54002f38c88275454a3d2404877beffa641704e56ce5766cc12692daf8cc2867"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "ssd_streaming_lab/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "b2066e074b9d5d1b4926743542b1b573beca92404905018a2a58ab651d769598",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "d7567f70797540272844154aa8f499f14a24351f944d96a362cbabf850fa497b",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "fcbea91f7202d0507bc43ff40209f868a0c23d0943cb4d48b06926084400878b"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "standard_benchmark/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "238ffc0988e70cabcc4132f57d696e14c0266a9e87dc1a0bf3178f7514aca62b",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "45fdb65ba391d636ab4c9868dd3bef3612376a3bdfa4bfb27ba94bb32c4c31e2",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "e74d98550eced6100a92f9a86685af9bb6920af579a9d9e9bfeda866c183d825"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "strata_prefill_chunk/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "5c5b5c49988614d608a6938b61847497473b56d32a51c633d74a626812a7ed71",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.3.2",
+      "to_release": "ccc0f968a0e32e85d8848b32825eb74cd9e513e0aa9909e09cf703d956420444",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.3.1",
+          "release": "57b82da514d627fdb8a4d0e3020674cf5cc8bcd72777db22614af7fa580319ea"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "strata_prefill_workbench/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "59dd2a469e1bf91fc2bdd4c035cabec4f74c400055cf08413216a87a5646784f",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.2.2",
+      "to_release": "05ea782f6a93e0694c122637be51c6d0efcbc00eddfbaf5f0a53060dfaa44e84",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.1",
+          "release": "8bf802707d017696561c9f7ca5fcce0835cde2bfbf6dd50bb3762c64bd292072"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "strata_throughput_workbench/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "9588b22f52bd92794471d376f85abff77a1780755778cf5a5c4b1172e1e2e393",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.2.2",
+      "to_release": "8d30ea45b73fdbe9655bc7df4d2bea06e9cdcffbc8786fc68294ecfdd4652a41",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.1",
+          "release": "2e5f42087f3c9b559d239e31698ec7b0eb08e031d6f88545af4b05a613bed2e7"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "strata_verified_drafting/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "ea6e1b15af347fba14fd890b398dbe0127bf6eaa43885dd9aa22b33f1a0e8fe8",
+      "from_commit": "d0d55e0b5a90db325e3e9a19ea4fe180acb7103c",
+      "to_version": "1.0.2",
+      "to_release": "1a6555bf5ea0bf9708d6a993f7a4267cf4839e5d983be92c9f8e90d3f09762b7",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.1",
+          "release": "ab8c30d8984faa8a55416982b421bae29c95a2a901a66810a84a7abe17bbc635"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "from_version": "2.3.1",
+      "from_release": "52894e9b0e22555e5ece516bd8d71b0d0a4539e31411cf8cc8cd7629f35dadf1",
+      "from_commit": "4291fa33eb1dfe4f527efbc0bb0df54e37927eef",
+      "to_version": "2.3.2",
+      "to_release": "aa740176da2ad72b1fb2494b18f3ddddf551f262b3e8404636261800fb434d60",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "helpers/pack_check.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "2.3.1",
+          "release": "d7371c96d298cf23b0b54d9db461f8041ff2a19bca09f9ee6f915fcbf9fde57e"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "weight_placement_planner/cc.yaml",
+      "from_version": "1.2.4",
+      "from_release": "4597c76b3dede65335dafea515ef79203f6d075e9ed4af0f109efe2915897752",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.2.5",
+      "to_release": "50cc764f832bea5cedda985c47cdb6e17505f1ed265e2043516161b1e5221841",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "helpers/check_markers.py",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.2.4",
+          "release": "16a88d72252b955257fb6400696722782d34c6e033b2333ff83aeb419d509fdf"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    },
+    {
+      "path": "workspace_allocator/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "3684c80490e5dd3f673169ff031b599407b43b436428bb1f79b9a99fdfb8b011",
+      "from_commit": "06431847f3b7176ff32ea3d4995e9603484ba4ec",
+      "to_version": "1.0.3",
+      "to_release": "5fa2853465a3c6bc325f91e3350de3249e602f9e041125b12526b42df6744019",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/workspace_allocator/component.yaml",
+        "helpers/README.md",
+        "helpers/capsule_checks.py",
+        "helpers/check_stats.py",
+        "helpers/verify_gate.py",
+        "helpers/workspace_budget.py",
+        "roles.json",
+        "run.py",
+        "samples/ubatch_search.cpp",
+        "tasks/workspace_allocator.json",
+        "tests/fixtures/viability-repair.diff",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ed6bb8a7a3143e505e39757b6ce5ac3a8af28505",
+          "version": "1.0.2",
+          "release": "fcd12ab66c3bb11ea5f7ad2ca21d5008c307ef5e5b8cfd500fc7157eb03c29e3"
+        }
+      ],
+      "reason": "Seal the actor and checker role changes and capsule viability fixes imported into M2 snapshot 1."
+    }
+  ]
+}

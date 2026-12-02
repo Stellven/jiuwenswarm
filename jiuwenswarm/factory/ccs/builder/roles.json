@@ -1,13 +1,43 @@
 {
   "capabilities": {
-    "cancel": "tool",
-    "result": "tool",
-    "status": "tool",
-    "submit": "tool"
+    "cancel": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "result": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "status": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "submit": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify_build": {
+      "for": "checker",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "methodology": "method",
-    "verification_units": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "methodology": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "verification_units": {
+      "for": "checker",
+      "kind": "reference"
+    }
   }
 }

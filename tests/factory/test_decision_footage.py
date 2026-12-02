@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from jiuwenswarm.ccv2 import ccv2
 from jiuwenswarm.factory import ai_planner, cli, footage, intent_compiler, plan_catalog, requirements as req
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService, attach_intent_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService, attach_planner_routes
@@ -20,50 +20,16 @@ REPO = Path(__file__).resolve().parents[2]
 ONTOLOGY_EXAMPLE = REPO / 'system-ontology' / 'compiler' / 'examples' / 'muse-nvfp4-preload'
 
 
-def _write_preloader_cc(cc_root: Path) -> Path:
-    bundle = cc_root / 'residency_preloader'
-    (bundle / 'components' / 'residency_preloader').mkdir(parents=True, exist_ok=True)
-    (bundle / 'GUIDE.md').write_text(
-        '# Residency Preloader\n\nPreloads top-K ranked experts from offline N-ranking into expert-cache '
-        'before generation under residency-policy with a default-off switch and byte-identical fallback.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'METHOD.md').write_text(
-        '# Residency Preloader Method\n\nPre-generation preloading of N-ranking experts with slot arbitration.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'ONTOLOGY.yaml').write_text(
-        "id: satay.residency-preloader-ontology\nversion: '0.1'\n"
-        'slices:\n  expert_weight_readiness:\n'
-        '    purpose: Pre-generation preloading of ranked experts from offline N-ranking into bounded expert-cache.\n',
-        encoding='utf-8',
-    )
-    (bundle / 'components' / 'residency_preloader' / 'component.yaml').write_text(
-        'kind: builder_spec\nbase:\n  repo: https://github.com/ggml-org/llama.cpp\n'
-        '  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613\n'
-        'change:\n  kind: observability\n  touches: [src/llama-context.cpp, src/llama-moe-cache.cpp]\n'
-        'supported:\n  host:\n    name: dgx-spark-gb10\n    arch: aarch64\n    cuda_arch: sm_121\n'
-        'acceptance:\n  type: performance\n'
-        'modifies_region: [M.expert_weight_range, M.readiness, M.memory_budget]\n'
-        'correctness_obligations:\n  - Default-off byte-identical output; offline N-ranking preloading when enabled.\n',
-        encoding='utf-8',
-    )
-    manifest = bundle / 'cc.yaml'
-    manifest.write_text(
-        "cc: '2'\nid: engine.residency_preloader\nversion: 1.0.0\n"
-        'materials:\n  guide:\n    path: GUIDE.md\n  method:\n    path: METHOD.md\n'
-        '  ontology:\n    path: ONTOLOGY.yaml\n  spec:\n    path: components/residency_preloader/component.yaml\n'
-        "bindings:\n  default:\n    kind: native\n    command: ['{python}', '-c', 'print(1)']\n"
-        'capabilities:\n  verify:\n    does: Verify offline-ranked residency-policy expert preloader diff.\n'
-        '    takes:\n      checkout: text\n    gives:\n      done: json\n    needs: [python]\n    changes: [workspace.read, process.exec]\n',
-        encoding='utf-8',
-    )
-    ccv2.load(manifest)
-    return bundle
-
-
 def test_stage1_and_stage2_causal_footage_across_gap_tlc_repair_and_http_cli(tmp_path: Path, capsys, monkeypatch):
     """End-to-end footage trace: Intent reject->repair -> Planner gap->resume->TLC counterexample->repair->verified."""
+    base_ccs = tmp_path / 'ccs_without_preloader'
+    base_ccs.mkdir()
+    shipped_preloader = plan_catalog.CCS / 'expert_residency_preloader'
+    for item in plan_catalog.CCS.iterdir():
+        if item.name != 'expert_residency_preloader':
+            (base_ccs / item.name).symlink_to(item.resolve())
+    monkeypatch.setattr(plan_catalog, 'CCS', base_ccs)
+    plan_catalog.reload(None)
     intent_root = tmp_path / 'intents'
     planner_root = tmp_path / 'plans'
     cc_root = tmp_path / 'cc_overlay'
@@ -145,8 +111,11 @@ def test_stage1_and_stage2_causal_footage_across_gap_tlc_repair_and_http_cli(tmp
             )
         )
         assert parked['state'] == 'awaiting_cc'
+        still_parked = asyncio.run(ai_planner.resume(plan_dir, invoke=mock_planner_llm))
+        assert still_parked['state'] == 'awaiting_cc'
+        assert still_parked['cc_request_id'] == parked['cc_request_id']
 
-        _write_preloader_cc(cc_root)
+        shutil.copytree(shipped_preloader, cc_root / shipped_preloader.name)
         resumed = asyncio.run(
             ai_planner.resume(
                 plan_dir,
@@ -168,6 +137,8 @@ def test_stage1_and_stage2_causal_footage_across_gap_tlc_repair_and_http_cli(tmp
         'planner.parked_awaiting_cc',
     ]
     assert 'planner.resumed' in plan_event_names
+    resolved = next(e for e in plan_events if e['event'] == 'planner.capability_resolved')
+    assert resolved['payload']['cc_request_id'] == parked['cc_request_id']
     assert plan_event_names.count('planner.round_evaluated') == 2
     assert plan_event_names[-1] == 'planner.completed'
 

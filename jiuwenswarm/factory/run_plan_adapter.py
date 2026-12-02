@@ -14,7 +14,7 @@ from jsonschema import Draft202012Validator
 
 
 _SCHEMA = json.loads(
-    (Path(__file__).parent / 'schemas' / 'node-contract-1.schema.json').read_text(
+    (Path(__file__).parent / 'schemas' / 'node-contract-2.schema.json').read_text(
         encoding='utf-8'))
 _VALIDATOR = Draft202012Validator(_SCHEMA)
 _ID = re.compile(_SCHEMA['$defs']['id']['pattern'])
@@ -121,7 +121,10 @@ def from_run_plan(run_plan: dict) -> dict:
             'predecessors': [node_names[pred] for pred in source.get('predecessors', [])],
             'inputs': inputs,
             'outputs': outputs,
-            'verifiers': [{'output': port['name'], 'review': True} for port in outputs],
+            'stage': 'preliminary',
+            'ccs': [],
+            'slots': [{'id': 'bind', 'at': 'ccs', 'kind': 'ccs', 'from': 'catalog'}],
+            'verifier': {'review': True},
             'hands_to': node_names[successors[0]] if successors else 'lab_manager',
         }
         cc_name = source.get('cc', {}).get('cc_name', '')
@@ -130,7 +133,7 @@ def from_run_plan(run_plan: dict) -> dict:
         if 'time_s' in source.get('limits', {}):
             node['node_limits'] = {'time_s': source['limits']['time_s']}
         nodes.append(node)
-    return {'format': 'factory.node-contracts/1', 'nodes': nodes}
+    return {'format': 'factory.node-contracts/2', 'nodes': nodes}
 
 
 def validate(document) -> list[str]:

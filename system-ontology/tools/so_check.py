@@ -29,7 +29,10 @@ KIND_TITLE = {"gap": "gap", "unbound_term": "unbound_term", "value_conflict": "v
               "untested": "untested", "schema": "schema", "risk": "risk"}
 
 
-class UniqueKeyLoader(yaml.SafeLoader):
+_BASE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class UniqueKeyLoader(_BASE_LOADER):
     """YAML silently keeps the later one when a key is written twice in one object; here that is an error."""
 
     def construct_mapping(self, node, deep=False):
@@ -57,16 +60,16 @@ class Workspace:
     def __init__(self, root: pathlib.Path):
         self.root = root
         onto = root / "ontology"
-        self.schema = yaml.safe_load((onto / "schema.yaml").read_text(encoding="utf-8"))
-        self.quantities = yaml.safe_load((onto / "quantities.yaml").read_text(encoding="utf-8"))["quantities"]
-        self.rules = yaml.safe_load((onto / "rules.yaml").read_text(encoding="utf-8"))
-        self.predicates = yaml.safe_load((onto / "predicates.yaml").read_text(encoding="utf-8"))["predicates"]
+        self.schema = yaml.load((onto / "schema.yaml").read_text(encoding="utf-8"), Loader=_BASE_LOADER)
+        self.quantities = yaml.load((onto / "quantities.yaml").read_text(encoding="utf-8"), Loader=_BASE_LOADER)["quantities"]
+        self.rules = yaml.load((onto / "rules.yaml").read_text(encoding="utf-8"), Loader=_BASE_LOADER)
+        self.predicates = yaml.load((onto / "predicates.yaml").read_text(encoding="utf-8"), Loader=_BASE_LOADER)["predicates"]
         self.objects: dict[str, dict] = {}
         self.files: dict[str, pathlib.Path] = {}
         self.load_errors: list[Issue] = []
         for path in sorted(root.rglob("*.yaml"), key=lambda p: p.relative_to(root).as_posix()):   # the same order on every system
             rel = path.relative_to(root).parts
-            if onto in path.parents or "validation" in rel:      # records of checks, not descriptions
+            if onto in path.parents or "validation" in rel or "compiler" in rel:
                 continue
             if "_parts" in rel or path.name.startswith("_"):     # inputs of tools (parts to assemble, derivation lists)
                 continue

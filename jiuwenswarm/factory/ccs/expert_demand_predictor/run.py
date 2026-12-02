@@ -126,25 +126,50 @@ def added_cpp_lines(patch, preimages, postimages):
                 yield from (code[index] for index in range(first, last) if after[index] in added)
 
 
+# Classify the driver diagnostic separately from preprocessor include failures.
+def missing_compiler_tool(stderr):
+    match = re.search(
+        r"^[^:\n]+: (?:fatal )?error: (?:cannot execute ['‘]([^'’\n]+)['’]: "
+        r"(?:exec\w*: )?No such file or directory|cannot find ['‘]([^'’\n]+)['’])$",
+        stderr, re.MULTILINE,
+    )
+    return Path(match[1] or match[2]).name if match else None
+
+
+def missing_include(stderr):
+    errors = [line for line in stderr.splitlines() if "error:" in line]
+    if len(errors) == 1:
+        return re.fullmatch(r".+:\d+:\d+: fatal error: (.+): No such file or directory", errors[0])
+    return None
+
+
 def syntax_checks(checkout, scratch, paths, record):
+    if not paths:
+        record("cxx_syntax", "skipped", "No C++ units in scope.", "compile")
+        return
+    if SERVER_CONTEXT in paths:
+        record(f"cxx_syntax:{SERVER_CONTEXT}", "skipped",
+               "Server translation unit requires its configured target include paths.", "compile")
+    units = [path for path in paths if path != SERVER_CONTEXT]
+    if not units:
+        return
     compiler = shutil.which("g++")
-    if not paths or not compiler:
-        record("cxx_syntax", "skipped", "No C++ units in scope or g++ unavailable.", "compile")
+    if compiler is None:
+        record("cxx_syntax", "skipped", "C++ syntax checking requires g++.", "compile", missing_tool="g++")
         return
     includes = [scratch / "src", checkout / "src", checkout / "include",
                 checkout / "ggml/include", checkout / "ggml/src"]
     flags = ["-std=c++17", "-fsyntax-only", *(f"-I{path}" for path in includes)]
-    for path in paths:
-        if path == SERVER_CONTEXT:
-            record(f"cxx_syntax:{path}", "skipped",
-                   "Server translation unit requires its configured target include paths.", "compile")
-            continue
+    for path in units:
         unit = scratch / path
         args = ["-x", "c++", "-include", str(unit), "-"] if unit.suffix == ".h" else [str(unit)]
         result = subprocess.run([compiler, *flags, *args], cwd=scratch, input=b"",
                                 capture_output=True, check=False, env={**os.environ, "LC_ALL": "C"})
         message = diagnostic(result)
-        missing = re.search(r"fatal error: (.+?): No such file or directory", message)
+        if result.returncode and (tool := missing_compiler_tool(message)):
+            record(f"cxx_syntax:{path}", "skipped", message, "compile", missing_tool=tool)
+            return
+        missing = missing_include(message)
         known_headers = {"ggml.h", "ggml-alloc.h", "ggml-backend.h", "ggml-cpp.h",
                          "ggml-cpu.h", "ggml-opt.h", "gguf.h", "llama.h", "build-info.h"}
         if result.returncode == 0:
@@ -159,8 +184,15 @@ def syntax_checks(checkout, scratch, paths, record):
 def verify(inputs):
     checks = []
 
-    def record(name, status, detail, stage="native CC execution"):
-        checks.append(dict(name=name, status=status, stage=stage, detail=detail))
+    def record(name, status, detail, stage="native CC execution", *, missing_tool=None):
+        row = dict(name=name, status=status, stage=stage, detail=detail)
+        if missing_tool is not None:
+            row["missing_tool"] = missing_tool
+        checks.append(row)
+
+    if shutil.which("git") is None:
+        record("git_checkout", "skipped", "Git is required to inspect the checkout.", missing_tool="git")
+        return {"done": False, "checks": checks}
 
     try:
         checkout = Path(inputs["checkout"]).expanduser().resolve(strict=True)
@@ -266,7 +298,8 @@ def verify(inputs):
             record(name, "skipped", "Candidate could not be inspected for this check.")
     if not any(check["stage"] == "compile" for check in checks):
         record("cxx_syntax", "skipped", "Candidate could not be staged for syntax checking.", "compile")
-    return {"done": all(check["status"] != "fail" for check in checks), "checks": checks}
+    done = all(check["status"] != "fail" and "missing_tool" not in check for check in checks)
+    return {"done": done, "checks": checks}
 
 
 def main():

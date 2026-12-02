@@ -1,10 +1,35 @@
 {
   "capabilities": {
-    "evaluate": "tool"
+    "check": {
+      "for": "checker",
+      "kind": "tool"
+    },
+    "evaluate": {
+      "for": "actor",
+      "kind": "tool"
+    }
   },
-  "format": "factory-roles/1",
+  "format": "factory-roles/2",
   "materials": {
-    "method": "method",
-    "trace_schema": "reference"
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "product_check": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "trace_schema": {
+      "for": "both",
+      "kind": "reference"
+    }
   }
 }
