@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 
 const en = {
   title: 'Capability Capsules',
+  libraryTitle: 'CC Library',
   intro: 'Build methods, sealed materials, and run evidence for inference engines.',
   demoMethods: 'Methods used in the recorded runs',
   starred: 'Starred',
@@ -51,6 +52,7 @@ const en = {
   capability: 'Capability',
   version: 'Version',
   release: 'Sealed release digest',
+  releaseIntegrity: 'Release integrity',
   expected: 'Expected SHA-256',
   observed: 'Observed SHA-256',
   verified: 'Verified',
@@ -140,6 +142,7 @@ const en = {
 
 const zh: Record<keyof typeof en, string> = {
   title: '能力胶囊',
+  libraryTitle: '能力胶囊库',
   intro: '推理引擎的构建方法、封存材料和运行证据。',
   demoMethods: '已记录运行所用的方法',
   starred: '重点',
@@ -189,6 +192,7 @@ const zh: Record<keyof typeof en, string> = {
   capability: '能力',
   version: '版本',
   release: '封存版本摘要',
+  releaseIntegrity: '版本完整性',
   expected: '预期 SHA-256',
   observed: '实际 SHA-256',
   verified: '已验证',
