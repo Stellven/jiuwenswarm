@@ -365,6 +365,15 @@ class DockerBoundaryTests(TestCase):
             with self.assertRaises(ValueError):
                 adapters.score_case(REQ, case, Path(tmp), "t0", "t1")
 
+            case["config"]["max_tokens"] = 1
+            raw["response"].update(content="yes", tokens_predicted=1)
+            for cap in (True, 1.0):
+                with self.subTest(invalid_request_cap=cap):
+                    raw["request"]["n_predict"] = cap
+                    (p / "response.json").write_text(json.dumps(raw))
+                    with self.assertRaisesRegex(ValueError, "mismatched prediction"):
+                        adapters.score_case(REQ, case, Path(tmp), "t0", "t1")
+
     def test_benchy_rejects_inflated_summary_coverage_gaps_and_duplicates(self):
         cfg = {"pp": 32, "tg": 8, "runs": 1}
         row = {
@@ -400,6 +409,34 @@ class DockerBoundaryTests(TestCase):
                 with self.assertRaises(ValueError):
                     adapters._speed(p, cfg)
             save(events)
+            for field, value in (
+                ("concurrency", True), ("context_size", False), ("prompt_size", 32.0),
+                ("response_size", 8.0), ("is_context_prefill_phase", 0),
+            ):
+                with self.subTest(summary_field=field):
+                    changed = {**data, "benchmarks": [{**row, field: value}]}
+                    (p / "benchy.json").write_text(json.dumps(changed))
+                    with self.assertRaisesRegex(ValueError, "workload mismatch"):
+                        adapters._speed(p, cfg)
+            (p / "benchy.json").write_text(json.dumps(data))
+            for index, field, value in (
+                (1, "prompt_size", 32.0), (1, "response_size", 8.0),
+                (2, "prompt_tokens", 1.5), (2, "prompt_tokens", True),
+                (2, "total_tokens", 2.5), (2, "total_tokens", True),
+            ):
+                with self.subTest(event_index=index, event_field=field, value=value):
+                    changed = list(events)
+                    changed[index] = {**events[index], field: value}
+                    save(changed)
+                    with self.assertRaises(ValueError):
+                        adapters._speed(p, cfg)
+            save(events)
+            for invalid_id in (False, 0.0):
+                with self.subTest(prompt_id=invalid_id):
+                    (p / "prompts.jsonl").write_text(json.dumps({"request_id": invalid_id, "sha256": "a" * 64}))
+                    with self.assertRaisesRegex(ValueError, "prompt identity"):
+                        adapters._speed(p, cfg)
+            (p / "prompts.jsonl").write_text(json.dumps({"request_id": 0, "sha256": "a" * 64}))
             row["pp_throughput"]["mean"] = 900
             (p / "benchy.json").write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "summary differs"):
@@ -500,6 +537,27 @@ class DockerBoundaryTests(TestCase):
             with self.assertRaisesRegex(ValueError, "missing benchmark samples for decode_tok_s"):
                 adapters.score_case(REQ, case, root, "t0", "t1")
 
+            # A summary cannot supply a decode sample for an early one-token completion.
+            row["tg_throughput"] = {"mean": 123, "values": [123]}
+            save_benchmark()
+            with self.assertRaisesRegex(ValueError, "decode_tok_s"):
+                adapters.score_case(REQ, case, root, "t0", "t1")
+
+            # TTFT still covers both runs when only the second has a decode interval.
+            cfg["runs"] = 2
+            events[3:3] = [{**events[1], "request_id": 1}, {**events[2], "request_id": 1, "total_tokens": 3}]
+            (directory / "prompts.jsonl").write_text("\n".join(
+                json.dumps(dict(request_id=i, sha256="a" * 64)) for i in (0, 1)
+            ))
+            row["e2e_ttft"] = {"mean": 100, "values": [110, 90]}
+            row["tg_throughput"] = {"mean": 123, "values": [123, 123]}
+            save_benchmark()
+            with self.assertRaisesRegex(ValueError, "decode_tok_s"):
+                adapters.score_case(REQ, case, root, "t0", "t1")
+            case["metrics"] = ["ttft_ms"]
+            observations, _ = adapters.score_case(REQ, case, root, "t0", "t1")
+            self.assertEqual([(o["value"], o["sample_count"]) for o in observations], [(100, 2)])
+
     def test_infer_check_replays_native_scores_and_rejects_missing_responses(self):
         case = {
             "id": "repeat",
@@ -530,6 +588,12 @@ class DockerBoundaryTests(TestCase):
             observations, checks = adapters.score_case(REQ, case, root, "t0", "t1")
             self.assertEqual(observations[0]["value"], 0.5)
             self.assertEqual(checks[0]["status"], "fail")
+            for field, value in (("identical_count", True), ("identical_count", 1.0), ("num_runs", 2.0)):
+                with self.subTest(invalid_summary_field=field, value=value):
+                    changed = {**raw, "summary": {**raw["summary"], field: value}}
+                    (path / "determinism.json").write_text(json.dumps(changed))
+                    with self.assertRaisesRegex(ValueError, "score/coverage"):
+                        adapters.score_case(REQ, case, root, "t0", "t1")
             raw["samples"].pop()
             (path / "determinism.json").write_text(json.dumps(raw))
             with self.assertRaisesRegex(ValueError, "missing responses"):

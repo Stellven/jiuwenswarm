@@ -130,18 +130,20 @@ def _rows(path):
             yield json.loads(line)
 
 
+def _matches_counts(record, expected):
+    # JSON booleans and fractional numbers must not compare equal to integer counts.
+    return all(type(record.get(key)) is int and record[key] == value for key, value in expected.items())
+
+
 def _speed(directory, cfg, metrics=BENCHY_METRICS):
     data = _bounded_json(directory / "benchy.json")
     if data["version"] != "0.4.0" or len(data["benchmarks"]) != 1:
         raise ValueError("benchy version or configuration count differs")
     row = data["benchmarks"][0]
-    if (
-        row["context_size"],
-        row["prompt_size"],
-        row["response_size"],
-        row["concurrency"],
-        row["is_context_prefill_phase"],
-    ) != (0, cfg["pp"], cfg["tg"], 1, False):
+    sizes = {"prompt_size": cfg["pp"], "response_size": cfg["tg"]}
+    if row.get("is_context_prefill_phase") is not False or not _matches_counts(
+        row, {**sizes, "context_size": 0, "concurrency": 1}
+    ):
         raise ValueError("benchy workload mismatch")
     starts, ends, prompt_ids = set(), set(), set()
     header = complete = False
@@ -160,18 +162,20 @@ def _speed(directory, cfg, metrics=BENCHY_METRICS):
             key = event["request_id"]
             if type(key) is not int or key in group or len(group) >= cfg["runs"]:
                 raise ValueError("invalid request identity or cardinality")
-            if kind == "request_start" and (event["prompt_size"], event["response_size"]) != (
-                cfg["pp"],
-                cfg["tg"],
-            ):
+            if kind == "request_start" and not _matches_counts(event, sizes):
                 raise ValueError("unexpected submitted work")
-            if kind == "request_end" and (
-                key not in starts
-                or event.get("error")
-                or not 1 <= event["total_tokens"] <= cfg["tg"]
-                or not event["prompt_tokens"] > 0
-            ):
-                raise ValueError("incomplete generation")
+            if kind == "request_end":
+                if (
+                    key not in starts
+                    or event.get("error")
+                    or type(event.get("total_tokens")) is not int
+                    or not 1 <= event["total_tokens"] <= cfg["tg"]
+                    or type(event.get("prompt_tokens")) is not int
+                    or event["prompt_tokens"] <= 0
+                ):
+                    raise ValueError("incomplete generation")
+                if "decode_tok_s" in metrics and event["total_tokens"] < 2:
+                    raise ValueError("missing benchmark samples for decode_tok_s: only one token generated")
             group.add(key)
         if kind == "bench_complete":
             if event["status"] != "ok":
@@ -179,8 +183,10 @@ def _speed(directory, cfg, metrics=BENCHY_METRICS):
             complete = True
     for p in _rows(directory / "prompts.jsonl"):
         if (
-            p["request_id"] in prompt_ids
+            type(p.get("request_id")) is not int
+            or p["request_id"] in prompt_ids
             or p["request_id"] not in starts
+            or not isinstance(p.get("sha256"), str)
             or not re.fullmatch("[0-9a-f]{64}", p["sha256"])
         ):
             raise ValueError("missing or duplicate prompt identity")
@@ -270,8 +276,7 @@ def score_case(request, case, evidence_dir, started_utc, finished_utc):
         summary = raw["summary"]
         if (
             summary["prompt_id"] != case["id"]
-            or summary["identical_count"] != same
-            or summary["num_runs"] != len(samples)
+            or not _matches_counts(summary, {"identical_count": same, "num_runs": len(samples)})
             or not math.isclose(_number(summary["determinism_score"]), score, abs_tol=1e-10)
         ):
             raise ValueError("infer-check score/coverage differs from native responses")
@@ -284,7 +289,7 @@ def score_case(request, case, evidence_dir, started_utc, finished_utc):
         response = raw["response"]
         if (
             raw["request"]["prompt"] != cfg["prompt"]
-            or raw["request"]["n_predict"] != cfg["max_tokens"]
+            or not _matches_counts(raw["request"], {"n_predict": cfg["max_tokens"]})
             or not isinstance(response["content"], str)
             or not response["content"]
             or response.get("truncated") is not False

@@ -23,3 +23,5 @@ current verification covers delivery failures, sample completeness and Docker
 cleanup recovery. Physical Docker and cross-host execution remain open.
 
 The additional checks cover a damaged download cache, interrupted delivery, exact container identity, partial exports and metric-specific scoring. [Verification record](../../../../specs/lab-control-v04/tasks.md#repeated-transport-docker-and-scoring-verification).
+
+The [December 2 checks](../../../../specs/lab-control-v04/tasks.md#december-2-pre-pr-checks) cover malformed benchmark records, randomized model results and the current physical Docker qualification status.

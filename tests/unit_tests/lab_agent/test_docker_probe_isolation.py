@@ -1,9 +1,11 @@
 """Check the effective Docker host boundary independently of a successful probe return."""
 
 import copy
+import io
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
 
@@ -154,9 +156,6 @@ class ProbeIsolationTests(unittest.TestCase):
         self.assertEqual(list(self.evidence.iterdir()), [])
 
     def test_docker_stderr_byte_budget_preserves_bounded_prefix(self):
-        import io
-        import sys
-
         stdout, stderr = io.BytesIO(), io.BytesIO()
         with self.assertRaisesRegex(ValueError, "byte budget"):
             docker_backend._command(
@@ -167,3 +166,19 @@ class ProbeIsolationTests(unittest.TestCase):
             )
         self.assertEqual(stderr.getvalue(), b"x" * 25)
         self.assertFalse(stdout.getvalue())
+
+    def test_docker_unredirected_stderr_shares_stdout_byte_budget(self):
+        command = [sys.executable, "-c", "import os; os.write(1, b'OK'); os.write(2, b'warn')"]
+        self.assertEqual(docker_backend._command(command, limit=6), b"OK")
+        with self.assertRaisesRegex(ValueError, "byte budget"):
+            docker_backend._command(command, limit=5)
+
+    def test_docker_stderr_only_command_obeys_byte_budget(self):
+        command = [sys.executable, "-c", "import os; os.write(2, b'x' * 32768)"]
+        with self.assertRaisesRegex(ValueError, "byte budget"):
+            docker_backend._command(command, limit=1024)
+
+    def test_docker_stderr_at_limit_preserves_command_error(self):
+        command = [sys.executable, "-c", "import sys; sys.stderr.write('failed'); sys.exit(2)"]
+        with self.assertRaisesRegex(docker_backend.CommandError, "^failed$"):
+            docker_backend._command(command, limit=6)

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deploy.lab_agent.offline_demo import FixtureBackend, setup, run as offline_run
+from jiuwenswarm.lab_agent import docker_backend as docker
 from jiuwenswarm.lab_agent.evidence import manifest_digest
 from jiuwenswarm.lab_agent.service import Deferred, host_lock, verify_received_report
 
@@ -76,6 +77,53 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(self.j.next_job())
         with self.assertRaises(ValueError):
             self.agent.cache.evict(self.req["arms"][0]["model"])
+
+    def test_missing_model_after_network_creation_is_cleaned_and_reported(self):
+        backend = docker.DockerBackend(self.cfg)
+        backend.conf.update(model_file="missing.gguf", driver_version="1.0", gpu_name="NVIDIA GB10")
+        self.agent.backend = backend
+        network_id = "a" * 64
+        network = {}
+
+        def docker_cli(kind, action, *args, **kwargs):
+            if action == "ls":
+                return network.get("Id", "").encode() if kind == "network" else b""
+            self.assertEqual(kind, "network")
+            if action == "create":
+                labels = dict(val.split("=", 1) for flag, val in zip(args, args[1:]) if flag == "--label")
+                network.update(Id=network_id, Name=args[-1], Internal=True, Labels=labels)
+                return network_id.encode()
+            self.assertEqual(args, (network_id,))
+            if action == "rm":
+                self.assertEqual(network.pop("Id"), network_id)
+                return b""
+            self.assertEqual(action, "inspect")
+            if "Id" not in network:
+                raise docker.CommandError("No such network")
+            return json.dumps([network]).encode()
+
+        host = {"ready": True, "adapter_versions": {"smoke": "1"}, "reasons": []}
+        with (
+            patch.object(backend, "doctor", return_value=host),
+            patch.object(backend, "_gpu"),
+            patch.object(docker, "_docker", side_effect=docker_cli),
+            patch.object(docker, "_command", return_value=b"0"),
+            patch.object(docker.telemetry, "available_memory", return_value=2**32),
+        ):
+            self.agent.submit(self.req)
+            self.assertTrue(self.agent.once())
+
+        rows = {row["kind"]: row for row in self.j.resources(self.attempt)}
+        self.assertEqual(set(rows), {"network", "scratch"})
+        self.assertEqual(rows["network"]["object_id"], network_id)
+        self.assertTrue(all(row["state"] == "removed" for row in rows.values()))
+        self.assertFalse((self.agent.scratch / rows["scratch"]["name"]).exists())
+        report = self.agent.evidence.pending_report(self.attempt)
+        self.assertEqual(report["execution_outcome"], "failed")
+        self.assertEqual(report["reason"], "pinned model entry absent")
+        self.assertEqual(report["cleanup_status"], "clean")
+        self.assertEqual(report["machine_readiness"], "ready")
+        self.assertTrue(verify_received_report(self.req, report, self.agent.evidence.manifest(self.attempt)))
 
     def test_orphan_inventory_quarantines_fresh_journal(self):
         with patch.object(self.backend, "ownership_inventory", return_value=["existing-object"]):

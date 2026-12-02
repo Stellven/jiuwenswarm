@@ -57,7 +57,7 @@ class CommandError(RuntimeError):
 
 
 def _command(args, *, timeout=8, data=b"", out=None, err_out=None, limit=MIB, guard=None):
-    """Bound RAM and output bytes even for a malfunctioning Docker CLI or workload."""
+    """Limit combined stdout and stderr bytes, including streams without a file sink."""
     if timeout <= 0:
         raise TimeoutError("phase deadline elapsed")
     deadline = time.monotonic() + timeout
@@ -98,18 +98,15 @@ def _command(args, *, timeout=8, data=b"", out=None, err_out=None, limit=MIB, gu
                         if not chunk:
                             sel.unregister(key.fileobj)
                         else:
-                            if key.fileobj is proc.stderr:
-                                stderr.extend(chunk[: max(0, 8192 - len(stderr))])
-                                if err_out is None:
-                                    continue
-                                sink = err_out
-                            else:
-                                sink = out
                             kept = chunk[:max(0, limit - total)]
-                            if sink is not None:
-                                sink.write(kept)
-                            else:
+                            if key.fileobj is proc.stderr:
+                                stderr.extend(kept[:max(0, 8192 - len(stderr))])
+                                if err_out is not None:
+                                    err_out.write(kept)
+                            elif out is None:
                                 stdout.extend(kept)
+                            else:
+                                out.write(kept)
                             total += len(chunk)
                             if total > limit:
                                 raise ValueError("command output exceeds byte budget")

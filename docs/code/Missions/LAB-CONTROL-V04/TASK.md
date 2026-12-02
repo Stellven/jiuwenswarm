@@ -48,3 +48,5 @@ scores. Verification of completed sample reports includes the repeats in the
 sealed plan. The model-score mapping applies to the ordinary factory mailbox.
 
 Spark collection verifies HTTP attachment bytes before immutable registration and can retry an interrupted transfer under the original lease. [Transport and scoring verification](../../../../specs/lab-control-v04/tasks.md#repeated-transport-docker-and-scoring-verification).
+
+The ordinary model mailbox uses strict integer workload and token fields when verifying native llama-benchy measurements. [December 2 verification](../../../../specs/lab-control-v04/tasks.md#december-2-pre-pr-checks).

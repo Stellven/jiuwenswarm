@@ -22,7 +22,7 @@
   },
   "grants": {
     "offline-fixture-grant": {
-      "request_sha256": "7684756b905f53dd1956ec5eec4aa757a04a1258559c13f22199341134e04eff",
+      "request_sha256": "56131aef593fed329dfa4a00b9d52eebed9ac07d7fabbee744839930188cd416",
       "not_before": "2026-01-01T00:00:00Z",
       "expires_at": "2026-01-02T00:00:00Z"
     }

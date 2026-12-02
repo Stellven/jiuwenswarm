@@ -131,6 +131,51 @@ authentication and two completed v0.4 probe exchanges. The production
 server-to-Spark route and real Docker/GPU execution still await qualification.
 The v0.4 Spark plan currently binds only the registered CPU screening probe.
 
+### December 2 pre-PR checks
+
+The Spark model scorer requires integers for native llama-benchy request IDs,
+workload sizes and token counts, and a boolean for the prefill flag. Corrected
+offline policy and receipt examples include the new scorer digest. The seeded
+check rejected 312 malformed field substitutions while retaining the valid
+one-token TTFT case. Twenty-four fresh GSM8K and infer-check fixture exchanges
+returned the expected pass and fail results and matching custody receipts.
+These checks used controlled model outputs. On the CPU screening path, both
+HTTP and HTTPS exchanges preserved the nine attachments per request and
+released the target. On gn100-730a the Agent could access the Docker daemon,
+but the local image inventory was empty and the NVIDIA runtime was absent.
+
+The Docker command byte limit now includes stderr even when the caller only
+collects stdout. Tests reproduced the overflow before the fix and cover the
+exact limit, a one-byte combined overflow, stderr-only overflow and ordinary
+command errors. A supervisor regression removes the owned network and scratch
+directory when model setup fails, and verifies the resulting failure report.
+Two CPU probe attempts over HTTP and two over HTTPS used a simulated Docker
+CLI. Each delivered nine hash-verified attachments and a matching custody
+receipt, and the target returned to ready.
+
+The scorer also checks the tokens actually generated before accepting a decode
+rate. In llama-benchy 0.4.0, a one-token completion supplies a TTFT sample
+and no decode interval. A fixture mixing one-token and three-token responses
+retained both TTFT samples and rejected a claimed two-sample decode result.
+Infer-check summary counts and the recorded smoke and diagnostic token limits
+must be integers. The seven shipped examples reproduced with updated hashes
+and the original expired fixture grant.
+
+On the corrected checkout, 168 Agent tests passed with one opt-in physical
+container test skipped, all 404 selected factory Lab tests passed, and all
+17 pinned mailbox checks passed. The Manager stored both passing and failing
+model-fixture reports across 24 exchanges. Replaying a receipt kept the
+original attempt. The v0.4 browser fixture showed both CPU requests and their
+receipts after refresh. The ARM64 client dependencies installed from the
+locked wheels and passed `pip check`. Cross-host transport, live container
+cleanup under the service account, and GPU benchmarking remain unqualified.
+
+Full factory discovery (`tests/factory`) with Node and TLC available gave
+2,284 passes, two failures and three skips. The expert-scale wiring and Muse
+NVFP4 reader tests both expect capsule version 1.2.0. Their declarations
+specify 1.2.1. Both assertions also failed on the clean Manager base
+`e811ed40b`.
+
 ## Final acceptance — 2026-12-01
 
 **Step 1 is COMPLETE and ACCEPTED under the user's explicit final acceptance
