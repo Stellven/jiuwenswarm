@@ -7,7 +7,7 @@ import { canonicalJSON, digest } from '../../../rsi/records/index.js';
 import { observeFactory } from '../observer.js';
 import { ttftMappingSchema } from '../ttft.js';
 
-function writeRun(home, sourceHome, task, { baseline = false, editReport } = {}) {
+function writeRun(home, sourceHome, task, { baseline = false, editReport, metric, idemKey = 'first' } = {}) {
   mkdirSync(home, { recursive: true });
   const db = new DatabaseSync(join(home, 'factory.sqlite'));
   try {
@@ -34,7 +34,10 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport } = {})
     const arm = baseline ? 'A' : 'C3';
     const alternate = arm === 'A' ? 'C3' : 'A';
     const test_id = 'timing';
-    const request = 'p512';
+    const request = metric?.aggregation === 'single' ? null : 'p512';
+    const quantity = metric?.quantity ?? 'client_ttft_ms';
+    const higherIsBetter = metric?.direction === 'higher';
+    const value = baseline === higherIsBetter ? 20 : 10;
     const lab = { kind: 'operator', name: 'example-lab' };
     const contract = { id: 'contract', sha256: digest('contract content') };
     const lab_task = {
@@ -42,7 +45,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport } = {})
       constraints: { lab_profile: 'spark-gb10' },
       arms: { [arm]: { subject: arm }, [alternate]: { subject: alternate } },
       tests: [
-        { id: test_id, arms: [arm], measure: ['client_ttft_ms'], requests: [request] },
+        { id: test_id, arms: [arm], measure: [quantity], ...(request ? { requests: [request] } : {}) },
         { id: 'output-parity', arms: [arm], check: 'output-match' },
         { id: 'other-check', arms: [arm, alternate], check: 'shared-output-match' },
         { id: 'skipped', arms: [arm], check: 'resource-use' },
@@ -65,7 +68,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport } = {})
     const package_id = 'labpkg-' + digest(pkg).slice(0, 32);
     const packageArtifact = 'lab-package:' + package_id;
     put(packageArtifact, { ...pkg, package_id });
-    const idem_key = 'first';
+    const idem_key = idemKey;
     const request_id = 'labreq-' + digest([task, package_id, idem_key].join('\0')).slice(0, 24);
     observation.run(task, request_id + ':request', 'lab_request',
       JSON.stringify({ request_id, package_id, idem_key, release_digest, contract: contract.id, lab_task_id: lab_task.lab_task_id }),
@@ -76,8 +79,8 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport } = {})
       setup: { profile: 'spark-gb10', runner: 'streamed requests', deviations: [] },
       admission: { schema: 'factory.admission/1', decision: 'admitted', release_digest,
         launch_digest: releaseDocument.launch.digest, request_id, package_id, contract_sha256: contract.sha256 },
-      results: [{ test_id, arm, request, metric: 'client_ttft_ms', unit: 'ms',
-        samples: baseline ? [9, 10, 11] : [19, 20, 21] }],
+      results: [{ test_id, arm, ...(request ? { request } : {}), metric: quantity, unit: metric?.unit ?? 'ms',
+        ...(metric?.aggregation === 'single' ? { statistic: 'single', value } : { samples: [value - 1, value, value + 1] }) }],
       checks: [{ test_id: 'output-parity', check: 'output-match', arm, verdict: 'pass' },
         { test_id: 'other-check', check: 'shared-output-match', arm: alternate, verdict: 'pass' },
         { test_id: 'skipped', check: 'resource-use', verdict: 'pass' }],
@@ -96,7 +99,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport } = {})
       hardware_ref: ref('spark-host-1'), environment_ref: ref('frozen-spark-environment'),
       workload_ref: ref('pinned-p512-inputs'), protocol_ref: ref('unprofiled-warm-requests'),
       model_ref: ref('pinned-model'), boundary: 'client_send_to_first_streamed_token',
-      aggregation: 'median', profiler_attached: false,
+      aggregation: 'median', profiler_attached: false, ...metric,
     };
   } finally {
     db.close();
@@ -104,7 +107,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport } = {})
 }
 
 export async function createTTFTFixture(t, {
-  python = process.env.RSI_TEST_PYTHON, editReport, originHome = '/original/factory',
+  python = process.env.RSI_TEST_PYTHON, editReport, originHome = '/original/factory', metric, reproductionKey,
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'rsi-ttft-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -114,10 +117,11 @@ export async function createTTFTFixture(t, {
   const observerWorkspace = join(directory, 'observer');
   const pinnedOrigin = originHome ?? factoryHome;
   const originPath = pinnedOrigin.startsWith('/') ? posix : win32;
-  const baseline = writeRun(factoryHome, pinnedOrigin, 'baseline-task', { baseline: true });
-  const pair = (scheduler, task) => ({
+  const baseline = writeRun(factoryHome, pinnedOrigin, 'baseline-task', { baseline: true, metric });
+  const pair = (scheduler, task, idemKey) => ({
     target_ref: { id: 'target/engine', sha256: digest('target/engine') },
-    measurement: writeRun(join(factoryHome, scheduler), originPath.join(pinnedOrigin, scheduler), task, { editReport }),
+    measurement: writeRun(join(factoryHome, scheduler), originPath.join(pinnedOrigin, scheduler), task,
+      { editReport, metric, idemKey }),
     baseline: structuredClone(baseline),
   });
   const measurements = [
@@ -125,8 +129,8 @@ export async function createTTFTFixture(t, {
     pair('sched-two', 'task-two'),
     pair('sched-three', 'task-one'),
   ];
-  const reproduction = pair('sched-reproduction', 'reproduction-task');
-  const measurementMapping = { schema: ttftMappingSchema, measurements };
+  const reproduction = pair('sched-reproduction', 'reproduction-task', reproductionKey);
+  const measurementMapping = { schema: metric ? 'software-factory-rsi/m2-metric-mapping/1' : ttftMappingSchema, measurements };
   const developmentRunIds = [baseline.run_id, ...measurements.map(pair => pair.measurement.run_id),
     reproduction.measurement.run_id];
   const mappingPath = join(directory, 'mapping.json');

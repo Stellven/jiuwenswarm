@@ -46,13 +46,17 @@ The review is an operator-approved JSON file with schema `software-factory-rsi/m
 | Field | Contents |
 | --- | --- |
 | `development_run_ids` | Explicit development run IDs. Include the approved runs that supply observations, baselines and any independent reproduction. |
-| `mapping` | Reviewed client TTFT measurement and baseline pairs, including report and condition pins. See the [TTFT mapping](integrations/m2/ttft.md). |
+| `mapping` | Reviewed measurement and baseline pairs with pinned metric semantics, report cells and conditions. See the [metric mappings](integrations/m2/ttft.md). |
 | `targets` | One entry per reviewed target. Supply its immutable `target_ref` matching the measurement pairs, `kind` (`cc`, `planner` or `verifier`), object `id`, exact repository-relative source `paths`, and full approved Git commit ID in `factory_revision`. Supply a fraction from 0 to 1 in `headroom_minimum` and parent checks as `mandatory_checks` entries with `test_id` and `check`. Optional `reproduction` uses the same pair format as `mapping` and selects a separate run under the same conditions with the same baseline. |
 | `diagnosis_cost`, `session_cost` | Planned upper bounds for `spark_time_h`, `tokens`, `model_calls`, and `hidden_loop_queries`. Use explicit zeroes for resources the proposed work does not require. |
 
 Assessment matches persistent observer receipts against digested Factory records before comparing finished development runs. The controller can verify bounded run-read readiness and advance from A0 to A1 with a published map, verified scoped run evidence and an active human budget that permits A1. Candidate assessments retain five results for recurrence, independent reproduction, measured headroom, mandatory parent behavior, and available budget. TTFT headroom is the difference between the reproduced median and the baseline median, divided by the reproduced median. A passing assessment returns a durable opportunity reference in `opportunities`. Missing evidence returns a gap in `unavailable` or a `NEEDS_REVIEW` candidate, and a failed opening condition can return `NO_ATTEMPT`. Verifier cases use confirmed RSI memory, a Verifier request or human escalation.
 
 The `inspections` list summarizes source evidence for reviewed targets with verified observations and available budget, including Verifiers. Resolve an inspection's `ref` or an assessment's `inspection_ref` with the controller workspace's [`Store`](rsi/index.js) to read its cited lines and gaps. Each citation identifies a file, line, and SHA-256 at the operator-approved Git commit, even when the checkout has local changes. Establishing which code a run used requires verified lineage and a run decision record. Assessment ends after reading the existing evidence and recording findings in the controller workspace.
+
+## Request a Lab reproduction
+
+Use `rsi reproduce` on the Intel PC's producer host to reproduce an approved metric on one Spark. The controller journals the request and budget reservation before using the existing Lab Manager. After restart, it recovers the original request and verifies the Factory report against the PR04 observer receipt. See the [review format, commands and status](integrations/m2/reproduction.md).
 
 ## Policy and compatibility
 
@@ -64,4 +68,4 @@ The numbered policy documents and [decision register](DECISIONS.md) describe bot
 
 From this directory, run `npm test` and `npm run verify:policy`. Both run offline. The latter checks the ten policy sections and versioned skill files against the imported SHA-256 manifest.
 
-Run `node --test integrations/m2/adapter.test.mjs integrations/m2/assess.test.mjs` for the M2 trace, receipt, TTFT mapping and host assessment. Set `RSI_TEST_PYTHON` to select the Python interpreter for these tests. The [opportunity assessment verification](specs/rsi-m2-opportunity/tasks.md) lists the local fixtures and the installation checks that remain open.
+Run `node --test integrations/m2/*.test.mjs` for the M2 adapter, assessment and reproduction lifecycle tests. Set `RSI_TEST_PYTHON` to select the Python interpreter. The [Lab reproduction verification](specs/rsi-m2-reproduction/tasks.md) includes the Linux HTTP and CLI tests and the hardware acceptance procedure.

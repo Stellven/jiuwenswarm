@@ -1,6 +1,6 @@
 import { ensure } from './errors.js';
 import { canonicalJSON, deepFreeze, validateReference, digest, createRecord } from '../records/index.js';
-import { sameRef, validateReceipt } from '../adapters/index.js';
+import { sameRef, validateMutationRequest, validateReceipt } from '../adapters/index.js';
 import { MemoryIntegration } from './memory-integration.js';
 import { normalizeMemoryProvenance } from '../memory/index.js';
 import { resolveSkillRef, resolveActiveSkills, validateSkillRevision } from '../skills/index.js';
@@ -26,6 +26,11 @@ export class Controller {
     this.#memory=new MemoryIntegration(this);
   }
   status() { return deepFreeze(clone(this.state)); }
+  refresh() {
+    const latest=this.store.events({type:'controller_state'}).findLast(event=>event.payload.factoryId===this.factoryId);
+    if(latest)this.state=clone(latest.payload);
+    return this.status();
+  }
   _commit(fn) { const previous=this.state; this.state=clone(previous); try { const result=this.store.transaction(()=>{const latest=this.store.events().filter(e=>e.type==='controller_state'&&e.payload.factoryId===this.factoryId).at(-1);ensure(!latest||same(latest.payload,previous),'STALE_CONTROLLER','Another controller committed state; reopen and reconcile before retry'); const v=fn(); this.store.appendEvent('controller_state',this.state); return v; }); return result; } catch(e) {this.state=previous; throw e;} }
   _budget() { const b=this.state.budget; ensure(b,'BUDGET_REQUIRED','A human budget is required'); ensure(Date.parse(b.expires_at)>this.now(),'BUDGET_EXPIRED','Budget expired'); return b; }
   _session(id) { const s=this.state.sessions[id]; ensure(s,'UNKNOWN_SESSION','Session not found'); return s; }
@@ -49,6 +54,12 @@ export class Controller {
     return {ref,producer:record.producer,visibility:record.visibility,payload:proof};
   }
   openObservedOpportunity(candidate, reproductionRef, costs = {}) {
+    const prepared=this._observedOpportunity(candidate,reproductionRef,costs);
+    if (!prepared.record) return {decision:prepared.decision,ref:prepared.ref};
+    const ref=this._commit(()=>this._retainObservedOpportunity(prepared));
+    return {decision:prepared.decision,ref};
+  }
+  _observedOpportunity(candidate, reproductionRef, costs) {
     const target = this.store.resolve(candidate.target_ref);
     ensure(target.kind==='target'&&target.factory_id===this.factoryId&&target.visibility==='development',
       'INVALID_OBSERVATION_TARGET','Observation needs the exact visible factory target');
@@ -81,16 +92,49 @@ export class Controller {
         'INVALID_OBSERVATION_REFERENCE','Opportunity evidence must be visible in the current factory');
       refs.push(optional);
     }
-    const ref = this._commit(() => {
-      const ref = this.store.put(createRecord({
-        id:`opened/${digest([this.factoryId,candidate.id])}`,kind:'opportunity',factory_id:this.factoryId,
-        created_at:new Date(this.now()).toISOString(),payload:decision,refs
-      }));
-      this.state.opportunityOpenings ??= {};
-      this.state.opportunityOpenings[candidate.id] = {ref,reproductionRef:reproduction.ref};
-      return ref;
+    return {decision,ref:null,reproductionRef:reproduction.ref,record:createRecord({
+      id:`opened/${digest([this.factoryId,candidate.id])}`,kind:'opportunity',factory_id:this.factoryId,
+      created_at:new Date(this.now()).toISOString(),payload:decision,refs
+    })};
+  }
+  _retainObservedOpportunity(prepared) {
+    if (!prepared.record) return prepared.ref;
+    const ref=this.store.put(prepared.record);
+    this.state.opportunityOpenings ??= {};
+    this.state.opportunityOpenings[prepared.decision.id]={ref,reproductionRef:prepared.reproductionRef};
+    return ref;
+  }
+  finishObservedOpportunity({operationKey,candidate,reproductionRef,sessionCost,outcome,retain}) {
+    const op=this.state.operations[operationKey];
+    ensure(op?.operation==='submit_lab_experiment'&&['completed','failed','cancelled'].includes(op.status),
+      'OUTCOME_UNKNOWN','A terminal Lab operation is required');
+    const s=this._session(op.sessionId);
+    ensure(s.diagnostic&&!CLOSED.has(s.status)&&same(s.targetRef,candidate.target_ref),
+      'WRONG_TRANSITION','An active diagnostic session for the candidate is required');
+    ensure(!reproductionRef||op.status==='completed','WRONG_TRANSITION','Reproduction evidence needs a completed operation');
+    ensure(['UNEVALUATED_CANDIDATE','ERROR','CANCELLED','INVALID'].includes(outcome),
+      'WRONG_TRANSITION','Invalid diagnostic outcome');
+    // Dispatch has already reserved the diagnosis cost. Count this session as
+    // the existing diagnosis when checking capacity for a subsequent session.
+    const diagnosisCost=Object.fromEntries(RESOURCES.map(key=>[key,0]));
+    const prepared=this._observedOpportunity(candidate,reproductionRef,{diagnosisCost,sessionCost,sessionId:s.id});
+    return this._commit(()=>{
+      const ref=this._retainObservedOpportunity(prepared);
+      const result=retain(prepared.decision,ref);
+      const current=this._session(s.id);
+      current.status=outcome;
+      current.closedAt=new Date(this.now()).toISOString();
+      current.result=clone(result);
+      return deepFreeze(clone(result));
     });
-    return {decision,ref};
+  }
+  noteDiagnosticPoll(key,status,reason) {
+    const op=this.state.operations[key];
+    ensure(op?.workerManaged,'UNKNOWN_OPERATION','A worker-owned diagnostic operation is required');
+    if(op.status!==status || CLOSED.has(this._session(op.sessionId).status)) return;
+    const note=reason?{status,reason}:null;
+    if(same(note,op.pollNote??null)) return;
+    this._commit(()=>{this.state.operations[key].pollNote=note;});
   }
   // These configuration/write methods are trusted-host APIs, never model tools.
   setMemoryProvenance(provenance,targets={}) {
@@ -255,7 +299,27 @@ export class Controller {
     const s={...clone(input),startedAt:new Date(this.now()).toISOString(),budgetRef:clone(this.state.budgetRef),scope,status:'prepared',target:clone(target),profile:clone(p),objectId:id,judges:clone(judges),standing:null,eligibleForAutonomy:true,spent:Object.fromEntries(RESOURCES.map(k=>[k,0])),attempts:[],noProgress:0,paused:false};
     s.memoryProvenance=this.#memory.provenance(s);this._commit(()=>{this.state.sessions[s.id]=s;}); return deepFreeze(clone(s));
   }
-  startDiagnosticSession(input) {sessionInput(input);this._level(1);const b=this._budget();ensure(input?.id&&!this.state.sessions[input.id],'REPEATED_SESSION','Diagnostic session id required');for(const key of ['targetRef','profileRef','mapRef','policyRef','adapterRef'])ensure(this.store.resolve(input[key]).factory_id===this.factoryId,'FACTORY_MISMATCH','Diagnostic pin belongs to another factory');ensure(Array.isArray(input.improverRefs)&&input.improverRefs.length,'UNFROZEN_SESSION','Improver versions required');input.improverRefs.forEach(r=>this.store.resolve(r));this._checkActiveSkillPins(input.improverRefs);ensure(Object.values(this.state.sessions).filter(s=>!CLOSED.has(s.status)).length<b.concurrent_sessions,'CONCURRENCY_LIMIT','Concurrent session limit reached');this._commit(()=>{this.state.sessions[input.id]={...clone(input),budgetRef:clone(this.state.budgetRef),scope:'factory',diagnostic:true,status:'diagnosing',standing:null,spent:Object.fromEntries(RESOURCES.map(k=>[k,0])),attempts:[],paused:false};});return this.status().sessions[input.id];}
+  _prepareDiagnosticSession(input) {
+    sessionInput(input);
+    this._level(1);
+    const budget=this._budget();
+    ensure(input?.id&&!this.state.sessions[input.id],'REPEATED_SESSION','Diagnostic session id required');
+    for(const key of ['targetRef','profileRef','mapRef','policyRef','adapterRef']) {
+      ensure(this.store.resolve(input[key]).factory_id===this.factoryId,'FACTORY_MISMATCH','Diagnostic pin belongs to another factory');
+    }
+    ensure(Array.isArray(input.improverRefs)&&input.improverRefs.length,'UNFROZEN_SESSION','Improver versions required');
+    input.improverRefs.forEach(ref=>this.store.resolve(ref));
+    this._checkActiveSkillPins(input.improverRefs);
+    const active=Object.values(this.state.sessions).filter(session=>!CLOSED.has(session.status));
+    ensure(active.length<budget.concurrent_sessions,'CONCURRENCY_LIMIT','Concurrent session limit reached');
+    return {...clone(input),budgetRef:clone(this.state.budgetRef),scope:'factory',diagnostic:true,status:'diagnosing',
+      standing:null,spent:Object.fromEntries(RESOURCES.map(key=>[key,0])),attempts:[],paused:false};
+  }
+  startDiagnosticSession(input) {
+    const session=this._prepareDiagnosticSession(input);
+    this._commit(()=>{this.state.sessions[session.id]=session;});
+    return this.status().sessions[session.id];
+  }
   _pins(s) { for(const k of ['targetRef','profileRef','mapRef','policyRef','adapterRef']) this.store.resolve(s[k]); s.improverRefs.forEach(r=>this.store.resolve(r)); ensure(!s.paused,'STALE_MAPPING','Session paused after changed assumption'); }
   proposeChange(id,change) {
     const s=this._session(id); ensure(s.status==='prepared','WRONG_TRANSITION','Change requires prepared session'); this._pins(s);
@@ -400,11 +464,20 @@ export class Controller {
     for(const k of RESOURCES) {b.spent[k]+=cost[k];b.partitions[s.scope][k]+=cost[k];s.spent[k]+=cost[k];} this.state.lifetimeQueries+=cost.hidden_loop_queries;
     for(const handle of splitHandles)this.state.splitUses[handle.id]=(this.state.splitUses[handle.id]??0)+1;
   }
-  async dispatch(request,execute) {
+  async dispatch(request,execute) {return this.#dispatch(request,execute);}
+  async dispatchDiagnostic(request,session,execute) {
+    ensure(request.operation==='submit_lab_experiment'&&request.sessionId===session.id,
+      'INVALID_INPUT','An exact diagnostic Lab request is required');
+    const prepared=this._prepareDiagnosticSession(session);
+    prepared.workerManaged=true;
+    prepared.diagnosticCandidateId=request.args?.candidate_id??null;
+    return this.#dispatch(request,execute,prepared);
+  }
+  async #dispatch(request,execute,newSession) {
     const {idempotencyKey:key,sessionId,operation,inputs,cost,deadline,splitHandles=[]}=request;
     ensure(typeof key==='string'&&key.length,'INVALID_INPUT','Idempotency key required'); ensure(!this.state.operations[key],'REPEATED_OPERATION','Operation already committed; reconcile by its key');
     ensure(Object.hasOwn(OP_LEVEL,operation),'UNSUPPORTED','Operation not dispatchable');this._level(OP_LEVEL[operation]);this._verified(operation);
-    const s=this._session(sessionId);ensure(!CLOSED.has(s.status)||['promote','roll_back','submit_factory_attempt','admit_child','request_qualification'].includes(operation),'SESSION_CLOSED','Session is closed');this._pins(s);if(s.diagnostic)ensure(operation==='submit_lab_experiment'||operation==='cancel_operation','AUTONOMY_REQUIRED','Diagnostic sessions cannot change objects');
+    const s=newSession??this._session(sessionId);ensure(!CLOSED.has(s.status)||['promote','roll_back','submit_factory_attempt','admit_child','request_qualification'].includes(operation),'SESSION_CLOSED','Session is closed');this._pins(s);if(s.diagnostic)ensure(operation==='submit_lab_experiment'||operation==='cancel_operation','AUTONOMY_REQUIRED','Diagnostic sessions cannot change objects');
     ensure(Date.parse(deadline)>this.now(),'DEADLINE_EXCEEDED','Future deadline required'); ensure(Array.isArray(inputs),'INVALID_INPUT','Exact input references required');inputs.forEach(r=>this.store.resolve(r));
     ensure(inputs.some(r=>same(r,s.targetRef)),'INPUT_PIN_MISMATCH','Operation inputs must include the exact frozen parent target');
     if(operation==='request_qualification') {ensure(s.status==='evaluating'||(s.status==='QUALIFIED'&&s.standing==='rsi_sandbox'),'WRONG_TRANSITION','Qualification dispatch needs critic and liveness pass or sandbox confirmation');ensure(cost?.hidden_loop_queries>0,'HIDDEN_QUERY_UNRESERVED','Independent hidden evaluation must reserve its query cost');ensure(splitHandles.length>0,'UNFROZEN_SPLIT','Qualification split handle required');for(const handle of splitHandles)ensure(Object.values(s.profile.splits).some(value=>same(value,handle.id)||same(value,handle)),'UNFROZEN_SPLIT','Qualification split not in frozen target profile');}
@@ -412,11 +485,33 @@ export class Controller {
     if(operation==='promote') { ensure(s.standing==='factory-confirmed','QUALIFICATION_REQUIRED','Factory confirmation required');ensure(s.target.effect_class!=='irreversible','IRREVERSIBLE_PROMOTION','Irreversible target never promoted');if(this.state.level==='A3')ensure(['pure','read_only'].includes(s.target.effect_class),'EFFECT_CLASS_NOT_ALLOWED','Effect class requires A4');if(this.state.level==='A4')ensure(this.profile.autonomy.a4_allowed_effect_classes?.includes(s.target.effect_class),'EFFECT_CLASS_NOT_ALLOWED','Effect class is not explicitly eligible in reviewed profile'); }
     const adapter=this.store.resolve(s.adapterRef);const adapterVersion=adapter.payload.version??adapter.payload.content?.version??s.adapterRef.sha256;
     const mutationRequest={factory_id:this.factoryId,session_id:sessionId,idempotency_key:key,operation,budget_ref:s.budgetRef??this.state.budgetRef,input_refs:{parent:s.targetRef,profile:s.profileRef,adapter:s.adapterRef,...Object.fromEntries(inputs.map((r,i)=>[`input_${i}`,r]))},deadline,args:request.args??{}};if(s.change)mutationRequest.child_ref=s.change.child_ref;
+    if(newSession)validateMutationRequest(mutationRequest,{now:this.now(),expectedFactoryId:this.factoryId});
     const intent={key,sessionId,operation,inputs:clone(inputs),cost:clone(cost),deadline,status:'intent',factory_id:this.factoryId,adapter_ref:s.adapterRef,adapter_version:adapterVersion,budgetId:this.state.budget.id,request:mutationRequest};
-    this._commit(()=>{if(['submit_lab_experiment','request_qualification','submit_factory_attempt'].includes(operation))this.#memory.begin(this._session(sessionId));if(operation==='roll_back')ensure(RESOURCES.every(k=>cost[k]===0),'ROLLBACK_COST_UNCOVERED','Automatic rollback must have a reserved zero-cost control path');else this._reserve(this._session(sessionId),cost,splitHandles);this.state.operations[key]=intent;this.store.appendEvent('operation_intent',intent,{id:`${this.factoryId}:${key}`});});
-    try {const receipt=await execute(deepFreeze(clone(intent)));return this._complete(key,receipt);} catch(e) {this._commit(()=>{this.state.operations[key].status='outcome_unknown';this.state.operations[key].error={code:e.code??'OUTCOME_UNKNOWN',message:e.message};});throw e;}
+    if(s.workerManaged)intent.workerManaged=true;
+    this._commit(()=>{
+      if(newSession)this.state.sessions[sessionId]=newSession;
+      const session=this._session(sessionId);
+      if(['submit_lab_experiment','request_qualification','submit_factory_attempt'].includes(operation))this.#memory.begin(session);
+      if(operation==='roll_back')ensure(RESOURCES.every(key=>cost[key]===0),'ROLLBACK_COST_UNCOVERED','Automatic rollback must have a reserved zero-cost control path');
+      else this._reserve(session,cost,splitHandles);
+      this.state.operations[key]=intent;
+      this.store.appendEvent('operation_intent',intent,{id:`${this.factoryId}:${key}`});
+    });
+    try {
+      const receipt=await execute(deepFreeze(clone(intent)));
+      return this._complete(key,receipt);
+    } catch(error) {
+      if(error.code!=='STALE_CONTROLLER'&&this.state.operations[key].status==='intent') {
+        this._commit(()=>{
+          const op=this.state.operations[key];
+          op.status='outcome_unknown';
+          op.error={code:error.code??'OUTCOME_UNKNOWN',message:error.message};
+        });
+      }
+      throw error;
+    }
   }
-  _complete(key,receipt) {const bound=this.state.operations[key];ensure(bound,'UNKNOWN_OPERATION','Unknown operation');validateReceipt(receipt,bound.request,{adapterVersion:bound.adapter_version});ensure(receipt && ['pending','running','submitted','completed','succeeded','cancelled','failed','outcome_unknown'].includes(receipt.status),'INVALID_RECEIPT','Operation receipt with known status required');this._commit(()=>{const op=this.state.operations[key];op.receipts??=[];op.receipts.push(clone(receipt));const terminal=['completed','succeeded','cancelled','failed'];if(!terminal.includes(op.status)){op.receipt=clone(receipt);op.status=receipt.status;}else op.lateReceipt=clone(receipt);if(receipt.cost){for(const k of RESOURCES){if(receipt.cost[k]===null||receipt.cost[k]===undefined){op.unknownCost=true;continue;}ensure(Number.isFinite(receipt.cost[k])&&receipt.cost[k]>=0,'INVALID_COST','Receipt cost invalid');if(receipt.cost[k]>op.cost[k]){op.costOverrun??={};const overrun=receipt.cost[k]-op.cost[k]-(op.costOverrun[k]??0);op.costOverrun[k]=Math.max(op.costOverrun[k]??0,receipt.cost[k]-op.cost[k]);if(overrun>0){const session=this._session(op.sessionId);const grant=op.budgetId===this.state.budget.id?this.state.budget:this.state.budgetHistory[op.budgetId];grant.spent[k]+=overrun;grant.partitions[session.scope][k]+=overrun;session.spent[k]+=overrun;if(k==='hidden_loop_queries')this.state.lifetimeQueries+=overrun;}}}}this.store.appendEvent('operation_receipt',{key,receipt});});return deepFreeze(clone(receipt));}
+  _complete(key,receipt) {const bound=this.state.operations[key];ensure(bound,'UNKNOWN_OPERATION','Unknown operation');validateReceipt(receipt,bound.request,{adapterVersion:bound.adapter_version});if(bound.workerManaged&&((bound.receipt&&same(bound.receipt,receipt))||(bound.lateReceipt&&same(bound.lateReceipt,receipt))))return deepFreeze(clone(receipt));ensure(receipt && ['pending','running','submitted','completed','succeeded','cancelled','failed','outcome_unknown'].includes(receipt.status),'INVALID_RECEIPT','Operation receipt with known status required');this._commit(()=>{const op=this.state.operations[key];op.receipts??=[];op.receipts.push(clone(receipt));const terminal=['completed','succeeded','cancelled','failed'];if(!terminal.includes(op.status)){op.receipt=clone(receipt);op.status=receipt.status;}else op.lateReceipt=clone(receipt);if(receipt.cost){for(const k of RESOURCES){if(receipt.cost[k]===null||receipt.cost[k]===undefined){op.unknownCost=true;continue;}ensure(Number.isFinite(receipt.cost[k])&&receipt.cost[k]>=0,'INVALID_COST','Receipt cost invalid');if(receipt.cost[k]>op.cost[k]){op.costOverrun??={};const overrun=receipt.cost[k]-op.cost[k]-(op.costOverrun[k]??0);op.costOverrun[k]=Math.max(op.costOverrun[k]??0,receipt.cost[k]-op.cost[k]);if(overrun>0){const session=this._session(op.sessionId);const grant=op.budgetId===this.state.budget.id?this.state.budget:this.state.budgetHistory[op.budgetId];grant.spent[k]+=overrun;grant.partitions[session.scope][k]+=overrun;session.spent[k]+=overrun;if(k==='hidden_loop_queries')this.state.lifetimeQueries+=overrun;}}}}this.store.appendEvent('operation_receipt',{key,receipt});});return deepFreeze(clone(receipt));}
   async reconcile(key,resolver) {const op=this.state.operations[key];ensure(op,'UNKNOWN_OPERATION','Operation key not found');const receipt=await resolver(deepFreeze(clone(op)));return this._complete(key,receipt);}
   async cancelOperation(key,cancel) {const op=this.state.operations[key];ensure(op,'UNKNOWN_OPERATION','Operation key not found');this._commit(()=>{this.state.operations[key].cancelRequested=true;});const receipt=await cancel(deepFreeze(clone(op)));return this._complete(key,receipt);}
   buildContext(role,refs) {

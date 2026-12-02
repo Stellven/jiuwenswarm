@@ -1,8 +1,28 @@
-import { canonicalJSON, digest } from '../../rsi/records/index.js';
+import { canonicalJSON, deepFreeze, digest } from '../../rsi/records/index.js';
 
 export const ttftMappingSchema = 'software-factory-rsi/m2-ttft-mapping/1';
-const boundary = 'client_send_to_first_streamed_token';
-const quantity = 'client_ttft_ms';
+export const metricMappingSchema = 'software-factory-rsi/m2-metric-mapping/1';
+const ttft = {
+  quantity: 'client_ttft_ms', unit: 'ms', boundary: 'client_send_to_first_streamed_token',
+  aggregation: 'median', direction: 'lower',
+};
+const legacyMetric = { semantics: ttft, label: 'Client TTFT' };
+const approvedMetrics = deepFreeze([
+  legacyMetric,
+  { label: 'Server evaluation latency per token', semantics: {
+    quantity: 'decode_ms_per_token', unit: 'ms/token', boundary: 'server_eval_decode',
+    aggregation: 'single', direction: 'lower',
+  } },
+  { label: 'Server decode throughput', semantics: {
+    quantity: 'decode_tokens_per_second', unit: 'tokens/s', boundary: 'server_decode_after_first_token',
+    aggregation: 'median', direction: 'higher',
+  } },
+  { label: 'Sampled engine process group peak memory', semantics: {
+    quantity: 'sampled_peak_memory_bytes', unit: 'bytes', boundary: 'engine_process_group_during_measurement',
+    aggregation: 'single', direction: 'lower',
+  } },
+]);
+const semanticFields = Object.keys(ttft);
 const referenceFields = ['hardware_ref', 'environment_ref', 'workload_ref', 'protocol_ref', 'model_ref'];
 const sha256 = /^[a-f0-9]{64}$/;
 const requestId = /^labreq-[a-f0-9]{24}$/;
@@ -17,41 +37,70 @@ function require(condition, reason) {
   if (!condition) throw new Error(reason);
 }
 
-export function validateComparison(pair, developmentRunIds) {
+function metricFor(pair, schema) {
+  const explicit = schema === metricMappingSchema || (schema === undefined &&
+    [pair.measurement, pair.baseline].some(cell => ['quantity', 'unit', 'direction'].some(field => Object.hasOwn(cell, field))));
+  if (!explicit) return legacyMetric;
+  const definitions = [pair.measurement, pair.baseline].map(cell => {
+    const definition = approvedMetrics.find(item => item.semantics.quantity === cell.quantity);
+    require(definition && semanticFields.every(field => cell[field] === definition.semantics[field]),
+      'M2 metric selectors require approved quantity, unit, boundary, aggregation and direction semantics');
+    return definition;
+  });
+  require(definitions[0] === definitions[1], 'M2 measurement and baseline select different metric semantics');
+  return definitions[0];
+}
+
+export function validateComparison(pair, developmentRunIds, schema) {
   require(object(pair) && reference(pair.target_ref), 'A reviewed comparison requires an immutable target reference');
   for (const key of ['measurement', 'baseline']) {
+    require(object(pair[key]) && developmentRunIds.has(pair[key].run_id),
+      `M2 ${key} is outside the configured development scope`);
+  }
+  const definition = metricFor(pair, schema);
+  const { semantics } = definition;
+  const isTTFT = semantics === ttft;
+  const name = isTTFT ? 'TTFT' : semantics.quantity;
+  for (const key of ['measurement', 'baseline']) {
     const cell = pair[key];
-    require(object(cell) && developmentRunIds.has(cell.run_id),
-      `TTFT ${key} is outside the configured development scope`);
-    require(requestId.test(cell.request_id) && pointer.test(cell.report_pointer) &&
+    require([cell.request_id, cell.report_pointer, cell.report_sha256, cell.contract_sha256].every(value => typeof value === 'string') &&
+      requestId.test(cell.request_id) && pointer.test(cell.report_pointer) &&
       sha256.test(cell.report_sha256) && sha256.test(cell.contract_sha256),
-      `TTFT ${key} requires report and contract identities and a result pointer`);
-    require([cell.test_id, cell.request, cell.arm, cell.lab?.name, cell.lab?.kind].every(named),
-      `TTFT ${key} requires the recorded test, request, arm and Lab`);
+      `${name} ${key} requires report and contract identities and a result pointer`);
+    require([cell.test_id, cell.arm, cell.lab?.name, cell.lab?.kind].every(named) &&
+      (named(cell.request) || (!isTTFT && cell.request === null)),
+      `${name} ${key} requires the recorded test, request, arm and Lab`);
     require(referenceFields.every(field => reference(cell[field])) &&
-      cell.boundary === boundary && cell.aggregation === 'median' && cell.profiler_attached === false,
-      `TTFT ${key} requires independent hardware, environment, workload, protocol and model pins and unprofiled client median semantics`);
+      cell.boundary === semantics.boundary && cell.aggregation === semantics.aggregation && cell.profiler_attached === false,
+      `${name} ${key} requires independent hardware, environment, workload, protocol and model pins and ` +
+      (isTTFT ? 'unprofiled client median semantics' : 'unprofiled measurement semantics'));
   }
   const { measurement, baseline } = pair;
   require(!['run_id', 'request_id', 'report_sha256', 'report_pointer'].every(field => measurement[field] === baseline[field]),
-    'TTFT measurement and baseline must be distinct report cells');
+    `${name} measurement and baseline must be distinct report cells`);
+  return definition;
 }
 
-export function indexTTFTMapping(mapping, scope) {
-  require(mapping?.schema === ttftMappingSchema && Array.isArray(mapping.measurements),
-    'Expected a reviewed M2 TTFT measurement mapping');
+export function indexMetricMapping(mapping, scope) {
+  require([ttftMappingSchema, metricMappingSchema].includes(mapping?.schema) && Array.isArray(mapping.measurements),
+    'Expected a reviewed M2 measurement mapping');
   const byRun = new Map();
   const seen = new Set();
   for (const pair of structuredClone(mapping.measurements)) {
-    validateComparison(pair, scope);
+    validateComparison(pair, scope, mapping.schema);
     const { run_id, request_id, report_pointer } = pair.measurement;
     const key = JSON.stringify([run_id, request_id, report_pointer]);
-    require(!seen.has(key), 'Multiple TTFT mappings select the same report cell');
+    require(!seen.has(key), 'Multiple M2 mappings select the same report cell');
     seen.add(key);
     if (!byRun.has(run_id)) byRun.set(run_id, []);
     byRun.get(run_id).push(pair);
   }
   return byRun;
+}
+
+export function indexTTFTMapping(mapping, scope) {
+  require(mapping?.schema === ttftMappingSchema, 'Expected a reviewed M2 TTFT measurement mapping');
+  return indexMetricMapping(mapping, scope);
 }
 
 function artifactRef(artifact, selected) {
@@ -62,16 +111,17 @@ function artifactRef(artifact, selected) {
   };
 }
 
-function projectCell(selected, { trace, discovered }, observer) {
-  require(trace.finished, 'TTFT requires a finished Factory run');
+function projectCell(selected, { trace, discovered }, observer, semantics) {
+  const name = semantics === ttft ? 'TTFT' : semantics.quantity;
+  require(trace.finished, `${name} requires a finished Factory run`);
   const request = trace.requests.find(item => item.request_id === selected.request_id);
-  require(request?.report_status === 'valid', 'TTFT requires a valid ingested Lab report');
+  require(request?.report_status === 'valid', `${name} requires a valid ingested Lab report`);
   const report = request.report;
   const artifact = report.artifact;
   require(artifact.verification === 'sha256' && artifact.sha256 === selected.report_sha256,
-    'TTFT report digest differs from the reviewed mapping');
+    `${name} report digest differs from the reviewed mapping`);
   const receipt = observer.report(selected.run_id, selected.request_id, selected.report_sha256);
-  require(receipt, 'No matching PR04 observer receipt for the TTFT report');
+  require(receipt, `No matching PR04 observer receipt for the ${name} report`);
   const refs = [
     ['run_id', trace.run_id], ['task_id', trace.task_id], ['source_home', discovered.source_home],
     ['request_id', request.request_id], ['observation_id', report.observation_id],
@@ -88,14 +138,14 @@ function projectCell(selected, { trace, discovered }, observer) {
     equal(packet.result_pointers, report.results.slice(0, 64).map(cell => cell.report_pointer)),
     'PR04 observer receipt differs from the PR2 trace');
   require(selected.contract_sha256 === request.contract_sha256 && equal(selected.lab, report.lab),
-    'TTFT contract or Lab differs from the reviewed mapping');
-  require(['completed', 'partial', 'failed'].includes(report.outcome), 'TTFT Lab report outcome is unavailable');
+    `${name} contract or Lab differs from the reviewed mapping`);
+  require(['completed', 'partial', 'failed'].includes(report.outcome), `${name} Lab report outcome is unavailable`);
   const result = report.results.find(cell => cell.report_pointer === selected.report_pointer);
-  require(result?.metric === quantity && result.unit === 'ms' &&
-    ['test_id', 'request', 'arm'].every(field => result[field] === selected[field]),
-    'TTFT result does not match the mapped quantity, unit, test, request or arm');
+  require(result?.metric === semantics.quantity && result.unit === semantics.unit &&
+    ['test_id', 'arm'].every(field => result[field] === selected[field]) && (result.request ?? null) === selected.request,
+    `${name} result does not match the mapped quantity, unit, test, request or arm`);
   const sourceArm = request.arms[result.arm];
-  require(sourceArm && object(sourceArm.identity), 'TTFT lacks a sealed subject for the result arm');
+  require(sourceArm && object(sourceArm.identity), `${name} lacks a sealed subject for the result arm`);
   const identity = sourceArm.identity;
   const build = report.builds?.[sourceArm.subject];
   const immutable = value => typeof value === 'string' && /^(?:(?:sha256:)?[a-f0-9]{64}|[a-f0-9]{40})$/.test(value);
@@ -103,11 +153,11 @@ function projectCell(selected, { trace, discovered }, observer) {
     'sha256', 'commit', 'git_commit', 'revision', 'head_tree']
     .filter(field => immutable(identity[field])).map(field => [field, identity[field]]));
   require(Object.keys(pinnedIdentity).length || immutable(build?.executable_sha256) || immutable(build?.image_id),
-    'TTFT result arm lacks an immutable executable, image or source identity');
+    `${name} result arm lacks an immutable executable, image or source identity`);
   if (build) require([
     ['head_tree', 'head_tree'], ['executable_sha256', 'executable_sha256'], ['image_id', 'image_digest'],
   ].every(([buildField, identityField]) => !build[buildField] || !identity[identityField] ||
-    build[buildField] === identity[identityField]), 'TTFT Lab build differs from the sealed arm source');
+    build[buildField] === identity[identityField]), `${name} Lab build differs from the sealed arm source`);
   const execution = {
     kind: sourceArm.kind, identity: pinnedIdentity, options_sha256: sourceArm.execution_options_sha256,
     release_launch_sha256: sourceArm.release_launch_sha256, ...(build ? { build } : {}),
@@ -118,19 +168,19 @@ function projectCell(selected, { trace, discovered }, observer) {
   const evidence_ref = { ...report_ref, id: report_ref.id + selected.report_pointer, pointer: selected.report_pointer };
   const { setup } = report;
   const labProfile = request.lab_profile;
-  require(selected.lab_profile == null || selected.lab_profile === labProfile, 'TTFT Lab profile differs from the sealed package');
+  require(selected.lab_profile == null || selected.lab_profile === labProfile, `${name} Lab profile differs from the sealed package`);
   const conditions = {
     hardware: selected.hardware_ref, environment: selected.environment_ref, workload: selected.workload_ref,
     protocol: selected.protocol_ref, model: selected.model_ref,
     contract_sha256: request.contract_sha256, lab: report.lab, lab_profile: labProfile,
-    workload_request: result.request, profiler_attached: selected.profiler_attached,
+    workload_request: result.request ?? null, profiler_attached: selected.profiler_attached,
     admitted_pack_sha256: report.admitted_pack_sha256 ?? null,
     admitted_workload_sha256: report.admitted_workload_sha256 ?? null,
     report_setup: { profile: setup?.profile ?? null, runner: setup?.runner ?? null, deviations: setup?.deviations ?? [] },
   };
   return {
     result,
-    metric: ttftMetric(result, conditions),
+    metric: measuredMetric(result, semantics, conditions, name),
     parent_ref,
     evidence_ref,
     report_ref,
@@ -149,34 +199,39 @@ function projectCell(selected, { trace, discovered }, observer) {
   };
 }
 
-function ttftMetric(result, conditions) {
+function measuredMetric(result, semantics, conditions, name) {
+  const { aggregation } = semantics;
   const samples = result.samples ?? [];
   const valid = value => Number.isFinite(value) && value >= 0;
   require(Array.isArray(samples) && samples.every(valid) && (!Object.hasOwn(result, 'samples') || samples.length),
-    'TTFT contains invalid measured samples');
-  require(!Object.hasOwn(result, 'statistic') || result.statistic === 'median',
-    'TTFT source statistic differs from the reviewed median');
-  require(!Object.hasOwn(result, 'value') || (result.statistic === 'median' && valid(result.value)),
-    'TTFT aggregate has no valid, explicitly reported median');
-  require(samples.length || Object.hasOwn(result, 'value'), 'TTFT has no measured median or raw samples');
-  const ordered = [...samples].sort((a, b) => a - b);
-  const middle = Math.floor(ordered.length / 2);
-  const median = ordered.length % 2 ? ordered[middle] : ordered[middle - 1] / 2 + ordered[middle] / 2;
-  const value = samples.length ? median : result.value;
+    `${name} contains invalid measured samples`);
+  require(result.statistic === aggregation || (aggregation === 'median' && !Object.hasOwn(result, 'statistic')),
+    `${name} source statistic differs from the reviewed ${aggregation}`);
+  require(!Object.hasOwn(result, 'value') || (result.statistic === aggregation && valid(result.value)),
+    `${name} aggregate has no valid, explicitly reported ${aggregation} value`);
+  require(samples.length || Object.hasOwn(result, 'value'), `${name} has no measured ${aggregation} value or raw samples`);
+  require(aggregation !== 'single' || samples.length <= 1, `${name} contains multiple samples for a single observation`);
+  const value = samples.length ? median(samples) : result.value;
   require(!Object.hasOwn(result, 'value') || !samples.length || value === result.value,
-    'TTFT reported median differs from the recorded samples');
-  return { quantity, unit: 'ms', boundary, aggregation: 'median', direction: 'lower',
-    status: 'measured', value, samples, conditions };
+    `${name} reported ${aggregation} differs from the recorded samples`);
+  return { ...semantics, status: 'measured', value, samples, conditions };
 }
 
-export function projectTTFTComparison(pair, observedMeasurement, observedBaseline, observer) {
-  const measurement = projectCell(pair.measurement, observedMeasurement, observer);
-  const baseline = projectCell(pair.baseline, observedBaseline, observer);
+function median(samples) {
+  const ordered = [...samples].sort((a, b) => a - b);
+  const middle = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[middle] : ordered[middle - 1] / 2 + ordered[middle] / 2;
+}
+
+export function projectMetricComparison(pair, observedMeasurement, observedBaseline, observer, { semantics, label }, guards = []) {
+  const measurement = projectCell(pair.measurement, observedMeasurement, observer, semantics);
+  const baseline = projectCell(pair.baseline, observedBaseline, observer, semantics);
   const conditions = measurement.metric.conditions;
+  const isTTFT = semantics === ttft;
   require(equal(conditions, baseline.metric.conditions),
-    'TTFT measurement and baseline conditions differ in Spark hardware, environment, workload, model, protocol or Lab');
-  const conditionSha = digest(conditions);
-  const conditions_ref = { id: `m2-ttft-conditions/${conditionSha}`, sha256: conditionSha };
+    `${isTTFT ? 'TTFT' : semantics.quantity} measurement and baseline conditions differ in Spark hardware, environment, workload, model, protocol or Lab`);
+  const conditionSha = digest(isTTFT ? conditions : { semantics, conditions });
+  const conditions_ref = { id: `m2-${isTTFT ? 'ttft' : 'metric'}-conditions/${conditionSha}`, sha256: conditionSha };
   const signal = {
     target_ref: pair.target_ref,
     // Immutable report digest and result pointer identify the exact shared baseline.
@@ -184,7 +239,7 @@ export function projectTTFTComparison(pair, observedMeasurement, observedBaselin
     parent_execution_ref: measurement.parent_ref,
     environment_ref: conditions.environment,
     conditions_ref,
-    symptom: 'Client TTFT exceeds the measured baseline',
+    symptom: `${label} ${semantics.direction === 'higher' ? 'falls below' : 'exceeds'} the measured baseline`,
     metric: measurement.metric,
     baseline: baseline.metric,
     evidence_refs: [measurement, baseline].flatMap(cell =>
@@ -192,6 +247,19 @@ export function projectTTFTComparison(pair, observedMeasurement, observedBaselin
   };
   const run = { id: measurement.run_id, task_id: measurement.task_id, status: 'finished', visibility: 'development',
     inputs_approved: true, environment_ref: conditions.environment, signals: [signal], unavailable: [] };
-  return { run, signal, measurement, baseline, checks: measurement.checks, not_run: measurement.not_run,
+  const report = observedMeasurement.trace.requests.find(item => item.request_id === measurement.request_id).report;
+  const guardResults = guards.map(guard => {
+    const rows = report.results.filter(row => row.test_id === guard.test_id && row.arm === guard.arm &&
+      row.metric === guard.metric && row.unit === guard.unit && (row.request ?? null) === guard.request);
+    require(rows.length === 1, 'Missing or ambiguous report guard ' + guard.metric);
+    const { value } = measuredMetric(rows[0], guard, conditions, guard.metric);
+    return {guard, value, passed:!(value < guard.minimum || value > guard.maximum),
+      report_ref:measurement.report_ref, report_pointer:rows[0].report_pointer};
+  });
+  return { run, signal, measurement, baseline, checks: measurement.checks, not_run: measurement.not_run, guardResults,
     arm: measurement.result.arm, report_outcome: measurement.report_outcome };
+}
+
+export function projectTTFTComparison(pair, observedMeasurement, observedBaseline, observer) {
+  return projectMetricComparison(pair, observedMeasurement, observedBaseline, observer, legacyMetric);
 }

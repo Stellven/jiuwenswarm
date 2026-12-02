@@ -72,7 +72,9 @@ class Trace:
     def request(self, request_row, report_row, releases):
         values = json.loads(request_row['values'])
         pid, rid = values['package_id'], values['request_id']
-        expected = digest(f"{self.task}\0{pid}\0{values['idem_key']}".encode())[:24]
+        idem_key = values['idem_key']
+        require(isinstance(idem_key, str), 'Invalid native request idempotency key')
+        expected = digest(f'{self.task}\0{pid}\0{idem_key}'.encode())[:24]
         require(rid == 'labreq-' + expected and request_row['obs_id'] == rid + ':request',
                 'Request identity mismatch')
         package_id = 'lab-package:' + pid
@@ -109,7 +111,7 @@ class Trace:
                        or (target.get('profile') if isinstance(target, dict) else target))
         out = dict(request_id=rid, lab_task_id=values['lab_task_id'], package_id=pid, package=package_ref,
                    contract_id=contract['id'], contract_sha256=contract['sha256'], arms=arms,
-                   lab_profile=lab_profile,
+                   lab_profile=lab_profile, rsi_reproduction=idem_key.startswith('m2-reproduction/'),
                    release_digest=sha, release=release_ref, admitted_release_digest=None,
                    report_status='no_ingested_report', report=None)
         if report_row:

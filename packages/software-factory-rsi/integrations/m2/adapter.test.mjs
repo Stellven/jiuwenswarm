@@ -268,3 +268,79 @@ test('TTFT accepts a relocated root only with the identity pinned by the observe
   assert.equal((await relocated.readComparison(options.reproduction)).signal.metric.value, 20);
   assert.equal((await relocated.readRuns(development)).filter(run => run.signals.length).length, 3);
 });
+
+const decodeThroughput = {
+  quantity: 'decode_tokens_per_second', unit: 'tokens/s', boundary: 'server_decode_after_first_token',
+  aggregation: 'median', direction: 'higher',
+};
+const decodeLatency = {
+  quantity: 'decode_ms_per_token', unit: 'ms/token', boundary: 'server_eval_decode',
+  aggregation: 'single', direction: 'lower',
+};
+const sampledPeakMemory = {
+  quantity: 'sampled_peak_memory_bytes', unit: 'bytes', boundary: 'engine_process_group_during_measurement',
+  aggregation: 'single', direction: 'lower',
+};
+
+for (const metric of [decodeThroughput, decodeLatency, sampledPeakMemory]) {
+  test(`reviewed ${metric.quantity} uses the frozen reported statistic and measurement boundary`, async t => {
+    const options = await createTTFTFixture(t, { metric });
+    const adapter = createM2ObservationAdapter(options);
+    const replay = await adapter.readComparison(options.reproduction);
+    for (const [field, value] of Object.entries(metric)) assert.equal(replay.signal.metric[field], value);
+    assert.equal(replay.signal.metric.value, metric.direction === 'higher' ? 10 : 20);
+    assert.notEqual(replay.signal.metric.value, replay.signal.baseline.value);
+    if (metric.aggregation === 'single') {
+      assert.equal(replay.measurement.result.statistic, 'single');
+      assert.equal(replay.measurement.metric.conditions.workload_request, null);
+    }
+    const runs = await adapter.readRuns(development);
+    const profile = { opportunity: { min_runs: 3, min_distinct_tasks: 2 } };
+    assert.equal(observe(runs, profile).candidates.length, 1);
+
+    for (const [field, value] of Object.entries({
+      unit: 'incorrect unit', boundary: 'other_window', aggregation: 'mean', direction: 'sideways',
+    })) {
+      const pair = structuredClone(options.reproduction);
+      pair.measurement[field] = value;
+      await assert.rejects(adapter.readComparison(pair), /approved.*semantics/i);
+    }
+    const pair = structuredClone(options.reproduction);
+    Object.assign(pair.measurement, metric === decodeThroughput ? decodeLatency : decodeThroughput);
+    await assert.rejects(adapter.readComparison(pair), /different metric semantics/i);
+    pair.measurement = structuredClone(options.reproduction.measurement);
+    pair.measurement.protocol_ref = { id: 'different-window', sha256: 'f'.repeat(64) };
+    await assert.rejects(adapter.readComparison(pair), /conditions differ/i);
+  });
+}
+
+test('decode requires an actual matching source statistic and usable samples', async t => {
+  const options = await createTTFTFixture(t, { metric: decodeLatency, editReport: body => {
+    body.results[0].statistic = 'median';
+  } });
+  const adapter = createM2ObservationAdapter(options);
+  await assert.rejects(adapter.readComparison(options.reproduction), /source statistic differs/i);
+  assert.ok((await adapter.readRuns(development)).every(run => !run.signals.length));
+});
+
+test('a native RSI reproduction cannot become recurrence evidence or a baseline', async t => {
+  const options = await createTTFTFixture(t, { reproductionKey: 'm2-reproduction/' + 'a'.repeat(64) });
+  const { reproduction } = options;
+  const { measurements } = options.measurementMapping;
+  const withTaggedBaseline = { ...measurements[0], baseline: reproduction.measurement };
+  measurements.splice(0, 1, withTaggedBaseline);
+  measurements.push(reproduction);
+
+  const adapter = createM2ObservationAdapter(options);
+  const taggedRunId = reproduction.measurement.run_id;
+  const trace = await adapter.readTrace(taggedRunId);
+  assert.equal(trace.requests[0].rsi_reproduction, true);
+  const runs = await adapter.readRuns(development);
+  assert.match(runs.find(run => run.id === taggedRunId).unavailable[0], /RSI reproduction.*recurrence/);
+  assert.match(runs.find(run => run.id === withTaggedBaseline.measurement.run_id).unavailable[0], /RSI reproduction.*baseline/);
+  assert.equal(runs.filter(run => run.signals.length).length, 2);
+  const profile = { opportunity: { min_runs: 3, min_distinct_tasks: 2 } };
+  assert.equal(observe(runs, profile).candidates.length, 0);
+  assert.equal((await adapter.readComparison(reproduction)).measurement.run_id, taggedRunId);
+  await assert.rejects(adapter.readComparison(withTaggedBaseline), /RSI reproduction.*baseline/);
+});
