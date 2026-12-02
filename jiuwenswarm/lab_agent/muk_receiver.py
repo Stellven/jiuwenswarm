@@ -205,7 +205,10 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
             if sample_ref is not None:
                 if sample_ref["size"] > control_evidence.MAX_SIZE:
                     raise ValueError("Oversized stored control telemetry")
-                with (objects / check_digest(sample_ref["sha256"])).open("rb") as stream:
+                sample_digest = check_digest(sample_ref["sha256"])
+                if (sample_digest, sample_ref["size"]) not in files.values():
+                    raise ValueError("Native control telemetry is missing from the stored report attachments")
+                with (objects / sample_digest).open("rb") as stream:
                     sample = stream.read(control_evidence.MAX_SIZE + 1)
             sidecar = control_evidence.make_evidence(package, native_request, report, sample)
             stored = files.get(control_evidence.FILENAME)

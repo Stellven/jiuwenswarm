@@ -91,6 +91,7 @@ class HistoryStore(Protocol):
     def get_baseline(self, name: str) -> dict: ...
     def is_pinned_baseline(self, version_id: str) -> bool: ...
     def record_image(self, version_id: str, image_digest: str) -> None: ...
+    def get_image(self, version_id: str) -> str | None: ...
     def is_pinned_image(self, target_id: str, image_digest: str) -> bool: ...
     def record_artifact(self, version_id: str, reference: dict) -> None: ...
     def acknowledge_artifact(self, version_id: str, sha256: str, content: Path | bytes) -> dict: ...
@@ -121,9 +122,18 @@ adapter across threads. Immutable records reject conflicting retries.
                 CREATE TABLE IF NOT EXISTS baselines (
                     name TEXT PRIMARY KEY, version TEXT NOT NULL REFERENCES versions(id));
                 CREATE TABLE IF NOT EXISTS images (
-                    version TEXT NOT NULL REFERENCES versions(id), target TEXT NOT NULL,
-                    digest TEXT NOT NULL, PRIMARY KEY(version, digest));
+                    version TEXT PRIMARY KEY NOT NULL REFERENCES versions(id), target TEXT NOT NULL,
+                    digest TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS images_target_digest ON images(target, digest);
+                -- Older files used a composite primary key. Preserve their rows while also
+                -- preventing a second binding from an older writer on the migrated file.
+                CREATE TRIGGER IF NOT EXISTS images_one_binding BEFORE INSERT ON images
+                    WHEN EXISTS (SELECT 1 FROM images WHERE version=NEW.version
+                                 AND (digest<>NEW.digest OR target<>NEW.target))
+                    BEGIN SELECT RAISE(ABORT, 'conflicting image binding'); END;
+                CREATE TRIGGER IF NOT EXISTS images_immutable BEFORE UPDATE ON images
+                    WHEN OLD.version<>NEW.version OR OLD.target<>NEW.target OR OLD.digest<>NEW.digest
+                    BEGIN SELECT RAISE(ABORT, 'immutable image binding'); END;
                 CREATE TABLE IF NOT EXISTS artifacts (
                     version TEXT NOT NULL REFERENCES versions(id), sha256 TEXT NOT NULL,
                     document TEXT NOT NULL, ingest_ack INTEGER NOT NULL DEFAULT 0,
@@ -215,25 +225,39 @@ adapter across threads. Immutable records reject conflicting retries.
             return bool(db.execute('SELECT 1 FROM baselines WHERE version=? LIMIT 1', (version_id,)).fetchone())
 
     def record_image(self, version_id: str, image_digest: str) -> None:
-        """Append a verified admission/build association without rewriting lineage.
-
-Source-only releases learn their image after dispatch. The history retains all
-verified associations so a pinned baseline protects its bytes after a restart.
-"""
+        """Bind the first verified image. An identical retry has no effect."""
         if not isinstance(image_digest, str) or not image_digest.startswith('sha256:'):
             raise ValueError('image requires a sha256: digest')
         _sha(image_digest[7:], 'image/digest')
         target_id = self.get_version(version_id)['target_id']
         with self._connect() as db:
-            db.execute('INSERT OR IGNORE INTO images VALUES (?,?,?)', (version_id, target_id, image_digest))
+            db.execute('INSERT INTO images(version,target,digest) SELECT ?,?,? '
+                       'WHERE NOT EXISTS (SELECT 1 FROM images WHERE version=?)',
+                       (version_id, target_id, image_digest, version_id))
+            if self._bound_image(db, version_id) != image_digest:
+                raise ValueError('image identity: differs from the image already recorded for this immutable version')
+
+    @staticmethod
+    def _bound_image(db, version_id):
+        rows = db.execute('SELECT digest FROM images WHERE version=? LIMIT 2', (version_id,)).fetchall()
+        if len(rows) > 1:
+            raise ValueError(f'Conflicting stored image bindings for {version_id}; reconcile this version before use')
+        return rows[0][0] if rows else None
+
+    def get_image(self, version_id: str) -> str | None:
+        with self._connect() as db:
+            return self._bound_image(db, version_id)
 
     def is_pinned_image(self, target_id: str, image_digest: str) -> bool:
         if not isinstance(image_digest, str) or not image_digest.startswith('sha256:'):
             raise ValueError('image requires a sha256: digest')
         _sha(image_digest[7:], 'image/digest')
         with self._connect() as db:
-            known = db.execute('''SELECT 1 FROM baselines b JOIN images i ON b.version=i.version
-                                  WHERE i.target=? AND i.digest=? LIMIT 1''', (target_id, image_digest)).fetchone()
+            # Retain all images of a conflicting historical version until reconciliation.
+            known = db.execute('''SELECT 1 FROM images i WHERE i.target=? AND i.digest=? AND
+                                  (EXISTS (SELECT 1 FROM baselines b WHERE b.version=i.version) OR
+                                   EXISTS (SELECT 1 FROM images j WHERE j.version=i.version AND j.digest<>i.digest))
+                                  LIMIT 1''', (target_id, image_digest)).fetchone()
             if known:
                 return True
             rows = db.execute('SELECT v.document FROM baselines b JOIN versions v ON b.version=v.id').fetchall()

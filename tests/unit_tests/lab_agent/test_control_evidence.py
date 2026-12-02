@@ -16,7 +16,7 @@ except ModuleNotFoundError:
 @unittest.skipUnless(HAS_CONTROL, "requires lab-manager-v04")
 class ControlEvidenceTests(unittest.TestCase):
     def setUp(self):
-        from jiuwenswarm.factory.lab_control.history import digest as control_digest
+        from jiuwenswarm.factory.lab_control.lifecycle import directive_key
         from jiuwenswarm.factory.lab_control.verification import evidence_plan_digest
 
         self.oid = "a" * 64
@@ -81,7 +81,7 @@ class ControlEvidenceTests(unittest.TestCase):
             action="teardown_container",
             reason="Clean the attempt",
         )
-        self.directive["idem_key"] = "directive-" + control_digest(self.directive)
+        self.directive["idem_key"] = directive_key(self.directive)
 
     def evidence(self):
         return json.loads(
@@ -147,6 +147,21 @@ class ControlEvidenceTests(unittest.TestCase):
         self.assertEqual(body["not_run"][0]["test_id"], "docker-probe")
         self.report["cleanup_status"] = "uncertain"
         self.assertEqual(self.evidence()["failure_class"], "infra_failed")
+
+    def test_unicode_lifecycle_directives_use_the_mailbox_encoding(self):
+        from jiuwenswarm.factory.lab_control.lifecycle import _directive
+
+        reason = "Vérifié sur l’hôte"
+        for action, scope in (("teardown_container", {"run_id": self.ctx["run_id"]}),
+                              ("gc_image", {"image_digest": "sha256:" + self.oid})):
+            with self.subTest(action=action):
+                directive = _directive(action, self.ctx["version_id"], self.ctx["target_id"], reason, **scope)
+                wire_body = {key: value for key, value in directive.items() if key != "idem_key"}
+                self.assertEqual(directive["idem_key"], "directive-" + digest(wire_body))
+                if action == "teardown_container":
+                    self.assertTrue(teardown_proof(self.package, directive, self.job, self.rows)["ack"])
+                    with self.assertRaises(ValueError):
+                        teardown_proof(self.package, dict(directive, reason=reason + "!"), self.job, self.rows)
 
     def test_teardown_bound_to_receipt_identity_and_verified_removal(self):
         self.assertEqual(

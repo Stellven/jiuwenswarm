@@ -113,8 +113,12 @@ active runs and active RSI frontier are protected from candidate LRU eviction.
 Verified source-only `builds.candidate.image_id` receipts register the resulting
 image when admission has no prebuilt image. Image associations and baseline
 protection survive coordinator recreation, including different versions sharing
-the same digest. New backends implement `record_image` and `is_pinned_image`
-alongside the other `HistoryStore` operations.
+the same digest. A history backend exposes `get_image`, atomically binds one
+digest per version with `record_image`, and protects retained images via
+`is_pinned_image`. Older SQLite histories can contain conflicting bindings.
+The Manager rejects the affected version and protects each of its recorded
+images from eviction until the host reconciles that version. Other versions
+remain available.
 Native/source-only acceptance can pin a version without a Docker image. If the
 same version later reports a different image, feedback is invalid/inconclusive,
 its container is still torn down, and the image discrepancy requires host build
@@ -140,7 +144,8 @@ that image, even when a newer request reported an inconsistent build.
   v0.4 acceptance pass unchanged. That branch is not merged here.
 
 This is a single-host coordinator, not a distributed scheduler. History and
-source intake survive restart, while queue/lease/image state needs host recovery
+source intake and verified image identities survive restart, while the queue,
+target leases and in-progress cleanup or eviction need host recovery
 before replay; the facade rejects blind replay with `HOST_RECOVERY_REQUIRED`.
 An executor is required for actual container/image deletion; this package never
 starts Docker cleanup implicitly. Offline tests do not constitute a Spark run

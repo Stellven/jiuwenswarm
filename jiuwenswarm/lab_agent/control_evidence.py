@@ -91,15 +91,13 @@ def make_evidence(package, request, report, sample_bytes):
 
 
 def _validate_teardown(package, directive):
-    from jiuwenswarm.factory.lab_control.history import digest
-    from jiuwenswarm.factory.lab_control.lifecycle import validate_directive
+    from jiuwenswarm.factory.lab_control.lifecycle import directive_key, validate_directive
 
     validate_directive(directive)
     context = plan_of(package)["context"]
     require(
         directive["action"] == "teardown_container"
-        and directive["idem_key"]
-        == "directive-" + digest({k: v for k, v in directive.items() if k != "idem_key"})
+        and directive["idem_key"] == directive_key(directive)
         and all(directive[k] == context[k] for k in ("target_id", "run_id", "version_id")),
         "Directive does not bind this sealed run",
     )

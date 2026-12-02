@@ -260,6 +260,40 @@ when rerun with the pinned llama.cpp source or OpenJiuwen runtime. The
 other 34 comprised 31 cases requiring external capsule patch files and
 three existing Planner or Studio test expectations.
 
+### Rejected reports and image identity after restart
+
+For AC-003 through AC-005, the reviewed base was `6efccf77d`. On that
+commit a contradictory report left the Manager in `cleaning`; an
+over-budget report left it in `collecting`. In the corrected CPU fixture,
+both reports produced invalid, inconclusive feedback. The Manager withheld
+custody, requested teardown and kept the original lease until host
+reconciliation. A new request on the same target then completed with nine
+verified attachments. The contradictory report used authenticated loopback
+HTTP and the over-budget report used HTTPS. The Docker CLI was simulated.
+
+In three fresh Manager processes using the same SQLite file, a command
+adapter reported image A, image B and image A in that order for one source
+version. The first and third runs were valid. The second was invalid and
+inconclusive. Each run reached teardown, and its target returned to ready.
+The image IDs were fixture values. Two concurrent writers also exercised
+the first-binding rule. A legacy database with multiple image bindings
+retained its conflicting rows for reconciliation and accepted an independent
+healthy version.
+
+The Manager and Agent use the same UTF-8 directive key. Historical version
+IDs retain their existing encoding. The two browser modes both default to
+port 5175.
+
+The final Linux run passed 198 Agent tests from
+`tests/unit_tests/lab_agent` and 425 Factory tests matching
+`tests/factory/test_lab*.py` or `tests/factory/test_*_lab.py`, including
+all eight Lab build tests with CMake installed. The pinned Muk compatibility
+script passed 24 mailbox tests and three probe exchanges. The Agent checks
+also covered an omitted telemetry attachment, a mismatched final teardown
+answer and a transient download that succeeded on retry. One opt-in physical
+Docker test was skipped. The ARM64 host's daemon was reachable and had zero
+local images; no test image was selected for physical qualification.
+
 ## Final acceptance — 2026-12-01
 
 **Step 1 is COMPLETE and ACCEPTED under the user's explicit final acceptance

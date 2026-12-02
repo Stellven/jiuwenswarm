@@ -1,8 +1,11 @@
 """History/verdict checks use real immutable packages, blobs and report ingestion."""
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
+from threading import Barrier
 
 import pytest
 
@@ -52,6 +55,53 @@ def test_history_is_durable_canonical_and_idempotent(tmp_path):
     assert reopened.idempotency_get('scheduler', 'same', {'commit': 'a'}) == {'ack': True}
     with pytest.raises(ValueError, match='IDEMPOTENCY_CONFLICT'):
         reopened.idempotency_get('scheduler', 'same', {'commit': 'b'})
+
+
+def test_concurrent_image_binding_selects_one_immutable_digest(tmp_path):
+    history = SQLiteHistoryStore(tmp_path / 'history.sqlite')
+    version = history.put_version(lineage())
+    images = ['sha256:' + digit * 64 for digit in '12']
+    start = Barrier(2)
+
+    def bind(image):
+        peer = SQLiteHistoryStore(history.path)
+        start.wait(timeout=10)
+        try:
+            peer.record_image(version, image)
+        except ValueError as exc:
+            assert 'image identity' in str(exc)
+            return None
+        return image
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(bind, images))
+    assert results.count(None) == 1
+    winner = history.get_image(version)
+    assert winner in images and winner in results
+    history.record_image(version, winner)
+    assert SQLiteHistoryStore(history.path).get_image(version) == winner
+
+
+def test_legacy_ambiguous_images_are_retained_and_isolated(tmp_path):
+    path = tmp_path / 'legacy.sqlite'
+    old_version = version_id(lineage())
+    images = ['sha256:' + digit * 64 for digit in '123']
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE images(version TEXT, target TEXT, digest TEXT, PRIMARY KEY(version,digest))')
+        db.executemany('INSERT INTO images VALUES (?,?,?)',
+                       [(old_version, 'spark-team-a', image) for image in images[:2]])
+    history = SQLiteHistoryStore(path)
+    assert history.put_version(lineage()) == old_version
+    with pytest.raises(ValueError, match='Conflicting stored image bindings'):
+        history.get_image(old_version)
+    with pytest.raises(ValueError, match='Conflicting stored image bindings'):
+        history.record_image(old_version, images[0])
+    assert all(history.is_pinned_image('spark-team-a', image) for image in images[:2])
+    healthy = history.put_version(lineage(release_digest='b' * 64))
+    history.record_image(healthy, images[2])
+    assert history.get_image(healthy) == images[2]
+    with sqlite3.connect(path) as db, pytest.raises(sqlite3.IntegrityError, match='conflicting image binding'):
+        db.execute('INSERT OR IGNORE INTO images VALUES (?,?,?)', (healthy, 'spark-team-a', images[0]))
 
 
 def test_one_proposal_keeps_multiple_purposes_and_repeat_requests(tmp_path):

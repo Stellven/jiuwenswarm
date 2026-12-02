@@ -145,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", action="store_true", help="run the working-tree v0.4 baseline and screening probe")
-    parser.add_argument("--port", type=int, help="loopback port (v0.4 default 5175, original mailbox demo 5176)")
+    parser.add_argument("--port", type=int, default=5175, help="loopback port (default: %(default)s)")
     parser.add_argument(
         "--runs-dir", type=Path, help="private evidence directory (default: a new temporary directory)"
     )
@@ -160,11 +160,10 @@ def main():
     if root.stat().st_mode & 0o077:
         parser.error("--runs-dir must be private to the current user (0700)")
     page = PAGE.with_name("control_mailbox.html") if args.control else PAGE
-    port = args.port if args.port is not None else (5175 if args.control else 5176)
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     except OSError as exc:
-        parser.exit(1, f"Cannot listen on 127.0.0.1:{port}: {exc}\n")
+        parser.exit(1, f"Cannot listen on 127.0.0.1:{args.port}: {exc}\n")
     with server:
         server.runs = Runs(root, control=args.control)
         server.page = page.read_bytes()

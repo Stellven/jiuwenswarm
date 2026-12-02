@@ -32,3 +32,7 @@ access diagnostics. [Regression checks](../../../../specs/lab-control-v04/tasks.
 The [M2 merge validation](../../../../specs/lab-control-v04/tasks.md#pr-32-merge-validation-against-m2)
 covers baseline selection after a partial retry, evidence budgets and the
 Manager's receipt checks for successful artifact-only model cases.
+
+[Recovery and image identity checks](../../../../specs/lab-control-v04/tasks.md#rejected-reports-and-image-identity-after-restart)
+cover invalid Spark reports, trusted cleanup reconciliation and the image
+binding used to validate a later run of the same version.

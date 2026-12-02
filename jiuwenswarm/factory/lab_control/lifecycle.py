@@ -38,6 +38,12 @@ class CandidateImage:
     gc_issued: bool = False
 
 
+def directive_key(directive):
+    """Hash the directive's canonical mailbox bytes, excluding the key itself."""
+    body = {key: value for key, value in directive.items() if key != 'idem_key'}
+    return 'directive-' + hashlib.sha256(canonical(body).encode('utf-8')).hexdigest()
+
+
 def _directive(action, version_id, target_id, reason, *, image_digest=None, run_id=None):
     body = dict(schema=DIRECTIVE_SCHEMA, action=action, version_id=version_id,
                 target_id=target_id, reason=reason)
@@ -45,7 +51,7 @@ def _directive(action, version_id, target_id, reason, *, image_digest=None, run_
         body['image_digest'] = image_digest
     if run_id is not None:
         body['run_id'] = run_id
-    body['idem_key'] = 'directive-' + hashlib.sha256(canonical(body).encode()).hexdigest()
+    body['idem_key'] = directive_key(body)
     validate_directive(body)
     return body
 
@@ -74,11 +80,13 @@ class LifecycleController:
 
     def __init__(self, *, evidence_synced: Callable[[str], bool], candidate_cap=3,
                  clock: Callable[[], float] = time.monotonic,
-                 image_pinned: Callable[[str, str], bool] | None = None):
+                 image_pinned: Callable[[str, str], bool] | None = None,
+                 image_lookup: Callable[[str], str | None] | None = None):
         if isinstance(candidate_cap, bool) or not isinstance(candidate_cap, int) or candidate_cap < 0:
             raise ValueError('candidate_cap must be a nonnegative integer')
         self.evidence_synced, self.candidate_cap, self.clock = evidence_synced, candidate_cap, clock
         self.image_pinned = image_pinned if image_pinned is not None else lambda target_id, image_digest: False
+        self.image_lookup = image_lookup
         if not callable(self.image_pinned):
             raise ValueError('image_pinned must be a callable persistent retention guard')
         self._images: dict[str, CandidateImage] = {}
@@ -90,6 +98,12 @@ class LifecycleController:
         if not version_id or not target_id or (image_digest is not None and not IMAGE_DIGEST.fullmatch(str(image_digest))):
             raise ValueError('Candidate identity requires version, target, and SHA-256 image digest')
         with self._lock:
+            if self.image_lookup is not None:
+                bound = self.image_lookup(version_id)
+                if bound is not None:
+                    if image_digest is not None and bound != image_digest:
+                        raise ValueError('Version identity cannot change target or image')
+                    image_digest = bound
             previous = self._images.get(version_id)
             if previous:
                 if previous.target_id != target_id or (previous.image_digest is not None and image_digest is not None
@@ -115,6 +129,10 @@ class LifecycleController:
     def current_image(self, version_id):
         """Return the admitted immutable image identity, without exposing state."""
         with self._lock:
+            if self.image_lookup is not None:
+                bound = self.image_lookup(version_id)
+                if bound is not None or version_id not in self._images:
+                    return bound
             return self._images[version_id].image_digest
 
     def start_run(self, version_id, run_id, *, target_id=None):

@@ -6,8 +6,10 @@ import pytest
 
 from jiuwenswarm.factory.lab_agent import CommandAdapter, serve
 from jiuwenswarm.factory.lab_control.interfaces import ControlError, LabFeedback
+from jiuwenswarm.factory.lab_control.history import SQLiteHistoryStore
 from jiuwenswarm.factory.lab_control.lifecycle import consume_directives
-from jiuwenswarm.factory.lab_control.service import _teardown_disposition
+from jiuwenswarm.factory.lab_control.service import LabControl, _teardown_disposition
+from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 
 from test_lab_control_e2e import code_ready, control_system, dispatch, execute, cleanup, git  # noqa: F401
 from test_lab_control_history import lineage
@@ -458,25 +460,44 @@ def test_source_only_acceptance_can_promote_an_immutable_version_without_docker(
     assert system['history'].is_pinned_baseline(sent['version_id'])
 
 
-@pytest.mark.parametrize('pin_baseline', [True, False])
-def test_source_build_image_identity_conflict_rejects_feedback_but_always_tears_down(control_system, pin_baseline):
+@pytest.mark.parametrize('pin_baseline,controller', [
+    (True, 'same'), (False, 'same'), (True, 'restarted'), (False, 'stale-read'),
+])
+def test_source_build_image_identity_conflict_rejects_feedback_but_always_tears_down(
+        control_system, pin_baseline, controller, monkeypatch):
     system = control_system
     _, signal, _ = code_ready(system)
-    code = system['control'].code_ready(dict(signal, idem_key='source-only-image-conflict'))
+    signal = dict(signal, idem_key='source-only-image-conflict')
+    code = system['control'].code_ready(signal)
     original = system['script'].read_text()
     marker = "(out / 'report.json').write_text(json.dumps(report))"
     images = ['sha256:' + 'a' * 64, 'sha256:' + 'b' * 64]
     runs = []
     for index, image_id in enumerate(images):
+        if index and controller == 'restarted':
+            old = system['control']
+            system['history'] = SQLiteHistoryStore(system['history'].path)
+            system['registry'] = TargetRegistry(Target(row['target_id'], row['team_id'])
+                                                for row in old.registry.snapshot().values())
+            system['control'] = LabControl(old.managers, system['registry'], old.planner,
+                                           system['history'], shared_roots=old.shared_roots)
+            assert system['control'].lifecycle.current_image(runs[0]['version_id']) == images[0]
+            code = system['control'].code_ready(signal)
         script = original.replace(marker,
             "report['builds'] = {'candidate': dict(head_tree=package['subjects']['candidate']['identity']['head_tree'], "
             f"image_id={image_id!r})}}\n" + marker)
         system['script'].write_text(script)
         sent = dispatch(system, code, f'source-image-{index}')
         runs.append(sent)
+        if index and controller == 'stale-read':
+            # Another verifier can commit the first binding after this one reads it.
+            monkeypatch.setattr(system['control'].lifecycle, 'current_image', lambda _: None)
         result = execute(system, sent)
         assert result['feedback']['report_validity'] == ('valid' if index == 0 else 'invalid'), result
         if index:
+            assert sent['version_id'] == runs[0]['version_id']
+            assert system['history'].get_image(sent['version_id']) == images[0]
+            assert system['history'].get_feedback(sent['version_id'], 'source-image-1')['report_validity'] == 'invalid'
             assert result['feedback']['acceptance_verdict'] == 'inconclusive'
             assert any('image' in problem for problem in result['problems'])
         cleanup(system, sent)

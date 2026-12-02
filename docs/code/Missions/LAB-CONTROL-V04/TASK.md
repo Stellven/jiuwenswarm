@@ -59,3 +59,9 @@ same projection as the Agent. Deploy them together when updating this path.
 Control acceptance requires explicit telemetry, failure class and readiness.
 An empty retry stays in Lab history. Historical screening uses the latest
 eligible measured baseline for the pinned version.
+
+For LAB-IF-003, the Manager retains the Spark lease when the received
+evidence cannot establish cleanup. The trusted host can reconcile that
+specific lease after verifying physical readiness. An invalid report
+remains ineligible for baseline measurements. For LAB-IF-002, the first
+verified image binds the source version across Manager restarts.

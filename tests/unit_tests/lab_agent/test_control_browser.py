@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 
 @unittest.skipUnless(
@@ -18,6 +19,21 @@ import unittest
     "requires lab-manager-v04",
 )
 class ControlBrowserTests(unittest.TestCase):
+    def test_viewers_default_to_5175_and_honor_an_explicit_port(self):
+        from deploy.lab_agent import serve_mailbox_demo as demo
+
+        with tempfile.TemporaryDirectory() as directory:
+            for arguments, expected in (([], 5175), (["--control"], 5175), (["--port", "0"], 0)):
+                with (
+                    self.subTest(arguments=arguments),
+                    patch("sys.argv", ["serve_mailbox_demo", "--runs-dir", directory, *arguments]),
+                    patch.object(demo, "ThreadingHTTPServer") as server,
+                    patch.object(demo.os, "umask"),
+                    patch("builtins.print"),
+                ):
+                    demo.main()
+                    server.assert_called_once_with(("127.0.0.1", expected), demo.Handler)
+
     def test_start_two_probes_and_display_the_managers_verified_evidence(self):
         from deploy.lab_agent.serve_mailbox_demo import Handler, Runs
 

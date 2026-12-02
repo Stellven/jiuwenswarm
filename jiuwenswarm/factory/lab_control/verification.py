@@ -268,6 +268,18 @@ that repeats a single summary into all arms cannot satisfy this protocol.
     return deltas, found
 
 
+def reported_candidate_image(report):
+    admission = report.get('admission')
+    image = admission.get('image') if isinstance(admission, dict) else None
+    if isinstance(image, dict):
+        identity = image.get('manifest_digest') or image.get('local_id')
+        if identity:
+            return identity
+    builds = report.get('builds')
+    candidate = builds.get('candidate') if isinstance(builds, dict) else None
+    return candidate.get('image_id') if isinstance(candidate, dict) else None
+
+
 class ReportVerifier:
     def __init__(self, history: HistoryStore):
         self.history = history
@@ -319,16 +331,9 @@ class ReportVerifier:
                 elif (isinstance(build, dict) and build.get('image_id') and name in candidate_subjects
                       and sealed_images and build['image_id'] not in sealed_images):
                     found.append(f'builds/{name}/image_id: differs from the sealed engine image identities')
-        if expected_image_digest is not None and ingested.get('valid'):
-            admission = report.get('admission') or {}
-            image = admission.get('image') if isinstance(admission, dict) else None
-            reported_image = (image.get('manifest_digest') or image.get('local_id')) if isinstance(image, dict) else None
-            if reported_image is None and isinstance(builds, dict):
-                candidate_build = builds.get('candidate')
-                if isinstance(candidate_build, dict):
-                    reported_image = candidate_build.get('image_id')
-            if reported_image != expected_image_digest:
-                found.append('image identity: differs from the image already recorded for this immutable version')
+        reported_image = reported_candidate_image(report)
+        if expected_image_digest is not None and ingested.get('valid') and reported_image != expected_image_digest:
+            found.append('image identity: differs from the image already recorded for this immutable version')
         if plan is not None and plan != sealed_plan:
             found.append('plan: supplied plan differs from sealed package')
         plan = sealed_plan
@@ -395,6 +400,16 @@ class ReportVerifier:
         if not found:
             try:
                 values = _aggregate(measurements)
+            except ValueError as exc:
+                found.append(str(exc))
+        # Source-only releases learn an image from verified evidence. Serialize competing
+        # first receipts before publishing any valid feedback or reusable measurements.
+        if not found and ingested.get('valid'):
+            try:
+                if reported_image is not None:
+                    self.history.record_image(version_id, reported_image)
+                elif self.history.get_image(version_id) is not None:
+                    found.append('image identity: missing the image already recorded for this immutable version')
             except ValueError as exc:
                 found.append(str(exc))
         deltas, comparison = {}, 'none'

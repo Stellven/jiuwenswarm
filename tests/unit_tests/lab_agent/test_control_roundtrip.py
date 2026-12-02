@@ -131,6 +131,28 @@ class SparkControlRoundtripTests(unittest.TestCase):
         self.assertEqual(feedback["failure_class"], "smoke_failed")
         self.assertEqual(feedback["acceptance_verdict"], "fail")
 
+    def test_native_telemetry_missing_from_envelope_yields_reconcilable_invalid_report(self):
+        from jiuwenswarm.factory.lab_mailbox import Mailbox
+        from jiuwenswarm.lab_agent.control_evidence import SAMPLE
+
+        self.open_probe("normal")
+        post = Mailbox.post
+
+        def omit_sample(mailbox, rid, sender, kind, body=None, files=()):
+            if sender == "lab" and kind == "report":
+                ref = next(row for row in files if row["name"] == "spark-manifest.json")
+                manifest = json.loads(mailbox.file_path(rid, ref).read_bytes())
+                sample = next(row for row in manifest["artifacts"] if row["name"] == SAMPLE)
+                files = [row for row in files if row["sha256"] != sample["sha256"]]
+                body = dict(body, files=files)
+            return post(mailbox, rid, sender, kind, body, files)
+
+        with patch.object(Mailbox, "post", omit_sample):
+            with self.assertRaisesRegex(ValueError, "Native control telemetry is missing"):
+                self.run_probe()
+        self.assertIn("Native control telemetry is missing", " ".join(self.collection["problems"]))
+        self.assert_invalid_cleanup_recoverable()
+
     def test_manager_cancellation_returns_inconclusive_feedback(self):
         feedback = self.unsuccessful_exchange("hang")
         self.assertEqual(feedback["failure_class"], "none")
@@ -185,6 +207,106 @@ class SparkControlRoundtripTests(unittest.TestCase):
         self.assertEqual(feedback["artifact_refs"], [])
         self.assertIn("native Spark projection", " ".join(self.collection["problems"]))
         self.assertIsNone(self.journal.get(self.request["attempt_id"])["receipt_sha256"])
+        self.assert_invalid_cleanup_recoverable()
+
+    def test_missing_report_manifest_cannot_strand_a_target_in_collection(self):
+        from jiuwenswarm.factory.lab_mailbox import Mailbox
+
+        self.open_probe("normal")
+        post = Mailbox.post
+
+        def omit_manifest(mailbox, rid, sender, kind, body=None, files=()):
+            if sender == "lab" and kind == "report":
+                files = [row for row in files if row["name"] != "spark-manifest.json"]
+                body = dict(body, files=files)
+            return post(mailbox, rid, sender, kind, body, files)
+
+        with patch.object(Mailbox, "post", omit_manifest):
+            with self.assertRaisesRegex(ValueError, "missing or oversized Spark report or manifest"):
+                self.run_probe()
+        self.assertIn("missing or oversized Spark report or manifest", " ".join(self.collection["problems"]))
+        diagnostic = json.loads(self.manager.store.artifact_bytes(
+            self.prepared[1], self.request["request_id"] + ":report-verification-error.json"
+        ))
+        self.assertEqual(diagnostic["run_id"], self.run_id)
+        self.assertEqual(self.collection["problems"], [diagnostic["reason"]])
+        for item in self.collection["feedback"]["telemetry"].values():
+            self.assertEqual(item, dict(status="unavailable", value=None, reason=diagnostic["reason"]))
+        self.assert_invalid_cleanup_recoverable()
+
+    def test_final_teardown_answer_with_wrong_manifest_requires_host_reconciliation(self):
+        from jiuwenswarm.factory.lab_agent import LabAgent
+        from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
+
+        self.open_probe("normal")
+        post = Mailbox.post
+
+        def change_proof(mailbox, rid, sender, kind, body=None, files=()):
+            if sender == "lab" and kind == "answer" and body.get("data", {}).get("action") == "teardown_container":
+                body = copy.deepcopy(body)
+                body["data"]["result"]["manifest_sha256"] = "f" * 64
+            return post(mailbox, rid, sender, kind, body, files)
+
+        with patch.object(Mailbox, "post", change_proof):
+            exchange = self.run_probe()
+        feedback = self.collection["feedback"]
+        self.assertEqual(feedback["report_validity"], "valid")
+        manifest = next(ref for ref in feedback["artifact_refs"] if ref["name"] == "spark-manifest.json")
+        self.assertTrue(manifest["ingest_ack"])
+        self.assertNotEqual(manifest["sha256"], "f" * 64)
+        self.assertEqual(exchange["ack"]["manifest_sha256"], manifest["sha256"])
+        question, rid = self.collection["cleanup_question"], self.request["request_id"]
+        reply = self.manager.reply(self.prepared[1], rid, question)
+        correct = copy.deepcopy(reply["answer"]["data"])
+        correct["result"]["manifest_sha256"] = manifest["sha256"]
+        with self.assertRaisesRegex(MailboxError, "already answered"):
+            LabAgent(self.lab).answer(rid, question, "Corrected teardown", data=correct)
+
+        rejected = self.control.complete_cleanup(self.run_id)
+        self.assertFalse(rejected["ack"])
+        self.assertEqual(rejected["error_code"], "CLEANUP_NOT_ACKNOWLEDGED")
+        self.assertEqual(rejected["state"], "quarantined")
+        self.assertEqual(rejected["target"]["run_id"], self.run_id)
+        self.assertEqual(self.control.complete_cleanup(self.run_id), rejected)
+        record = json.loads(self.manager.store.artifact_bytes(self.prepared[1], rid + ":teardown-rejection.json"))
+        self.assertEqual(record["answer_evidence"], reply["evidence_id"])
+        self.assertEqual(record["cleanup_question"], question)
+        self.assertEqual(record["error_code"], rejected["error_code"])
+        reason = "Verified readiness and inspected this attempt's resources"
+        self.assertFalse(self.control.reconcile_cleanup(self.run_id, readiness_verified=False, reason=reason)["ack"])
+        settled = self.control.reconcile_cleanup(self.run_id, readiness_verified=True, reason=reason)
+        self.assertEqual(settled["target"]["state"], "ready")
+        self.assertIsNone(settled["target"]["run_id"])
+        self.assertEqual(self.control.reconcile_cleanup(self.run_id, readiness_verified=True, reason=reason), settled)
+        self.assertEqual(self.control.history.get_feedback(feedback["version_id"], feedback["proposal_id"]), feedback)
+
+    def assert_invalid_cleanup_recoverable(self):
+        from jiuwenswarm.factory.lab_agent import LabAgent
+        from jiuwenswarm.lab_agent.control_evidence import handle_teardown
+
+        control, rid = self.control, self.request["request_id"]
+        attempt, target = self.request["attempt_id"], self.cfg["target"]
+        feedback = self.collection["feedback"]
+        self.assertEqual(self.collection["state"], "quarantined")
+        self.assertEqual(feedback["report_validity"], "invalid")
+        self.assertEqual(feedback["acceptance_verdict"], "inconclusive")
+        self.assertEqual(feedback["artifact_refs"], [])
+        self.assertEqual(self.collection, control.collect(self.run_id))
+        self.assertTrue(handle_teardown(LabAgent(self.lab), rid, self.lab.package(rid), self.journal.get(attempt),
+                                        self.journal.resources(attempt), self.lab.thread(rid), attempt_id=attempt))
+        reply = self.manager.reply(self.prepared[1], rid, self.collection["cleanup_question"])
+        self.assertTrue(reply["answer"]["data"]["result"]["ack"])
+        self.assertEqual(control.complete_cleanup(self.run_id)["state"], "quarantined")
+        self.assertEqual(control.registry.snapshot(target)["run_id"], self.run_id)
+        reason = "Inspected target readiness and confirmed run resources have been removed"
+        self.assertFalse(control.reconcile_cleanup(self.run_id, readiness_verified=False, reason=reason)["ack"])
+        settled = control.reconcile_cleanup(self.run_id, readiness_verified=True, reason=reason)
+        self.assertEqual(settled["target"]["state"], "ready")
+        self.assertIsNone(settled["target"]["run_id"])
+        self.assertEqual(control.reconcile_cleanup(self.run_id, readiness_verified=True, reason=reason), settled)
+        self.assertEqual(control.history.get_feedback(feedback["version_id"], feedback["proposal_id"]), feedback)
+        self.assertEqual(control.history.get_measurements(feedback["version_id"]), [])
+        self.assertIsNone(self.journal.get(attempt)["receipt_sha256"])
 
     def open_probe(self, mode):
         from deploy.lab_agent import control_roundtrip as demo

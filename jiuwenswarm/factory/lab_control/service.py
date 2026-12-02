@@ -8,16 +8,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import wraps
+import sqlite3
 import subprocess
 from threading import RLock
 
 from ..lab_mailbox import MailboxError
-from ..store import FactoryError
+from ..store import FactoryError, PersistenceFailed
 from .history import canonical, compatibility_problems, digest, record_ingest
 from .interfaces import CandidateLifecycleSignal, CodeReadySignal, ControlError, LabFeedback, LoopTestRequest, identifier
 from .lifecycle import LifecycleController, emit_directive
 from .source import freeze_source
-from .verification import ReportVerifier
+from .verification import ReportVerifier, reported_candidate_image
 
 
 def _boundary(method):
@@ -39,6 +40,11 @@ def _boundary(method):
 
 def _ack(**values):
     return dict(ack=True, error_code=None, detail='', **values)
+
+
+def _ingested_manifest(feedback):
+    return next((ref['sha256'] for ref in feedback['artifact_refs']
+                 if ref['name'] == 'spark-manifest.json' and ref['ingest_ack'] is True), None)
 
 
 def _teardown_disposition(run, data):
@@ -67,8 +73,7 @@ def _teardown_disposition(run, data):
                 or result.get('removed_container_ids') != []):
             raise rejected
     elif spark is not None:
-        manifest = next((ref['sha256'] for ref in run['feedback']['artifact_refs']
-                         if ref['name'] == 'spark-manifest.json' and ref['ingest_ack'] is True), None)
+        manifest = _ingested_manifest(run['feedback'])
         if (not manifest or result.get('manifest_sha256') != manifest or not spark.get('attempt_id')
                 or result.get('attempt_id') != spark['attempt_id']):
             raise rejected
@@ -80,7 +85,18 @@ def _teardown_disposition(run, data):
 def _cleanup_state(run):
     if run.get('cleaned'):
         return 'completed'
-    return 'quarantined' if run.get('cleanup_uncertain') else 'cleaning'
+    return 'quarantined' if 'cleanup_quarantine' in run else 'cleaning'
+
+
+def _invalid_feedback(run, reason, *, failure_class, verdict, references):
+    expected = run['lab_task']['extensions']['factory.lab-control']['expected_telemetry']
+    return LabFeedback(
+        version_id=run['version_id'], team_id=run['request']['team_id'], target_id=run['target_id'],
+        proposal_id=run['request']['proposal_id'], purpose=run['request']['purpose'],
+        report_validity='invalid', machine_readiness='quarantined' if failure_class == 'infra_failed' else 'degraded',
+        acceptance_verdict=verdict, failure_class=failure_class, comparison_mode='none', baseline_deltas={},
+        telemetry={name: dict(status='unavailable', value=None, reason=reason) for name in expected},
+        artifact_refs=references).to_dict()
 
 
 def _verify_baseline_subjects(contract, lab_task, baseline, manager, task_id):
@@ -130,7 +146,7 @@ class LabControl:
         if not self.shared_roots:
             raise ValueError('At least one shared source root is required')
         self.lifecycle = LifecycleController(evidence_synced=self._evidence_synced,
-                                             image_pinned=history.is_pinned_image)
+                                             image_pinned=history.is_pinned_image, image_lookup=history.get_image)
         self.verifier = ReportVerifier(history)
         self._codes, self._pending, self._runs, self._versions = {}, {}, {}, {}
         self._dispatch_errors = {}
@@ -339,7 +355,7 @@ class LabControl:
         run = self._runs[run_id]
         if 'feedback' in run and 'cleanup_question' in run:
             return _ack(feedback=run['feedback'], cleanup_question=run['cleanup_question'],
-                        state=_cleanup_state(run))
+                        state=_cleanup_state(run), problems=run.get('verification_problems', []))
         manager = self.managers[run['target_id']]
         thread = manager.mailbox.thread(run['request_id'])
         if thread['state'] != 'reported':
@@ -350,22 +366,34 @@ class LabControl:
             state = 'running'
         if state == 'running':
             self.registry.transition(run['target_id'], run_id, 'collecting')
-        feedback = run.get('feedback') or self.verifier.verify(manager, run['task_id'], run['request_id'],
-                                        version_id=run['version_id'], request=run['request'],
-                                        plan=run['lab_task']['extensions']['factory.lab-control'],
-                                        expected_image_digest=self.lifecycle.current_image(run['version_id']))
+        feedback = run.get('feedback')
+        if feedback is None:
+            try:
+                feedback = self.verifier.verify(manager, run['task_id'], run['request_id'],
+                                                version_id=run['version_id'], request=run['request'],
+                                                plan=run['lab_task']['extensions']['factory.lab-control'],
+                                                expected_image_digest=self.lifecycle.current_image(run['version_id']))
+            except (OSError, MailboxError, PersistenceFailed):
+                raise  # Keep the lease and allow collection to retry an interrupted transfer or write.
+            except sqlite3.OperationalError as exc:
+                raise ControlError('COLLECTION_UNAVAILABLE', str(exc)) from exc
+            except Exception as exc:
+                # A final report that the verifier cannot interpret cannot score or authorize evidence GC.
+                reason = f'Report verification failed ({type(exc).__name__}): {exc}'
+                feedback = _invalid_feedback(run, reason, failure_class='none', verdict='inconclusive', references=[])
+                diagnostic = dict(run_id=run_id, request_id=run['request_id'], package_id=run['package_id'], reason=reason)
+                manager._record(run['task_id'], run['request_id'] + ':report-verification-error.json',
+                                canonical(diagnostic).encode())
+                self.history.put_feedback(run['version_id'], run['request']['proposal_id'], feedback,
+                                          request_id=run['request_id'])
+                self.verifier.last_problems = [reason]
+            run['verification_problems'] = list(self.verifier.last_problems)
         run['feedback'], run['failure_class'] = feedback, feedback['failure_class']
         report = next((m['body'] for m in thread['messages']
                        if m['type'] == 'report' and m['id'] not in {row['id'] for row in thread['ignored']}), {})
         if feedback['report_validity'] == 'valid':
-            receipt = report.get('admission') or {}
-            image = receipt.get('image') or {}
-            # Source-only delivery learns the locally built candidate image
-            # from its verified receipt; admission may have no prebuilt image.
-            built_image = (report.get('builds') or {}).get('candidate', {}).get('image_id')
-            image_digest = image.get('manifest_digest') or image.get('local_id') or built_image
+            image_digest = reported_candidate_image(report)
             if image_digest:
-                self.history.record_image(run['version_id'], image_digest)
                 self.lifecycle.register_candidate(run['version_id'], run['target_id'], image_digest)
                 run['image_digest'] = image_digest
         if self.registry.snapshot(run['target_id'])['state'] != 'cleaning':
@@ -374,8 +402,12 @@ class LabControl:
                          failure_class=feedback['failure_class'], report_validity=feedback['report_validity'])
         run['cleanup_directive'] = directive
         run['cleanup_question'] = emit_directive(manager, run['task_id'], run['request_id'], directive)['question']
-        return _ack(feedback=feedback, cleanup_question=run['cleanup_question'], state='cleaning',
-                    problems=self.verifier.last_problems)
+        if ('spark.agent-v1' in run['lab_task']['extensions'] and feedback['report_validity'] == 'invalid'
+                and not _ingested_manifest(feedback)):
+            # No Agent reply can prove teardown against a manifest the Manager could not verify.
+            self._quarantine_cleanup(run, run_id, _ack())
+        return _ack(feedback=feedback, cleanup_question=run['cleanup_question'], state=_cleanup_state(run),
+                    problems=run['verification_problems'])
 
     @_boundary
     def finish_failure(self, run_id, failure_class):
@@ -411,15 +443,8 @@ class LabControl:
                 current_digests = {row['sha256'] for row in files}
                 references = [row for row in ingested if row['sha256'] in current_digests]
             reason = str(terminal['body'].get('reason') or terminal['body'].get('note') or thread['state'])
-            expected = run['lab_task']['extensions']['factory.lab-control']['expected_telemetry']
-            feedback = LabFeedback(
-                version_id=run['version_id'], team_id=run['request']['team_id'], target_id=run['target_id'],
-                proposal_id=run['request']['proposal_id'], purpose=run['request']['purpose'],
-                report_validity='invalid', machine_readiness='quarantined' if failure_class == 'infra_failed' else 'degraded',
-                acceptance_verdict='inconclusive' if cancelled or failure_class == 'contaminated' else 'fail',
-                failure_class=failure_class, comparison_mode='none', baseline_deltas={},
-                telemetry={name: dict(status='unavailable', value=None, reason='No final report: ' + reason)
-                           for name in expected}, artifact_refs=references).to_dict()
+            feedback = _invalid_feedback(run, 'No final report: ' + reason, failure_class=failure_class,
+                verdict='inconclusive' if cancelled or failure_class == 'contaminated' else 'fail', references=references)
             self.history.put_feedback(run['version_id'], run['request']['proposal_id'], feedback,
                                       request_id=run['request_id'])
             run['feedback'] = feedback
@@ -437,21 +462,37 @@ class LabControl:
         run = self._runs[run_id]
         if run.get('cleaned'):
             return _ack(state='completed', target=run['cleanup_target'])
-        if run.get('cleanup_uncertain'):
-            return _ack(state='quarantined', target=self.registry.snapshot(run['target_id']))
+        if 'cleanup_quarantine' in run:
+            return run['cleanup_quarantine']
         manager = self.managers[run['target_id']]
         reply = manager.reply(run['task_id'], run['request_id'], run['cleanup_question'])
         if reply['state'] != 'answered':
             return _ack(state='cleaning')
         data = reply['answer'].get('data') or {}
-        if _teardown_disposition(run, data) == 'quarantined':
-            target = self.registry.quarantine_cleanup(run['target_id'], run_id)
-            run['cleanup_uncertain'] = True
-            return _ack(state='quarantined', target=target)
+        try:
+            disposition = _teardown_disposition(run, data)
+        except ControlError as exc:
+            if 'spark.agent-v1' not in run['lab_task']['extensions']:
+                raise
+            # An answered mailbox question is immutable. Preserve the rejected answer
+            # and its lease until a trusted host independently verifies this attempt.
+            rejection = exc.to_dict()
+            record = dict(run_id=run_id, request_id=run['request_id'], package_id=run['package_id'],
+                          cleanup_question=run['cleanup_question'], answer_evidence=reply['evidence_id'],
+                          error_code=exc.code, detail=exc.detail)
+            manager._record(run['task_id'], run['request_id'] + ':teardown-rejection.json', canonical(record).encode())
+            return self._quarantine_cleanup(run, run_id, rejection)
+        if disposition == 'quarantined':
+            return self._quarantine_cleanup(run, run_id, _ack())
         self._close_lifecycle(run, run_id, data)
         run['cleanup_target'] = self.registry.finish(run['target_id'], run_id, run['failure_class'])
         run['cleaned'] = True
         return _ack(state='completed', target=run['cleanup_target'])
+
+    def _quarantine_cleanup(self, run, run_id, response):
+        target = self.registry.quarantine_cleanup(run['target_id'], run_id)
+        run['cleanup_quarantine'] = dict(response, state='quarantined', target=target)
+        return run['cleanup_quarantine']
 
     def _close_lifecycle(self, run, run_id, evidence):
         if 'pending_gc' not in run:
@@ -464,7 +505,7 @@ class LabControl:
     def reconcile_cleanup(self, run_id, *, readiness_verified, reason):
         """Trusted host confirms physical reconciliation of an uncertain Spark cleanup."""
         run = self._runs[run_id]
-        if (not run.get('cleanup_uncertain') or readiness_verified is not True
+        if ('cleanup_quarantine' not in run or readiness_verified is not True
                 or not isinstance(reason, str) or not reason.strip()):
             raise ControlError('RECONCILIATION_REQUIRED', 'Verify target readiness and document the held run cleanup')
         if run.get('cleaned'):
