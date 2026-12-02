@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from functools import partial
 import json
 from pathlib import Path
 import shutil
@@ -96,7 +97,10 @@ MUSE_DECOUPLED_IR = {
         {'id': 'build_compiler', 'kind': 'build', 'parts': ['weight-pack-compiler'], 'objective': 'Compile weight pack.', 'depends_on': ['integrate_reader']},
         {'id': 'combine', 'kind': 'merge', 'objective': 'Combine diffs.', 'depends_on': ['integrate_reader', 'integrate_wiring', 'integrate_cache']},
         {'id': 'build_candidate', 'kind': 'build', 'objective': 'Package build.', 'depends_on': ['combine', 'build_compiler']},
-        {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.', 'depends_on': ['build_candidate']},
+        {'id': 'measure_candidate', 'kind': 'measure', 'capsules': ['analysis.cache_size_pareto'],
+         'objective': 'Collect checked per-arm memory and client TTFT evidence.', 'depends_on': ['build_candidate']},
+        {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.',
+         'depends_on': ['build_candidate', 'measure_candidate']},
     ],
 }
 
@@ -127,7 +131,7 @@ def test_seam1_ontology_example_and_preset_pass_planner_intake(tmp_path: Path):
 
 
 
-def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
+def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, q2_pack_inputs=None, **_):
     """Test stand-in for one scheduler agent turn (no model): bind the eligible capsules the catalog holds, keep
     every criterion, verifier and ceiling, and propose the final under the host-issued turn token, as
     scheduler_agent.py does."""
@@ -135,6 +139,11 @@ def stand_in_scheduler(home, task_id, node_id, attempt=1, *, turn=None, **_):
     with Store(home) as store:
         brief = scheduler.finalize_brief(store, task_id, node_id)
         final = scheduler_handoff.preview_draft(brief)
+        if q2_pack_inputs is not None:
+            for entry in final['ccs']:
+                for tool in entry['checker']['tools']:
+                    if tool.get('seal') == 'manifest' and tool['tool'] == 'weights.build_weight_pack_compiler.verify_pack':
+                        tool['inputs'].update(q2_pack_inputs)
         result = scheduler.finalize(store, task_id, node_id, final, 'test stand-in: bind the previewed eligible capsules',
                                     turn=turn)
     return 0 if result['admitted'] else 1
@@ -599,6 +608,13 @@ class LocalLabAndWorkerStub:
         self.scratch_root.mkdir(parents=True, exist_ok=True)
         self._oci_dir = self._make_oci_layout(self.scratch_root / 'oci-arm64')
         self._pack_files = self._make_pack(self.scratch_root / 'pack')
+        from jiuwenswarm.factory.ccs.weight_pack_compiler.tests import wpc_gguf_fixture as gguf
+        q2_dir = self.scratch_root / 'q2'
+        q2_dir.mkdir()
+        self._q2_files = gguf.make_q2(q2_dir)
+        source_files = gguf.make_source(self.scratch_root)
+        q2_bytes = sum(path.stat().st_size for path in self._q2_files)
+        self.q2_pack_inputs = dict(source_pack=str(source_files[0]), expect_bytes_range=[q2_bytes, q2_bytes])
 
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
@@ -677,10 +693,146 @@ class LocalLabAndWorkerStub:
         s2.write_bytes(b'GGUF local stub shard 2 ' * 128)
         return [s1, s2]
 
-    async def __call__(self, request_event):
+    def _lab_report(self, store, task, gnode, checkout, base_commit):
         import hashlib
         import os
-        from jiuwenswarm.factory import contract as contract_mod, contract_v2, node_check, release as release_mod, taskgraph
+        from unittest.mock import patch
+
+        from jiuwenswarm.factory import contract as contract_mod, muse_q2_pack, node_check, taskgraph
+        from jiuwenswarm.factory.lab_agent import LabAgent
+        from jiuwenswarm.factory.lab_build import read_bundle
+        from jiuwenswarm.factory.lab_mailbox import Mailbox
+        from jiuwenswarm.factory.lab_manager import LabManager, contract_view
+
+        task_id, node_id = task['task_id'], gnode['node_id']
+        mgr = LabManager(store, Mailbox(store.home / 'fixture-lab-mailbox'), route='mailbox')
+        source = store._db.execute(
+            "SELECT artifact_id FROM artifacts WHERE task_id=? AND artifact_id LIKE 'lab-source:%' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if source:
+            src_aid, = source
+            src_art = store.read_artifact(task_id, src_aid)
+            bdoc = read_bundle(store.home / src_art['location'])
+            cand_subject = {
+                'kind': 'source',
+                'transfer': 'attach',
+                'identity': {
+                    'base_commit': bdoc['source']['base_commit'],
+                    'head_tree': bdoc['source']['head_tree'],
+                    'artifact_id': src_aid,
+                },
+            }
+        else:
+            bundled = mgr.source_bundle(
+                task_id, str(checkout), base_commit, 'llama-server-cuda-sm121', include_base=True,
+            )
+            src_aid = bundled['artifact_id']
+            cand_subject = bundled['subject']
+
+        c_doc = contract_mod.load_for_task(task, task['contract_id'])
+        arms = [a['id'] for a in c_doc['arms']]
+        pack_options = {'pack_files': self._pack_files}
+        first_shard = self._pack_files[0].name
+        if edge := muse_q2_pack.compiled_pack_edge(c_doc):
+            producer, port = edge.split('.')
+            compiler, = [row for row in taskgraph.plan_get(store, task_id)['nodes']
+                         if row.get('node_contract') == producer]
+            receipt, = [row for row in node_check.accepted_tool_receipts(store, task_id, compiler, port)
+                        if row['entry'].get('seal') == 'manifest']
+            manifest = store.read_artifact(task_id, receipt['verifier']['sealed_artifact'])
+            pack_options = {'pack_manifest': store.home / manifest['location'],
+                            'pack_root': self._q2_files[0].parent}
+            first_shard = self._q2_files[0].name
+        exec_sha = hashlib.sha256(self.EXECUTABLE).hexdigest()
+        launch_arms = {
+            arm: {
+                'argv': ['-m', '{pack}/' + first_shard, '--arm', arm],
+                'env': {'FACTORY_FEATURE_ON': '0' if arm in {'reference', 'off', 'stock'} else '1'},
+                'mounts': [{'role': 'pack', 'target': '/models', 'readonly': True}],
+                'limits': {'memory_bytes': 64 << 30, 'swap_bytes': 0},
+            }
+            for arm in arms
+        }
+        sealed = mgr.release(
+            task_id,
+            source_artifact=src_aid,
+            **pack_options,
+            shard_parts=False,
+            engine={
+                'oci_layout': str(self._oci_dir),
+                'platform': 'linux/arm64',
+                'profile': task.get('target') or 'spark-gb10',
+                'executable': {'path': '/opt/llamacpp/llama-server', 'sha256': exec_sha},
+            },
+            launch=launch_arms,
+        )
+        subjects = {
+            'stock_engine': {'kind': 'stock', 'identity': {'name': 'stock llama.cpp'}},
+            'candidate_engine': cand_subject,
+        }
+        arm_subjects = {
+            arm: ('stock_engine' if arm in {'reference', 'stock'} else 'candidate_engine')
+            for arm in arms
+        }
+        drafted = mgr.draft_task(task_id, arm_subjects=arm_subjects, subjects=subjects)
+        assert drafted['problems'] == [], drafted['problems']
+        composed = mgr.compose(
+            task_id, drafted['lab_task'], node_id=node_id, release=sealed['release_digest'],
+        )
+        with patch.dict(os.environ, {'FACTORY_NODE_ID': node_id}):
+            request_id = mgr.send(task_id, composed['package_id'], node_id)['request_id']
+
+        package = mgr.mailbox.package(request_id)
+        lab_task = package['lab_task']
+        agent = LabAgent(mgr.mailbox, name='local-lab-stub', kind='command', profile=task['target'],
+                         cache=self.scratch_root / 'receiver-cache')
+        agent.accept(request_id, 'Inspect fixture bytes without loading the model')
+        admission = agent.admit(request_id)
+        assert admission['decision'] == 'admitted', admission
+        assert admission['release_digest'] == sealed['release_digest']
+        assert admission['image']['manifest_digest'] == sealed['document']['engine']['manifest']['digest']
+
+        units = contract_view(c_doc)['metrics']
+        results, checks = [], []
+        for test in lab_task['tests']:
+            for arm in test['arms']:
+                if 'check' in test:
+                    checks.append(dict(test_id=test['id'], check=test['check'], arm=arm, verdict='pass'))
+                for metric in test.get('measure', []):
+                    for request in test.get('requests') or [None]:
+                        unit = units[metric]
+                        control = arm in {'reference', 'off', 'stock'}
+                        baseline, candidate = (80.0, 72.0) if unit == 'GiB' else (420.0, 285.0)
+                        value = baseline if control else candidate
+                        results.append(dict(test_id=test['id'], arm=arm, metric=metric, unit=unit,
+                                            value=value, samples=[value, value + 2.0],
+                                            **({'request': request} if request else {})))
+        sections = {'setup': 'Isolated local-lab fixture.',
+                    'results': 'Synthetic samples and check verdicts cover the requested matrix.',
+                    'deviations': 'Hardware execution is simulated.'}
+        if edge:
+            manifest_sha = manifest['sha256']
+            assert package['compiled_q2_pack']['manifest_sha256'] == manifest_sha
+            assert admission['pack']['manifest_sha256'] == manifest_sha
+            sections[muse_q2_pack.REPORT_SECTION] = json.dumps(dict.fromkeys(arms, manifest_sha))
+        report = dict(outcome='completed', summary='Local-lab fixture verified release admission.',
+                      sections=sections, results=results, checks=checks,
+                      limits=['Synthetic timings and check verdicts.'])
+        files = {}
+        if gnode['kind'] == 'measure':
+            samples = self.scratch_root / f'{request_id}-samples.json'
+            samples.write_text(json.dumps(results), encoding='utf-8')
+            files['samples.json'] = samples
+        agent.report(request_id, report, files=files)
+        recorded = mgr.report(task_id, request_id)
+        assert recorded['valid'] and recorded['report']['verdict'] == 'pass', recorded
+        return recorded
+
+    async def __call__(self, request_event):
+        import hashlib
+        from jiuwenswarm.factory import contract as contract_mod, node_check, taskgraph
         from jiuwenswarm.factory.lab_manager import LabManager
         from jiuwenswarm.factory.store import Store
 
@@ -726,6 +878,8 @@ class LocalLabAndWorkerStub:
                 class _LocalStubNodeChecks(node_check.NodeChecks):
                     def _call_verifier(self, request, work):
                         ver = request['verifier']
+                        if request['entry'].get('seal') == 'manifest':
+                            return super()._call_verifier(request, work)
                         req_stage = request['entry'].get('stage') or 'native CC execution'
                         return {
                             'cc': '2',
@@ -761,11 +915,18 @@ class LocalLabAndWorkerStub:
                     if oname not in needed_ports:
                         continue
                     if okind == 'evidence':
-                        obs = store.append_observation(
-                            task_id,
-                            {'kind': 'measurement', 'values': {'node_id': node_id, 'output': oname, 'status': 'verified'}},
-                        )
-                        candidates[oname] = {'refs': {'evidence_ids': [obs['obs_id']]}}
+                        if gnode['kind'] == 'measure':
+                            report = self._lab_report(store, task, gnode, checkout, base_commit)
+                            evidence_id = report['evidence_id']
+                        else:
+                            values = {'node_id': node_id, 'output': oname, 'status': 'verified'}
+                            if oname == 'compiled_pack' and any(
+                                tool.get('seal') == 'manifest' for cc in spec['ccs'] for tool in cc['checker']['tools']
+                            ):
+                                values['pack'] = str(self._q2_files[0])
+                            obs = store.append_observation(task_id, {'kind': 'measurement', 'values': values})
+                            evidence_id = obs['obs_id']
+                        candidates[oname] = {'refs': {'evidence_ids': [evidence_id]}}
                     elif okind == 'image':
                         attempt_id = f'build-{node_id}'
                         image_id = 'sha256:' + hashlib.sha256(self.EXECUTABLE).hexdigest()
@@ -811,172 +972,31 @@ class LocalLabAndWorkerStub:
                         )
                         candidates[oname] = {'refs': {'artifact_ids': [bundled['artifact_id']]}}
                     elif okind == 'lab_request':
-                        mgr = LabManager(store, route='mailbox')
-                        src_rows = store._db.execute(
-                            "SELECT artifact_id FROM artifacts WHERE task_id=? AND artifact_id LIKE 'lab-source:%' "
-                            "ORDER BY rowid DESC LIMIT 1",
-                            (task_id,),
-                        ).fetchall()
-                        if src_rows:
-                            src_aid = src_rows[0][0]
-                            src_art = store._get('artifacts', task_id, src_aid)
-                            from jiuwenswarm.factory.lab_build import read_bundle
-                            bdoc = read_bundle(store.home / src_art['location'])
-                            cand_subject = {
-                                'kind': 'source',
-                                'transfer': 'attach',
-                                'identity': {
-                                    'base_commit': bdoc['source']['base_commit'],
-                                    'head_tree': bdoc['source']['head_tree'],
-                                    'artifact_id': src_aid,
-                                },
-                            }
-                        else:
-                            bundled = mgr.source_bundle(
-                                task_id, str(checkout), base_commit, 'llama-server-cuda-sm121', include_base=True,
-                            )
-                            src_aid = bundled['artifact_id']
-                            cand_subject = bundled['subject']
-
-                        c_doc = contract_mod.load_for_task(task, task['contract_id'])
-                        arms = [a['id'] for a in c_doc.get('arms') or []] or ['reference', 'candidate']
-                        exec_sha = hashlib.sha256(self.EXECUTABLE).hexdigest()
-                        launch_arms = {
-                            arm: {
-                                'argv': ['-m', '{pack}/model-00001-of-00002.gguf', '--arm', arm],
-                                'env': {'FACTORY_FEATURE_ON': '0' if arm in {'reference', 'off', 'stock'} else '1'},
-                                'mounts': [{'role': 'pack', 'target': '/models', 'readonly': True}],
-                                'limits': {'memory_bytes': 64 << 30, 'swap_bytes': 0},
-                            }
-                            for arm in arms
-                        }
-                        sealed = mgr.release(
-                            task_id,
-                            source_artifact=src_aid,
-                            pack_files=[str(p) for p in self._pack_files],
-                            shard_parts=False,
-                            engine={
-                                'oci_layout': str(self._oci_dir),
-                                'platform': 'linux/arm64',
-                                'profile': task.get('target') or 'spark-gb10',
-                                'executable': {'path': '/opt/llamacpp/llama-server', 'sha256': exec_sha},
-                            },
-                            launch=launch_arms,
-                        )
-                        subjects = {
-                            'stock_engine': {'kind': 'stock', 'identity': {'name': 'stock llama.cpp'}},
-                            'candidate_engine': cand_subject,
-                        }
-                        arm_subjects = {
-                            arm: ('stock_engine' if arm in {'reference', 'stock'} else 'candidate_engine')
-                            for arm in arms
-                        }
-                        drafted = mgr.draft_task(task_id, arm_subjects=arm_subjects, subjects=subjects)
-                        assert drafted['problems'] == [], drafted['problems']
-                        composed = mgr.compose(
-                            task_id, drafted['lab_task'], node_id=node_id, release=sealed['release_digest'],
-                        )
-                        prev_node_env = os.environ.get('FACTORY_NODE_ID')
-                        os.environ['FACTORY_NODE_ID'] = node_id
-                        try:
-                            sent = mgr.send(task_id, composed['package_id'], f'deliver-{node_id}')
-                        finally:
-                            if prev_node_env is None:
-                                os.environ.pop('FACTORY_NODE_ID', None)
-                            else:
-                                os.environ['FACTORY_NODE_ID'] = prev_node_env
-
-                        request_id = sent['request_id']
-                        pkg_doc = json.loads(
-                            store.artifact_bytes(task_id, 'lab-package:' + composed['package_id']).decode('utf-8')
-                        )
-                        rel_doc = sealed['document']
-                        pack_ident = release_mod.pack_identity(rel_doc['pack'])
-                        lab_task_doc = pkg_doc['lab_task']
-                        from jiuwenswarm.factory.lab_manager import contract_view
-                        metric_units = contract_view(c_doc).get('metrics') or {}
-                        req_ids = contract_v2.request_ids(c_doc)
-                        first_req = req_ids[0] if req_ids else None
-
-                        sim_results = []
-                        sim_checks = []
-                        for t_spec in lab_task_doc['tests']:
-                            if 'check' in t_spec:
-                                for idx_a, arm in enumerate(t_spec['arms']):
-                                    if idx_a == 0:
-                                        sim_checks.append({
-                                            'test_id': t_spec['id'],
-                                            'check': t_spec['check'],
-                                            'arm': arm,
-                                            'verdict': 'pass',
-                                        })
-                            for metric_id in t_spec.get('measure') or []:
-                                for arm in t_spec['arms']:
-                                    base_val = 420.0 if arm in {'reference', 'off', 'stock'} else 285.0
-                                    row_m = {
-                                        'test_id': t_spec['id'],
-                                        'arm': arm,
-                                        'metric': metric_id,
-                                        'unit': metric_units.get(metric_id, 'ms'),
-                                        'value': base_val,
-                                        'samples': [base_val, base_val + 2.0],
-                                    }
-                                    if first_req and t_spec.get('requests'):
-                                        row_m['request'] = t_spec['requests'][0]
-                                    sim_results.append(row_m)
-
-                        report_body = {
-                            'schema': 'factory.lab-report/1',
-                            'request_id': request_id,
-                            'package_id': composed['package_id'],
-                            'lab_task_id': lab_task_doc['lab_task_id'],
-                            'contract': pkg_doc['contract'] and {
-                                'id': pkg_doc['contract']['id'],
-                                'sha256': pkg_doc['contract']['sha256'],
-                            },
-                            'lab': {'name': 'local-lab-stub', 'kind': 'command', 'version': '1.0'},
-                            'outcome': 'completed',
-                            'summary': f'Local-lab stub verified all checks and measured {len(sim_results)} arm-metrics.',
-                            'sections': {
-                                'setup': 'Local-lab stub environment (isolated from live DGX Spark).',
-                                'results': 'All contracted metrics collected and parity checks passed.',
-                                'deviations': 'Synthetic local-lab stub timings.',
-                            },
-                            'admission': {
-                                'schema': 'factory.admission/1',
-                                'admission_id': f'adm-{request_id[-12:]}',
-                                'decision': 'admitted',
-                                'request_id': request_id,
-                                'package_id': composed['package_id'],
-                                'contract_sha256': pkg_doc['contract']['sha256'],
-                                'release_digest': sealed['release_digest'],
-                                'launch_digest': rel_doc['launch']['digest'],
-                                'executable_sha256': exec_sha,
-                                'image': {
-                                    'manifest_digest': rel_doc['engine']['manifest']['digest'],
-                                    'config_digest': rel_doc['engine']['config']['digest'],
-                                },
-                                'pack': pack_ident,
-                            },
-                            'results': sim_results,
-                            'checks': sim_checks,
-                            'not_run': [],
-                            'files': [],
-                            'limits': ['local-lab-stub (non-hardware synthetic verification)'],
-                        }
-                        mgr.mailbox.post(request_id, 'lab', 'accepted', {'lab': 'local-lab-stub'}, [])
-                        mgr.mailbox.post(request_id, 'lab', 'report', report_body, [])
-                        rep_out = mgr.report(task_id, request_id)
-                        assert rep_out['valid'] is True, rep_out['problems']
+                        rep_out = self._lab_report(store, task, gnode, checkout, base_commit)
                         extra_evidence.append(rep_out['evidence_id'])
-                        candidates[oname] = {'refs': {'request_id': request_id, 'report_id': rep_out['evidence_id']}}
+                        candidates[oname] = {'refs': {'request_id': rep_out['request_id'],
+                                                      'report_id': rep_out['evidence_id']}}
 
                 ev_ids: list[str] = []
                 orig_scoped_runner = node_check._scoped_runner
-                node_check._scoped_runner = lambda _req: None
+                node_check._scoped_runner = lambda req: (
+                    None if (req.get('verifier') or {}).get('cc') == 'weights.build_expert_scale_wiring'
+                    else orig_scoped_runner(req)
+                )
                 try:
                     for cc_entry in spec['ccs']:
-                        sub_cand = {k: candidates[k] for k in cc_entry['outputs']}
+                        sub_cand = {k: dict(candidates[k]) for k in cc_entry['outputs']}
+                        for tool in cc_entry['checker']['tools']:
+                            port, = tool['outputs']
+                            if tool.get('seal') == 'manifest':
+                                sub_cand[port]['verifier_inputs'] = {'pack': str(self._q2_files[0])}
+                            elif gnode['kind'] == 'measure':
+                                file, = report['report']['files']
+                                artifact = store.read_artifact(task_id, file['artifact_id'])
+                                sub_cand[port]['verifier_inputs'] = {
+                                    'evidence': {'uri': (store.home / artifact['location']).as_uri(),
+                                                 'sha256': file['sha256']},
+                                }
                         part = checks.start(
                             task_id, node_id, 'cc:' + cc_entry['cc'],
                             candidates=sub_cand, step_claim=f'completed {node_id}', background=False,
@@ -1183,7 +1203,7 @@ def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_o
         service=FactoryPlannerService(root=planner_root, intent_root=intent_root, invoke=planner_invoke),
     )
     scheduler_svc = FactorySchedulerService(root=scheduler_root, planner_root=planner_root, factory_service=factory_svc)
-    scheduler_svc.scheduler_runner = stand_in_scheduler
+    scheduler_svc.scheduler_runner = partial(stand_in_scheduler, q2_pack_inputs=stub.q2_pack_inputs)
     scheduler_svc.controller_facade = stub
     attach_scheduler_routes(app, scheduler_svc)
 
@@ -1269,7 +1289,7 @@ def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_o
             assert d3['mode'] == 'live'
             assert d3['source_plan_id'] == plan_id
             assert d3['source_intent_id'] == intent_id
-            assert d3['next_work']['delivered'] is True, (task_key, d3['next_work'])
+            assert d3['next_work']['delivered'] is True, (task_key, d3.get('final_outputs'), d3['next_work'])
 
             fo = d3['final_outputs']
             assert fo['terminal_decision']['status'] == 'accepted', (task_key, fo['terminal_decision'])
@@ -1298,4 +1318,32 @@ def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_o
             assert rr_doc['schema'] == 'factory.run-record/2'
             assert rr_doc['task']['planner_handoff']['source_plan_id'] == plan_id
             assert rr_doc['task']['planner_handoff']['source_intent_id'] == intent_id
+
+            if task_key == 'muse-q2-ttft-v2':
+                from jiuwenswarm.factory import node_check, taskgraph
+                from jiuwenswarm.factory.store import Store
+
+                home, task_id, _ = scheduler_svc._resolve(run_id)
+                with Store(home) as store:
+                    nodes = {node['node_id']: node for node in taskgraph.plan_get(store, task_id)['nodes']}
+                    measures = node_check.accepted_entries(
+                        store, task_id, nodes['measure_candidate'], 'measure_candidate_out',
+                    )
+                    measurement_id, = {ref for row in measures for ref in row['refs']['evidence_ids']}
+                    measurement = store.read(task_id, measurement_id)['values']
+                    delivered = node_check.accepted_entries(store, task_id, nodes['deliver'], 'lab_request')
+                    delivery_id, = {row['refs']['report_id'] for row in delivered}
+                    delivery = store.read(task_id, delivery_id)['values']
+                    compiler, = [row for row in node_check.accepted_tool_receipts(
+                        store, task_id, nodes['build_compiler'], 'compiled_pack',
+                    ) if row['entry'].get('seal') == 'manifest']
+                    manifest = store.read_artifact(task_id, compiler['verifier']['sealed_artifact'])
+                    assert measurement['request_id'] != delivery['request_id']
+                    for report in (measurement, delivery):
+                        assert report['valid'] and report['verdict'] == 'pass'
+                        assert report['admitted_pack_manifest_sha256'] == manifest['sha256']
+                        assert report['admitted_image']['manifest_digest'] == fo['release']['image']['manifest_digest']
+                    assert delivery['release_digest'] == fo['release']['release_digest']
+                    assert fo['release']['pack']['manifest_sha256'] == manifest['sha256']
+                    assert fo['lab_report']['request_id'] == delivery['request_id']
 
