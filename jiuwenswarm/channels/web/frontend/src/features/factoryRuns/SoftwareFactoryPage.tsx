@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -9,8 +9,10 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Zap,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { getApiBase } from '../../utils/env';
 import type { JsonRecord } from './api';
 import { FactoryRunsPage } from './FactoryRunsPage';
 import { CapsulesPage } from './cc/CapsulesPage';
@@ -38,6 +40,8 @@ import {
   type ScheduledNodeView,
   type ScheduledRunDetail,
   type ScheduledRunSummary,
+  type SchedulerEnvironment,
+  type SchedulerMode,
 } from './softwareFactoryApi';
 import { GraphViewer } from './views/GraphViewer';
 import { detectGraph } from './views/graphModel';
@@ -47,12 +51,83 @@ import './softwareFactory.css';
 
 const LIVE_INTENT = new Set(['pending', 'running']);
 
+const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
+  {
+    id: '6-compose-ttft-features',
+    slug: '6-compose-ttft-features',
+    title: '6-Compose TTFT Features (Residency + Prefetch + Telemetry)',
+    source: 'shipped_contract',
+    text: 'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry, with byte-identical fallback when all switches are off.',
+    objective:
+      'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry, with byte-identical fallback when all switches are off.',
+    target: 'targets/dgx-spark.yaml',
+    repo: 'https://github.com/ggml-org/llama.cpp',
+    revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+  },
+  {
+    id: 'muse-nvfp4-preload',
+    slug: 'muse-nvfp4-preload',
+    title: 'Muse NVFP4 Startup Expert Preload',
+    source: 'compiler_example',
+    text: 'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
+    objective:
+      'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
+    target: 'targets/dgx-spark.yaml',
+    repo: 'https://github.com/ggml-org/llama.cpp',
+    revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+  },
+  {
+    id: 'muse-q2-ttft-v2',
+    slug: 'muse-q2-ttft-v2',
+    title: 'Muse Q2 TTFT v2 (NVFP4 Reader + Weight Pack + Residency)',
+    source: 'shipped_contract',
+    text: 'Reduce Muse Spark Open TTFT on DGX Spark by integrating the NVFP4 safetensors reader, expert scale wiring, weight pack compiler, and bounded residency cache in llama.cpp at the pinned revision, preserving parity when disabled.',
+    objective:
+      'Reduce Muse Spark Open TTFT on DGX Spark by integrating the NVFP4 safetensors reader, expert scale wiring, weight pack compiler, and bounded residency cache in llama.cpp at the pinned revision, preserving parity when disabled.',
+    target: 'targets/dgx-spark.yaml',
+    repo: 'https://github.com/ggml-org/llama.cpp',
+    revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+  },
+  {
+    id: 'star-deepseek-v2',
+    slug: 'star-deepseek-v2',
+    title: 'Star DeepSeek v2 (5-Part Multi-Capability Composition)',
+    source: 'shipped_contract',
+    text: 'Compose residency-policy, expert-fetch, telemetry, placement, and batch-layout optimizations for DeepSeek-V2 on DGX Spark in llama.cpp at the pinned commit with independent feature flags and strict parity fallback.',
+    objective:
+      'Compose residency-policy, expert-fetch, telemetry, placement, and batch-layout optimizations for DeepSeek-V2 on DGX Spark in llama.cpp at the pinned commit with independent feature flags and strict parity fallback.',
+    target: 'targets/dgx-spark.yaml',
+    repo: 'https://github.com/ggml-org/llama.cpp',
+    revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+  },
+];
+
+function shortDigest(raw?: string | null, chars = 16): string {
+  if (!raw) return '—';
+  const cleaned = raw.startsWith('sha256:') ? raw.slice(7) : raw;
+  return cleaned.length > chars ? `${cleaned.slice(0, chars)}…` : cleaned;
+}
+
+function apiAssetHref(relOrUrl?: string | null): string | undefined {
+  if (!relOrUrl) return undefined;
+  if (relOrUrl.startsWith('http://') || relOrUrl.startsWith('https://') || relOrUrl.startsWith('#')) {
+    return relOrUrl;
+  }
+  return `${getApiBase()}${relOrUrl}`;
+}
+
 export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [autoChain, setAutoChain] = useState(false);
+  const autoChainRef = useRef(false);
   const [capsulesCount, setCapsulesCount] = useState<number | null>(null);
   const catalogLabel = capsulesCount ? `${capsulesCount}-CC` : 'CC';
+
+  const updateAutoChain = useCallback((next: boolean) => {
+    autoChainRef.current = next;
+    setAutoChain(next);
+  }, []);
 
   useEffect(() => {
     if (i18n.resolvedLanguage !== 'en') {
@@ -68,7 +143,9 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   const [handoffPlanId, setHandoffPlanId] = useState<string | undefined>(
     entry?.view === 'softwareFactory' ? entry.planId : undefined,
   );
+  const [autoLaunchedPlanId, setAutoLaunchedPlanId] = useState<string | undefined>(undefined);
   const [handoffPlanSucceeded, setHandoffPlanSucceeded] = useState(false);
+  const [schedulerHandoffNotice, setSchedulerHandoffNotice] = useState<string>('');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -106,13 +183,15 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   }, []);
 
   const handleIntentContinue = useCallback(
-    async (intentId: string, contractYaml?: string | null) => {
+    async (intentId: string, contractYaml?: string | null, forceAutoStart = false) => {
       setHandoffIntentId(intentId);
       if (contractYaml) setHandoffContractYaml(contractYaml);
-      if (autoChain) {
+      if (forceAutoStart || autoChainRef.current) {
         try {
           const { id } = await plannerApi.startFromIntent(intentId);
           setHandoffPlanId(id);
+          setAutoLaunchedPlanId(id);
+          setHandoffPlanSucceeded(false);
           window.location.hash = factoryHref('planner', id);
           return;
         } catch {
@@ -121,17 +200,38 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
       }
       window.location.hash = `${factoryHref('planner')}?intent=${encodeURIComponent(intentId)}`;
     },
-    [autoChain],
+    [],
   );
 
   const handleSendToScheduler = useCallback(
-    async (planId: string, detail?: PlanDetail) => {
+    async (
+      planId: string,
+      detail?: PlanDetail,
+      options?: { mode?: SchedulerMode; autoStartController?: boolean },
+    ) => {
       setHandoffPlanId(planId);
+      setSchedulerHandoffNotice('');
       const sourceIntent = detail?.status.intent_run_id ?? handoffIntentId;
+      const desiredMode: SchedulerMode = options?.mode ?? (autoChainRef.current ? 'live' : 'live');
+      const shouldStartController = options?.autoStartController ?? autoChainRef.current;
       try {
-        const res = await schedulerApi.initFromPlan(planId, sourceIntent);
+        const res = await schedulerApi.initFromPlan(planId, sourceIntent, desiredMode);
+        if (shouldStartController) {
+          try {
+            await schedulerApi.startController(res.run_id);
+          } catch (startErr) {
+            setSchedulerHandoffNotice(
+              `Scheduled run ${res.run_id} initialized (${desiredMode}), but automatic Controller.run could not start immediately: ${
+                startErr instanceof Error ? startErr.message : String(startErr)
+              }`,
+            );
+          }
+        }
         window.location.hash = factoryHref('scheduler', res.run_id);
-      } catch {
+      } catch (initErr) {
+        setSchedulerHandoffNotice(
+          initErr instanceof Error ? initErr.message : String(initErr),
+        );
         window.location.hash = `${factoryHref('scheduler')}?plan=${encodeURIComponent(planId)}`;
       }
     },
@@ -142,11 +242,11 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
     (planId: string, detail: PlanDetail) => {
       setHandoffPlanId(planId);
       setHandoffPlanSucceeded(true);
-      if (autoChain) {
-        void handleSendToScheduler(planId, detail);
+      if (autoChainRef.current) {
+        void handleSendToScheduler(planId, detail, { mode: 'live', autoStartController: true });
       }
     },
-    [autoChain, handleSendToScheduler],
+    [handleSendToScheduler],
   );
 
   return (
@@ -206,11 +306,14 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
         </nav>
 
         <div className="sf-utility-bar">
-          <label className="sf-autochain-toggle" title="Automatically launch Stage 2 and Stage 3 as upstream artifacts verify">
+          <label
+            className="sf-autochain-toggle"
+            title="Automatically run Stage 1 -> Stage 2 -> Stage 3 (live mode + Controller.run) end-to-end"
+          >
             <input
               type="checkbox"
               checked={autoChain}
-              onChange={(e) => setAutoChain(e.target.checked)}
+              onChange={(e) => updateAutoChain(e.target.checked)}
               data-testid="sf-autochain-checkbox"
             />
             <Sparkles size={13} aria-hidden />
@@ -257,6 +360,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
           <IntentCompilerStage
             selectedId={entry?.view === 'softwareFactory' ? entry.intentId : undefined}
             autoChain={autoChain}
+            onEnableAutoChain={() => updateAutoChain(true)}
             onContinueToPlanner={handleIntentContinue}
           />
         )}
@@ -266,12 +370,19 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
             plan={entry?.view === 'softwareFactory' ? entry.planId : handoffPlanId}
             upstreamIntentId={entry?.view === 'softwareFactory' ? (entry.intentId ?? handoffIntentId) : handoffIntentId}
             upstreamContractYaml={handoffContractYaml}
+            autoLaunchedPlanId={autoLaunchedPlanId}
             onPlanStarted={(id) => {
               setHandoffPlanId(id);
+              setAutoLaunchedPlanId(id);
               setHandoffPlanSucceeded(false);
             }}
             onPlanSucceeded={handlePlanSucceeded}
-            onSendToScheduler={(id, detail) => void handleSendToScheduler(id, detail)}
+            onSendToScheduler={(id, detail) =>
+              void handleSendToScheduler(id, detail, {
+                mode: 'live',
+                autoStartController: autoChainRef.current,
+              })
+            }
           />
         )}
         {activeUtility === 'pipeline' && activeStage === 'scheduler' && (
@@ -279,6 +390,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
             selectedRunId={entry?.view === 'softwareFactory' ? entry.runId : undefined}
             incomingPlanId={entry?.view === 'softwareFactory' ? (entry.planId ?? handoffPlanId) : handoffPlanId}
             incomingIntentId={handoffIntentId}
+            handoffNotice={schedulerHandoffNotice}
           />
         )}
       </div>
@@ -289,20 +401,28 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
 function IntentCompilerStage({
   selectedId,
   autoChain,
+  onEnableAutoChain,
   onContinueToPlanner,
 }: {
   selectedId?: string;
   autoChain: boolean;
-  onContinueToPlanner: (intentId: string, contractYaml?: string | null) => Promise<void>;
+  onEnableAutoChain: () => void;
+  onContinueToPlanner: (intentId: string, contractYaml?: string | null, forceAutoStart?: boolean) => Promise<void>;
 }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [env, setEnv] = useState<IntentEnvironment | null>(null);
-  const [presets, setPresets] = useState<IntentPreset[]>([]);
+  const [presets, setPresets] = useState<IntentPreset[]>(DEFAULT_OFFICIAL_PRESETS);
   const [mode, setMode] = useState<'preset' | 'custom'>('preset');
-  const [chosenPreset, setChosenPreset] = useState('');
-  const [requestText, setRequestText] = useState(
-    'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
+  const [chosenPreset, setChosenPreset] = useState(DEFAULT_OFFICIAL_PRESETS[0].id);
+  const [requestText, setRequestText] = useState(DEFAULT_OFFICIAL_PRESETS[0].text ?? '');
+  const [requestSlug, setRequestSlug] = useState(DEFAULT_OFFICIAL_PRESETS[0].slug ?? DEFAULT_OFFICIAL_PRESETS[0].id);
+  const [requestTarget, setRequestTarget] = useState(DEFAULT_OFFICIAL_PRESETS[0].target ?? 'targets/dgx-spark.yaml');
+  const [requestRepo, setRequestRepo] = useState(
+    DEFAULT_OFFICIAL_PRESETS[0].repo ?? 'https://github.com/ggml-org/llama.cpp',
+  );
+  const [requestRevision, setRequestRevision] = useState(
+    DEFAULT_OFFICIAL_PRESETS[0].revision ?? '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   );
   const [runs, setRuns] = useState<IntentSummary[]>([]);
   const [busy, setBusy] = useState<string[]>([]);
@@ -311,6 +431,7 @@ function IntentCompilerStage({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const [autoAdvancedId, setAutoAdvancedId] = useState('');
+  const sawFreshRunIdsRef = useRef<Set<string>>(new Set());
 
   const activeId = selectedId || runs[0]?.id || '';
 
@@ -332,12 +453,26 @@ function IntentCompilerStage({
     void intentApi
       .presets()
       .then((res) => {
-        setPresets(res.presets);
-        setChosenPreset((old) => old || res.presets[0]?.id || '');
+        if (res.presets.length > 0) {
+          setPresets(res.presets);
+          setChosenPreset((old) => old || res.presets[0].id);
+        }
       })
       .catch(() => {});
     void refreshRuns();
   }, [refreshRuns]);
+
+  const handleAutoFillPreset = useCallback((preset: IntentPreset, switchToCustom = false) => {
+    setChosenPreset(preset.id);
+    setRequestText(preset.text || preset.objective || '');
+    setRequestSlug(preset.slug || preset.id);
+    setRequestTarget(preset.target || 'targets/dgx-spark.yaml');
+    setRequestRepo(preset.repo || 'https://github.com/ggml-org/llama.cpp');
+    setRequestRevision(preset.revision || '9048bad8d6e3a0f9f1726e238e451181c7e02613');
+    if (switchToCustom) {
+      setMode('custom');
+    }
+  }, []);
 
   useEffect(() => {
     if (!activeId) {
@@ -352,17 +487,19 @@ function IntentCompilerStage({
         if (stopped) return;
         setDetail(next);
         if (LIVE_INTENT.has(next.status.state)) {
+          sawFreshRunIdsRef.current.add(next.id);
           timer = window.setTimeout(poll, 1200);
         } else {
           void refreshRuns();
           if (
             autoChain &&
+            sawFreshRunIdsRef.current.has(next.id) &&
             next.status.state === 'succeeded' &&
             next.planner_compatible &&
             autoAdvancedId !== next.id
           ) {
             setAutoAdvancedId(next.id);
-            void onContinueToPlanner(next.id, next.contract_yaml);
+            void onContinueToPlanner(next.id, next.contract_yaml, true);
           }
         }
       } catch (err) {
@@ -376,14 +513,24 @@ function IntentCompilerStage({
     };
   }, [activeId, autoChain, autoAdvancedId, onContinueToPlanner, refreshRuns]);
 
-  const handleCompile = async () => {
+  const launchIntentRun = async (enableE2E: boolean) => {
+    if (enableE2E) {
+      onEnableAutoChain();
+    }
     setStarting(true);
     setError('');
     try {
       const res =
         mode === 'preset'
           ? await intentApi.startPreset(chosenPreset)
-          : await intentApi.startRequest({ text: requestText });
+          : await intentApi.startRequest({
+              text: requestText,
+              ...(requestSlug.trim() ? { slug: requestSlug.trim() } : {}),
+              ...(requestTarget.trim() ? { target: requestTarget.trim() } : {}),
+              ...(requestRepo.trim() ? { repo: requestRepo.trim() } : {}),
+              ...(requestRevision.trim() ? { revision: requestRevision.trim() } : {}),
+            });
+      sawFreshRunIdsRef.current.add(res.id);
       await refreshRuns();
       window.location.hash = factoryHref('intent', res.id);
     } catch (err) {
@@ -448,6 +595,30 @@ function IntentCompilerStage({
           {env?.target && <span className="planner-badge">{env.target}</span>}
         </div>
 
+        <div data-testid="sf-intent-autofill-section">
+          <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6, color: '#334155' }}>
+            {t('softwareFactory.intent.autoFillTitle')}
+          </div>
+          <div className="sf-autofill-grid" data-testid="sf-intent-autofill-grid">
+            {presets.map((p) => {
+              const active = chosenPreset === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`sf-autofill-chip ${active ? 'is-selected' : ''}`}
+                  onClick={() => handleAutoFillPreset(p, mode === 'custom')}
+                  data-testid={`sf-intent-autofill-${p.id}`}
+                  title={p.text || p.objective || p.id}
+                >
+                  <code>{p.id}</code>
+                  <small>{p.source === 'compiler_example' ? 'Ontology example' : 'Shipped contract'}</small>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <div className="sf-mode-tabs" role="tablist">
           <button
             type="button"
@@ -477,45 +648,118 @@ function IntentCompilerStage({
               <span>{t('softwareFactory.intent.presetLabel')}</span>
               <select
                 value={chosenPreset}
-                onChange={(e) => setChosenPreset(e.target.value)}
+                onChange={(e) => {
+                  const found = presets.find((x) => x.id === e.target.value);
+                  if (found) handleAutoFillPreset(found, false);
+                  else setChosenPreset(e.target.value);
+                }}
                 data-testid="sf-intent-preset-select"
               >
                 {presets.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.id} {p.source === 'ontology_example' ? '(ontology example)' : ''}
+                    {p.id} {p.source === 'compiler_example' ? '(ontology example)' : ''}
                   </option>
                 ))}
               </select>
             </label>
             {selectedPreset && (
               <div className="factory-planner-requirement" style={{ fontSize: 12.5 }}>
-                {selectedPreset.objective && <p style={{ margin: '0 0 6px' }}>{selectedPreset.objective}</p>}
-                <div className="factory-muted">
-                  ID: <code>{selectedPreset.id}</code>
-                  {selectedPreset.target ? ` · Target: ${selectedPreset.target}` : ''}
+                {(selectedPreset.objective || selectedPreset.text) && (
+                  <p style={{ margin: '0 0 6px' }}>{selectedPreset.objective || selectedPreset.text}</p>
+                )}
+                <div className="factory-muted" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <span>
+                    ID: <code>{selectedPreset.id}</code>
+                    {selectedPreset.target ? ` · Target: ${selectedPreset.target}` : ''}
+                  </span>
+                  {selectedPreset.repo && (
+                    <span>
+                      Repo: <code>{selectedPreset.repo}</code>
+                    </span>
+                  )}
+                  {selectedPreset.revision && (
+                    <span>
+                      Commit: <code>{shortDigest(selectedPreset.revision, 12)}</code>
+                    </span>
+                  )}
                 </div>
               </div>
             )}
           </div>
         ) : (
-          <label className="factory-planner-field">
-            <span>{t('softwareFactory.intent.requestLabel')}</span>
-            <textarea
-              className="planner-json-textarea"
-              style={{ minHeight: 130 }}
-              value={requestText}
-              onChange={(e) => setRequestText(e.target.value)}
-              placeholder={t('softwareFactory.intent.requestPlaceholder')}
-              data-testid="sf-intent-request-textarea"
-            />
-          </label>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <label className="factory-planner-field">
+              <span>{t('softwareFactory.intent.requestLabel')}</span>
+              <textarea
+                className="planner-json-textarea"
+                style={{ minHeight: 118 }}
+                value={requestText}
+                onChange={(e) => setRequestText(e.target.value)}
+                placeholder={t('softwareFactory.intent.requestPlaceholder')}
+                data-testid="sf-intent-request-textarea"
+              />
+            </label>
+            <div className="sf-meta-grid">
+              <label className="factory-planner-field">
+                <span>{t('softwareFactory.intent.slugField')}</span>
+                <input
+                  type="text"
+                  className="sf-meta-input"
+                  value={requestSlug}
+                  onChange={(e) => setRequestSlug(e.target.value)}
+                  data-testid="sf-intent-slug-input"
+                />
+              </label>
+              <label className="factory-planner-field">
+                <span>{t('softwareFactory.intent.targetField')}</span>
+                <input
+                  type="text"
+                  className="sf-meta-input"
+                  value={requestTarget}
+                  onChange={(e) => setRequestTarget(e.target.value)}
+                  data-testid="sf-intent-target-input"
+                />
+              </label>
+            </div>
+            <label className="factory-planner-field">
+              <span>{t('softwareFactory.intent.repoField')}</span>
+              <input
+                type="text"
+                className="sf-meta-input"
+                value={requestRepo}
+                onChange={(e) => setRequestRepo(e.target.value)}
+                data-testid="sf-intent-repo-input"
+              />
+            </label>
+            <label className="factory-planner-field">
+              <span>{t('softwareFactory.intent.revisionField')}</span>
+              <input
+                type="text"
+                className="sf-meta-input"
+                value={requestRevision}
+                onChange={(e) => setRequestRevision(e.target.value)}
+                data-testid="sf-intent-revision-input"
+              />
+            </label>
+          </div>
         )}
+
+        <button
+          type="button"
+          className="sf-e2e-cta"
+          disabled={!canCompile}
+          onClick={() => void launchIntentRun(true)}
+          data-testid="sf-intent-one-click-e2e-btn"
+        >
+          <Zap size={14} aria-hidden />
+          <span>{starting ? t('softwareFactory.intent.compiling') : t('softwareFactory.intent.oneClickE2EBtn')}</span>
+        </button>
 
         <button
           type="button"
           className="factory-story-launch-button"
           disabled={!canCompile}
-          onClick={() => void handleCompile()}
+          onClick={() => void launchIntentRun(false)}
           data-testid="sf-intent-compile-btn"
         >
           {starting ? t('softwareFactory.intent.compiling') : t('softwareFactory.intent.compileBtn')}
@@ -607,7 +851,7 @@ function IntentCompilerStage({
                   <button
                     type="button"
                     className="planner-btn is-primary"
-                    onClick={() => void onContinueToPlanner(detail.id, detail.contract_yaml)}
+                    onClick={() => void onContinueToPlanner(detail.id, detail.contract_yaml, true)}
                     data-testid="sf-intent-continue-planner"
                   >
                     {t('softwareFactory.intent.continueToPlanner')}
@@ -697,15 +941,19 @@ function SchedulerStage({
   selectedRunId,
   incomingPlanId,
   incomingIntentId,
+  handoffNotice,
 }: {
   selectedRunId?: string;
   incomingPlanId?: string;
   incomingIntentId?: string;
+  handoffNotice?: string;
 }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
+  const [schedEnv, setSchedEnv] = useState<SchedulerEnvironment | null>(null);
   const [verifiedPlans, setVerifiedPlans] = useState<PlanSummary[]>([]);
   const [chosenPlanId, setChosenPlanId] = useState(incomingPlanId ?? '');
+  const [schedulerMode, setSchedulerMode] = useState<SchedulerMode>('live');
   const [customGraphText, setCustomGraphText] = useState('');
   const [runs, setRuns] = useState<ScheduledRunSummary[]>([]);
   const [detail, setDetail] = useState<ScheduledRunDetail | null>(null);
@@ -724,8 +972,13 @@ function SchedulerStage({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [schedRes, planRes] = await Promise.all([schedulerApi.runs(), plannerApi.runs()]);
+      const [schedRes, planRes, envRes] = await Promise.all([
+        schedulerApi.runs(),
+        plannerApi.runs(),
+        schedulerApi.environment().catch(() => null),
+      ]);
       setRuns(schedRes.runs);
+      if (envRes) setSchedEnv(envRes);
       const succeeded = planRes.runs.filter((r) => r.state === 'succeeded');
       setVerifiedPlans(succeeded);
       setChosenPlanId((old) => old || incomingPlanId || succeeded[0]?.id || '');
@@ -769,22 +1022,30 @@ function SchedulerStage({
     }
   }, []);
 
+  const isControllerActive = Boolean(detail?.controller_running);
   useEffect(() => {
     if (!activeRunId) {
       setDetail(null);
       return;
     }
     void loadDetail(activeRunId);
-    const timer = window.setInterval(() => void loadDetail(activeRunId), 3000);
+    const intervalMs = isControllerActive ? 1200 : 3000;
+    const timer = window.setInterval(() => {
+      void loadDetail(activeRunId);
+      if (isControllerActive) void refreshAll();
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [activeRunId, loadDetail]);
+  }, [activeRunId, isControllerActive, loadDetail, refreshAll]);
 
-  const handleInitFromPlan = async () => {
+  const handleInitFromPlan = async (autoStart = false) => {
     if (!chosenPlanId) return;
     setBusyAction(true);
     setError('');
     try {
-      const res = await schedulerApi.initFromPlan(chosenPlanId, incomingIntentId);
+      const res = await schedulerApi.initFromPlan(chosenPlanId, incomingIntentId, schedulerMode);
+      if (autoStart) {
+        await schedulerApi.startController(res.run_id);
+      }
       await refreshAll();
       window.location.hash = factoryHref('scheduler', res.run_id);
     } catch (err) {
@@ -877,6 +1138,7 @@ function SchedulerStage({
     () => detail?.nodes.find((n) => n.node_id === selectedNodeId),
     [detail?.nodes, selectedNodeId],
   );
+  const finalOutputs = detail?.final_outputs;
 
   return (
     <div className="sf-stage-layout" data-testid="sf-scheduler-stage">
@@ -900,6 +1162,20 @@ function SchedulerStage({
           </button>
         </div>
 
+        {schedEnv && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} data-testid="sf-scheduler-env-strip">
+            <span className={`planner-badge ${schedEnv.git_available ? 'is-good' : 'is-bad'}`}>
+              {schedEnv.git_available ? 'Git Ready' : 'Git Missing'}
+            </span>
+            <span className={`planner-badge ${schedEnv.codex_available ? 'is-good' : 'is-warn'}`}>
+              {schedEnv.codex_available ? 'Scheduler Agent Ready' : 'Scheduler Agent Sign-In Needed'}
+            </span>
+            {schedEnv.replanner_configured && (
+              <span className="planner-badge is-good">In-Process Replanner Ready</span>
+            )}
+          </div>
+        )}
+
         <div className="planner-custom-editor" style={{ marginTop: 0 }}>
           <strong style={{ fontSize: 12.5 }}>{t('softwareFactory.scheduler.incomingTitle')}</strong>
           {verifiedPlans.length > 0 ? (
@@ -918,16 +1194,39 @@ function SchedulerStage({
                   ))}
                 </select>
               </label>
+              <label className="factory-planner-field">
+                <span>{t('softwareFactory.scheduler.modeLabel')}</span>
+                <select
+                  value={schedulerMode}
+                  onChange={(e) => setSchedulerMode(e.target.value as SchedulerMode)}
+                  data-testid="sf-scheduler-mode-select"
+                >
+                  <option value="live">{t('softwareFactory.scheduler.modeLive')}</option>
+                  <option value="rehearse">{t('softwareFactory.scheduler.modeRehearse')}</option>
+                </select>
+              </label>
               <button
                 type="button"
                 className="planner-btn is-primary"
                 disabled={!chosenPlanId || busyAction}
-                onClick={() => void handleInitFromPlan()}
+                onClick={() => void handleInitFromPlan(false)}
                 data-testid="sf-scheduler-init-btn"
                 style={{ justifyContent: 'center' }}
               >
                 {busyAction ? t('softwareFactory.scheduler.initializing') : t('softwareFactory.scheduler.initBtn')}
               </button>
+              {schedulerMode === 'live' && (
+                <button
+                  type="button"
+                  className="sf-e2e-cta"
+                  disabled={!chosenPlanId || busyAction}
+                  onClick={() => void handleInitFromPlan(true)}
+                  data-testid="sf-scheduler-init-and-start-btn"
+                >
+                  <Play size={13} aria-hidden />
+                  <span>Init Live & Start Controller</span>
+                </button>
+              )}
             </div>
           ) : (
             <p className="factory-muted" style={{ margin: '6px 0 0', fontSize: 12 }}>
@@ -975,7 +1274,7 @@ function SchedulerStage({
                     ? 'delivered'
                     : r.paused
                       ? 'paused'
-                      : `${r.finalized_count} finalized · ${r.counts.runnable} runnable`}
+                      : `${r.mode} · ${r.finalized_count} finalized`}
                 </span>
                 <small>
                   {r.source_plan_id ? `Plan: ${r.source_plan_id.slice(-12)} · ` : ''}
@@ -988,9 +1287,9 @@ function SchedulerStage({
       </aside>
 
       <section className="sf-main" data-testid="sf-scheduler-main">
-        {error && (
+        {(error || handoffNotice) && (
           <div className="factory-error" role="alert">
-            {error}
+            {error || handoffNotice}
           </div>
         )}
 
@@ -1006,7 +1305,9 @@ function SchedulerStage({
             <div className="sf-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
                 <div>
-                  <p className="factory-story-kicker" style={{ margin: 0 }}>Run {detail.run_id}</p>
+                  <p className="factory-story-kicker" style={{ margin: 0 }}>
+                    Run {detail.run_id} · mode: {detail.mode}
+                  </p>
                   <h2 style={{ margin: '2px 0 6px', fontSize: 18 }} data-testid="sf-scheduler-task-title">
                     {detail.task_id}
                   </h2>
@@ -1030,6 +1331,11 @@ function SchedulerStage({
                     {detail.tlc_provenance.execution_model?.max_parallel && (
                       <span className="planner-badge">
                         max_parallel={detail.tlc_provenance.execution_model.max_parallel}
+                      </span>
+                    )}
+                    {detail.checkout?.prepared && (
+                      <span className="planner-badge is-good" title={detail.checkout.path}>
+                        Checkout Pinned ({shortDigest(detail.checkout.commit, 10)})
                       </span>
                     )}
                   </div>
@@ -1097,6 +1403,257 @@ function SchedulerStage({
                 </div>
               </div>
             </div>
+
+            {finalOutputs && (
+              <div className="sf-card" data-testid="sf-scheduler-final-outputs">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+                  <h3 style={{ margin: 0, fontSize: 15 }}>
+                    {t('softwareFactory.scheduler.finalDeliverables.title')}
+                  </h3>
+                  <span
+                    className={`planner-badge ${
+                      finalOutputs.terminal_decision.status === 'accepted'
+                        ? 'is-good'
+                        : finalOutputs.terminal_decision.status === 'rejected'
+                          ? 'is-bad'
+                          : finalOutputs.terminal_decision.status === 'running'
+                            ? 'is-info'
+                            : 'is-warn'
+                    }`}
+                    data-testid="sf-final-terminal-status"
+                  >
+                    Outcome: {finalOutputs.terminal_decision.status.toUpperCase()}
+                    {finalOutputs.terminal_decision.decision_rev
+                      ? ` (rev ${finalOutputs.terminal_decision.decision_rev})`
+                      : ''}
+                  </span>
+                </div>
+
+                {(finalOutputs.terminal_decision.summary || finalOutputs.terminal_decision.stop_reason) && (
+                  <p className="factory-muted" style={{ margin: '0 0 12px', fontSize: 12.5 }}>
+                    {finalOutputs.terminal_decision.summary || finalOutputs.terminal_decision.stop_reason}
+                  </p>
+                )}
+
+                <div className="sf-deliverables-grid">
+                  {/* 1. Sealed Release (`factory.release/1`) */}
+                  <div className="sf-deliverable-box" data-testid="sf-final-release">
+                    <h4>
+                      <span>{t('softwareFactory.scheduler.finalDeliverables.releaseTitle')}</span>
+                      <span className={`planner-badge ${finalOutputs.release ? 'is-good' : ''}`}>
+                        {finalOutputs.release ? 'sealed' : 'awaiting delivery'}
+                      </span>
+                    </h4>
+                    {finalOutputs.release ? (
+                      <>
+                        <dl className="sf-kv-list">
+                          <dt>release_digest</dt>
+                          <dd><code title={finalOutputs.release.release_digest}>{shortDigest(finalOutputs.release.release_digest, 20)}</code></dd>
+                          {finalOutputs.release.source_bundle?.sha256 && (
+                            <>
+                              <dt>source_bundle</dt>
+                              <dd>
+                                <code title={finalOutputs.release.source_bundle.sha256}>
+                                  {shortDigest(finalOutputs.release.source_bundle.sha256, 16)}
+                                </code>
+                                {finalOutputs.release.source_bundle.base_commit
+                                  ? ` @ ${shortDigest(finalOutputs.release.source_bundle.base_commit, 10)}`
+                                  : ''}
+                              </dd>
+                            </>
+                          )}
+                          {finalOutputs.release.image && (
+                            <>
+                              <dt>OCI image</dt>
+                              <dd>
+                                <code title={finalOutputs.release.image.manifest_digest ?? ''}>
+                                  {shortDigest(
+                                    finalOutputs.release.image.manifest_digest ??
+                                      finalOutputs.release.image.config_digest,
+                                    18,
+                                  )}
+                                </code>
+                                {finalOutputs.release.image.profile
+                                  ? ` · ${finalOutputs.release.image.profile}`
+                                  : ''}
+                              </dd>
+                            </>
+                          )}
+                          {finalOutputs.release.pack?.sha256 && (
+                            <>
+                              <dt>weight_pack</dt>
+                              <dd>
+                                <code>{shortDigest(finalOutputs.release.pack.sha256, 16)}</code>
+                                {typeof finalOutputs.release.pack.members === 'number'
+                                  ? ` (${finalOutputs.release.pack.members} files)`
+                                  : ''}
+                              </dd>
+                            </>
+                          )}
+                        </dl>
+                        {finalOutputs.release.launch && Object.keys(finalOutputs.release.launch.arms).length > 0 && (
+                          <details style={{ marginTop: 4 }}>
+                            <summary style={{ fontSize: 11.5, fontWeight: 600, cursor: 'pointer' }}>
+                              Per-Arm Launch Config ({Object.keys(finalOutputs.release.launch.arms).join(', ')})
+                            </summary>
+                            <pre className="sf-code-block" style={{ marginTop: 6, maxHeight: 190 }}>
+                              {JSON.stringify(finalOutputs.release.launch.arms, null, 2)}
+                            </pre>
+                          </details>
+                        )}
+                      </>
+                    ) : (
+                      <small className="factory-muted">
+                        Sealed factory.release/1 artifact will appear once the delivery node packages the candidate build.
+                      </small>
+                    )}
+                  </div>
+
+                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1`) */}
+                  <div className="sf-deliverable-box" data-testid="sf-final-lab-report">
+                    <h4>
+                      <span>{t('softwareFactory.scheduler.finalDeliverables.labTitle')}</span>
+                      {finalOutputs.lab_report ? (
+                        <span
+                          className={`planner-badge ${
+                            finalOutputs.lab_report.verdict === 'pass'
+                              ? 'is-good'
+                              : finalOutputs.lab_report.verdict === 'fail'
+                                ? 'is-bad'
+                                : 'is-warn'
+                          }`}
+                        >
+                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
+                        </span>
+                      ) : (
+                        <span className="planner-badge">awaiting lab</span>
+                      )}
+                    </h4>
+                    {finalOutputs.lab_report ? (
+                      <>
+                        {finalOutputs.lab_report.summary && (
+                          <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
+                        )}
+                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
+                          <div style={{ overflowX: 'auto' }}>
+                            <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
+                              <thead>
+                                <tr>
+                                  <th>Arm</th>
+                                  {finalOutputs.lab_report.metrics.map((m) => (
+                                    <th key={m}><code>{m}</code></th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {finalOutputs.lab_report.arms.map((arm) => (
+                                  <tr key={arm}>
+                                    <td><code>{arm}</code></td>
+                                    {finalOutputs.lab_report!.metrics.map((m) => {
+                                      const cell = finalOutputs.lab_report!.per_arm_metrics[arm]?.[m];
+                                      return (
+                                        <td key={`${arm}-${m}`}>
+                                          {cell && cell.value !== null && cell.value !== undefined
+                                            ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
+                                            : '—'}
+                                        </td>
+                                      );
+                                    })}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                        {finalOutputs.lab_report.checks.length > 0 && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                            {finalOutputs.lab_report.checks.map((chk, idx) => (
+                              <span
+                                key={`${chk.test_id}-${chk.check}-${idx}`}
+                                className={`planner-badge ${
+                                  chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
+                                }`}
+                              >
+                                {chk.check ?? chk.test_id}
+                                {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <small className="factory-muted">
+                        Per-arm benchmark metrics (c-ttft, c-decode, c-peak, c-mem, c-quality) and parity/activation checks populate upon lab report ingestion.
+                      </small>
+                    )}
+                  </div>
+
+                  {/* 3. Audit Ledger & Causal Footage Links */}
+                  <div className="sf-deliverable-box" data-testid="sf-final-audit-links">
+                    <h4>
+                      <span>{t('softwareFactory.scheduler.finalDeliverables.auditTitle')}</span>
+                      {finalOutputs.run_record.available && (
+                        <span className="planner-badge is-good">{finalOutputs.run_record.schema}</span>
+                      )}
+                    </h4>
+                    {finalOutputs.run_record.available && (
+                      <dl className="sf-kv-list">
+                        <dt>contract</dt>
+                        <dd><code>{shortDigest(finalOutputs.run_record.contract_sha256, 16)}</code></dd>
+                        <dt>recorded</dt>
+                        <dd>
+                          {finalOutputs.run_record.nodes_count ?? 0} nodes · {finalOutputs.run_record.checks_count ?? 0} checks
+                        </dd>
+                      </dl>
+                    )}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      {finalOutputs.audit_links.graph_json_url && (
+                        <a
+                          href={apiAssetHref(finalOutputs.audit_links.graph_json_url)}
+                          className="planner-btn"
+                          style={{ padding: '4px 9px', fontSize: 11.5 }}
+                          data-testid="sf-audit-link-graph-json"
+                        >
+                          <Download size={12} aria-hidden />
+                          graph.json
+                        </a>
+                      )}
+                      {finalOutputs.audit_links.intent_footage_url && (
+                        <a
+                          href={apiAssetHref(finalOutputs.audit_links.intent_footage_url)}
+                          className="planner-btn"
+                          style={{ padding: '4px 9px', fontSize: 11.5 }}
+                          data-testid="sf-audit-link-intent-footage"
+                        >
+                          <Download size={12} aria-hidden />
+                          Stage 1 footage.jsonl
+                        </a>
+                      )}
+                      {finalOutputs.audit_links.planner_footage_url && (
+                        <a
+                          href={apiAssetHref(finalOutputs.audit_links.planner_footage_url)}
+                          className="planner-btn"
+                          style={{ padding: '4px 9px', fontSize: 11.5 }}
+                          data-testid="sf-audit-link-planner-footage"
+                        >
+                          <Download size={12} aria-hidden />
+                          Stage 1-2 footage.jsonl
+                        </a>
+                      )}
+                      <a
+                        href={schedulerApi.runRecordUrl(detail.run_id)}
+                        className="planner-btn is-primary"
+                        style={{ padding: '4px 9px', fontSize: 11.5 }}
+                        data-testid="sf-audit-link-run-record"
+                      >
+                        <Download size={12} aria-hidden />
+                        factory.run-record/2
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="sf-card" data-testid="sf-scheduler-frontier">
               <h3 style={{ margin: '0 0 12px', fontSize: 14 }}>{t('softwareFactory.scheduler.frontier.title')}</h3>

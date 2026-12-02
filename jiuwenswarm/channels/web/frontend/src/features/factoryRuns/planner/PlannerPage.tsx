@@ -111,6 +111,7 @@ export function PlannerPage({
   embedded = false,
   upstreamIntentId,
   upstreamContractYaml,
+  autoLaunchedPlanId,
   onSendToScheduler,
   onPlanStarted,
   onPlanSucceeded,
@@ -120,6 +121,7 @@ export function PlannerPage({
   embedded?: boolean;
   upstreamIntentId?: string;
   upstreamContractYaml?: string;
+  autoLaunchedPlanId?: string;
   onSendToScheduler?: (planId: string, detail: PlanDetail) => void;
   onPlanStarted?: (planId: string) => void;
   onPlanSucceeded?: (planId: string, detail: PlanDetail) => void;
@@ -236,6 +238,7 @@ export function PlannerPage({
             refreshCodexStatus={refreshCodexStatus}
             upstreamIntentId={upstreamIntentId}
             upstreamContractYaml={upstreamContractYaml}
+            autoLaunchedPlanId={autoLaunchedPlanId}
             onSendToScheduler={onSendToScheduler}
             onPlanStarted={onPlanStarted}
             onPlanSucceeded={onPlanSucceeded}
@@ -449,6 +452,7 @@ function LivePlannerView({
   refreshCodexStatus,
   upstreamIntentId,
   upstreamContractYaml,
+  autoLaunchedPlanId,
   onSendToScheduler,
   onPlanStarted,
   onPlanSucceeded,
@@ -461,6 +465,7 @@ function LivePlannerView({
   refreshCodexStatus: () => Promise<void>;
   upstreamIntentId?: string;
   upstreamContractYaml?: string;
+  autoLaunchedPlanId?: string;
   onSendToScheduler?: (planId: string, detail: PlanDetail) => void;
   onPlanStarted?: (planId: string) => void;
   onPlanSucceeded?: (planId: string, detail: PlanDetail) => void;
@@ -546,6 +551,12 @@ function LivePlannerView({
     }, 3000);
     return () => window.clearInterval(timer);
   }, [busy.length, refreshRuns]);
+
+  useEffect(() => {
+    if (autoLaunchedPlanId) {
+      sawLiveIdsRef.current.add(autoLaunchedPlanId);
+    }
+  }, [autoLaunchedPlanId]);
 
   useEffect(() => {
     if (!selected) {

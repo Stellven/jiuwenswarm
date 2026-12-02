@@ -5269,7 +5269,7 @@
   "softwareFactory": {
     "title": "软件工厂",
     "subtitle": "端到端形式化流水线 · 意图编译器 → 任务图规划器 → 分阶段调度器",
-    "autoChain": "自动串联推进阶段",
+    "autoChain": "一键端到端自动推进",
     "views": {
       "pipeline": "流水线工作台",
       "capsules": "能力胶囊库",
@@ -5306,6 +5306,12 @@
       "decisionsLabel": "可选：自定义 decisions.json 覆盖",
       "compileBtn": "编译并校验意图契约",
       "compiling": "正在编译…",
+      "oneClickE2EBtn": "一键运行端到端流水线 (意图 → 规划 → 实时调度)",
+      "autoFillTitle": "一键填充官方任务示例 (4 项标准任务)",
+      "targetField": "目标硬件配置",
+      "slugField": "契约标识",
+      "repoField": "引擎代码仓库",
+      "revisionField": "锁定提交 SHA",
       "history": "意图编译记录",
       "empty": "暂无编译记录。请选择预设或输入自然语言需求开始编译。",
       "zeroFindings": "check_core.py · 0 项问题",
@@ -5356,7 +5362,16 @@
       "diffTitle": "分阶段节点契约收敛 · Preliminary → Admitted Final Contract",
       "boundCcs": "已绑定能力胶囊 (Bound CCs)",
       "fieldDiff": "准入契约字段变更 (Diff)",
-      "briefTitle": "实时调度收敛简报 (Finalize Brief)"
+      "briefTitle": "实时调度收敛简报 (Finalize Brief)",
+      "modeLabel": "调度执行模式",
+      "modeLive": "live (独立源码检出 + 控制器 + 实验室评测)",
+      "modeRehearse": "rehearse (脱离前置依赖预演收敛)",
+      "finalDeliverables": {
+        "title": "工厂最终交付物与终态裁决",
+        "releaseTitle": "密封发布包 (factory.release/1)",
+        "labTitle": "实验室测量与核验 (factory.lab-report/1)",
+        "auditTitle": "审计账本与因果决策录像"
+      }
     }
   }
 }

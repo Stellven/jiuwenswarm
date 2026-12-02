@@ -168,7 +168,13 @@ def _task_contract(task, requested_id, reader):
         raise ValueError('Lab contract must match the task')
     if revision:
         from .contract_v2 import file_sha256
-        if result['contract_id'] != approved or file_sha256(result.path) != constraints.get('contract_sha256'):
+        expected_cid = approved
+        if approved and (str(approved).endswith('.json') or '/' in str(approved) or '\\' in str(approved)):
+            try:
+                expected_cid = read_snapshot(_resolve_for_task_target(task, str(approved)))['contract_id']
+            except Exception:  # noqa: BLE001
+                expected_cid = approved
+        if result['contract_id'] != expected_cid or file_sha256(result.path) != constraints.get('contract_sha256'):
             raise ValueError('The pinned contract revision changed')
     return result
 

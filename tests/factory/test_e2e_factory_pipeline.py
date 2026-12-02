@@ -530,3 +530,772 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
             headers=origin,
         )
         assert resume_r.status_code == 200
+
+
+COMPOSE_6_DECOUPLED_IR = {
+    'format': 'factory.plan-ir/1',
+    'preflight': [
+        {'part': 'residency-policy', 'add': True, 'why': 'Verify residency cache preload bounds on GB10'},
+        {'part': 'expert-fetch', 'add': True, 'why': 'Verify prefetch predictor compatibility on GB10'},
+        {'part': 'telemetry', 'add': True, 'why': 'Verify event recorder overhead on GB10'},
+    ],
+    'merge': {'option': 'M1', 'why': 'Merge three independent feature-gated changes cleanly'},
+    'steps': [
+        {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp at pinned revision.', 'depends_on': []},
+        {'id': 'preflight_features', 'kind': 'investigate',
+         'parts': ['residency-policy', 'expert-fetch', 'telemetry'],
+         'objective': 'Check GB10 applicability of residency, prefetch, and telemetry capsules.', 'depends_on': ['inspect_engine']},
+        {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+         'objective': 'Integrate startup expert preload list.', 'depends_on': ['preflight_features']},
+        {'id': 'integrate_prefetch', 'kind': 'integrate', 'parts': ['expert-fetch'],
+         'objective': 'Integrate best-effort expert warming predictor.', 'depends_on': ['preflight_features']},
+        {'id': 'integrate_telemetry', 'kind': 'integrate', 'parts': ['telemetry'],
+         'objective': 'Integrate runtime event recorder.', 'depends_on': ['preflight_features']},
+        {'id': 'combine_features', 'kind': 'merge',
+         'objective': 'Combine all three gated changes into one candidate tree.',
+         'depends_on': ['integrate_residency', 'integrate_prefetch', 'integrate_telemetry']},
+        {'id': 'build_candidate', 'kind': 'build',
+         'objective': 'Package combined DGX Spark candidate source bundle.', 'depends_on': ['combine_features']},
+        {'id': 'deliver', 'kind': 'deliver',
+         'objective': 'Deliver sealed candidate release to lab manager.', 'depends_on': ['build_candidate']},
+    ],
+}
+
+NVFP4_PRELOAD_IR = {
+    'format': 'factory.plan-ir/1',
+    'preflight': [],
+    'steps': [
+        {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect llama.cpp at pinned revision.', 'depends_on': []},
+        {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+         'objective': 'Implement bounded offline-ranked NVFP4 expert preloader.', 'depends_on': ['inspect_engine']},
+        {'id': 'build_candidate', 'kind': 'build',
+         'objective': 'Package DGX Spark candidate source bundle.', 'depends_on': ['integrate_residency']},
+        {'id': 'deliver', 'kind': 'deliver',
+         'objective': 'Deliver sealed candidate release to lab manager.', 'depends_on': ['build_candidate']},
+    ],
+}
+
+OFFICIAL_FOUR_TASK_IRS = {
+    '6-compose-ttft-features': COMPOSE_6_DECOUPLED_IR,
+    'muse-nvfp4-preload': NVFP4_PRELOAD_IR,
+    'muse-q2-ttft-v2': MUSE_DECOUPLED_IR,
+    'star-deepseek-v2': STAR_DECOUPLED_IR,
+}
+
+
+class LocalLabAndWorkerStub:
+    """Explicit test/local-lab stand-in for ``Controller.facade`` (separated from live DGX Spark runs).
+
+    Executes real ``NodeChecks`` (with ``RoleReviewer``), real git edits + ``LabManager.source_bundle``,
+    real OCI image + GGUF pack sealing via ``LabManager.release`` (``factory.release/1``), real
+    ``LabManager.draft_task`` / ``compose`` / ``send``, real ``factory.lab-report/1`` admission &
+    measurement ingestion via ``LabManager.report``, and a terminal ``accept`` decision.
+    """
+
+    EXECUTABLE = b'\x7fELF local-lab-stub llama-server'
+
+    def __init__(self, scratch_root: Path):
+        self.scratch_root = scratch_root
+        self.scratch_root.mkdir(parents=True, exist_ok=True)
+        self._oci_dir = self._make_oci_layout(self.scratch_root / 'oci-arm64')
+        self._pack_files = self._make_pack(self.scratch_root / 'pack')
+
+    @staticmethod
+    def _git(repo: Path, *args: str) -> str:
+        import subprocess
+        res = subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True)
+        return res.stdout.strip()
+
+    @classmethod
+    def _ensure_local_checkout(cls, home: Path, subpath: str) -> tuple[Path, str]:
+        checkout = home / 'agent-workspace' / subpath
+        if not (checkout / '.git').exists():
+            checkout.mkdir(parents=True, exist_ok=True)
+            cls._git(checkout, 'init', '-q')
+            cls._git(checkout, 'config', 'user.email', 'factory-test@local')
+            cls._git(checkout, 'config', 'user.name', 'Factory Test')
+            (checkout / 'README.md').write_text('stock llama.cpp test tree\n', encoding='utf-8')
+            cls._git(checkout, 'add', 'README.md')
+            cls._git(checkout, 'commit', '-qm', 'base commit')
+        base = cls._git(checkout, 'rev-list', '--max-parents=0', 'HEAD').splitlines()[0]
+        return checkout, base
+
+    @classmethod
+    def _make_oci_layout(cls, root: Path) -> Path:
+        import hashlib
+        import io
+        import tarfile
+
+        if (root / 'index.json').is_file():
+            return root
+        blobs = root / 'blobs' / 'sha256'
+        blobs.mkdir(parents=True, exist_ok=True)
+
+        def put(data: bytes) -> tuple[str, int]:
+            sha = hashlib.sha256(data).hexdigest()
+            (blobs / sha).write_bytes(data)
+            return 'sha256:' + sha, len(data)
+
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode='w:gz') as tar:
+            info = tarfile.TarInfo('opt/llamacpp/llama-server')
+            info.size = len(cls.EXECUTABLE)
+            tar.addfile(info, io.BytesIO(cls.EXECUTABLE))
+        layer_digest, layer_size = put(layer.getvalue())
+        cfg = json.dumps({
+            'architecture': 'arm64',
+            'os': 'linux',
+            'config': {'Entrypoint': ['/opt/llamacpp/llama-server']},
+            'rootfs': {'type': 'layers', 'diff_ids': ['sha256:' + '0' * 64]},
+        }).encode()
+        cfg_digest, cfg_size = put(cfg)
+        manifest = json.dumps({
+            'schemaVersion': 2,
+            'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+            'config': {'mediaType': 'application/vnd.oci.image.config.v1+json', 'digest': cfg_digest, 'size': cfg_size},
+            'layers': [{'mediaType': 'application/vnd.oci.image.layer.v1.tar+gzip', 'digest': layer_digest, 'size': layer_size}],
+        }).encode()
+        man_digest, man_size = put(manifest)
+        (root / 'index.json').write_text(json.dumps({
+            'schemaVersion': 2,
+            'manifests': [{
+                'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                'digest': man_digest,
+                'size': man_size,
+                'platform': {'os': 'linux', 'architecture': 'arm64'},
+            }],
+        }), encoding='utf-8')
+        (root / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}', encoding='utf-8')
+        return root
+
+    @staticmethod
+    def _make_pack(pack_dir: Path) -> list[Path]:
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        s1 = pack_dir / 'model-00001-of-00002.gguf'
+        s2 = pack_dir / 'model-00002-of-00002.gguf'
+        s1.write_bytes(b'GGUF local stub shard 1 ' * 128)
+        s2.write_bytes(b'GGUF local stub shard 2 ' * 128)
+        return [s1, s2]
+
+    async def __call__(self, request_event):
+        import hashlib
+        import os
+        from jiuwenswarm.factory import contract as contract_mod, contract_v2, node_check, release as release_mod, taskgraph
+        from jiuwenswarm.factory.lab_manager import LabManager
+        from jiuwenswarm.factory.store import Store
+
+        class _LocalRoleReviewer:
+            identity = 'local-e2e-stub-reviewer'
+
+            def __call__(self, prompt: str, *, role: str, workspace=None) -> str:
+                packet = json.loads(prompt.split('\n')[-1])
+                if role == 'checker':
+                    return json.dumps({
+                        'verdict': 'pass',
+                        'rules': [{'rule': packet['rules'], 'status': 'pass', 'evidence': packet['step_claim']}],
+                        'findings': [],
+                    })
+                return json.dumps({
+                    'verdict': 'pass',
+                    'outputs': [{'output': k, 'status': 'pass', 'evidence': k} for k in packet['artifacts']],
+                    'issues': [],
+                })
+
+        raw_query = request_event.params['query']
+        parsed = json.loads(raw_query) if raw_query.strip().startswith('{') else None
+        task_id = request_event.params.get('task_id') or (parsed or {}).get('task_id')
+
+        # Determine factory_home from request_event or registered contract base
+        home = None
+        if isinstance(parsed, dict) and parsed.get('checkout'):
+            home = Path(parsed['checkout']).resolve().parents[1]
+        if home is None and task_id in contract_mod._TASK_LATEST_BASE:
+            home = contract_mod._TASK_LATEST_BASE[task_id]
+        assert home is not None, f'Could not resolve factory_home for {task_id}'
+
+        with Store(home) as store:
+            task = store.get_task(task_id)
+            subpath = (task.get('source') or {}).get('subpath') or 'llama.cpp'
+            checkout, base_commit = self._ensure_local_checkout(home, subpath)
+
+            if isinstance(parsed, dict) and 'node_id' in parsed:
+                node_id = parsed['node_id']
+                graph = taskgraph.plan_get(store, task_id)
+                gnode = next(n for n in graph['nodes'] if n['node_id'] == node_id)
+                spec = gnode['check']
+                class _LocalStubNodeChecks(node_check.NodeChecks):
+                    def _call_verifier(self, request, work):
+                        ver = request['verifier']
+                        req_stage = request['entry'].get('stage') or 'native CC execution'
+                        return {
+                            'cc': '2',
+                            'call': f'local-stub-{request["key"][:12]}',
+                            'release': ver['release'],
+                            'capability': ver['capability'],
+                            'state': 'succeeded',
+                            'reason': 'COMPLETED',
+                            'outputs': {
+                                'done': True,
+                                'verified': True,
+                                'stage_reached': req_stage,
+                                'checks': [{
+                                    'name': 'local_stub_verification',
+                                    'status': 'pass',
+                                    'stage': req_stage,
+                                    'detail': 'Verified in isolated local-lab E2E stub',
+                                }],
+                            },
+                        }
+
+                checks = _LocalStubNodeChecks(store, reviewer=_LocalRoleReviewer())
+                candidates: dict[str, dict] = {}
+                extra_evidence: list[str] = []
+
+                needed_ports = {
+                    o['name'] for o in spec['outputs'] if o.get('required', True)
+                } | {p for cc_e in spec['ccs'] for p in cc_e['outputs']}
+
+                for out in spec['outputs']:
+                    oname = out['name']
+                    okind = out['kind']
+                    if oname not in needed_ports:
+                        continue
+                    if okind == 'evidence':
+                        obs = store.append_observation(
+                            task_id,
+                            {'kind': 'measurement', 'values': {'node_id': node_id, 'output': oname, 'status': 'verified'}},
+                        )
+                        candidates[oname] = {'refs': {'evidence_ids': [obs['obs_id']]}}
+                    elif okind == 'image':
+                        attempt_id = f'build-{node_id}'
+                        image_id = 'sha256:' + hashlib.sha256(self.EXECUTABLE).hexdigest()
+                        store._insert('attempts', {
+                            'attempt_id': attempt_id,
+                            'task_id': task_id,
+                            'kind': 'build',
+                            'idem_key': f'idem-{node_id}',
+                            'fingerprint': f'fp-{node_id}',
+                            'request': {'node_id': node_id},
+                            'state': 'succeeded',
+                            'jobq_id': None,
+                            'owner': {},
+                            'started': time.time(),
+                            'ended': time.time(),
+                            'resources': {},
+                            'result_refs': [],
+                            'cleanup_state': 'clean',
+                            'history': [],
+                        })
+                        store.put_artifact(
+                            task_id,
+                            f'{attempt_id}:receipt',
+                            json.dumps({'image_id': image_id}).encode('utf-8'),
+                            'application/json',
+                            attempt_id,
+                        )
+                        candidates[oname] = {'refs': {'build_attempt_id': attempt_id, 'image_id': image_id}}
+                    elif okind == 'diff':
+                        target_c = checkout / f'{node_id}.cpp'
+                        target_c.write_text(
+                            f'// local-stub feature implementation for {node_id}\nint {node_id}_flag = 0;\n',
+                            encoding='utf-8',
+                        )
+                        candidates[oname] = {'checkout': str(checkout)}
+                    elif okind == 'source_bundle':
+                        (checkout / 'candidate_build_stamp.h').write_text(
+                            f'#define CANDIDATE_NODE "{node_id}"\n', encoding='utf-8',
+                        )
+                        mgr = LabManager(store, route='mailbox')
+                        bundled = mgr.source_bundle(
+                            task_id, str(checkout), base_commit, 'llama-server-cuda-sm121', include_base=True,
+                        )
+                        candidates[oname] = {'refs': {'artifact_ids': [bundled['artifact_id']]}}
+                    elif okind == 'lab_request':
+                        mgr = LabManager(store, route='mailbox')
+                        src_rows = store._db.execute(
+                            "SELECT artifact_id FROM artifacts WHERE task_id=? AND artifact_id LIKE 'lab-source:%' "
+                            "ORDER BY rowid DESC LIMIT 1",
+                            (task_id,),
+                        ).fetchall()
+                        if src_rows:
+                            src_aid = src_rows[0][0]
+                            src_art = store._get('artifacts', task_id, src_aid)
+                            from jiuwenswarm.factory.lab_build import read_bundle
+                            bdoc = read_bundle(store.home / src_art['location'])
+                            cand_subject = {
+                                'kind': 'source',
+                                'transfer': 'attach',
+                                'identity': {
+                                    'base_commit': bdoc['source']['base_commit'],
+                                    'head_tree': bdoc['source']['head_tree'],
+                                    'artifact_id': src_aid,
+                                },
+                            }
+                        else:
+                            bundled = mgr.source_bundle(
+                                task_id, str(checkout), base_commit, 'llama-server-cuda-sm121', include_base=True,
+                            )
+                            src_aid = bundled['artifact_id']
+                            cand_subject = bundled['subject']
+
+                        c_doc = contract_mod.load_for_task(task, task['contract_id'])
+                        arms = [a['id'] for a in c_doc.get('arms') or []] or ['reference', 'candidate']
+                        exec_sha = hashlib.sha256(self.EXECUTABLE).hexdigest()
+                        launch_arms = {
+                            arm: {
+                                'argv': ['-m', '{pack}/model-00001-of-00002.gguf', '--arm', arm],
+                                'env': {'FACTORY_FEATURE_ON': '0' if arm in {'reference', 'off', 'stock'} else '1'},
+                                'mounts': [{'role': 'pack', 'target': '/models', 'readonly': True}],
+                                'limits': {'memory_bytes': 64 << 30, 'swap_bytes': 0},
+                            }
+                            for arm in arms
+                        }
+                        sealed = mgr.release(
+                            task_id,
+                            source_artifact=src_aid,
+                            pack_files=[str(p) for p in self._pack_files],
+                            shard_parts=False,
+                            engine={
+                                'oci_layout': str(self._oci_dir),
+                                'platform': 'linux/arm64',
+                                'profile': task.get('target') or 'spark-gb10',
+                                'executable': {'path': '/opt/llamacpp/llama-server', 'sha256': exec_sha},
+                            },
+                            launch=launch_arms,
+                        )
+                        subjects = {
+                            'stock_engine': {'kind': 'stock', 'identity': {'name': 'stock llama.cpp'}},
+                            'candidate_engine': cand_subject,
+                        }
+                        arm_subjects = {
+                            arm: ('stock_engine' if arm in {'reference', 'stock'} else 'candidate_engine')
+                            for arm in arms
+                        }
+                        drafted = mgr.draft_task(task_id, arm_subjects=arm_subjects, subjects=subjects)
+                        assert drafted['problems'] == [], drafted['problems']
+                        composed = mgr.compose(
+                            task_id, drafted['lab_task'], node_id=node_id, release=sealed['release_digest'],
+                        )
+                        prev_node_env = os.environ.get('FACTORY_NODE_ID')
+                        os.environ['FACTORY_NODE_ID'] = node_id
+                        try:
+                            sent = mgr.send(task_id, composed['package_id'], f'deliver-{node_id}')
+                        finally:
+                            if prev_node_env is None:
+                                os.environ.pop('FACTORY_NODE_ID', None)
+                            else:
+                                os.environ['FACTORY_NODE_ID'] = prev_node_env
+
+                        request_id = sent['request_id']
+                        pkg_doc = json.loads(
+                            store.artifact_bytes(task_id, 'lab-package:' + composed['package_id']).decode('utf-8')
+                        )
+                        rel_doc = sealed['document']
+                        pack_ident = release_mod.pack_identity(rel_doc['pack'])
+                        lab_task_doc = pkg_doc['lab_task']
+                        from jiuwenswarm.factory.lab_manager import contract_view
+                        metric_units = contract_view(c_doc).get('metrics') or {}
+                        req_ids = contract_v2.request_ids(c_doc)
+                        first_req = req_ids[0] if req_ids else None
+
+                        sim_results = []
+                        sim_checks = []
+                        for t_spec in lab_task_doc['tests']:
+                            if 'check' in t_spec:
+                                for idx_a, arm in enumerate(t_spec['arms']):
+                                    if idx_a == 0:
+                                        sim_checks.append({
+                                            'test_id': t_spec['id'],
+                                            'check': t_spec['check'],
+                                            'arm': arm,
+                                            'verdict': 'pass',
+                                        })
+                            for metric_id in t_spec.get('measure') or []:
+                                for arm in t_spec['arms']:
+                                    base_val = 420.0 if arm in {'reference', 'off', 'stock'} else 285.0
+                                    row_m = {
+                                        'test_id': t_spec['id'],
+                                        'arm': arm,
+                                        'metric': metric_id,
+                                        'unit': metric_units.get(metric_id, 'ms'),
+                                        'value': base_val,
+                                        'samples': [base_val, base_val + 2.0],
+                                    }
+                                    if first_req and t_spec.get('requests'):
+                                        row_m['request'] = t_spec['requests'][0]
+                                    sim_results.append(row_m)
+
+                        report_body = {
+                            'schema': 'factory.lab-report/1',
+                            'request_id': request_id,
+                            'package_id': composed['package_id'],
+                            'lab_task_id': lab_task_doc['lab_task_id'],
+                            'contract': pkg_doc['contract'] and {
+                                'id': pkg_doc['contract']['id'],
+                                'sha256': pkg_doc['contract']['sha256'],
+                            },
+                            'lab': {'name': 'local-lab-stub', 'kind': 'command', 'version': '1.0'},
+                            'outcome': 'completed',
+                            'summary': f'Local-lab stub verified all checks and measured {len(sim_results)} arm-metrics.',
+                            'sections': {
+                                'setup': 'Local-lab stub environment (isolated from live DGX Spark).',
+                                'results': 'All contracted metrics collected and parity checks passed.',
+                                'deviations': 'Synthetic local-lab stub timings.',
+                            },
+                            'admission': {
+                                'schema': 'factory.admission/1',
+                                'admission_id': f'adm-{request_id[-12:]}',
+                                'decision': 'admitted',
+                                'request_id': request_id,
+                                'package_id': composed['package_id'],
+                                'contract_sha256': pkg_doc['contract']['sha256'],
+                                'release_digest': sealed['release_digest'],
+                                'launch_digest': rel_doc['launch']['digest'],
+                                'executable_sha256': exec_sha,
+                                'image': {
+                                    'manifest_digest': rel_doc['engine']['manifest']['digest'],
+                                    'config_digest': rel_doc['engine']['config']['digest'],
+                                },
+                                'pack': pack_ident,
+                            },
+                            'results': sim_results,
+                            'checks': sim_checks,
+                            'not_run': [],
+                            'files': [],
+                            'limits': ['local-lab-stub (non-hardware synthetic verification)'],
+                        }
+                        mgr.mailbox.post(request_id, 'lab', 'accepted', {'lab': 'local-lab-stub'}, [])
+                        mgr.mailbox.post(request_id, 'lab', 'report', report_body, [])
+                        rep_out = mgr.report(task_id, request_id)
+                        assert rep_out['valid'] is True, rep_out['problems']
+                        extra_evidence.append(rep_out['evidence_id'])
+                        candidates[oname] = {'refs': {'request_id': request_id, 'report_id': rep_out['evidence_id']}}
+
+                ev_ids: list[str] = []
+                orig_scoped_runner = node_check._scoped_runner
+                node_check._scoped_runner = lambda _req: None
+                try:
+                    for cc_entry in spec['ccs']:
+                        sub_cand = {k: candidates[k] for k in cc_entry['outputs']}
+                        part = checks.start(
+                            task_id, node_id, 'cc:' + cc_entry['cc'],
+                            candidates=sub_cand, step_claim=f'completed {node_id}', background=False,
+                        )
+                        assert part['passed'], part
+                        ev_ids.append(part['obs_id'])
+                    verdict = checks.start(task_id, node_id, 'node', candidates=candidates, background=False)
+                    assert verdict['passed'], verdict
+                    ev_ids.append(verdict['obs_id'])
+                    ev_ids.extend(extra_evidence)
+
+                    cur_task = store.get_task(task_id)
+                    dec = store.advance_decision(
+                        task_id,
+                        cur_task['current_decision_rev'],
+                        {
+                            'hypothesis': f'Close node {node_id}',
+                            'evidence_ids': ev_ids,
+                        },
+                    )
+                    cur_graph = taskgraph.plan_get(store, task_id)
+                    taskgraph.plan_patch(
+                        store,
+                        task_id,
+                        {'update': [{'node_id': node_id, 'state': 'done', 'evidence_ids': ev_ids}]},
+                        cur_graph['rev'],
+                        dec['rev'],
+                    )
+                finally:
+                    node_check._scoped_runner = orig_scoped_runner
+            else:
+                # Task-level completion turn after all nodes are done -> publish terminal `accept` decision
+                cur_task = store.get_task(task_id)
+                lab_rows = store._db.execute(
+                    'SELECT obs_id FROM observations WHERE task_id=? AND kind=? ORDER BY rowid DESC LIMIT 1',
+                    (task_id, 'lab_report'),
+                ).fetchall()
+                verdict_rows = store._db.execute(
+                    "SELECT obs_id FROM observations WHERE task_id=? AND kind='node_check' ORDER BY rowid DESC LIMIT 3",
+                    (task_id,),
+                ).fetchall()
+                refs = [r[0] for r in lab_rows] + [r[0] for r in verdict_rows]
+                store.advance_decision(
+                    task_id,
+                    cur_task['current_decision_rev'],
+                    {
+                        'hypothesis': 'All graph nodes, parity checks, and lab metrics passed; accept candidate release.',
+                        'action': {'type': 'accept', 'rationale': 'All parity checks and TTFT targets satisfied.'},
+                        'evidence_ids': refs,
+                    },
+                )
+
+        yield {'event': 'chat.final'}
+
+
+def test_seam2_live_owned_checkout_mirror_and_in_process_replanner(tmp_path: Path, monkeypatch):
+    import subprocess
+    from jiuwenswarm.factory import scheduler_actions
+
+    # 1. Create a real local git mirror for llama.cpp and capture its 40-char commit SHA
+    mirror_root = tmp_path / 'git-mirrors'
+    llama_mirror = mirror_root / 'llama.cpp'
+    llama_mirror.mkdir(parents=True)
+    subprocess.run(['git', '-C', str(llama_mirror), 'init', '-q'], check=True)
+    subprocess.run(['git', '-C', str(llama_mirror), 'config', 'user.email', 'mirror@local'], check=True)
+    subprocess.run(['git', '-C', str(llama_mirror), 'config', 'user.name', 'Mirror'], check=True)
+    (llama_mirror / 'CMakeLists.txt').write_text('project(llama_cpp)\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(llama_mirror), 'add', 'CMakeLists.txt'], check=True)
+    subprocess.run(['git', '-C', str(llama_mirror), 'commit', '-qm', 'pinned mirror base'], check=True)
+    mirror_sha = subprocess.run(
+        ['git', '-C', str(llama_mirror), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert len(mirror_sha) == 40
+
+    # Verify prepare_owned_checkout both fails upfront without mirror and clones cleanly from FACTORY_SOURCE_MIRROR_DIR
+    monkeypatch.delenv('FACTORY_SOURCE_MIRROR_DIR', raising=False)
+    with pytest.raises(ValueError, match='FACTORY_SOURCE_MIRROR_DIR'):
+        scheduler_handoff.prepare_owned_checkout(
+            tmp_path / 'mirror-missing',
+            {'subpath': 'llama.cpp', 'pre_integration_commit': mirror_sha},
+            {'source_repository': 'https://github.com/ggml-org/llama.cpp'},
+            require=True,
+        )
+
+    monkeypatch.setenv('FACTORY_SOURCE_MIRROR_DIR', str(mirror_root))
+    cloned_home = tmp_path / 'mirror-cloned'
+    co_info = scheduler_handoff.prepare_owned_checkout(
+        cloned_home,
+        {'subpath': 'llama.cpp', 'pre_integration_commit': mirror_sha[:12]},
+        {'source_repository': 'https://github.com/ggml-org/llama.cpp'},
+        require=True,
+    )
+    assert co_info['prepared'] is True
+    assert co_info['commit'] == mirror_sha
+    assert (cloned_home / 'agent-workspace' / 'llama.cpp' / 'CMakeLists.txt').is_file()
+    probe_ctrl = Controller(cloned_home)
+    try:
+        src_dict = {'subpath': 'llama.cpp', 'pre_integration_commit': mirror_sha[:10]}
+        probe_ctrl._init_owned_source(src_dict)
+        assert src_dict['pre_integration_commit'] == mirror_sha
+    finally:
+        probe_ctrl.store.close()
+
+    doc = req.load(MUSE_CONTRACT)
+
+    async def invoke_initial(_prompt: str, _system: str) -> dict:
+        return {'text': json.dumps(MUSE_DECOUPLED_IR)}
+
+    plan_dir = tmp_path / 'plan-live-mirror'
+    pstat = asyncio.run(
+        ai_planner.synthesize(doc, plan_dir, invoke=invoke_initial, intent_run_id='intent-20261201T000000Z-abcdef')
+    )
+    assert pstat['state'] == 'succeeded', pstat
+
+    # Verify full Seam 1 provenance in status.json, graph.json, task.json, and footage.jsonl
+    task_json = json.loads((plan_dir / 'task.json').read_text(encoding='utf-8'))
+    assert task_json['operator_labels']['source_intent_id'] == 'intent-20261201T000000Z-abcdef'
+    assert task_json['operator_labels']['intent_run_id'] == 'intent-20261201T000000Z-abcdef'
+
+    # Explicit prepare_checkout=True when pinned commit is absent from mirror fails upfront with clear readiness diagnostic
+    with pytest.raises(ValueError, match='FACTORY_SOURCE_MIRROR_DIR'):
+        scheduler_handoff.ingest_graph_for_scheduler(
+            plan_dir / 'graph.json',
+            tmp_path / 'sched-missing-commit',
+            mode='live',
+            prepare_checkout=True,
+        )
+
+    sched_home = tmp_path / 'sched-live-ready'
+    ingested = scheduler_handoff.ingest_graph_for_scheduler(
+        plan_dir / 'graph.json',
+        sched_home,
+        mode='live',
+    )
+    assert ingested['mode'] == 'live'
+
+    # 2. Default in-process FACTORY_REPLANNER (`ai_planner:replan_for_scheduler`) synthesizes TLC-proven v2 contract
+    monkeypatch.delenv('FACTORY_REPLANNER', raising=False)
+    replanned_ir = copy.deepcopy(MUSE_DECOUPLED_IR)
+    replanned_ir['steps'].insert(
+        2,
+        {
+            'id': 'audit_alignment',
+            'kind': 'investigate',
+            'parts': ['nvfp4-reader'],
+            'objective': 'Verify tensor alignment invariants before reader integration.',
+            'depends_on': ['inspect_engine'],
+        },
+    )
+    replanned_ir['steps'][3]['depends_on'] = ['audit_alignment']
+
+    async def invoke_replan(prompt: str, _system: str) -> dict:
+        assert 'Runtime scheduler requested a replan' in prompt
+        return {'text': json.dumps(replanned_ir)}
+
+    monkeypatch.setattr(ai_planner, 'REPLANNER_INVOKE', invoke_replan)
+
+    ctrl = Controller(sched_home)
+    try:
+        tid = ingested['task_id']
+        ev = ctrl.store.append_observation(tid, {'kind': 'node_check', 'host_run': {'by': 'test'}, 'values': {'passed': False}})
+        req_out = scheduler_actions.request_replan(
+            ctrl.store, tid, 'integrate_reader', 'Split tensor alignment investigation before reader integration', [ev['obs_id']],
+        )
+        assert req_out['admitted'] is True
+        done = scheduler_actions.run_replans(ctrl.store, tid)
+        assert len(done) == 1
+        assert done[0]['outcome'] == 'revised', done
+        assert not (sched_home / 'REPLAN.md').exists()
+        updated_graph = {n['node_id'] for n in ctrl.store._db.execute(
+            "SELECT record FROM evidence WHERE task_id=? AND type='plan' ORDER BY cursor DESC LIMIT 1", (tid,)
+        ).fetchall() for n in json.loads(n[0]).get('nodes', [])}
+        from jiuwenswarm.factory import taskgraph
+        live_nodes = {n['node_id'] for n in taskgraph.plan_get(ctrl.store, tid)['nodes']}
+        assert 'audit_alignment' in live_nodes
+    finally:
+        ctrl.store.close()
+
+
+def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_outputs(tmp_path: Path):
+    """Exercise ALL 4 official tasks end-to-end:
+    Intent Compiler -> Planner (real 2-pass TLC, 0 CC gaps) -> Scheduler init(mode='live') -> start -> terminal output.
+    """
+    tla_check.tools()
+    intent_root = tmp_path / 'all4-intent'
+    planner_root = tmp_path / 'all4-planner'
+    scheduler_root = tmp_path / 'all4-scheduler'
+    intent_root.mkdir()
+    planner_root.mkdir()
+    scheduler_root.mkdir()
+
+    active_ir_box: dict[str, dict] = {'ir': COMPOSE_6_DECOUPLED_IR}
+
+    async def planner_invoke(_prompt: str, _system: str) -> dict:
+        return {'text': json.dumps(active_ir_box['ir'])}
+
+    stub = LocalLabAndWorkerStub(tmp_path / 'local-lab-fixtures')
+
+    app = FastAPI()
+    factory_svc = attach_factory_routes(app, service=FactoryHttpService(roots=[scheduler_root]))
+    attach_intent_routes(app, FactoryIntentService(root=intent_root))
+    attach_planner_routes(
+        app,
+        service=FactoryPlannerService(root=planner_root, intent_root=intent_root, invoke=planner_invoke),
+    )
+    scheduler_svc = FactorySchedulerService(root=scheduler_root, planner_root=planner_root, factory_service=factory_svc)
+    scheduler_svc.scheduler_runner = stand_in_scheduler
+    scheduler_svc.controller_facade = stub
+    attach_scheduler_routes(app, scheduler_svc)
+
+    origin = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        # Preflight check on Stage 3 environment endpoint
+        sched_env = client.get('/api/factory/scheduler/environment')
+        assert sched_env.status_code == 200
+        env_body = sched_env.json()
+        assert env_body['git_available'] is True
+        assert env_body['replanner_configured'] is True
+        assert env_body['ready_for_live'] is True
+
+        # Verify all 4 official tasks appear in Stage 1 presets with full Auto-Fill metadata & 0 problems
+        presets_resp = client.get('/api/factory/intent/presets')
+        assert presets_resp.status_code == 200
+        presets_list = presets_resp.json()['presets']
+        by_id = {p['id']: p for p in presets_list}
+        assert set(OFFICIAL_FOUR_TASK_IRS.keys()) <= set(by_id.keys())
+        for task_key in OFFICIAL_FOUR_TASK_IRS:
+            p = by_id[task_key]
+            assert p['planner_problems'] == []
+            assert p['text'] and p['objective'] and p['target'] and p['repo'] and p['revision']
+
+        # Drive every single one of the 4 official tasks end-to-end to terminal `accepted` + sealed `factory.release/1`
+        for task_key, ir_doc in OFFICIAL_FOUR_TASK_IRS.items():
+            active_ir_box['ir'] = ir_doc
+
+            # Stage 1: Intent Compiler
+            r1 = client.post('/api/factory/intent/runs', json={'preset_id': task_key}, headers=origin)
+            assert r1.status_code in (200, 201, 202), (task_key, r1.text)
+            intent_id = r1.json()['id']
+
+            d1 = None
+            for _ in range(300):
+                d1 = client.get(f'/api/factory/intent/runs/{intent_id}').json()
+                if d1['status']['state'] not in {'pending', 'running'}:
+                    break
+                time.sleep(0.05)
+            assert d1 is not None and d1['status']['state'] == 'succeeded', (task_key, d1)
+            assert d1['planner_compatible'] is True
+
+            # Stage 2: Formal TaskGraph Planner (0 missing CCs, real 2-pass TLC)
+            r2 = client.post('/api/factory/planner/runs', json={'intent_run_id': intent_id}, headers=origin)
+            assert r2.status_code in (200, 201, 202), (task_key, r2.text)
+            plan_id = r2.json()['id']
+
+            d2 = None
+            for _ in range(400):
+                d2 = client.get(f'/api/factory/planner/runs/{plan_id}').json()
+                if d2['status']['state'] not in {'pending', 'running'}:
+                    break
+                time.sleep(0.1)
+            assert d2 is not None and d2['status']['state'] == 'succeeded', (task_key, d2)
+            assert d2['status']['intent_run_id'] == intent_id
+            assert (d2.get('cc_resolution') or {}).get('missing_capabilities', []) == []
+            assert d2['verification']['passed'] is True
+
+            # Stage 3: Scheduler init (`mode: 'live'`) + immediate auto-start (`POST /runs/{run_id}/start`)
+            r3 = client.post(
+                '/api/factory/scheduler/init',
+                json={'plan_id': plan_id, 'intent_run_id': intent_id, 'mode': 'live'},
+                headers=origin,
+            )
+            assert r3.status_code == 201, (task_key, r3.text)
+            run_id = r3.json()['run_id']
+            assert r3.json()['mode'] == 'live'
+
+            start_r = client.post(f'/api/factory/scheduler/runs/{run_id}/start', json={}, headers=origin)
+            assert start_r.status_code == 202, (task_key, start_r.text)
+
+            d3 = None
+            for _ in range(2400):
+                d3 = client.get(f'/api/factory/scheduler/runs/{run_id}').json()
+                fo = d3.get('final_outputs') or {}
+                if not d3['controller_running'] and (fo.get('terminal_decision') or {}).get('status') in {
+                    'accepted', 'rejected', 'paused', 'partial',
+                }:
+                    break
+                time.sleep(0.1)
+
+            assert d3 is not None, task_key
+            assert d3['mode'] == 'live'
+            assert d3['source_plan_id'] == plan_id
+            assert d3['source_intent_id'] == intent_id
+            assert d3['next_work']['delivered'] is True, (task_key, d3['next_work'])
+
+            fo = d3['final_outputs']
+            assert fo['terminal_decision']['status'] == 'accepted', (task_key, fo['terminal_decision'])
+            assert fo['release'] is not None, task_key
+            assert len(fo['release']['release_digest']) == 64
+            assert fo['release']['source_bundle']['sha256']
+            assert fo['release']['image']['manifest_digest'].startswith('sha256:')
+            assert fo['release']['image']['profile'] == 'spark-gb10'
+            assert len(fo['release']['launch']['arms']) >= 1
+
+            assert fo['lab_report'] is not None, task_key
+            assert fo['lab_report']['valid'] is True
+            assert fo['lab_report']['verdict'] == 'pass'
+            assert len(fo['lab_report']['arms']) >= 1
+            assert len(fo['lab_report']['metrics']) >= 1
+
+            assert fo['run_record']['available'] is True
+            assert fo['run_record']['schema'] == 'factory.run-record/2'
+            assert fo['audit_links']['graph_json_url'].endswith(f'/{plan_id}/graph.json')
+            assert fo['audit_links']['intent_footage_url'].startswith(f'/api/factory/intent/runs/{intent_id}/footage')
+            assert fo['audit_links']['planner_footage_url'].startswith(f'/api/factory/planner/runs/{plan_id}/footage')
+
+            rr_resp = client.get(f'/api/factory/scheduler/runs/{run_id}/run-record?download=true')
+            assert rr_resp.status_code == 200
+            rr_doc = rr_resp.json()
+            assert rr_doc['schema'] == 'factory.run-record/2'
+            assert rr_doc['task']['planner_handoff']['source_plan_id'] == plan_id
+            assert rr_doc['task']['planner_handoff']['source_intent_id'] == intent_id
+

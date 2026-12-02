@@ -406,8 +406,9 @@ async def _run_synthesis_rounds(
     cc_root=None,
     rounds: int = ROUNDS,
     start_round: int = 1,
+    initial_feedback: dict | None = None,
 ):
-    feedback = None
+    feedback = copy.deepcopy(initial_feedback) if isinstance(initial_feedback, dict) else None
     plan_id = run.directory.name
     intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     tid = req.input_id(task_input)
@@ -714,6 +715,7 @@ async def synthesize(
     cc_root=None,
     intent_run_id: str | None = None,
     rounds=ROUNDS,
+    initial_feedback: dict | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
     invoke = invoke or codex_invoke
@@ -844,6 +846,7 @@ async def synthesize(
     return await _run_synthesis_rounds(
         run, task_input, selection, catalog, record,
         invoke=invoke, request_cc=request_cc, cc_root=record.get('cc_root') or cc_root, rounds=rounds, start_round=1,
+        initial_feedback=initial_feedback,
     )
 
 
@@ -1029,7 +1032,7 @@ def _source_commit_info(engine: dict) -> tuple[str, bool]:
     return (raw_rev or 'HEAD'), False
 
 
-def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None):
+def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None, *, intent_run_id=None):
     """Build the scheduler's task envelope, including the parallelism and resources assumed by TLC."""
     nodes = compiled['node_contracts']['nodes']
     comp_cc = next((entry['cc'] for node in nodes for entry in node.get('ccs', [])), None)
@@ -1052,6 +1055,7 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         source_revision_pinned='true' if is_pinned else 'false',
         source_revision_status='pinned_sha40' if is_pinned else f'unpinned:{resolved_rev}',
         **({'source_repository': str(engine['repository'])} if engine.get('repository') else {}),
+        **({'source_intent_id': str(intent_run_id), 'intent_run_id': str(intent_run_id)} if intent_run_id else {}),
     )
     constraints: dict = dict(owned_checkout_only=True)
     if isinstance(execution_model, dict) and 'max_parallel' in execution_model and 'exclusive' in execution_model:
@@ -1136,10 +1140,12 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
     )
     if verification.get('spec_sha256'):
         exec_model['spec_sha256'] = verification['spec_sha256']
+    effective_intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     graph['execution_model'] = exec_model
     graph['planner_run_id'] = run.directory.name
-    if record.get('intent_run_id'):
-        graph['intent_run_id'] = record['intent_run_id']
+    if effective_intent_id:
+        graph['intent_run_id'] = effective_intent_id
+        record['intent_run_id'] = effective_intent_id
     graph['verification'] = dict(
         static_checks=dict(passed=True, warnings=effective_warnings),
         tlc=dict(
@@ -1150,7 +1156,17 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
     )
     _write(graph_path, graph)
     _write(verification_path, verification)
-    _write(task_path, _task_bundle(task_input, compiled, contract_path, plan_path, verification.get('execution_model')))
+    _write(
+        task_path,
+        _task_bundle(
+            task_input,
+            compiled,
+            contract_path,
+            plan_path,
+            verification.get('execution_model'),
+            intent_run_id=effective_intent_id,
+        ),
+    )
     norm_ir = compiled.get('resolved_ir', ir) if isinstance(compiled, dict) else ir
     _write(run.directory / 'ir.json', norm_ir)
     _write(run.directory / 'derivation.json', compiled['derivation'])
@@ -1201,7 +1217,14 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
         outputs=outputs,
         aux_outputs=aux_outputs,
     )
-    run.update(state='succeeded', phase=None, warnings=effective_warnings, nodes=record['nodes'], finished=time.time())
+    run.update(
+        state='succeeded',
+        phase=None,
+        warnings=effective_warnings,
+        nodes=record['nodes'],
+        finished=time.time(),
+        **({'intent_run_id': effective_intent_id} if effective_intent_id else {}),
+    )
     return run.status
 
 
@@ -1316,6 +1339,188 @@ def _resolve_footage_target(target: str | Path) -> Path:
         if sub.parent == base and sub.is_dir():
             return sub
     raise ValueError(f'Run directory not found: {target}')
+
+
+REPLANNER_INVOKE = None  # injectable async invoke(prompt, system) hook for deterministic replanning tests
+
+
+def _resolve_task_home(task: dict, contract: dict | None) -> Path:
+    cpath = getattr(contract, 'path', None)
+    if cpath is not None:
+        cp = Path(cpath).resolve()
+        if cp.parent.name == 'planner_handoff':
+            return cp.parent.parent
+        if cp.parent.name == 'revisions' and cp.parent.parent.name == 'planner_handoff':
+            return cp.parent.parent.parent
+    for cand in (task.get('_base_dir'), os.environ.get('FACTORY_HOME')):
+        if cand:
+            return Path(cand).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _fallback_task_input_from_runtime(task: dict, contract: dict, node_contracts: dict | None) -> dict:
+    src = task.get('source') or {}
+    labels = task.get('operator_labels') or {}
+    obs = []
+    for idx, n in enumerate((node_contracts or {}).get('nodes') or [], start=1):
+        obs.append({
+            'id': f'O{idx}',
+            'form': 'provide',
+            'statement': str((n.get('work') or {}).get('objective') or n.get('title') or n['node_id']),
+            'deliverable': {'kind': 'description' if n.get('kind') in {'inspect', 'investigate', 'report'} else 'source_change'},
+        })
+    if not obs:
+        obs.append({
+            'id': 'O1',
+            'form': 'provide',
+            'statement': str(task.get('objective') or 'Complete factory objective'),
+            'deliverable': {'kind': 'source_change'},
+        })
+    return {
+        'schema': 'intent.contract/2',
+        'contract': {'id': str(contract.get('contract_id') or task.get('task_id') or 'replanned-task'), 'version': 1, 'state': 'draft'},
+        'objective': {'kind': 'change', 'request': str(task.get('objective') or 'Revise factory plan')},
+        'subject': {
+            'engine': {
+                'name': str(src.get('subpath') or 'llama.cpp'),
+                'repository': str(labels.get('source_repository') or 'https://github.com/ggml-org/llama.cpp'),
+                'revision': str(src.get('pre_integration_commit') or '9048bad8d6e3a0f9f1726e238e451181c7e02613'),
+            },
+            'machine': {
+                'name': 'DGX Spark',
+                'hardware': 'hw/dgx-spark',
+                'platform': {'arch': 'arm64', 'gpu': 'NVIDIA GB10 (Blackwell)', 'cuda': '13.0'},
+            },
+        },
+        'obligations': obs,
+        'execution_constraints': {
+            'allowed_effects': list(task.get('allowed_effects') or ['workspace.read', 'workspace.write', 'process.exec']),
+            'budget': dict(task.get('budget') or {'max_turns': 300, 'wall_clock_s': 21600}),
+        },
+    }
+
+
+def _run_coro_sync(coro):
+    import threading
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    box: dict[str, object] = {}
+
+    def _worker():
+        try:
+            box['result'] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001
+            box['error'] = exc
+
+    t = threading.Thread(target=_worker, name='factory-replanner', daemon=True)
+    t.start()
+    t.join()
+    if 'error' in box:
+        raise box['error']  # type: ignore[misc]
+    return box.get('result')
+
+
+def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict, *, invoke=None) -> dict:
+    """Default in-process ``FACTORY_REPLANNER`` hook (`scheduler_actions.py` -> `ai_planner`).
+
+    Re-synthesizes a TLC-verified Plan IR / node-contracts revision incorporating the scheduler's
+    replan reason and evidence, writes a strictly incremented `factory.contract/2` revision under
+    `<home>/planner_handoff/revisions/`, registers it with `extensions.register_contract_dir`, and
+    returns `{'contract_revision': <rev_key>}` for `taskgraph.operator_revise`.
+    """
+    from . import extensions, scheduler_handoff
+
+    home = _resolve_task_home(task, contract)
+    handoff = home / 'planner_handoff'
+    meta_p = handoff / 'metadata.json'
+    meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.is_file() else {}
+
+    task_input = None
+    for cand in (
+        handoff / 'task_input.yaml',
+        (default_root() / str(meta.get('source_plan_id')) / 'task_input.yaml') if meta.get('source_plan_id') else None,
+    ):
+        if cand is not None and cand.is_file():
+            try:
+                task_input = req.load(cand)
+                break
+            except ValueError:
+                continue
+    if task_input is None:
+        task_input = _fallback_task_input_from_runtime(task, contract, node_contracts)
+
+    prev_reply = ''
+    ir_p = handoff / 'ir.json'
+    if ir_p.is_file():
+        prev_reply = ir_p.read_text(encoding='utf-8')
+
+    ev_list = ', '.join(str(x) for x in (request.get('evidence_ids') or [])) or 'none'
+    replan_problem = (
+        f"Runtime scheduler requested a replan at node {request.get('node_id')!r}: "
+        f"{request.get('reason') or 'revise task graph'} (evidence: {ev_list}). "
+        'Produce a complete valid Plan IR addressing this failure while satisfying all obligations and TLC invariants.'
+    )
+    initial_feedback = {'problems': [replan_problem], 'reply': prev_reply}
+
+    next_ver = int(contract.get('version', 1)) + 1
+    req_slug = scheduler_handoff.sanitize_task_id(str(request.get('obs_id') or f'v{next_ver}'), fallback=f'v{next_ver}')[-24:]
+    replan_dir = handoff / 'replans' / f'replan-v{next_ver}-{req_slug}'
+    if replan_dir.exists():
+        replan_dir = handoff / 'replans' / f'replan-v{next_ver}-{uuid.uuid4().hex[:8]}'
+
+    chosen_invoke = invoke or REPLANNER_INVOKE or codex_invoke
+    status = _run_coro_sync(
+        synthesize(
+            task_input,
+            replan_dir,
+            invoke=chosen_invoke,
+            intent_run_id=meta.get('source_intent_id'),
+            initial_feedback=initial_feedback,
+        )
+    )
+    if not isinstance(status, dict) or status.get('state') != 'succeeded':
+        err = (status or {}).get('error') if isinstance(status, dict) else 'unknown error'
+        raise RuntimeError(f'Replanner synthesis did not succeed (state={(status or {}).get("state")!r}: {err})')
+
+    synthesized_contract = json.loads((replan_dir / 'contract.json').read_text(encoding='utf-8'))
+    new_nc = copy.deepcopy(node_contract.from_contract(synthesized_contract) or {})
+    if isinstance(node_contracts, dict) and node_contracts.get('staged_release') and not new_nc.get('staged_release'):
+        new_nc['staged_release'] = copy.deepcopy(node_contracts['staged_release'])
+
+    revised_contract = dict(
+        synthesized_contract,
+        contract_id=contract['contract_id'],
+        version=next_ver,
+        extensions=dict(
+            synthesized_contract.get('extensions') or {},
+            **{node_contract.EXTENSION: new_nc},
+        ),
+    )
+
+    revisions_dir = handoff / 'revisions'
+    revisions_dir.mkdir(parents=True, exist_ok=True)
+    extensions.register_contract_dir(revisions_dir)
+
+    base_cid = scheduler_handoff.sanitize_task_id(str(contract['contract_id']), fallback='task')[:80]
+    rev_key = f'{base_cid}-replan-v{next_ver}'
+    rev_path = revisions_dir / f'{rev_key}.json'
+    if rev_path.exists():
+        rev_key = f'{base_cid}-replan-v{next_ver}-{uuid.uuid4().hex[:6]}'
+        rev_path = revisions_dir / f'{rev_key}.json'
+    _write(rev_path, revised_contract)
+
+    if (replan_dir / 'ir.json').is_file():
+        _write(handoff / 'ir.json', json.loads((replan_dir / 'ir.json').read_text(encoding='utf-8')))
+
+    return {
+        'contract_revision': rev_key,
+        'contract_version': next_ver,
+        'replan_dir': str(replan_dir),
+    }
 
 
 def main_footage(
