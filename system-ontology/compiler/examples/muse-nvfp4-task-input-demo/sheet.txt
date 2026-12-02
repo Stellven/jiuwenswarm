@@ -32,12 +32,14 @@ Target: spec/muse-spark-open-on-dgx-spark/target (cannot be finalised (blocking 
   under-pressure residency policy
   [doc] doc-nvfp4-brief | role=paper | pdf | sha256=4c5eaea3998d | 2037 B (1p, 1356 chars) - One-page technical
   brief on Muse-Spark-Open-816B-A42B-NVFP4 startup preloading constraints on NVIDIA DGX Spark
-  [dataset] ds-speed-prompts | role=speed_prompts | txt | sha256=ded2528b33e8 | 480 B | records=3, smoke_fixture
-  [dataset] ds-gsm8k-smoke | role=quality_eval | jsonl | sha256=26bfb63733bf | 1135 B | records=3, smoke_fixture
+  [dataset] ds-speed-prompts | role=speed_prompts | txt | sha256=ded2528b33e8 | 480 B | scope=smoke_only,
+  records=3, smoke_fixture
+  [dataset] ds-gsm8k-smoke | role=quality_eval | jsonl | sha256=26bfb63733bf | 1135 B | scope=smoke_only,
+  records=3, smoke_fixture
       Scope note: Partial/smoke subset (3 records); does not substitute for full target c-quality taskset delivery
       verification.
-  [dataset] ds-ranking | role=calibration_ranking | json | sha256=d40f5a9d3c6e | 1282 B | records=7,
-  smoke_fixture, satisfies=N-ranking
+  [dataset] ds-ranking | role=calibration_ranking | json | sha256=d40f5a9d3c6e | 1282 B | scope=smoke_only,
+  records=7, smoke_fixture, satisfies=N-ranking
 
 3. SCOPE ON ENGINE (node types from draft 0.9, embedded in contract)
   Means: named; acted_through: derived from engine description at pinned revision (9048bad8)
@@ -244,10 +246,10 @@ Target: spec/muse-spark-open-on-dgx-spark/target (cannot be finalised (blocking 
   N-model-files [input, met=False]: Published Muse-Spark-Open-816B-A42B-NVFP4 checkpoint files and engine-readable
   prepared model files on DGX Spark (currently absent from the machine). -> settled by: obtaining the pinned Muse-
   Spark-Open-816B-A42B-NVFP4 checkpoint and converting it to engine-readable files on DGX Spark
-  N-ranking [input, met=True, provided_by=ds-ranking]: Offline per-layer MoE expert selection frequency ranking
-  table for Muse-Spark-Open-816B-A42B-NVFP4 (synthetic smoke fixture supplied via workspace dataset ds-ranking;
-  replace with full DGX Spark calibration ranking for production delivery). -> settled by: workspace dataset ds-
-  ranking (smoke fixture) or an offline calibration run over the full target workload
+  N-ranking [input, met=False, supplied=ds-ranking (smoke_only)]: Offline per-layer MoE expert selection frequency
+  ranking table for Muse-Spark-Open-816B-A42B-NVFP4 (synthetic smoke fixture supplied via workspace dataset ds-
+  ranking; replace with full DGX Spark calibration ranking for production delivery). -> settled by: an offline
+  calibration run over the full target workload
   U-allowed [the target, owner=the project]: not given
   U-c-context [the target, owner=the project and the bench owner]: not given / The engine holds attention state
   for this many tokens, so it is priced against the memory budget.

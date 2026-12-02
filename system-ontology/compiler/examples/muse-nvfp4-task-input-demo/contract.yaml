@@ -1,7 +1,7 @@
 schema: intent.contract/2
 contract: {id: muse-nvfp4-task-input-demo, version: 1, state: draft}
 basis:
-  request: {sha256: 076e0d7806c1da434857d86efe43ac4e20910cb56128ab41009bd0d0d4af8576, origin: 'normalized from intent.task-input/1 (task_id: muse-nvfp4-task-input-demo)'}
+  request: {sha256: c3fa1664155e4939114bf80dbd647407ab88df89564861c94ce5a00c210ef374, origin: 'normalized from intent.task-input/1 (task_id: muse-nvfp4-task-input-demo)'}
   target: {spec: spec/muse-spark-open-on-dgx-spark/target, sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c, checked: 'cannot be finalised (blocking 7, non-blocking 8)'}
   node_types: {draft: '0.9', sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
   written_by: {agent: intent-compiler skill agent, assembler: intent_compile.py (v5.2), instructions: SKILL.md, review: none run}
@@ -75,9 +75,10 @@ workspace_resources:
   - {id: doc-preload-note, role: design_spec, format: md, sha256: d6ecbde2d91ff556ccda166f48e7a6ab5f880f8078bfa799f0e744ce393521b6, size_bytes: 2519, char_count: 2517, note: Startup expert preload fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) and evictable-under-pressure residency policy}
   - {id: doc-nvfp4-brief, role: paper, format: pdf, sha256: 4c5eaea3998d29bd7b7b838956c08dc623c03ef2402e15988a0c0599a00da3d9, size_bytes: 2037, char_count: 1356, page_count: 1, note: One-page technical brief on Muse-Spark-Open-816B-A42B-NVFP4 startup preloading constraints on NVIDIA DGX Spark}
   datasets:
-  - {id: ds-speed-prompts, role: speed_prompts, format: txt, sha256: ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7, size_bytes: 480, record_count: 3, is_smoke_fixture: true, note: Three-prompt synthetic smoke fixture formatted for Spark measurement prompt runs}
+  - {id: ds-speed-prompts, role: speed_prompts, usage_scope: smoke_only, format: txt, sha256: ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7, size_bytes: 480, record_count: 3, is_smoke_fixture: true, note: Three-prompt synthetic smoke fixture formatted for Spark measurement prompt runs}
   - id: ds-gsm8k-smoke
     role: quality_eval
+    usage_scope: smoke_only
     format: jsonl
     sha256: 26bfb63733bfb1e7ddb7ed3d87f06e33bbea9712d9276cb1e46cac35b934186f
     size_bytes: 1135
@@ -88,6 +89,7 @@ workspace_resources:
     note: Three-record GSM8K smoke subset intentionally below 20 records to demonstrate partial-subset scope honesty
   - id: ds-ranking
     role: calibration_ranking
+    usage_scope: smoke_only
     format: json
     sha256: d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea
     size_bytes: 1282
@@ -430,7 +432,14 @@ open:
   - {id: N-inst-c-peak, need: instrument, says: Measurement instrument computing c-peak as the target defines it (currently not computed)., met: false, for_requirement: c-peak, owner: the bench owner, settled_by: adding compliant c-peak accounting to the bench measurement tool}
   - {id: N-mech-selection-frequency-skew, need: evidence, says: 'Unknown precondition of mech/hot-expert-residency: "The objects are not selected equally often" (no measured statement of selection_frequency_skew; an experiment is needed).', met: false, precondition_of: mech/hot-expert-residency, settled_by: a characterize run producing a workload profile for selection_frequency_skew}
   - {id: N-model-files, need: input, says: Published Muse-Spark-Open-816B-A42B-NVFP4 checkpoint files and engine-readable prepared model files on DGX Spark (currently absent from the machine)., met: false, produced_by_node_type: model-conversion, owner: the project and lab operator, settled_by: obtaining the pinned Muse-Spark-Open-816B-A42B-NVFP4 checkpoint and converting it to engine-readable files on DGX Spark}
-  - {id: N-ranking, need: input, says: Offline per-layer MoE expert selection frequency ranking table for Muse-Spark-Open-816B-A42B-NVFP4 (synthetic smoke fixture supplied via workspace dataset ds-ranking; replace with full DGX Spark calibration ranking for production delivery)., met: true, provided_by_resource: ds-ranking, settled_by: workspace dataset ds-ranking (smoke fixture) or an offline calibration run over the full target workload, produced_by_node_type: calibration, owner: the project and bench owner}
+  - id: N-ranking
+    need: input
+    says: Offline per-layer MoE expert selection frequency ranking table for Muse-Spark-Open-816B-A42B-NVFP4 (synthetic smoke fixture supplied via workspace dataset ds-ranking; replace with full DGX Spark calibration ranking for production delivery).
+    met: false
+    settled_by: an offline calibration run over the full target workload
+    produced_by_node_type: calibration
+    owner: the project and bench owner
+    supplied: {resource_id: ds-ranking, status: smoke_only}
   target_defects:
   - {about: contract.requirements.c-quality.baseline, quote: 'bench owner, 2026-11-19. Until then this file named the published reference implementation with the NVFP4 weights as the baseline, which is not what is run. This baseline is the bench''s run of the UD-IQ2_XXS conversion; since 2026-11-25 the project''s baseline model is NVFP4, and the quality baseline has not been set again for it.', says: c-quality.baseline references a different checkpoint/conversion than delivery.model_checkpoint (Muse-Spark-Open-816B-A42B-NVFP4)., owner: the project and the bench owner}
   - {about: contract.requirements.c-quality.comparison, quote: 'The bench''s tool can compare in two ways: a task score that drops by no more than the noise between two runs of the same configuration, and token probabilities by top-1 agreement and KL divergence with a lowest agreement that can be set. It does not compare token by token for identity. Which rule decides a pass is not set.', says: c-quality.comparison leaves the pass/fail comparison rule unsettled., owner: the project and the bench owner}

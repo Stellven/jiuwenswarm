@@ -5,7 +5,7 @@ the way a user does and keep the proof.
     python -B .agents/skills/verify-intent-compiler/verify_compiler.py doctor
     python -B .agents/skills/verify-intent-compiler/verify_compiler.py features
     python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive FEATURE [FEATURE ...]
-    python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive all
+    python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive all [--profile auto|runtime|full]
     python -B .agents/skills/verify-intent-compiler/verify_compiler.py cleanup
 
 Run from the repository root (or anywhere — paths resolve relative to this script).
@@ -22,6 +22,8 @@ Exit codes:
 """
 from __future__ import annotations
 
+import argparse
+import ast
 import datetime
 import hashlib
 import json
@@ -30,6 +32,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -126,6 +129,20 @@ def make_scratch(label: str) -> pathlib.Path:
     with SCRATCH.open("a", encoding="utf-8") as f:
         f.write(str(d) + "\n")
     return d
+
+
+def remove_scratch(path: pathlib.Path):
+    path = path.resolve()
+    if path.parent != pathlib.Path(tempfile.gettempdir()).resolve() or not path.name.startswith("verify-ic-"):
+        raise ValueError(f"unexpected scratch directory: {path}")
+
+    def retry_readonly(unlink, filename, exc_info):
+        if os.name != "nt" or unlink not in (os.unlink, os.remove) or not isinstance(exc_info[1], PermissionError):
+            raise exc_info[1]
+        os.chmod(filename, stat.S_IWRITE)
+        unlink(filename)
+
+    shutil.rmtree(path, onerror=retry_readonly)
 
 
 class Proof:
@@ -230,6 +247,19 @@ def last_line_starting(text: str, prefix: str) -> str:
 
 # ---------------------------------------------------------------------------- features
 def feat_compiler_pipeline(out: pathlib.Path, log, proof: Proof) -> dict:
+    for name in ("check_core", "sheet_core"):
+        source = (COMPILER / "scripts" / f"{name}.py").read_text(encoding="utf-8")
+        imports = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imports.update(f"{node.module or ''}.{alias.name}" for alias in node.names)
+        if name == "check_core":
+            forbidden = {item for item in imports if {"ground_core", "assemble_core"}.intersection(item.split("."))}
+        else:
+            forbidden = {item for item in imports if item.split(".")[0] not in sys.stdlib_module_names | {"yaml"}}
+        proof.expect(f"{name} AST import isolation", not forbidden, f"imports={sorted(imports)}, forbidden={sorted(forbidden)}")
     # 1. intent_compile.py doctor
     code, stdout, stderr, _ = log(
         [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "doctor"],
@@ -662,20 +692,30 @@ def feat_planner_handoff(out: pathlib.Path, log, proof: Proof) -> dict:
     if iso_sheet.exists():
         shutil.copy2(iso_sheet, out / "isolated-sheet.txt")
 
-    # 3. Read-only origin/M2 planner seam check
     code, stdout, stderr, _ = log(["git", "show", "origin/M2:jiuwenswarm/factory/planner.py"], REPO)
     has_plan_v1 = "factory.plan/1" in stdout
-    has_contract_v2 = "intent.contract/2" in stdout
     proof.expect(
         "read-only git show origin/M2:jiuwenswarm/factory/planner.py succeeds and confirms factory.plan/1 seam",
         code == 0 and has_plan_v1,
-        f"exit={code}, factory.plan/1={has_plan_v1}, intent.contract/2={has_contract_v2}",
+        f"exit={code}, factory.plan/1={has_plan_v1}",
     )
-    if not has_contract_v2:
+    schema_path = "origin/M2:jiuwenswarm/factory/schemas/intent-contract-2.schema.json"
+    schema_code, schema_text, _, _ = log(["git", "show", schema_path], REPO)
+    has_contract_v2 = schema_code == 0
+    if has_contract_v2:
+        import jsonschema
+
+        schema = json.loads(schema_text)
+        validator = jsonschema.validators.validator_for(schema)(schema)
+        for name, path in ((EXAMPLE_DIR.name, c_path), (DEMO_DIR.name, DEMO_DIR / "contract.yaml")):
+            errors = list(validator.iter_errors(yaml.safe_load(path.read_text(encoding="utf-8"))))
+            proof.expect(f"M2 Planner input schema accepts {name}", not errors,
+                         [f"{e.json_path}: {e.message}" for e in errors])
+    else:
         proof.note_open(
             "origin-M2-planner-adapter",
             "open",
-            "origin/M2:jiuwenswarm/factory/planner.py defines factory.plan/1 but does not yet include the planner colleague's intent.contract/2 adapter; remote planner execution cannot be verified until pushed.",
+            f"Planner input schema unavailable at {schema_path} (git show exit {schema_code}).",
             owner="planner colleague (origin/M2)",
         )
 
@@ -893,6 +933,13 @@ def check_ingestion_guard(out: pathlib.Path, log, proof: Proof) -> dict:
     )
     if (docs_dir / "doc-long-spec.read.json").exists():
         shutil.copy2(docs_dir / "doc-long-spec.read.json", out / "guard-doc-long-spec.read.json")
+    lock_path.touch()
+    sidecars = [docs_dir / f"doc-long-spec.{suffix}" for suffix in ("chunks.json", "receipt.json", "read.json", "read.lock")]
+    before = all(path.is_file() for path in sidecars)
+    exit_code, _, _, _ = log([*icli, "ground", "--task-dir", str(DEMO_DIR), "--out-dir", str(work)], REPO)
+    proof.expect("re-ground without the chunked document removes its chunks, receipt, read log and lock",
+                 before and exit_code == 0 and not any(path.exists() for path in sidecars),
+                 f"present_before={before}, exit={exit_code}, remaining={[p.name for p in sidecars if p.exists()]}")
     return {
         "ingestion_guard_exits": {
             "premature_verify": early_code,
@@ -1136,8 +1183,68 @@ def check_tier1_chunked_docs(out: pathlib.Path, log, proof: Proof) -> dict:
     }
 
 
+def check_dataset_qualification(log, proof: Proof):
+    task_dir = make_scratch("ranking-input")
+    task = json.loads((DEMO_DIR / "task.json").read_text(encoding="utf-8"))
+    dataset = {"id": "ranking-input", "path": "ranking.json", "role": "calibration_ranking", "satisfies_need": "N-ranking"}
+    task["resources"] = {"datasets": [dataset]}
+    manifest = task_dir / "task.json"
+    cli = [sys.executable, "-B", str(COMPILER / "intent_compile.py")]
+    work = make_scratch("ranking-work")
+    ground = [*cli, "ground", "--task-dir", str(task_dir), "--out-dir", str(work)]
+    shutil.copy2(EXAMPLE_DIR / "decision.yaml", work / "decision.yaml")
+    for payload, scope, status in (
+        ({"layers": 62}, "production_candidate", "needs_qualification"),
+        ({"layers": list(range(62))}, "production_candidate", "needs_qualification"),
+        ({"layers": {"0": [], "1": []}}, "partial", "partial"),
+        ({"layers": [], "is_smoke_fixture": True}, "smoke_only", "smoke_only"),
+    ):
+        nid = "N-extra-ranking" if scope == "smoke_only" else "N-ranking"
+        dataset["satisfies_need"] = nid
+        manifest.write_text(json.dumps(task), encoding="utf-8")
+        (task_dir / "ranking.json").write_text(json.dumps(payload), encoding="utf-8")
+        gc, gout, _, _ = log(ground, REPO)
+        vc, vout, _, _ = log([*cli, "verify", "--work-dir", str(work)], REPO)
+        doc = yaml.safe_load((work / "contract.yaml").read_text(encoding="utf-8"))
+        ds = doc["workspace_resources"]["datasets"][0]
+        need = next(n for n in doc["open"]["needs"] if n["id"] == nid)
+        source = {"origin": "request", "field": "workspace_resources.datasets", "item": ds["id"]}
+        quals = [o for o in doc["obligations"] if o["from"] == source]
+        has_qual = status == "needs_qualification"
+        packet = yaml.safe_load((work / "ground.yaml").read_text(encoding="utf-8"))
+        binding = {"resource_id": ds["id"], "status": status}
+        proof.expect(f"{scope} ranking retains an unmet input with {status} supply",
+                     gc == vc == 0 and "0 findings" in vout and ds["usage_scope"] == scope
+                     and (ds.get("is_smoke_fixture") is True) == (scope == "smoke_only")
+                     and need["met"] is False and need["supplied"] == binding
+                     and packet["provided_needs"][nid] == dict(binding, role=ds["role"], sha256=ds["sha256"], usage_scope=scope)
+                     and len(quals) == int(has_qual)
+                     and ("[WARN] CALIBRATION RANKING MISSING LAYER MAP" in gout) == (payload.get("layers") == 62)
+                     and ("[WARN] PARTIAL CALIBRATION RANKING" in gout) == (scope == "partial"),
+                     f"ground={gc}, verify={vc}, supplied={need.get('supplied')}, obligations={[o['id'] for o in quals]}")
+        if has_qual and quals:
+            q = quals[0]
+            others = [o for o in doc["obligations"] if o != q]
+            proof.expect("qualification is independently numbered and referenced by the input",
+                         q["id"] == f"O{1 + max(int(o['id'][1:]) for o in others)}"
+                         and q["id"] in need["settled_by"] and not q.get("depends_on")
+                         and all(q["id"] not in o.get("depends_on", []) for o in others),
+                         f"id={q['id']}, settled_by={need['settled_by']}")
+            doc["obligations"] = others
+            tampered = work / "missing-qualification.yaml"
+            tampered.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+            tc, tout, _, _ = log([sys.executable, "-B", str(COMPILER / "scripts/check_core.py"),
+                                  "--request", str(work / "request.json"), "--contract", str(tampered),
+                                  "--ontology", str(ONTO), "--out-check", str(work / "tampered-check.txt")], REPO)
+            proof.expect("dropping the qualification obligation fails SOURCE", tc == 1 and "[SOURCE] /obligations" in tout, tout)
+    for nid in ("N-baseline", "N-inst-c-peak"):
+        dataset["satisfies_need"] = nid
+        manifest.write_text(json.dumps(task), encoding="utf-8")
+        code, _, err, _ = log(ground, REPO)
+        proof.expect(f"ground rejects a dataset binding {nid}", code == 1 and f'cannot declare satisfies_need "{nid}"' in err, err)
+
+
 def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
-    # 1. ground --task-dir on examples/muse-nvfp4-task-input-demo into scratch
     tmp_demo = make_scratch("task-input-demo")
     code, stdout, stderr, _ = log(
         [
@@ -1209,8 +1316,8 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     tier0_summary = check_tier0_inline_docs(log, proof, tmp_demo, grd_doc or {}, docs_by_id, ds_by_id)
     tier1_summary = check_tier1_chunked_docs(out, log, proof)
     guard_summary = check_ingestion_guard(out, log, proof)
+    check_dataset_qualification(log, proof)
 
-    # 2. verify demo in scratch + isolated single-file sheet_core.py render
     shutil.copy2(DEMO_DIR / "decision.yaml", tmp_demo / "decision.yaml")
     code, stdout, stderr, _ = log(
         [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "verify", "--work-dir", str(tmp_demo)],
@@ -1229,14 +1336,15 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     sht_leaks = find_host_paths(sht_text)
 
     proof.expect(
-        "verify on demo exits 0 (0 findings, CONTRACT READY), populates workspace_resources, marks N-ranking met with provided_by_resource: ds-ranking, and leaks zero host paths",
+        "demo is CONTRACT READY with an unmet smoke-only N-ranking, no qualification obligation and zero host paths",
         code == 0
         and "0 findings" in stdout
         and "CONTRACT READY" in stdout
         and len(ws_res.get("documents") or []) == 2
         and len(ws_res.get("datasets") or []) == 3
-        and n_rank.get("met") is True
-        and n_rank.get("provided_by_resource") == "ds-ranking"
+        and n_rank.get("met") is False
+        and n_rank.get("supplied") == {"resource_id": "ds-ranking", "status": "smoke_only"}
+        and not any(o["from"].get("field") == "workspace_resources.datasets" for o in con_doc["obligations"])
         and not con_leaks
         and not sht_leaks,
         f"exit={code}, n_rank={n_rank}, con_leaks={con_leaks}, sht_leaks={sht_leaks}",
@@ -1254,7 +1362,7 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     iso_identical = iso_sheet.exists() and sha256_text_lf(iso_sheet) == sha256_text_lf(sht_p)
     proof.expect(
         "standalone sheet_core.py in isolated empty dir containing ONLY contract.yaml reproduces byte-for-byte identical sheet.txt including WORKSPACE RESOURCES",
-        iso_code == 0 and iso_identical and "WORKSPACE RESOURCES" in iso_text,
+        iso_code == 0 and iso_identical and "scope=smoke_only" in iso_text and "supplied=ds-ranking (smoke_only)" in iso_text,
         f"exit={iso_code}, identical={iso_identical}, has_section={'WORKSPACE RESOURCES' in iso_text}",
     )
     for src, dst in (
@@ -1266,7 +1374,6 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         if src.exists():
             shutil.copy2(src, out / dst)
 
-    # 3. Clean & dirty disposable git code_dir test via --code-dir
     tmp_git = make_scratch("git-codedir")
     clean_ok = dirty_ok = False
     clean_lw = dirty_lw = {}
@@ -1275,16 +1382,33 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     dirty_ground_leaks = []
     many_cd = {}
     try:
-        log(["git", "init"], tmp_git)
-        log(["git", "config", "user.email", "verify@example.com"], tmp_git)
-        log(["git", "config", "user.name", "Verify Bot"], tmp_git)
-        (tmp_git / "engine.txt").write_text("base revision\n", encoding="utf-8", newline="\n")
-        (tmp_git / "src").mkdir()
-        (tmp_git / "src" / "llama-quant.cpp").write_text("// base\n", encoding="utf-8", newline="\n")
-        log(["git", "add", "engine.txt", "src/llama-quant.cpp"], tmp_git)
-        log(["git", "commit", "-m", "init"], tmp_git)
+        log(["git", "clone", "--shared", "--no-checkout", str(REPO), "."], tmp_git)
+        log(["git", "sparse-checkout", "set", "--no-cone", "/AGENTS.md"], tmp_git)
+        log(["git", "checkout", "--detach", "HEAD"], tmp_git)
+        _, head, _, _ = log(["git", "rev-parse", "HEAD"], tmp_git)
+        pin = head.strip()
+        cli = [sys.executable, "-B", str(COMPILER / "intent_compile.py")]
+        source_task = json.loads((DEMO_DIR / "task.json").read_text(encoding="utf-8"))
+        mismatched = source_task["anchors"]["engine"]["revision"]
+        git_task = make_scratch("codedir-task")
+        source_task["resources"] = {}
+        source_task["anchors"]["engine"]["revision"] = pin
+        (git_task / "task.json").write_text(json.dumps(source_task), encoding="utf-8")
+        pinned_ontology = make_scratch("codedir-ontology")
+        shutil.copytree(ONTO, pinned_ontology, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".claude", "__pycache__"))
+        for name in ("llama-cpp-9048bad8.yaml", "check-llama-cpp-9048bad8.yaml"):
+            path = pinned_ontology / "validation" / "engines" / name
+            inventory = yaml.safe_load(path.read_text(encoding="utf-8"))
+            inventory["revision"] = pin
+            path.write_text(yaml.safe_dump(inventory, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        mismatch_work = make_scratch("mismatched-pin")
+        mismatch_code, _, mismatch_err, _ = log([*cli, "ground", "--task-dir", str(git_task), "--revision", mismatched,
+                                                "--code-dir", f"local-eng:patched_engine={tmp_git}", "--out-dir", str(mismatch_work)], REPO)
+        proof.expect("git HEAD mismatching the explicit pin fails before request publication",
+                     mismatch_code == 1 and "does not match pinned engine revision" in mismatch_err
+                     and not (mismatch_work / "request.json").exists(), mismatch_err)
 
-        # Clean code_dir ground + verify
         tmp_cd_clean = make_scratch("codedir-clean")
         c_gc, _, _, _ = log(
             [
@@ -1292,8 +1416,9 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
                 "-B",
                 str(COMPILER / "intent_compile.py"),
                 "ground",
+                "--ontology", str(pinned_ontology),
                 "--task-dir",
-                str(DEMO_DIR),
+                str(git_task),
                 "--code-dir",
                 f"local-eng:patched_engine={tmp_git}",
                 "--out-dir",
@@ -1301,7 +1426,7 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
             ],
             REPO,
         )
-        shutil.copy2(DEMO_DIR / "decision.yaml", tmp_cd_clean / "decision.yaml")
+        shutil.copy2(EXAMPLE_DIR / "decision.yaml", tmp_cd_clean / "decision.yaml")
         c_vc, c_vout, _, _ = log(
             [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "verify", "--work-dir", str(tmp_cd_clean)],
             REPO,
@@ -1312,21 +1437,27 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         clean_lw = clean_eng.get("local_workspace") or {}
         clean_desc = str(clean_eng.get("description_status", ""))
         clean_leaks = find_host_paths(cc_text)
+        clean_ground = yaml.safe_load((tmp_cd_clean / "ground.yaml").read_text(encoding="utf-8"))
+        clean_acted = [p for p in cc_doc.get("scope", {}).get("parts", []) if p["role"] == "acted_through"]
         clean_ok = (
             c_gc == 0
             and c_vc == 0
             and "0 findings" in c_vout
+            and clean_ground["subject"]["engine"]["inventory_matches_pinned"] is True
+            and bool(clean_acted)
             and clean_lw.get("resource_id") == "local-eng"
             and clean_lw.get("dirty") is False
             and clean_lw.get("changed_files_count") == 0
-            and "+ local uncommitted changes" not in clean_desc
+            and "(unverified)" not in clean_desc
+            and not any(n["id"] == "N-local-diff" for n in cc_doc["open"]["needs"])
             and not clean_leaks
         )
         if (tmp_cd_clean / "contract.yaml").exists():
             shutil.copy2(tmp_cd_clean / "contract.yaml", out / "codedir-clean-contract.yaml")
 
-        # Dirty code_dir ground + verify
+        (tmp_git / "src").mkdir(exist_ok=True)
         (tmp_git / "src" / "llama-quant.cpp").write_text("// base\n// local patch\n", encoding="utf-8", newline="\n")
+        log(["git", "add", "--sparse", "-f", "src/llama-quant.cpp"], tmp_git)
         tmp_cd_dirty = make_scratch("codedir-dirty")
         d_gc, _, _, _ = log(
             [
@@ -1334,8 +1465,9 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
                 "-B",
                 str(COMPILER / "intent_compile.py"),
                 "ground",
+                "--ontology", str(pinned_ontology),
                 "--task-dir",
-                str(DEMO_DIR),
+                str(git_task),
                 "--code-dir",
                 f"local-eng:patched_engine={tmp_git}",
                 "--out-dir",
@@ -1346,7 +1478,7 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         dg_text = (tmp_cd_dirty / "ground.yaml").read_text(encoding="utf-8") if (tmp_cd_dirty / "ground.yaml").exists() else ""
         dirty_cd = ((yaml.safe_load(dg_text) if dg_text else {}).get("user_resources") or {}).get("code_dir") or {}
         dirty_ground_leaks = find_host_paths(dg_text)
-        shutil.copy2(DEMO_DIR / "decision.yaml", tmp_cd_dirty / "decision.yaml")
+        shutil.copy2(EXAMPLE_DIR / "decision.yaml", tmp_cd_dirty / "decision.yaml")
         d_vc, d_vout, _, _ = log(
             [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "verify", "--work-dir", str(tmp_cd_dirty)],
             REPO,
@@ -1361,10 +1493,15 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
             d_gc == 0
             and d_vc == 0
             and "0 findings" in d_vout
+            and yaml.safe_load(dg_text)["subject"]["engine"]["inventory_matches_pinned"] is True
+            and dc_doc["scope"]["acted_through_status"] == "omitted: local code_dir has unverified changes (requires N-local-diff)"
             and dirty_lw.get("resource_id") == "local-eng"
             and dirty_lw.get("dirty") is True
             and dirty_lw.get("changed_files_count") == 1
-            and "+ local uncommitted changes" in dirty_desc
+            and dirty_desc.endswith("+ local uncommitted drift (unverified)")
+            and yaml.safe_load(dg_text)["subject"]["engine"].get("canonical_dirty_need_id") == "N-local-diff"
+            and any(n["id"] == "N-local-diff" and n["need"] == "description" and n["met"] is False for n in dc_doc["open"]["needs"])
+            and all(p["role"] != "acted_through" for p in dc_doc["scope"]["parts"])
             and not dirty_leaks
         )
         if (tmp_cd_dirty / "contract.yaml").exists():
@@ -1379,8 +1516,9 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
                 "-B",
                 str(COMPILER / "intent_compile.py"),
                 "ground",
+                "--ontology", str(pinned_ontology),
                 "--task-dir",
-                str(DEMO_DIR),
+                str(git_task),
                 "--code-dir",
                 f"local-eng:patched_engine={tmp_git}",
                 "--out-dir",
@@ -1391,7 +1529,21 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         mg_text = (tmp_cd_many / "ground.yaml").read_text(encoding="utf-8") if (tmp_cd_many / "ground.yaml").exists() else ""
         many_cd = ((yaml.safe_load(mg_text) if mg_text else {}).get("user_resources") or {}).get("code_dir") or {}
     finally:
-        shutil.rmtree(tmp_git, ignore_errors=True)
+        remove_scratch(tmp_git)
+
+    snapshot = make_scratch("unversioned-engine")
+    (snapshot / "engine.txt").write_text("local snapshot", encoding="utf-8")
+    local_work = make_scratch("unversioned-work")
+    gc, _, _, _ = log([*cli, "ground", "--task-dir", str(DEMO_DIR), "--code-dir", f"local-eng:patched_engine={snapshot}",
+                       "--out-dir", str(local_work)], REPO)
+    shutil.copy2(DEMO_DIR / "decision.yaml", local_work / "decision.yaml")
+    vc, vout, _, _ = log([*cli, "verify", "--work-dir", str(local_work)], REPO)
+    local = yaml.safe_load((local_work / "contract.yaml").read_text(encoding="utf-8"))
+    proof.expect("unversioned snapshot gates even fresh inventory on N-local-diff",
+                 gc == vc == 0 and "0 findings" in vout
+                 and local["subject"]["engine"]["description_status"].endswith("+ unversioned local snapshot (unverified)")
+                 and any(n["id"] == "N-local-diff" and n["need"] == "description" and n["met"] is False for n in local["open"]["needs"])
+                 and all(p["role"] != "acted_through" for p in local["scope"]["parts"]), vout)
 
     proof.expect(
         "disposable git --code-dir cleanly populates subject.engine.local_workspace (git_dirty false -> true) and dirty description_status with zero host paths",
@@ -1418,7 +1570,6 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         f"code_dir={dirty_cd}, ground_leaks={dirty_ground_leaks}",
     )
 
-    # 4. Negative preflight tests: missing resource file, malformed .jsonl, missing anchors.engine
     tmp_neg = make_scratch("neg-preflight")
     neg_missing_code, _, neg_missing_err, _ = log(
         [
@@ -1491,12 +1642,10 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         f"missing={neg_missing_code}, jsonl={neg_jsonl_code}, no_engine={neg_eng_code}",
     )
 
-    # 5. Negative check_core.py tamper tests: sha256 tamper, fabricated provided_by_resource, injected host path
     tmp_tamper = make_scratch("neg-check-core")
-    shutil.copy2(req_p, tmp_tamper / "request.json")
 
-    def run_tamper(label: str, mutate_fn) -> tuple[int, str]:
-        tdoc = yaml.safe_load(con_text)
+    def run_tamper(label: str, mutate_fn, work=tmp_demo, ontology=ONTO) -> tuple[int, str]:
+        tdoc = yaml.safe_load((work / "contract.yaml").read_text(encoding="utf-8"))
         mutate_fn(tdoc)
         tc_path = tmp_tamper / f"contract-{label}.yaml"
         tc_path.write_text(yaml.safe_dump(tdoc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")
@@ -1506,11 +1655,11 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
                 "-B",
                 str(COMPILER / "scripts" / "check_core.py"),
                 "--request",
-                str(tmp_tamper / "request.json"),
+                str(work / "request.json"),
                 "--contract",
                 str(tc_path),
                 "--ontology",
-                str(ONTO),
+                str(ontology),
                 "--out-check",
                 str(tmp_tamper / f"check-{label}.txt"),
             ],
@@ -1525,18 +1674,79 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     def _tamper_pbr(d):
         for n in d["open"]["needs"]:
             if n["id"] == "N-model-files":
-                n["met"] = True
-                n["provided_by_resource"] = "ds-fake"
+                n["supplied"] = {"resource_id": "ds-fake", "status": "partial"}
                 break
 
     def _tamper_hostpath(d):
         d["objective"]["not_also"]["because"] = r"Leaked host path D:\secret\path in contract."
 
+    def mark_ranking_met(doc):
+        next(n for n in doc["open"]["needs"] if n["id"] == "N-ranking")["met"] = True
+
+    def duplicate_ranking_need(doc):
+        needs = doc["open"]["needs"]
+        needs.append(next(n.copy() for n in needs if n["id"] == "N-ranking"))
+
+    def add_qualification(doc, rid, opinion):
+        ob = {
+            "id": f"O{1 + max(int(o['id'][1:]) for o in doc['obligations'])}",
+            "from": {"origin": "request", "field": "workspace_resources.datasets", "item": rid},
+            "form": "report" if opinion else "invariant",
+            "statement": f"Qualify workspace dataset {rid} before use.",
+            "observe": "dataset loading and compatibility",
+            "judged_by": "review" if opinion else "inspection",
+            "verdict": ({"opinion": "Review dataset compatibility", "reviewer": "bench owner"} if opinion
+                        else {"rule": "Require dataset compatibility", "instrument": "dataset inspection"}),
+        }
+        doc["obligations"].append(ob)
+
+    for rid, opinion, finding in (
+        ("ds-ranking", True, "[SCOPE_HONESTY] /obligations/"),
+        ("ds-speed-prompts", False, "[SCOPE_HONESTY] /obligations/"),
+        ("ds-nonexistent", False, "[SOURCE] /obligations/"),
+    ):
+        code, result = run_tamper(rid, lambda doc: add_qualification(doc, rid, opinion))
+        proof.expect(f"reject qualification for {rid}", code == 1 and finding in result, result)
+
+    def change_scope(doc):
+        ds = next(ds for ds in doc["workspace_resources"]["datasets"] if ds["id"] == "ds-ranking")
+        ds["usage_scope"] = "production_candidate"
+
+    code, result = run_tamper("usage-scope", change_scope)
+    proof.expect("contract dataset scope must equal its request", code == 1 and "[SOURCE] /workspace_resources" in result, result)
+
+    def remove_local_need(doc):
+        doc["open"]["needs"] = [n for n in doc["open"]["needs"] if n["id"] != "N-local-diff"]
+
+    def settle_local_need(doc):
+        next(n for n in doc["open"]["needs"] if n["id"] == "N-local-diff")["met"] = True
+
+    def strip_drift(doc):
+        doc["subject"]["engine"]["description_status"] = clean_desc
+
+    def inject_clean_part(doc):
+        doc["scope"]["parts"].append(clean_acted[0])
+
+    for label, mutate, finding in (
+        ("missing-local-need", remove_local_need, "[SCOPE_HONESTY] /open/needs/N-local-diff"),
+        ("settled-local-need", settle_local_need, "[SCOPE_HONESTY] /open/needs/N-local-diff"),
+        ("missing-drift", strip_drift, "[SOURCE] /subject/engine/description_status"),
+        ("dirty-acted-through", inject_clean_part, "[SCOPE_HONESTY] /scope/parts/"),
+    ):
+        code, result = run_tamper(label, mutate, tmp_cd_dirty, pinned_ontology)
+        proof.expect(f"independent checker rejects {label}", code == 1 and finding in result, result)
+
+    duplicate_code, duplicate_out = run_tamper("duplicate-ranking", duplicate_ranking_need)
+    proof.expect("duplicate supplied needs fail the one-to-one source check",
+                 duplicate_code == 1 and "[SOURCE] /open/needs: N-ranking requires exactly one" in duplicate_out, duplicate_out)
+
     t_sha_code, t_sha_out = run_tamper("sha256", _tamper_sha)
+    met_code, met_out = run_tamper("ranking-met", mark_ranking_met)
+    proof.expect("supplied smoke ranking cannot claim met", met_code == 1 and "[SCOPE_HONESTY]" in met_out, met_out)
     t_pbr_code, t_pbr_out = run_tamper("pbr", _tamper_pbr)
     t_hp_code, t_hp_out = run_tamper("hostpath", _tamper_hostpath)
     proof.expect(
-        "negative check_core.py tamper tests catch tampered workspace_resources sha256 ([SOURCE]), fabricated provided_by_resource ([SOURCE]), and injected Windows host path ([FORBIDDEN])",
+        "check_core catches tampered workspace_resources sha256, fabricated supplied bindings and injected host paths",
         t_sha_code == 1
         and "[SOURCE]" in t_sha_out
         and t_pbr_code == 1
@@ -1546,7 +1756,6 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         f"sha=({t_sha_code}, {'[SOURCE]' in t_sha_out}), pbr=({t_pbr_code}, {'[SOURCE]' in t_pbr_out}), hostpath=({t_hp_code}, {'[FORBIDDEN]' in t_hp_out})",
     )
 
-    # 6. Backward-compatibility regression: muse-nvfp4-preload (no resources) byte-for-byte identical, no workspace_resources
     tmp_compat = make_scratch("compat-preload")
     for fname in ("request.json", "decision.yaml", "meta.json"):
         src = EXAMPLE_DIR / fname
@@ -1558,8 +1767,14 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     )
     comp_c = tmp_compat / "contract.yaml"
     comp_s = tmp_compat / "sheet.txt"
-    comp_c_match = comp_c.exists() and sha256_text_lf(comp_c) == sha256_text_lf(EXAMPLE_DIR / "contract.yaml")
-    comp_s_match = comp_s.exists() and sha256_text_lf(comp_s) == sha256_text_lf(EXAMPLE_DIR / "sheet.txt")
+    def matches_committed(candidate):
+        source = (EXAMPLE_DIR / candidate.name).relative_to(REPO).as_posix()
+        rc, expected, _, _ = log(["git", "rev-parse", f"HEAD:{source}"], REPO)
+        hc, actual, _, _ = log(["git", "hash-object", "--no-filters", str(candidate)], REPO)
+        return rc == hc == 0 and expected.strip() == actual.strip()
+
+    comp_c_match = matches_committed(comp_c)
+    comp_s_match = matches_committed(comp_s)
     comp_doc = yaml.safe_load(comp_c.read_text(encoding="utf-8")) if comp_c.exists() else {}
     no_ws_key = "workspace_resources" not in (comp_doc or {}) and "local_workspace" not in (((comp_doc or {}).get("subject") or {}).get("engine") or {})
     proof.expect(
@@ -1578,7 +1793,7 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         **guard_summary,
         "codedir_dirty_touched_components": sorted(touched),
         "demo_n_ranking_met": n_rank.get("met"),
-        "demo_n_ranking_provided_by": n_rank.get("provided_by_resource"),
+        "demo_n_ranking_supplied": n_rank.get("supplied"),
         "demo_isolated_sheet_identical": iso_identical,
         "codedir_clean_local_workspace": clean_lw,
         "codedir_dirty_local_workspace": dirty_lw,
@@ -1590,7 +1805,7 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
         },
         "negative_check_core_exits": {
             "tampered_sha256": t_sha_code,
-            "fabricated_provided_by_resource": t_pbr_code,
+            "fabricated_supplied": t_pbr_code,
             "injected_host_path": t_hp_code,
         },
         "backward_compat_identical": comp_c_match and comp_s_match and no_ws_key,
@@ -1720,11 +1935,26 @@ def doctor(quiet: bool = False) -> bool:
     return not problems
 
 
-def drive(names: list[str]) -> int:
+RUNTIME_FEATURES = ('compiler-pipeline', 'planner-handoff', 'task-input-resources')
+OFFLINE_ONTOLOGY_FEATURES = ('ontology-upgrades', 'pinned-engine-o1')
+OFFLINE_FILES = ('tools/so_docs.py', 'tools/so_selftest.py', 'validation/held-out/llama-cpp.yaml',
+                 'tools/spark_kit/measure.py', 'validation/open-findings.yaml')
+
+
+def drive(names: list[str], profile: str = 'auto') -> int:
     selected = list(FEATURES) if names == ["all"] else names
     unknown = [n for n in selected if n not in FEATURES]
     if unknown:
         print(f"unknown feature(s): {', '.join(unknown)}. Known: {', '.join(FEATURES)}")
+        return 2
+    missing = [name for name in OFFLINE_FILES if not (ONTO / name).is_file()]
+    if names == ['all'] and (profile == 'runtime' or (profile == 'auto' and missing)):
+        selected = list(RUNTIME_FEATURES)
+        reason = 'runtime subset: offline ontology files absent in this branch' if missing else 'runtime profile requested'
+        for name in OFFLINE_ONTOLOGY_FEATURES:
+            print(f'{name}: SKIPPED ({reason})')
+    elif profile == 'runtime' and any(name in OFFLINE_ONTOLOGY_FEATURES for name in selected):
+        print('Offline ontology features require the full profile.')
         return 2
     if not doctor(quiet=True):
         doctor(quiet=False)
@@ -1758,6 +1988,8 @@ def drive(names: list[str]) -> int:
             print(f"\n{name}: {FEATURES[name][1]}")
             proof = Proof()
             try:
+                if name in OFFLINE_ONTOLOGY_FEATURES and missing:
+                    proof.expect("offline ontology files present", False, "missing: " + ", ".join(missing))
                 facts = FEATURES[name][0](out, log, proof)
             except Exception as exc:
                 facts = {}
@@ -1797,7 +2029,11 @@ def cleanup() -> int:
                 continue
             p = pathlib.Path(raw)
             if p.name.startswith("verify-ic-") and p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
+                try:
+                    remove_scratch(p)
+                except (OSError, ValueError) as exc:
+                    print(f"cleanup failed (tracking retained): {exc}")
+                    return 1
                 removed += 1
         SCRATCH.unlink()
     lock_removed = False
@@ -1829,8 +2065,12 @@ def main() -> int:
         return 0
     if args[0] == "cleanup":
         return cleanup()
-    if args[0] == "drive" and len(args) > 1:
-        return drive(args[1:])
+    if args[0] == "drive":
+        parser = argparse.ArgumentParser(prog=f"{pathlib.Path(__file__).name} drive")
+        parser.add_argument("--profile", choices=("auto", "runtime", "full"), default="auto")
+        parser.add_argument("features", nargs="+")
+        opts = parser.parse_args(args[1:])
+        return drive(opts.features, opts.profile)
     print(__doc__)
     return 2
 

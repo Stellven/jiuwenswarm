@@ -15,7 +15,7 @@ Run every command below from the repository root (`d:\huawei\system ontology`).
 
 Nothing stays running, so there is no server to start and no port to wait for. What a drive needs:
 
-- Python 3.10 or later with `PyYAML`, `jsonschema`, and `pypdf` (`python -c "import yaml, jsonschema, pypdf"`). No LLM SDK or network access is used.
+- Python 3.10 or later with `PyYAML` and `jsonschema`. Install the optional `pypdf` dependency for PDF inputs and the `task-input-resources` drive.
 - The repository checkout as-is (`system-ontology/` and git remote ref `origin/M2` for the read-only planner seam check). No database, migration, or seed service is required.
 - Isolated disposable work directories: every write-producing compiler step (`ground`, `verify`, negative fault tamper, isolated sheet render) runs inside a fresh temporary directory (`verify-ic-*`) tracked in `.claude/verify-evidence/verify-intent-compiler/scratch.txt`, leaving `system-ontology/` untouched.
 
@@ -37,7 +37,7 @@ python -B .agents/skills/verify-intent-compiler/verify_compiler.py doctor
 
 It ends with `WORTH DRIVING` (exit `0`) or `NOT WORTH DRIVING` (exit `2`) and checks:
 
-- Python >= 3.10 and that `yaml` (`PyYAML`), `jsonschema`, and `pypdf` are importable;
+- Python >= 3.10 and imports for `yaml` and `jsonschema`. The doctor reports `pypdf` availability separately. The resource drive needs it for PDF fixtures;
 - `python -B system-ontology/compiler/intent_compile.py doctor` exits `0` and prints `READY`;
 - frozen `system-ontology/ontology/node-types.draft.yaml` SHA-256 matches the checksum recorded in `system-ontology/validation/criteria.yaml` (or the frozen draft 0.9 SHA when `criteria.yaml` is absent on slimmed branches);
 - `python -B system-ontology/tools/so_check.py --root system-ontology validate` exits `0`;
@@ -52,6 +52,8 @@ python -B .agents/skills/verify-intent-compiler/verify_compiler.py features
 python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive FEATURE [FEATURE ...]
 python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive all
 ```
+
+`drive all --profile auto|runtime|full` defaults to `auto`. In a runtime checkout it runs the compiler, planner handoff and task input drives and prints `SKIPPED` for both offline ontology features. Use `runtime` to select those three on any checkout, or `full` to require all five and report missing offline files as failures.
 
 The five mapped features are `compiler-pipeline`, `ontology-upgrades`, `pinned-engine-o1`, `planner-handoff`, and `task-input-resources`; [`features/README.md`](features/README.md) indexes each feature recipe. A drive runs each feature's real CLI commands via subprocess, prints `ok` or `FAIL` for every expectation, and finishes each feature with `PROVED` or `NOT PROVED`. Exit codes: `0` when all expectations hold, `1` when any expectation fails, `2` when `doctor` refuses or arguments are invalid.
 
@@ -98,8 +100,10 @@ Proof standards enforced by this skill:
 
 - **Real user path:** Drive real CLI entrypoints via subprocess (`subprocess.run`). Never import internal compiler or ontology functions to fabricate a pass.
 - **Action and resulting state:** Pair printed output checks with side-effect checks on files written, parsed YAML/JSON fields, and byte-level identity (normalized LF) against committed references.
-- **Negative fault checks must be seen to fail:** `compiler-pipeline` tampers with a disposable `contract.yaml` and requires `check_core.py` to exit non-zero with `[SOURCE]`/`[SHAPE]`; `ontology-upgrades` runs `so_selftest.py` (`38 faults planted`, `0 did not behave as written`); `pinned-engine-o1` grounds a stale revision and requires `verify` omitting `N-desc` to fail with `[SCOPE_HONESTY]`; `task-input-resources` proves preflight rejects missing resource files, malformed `.jsonl`, and missing `anchors.engine`, and proves `check_core.py` rejects tampered `workspace_resources` `sha256`, fabricated `provided_by_resource`, and injected host paths (`[SOURCE]`/`[FORBIDDEN]`).
-- **"Open" is reported honestly as open, never hidden as pass:** Target check `blocking 7, non-blocking 8` (including all 5 `[risk]` target defects) and the unpushed `intent.contract/2` adapter on `origin/M2` are recorded explicitly under `open_items` in `summary.json`.
+- **Negative fault checks must be seen to fail:** `compiler-pipeline` tampers with a disposable `contract.yaml` and requires `check_core.py` to exit non-zero with `[SOURCE]`/`[SHAPE]`; `ontology-upgrades` runs `so_selftest.py` (`38 faults planted`, `0 did not behave as written`); `pinned-engine-o1` grounds a stale revision and requires `verify` omitting `N-desc` to fail with `[SCOPE_HONESTY]`; `task-input-resources` proves preflight rejects missing resource files, malformed `.jsonl`, and missing `anchors.engine`, and proves `check_core.py` rejects tampered `workspace_resources` `sha256`, fabricated `supplied` bindings, `met: true` on an uploaded input, missing qualification obligations and injected host paths.
+- The offline target check records unresolved target findings in `summary.json`. The handoff drive reads the Planner input schema from `origin/M2` and validates both the zero-resource and supplied-input contracts. An unavailable schema is recorded under `open_items`.
+
+The resource drive checks smoke, partial and production-candidate rankings. Every supplied need stays `met: false`. Only production candidates receive an `O<k>` qualification obligation. A mismatched HEAD stops grounding. Dirty git and non-git snapshots open `N-local-diff`, mark the description as drift or unversioned (unverified), and suppress derived `acted_through` parts. Digest cases cover hyphenated line breaks, `minItems: 1`, stale read locks and removal of orphan document state.
 
 ## Cleanup
 
@@ -111,7 +115,7 @@ Removes ONLY the disposable scratch directories tracked in `.claude/verify-evide
 
 ## Helpers
 
-`verify_compiler.py` in this folder is the single executable helper (Python 3.10+, stdlib + PyYAML only):
+`verify_compiler.py` uses the Python 3.10+ standard library, PyYAML and jsonschema.
 
 - `python -B .agents/skills/verify-intent-compiler/verify_compiler.py doctor` — read-only health check (`WORTH DRIVING` / `NOT WORTH DRIVING`).
 - `python -B .agents/skills/verify-intent-compiler/verify_compiler.py features` — list mapped features and one-line descriptions.

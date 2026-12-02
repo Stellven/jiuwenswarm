@@ -429,8 +429,10 @@ def write_doc_chunks(work_dir, doc_chunks):
     """Replace <work_dir>/extracted_docs/*.chunks.json with the given payloads; returns written paths."""
     out_dir = pathlib.Path(work_dir) / 'extracted_docs'
     if out_dir.is_dir():
-        for stale in out_dir.glob('*.chunks.json'):
-            stale.unlink()
+        for suffix in ('.chunks.json', '.receipt.json', '.read.json', '.read.lock'):
+            for path in out_dir.glob(f'*{suffix}'):
+                if path.name.removesuffix(suffix) not in doc_chunks:
+                    path.unlink(missing_ok=True)
     written = []
     for doc_id, payload in doc_chunks.items():
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -476,7 +478,26 @@ def load_doc(work_dir, doc_id):
     )
 
 
-def _extract_dataset(ds_spec, base_dir, target_obj=None):
+def dataset_supply_status(dataset):
+    scope = dataset.get('usage_scope', 'smoke_only')
+    return 'needs_qualification' if scope == 'production_candidate' else scope
+
+
+def is_non_input_need(nid):
+    return nid in ('N-baseline', 'N-desc', 'N-local-diff') or nid.startswith(('N-inst-', 'N-mech-'))
+
+
+def check_dataset_binding(dataset):
+    nid = dataset.get('satisfies_need')
+    if nid is None:
+        return
+    if not isinstance(nid, str) or not NEED_ID_RE.match(nid):
+        raise PreflightError(f'dataset "{dataset["id"]}": invalid satisfies_need "{nid}"')
+    if is_non_input_need(nid):
+        raise PreflightError(f'dataset "{dataset["id"]}" cannot declare satisfies_need "{nid}": datasets may only bind need=="input"')
+
+
+def _extract_dataset(ds_spec, base_dir, target_obj=None, ws=None):
     ds_id = ds_spec['id']
     role = ds_spec['role']
     satisfies_need = ds_spec.get('satisfies_need')
@@ -487,8 +508,7 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None):
         raise PreflightError(f'dataset "{ds_id}": invalid logical id')
     if role not in DATASET_ROLES:
         raise PreflightError(f'dataset "{ds_id}": unsupported role "{role}"')
-    if satisfies_need is not None and not NEED_ID_RE.match(satisfies_need):
-        raise PreflightError(f'dataset "{ds_id}": invalid satisfies_need "{satisfies_need}"')
+    check_dataset_binding(ds_spec)
 
     p = _resolve_resource_path(ds_spec['path'], base_dir)
     if not p.exists() or not p.is_file():
@@ -513,6 +533,7 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None):
     columns = None
     keys_preview = []
     preview = []
+    ranking_layers = None
 
     if ext == '.jsonl':
         count = 0
@@ -543,6 +564,10 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None):
             raise PreflightError(f'dataset "{ds_id}": malformed JSON: {exc.msg}') from exc
         if isinstance(obj, dict):
             top_level_type = 'object'
+            if obj.get('is_smoke_fixture') is True:
+                is_smoke = True
+            if role == 'calibration_ranking' and isinstance(obj.get('layers'), (list, dict)):
+                ranking_layers = len(obj['layers'])
             keys_preview = [str(k) for k in list(obj.keys())[:20]]
             record_count = len(obj)
         elif isinstance(obj, list):
@@ -575,7 +600,8 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None):
 
     warnings = []
     scope_note = None
-    if role == 'quality_eval' and record_count is not None and record_count < 20:
+    partial_eval = role == 'quality_eval' and record_count is not None and record_count < 20
+    if partial_eval:
         c_qual_taskset = ''
         if isinstance(target_obj, dict):
             for r in (target_obj.get('contract') or {}).get('requirements') or []:
@@ -597,9 +623,25 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None):
                 f'QUALITY DATASET SUBSET ({ds_id}): only {record_count} record(s) supplied; treat as partial/smoke subset only.'
             )
 
+    usage_scope = 'production_candidate'
+    if is_smoke is True:
+        usage_scope = 'smoke_only'
+    elif partial_eval:
+        usage_scope = 'partial'
+    elif role == 'calibration_ranking' and ext == '.json' and ranking_layers is None:
+        warnings.append(f'CALIBRATION RANKING MISSING LAYER MAP ({ds_id}): expected layers as a list or object; layer coverage requires runtime inspection.')
+    elif ranking_layers is not None and ws is not None and target_obj:
+        model = ws.objects[target_obj['given']['model']]
+        model_layers = next((int(s['value']) for s in model.get('statements', [])
+                             if s.get('property') == 'layers' and str(s.get('value')).isdecimal()), None)
+        if model_layers is not None and ranking_layers < model_layers:
+            usage_scope = 'partial'
+            warnings.append(f'PARTIAL CALIBRATION RANKING ({ds_id}): {ranking_layers} layer(s) < target model {model_layers} layers; cannot be treated as production candidate.')
+
     logical = {
         'id': ds_id,
         'role': role,
+        'usage_scope': usage_scope,
         'format': ext.lstrip('.'),
         'sha256': digest,
         'size_bytes': size_bytes,
@@ -772,7 +814,7 @@ def document_type_hints(node_types, doc_texts, limit=12):
     return rows[:limit]
 
 
-def preflight_resources(resource_specs, base_dir, target_obj=None):
+def preflight_resources(resource_specs, base_dir, target_obj=None, ws=None):
     """Run deterministic preflight on all declared/CLI user resources.
 
     Returns (workspace_resources, user_resources, provided_needs, resource_bindings, warnings, doc_extracts),
@@ -826,7 +868,7 @@ def preflight_resources(resource_specs, base_dir, target_obj=None):
         for item in raw_datasets:
             _claim_id(item['id'])
             item_base = item.get('_base_dir', base_dir)
-            logical, gds, abs_path, ds_warns = _extract_dataset(item, item_base, target_obj=target_obj)
+            logical, gds, abs_path, ds_warns = _extract_dataset(item, item_base, target_obj=target_obj, ws=ws)
             sn = logical.get('satisfies_need')
             if sn:
                 if sn in provided_needs:
@@ -837,6 +879,8 @@ def preflight_resources(resource_specs, base_dir, target_obj=None):
                     'resource_id': logical['id'],
                     'sha256': logical['sha256'],
                     'role': logical['role'],
+                    'usage_scope': logical['usage_scope'],
+                    'status': dataset_supply_status(logical),
                 }
             ws_ds.append(logical)
             usr_ds.append(gds)
@@ -989,6 +1033,10 @@ def _strip_git_suffix(url):
     return re.sub(r'\.git$', '', str(url).rstrip('/'))
 
 
+def code_dir_unverified(code_dir):
+    return bool(code_dir and (not code_dir.get('is_git') or code_dir.get('dirty')))
+
+
 def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engine_rev=None, origin=None, workspace_resources=None):
     """Normalize plain text, intent.task-input/1, factory.task-input/1, or native request JSON into canonical request dict."""
     target = ws.objects[target_id]
@@ -998,15 +1046,20 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
     default_hw_name = hw_obj.get('title', target['given']['hardware']).split('(')[0].strip()
     code_dir = (workspace_resources or {}).get('code_dir') if isinstance(workspace_resources, dict) else None
 
-    # Case 1: plain natural language
+    def resolve_revision(declared=None):
+        explicit = engine_rev or declared
+        if not code_dir:
+            return explicit
+        head = code_dir.get('head_commit')
+        if explicit and head and not rev_matches(head, explicit):
+            raise PreflightError(f'code_dir "{code_dir["id"]}" HEAD ({head[:12]}) does not match pinned engine revision ({explicit[:12]})')
+        return explicit or head or 'local-unversioned'
+
     if isinstance(raw, str):
         eff_repo = engine_repo
-        eff_rev = engine_rev
-        if code_dir:
-            if not eff_repo and code_dir.get('origin_url'):
-                eff_repo = _strip_git_suffix(code_dir['origin_url'])
-            if not eff_rev:
-                eff_rev = code_dir.get('head_commit') or 'local-unversioned'
+        eff_rev = resolve_revision()
+        if code_dir and not eff_repo and code_dir.get('origin_url'):
+            eff_repo = _strip_git_suffix(code_dir['origin_url'])
         norm = {
             'origin': origin or 'direct natural-language request',
             'description': raw.strip(),
@@ -1020,7 +1073,6 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
             norm['workspace_resources'] = workspace_resources
         return norm, (req_id or 'custom-request')
 
-    # Case 2: structured intent.task-input/1
     if isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
         validate_task_input(raw)
         intent = raw['intent']
@@ -1028,11 +1080,9 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         eng = anchors.get('engine') or {}
 
         eff_repo = engine_repo or eng.get('repository')
-        eff_rev = engine_rev or eng.get('revision') or eng.get('base_revision')
+        eff_rev = resolve_revision(eng.get('revision') or eng.get('base_revision'))
 
         if code_dir:
-            if not eff_rev:
-                eff_rev = code_dir.get('head_commit') or 'local-unversioned'
             if not eff_repo:
                 eff_repo = _strip_git_suffix(code_dir['origin_url']) if code_dir.get('origin_url') else f'local://{code_dir["id"]}'
         else:
@@ -1078,19 +1128,15 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
             norm['workspace_resources'] = workspace_resources
         return norm, (req_id or raw['task_id'])
 
-    # Case 3: planner factory.task-input/1
     if raw.get('format') == 'factory.task-input/1' or ('objective' in raw and 'description' not in raw):
         subj = raw.get('subject') or {}
         eng = subj.get('engine') or {}
         mdl = subj.get('model') or {}
         tgt = raw.get('target') or {}
         eff_repo = engine_repo or eng.get('source') or eng.get('repository')
-        eff_rev = engine_rev or eng.get('revision')
-        if code_dir:
-            if not eff_repo and code_dir.get('origin_url'):
-                eff_repo = _strip_git_suffix(code_dir['origin_url'])
-            if not eff_rev:
-                eff_rev = code_dir.get('head_commit') or 'local-unversioned'
+        eff_rev = resolve_revision(eng.get('revision'))
+        if code_dir and not eff_repo and code_dir.get('origin_url'):
+            eff_repo = _strip_git_suffix(code_dir['origin_url'])
         norm = {
             'origin': origin or f'normalized from {raw.get("format", "task-input")} (requirements_id: {raw.get("requirements_id", "unknown")})',
             'description': raw['objective'],
@@ -1116,16 +1162,18 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         inferred_id = req_id or re.sub(r'[^a-z0-9-]+', '-', str(raw.get('requirements_id', 'task-request')).lower()).strip('-')
         return norm, inferred_id
 
-    # Case 4: native / 11-24 planner JSON (preserve verbatim)
     norm = dict(raw)
+    if workspace_resources is None:
+        resources = norm.get('workspace_resources') or {}
+        code_dir = resources.get('code_dir')
+        for dataset in resources.get('datasets', []):
+            check_dataset_binding(dataset)
     if engine_repo:
         norm.setdefault('source', {})['repository'] = engine_repo
     elif code_dir and not (norm.get('source') or {}).get('repository') and code_dir.get('origin_url'):
         norm.setdefault('source', {})['repository'] = _strip_git_suffix(code_dir['origin_url'])
-    if engine_rev:
-        norm.setdefault('source', {})['revision'] = engine_rev
-    elif code_dir and not (norm.get('source') or {}).get('revision'):
-        norm.setdefault('source', {})['revision'] = code_dir.get('head_commit') or 'local-unversioned'
+    if engine_rev or code_dir:
+        norm.setdefault('source', {})['revision'] = resolve_revision(norm.get('source', {}).get('revision'))
     if workspace_resources:
         norm['workspace_resources'] = workspace_resources
     return norm, (req_id or 'request')
@@ -1375,6 +1423,8 @@ def build_packet(onto_dir, target_id, request_file, out_file=None, *, user_resou
         if 'changed_files_count' in code_dir:
             lw['changed_files_count'] = int(code_dir['changed_files_count'])
         engine_ground['local_workspace'] = lw
+        if code_dir_unverified(code_dir):
+            engine_ground['canonical_dirty_need_id'] = 'N-local-diff'
 
     usr_code_dir = (user_resources or {}).get('code_dir') or {}
     changed_files = usr_code_dir.get('changed_files') or []

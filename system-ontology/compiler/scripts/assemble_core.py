@@ -242,8 +242,10 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         f'described at pinned revision ({inv_rev[:8]})' if inv_fresh
         else (f'stale (stored description is at {inv_rev[:8]}, pinned is {revision[:8]})' if inv_rev else 'no stored engine description')
     )
-    if code_dir and code_dir.get('dirty'):
-        desc_status = f'{desc_status} + local uncommitted changes'
+    local_unverified = ground.code_dir_unverified(code_dir)
+    if local_unverified:
+        desc_status += (' + local uncommitted drift (unverified)' if code_dir['is_git']
+                        else ' + unversioned local snapshot (unverified)')
     engine_sec = {
         'name': engine_name,
         'repository': req['source']['repository'],
@@ -342,7 +344,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         }
         for sp in scope_parts:
             sp['in_engine'] = [e for e, ts in realises.items() if sp['node_type'] in ts]
-        if kind_cfg['engine_changed'] and changed_types:
+        if kind_cfg['engine_changed'] and changed_types and not local_unverified:
             for tid in changed_types:
                 if not TYPES.get(tid, {}).get('indirect_effect'):
                     continue
@@ -370,6 +372,16 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         }
         if changed_types:
             scope['acted_through_status'] = f'unknown until N-desc (stored description is at {inv_rev[:8] if inv_rev else "none"}, pinned is {revision[:8]})'
+
+    if local_unverified:
+        scope['acted_through_status'] = 'omitted: local code_dir has unverified changes (requires N-local-diff)'
+        snapshot = (f'{code_dir["changed_files_count"]} changed file(s)' if code_dir['is_git']
+                    else f'unversioned snapshot with {code_dir["file_count"]} file(s)')
+        auto_needs['N-local-diff'] = {
+            'id': 'N-local-diff', 'need': 'description', 'met': False,
+            'says': f'Inspect {code_dir["id"]} ({snapshot}) relative to pinned revision {revision}.',
+            'settled_by': 'inspecting local code_dir diff against the pinned revision and updating the engine component description before patching',
+        }
 
     obligations = [dict(o) for o in dec['obligations']]
     next_o = max((int(o['id'][1:]) for o in obligations), default=0) + 1
@@ -422,7 +434,9 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     for o in obligations:
         if o['from'].get('origin') == 'output_level':
             if kind_cfg['means'] == 'named':
-                if inv_fresh:
+                if local_unverified:
+                    o['levels'] = {'status': 'unbounded until N-local-diff (local code_dir is unverified)'}
+                elif inv_fresh:
                     levels_through = sorted(through - set(changed_types))
                     lv_order = [x['id'] for x in nt_doc['effect_levels']]
                     reach = [lv for lv in lv_order if any(lv in TYPES[t]['effect_on_output'] for t in changed_types + levels_through if t in TYPES)]
@@ -528,13 +542,15 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
 
     extra_u = {u['id']: u for u in dec.get('extra_undecided', [])}
     extra_n = {
-        n['id']: {'id': n['id'], 'need': n['need'], 'says': n['says'], 'met': n.get('met', False),
+        n['id']: {'id': n['id'], 'need': n['need'], 'says': n['says'], 'met': False,
                   **{k: n[k] for k in ('for_requirement', 'produced_by_node_type', 'owner') if k in n},
                   'settled_by': n['settled_by']}
         for n in dec.get('extra_needs', [])
     }
 
     ref_u, ref_n = set(), set()
+    if local_unverified:
+        ref_n.add('N-local-diff')
     if 'means_bounded_by' in scope:
         ref_u.add(scope['means_bounded_by'])
     for a in arms:
@@ -566,18 +582,22 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         for ds in ws_res.get('datasets') or []:
             sn = ds.get('satisfies_need')
             if sn:
+                if sn in provided_by:
+                    return False, [f'[ASSEMBLE-ERROR] multiple datasets bind input need "{sn}"']
                 provided_by[sn] = ds
+                ref_n.add(sn)
                 auto_needs.setdefault(sn, {
                     'id': sn,
                     'need': 'input',
                     'says': f'Provided by workspace dataset {ds["id"]} (role: {ds["role"]}, sha256: {ds["sha256"][:12]}).',
-                    'met': True,
-                    'provided_by_resource': ds['id'],
-                    'settled_by': f'workspace resource {ds["id"]}',
+                    'met': False,
+                    'settled_by': f'generating {sn} from the target workload',
                 })
 
     all_needs = dict(auto_needs)
     for nid, n_obj in extra_n.items():
+        if nid == 'N-local-diff' and local_unverified:
+            continue
         merged = dict(all_needs.get(nid, {}))
         merged.update(n_obj)
         all_needs[nid] = merged
@@ -586,8 +606,28 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         if nid in all_needs:
             n_item = dict(all_needs[nid])
             if nid in provided_by:
-                n_item['met'] = True
-                n_item['provided_by_resource'] = provided_by[nid]['id']
+                ds = provided_by[nid]
+                rid = ds['id']
+                if n_item['need'] != 'input' or ground.is_non_input_need(nid):
+                    return False, [f'[ASSEMBLE-ERROR] dataset "{rid}" cannot bind non-input need "{nid}" (need={n_item["need"]})']
+                status = ground.dataset_supply_status(ds)
+                n_item['met'] = False
+                n_item['supplied'] = {'resource_id': rid, 'status': status}
+                if status == 'needs_qualification':
+                    oid = f'O{next_o}'
+                    next_o += 1
+                    obligations.append({
+                        'id': oid, 'form': 'invariant',
+                        'statement': f'Qualify workspace dataset {rid} ({ds["role"]}, sha256 {ds["sha256"][:12]}) against target model dimensions, engine loading, and provenance before using it to satisfy {nid}.',
+                        'from': {'origin': 'request', 'field': 'workspace_resources.datasets', 'item': rid},
+                        'observe': f'runtime qualification of workspace dataset {rid} for {nid}',
+                        'judged_by': 'inspection',
+                        'verdict': {
+                            'rule': f'Workspace dataset {rid} loads cleanly in the target engine, matches target model dimensions and schema, and passes provenance check for {nid}; otherwise reject and fall back to generating {nid}.',
+                            'instrument': 'workspace input qualification check',
+                        },
+                    })
+                    n_item['settled_by'] = f'runtime qualification ({oid}) of workspace dataset {rid}, or generating {nid} from the target workload'
             final_n.append(n_item)
         else:
             unresolved.append(f'need {nid}')

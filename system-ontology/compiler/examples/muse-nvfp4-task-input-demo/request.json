@@ -56,6 +56,7 @@
       {
         "id": "ds-speed-prompts",
         "role": "speed_prompts",
+        "usage_scope": "smoke_only",
         "format": "txt",
         "sha256": "ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7",
         "size_bytes": 480,
@@ -66,6 +67,7 @@
       {
         "id": "ds-gsm8k-smoke",
         "role": "quality_eval",
+        "usage_scope": "smoke_only",
         "format": "jsonl",
         "sha256": "26bfb63733bfb1e7ddb7ed3d87f06e33bbea9712d9276cb1e46cac35b934186f",
         "size_bytes": 1135,
@@ -85,6 +87,7 @@
       {
         "id": "ds-ranking",
         "role": "calibration_ranking",
+        "usage_scope": "smoke_only",
         "format": "json",
         "sha256": "d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea",
         "size_bytes": 1282,

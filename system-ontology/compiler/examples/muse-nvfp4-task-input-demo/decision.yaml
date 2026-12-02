@@ -325,5 +325,5 @@ extra_needs:
     need: input
     says: Offline per-layer MoE expert selection frequency ranking table for Muse-Spark-Open-816B-A42B-NVFP4 (synthetic smoke fixture supplied via workspace dataset ds-ranking; replace with full DGX Spark calibration ranking for production delivery).
     owner: the project and bench owner
-    settled_by: workspace dataset ds-ranking (smoke fixture) or an offline calibration run over the full target workload
+    settled_by: an offline calibration run over the full target workload
     produced_by_node_type: calibration

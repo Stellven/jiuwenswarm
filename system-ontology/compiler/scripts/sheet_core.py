@@ -108,6 +108,8 @@ def render_sheet(contract_path, out_path=None):
             put(f'[doc] {d["id"]} | role={d["role"]} | {d["format"]} | sha256={d["sha256"][:12]} | {d["size_bytes"]} B{extra_s}{note_s}', 2)
         for ds in ws_res.get('datasets', []):
             extra = []
+            if 'usage_scope' in ds:
+                extra.append(f'scope={ds["usage_scope"]}')
             if 'record_count' in ds:
                 extra.append(f'records={ds["record_count"]}')
             if ds.get('is_smoke_fixture'):
@@ -198,8 +200,9 @@ def render_sheet(contract_path, out_path=None):
     put()
     heading('OPEN NEEDS, UNDECIDED ITEMS & TARGET DEFECTS')
     for n in c['open']['needs']:
-        pbr = f', provided_by={n["provided_by_resource"]}' if n.get('provided_by_resource') else ''
-        put(f'{n["id"]} [{n["need"]}, met={n["met"]}{pbr}]: {n["says"]} -> settled by: {n["settled_by"]}', 2)
+        supplied = n.get('supplied')
+        binding = f', supplied={supplied["resource_id"]} ({supplied["status"]})' if supplied else ''
+        put(f'{n["id"]} [{n["need"]}, met={n["met"]}{binding}]: {n["says"]} -> settled by: {n["settled_by"]}', 2)
     for u in c['open']['undecided']:
         q = f' Q: {u["question"]}' if 'question' in u else ''
         put(f'{u["id"]} [{u["in"]}, owner={u["owner"]}]: {" / ".join(u["says"])}{q}', 2)

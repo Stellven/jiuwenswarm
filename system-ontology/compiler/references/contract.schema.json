@@ -236,6 +236,7 @@
               "keys_preview": {"type": "array", "items": {"type": "string"}},
               "satisfies_need": {"$ref": "#/$defs/N"},
               "is_smoke_fixture": {"type": "boolean"},
+              "usage_scope": {"enum": ["smoke_only", "partial", "production_candidate"]},
               "scope_note": {"type": "string"},
               "note": {"type": "string"}
             }
@@ -435,13 +436,19 @@
               "id": {"$ref": "#/$defs/N"},
               "need": {"enum": ["evidence", "description", "input", "instrument"]},
               "says": {"type": "string"},
-              "met": {"enum": [true, false, "unknown"]},
+              "met": {"type": "boolean"},
               "comparable_evidence_for": {"type": "array", "items": {"type": "string"}},
               "screened_summary": {"type": "string"},
               "precondition_of": {"type": "string"},
               "for_requirement": {"type": "string"},
               "produced_by_node_type": {"type": "string"},
-              "provided_by_resource": {"$ref": "#/$defs/res_id"},
+              "supplied": {
+                "type": "object", "additionalProperties": false, "required": ["resource_id", "status"],
+                "properties": {
+                  "resource_id": {"$ref": "#/$defs/res_id"},
+                  "status": {"enum": ["smoke_only", "partial", "needs_qualification"]}
+                }
+              },
               "owner": {"type": "string"},
               "settled_by": {"type": "string"}
             }

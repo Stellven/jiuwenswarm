@@ -15,9 +15,10 @@ request:
     - {id: doc-preload-note, role: design_spec, format: md, sha256: d6ecbde2d91ff556ccda166f48e7a6ab5f880f8078bfa799f0e744ce393521b6, size_bytes: 2519, char_count: 2517, note: Startup expert preload fill cap (at most 80 percent of GPU expert cache budget and allocatable mem0 headroom) and evictable-under-pressure residency policy}
     - {id: doc-nvfp4-brief, role: paper, format: pdf, sha256: 4c5eaea3998d29bd7b7b838956c08dc623c03ef2402e15988a0c0599a00da3d9, size_bytes: 2037, char_count: 1356, page_count: 1, note: One-page technical brief on Muse-Spark-Open-816B-A42B-NVFP4 startup preloading constraints on NVIDIA DGX Spark}
     datasets:
-    - {id: ds-speed-prompts, role: speed_prompts, format: txt, sha256: ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7, size_bytes: 480, record_count: 3, is_smoke_fixture: true, note: Three-prompt synthetic smoke fixture formatted for Spark measurement prompt runs}
+    - {id: ds-speed-prompts, role: speed_prompts, usage_scope: smoke_only, format: txt, sha256: ded2528b33e87f63c34b9635a1db29ff24b30799038a6e727f4deb41cfbe85e7, size_bytes: 480, record_count: 3, is_smoke_fixture: true, note: Three-prompt synthetic smoke fixture formatted for Spark measurement prompt runs}
     - id: ds-gsm8k-smoke
       role: quality_eval
+      usage_scope: smoke_only
       format: jsonl
       sha256: 26bfb63733bfb1e7ddb7ed3d87f06e33bbea9712d9276cb1e46cac35b934186f
       size_bytes: 1135
@@ -28,6 +29,7 @@ request:
       note: Three-record GSM8K smoke subset intentionally below 20 records to demonstrate partial-subset scope honesty
     - id: ds-ranking
       role: calibration_ranking
+      usage_scope: smoke_only
       format: json
       sha256: d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea
       size_bytes: 1282
@@ -93,12 +95,14 @@ user_resources:
   datasets:
   - id: ds-speed-prompts
     role: speed_prompts
+    usage_scope: smoke_only
     format: txt
     record_count: 3
     is_smoke_fixture: true
     preview: [Explain how unified memory bandwidth and host-to-GPU expert transfer latency affect time-to-first-token for sparse mixture-of-experts models on a single workstation., Summarize the trade-offs between startup expert cache preloading and dynamic recency-frequency eviction when total model weights exceed allocatable GPU memory.]
   - id: ds-gsm8k-smoke
     role: quality_eval
+    usage_scope: smoke_only
     format: jsonl
     record_count: 3
     keys_preview: [id, split, is_smoke_fixture, question, answer, expected_answer]
@@ -107,6 +111,7 @@ user_resources:
     preview: ['{"id": "gsm8k-smoke-001", "split": "smoke_subset", "is_smoke_fixture": true, "question": "A workstation runs 4 benchmark prompts in 12 seconds each and 2 warm-up prompts in 9 seconds each. How many total seconds does the run take?", "answer": "Benchmark prompts take 4 * 12 = 48 seconds. Warm-up prom...', '{"id": "gsm8k-smoke-002", "split": "smoke_subset", "is_smoke_fixture": true, "question": "An expert cache holds 40 slots. Startup preloading fills 75% of the slots before the first request. How many slots remain free for dynamic misses?", "answer": "Preloaded slots are 40 * 75 / 100 = 30 slots. Free...']
   - id: ds-ranking
     role: calibration_ranking
+    usage_scope: smoke_only
     format: json
     record_count: 7
     top_level_type: object
@@ -125,8 +130,8 @@ document_type_hints:
   doc_ids: [doc-preload-note]
   match_count: 1
 provided_needs:
-  N-ranking: {resource_id: ds-ranking, sha256: d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea, role: calibration_ranking}
-pins: {request_sha256: 076e0d7806c1da434857d86efe43ac4e20910cb56128ab41009bd0d0d4af8576, target_spec: spec/muse-spark-open-on-dgx-spark/target, target_sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c, target_checked: 'cannot be finalised (blocking 7, non-blocking 8)', node_types_draft: '0.9', node_types_sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
+  N-ranking: {resource_id: ds-ranking, sha256: d40f5a9d3c6e5644559da1ff821bc5a4fcb2f00fd388b4da06f9411f3607a5ea, role: calibration_ranking, usage_scope: smoke_only, status: smoke_only}
+pins: {request_sha256: c3fa1664155e4939114bf80dbd647407ab88df89564861c94ce5a00c210ef374, target_spec: spec/muse-spark-open-on-dgx-spark/target, target_sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c, target_checked: 'cannot be finalised (blocking 7, non-blocking 8)', node_types_draft: '0.9', node_types_sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
 subject:
   engine: {name: llama.cpp, repository: 'https://github.com/ggml-org/llama.cpp', revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, stored_inventory_revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, inventory_matches_pinned: true, canonical_stale_need_id: null}
   model:

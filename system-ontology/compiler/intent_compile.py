@@ -180,9 +180,9 @@ def cmd_ground(args):
             {'documents': merged_docs, 'datasets': merged_datasets, 'code_dir': merged_code_dir},
             base_dir=base_dir,
             target_obj=target_obj,
+            ws=ws,
         )
 
-        # Quick --text mode without --revision or --code-dir emits a loud warning
         cli_warnings = []
         if args.text is not None and not args.revision and merged_code_dir is None:
             cli_warnings.append(
