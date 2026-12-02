@@ -19,10 +19,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import contract_v2, node_contract, node_finalize, scheduler, targets
 from .controller import Controller
@@ -186,9 +190,222 @@ def write_deliverable(bundle: dict[str, Any], directory: Path) -> Path:
     return directory / 'graph.json'
 
 
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ['git', '-C', str(repo), *args],
+        check=check,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _mirror_candidates(subpath: str, labels: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return ordered ``(origin_kind, git_source)`` candidates for preparing an isolated checkout."""
+    found: list[tuple[str, str]] = []
+    mirror_env = (os.environ.get('FACTORY_SOURCE_MIRROR_DIR') or '').strip()
+    if mirror_env:
+        mbase = Path(mirror_env).expanduser().resolve()
+        for cand in (mbase / subpath, mbase / f'{subpath}.git', mbase):
+            if cand.exists():
+                found.append(('local_mirror', str(cand)))
+    raw_repo = str(labels.get('source_repository') or '').strip()
+    if raw_repo:
+        if raw_repo.startswith('file://'):
+            local_p = Path(urlsplit(raw_repo).path).expanduser().resolve()
+            if local_p.exists():
+                found.append(('source_repository_local', str(local_p)))
+        elif not raw_repo.startswith(('http://', 'https://', 'ssh://', 'git@')):
+            local_p = Path(raw_repo).expanduser()
+            if local_p.exists():
+                found.append(('source_repository_local', str(local_p.resolve())))
+        elif os.environ.get('FACTORY_ALLOW_REMOTE_CLONE', '').strip() == '1':
+            found.append(('remote_clone', raw_repo))
+    dedup: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for kind, src in found:
+        if src not in seen:
+            seen.add(src)
+            dedup.append((kind, src))
+    return dedup
+
+
+def prepare_owned_checkout(
+    home: Path,
+    source: dict[str, Any],
+    labels: dict[str, Any] | None = None,
+    *,
+    require: bool = False,
+) -> dict[str, Any]:
+    """Prepare or validate ``<home>/agent-workspace/<subpath>`` pinned cleanly to ``pre_integration_commit``."""
+    labels_map = labels or {}
+    subpath = str(source.get('subpath') or '').strip()
+    rev = str(source.get('pre_integration_commit') or '').strip()
+    if not subpath or not rev:
+        msg = 'task.json names no source (subpath and pre_integration_commit)'
+        if require:
+            raise ValueError(msg)
+        return {'prepared': False, 'reason': msg}
+    if not COMMIT.fullmatch(rev):
+        msg = f'source.pre_integration_commit {rev!r} is not a commit SHA'
+        if require:
+            raise ValueError(msg)
+        return {'prepared': False, 'reason': msg}
+    if shutil.which('git') is None:
+        msg = 'git CLI is not installed on PATH; required to prepare isolated owned source checkout'
+        if require:
+            raise ValueError(msg)
+        return {'prepared': False, 'reason': msg}
+
+    workspace = (home / 'agent-workspace').resolve()
+    checkout = (workspace / subpath).resolve()
+    if not checkout.is_relative_to(workspace):
+        raise ValueError('Owned checkout escapes workspace')
+
+    if checkout.is_dir() and (checkout / '.git').exists():
+        head_proc = _git(checkout, 'rev-parse', 'HEAD', check=False)
+        pin_proc = _git(checkout, 'rev-parse', '--verify', '--quiet', f'{rev}^{{commit}}', check=False)
+        dirty_proc = _git(checkout, 'status', '--porcelain', '--untracked-files=all', check=False)
+        full_sha = pin_proc.stdout.strip()
+        if head_proc.returncode == 0 and pin_proc.returncode == 0 and head_proc.stdout.strip() == full_sha and not dirty_proc.stdout.strip():
+            return {
+                'prepared': True,
+                'origin': 'existing_checkout',
+                'path': str(checkout),
+                'commit': full_sha,
+            }
+        raise ValueError(
+            f'Existing checkout at {checkout} does not cleanly match commit {rev} '
+            f'(HEAD={head_proc.stdout.strip()!r}, dirty={bool(dirty_proc.stdout.strip())})'
+        )
+
+    candidates = _mirror_candidates(subpath, labels_map)
+    errors: list[str] = []
+    for origin_kind, src in candidates:
+        if origin_kind != 'remote_clone':
+            src_path = Path(src)
+            pin_proc = _git(src_path, 'rev-parse', '--verify', '--quiet', f'{rev}^{{commit}}', check=False)
+            if pin_proc.returncode != 0:
+                errors.append(f'{src}: commit {rev} not present')
+                continue
+            full_sha = pin_proc.stdout.strip()
+            workspace.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(checkout, ignore_errors=True)
+            clone_proc = subprocess.run(
+                ['git', 'clone', '--quiet', '--no-checkout', '--shared', str(src_path), str(checkout)],
+                capture_output=True,
+                text=True,
+            )
+            if clone_proc.returncode != 0:
+                errors.append(f'{src}: git clone failed ({clone_proc.stderr.strip()[:200]})')
+                shutil.rmtree(checkout, ignore_errors=True)
+                continue
+            co_proc = _git(checkout, 'checkout', '--quiet', '--detach', full_sha, check=False)
+            dirty_proc = _git(checkout, 'status', '--porcelain', '--untracked-files=all', check=False)
+            if co_proc.returncode != 0 or dirty_proc.stdout.strip():
+                errors.append(f'{src}: git checkout {full_sha[:12]} failed')
+                shutil.rmtree(checkout, ignore_errors=True)
+                continue
+            return {
+                'prepared': True,
+                'origin': origin_kind,
+                'mirror': str(src_path),
+                'path': str(checkout),
+                'commit': full_sha,
+            }
+        else:
+            workspace.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(checkout, ignore_errors=True)
+            checkout.mkdir(parents=True, exist_ok=True)
+            _git(checkout, 'init', '--quiet', check=True)
+            _git(checkout, 'remote', 'add', 'origin', src, check=True)
+            fetch_proc = _git(checkout, 'fetch', '--quiet', '--depth', '1', 'origin', rev, check=False)
+            if fetch_proc.returncode != 0:
+                errors.append(f'{src}: git fetch {rev[:12]} failed ({fetch_proc.stderr.strip()[:200]})')
+                shutil.rmtree(checkout, ignore_errors=True)
+                continue
+            _git(checkout, 'checkout', '--quiet', '--detach', 'FETCH_HEAD', check=True)
+            full_sha = _git(checkout, 'rev-parse', 'HEAD', check=True).stdout.strip()
+            return {
+                'prepared': True,
+                'origin': origin_kind,
+                'mirror': src,
+                'path': str(checkout),
+                'commit': full_sha,
+            }
+
+    repo_hint = labels_map.get('source_repository') or subpath
+    detail_suffix = f' ({"; ".join(errors)})' if errors else ''
+    msg = (
+        f'No local git mirror containing {subpath}@{rev[:12]} is configured; '
+        f'set FACTORY_SOURCE_MIRROR_DIR to a local clone/mirror of {repo_hint} or stage {checkout}{detail_suffix}'
+    )
+    if require:
+        raise ValueError(msg)
+    return {
+        'prepared': False,
+        'reason': msg,
+        'path': str(checkout),
+        'requested_commit': rev,
+    }
+
+
+def scheduler_environment(
+    home: str | Path | None = None,
+    *,
+    has_custom_runner: bool = False,
+) -> dict[str, Any]:
+    """Preflight readiness check for Stage 3 Scheduler (`rehearse` and `live` execution)."""
+    from . import scheduler_actions, scheduler_agent, tla_check
+
+    base_home = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
+    git_available = shutil.which('git') is not None
+    codex_problems = [] if has_custom_runner else list(scheduler_agent.unavailable(base_home))
+    codex_available = len(codex_problems) == 0
+
+    mirror_dir = (os.environ.get('FACTORY_SOURCE_MIRROR_DIR') or '').strip() or None
+    mirror_exists = False
+    if mirror_dir:
+        mp = Path(mirror_dir).expanduser()
+        mirror_exists = mp.exists()
+
+    try:
+        java_bin, jar_path = tla_check.tools()
+        tlc_available = bool(java_bin and Path(jar_path).is_file())
+    except tla_check.TlaUnavailable:
+        tlc_available = False
+
+    replanner_spec = (os.environ.get('FACTORY_REPLANNER') or '').strip() or scheduler_actions.DEFAULT_REPLANNER
+    replanner_enabled = replanner_spec.lower() not in {'none', 'off', '0', 'false'}
+    lab_mailbox = (os.environ.get('FACTORY_LAB_MAILBOX') or '').strip() or str(base_home / 'lab-mailbox')
+
+    problems: list[str] = []
+    if not git_available:
+        problems.append('git binary not found on PATH')
+    if not codex_available:
+        problems.extend(codex_problems)
+
+    return {
+        'ready': len(problems) == 0,
+        'ready_for_rehearse': True,
+        'ready_for_live': git_available and codex_available,
+        'git_available': git_available,
+        'codex_available': codex_available,
+        'codex_problems': codex_problems,
+        'custom_runner_injected': has_custom_runner,
+        'source_mirror_dir': mirror_dir,
+        'source_mirror_exists': mirror_exists,
+        'tlc_available': tlc_available,
+        'replanner_configured': replanner_enabled,
+        'replanner_spec': replanner_spec if replanner_enabled else None,
+        'lab_mailbox_dir': lab_mailbox,
+        'problems': problems,
+    }
+
+
 def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | Path, *, mode: str = 'rehearse',
                                task_id: str | None = None, source_plan_id: str | None = None,
-                               source_intent_id: str | None = None) -> dict[str, Any]:
+                               source_intent_id: str | None = None,
+                               prepare_checkout: bool | None = None) -> dict[str, Any]:
     """Check a planning run's deliverable (the directory of ``graph_json_path``) and initialize a factory task in
     ``factory_home``. ``mode`` is ``rehearse`` (finalize ahead of dependencies to preview the graph) or ``live``."""
     if mode not in {'rehearse', 'live'}:
@@ -251,17 +468,31 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     _retain_file(contract_file, contract_bytes)
     _retain_file(handoff / 'plan.json', plan_bytes)
     _retain_file(handoff / 'graph.json', graph_bytes)
+    for aux_name in ('task_input.yaml', 'ir.json'):
+        aux_src = plan_dir / aux_name
+        if aux_src.is_file():
+            _retain_file(handoff / aux_name, aux_src.read_bytes())
     contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
     envelope = {k: copy.deepcopy(task_doc[k]) for k in TASK_KEYS if k in task_doc}
     envelope.update(task_id=clean_tid, contract_id=contract_file.relative_to(home).as_posix(), plan='plan.json')
     constraints = dict(envelope.get('constraints') or {}, contract_sha256=contract_sha256)
     if mode == 'rehearse':
         constraints['finalize_ahead_of_dependencies'] = True
-    envelope['constraints'] = constraints
     labels = dict(envelope.get('operator_labels') or {}, scheduler_mode=mode)
     plan_id = source_plan_id or provenance.get('planner_run_id') or plan_dir.name
     intent_id = source_intent_id or provenance.get('intent_run_id')
     labels.update({k: str(v) for k, v in (('source_plan_id', plan_id), ('source_intent_id', intent_id)) if v})
+
+    if mode == 'live':
+        require_checkout = bool(prepare_checkout) or bool(constraints.get('local_commits'))
+        checkout_info = prepare_owned_checkout(home, envelope['source'], labels, require=require_checkout)
+        if checkout_info.get('prepared'):
+            envelope['source'] = dict(envelope['source'], pre_integration_commit=checkout_info['commit'])
+            constraints['local_commits'] = True
+    else:
+        checkout_info = {'prepared': False, 'mode': 'rehearse'}
+
+    envelope['constraints'] = constraints
     envelope['operator_labels'] = labels
     task_file = handoff / 'task.json'
     _retain_file(task_file, (json.dumps(envelope, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
@@ -282,12 +513,13 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         ctrl.store.close()
     meta = dict(schema=HANDOFF, created_at=time.time(), mode=mode, task_id=seeded, run_id=run_id,
                 source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
-                contract_sha256=contract_sha256)
+                contract_sha256=contract_sha256, checkout=checkout_info)
     if receipt:
         meta['planner_handoff_receipt'] = receipt['obs_id']
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return dict(run_id=run_id, task_id=seeded, factory_home=str(home), mode=mode, source_plan_id=plan_id,
                 source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance,
+                checkout=checkout_info,
                 **({'planner_handoff_receipt': receipt['obs_id']} if receipt else {}))
 
 
@@ -297,7 +529,9 @@ def preview_draft(brief: dict[str, Any]) -> dict[str, Any]:
     if not final['ccs']:
         catalog = brief.get('capsules', {})
         planned = (final.get('work') or {}).get('eligible_ccs', [])
-        outputs = [out['name'] for out in final['outputs']]
+        outputs = [out['name'] for out in final['outputs'] if out.get('required', True)] or [
+            out['name'] for out in final['outputs']
+        ]
         final['ccs'] = [dict(cc=cc, outputs=outputs, checker=dict(tools=[]))
                         for cc in planned if cc in catalog and not catalog[cc].get('unavailable')]
     return final

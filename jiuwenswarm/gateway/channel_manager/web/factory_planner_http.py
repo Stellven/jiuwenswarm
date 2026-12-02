@@ -488,8 +488,14 @@ class FactoryPlannerService:
                 raise HTTPException(400, 'Expected intent_run_id, requirements_id, contract_yaml, yaml_text, or requirements')
             intent_dir = (self.intent_root / intent_run_id).resolve()
             con_path = intent_dir / 'contract.yaml'
+            intent_status = _read_json(intent_dir / 'status.json') or {}
             if intent_dir.parent != self.intent_root or not con_path.is_file():
                 raise HTTPException(404, f'Verified contract.yaml not found for intent run {intent_run_id}')
+            if intent_status.get('state') and intent_status.get('state') != 'succeeded':
+                raise HTTPException(
+                    409,
+                    f"Intent run {intent_run_id} is in state {intent_status.get('state')!r}, not 'succeeded'",
+                )
             try:
                 document = req.load(con_path)
             except ValueError as exc:

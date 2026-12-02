@@ -1017,10 +1017,14 @@ def open_replans(store, task_id):
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, REPLAN_KIND) if o not in handled]
 
 
+DEFAULT_REPLANNER = 'jiuwenswarm.factory.ai_planner:replan_for_scheduler'
+
+
 def _replanner():
     import importlib
-    spec = os.environ.get('FACTORY_REPLANNER', '').strip()
-    if not spec:
+    raw = os.environ.get('FACTORY_REPLANNER')
+    spec = (raw or '').strip()
+    if not spec or spec.lower() in {'none', 'off', '0', 'false'}:
         return None
     module, _, name = spec.partition(':')
     if not module or not name:
@@ -1050,6 +1054,10 @@ def run_replans(store, task_id):
                 results.append(_apply_replan(host, task_id, request))
                 continue
             planner = _replanner()
+            if planner is None and os.environ.get('FACTORY_REPLANNER', '').strip().lower() not in {'none', 'off', '0', 'false'}:
+                if getattr(host, 'home', None) and (Path(host.home) / 'planner_handoff' / 'metadata.json').is_file():
+                    from .ai_planner import replan_for_scheduler
+                    planner = replan_for_scheduler
             if planner is None:
                 path = Path(host.home, 'REPLAN.md')
                 if request['obs_id'] in operator_notes:
@@ -1070,6 +1078,14 @@ def run_replans(store, task_id):
                     result.update(outcome='no_plan', answer=str(answer)[:500])
                 else:
                     operator_revise(host, task_id, 'replan: ' + request['reason'][:300], contract_revision=revision)
+                    try:
+                        updated_task = host.get_task(task_id)
+                        revised_doc = load_for_task(updated_task, updated_task['contract_id'])
+                        rev_bytes = revised_doc.path.read_bytes()
+                        rev_sha = hashlib.sha256(rev_bytes).hexdigest()
+                        host.put_artifact(task_id, 'release-contract:' + rev_sha, rev_bytes, 'application/json', None)
+                    except Exception:  # noqa: BLE001 - mock operator_revise in unit tests need not repin a file
+                        pass
                     result.update(outcome='revised', contract_revision=revision,
                                   graph_rev=plan_get(host, task_id)['rev'])
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused

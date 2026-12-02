@@ -145,10 +145,68 @@ def doctor(*, ontology_dir: str | Path | None = None, target: str = DEFAULT_TARG
     }
 
 
+OFFICIAL_TASK_ORDER = (
+    '6-compose-ttft-features',
+    'muse-nvfp4-preload',
+    'muse-q2-ttft-v2',
+    'star-deepseek-v2',
+)
+
+OFFICIAL_TASK_TITLES = {
+    '6-compose-ttft-features': '6-Compose TTFT Features (Residency + Prefetch + Telemetry)',
+    'muse-nvfp4-preload': 'Muse NVFP4 Startup Expert Preload',
+    'muse-q2-ttft-v2': 'Muse Q2 TTFT v2 (NVFP4 Reader + Weight Pack + Residency)',
+    'star-deepseek-v2': 'Star DeepSeek v2 (5-Part Multi-Capability Composition)',
+}
+
+
 def presets(*, ontology_dir: str | Path | None = None) -> list[dict[str, Any]]:
-    """List verified Intent Compiler example bundles plus shipped intent.contract/2 templates."""
+    """List all 4 official Intent Compiler tasks (from compiler/examples and factory/requirements) without duplicates."""
     onto = ontology_root(ontology_dir)
-    items: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    def _build_entry(
+        preset_id: str,
+        doc: dict[str, Any],
+        raw_yaml: str,
+        *,
+        source: str,
+        req_data: dict[str, Any] | None = None,
+        has_sheet: bool = False,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        req_obj = req_data if isinstance(req_data, dict) else {}
+        probs = req.problems(doc)
+        eng = req.engine_info(doc)
+        tgt = req.target_info(doc)
+        req_src = req_obj.get('source') if isinstance(req_obj.get('source'), dict) else {}
+        objective = req.objective_text(doc)
+        prompt_text = str(req_obj.get('description') or objective).strip()
+        target_spec = str(req_obj.get('target') or DEFAULT_TARGET).strip() or DEFAULT_TARGET
+        repo = str(req_src.get('repository') or eng.get('repository') or '').strip()
+        revision = str(req_src.get('revision') or eng.get('revision') or '').strip()
+        return {
+            'id': preset_id,
+            'slug': preset_id,
+            'source': source,
+            **({'filename': filename} if filename else {}),
+            'title': OFFICIAL_TASK_TITLES.get(preset_id) or str((doc.get('contract') or {}).get('id') or preset_id),
+            'text': prompt_text,
+            'objective': objective,
+            'objective_kind': str((doc.get('objective') or {}).get('kind') or 'change'),
+            'target': target_spec,
+            'target_profile': str(tgt.get('profile') or 'spark-gb10'),
+            'target_machine': str(tgt.get('machine') or 'DGX Spark'),
+            'engine': str(eng.get('name') or 'llama.cpp'),
+            'repo': repo,
+            'revision': revision,
+            'obligations_count': len(req.obligations_list(doc)),
+            'has_sheet': has_sheet,
+            'planner_problems': probs,
+            'contract_yaml': raw_yaml,
+            'summary': req.summary_metadata(doc) if not probs else None,
+        }
+
     examples_root = onto / 'compiler' / 'examples'
     if examples_root.is_dir():
         for folder in sorted(p for p in examples_root.iterdir() if p.is_dir()):
@@ -160,35 +218,31 @@ def presets(*, ontology_dir: str | Path | None = None) -> list[dict[str, Any]]:
             raw_yaml = con_p.read_text(encoding='utf-8')
             doc = yaml.safe_load(raw_yaml) or {}
             req_data = json.loads(req_p.read_text(encoding='utf-8')) if req_p.is_file() else {}
-            probs = req.problems(doc)
-            items.append({
-                'id': folder.name,
-                'source': 'compiler_example',
-                'title': str(doc.get('contract', {}).get('id') or folder.name),
-                'text': str(req_data.get('description') or req.objective_text(doc)),
-                'objective_kind': str((doc.get('objective') or {}).get('kind') or 'change'),
-                'obligations_count': len(req.obligations_list(doc)),
-                'has_sheet': sht_p.is_file(),
-                'planner_problems': probs,
-                'contract_yaml': raw_yaml,
-                'summary': req.summary_metadata(doc) if not probs else None,
-            })
+            cid = str(req.input_id(doc) or folder.name)
+            by_id[cid] = _build_entry(
+                cid,
+                doc,
+                raw_yaml,
+                source='compiler_example',
+                req_data=req_data,
+                has_sheet=sht_p.is_file(),
+                filename=f'{folder.name}/contract.yaml',
+            )
+
     for cid, (doc, raw_yaml, filename) in sorted(req.shipped_with_raw().items()):
-        probs = req.problems(doc)
-        items.append({
-            'id': cid,
-            'source': 'shipped_contract',
-            'filename': filename,
-            'title': cid,
-            'text': req.objective_text(doc),
-            'objective_kind': str((doc.get('objective') or {}).get('kind') or 'change'),
-            'obligations_count': len(req.obligations_list(doc)),
-            'has_sheet': False,
-            'planner_problems': probs,
-            'contract_yaml': raw_yaml,
-            'summary': req.summary_metadata(doc) if not probs else None,
-        })
-    return items
+        if cid in by_id:
+            continue
+        by_id[cid] = _build_entry(
+            cid,
+            doc,
+            raw_yaml,
+            source='shipped_contract',
+            has_sheet=True,
+            filename=filename,
+        )
+
+    order_rank = {tid: idx for idx, tid in enumerate(OFFICIAL_TASK_ORDER)}
+    return sorted(by_id.values(), key=lambda item: (order_rank.get(item['id'], 999), item['id']))
 
 
 def _tokens(text: str) -> set[str]:
@@ -404,6 +458,15 @@ def materialize_preset(
             for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
             if (run.directory / name).is_file()
         }
+        _write(run.directory / 'intent-record.json', {
+            'format': 'factory.intent-record/1',
+            'intent_run_id': intent_id,
+            'preset_id': preset_id,
+            'contract_id': cid,
+            'source': 'compiler_example',
+            'outcome': 'accepted' if not probs else 'failed',
+            'outputs': outputs,
+        })
         footage.append_event(
             run.directory,
             'intent',
@@ -483,11 +546,31 @@ def materialize_preset(
             _write(sht_p, fallback_sheet)
         _write(run.directory / 'check.txt', f'Verified shipped contract.yaml ({preset_id}): 0 findings\n')
         probs = req.problems(doc)
+        eng = req.engine_info(doc)
+        _write(run.directory / 'request.json', {
+            'id': cid,
+            'description': req.objective_text(doc),
+            'target': DEFAULT_TARGET,
+            'source': {
+                'engine': eng.get('name') or 'llama.cpp',
+                'repository': eng.get('repository') or '',
+                'revision': eng.get('revision') or '',
+            },
+        })
         outputs = {
             name: _sha((run.directory / name).read_bytes())
             for name in ('contract.yaml', 'check.txt', 'sheet.txt')
             if (run.directory / name).is_file()
         }
+        _write(run.directory / 'intent-record.json', {
+            'format': 'factory.intent-record/1',
+            'intent_run_id': intent_id,
+            'preset_id': preset_id,
+            'contract_id': cid,
+            'source': 'shipped_contract',
+            'outcome': 'accepted' if not probs else 'failed',
+            'outputs': outputs,
+        })
         footage.append_event(
             run.directory,
             'intent',
