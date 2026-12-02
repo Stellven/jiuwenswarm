@@ -10,6 +10,7 @@ Nsight Compute (L5.bandwidth_ratio / L5.compute_ratio) needs GPU performance cou
 """
 import csv, glob, json, os, re, shutil, sqlite3, subprocess, time
 from datetime import datetime, timezone
+from pathlib import Path
 
 NSYS_CANDIDATES = ("nsys", "/usr/local/bin/nsys", "/usr/local/cuda/bin/nsys", "/opt/nvidia/nsight-systems/*/bin/nsys")
 NCU_CANDIDATES = ("ncu", "/usr/local/cuda/bin/ncu", "/opt/nvidia/nsight-compute/*/ncu", "/usr/local/cuda/nsight-compute*/ncu")
@@ -50,7 +51,7 @@ def ncu_status(pcfg):
     ncu = find_tool(NCU_CANDIDATES, pcfg.get("ncu"))
     admin_only = None
     try:
-        for line in open("/proc/driver/nvidia/params"):
+        for line in Path('/proc/driver/nvidia/params').read_text().splitlines():
             if line.startswith("RmProfilingAdminOnly"):
                 admin_only = line.split(":")[1].strip()
     except OSError:
@@ -66,7 +67,7 @@ def ncu_status(pcfg):
 
 def load_categories(path):
     try:
-        rules = json.load(open(path))["rules"]
+        rules = json.loads(Path(path).read_text())["rules"]
         return [(name, re.compile(rx, re.I)) for name, rx in rules]
     except (OSError, ValueError, KeyError):
         return []
@@ -281,5 +282,5 @@ def analyze(rec, sqlite_path, rules, requests, t_launch, t_ready, out_dir):
         w = csv.writer(f); w.writerow(["kernel", "category", "count", "total_ms", "pct"])
         for n, c, t, cat in table:
             w.writerow([n, cat, c, round(t / 1e6, 3), round(100 * t / total, 2)])
-    json.dump(summary, open(os.path.join(out_dir, "profile_summary.json"), "w"), indent=2)
+    Path(out_dir, 'profile_summary.json').write_text(json.dumps(summary, indent=2))
     return summary

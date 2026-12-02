@@ -10,6 +10,7 @@ compare: reference runs vs candidate runs, paired in the order given (run them i
 Thresholds are inputs (flags or the noise file); freeze them before looking at candidate results.
 """
 import glob, json, math, os, random, re, shlex
+from pathlib import Path
 from .engine import compare_token_probs
 from .benchmarks import scores as bench_scores
 
@@ -17,14 +18,14 @@ LOWER_IS_BETTER = ("ttft_ms", "time_to_ready_s")
 
 def _json(path):
     try:
-        return json.load(open(path))
-    except Exception:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except FileNotFoundError:
         return None
 
 def _jsonl(path):
     try:
-        return [json.loads(l) for l in open(path) if l.strip()]
-    except Exception:
+        return [json.loads(l) for l in Path(path).read_text(encoding='utf-8').splitlines() if l.strip()]
+    except FileNotFoundError:
         return []
 
 def load_run(run_dir):
@@ -88,6 +89,9 @@ def load_run(run_dir):
     if avail: run["memory"]["mem_available_min_gib"] = min(avail)
     if read: run["memory"]["storage_read_gb_per_token_mean"] = round(sum(read) / len(read), 4)
     run["token_probs"] = _jsonl(os.path.join(run_dir, "token_probs.jsonl"))
+    if any(not values or any(not math.isfinite(v) or v <= 0 for v in values)
+           for values in run['speed'].values()):
+        run['comparable'] = False
     return run
 
 def _mean(v):
@@ -138,13 +142,15 @@ def noise(run_dirs, out=None):
     if len(runs) < 2 or not all(_eligible(run) for run in runs):
         res.update(result="blocked", result_note="A/A needs at least two completed, comparable, unprofiled runs")
         if out:
-            json.dump(res, open(out, "w"), indent=2)
+            Path(out).write_text(json.dumps(res, indent=2))
         return res
     for k in sorted(set.intersection(*[set(r["speed"]) for r in runs])):
         per_run = [_mean(r["speed"][k]) for r in runs]
-        within = [_rel_spread(r["speed"][k]) for r in runs if len(r["speed"][k]) > 1]
+        within = [spread for r in runs if len(r["speed"][k]) > 1
+                  if (spread := _rel_spread(r["speed"][k])) is not None]
+        spread = _rel_spread(per_run)
         res["speed"][k] = {"per_run": [round(v, 3) for v in per_run], "mean": round(_mean(per_run), 3),
-                           "noise_rel": round(_rel_spread(per_run), 5),
+                           "noise_rel": round(spread, 5) if spread is not None else None,
                            "within_run_rel": round(max(within), 5) if within else None}
     for k in sorted(set.intersection(*[set(r["score"]) for r in runs])):
         v = [r["score"][k] for r in runs]
@@ -166,7 +172,7 @@ def noise(run_dirs, out=None):
     if len(runs) < 3:
         res["warnings"].append("only 2 runs: the spread of 2 values underestimates noise; use 3 or more before freezing thresholds")
     if out:
-        json.dump(res, open(out, "w"), indent=2)
+        Path(out).write_text(json.dumps(res, indent=2))
     return res
 
 def _bootstrap_ci(values, n=4000, seed=1234):
@@ -251,8 +257,8 @@ def compare(ref_dirs, cand_dirs, noise_file=None, multiplier=2.0, min_gain=0.01,
 def _write_comparison(res, out_dir):
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-        json.dump(res, open(os.path.join(out_dir, "compare.json"), "w"), indent=2)
-        open(os.path.join(out_dir, "compare.md"), "w").write(to_markdown(res))
+        Path(out_dir, 'compare.json').write_text(json.dumps(res, indent=2))
+        Path(out_dir, 'compare.md').write_text(to_markdown(res))
 
 def _pct(v):
     return "" if v is None else f"{v * 100:+.1f}%"

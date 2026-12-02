@@ -1,6 +1,7 @@
 """Portable, offline-verifiable Lab Agent handoff. Never includes model weights."""
 import hashlib
 import json
+import math
 import shutil
 import tarfile
 from pathlib import Path
@@ -14,6 +15,35 @@ def digest(path):
         for chunk in iter(lambda: f.read(8 << 20), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+def merge_telemetry(tid, records):
+    """Keep observations and aggregate memory extrema across eligible windows."""
+    if not records:
+        return {'id': tid, 'value': None, 'status': 'unavailable', 'note': 'not recorded'}
+    usable = [r for r in records if r.get('status') == 'ok'
+              and r.get('measurement_kind') not in {'simulation', 'diagnostic'}]
+    selected = dict((usable or records)[0])
+    def finite(value):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(value)
+        except OverflowError:
+            return False
+    if tid in {'M.mem_available_min', 'M.gpu_working_set', 'L1.failed_requests'}:
+        values = [r['value'] for r in usable if finite(r.get('value'))]
+        if values:
+            selected['value'] = (min if tid == 'M.mem_available_min' else max)(values)
+    elif tid == 'M.host_memory':
+        values = [r['value'] for r in usable if isinstance(r.get('value'), dict)]
+        peaks = {key: max(value[key] for value in values if finite(value.get(key)))
+                 for key in {key for value in values for key in value if finite(value[key])}}
+        if peaks:
+            selected['value'] = peaks
+    if len(records) > 1:
+        selected['observations'] = records
+    return selected
 
 
 def verify(folder):
@@ -78,10 +108,18 @@ def pack(runs, out, evidence=None, scope='small-model toolchain rehearsal; not M
                      'request_summary': summary(dest / 'requests.jsonl')})
         for line in (dest / 'telemetry.jsonl').read_text().splitlines():
             record = json.loads(line)
+            recorded_kind = record.get('measurement_kind')
             record.update(evidence=f'runs/{rid}/telemetry.jsonl')
             source = record.get('source', '').lower()
             record['measurement_kind'] = 'estimated' if 'estimate' in source else (
                 'measured' if record['status'] == 'ok' else record['status'])
+            if 'replay' in source or 'simulation' in source:
+                record['measurement_kind'] = 'simulation'
+            if recorded_kind in {'simulation', 'diagnostic'}:
+                record['measurement_kind'] = recorded_kind
+            if (report.get('status') != 'completed' or report.get('comparable') is not True
+                    or manifest.get('profiler') or report.get('profile') is not None):
+                record['measurement_kind'] = 'diagnostic'
             coverage.setdefault(record['id'], []).append(record)
     if evidence:
         shutil.copytree(evidence, root / 'preflight')
@@ -118,8 +156,7 @@ def pack(runs, out, evidence=None, scope='small-model toolchain rehearsal; not M
                 shutil.copy2(path, root / 'source/data' / path.name)
     for tid in coverage:
         coverage[tid] = sorted(coverage[tid], key=lambda r: {'ok': 0, 'not_applicable': 1}.get(r['status'], 2))
-    merged = {tid: (records[0] if records else {'id': tid, 'value': None, 'status': 'unavailable',
-                                              'note': 'not recorded'}) for tid, records in coverage.items()}
+    merged = {tid: merge_telemetry(tid, records) for tid, records in coverage.items()}
     trial = json.loads((root / 'preflight/trial.json').read_text()) if (root / 'preflight/trial.json').exists() else {}
     collection = json.loads((root / 'preflight/collection-state.json').read_text()) if (root / 'preflight/collection-state.json').exists() else {}
     ready = bool(rows) and all((r['status'] == 'completed' or (r['set'] == 'probe' and r['status'] == 'probe only'))

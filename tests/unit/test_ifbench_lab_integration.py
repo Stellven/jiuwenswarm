@@ -104,7 +104,12 @@ def _sample_lab_task() -> dict:
 def _make_synthetic_bundle(root: Path) -> tuple[Path, Path]:
     bundle = root / 'bundle'
     (bundle / 'preflight').mkdir(parents=True)
-    (bundle / 'handoff.json').write_text(json.dumps({'schema_version': 1, 'runs': []}), encoding='utf-8')
+    (bundle / 'handoff.json').write_text(json.dumps({'schema_version': 1, 'runs': [
+        {'run_id': 'formal', 'status': 'completed', 'comparable': True, 'profiler_attached': False}]}), encoding='utf-8')
+    run = bundle / 'runs/formal'
+    run.mkdir(parents=True)
+    (run / 'report.json').write_text(json.dumps({'status': 'completed', 'comparable': True}))
+    _bind_synthetic_identity(bundle, _package())
     (bundle / 'preflight' / 'final-baseline-selection.json').write_text(json.dumps({
         'validated': True,
         'benchmarks': {
@@ -168,6 +173,18 @@ def _package(task: dict | None = None) -> dict:
     }
 
 
+def _bind_synthetic_identity(bundle, package):
+    """Synthetic metadata only; these tests do not attest to a real model execution."""
+    arm = next(iter(package['lab_task']['arms'].values()))
+    identity = package['subjects'][arm['subject']]['identity']
+    files = package['contract']['document']['subject']['model']['files']
+    (bundle / 'runs/formal/manifest.json').write_text(json.dumps({
+        'run_id': 'formal', 'engine': identity,
+        'checkpoint': {'sha256': {f['name']: f['sha256'] for f in files}},
+        'release_digest': (package.get('release') or {}).get('digest'),
+    }))
+
+
 def _two_arm_task() -> dict:
     task = _sample_lab_task()
     task['subjects']['candidate_engine'] = {
@@ -202,6 +219,10 @@ def _assert_report_body(package: dict, body: dict, output: Path) -> dict:
 
 def _different_candidate_bundle(root: Path) -> tuple[Path, Path]:
     bundle, supplement = _make_synthetic_bundle(root)
+    manifest_path = bundle / 'runs/formal/manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['engine']['executable_sha256'] = 'c' * 64
+    manifest_path.write_text(json.dumps(manifest))
     path = bundle / 'preflight/final-baseline-selection.json'
     selection = json.loads(path.read_text(encoding='utf-8'))
     selection['performance']['aggregate_engine_decode_tok_s'] = 0.5
@@ -214,6 +235,149 @@ def _different_candidate_bundle(root: Path) -> tuple[Path, Path]:
     coverage['M.gpu_working_set']['value'] = 80.0
     path.write_text(json.dumps(coverage), encoding='utf-8')
     return bundle, supplement
+
+
+def test_review_telemetry_keeps_worst_memory_window(tmp_path):
+    from benchmarks.ifbench.bundle import pack
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    run = _standard_measured_run(tmp_path)
+    records = [
+        {'id': 'M.gpu_working_set', 'status': 'ok', 'value': 45.0},
+        {'id': 'M.mem_available_min', 'status': 'ok', 'value': 40.0, 'window': 'startup'},
+        {'id': 'M.mem_available_min', 'status': 'ok', 'value': 3.0, 'window': 'benchmark'},
+        {'id': 'M.host_memory', 'status': 'ok', 'value': {'anonymous': 1.0}},
+        {'id': 'M.host_memory', 'status': 'ok', 'value': {'anonymous': 12.0}},
+    ]
+    (run / 'telemetry.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
+    bundle = tmp_path / 'packed'
+    pack([run], bundle)
+    assert verify(bundle)['ok']
+    observed = _extract_bundle_metrics(bundle)
+    assert observed['metrics']['mem_available_min_gib']['value'] == 3.0
+    assert observed['metrics']['host_anonymous_gib']['value'] == 12.0
+    assert observed['checks']['memory_budget_gate']['verdict'] == 'fail'
+
+
+def test_review_pack_preserves_diagnostic_labels(tmp_path):
+    from benchmarks.ifbench.bundle import pack
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    run = _standard_measured_run(tmp_path)
+    (run / 'telemetry.jsonl').write_text(json.dumps({
+        'id': 'M.gpu_working_set', 'status': 'ok', 'value': 1.0, 'measurement_kind': 'simulation'}) + '\n')
+    bundle = tmp_path / 'packed'
+    pack([run], bundle)
+    assert 'gpu_working_set_gib' not in _extract_bundle_metrics(bundle)['metrics']
+
+
+@pytest.mark.parametrize('kind', ['simulation', 'diagnostic'])
+def test_review_curated_selection_cannot_promote_diagnostic_memory(tmp_path, kind):
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    bundle, supplement = _make_synthetic_bundle(tmp_path)
+    path = supplement / 'coverage-rev4.json'
+    coverage = json.loads(path.read_text())
+    for record in coverage.values():
+        record['measurement_kind'] = kind
+    path.write_text(json.dumps(coverage))
+    observed = _extract_bundle_metrics(bundle, supplement)
+    assert 'memory_budget_gate' not in observed['checks']
+    assert 'gpu_working_set_gib' not in observed['metrics']
+
+
+def test_review_adapter_rejects_bundle_for_different_engine(tmp_path):
+    from benchmarks.ifbench.bundle import pack
+    run = _standard_measured_run(tmp_path)
+    manifest_path = run / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['engine'] = {'executable_sha256': 'a' * 64}
+    manifest_path.write_text(json.dumps(manifest))
+    bundle = tmp_path / 'packed'
+    pack([run], bundle)
+    package, path = _write_package(tmp_path)
+    assert package['subjects']['baseline_engine']['identity']['executable_sha256'] != 'a' * 64
+    with pytest.raises(ValueError, match='identity|subject|executable'):
+        run_command_adapter(path, tmp_path / 'out', bundle_dir=bundle)
+
+
+@pytest.mark.parametrize('case', ['missing_engine', 'model_hash', 'task_identity', 'release', 'payload'])
+def test_review_adapter_binds_all_subject_inputs(tmp_path, case):
+    package, path = _write_package(tmp_path)
+    bundle, supplement = _make_synthetic_bundle(tmp_path)
+    manifest_path = bundle / 'runs/formal/manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    payloads = {}
+    if case == 'missing_engine':
+        manifest.pop('engine')
+    elif case == 'model_hash':
+        manifest['checkpoint']['sha256'] = {'wrong.gguf': 'a' * 64}
+    elif case == 'task_identity':
+        package['subjects']['baseline_engine']['identity']['executable_sha256'] = 'b' * 64
+    elif case == 'release':
+        package['release'] = {'digest': 'c' * 64, 'document': {}}
+    else:
+        payload = tmp_path / 'engine.bin'
+        payload.write_bytes(b'changed')
+        package['subjects']['baseline_engine']['payload'] = {'name': payload.name, 'size': 7, 'sha256': 'd' * 64}
+        payloads['baseline_engine'] = {'path': str(payload), 'sha256': 'd' * 64}
+    manifest_path.write_text(json.dumps(manifest))
+    path.write_text(json.dumps(package))
+    payloads_path = tmp_path / 'payloads.json'
+    payloads_path.write_text(json.dumps(payloads))
+    with pytest.raises(ValueError, match='identity|subject|payload|checkpoint'):
+        run_command_adapter(path, tmp_path / 'out', payloads_path, bundle_dir=bundle, rev4_dir=supplement)
+    assert not (tmp_path / 'out/report.json').exists()
+
+
+def test_review_finish_counts_failed_benchmark_requests(tmp_path):
+    from benchmarks.ifbench.run import finish
+    from benchmarks.ifbench.telemetry import Recorder
+    run = _standard_measured_run(tmp_path)
+    _rewrite_requests(run, lambda rows: [row.update(ok=False) for row in rows[-2:]])
+    report = json.loads((run / 'report.json').read_text())
+    rec = Recorder(str(run), 'formal', None, None)
+    finish(str(run), report, rec)
+    assert next(row for row in rec.records if row['id'] == 'L1.failed_requests')['value'] == 2
+
+
+def test_review_resume_retains_exact_benchmark_requests(tmp_path):
+    from benchmarks.ifbench.run import reuse_benchmark_requests
+    prior = _standard_measured_run(tmp_path)
+    dest = tmp_path / 'resumed'
+    dest.mkdir()
+    benchmark = json.loads((prior / 'report.json').read_text())['benchmarks'][1]
+    reuse_benchmark_requests(prior, dest, benchmark)
+    before = [json.loads(line) for line in (prior / 'requests.jsonl').read_text().splitlines()]
+    after = [json.loads(line) for line in (dest / 'requests.jsonl').read_text().splitlines()]
+    expected = [r for r in before if benchmark['t_start'] <= r['t_send_unix'] <= benchmark['t_end']]
+    assert after == [{**r, 'reused_from_run': prior.name} for r in expected]
+    with pytest.raises(ValueError, match='duplicate'):
+        reuse_benchmark_requests(prior, dest, benchmark)
+    (prior / 'requests.jsonl').unlink()
+    with pytest.raises(ValueError, match='raw request'):
+        reuse_benchmark_requests(prior, dest, benchmark)
+
+
+def test_review_statistics_reject_corrupt_json_and_empty_comparisons(tmp_path):
+    from benchmarks.ifbench.stats import compare, noise
+    assert noise([])['result'] == 'blocked'
+    assert compare([], [])['result'] == 'blocked'
+    run = _stats_run(tmp_path, 'corrupt')
+    (run / 'report.json').write_text('{bad json')
+    with pytest.raises(json.JSONDecodeError):
+        noise([str(run), str(run)])
+
+
+@pytest.mark.parametrize('value', [0, -1, float('nan'), float('inf')])
+def test_review_statistics_cannot_divide_by_invalid_rate(tmp_path, value):
+    from benchmarks.ifbench.stats import noise, compare
+    first, second = _stats_run(tmp_path, 'first'), _stats_run(tmp_path, 'second')
+    for run in (first, second):
+        directory = run / 'bench/perf'
+        directory.mkdir()
+        (directory / 'result.json').write_text(json.dumps({'benchmarks': [
+            {'context_size': 0, 'tg_throughput': {'values': [value, value]}}]}))
+        _rewrite_json(run / 'report.json', lambda doc: doc['benchmarks'].append({'benchmark': 'perf', 'outcome': 'ok'}))
+    assert noise([str(first), str(second)])['result'] == 'blocked'
+    assert compare([str(first)], [str(second)])['result'] == 'blocked'
 
 
 def test_muse_nvfp4_contract_v2_is_valid_and_inputs_match():
@@ -554,11 +718,8 @@ def test_unavailable_measurements_cannot_supply_stale_values(tmp_path):
 def test_adapter_verifies_present_bundle_checksums_before_reporting(tmp_path):
     _, path = _write_package(tmp_path)
     bundle, supplement = _make_synthetic_bundle(tmp_path)
-    (bundle / 'runs').mkdir()
-    _offline_make_run(bundle / 'runs', 'formal')
-    (bundle / 'handoff.json').write_text(json.dumps({
-        'schema_version': 1, 'runs': [{'run_id': 'formal'}],
-    }), encoding='utf-8')
+    (bundle / 'runs/formal/telemetry.jsonl').write_text('')
+    (bundle / 'runs/formal/config.toml').write_text('')
     hashes = {source.relative_to(bundle).as_posix(): digest(source)
               for source in bundle.rglob('*') if source.is_file()}
     (bundle / 'checksums.json').write_text(json.dumps(hashes), encoding='utf-8')
@@ -610,15 +771,22 @@ def test_measured_sample_rejects_contract_or_measurement_mismatches(field):
 @pytest.mark.parametrize('delivery', ['legacy', 'admitted', 'refused'])
 def test_lab_manager_command_agent_round_trip_and_admission(tmp_path, delivery):
     """Real compose/send/admit/command/report; all evidence is synthetic and offline."""
+    constraints = {}
+    if delivery != 'legacy':
+        pack = tmp_path / 'tiny.gguf'
+        pack.write_bytes(b'GGUF synthetic offline admission fixture')
+        doc = _package()['contract']['document']
+        doc['subject']['model']['files'] = [{'name': pack.name, 'size': pack.stat().st_size, 'sha256': digest(pack)}]
+        contract = tmp_path / 'synthetic-contract.json'
+        contract.write_text(json.dumps(doc))
+        constraints = {'contract_revision': str(contract), 'contract_sha256': digest(contract)}
     with Store(tmp_path / 'factory') as store:
         store.create_task({'task_id': 'ifbench', 'objective': 'offline adapter integration',
-                           'contract_id': 'muse-nvfp4-spark-v2'})
+                           'contract_id': 'muse-nvfp4-spark-v2', 'constraints': constraints})
         mailbox = Mailbox(tmp_path / 'mailbox')
         manager = LabManager(store, mailbox, route='mailbox')
         sealed = None
         if delivery != 'legacy':
-            pack = tmp_path / 'tiny.gguf'
-            pack.write_bytes(b'GGUF synthetic offline admission fixture')
             sealed = manager.release('ifbench', pack_files=[pack],
                                      workload=[REPO / spec['repo_path'] for spec in _package()['contract']['document']['inputs'].values()],
                                      launch={'baseline': {
@@ -635,6 +803,7 @@ def test_lab_manager_command_agent_round_trip_and_admission(tmp_path, delivery):
         _schema_validator('lab-task-1.schema.json').validate(package['lab_task'])
         assert bool(package.get('release')) == bool(sealed)
         bundle, supplement = _make_synthetic_bundle(tmp_path)
+        _bind_synthetic_identity(bundle, package)
         command = (f'"{sys.executable}" -m benchmarks.ifbench.lab_adapter '
                    f'{{package}} {{output}} {{payloads}} --bundle "{bundle}" --rev4 "{supplement}"')
         adapter = CommandAdapter(command, tmp_path / 'work', verify_blobs=True)
@@ -814,7 +983,11 @@ def test_offline_failed_gpu_query_is_unknown_not_idle(monkeypatch):
 def _offline_make_run(root, run_id, set_name='formal', status='completed', profiler=False):
     run = root / run_id
     run.mkdir()
-    manifest = {'run_id': run_id, 'set': set_name}
+    package = _package()
+    manifest = {'run_id': run_id, 'set': set_name,
+                'engine': package['subjects']['baseline_engine']['identity'],
+                'checkpoint': {'sha256': {f['name']: f['sha256'] for f in
+                    package['contract']['document']['subject']['model']['files']}}}
     if profiler:
         manifest['profiler'] = {'tool': 'Nsight'}
     (run / 'manifest.json').write_text(json.dumps(manifest))

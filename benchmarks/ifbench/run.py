@@ -1,5 +1,5 @@
 """Orchestration: one run = manifest + server + sampler + probe + benchmarks + token probs + report."""
-import hashlib, json, os, platform, re, shutil, signal, subprocess, time, tomllib
+import hashlib, json, os, platform, re, shlex, shutil, signal, subprocess, time, tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from . import __version__
@@ -115,12 +115,12 @@ def sha256_cached(path, cache_dir):
     key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
     cf = os.path.join(cache_dir, key + ".sha256")
     if os.path.exists(cf):
-        return open(cf).read().strip()
+        return Path(cf).read_text().strip()
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 24), b""):
             h.update(chunk)
-    open(cf, "w").write(h.hexdigest())
+    Path(cf).write_text(h.hexdigest())
     return h.hexdigest()
 
 def checkpoint_files(cfg):
@@ -242,6 +242,15 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         "experts": {k: v for k, v in cfg["_experts"].items()},
         "input_assets": input_assets,
     }
+    command = cfg['server']['command']
+    argv = shlex.split(command) if isinstance(command, str) else command
+    executable = shutil.which(argv[0]) if argv else None
+    if executable and Path(executable).is_file():
+        from .bundle import digest
+        manifest['engine']['executable_sha256'] = digest(Path(executable))
+    release_path = os.environ.get('FACTORY_LAB_RELEASE')
+    if release_path:
+        manifest['release_digest'] = json.loads(Path(release_path).read_text())['digest']
     asset_files = set()
     if cfg.get('tokenizer') and Path(cfg['tokenizer']).is_dir():
         asset_files.update(p for p in Path(cfg['tokenizer']).rglob('*') if p.is_file() and '.cache' not in p.parts)
@@ -266,7 +275,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
             raise ValueError("resume requires a completed, comparable source report")
         prior_benchmarks = {row["benchmark"]: row for row in prior_report["benchmarks"]
                             if row["outcome"] == "ok" and (row.get("scores") or row["benchmark"] == "token_probs")}
-    json.dump(manifest, open(os.path.join(run_dir, "manifest.json"), "w"), indent=2)
+    Path(run_dir, 'manifest.json').write_text(json.dumps(manifest, indent=2))
     rec = Recorder(run_dir, run_id, manifest["engine"]["version"] or cfg["server"].get("engine_name"), ck_id)
     if is_profile:
         rec.comparable = False  # a profiler is attached: never use this run's speed numbers
@@ -288,7 +297,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         prefix = nsys_profile.nsys_command(nsys, pcfg, os.path.abspath(os.path.join(run_dir, "nsys", "profile")))
         manifest["profiler"]["command"] = prefix
         manifest["profiler"]["version"] = sh(f"{nsys} --version")
-        json.dump(manifest, open(os.path.join(run_dir, "manifest.json"), "w"), indent=2)
+        Path(run_dir, 'manifest.json').write_text(json.dumps(manifest, indent=2))
     server = Server(cfg, run_dir, prefix=prefix,
                     finalize_timeout_s=cfg.get("profile", {}).get("finalize_timeout_s", 1800))
     pid_fn = (lambda: server.pid) if not no_server else (lambda: find_pid(cfg["server"].get("pid_match", "llama-server")))
@@ -343,7 +352,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         audit_proxy, audit_url = start_proxy(cfg['server']['base_url'], {},
                                            capture_path=os.path.join(run_dir, 'requests.jsonl'))
         cfg['server']['base_url'] = audit_url
-        log_text = open(server.log_path).read() if os.path.exists(server.log_path) else ""
+        log_text = Path(server.log_path).read_text() if os.path.exists(server.log_path) else ""
         plan = startup_plan_from_log(log_text)
         rec.add("M.startup_memory_plan", plan, source="engine startup log (llama.cpp buffer sizes)")
         gpu = None
@@ -386,8 +395,6 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                 report["status"] = "incomplete: speed probe did not finish all depths"
                 return finish(run_dir, report, rec)
             report["estimate"] = estimate
-            if probe and not any(r["id"] == "L1.failed_requests" for r in rec.records):
-                rec.add("L1.failed_requests", 0, source="speed probe client", note="requests sent by ifbench itself; benchmark tools report their own failures in each outcome")
         if over_budget(estimate):
             report["status"] = f"stopped: estimated {estimate['total_minutes']} min exceeds budget {estimate['budget_minutes']} min"
             return finish(run_dir, report, rec)
@@ -401,6 +408,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                 if name == "token_probs":
                     shutil.copy2(prior_dir / "token_probs.jsonl", run_dir)
                 else:
+                    reuse_benchmark_requests(prior_dir, run_dir, row)
                     bench_dir = Path(run_dir) / "bench" / name
                     shutil.copytree(prior_dir / "bench" / name, bench_dir)
                     row["out_dir"] = str(bench_dir.resolve())
@@ -408,7 +416,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                 continue
             if name == "token_probs":
                 tp = cfg["token_probs"]
-                prompts = [l.strip() for l in open(tp["prompts_file"]) if l.strip()][: tp["n_prompts"]]
+                prompts = [l.strip() for l in Path(tp['prompts_file']).read_text().splitlines() if l.strip()][: tp["n_prompts"]]
                 t0 = time.time()
                 out = token_probs(cfg, prompts, tp["n_tokens"], tp["top_k"])
                 with open(os.path.join(run_dir, "token_probs.jsonl"), "w") as f:
@@ -467,7 +475,7 @@ def analyze_profile(cfg, rec, run_dir, report):
 def reanalyze_profile(run_dir, config=None):
     """Re-derive the Nsight records of a finished profile run from its saved SQLite (no engine, no GPU)."""
     cfg = load(config) if config else _run_config(run_dir)
-    report = json.load(open(os.path.join(run_dir, "report.json")))
+    report = json.loads(Path(run_dir, 'report.json').read_text())
     rec = Recorder.reopen(run_dir, drop_ids=NSYS_IDS)
     analyze_profile(cfg, rec, run_dir, report)
     if str(report.get("status", "")).startswith("incomplete: trace kept"):
@@ -479,7 +487,7 @@ def profile_requests(cfg, rec):
     """Scripted requests for the profile pass. No warm-up: request 1 is the engine's first real request,
     request 2 repeats it exactly (first-occurrence cost = 1 vs 2). Prompt cache off, like the probe."""
     s, p, pcfg = cfg["server"], cfg["probe"], cfg.get("profile", {})
-    seed_text = open(p["filler_text"]).read() if os.path.exists(p.get("filler_text", "")) else "The quick brown fox. " * 50
+    seed_text = Path(p['filler_text']).read_text() if os.path.exists(p.get("filler_text", "")) else "The quick brown fox. " * 50
     reqs = pcfg.get("requests") or [{"label": "first d0", "depth_words": 0, "gen_tokens": 32},
                                     {"label": "repeat d0", "depth_words": 0, "gen_tokens": 32, "same_prompt_as_first": True},
                                     {"label": "d3000", "depth_words": 3000, "gen_tokens": 32}]
@@ -503,20 +511,46 @@ def profile_requests(cfg, rec):
 def _fmt(v, n=1):
     return f"{v:.{n}f}" if isinstance(v, float) else ("" if v is None else str(v))
 
+
+def reuse_benchmark_requests(prior_dir, run_dir, benchmark):
+    """Retain the original request evidence and timestamps for a reused tool window."""
+    path = Path(prior_dir) / 'requests.jsonl'
+    start, end = benchmark.get('t_start'), benchmark.get('t_end')
+    if not path.is_file() or start is None or end is None:
+        raise ValueError('Cannot resume benchmark without its raw request window')
+    records = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    selected = [r for r in records if start <= r.get('t_send_unix', float('inf')) <= end]
+    if not selected:
+        raise ValueError('Cannot resume benchmark without matching raw requests')
+    destination = Path(run_dir) / 'requests.jsonl'
+    existing = [json.loads(line) for line in destination.read_text(encoding='utf-8').splitlines()
+                if line.strip()] if destination.is_file() else []
+    ids = {r.get('request_id') for r in existing}
+    if any(r.get('request_id') in ids for r in selected):
+        raise ValueError('Cannot resume overlapping or duplicate request evidence')
+    with destination.open('a', encoding='utf-8') as stream:
+        for record in selected:
+            stream.write(json.dumps({**record, 'reused_from_run': Path(prior_dir).name}) + '\n')
+
 PROFILE_RUN_GAP = "measured by the timed runs (smoke / baseline); this run has a profiler attached"
 
 def finish(run_dir, report, rec):
     from .requests import summary
     report['request_summary'] = summary(os.path.join(run_dir, 'requests.jsonl'))
+    observed = report['request_summary']
+    rec.add('L1.failed_requests', observed['failed'] if observed['requests'] else None,
+            source='captured requests.jsonl',
+            note='All captured probe and benchmark requests; tools without captured requests remain in benchmark outcomes.')
     sample_path = Path(run_dir) / 'samples.jsonl'
     if sample_path.exists():
         interferers = []
         unknown = False
-        for line in sample_path.open():
-            sample = json.loads(line)
-            if sample.get('pid'):
-                interferers.extend(sample.get('other_gpu_processes') or [])
-            unknown |= sample.get('gpu_compute_processes') is None
+        with sample_path.open() as stream:
+            for line in stream:
+                sample = json.loads(line)
+                if sample.get('pid'):
+                    interferers.extend(sample.get('other_gpu_processes') or [])
+                unknown |= sample.get('gpu_compute_processes') is None
         if interferers or unknown:
             rec.comparable = False
             report['other_workloads_during_run'] = interferers
@@ -527,7 +561,7 @@ def finish(run_dir, report, rec):
     rec.fill_gaps(extra)
     report["coverage"] = {tid: st for tid, (st, _) in rec.coverage().items()}
     report["comparable"] = rec.comparable
-    json.dump(report, open(os.path.join(run_dir, "report.json"), "w"), indent=2, default=str)
+    Path(run_dir, 'report.json').write_text(json.dumps(report, indent=2, default=str))
     lines = [f"# Run {report['run_id']}", "", f"Status: **{report['status']}**",
              f"Comparable (no other GPU workloads, no profiler): **{rec.comparable}**", ""]
     lines += ['## Client request measurements', '', '```json', json.dumps(report['request_summary'], indent=2), '```', '',
@@ -587,7 +621,7 @@ def finish(run_dir, report, rec):
     for tid, (layer, unit, tier) in CATALOG.items():
         st, note = cov.get(tid, ("unavailable", ""))
         lines.append(f"| {tid} | {tier} | {st} | {str(note)[:110]} |")
-    open(os.path.join(run_dir, "report.md"), "w").write("\n".join(lines) + "\n")
+    Path(run_dir, 'report.md').write_text("\n".join(lines) + "\n")
     print(f"run dir: {run_dir}\nstatus: {report['status']}")
     return run_dir
 

@@ -9,6 +9,7 @@ analyze : analyze(trace, cfg, baseline_run, out_dir) -> routing.json, routing.md
 """
 import glob, heapq, json, os
 from collections import defaultdict, OrderedDict
+from pathlib import Path
 from .engine import filler_prompt
 from .gguf_info import read_header
 from .telemetry import Recorder
@@ -18,13 +19,13 @@ def routing_prompts(baseline_dir, cfg, n_gsm8k=10):
     """The baseline's own prompts: 20 token-probability prompts (64 tokens), the first n GSM8K prompts
     (128 tokens) and the speed probe's depth-0 prompt (128 tokens)."""
     out = []
-    for line in open(os.path.join(baseline_dir, "token_probs.jsonl")):
+    for line in Path(baseline_dir, 'token_probs.jsonl').read_text().splitlines():
         r = json.loads(line)
         out.append({"id": f"tp{r['i']:02d}", "prompt": r["prompt"], "n_predict": cfg["token_probs"]["n_tokens"]})
     samples = sorted(glob.glob(os.path.join(baseline_dir, "bench", "gsm8k*", "**", "samples_gsm8k*.jsonl"), recursive=True))
     if samples:
         seen = set()
-        for line in open(samples[-1]):
+        for line in Path(samples[-1]).read_text().splitlines():
             r = json.loads(line)
             if r["doc_id"] in seen:
                 continue
@@ -33,7 +34,7 @@ def routing_prompts(baseline_dir, cfg, n_gsm8k=10):
             if len(seen) >= n_gsm8k:
                 break
     p = cfg["probe"]
-    seed = open(p["filler_text"]).read()
+    seed = Path(p['filler_text']).read_text()
     out.append({"id": "probe0", "prompt": filler_prompt(p["new_prompt_words"], seed) + "\n\nSummarize the text above.",
                 "n_predict": 128})
     return out
@@ -55,9 +56,10 @@ def expert_bytes(files):
 
 def load_trace(path):
     rows, done = [], []
-    for line in open(path):
-        r = json.loads(line)
-        (done if "prompt_done" in r else rows).append(r)
+    with open(path) as stream:
+        for line in stream:
+            r = json.loads(line)
+            (done if "prompt_done" in r else rows).append(r)
     return rows, done
 
 
@@ -151,13 +153,13 @@ def analyze(trace_path, cfg, files, out_dir, baseline_dir=None, budgets_gib=(8, 
     res["per_layer_prefill_counts"] = {str(l): dict(sorted(counts["prefill"][l].items())) for l in layers}
     # sanity: the trace program's greedy text vs the engine's recorded token-probability text (same prompts)
     if baseline_dir and os.path.exists(os.path.join(baseline_dir, "token_probs.jsonl")):
-        ref = {f"tp{json.loads(l)['i']:02d}": json.loads(l).get("text") or "" for l in open(os.path.join(baseline_dir, "token_probs.jsonl"))}
+        ref = {f"tp{json.loads(l)['i']:02d}": json.loads(l).get("text") or "" for l in Path(baseline_dir, 'token_probs.jsonl').read_text().splitlines()}
         pairs = [(d["text"], ref[d["prompt_done"]]) for d in done if d["prompt_done"] in ref]
         same = sum(1 for a, b in pairs if a.strip() and (a.startswith(b[:40]) or b.startswith(a[:40])))
         res["text_check"] = {"prompts": len(pairs), "same_start_as_engine": same,
                              "note": "first 40 characters of the greedy continuation agree with llama-server's recorded text"}
     res["timing"] = [{k2: d[k2] for k2 in ("prompt_done", "prompt_tokens", "generated_tokens", "prefill_s", "decode_s")} for d in done]
-    json.dump(res, open(os.path.join(out_dir, "routing.json"), "w"), indent=1)
+    Path(out_dir, 'routing.json').write_text(json.dumps(res, indent=1))
     run_id = os.path.basename(os.path.normpath(out_dir))
     rec = Recorder(out_dir, run_id, "llama-expert-trace (same llama.cpp commit)", None)
     rec.add("L4.expert_selection", {k2: res[k2] for k2 in ("prompts", "decode_tokens", "prefill_tokens", "decode", "prefill")} | {"file": "routing.json"},
@@ -174,6 +176,6 @@ def analyze(trace_path, cfg, files, out_dir, baseline_dir=None, budgets_gib=(8, 
     lines += [f"| {r['budget_gib']} | {r['slots_per_layer']} | {r['lru_hit_pct']} | {r['optimal_hit_pct']} |" for r in replay]
     if "text_check" in res:
         lines += ["", f"Text check: {res['text_check']['same_start_as_engine']} of {res['text_check']['prompts']} prompts start like the engine's recorded output."]
-    open(os.path.join(out_dir, "routing.md"), "w").write("\n".join(lines) + "\n")
+    Path(out_dir, 'routing.md').write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     return res

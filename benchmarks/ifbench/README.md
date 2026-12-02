@@ -63,6 +63,10 @@ The full template's llama-benchy command names a pinned public book URL. For a
 network-isolated live run, provision that text and use a local text source
 supported by the installed tool, checking its CLI before changing the template.
 Offline bundle conversion and verification do not follow that URL.
+For example, serve the pre-provisioned book with `python -m http.server 8090
+--bind 127.0.0.1 --directory "$IFBENCH_CORPUS_DIR"` and change the template's
+three `--book-url` arguments to `http://127.0.0.1:8090/1661.txt` before an
+isolated live run. Keep the corpus bytes pinned; a different book changes the workload.
 
 Install `pidstat` with the host's `sysstat` package, for example
 `sudo apt-get install sysstat` on Ubuntu. Install Nsight Systems' Linux Arm SBSA
@@ -275,6 +279,34 @@ addition to the three measured requests needs a curated selection or a separate
 measured window. The fallback does not guess which extra requests to discard.
 
 The adapter uses only the Python standard library and the local `ifbench` package.
+Its supported contract is `muse-nvfp4-spark-v2`, with the documented draft compact
+thresholds. Live adapter mode defaults to `--set compact`; full reference sets
+remain standalone ifbench workloads, not measurements for this compact contract.
+Other contract IDs are rejected explicitly. General contract-driven extraction
+and threshold evaluation are outside this adapter's current scope.
+
+Before reporting, each arm's bundle must identify the requested executable
+SHA256 (or container image ID) and the contract's exact checkpoint file hashes.
+Attached subject payload bytes are rehashed. Release packages additionally need
+matching bundle `release_digest`, release pack hashes, and any supplied admission
+identity. Missing or mismatched identity fails explicitly; legacy bundles without
+this metadata must be recollected or supplied with authentic collection-time
+identity evidence, never filled from the requested package merely to pass checks.
+New live runs record the launched executable SHA256 and supplied release digest.
+Checksums establish file integrity; matching manifest identities are recorded
+collection evidence, not cryptographic attestation of execution.
+
+Memory coverage retains per-window observations and uses the minimum available
+memory and maximum host/GPU memory across eligible windows. Simulation and
+diagnostic observations cannot supply formal measurements, including curated
+selection mode. `L1.failed_requests` counts all captured requests at run finish;
+external tools without captured requests retain their separate benchmark outcomes.
+Resumed benchmarks retain their original raw requests, timestamps and source run;
+missing raw evidence prevents reuse. Malformed statistics files fail explicitly.
+
+The standalone collectors and analysis modules intentionally avoid importing M2
+labkit or Nsight helpers, preserving offline standard-library-only use and portable
+bundles. The Lab adapter is the protocol boundary to M2.
 M2's `CommandAdapter` admits an optional package `release` before invoking the
 command; `LabAgent` then adds the corresponding `admission` receipt to the report.
 No `lab_control` module is required. Offline conversion performs no model launch

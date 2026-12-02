@@ -314,16 +314,19 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
         }
 
     def measured(document: dict[str, Any], key: str) -> Any:
+        from .bundle import merge_telemetry
         record = document.get(key) or {}
-        if not isinstance(record, dict) or record.get('status') != 'ok':
+        if (not isinstance(record, dict)
+                or record.get('measurement_kind') in {'simulation', 'diagnostic'}):
             return None
-        if eligible_runs is not None:
-            evidence = record.get('evidence')
-            if evidence not in {f'runs/{run_id}/telemetry.jsonl' for run_id in eligible_runs}:
-                return None
-            if record.get('measurement_kind') in {'simulation', 'diagnostic'}:
-                return None
-        return record.get('value')
+        records = record.get('observations', [record])
+        if not isinstance(records, list):
+            return None
+        allowed = None if eligible_runs is None else {f'runs/{rid}/telemetry.jsonl' for rid in eligible_runs}
+        records = [r for r in records if isinstance(r, dict) and r.get('status') == 'ok'
+                   and r.get('measurement_kind') not in {'simulation', 'diagnostic'}
+                   and (allowed is None or r.get('evidence') in allowed)]
+        return merge_telemetry(key, records).get('value')
 
     gpu_ws = measured(coverage, 'M.gpu_working_set')
     if _finite_number(gpu_ws):
@@ -547,6 +550,89 @@ def build_lab_report(
     return report
 
 
+def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
+                              payloads: dict[str, Any]) -> None:
+    """Bind the measured engine and weights to the requested arm; unknown is an error."""
+    from .bundle import digest
+    subject_name = package['lab_task']['arms'][arm]['subject']
+    subject = package['subjects'][subject_name]
+    requested = package['lab_task']['subjects'][subject_name]
+    if subject.get('identity') != requested.get('identity') or subject.get('kind') != requested.get('kind'):
+        raise ValueError(f'{arm}: sealed subject identity differs from lab task')
+    payload = subject.get('payload')
+    if payload:
+        local = payloads.get(subject_name) or {}
+        path = Path(local.get('path', ''))
+        if (not path.is_file() or digest(path) != payload['sha256']
+                or path.stat().st_size != payload['size'] or local.get('sha256') != payload['sha256']):
+            raise ValueError(f'{arm}: subject payload is missing or differs from sealed bytes')
+    identity = subject.get('identity') or {}
+    release = package.get('release') or {}
+    document = release.get('document') or {}
+    expected_files = (package['contract']['document'].get('subject', {}).get('model') or {}).get('files') or []
+    receipt_path = os.environ.get('FACTORY_LAB_ADMISSION')
+    receipt = _read_json(Path(receipt_path)) if receipt_path and release else None
+    if receipt and (receipt.get('decision') != 'admitted'
+                    or receipt.get('release_digest') != release.get('digest')
+                    or receipt.get('package_id') != package['package_id']
+                    or receipt.get('contract_sha256') != package['contract']['sha256']):
+        raise ValueError(f'{arm}: admission identity differs from the package')
+    formal = 0
+    for row in _read_json(bundle / 'handoff.json').get('runs', []):
+        if (row.get('status') != 'completed' or row.get('comparable') is not True
+                or row.get('profiler_attached') is not False):
+            continue
+        rid = row.get('run_id')
+        run = (bundle / 'runs' / str(rid)).resolve()
+        if not rid or not run.is_relative_to((bundle / 'runs').resolve()):
+            raise ValueError('Unsafe run identity path')
+        manifest = _read_json(run / 'manifest.json')
+        report = _read_json(run / 'report.json')
+        if (report.get('status') != 'completed' or report.get('comparable') is not True
+                or report.get('profile') is not None or manifest.get('profiler')):
+            continue
+        formal += 1
+        engine = manifest.get('engine') or {}
+        if not isinstance(engine, dict):
+            raise ValueError(f'{arm}: missing engine identity')
+        executable = identity.get('executable_sha256')
+        image = identity.get('id') if subject['kind'] == 'container_image' else None
+        build = (payloads.get(subject_name) or {}).get('build') or {}
+        executable = executable or build.get('executable_sha256')
+        image = image or build.get('image_id')
+        if not (executable or image):
+            raise ValueError(f'{arm}: subject has no verifiable executable or image identity')
+        if executable and engine.get('executable_sha256') != executable:
+            raise ValueError(f'{arm}: bundle executable identity does not match requested subject')
+        if image and engine.get('image') != image:
+            raise ValueError(f'{arm}: bundle image identity does not match requested subject')
+        hashes = (manifest.get('checkpoint') or {}).get('sha256') or {}
+        if not isinstance(hashes, dict):
+            raise ValueError(f'{arm}: missing checkpoint identity hashes')
+        def filename(name):
+            return str(name).replace('\\', '/').rsplit('/', 1)[-1]
+        observed = {filename(name): value for name, value in hashes.items()}
+        if len(observed) != len(hashes):
+            raise ValueError(f'{arm}: ambiguous checkpoint identity filenames')
+        for label, files in [('contract model', expected_files),
+                             ('release pack', (document.get('pack') or {}).get('members') or [])]:
+            if files and observed != {filename(f['name']): f['sha256'] for f in files}:
+                raise ValueError(f'{arm}: checkpoint identity differs from {label}')
+        if release:
+            if manifest.get('release_digest') != release.get('digest'):
+                raise ValueError(f'{arm}: bundle release identity is missing or mismatched')
+            released_exe = ((document.get('engine') or {}).get('executable') or {}).get('sha256')
+            if released_exe and engine.get('executable_sha256') != released_exe:
+                raise ValueError(f'{arm}: executable identity differs from release')
+            released_image = ((document.get('engine') or {}).get('config') or {}).get('digest')
+            if released_image and engine.get('image') != released_image:
+                raise ValueError(f'{arm}: image identity differs from release')
+            if receipt and receipt.get('executable_sha256') and engine.get('executable_sha256') != receipt['executable_sha256']:
+                raise ValueError(f'{arm}: executable identity differs from admission')
+    if not formal and (bundle / 'preflight/final-baseline-selection.json').exists():
+        raise ValueError(f'{arm}: curated bundle has no eligible run proving subject identity')
+
+
 def run_command_adapter(
     package_path: Path,
     output_dir: Path,
@@ -557,16 +643,21 @@ def run_command_adapter(
     arm_bundles: dict[str, Path] | None = None,
     arm_rev4_dirs: dict[str, Path] | None = None,
     config_path: Path | None = None,
-    set_name: str = 'smoke',
+    set_name: str = 'compact',
 ) -> dict[str, Any]:
     """Execute the CommandAdapter contract: read package, write report.json + files/."""
     package = _read_json(package_path)
+    payloads = _read_json(payloads_path) if payloads_path else {}
+    if not isinstance(payloads, dict):
+        raise ValueError('payloads must map subject names to local payload records')
     task_arms = list(package['lab_task']['arms'])
     bundles = dict(arm_bundles or {})
     supplements = dict(arm_rev4_dirs or {})
     if len(task_arms) != 1 and (bundle_dir is not None or rev4_dir is not None or config_path is not None):
         raise ValueError('A multi-arm task requires --arm-bundle arm=PATH (and --arm-rev4 arm=PATH); '
                          '--bundle, --rev4 and --config are single-arm options')
+    if (package.get('contract') or {}).get('id') != 'muse-nvfp4-spark-v2':
+        raise ValueError('This adapter implements the muse-nvfp4-spark-v2 compact contract only')
     if bundles and (bundle_dir is not None or config_path is not None or rev4_dir is not None):
         raise ValueError('Use either per-arm bundles/supplements or single-arm --bundle/--config/--rev4')
     unknown = (set(bundles) | set(supplements)) - set(task_arms)
@@ -612,6 +703,8 @@ def run_command_adapter(
         raise ValueError('Provide --arm-bundle / IFBENCH_ARM_BUNDLES, '
                          '--bundle / IFBENCH_BUNDLE or --config / IFBENCH_CONFIG')
 
+    for arm, path in bundles.items():
+        _validate_bundle_identity(package, arm, path, payloads)
     extracted_by_arm = {
         arm: _extract_bundle_metrics(path, rev4_dir=supplements.get(arm))
         for arm, path in bundles.items()
@@ -692,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
                         help='rev4 supplement for one arm (env: IFBENCH_ARM_REV4_DIRS JSON)')
     parser.add_argument('--config', type=Path, default=Path(os.environ['IFBENCH_CONFIG']) if os.environ.get('IFBENCH_CONFIG') else None,
                         help='ifbench TOML config for live execution mode')
-    parser.add_argument('--set', dest='set_name', default=os.environ.get('IFBENCH_SET', 'smoke'),
+    parser.add_argument('--set', dest='set_name', default=os.environ.get('IFBENCH_SET', 'compact'),
                         help='ifbench config set name for live execution mode')
     args = parser.parse_args(argv)
     try:
