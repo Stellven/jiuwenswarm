@@ -642,6 +642,16 @@ def test_bug2_build_roles_and_deliver_ship_ref_with_pack_retention():
     assert 'sources' not in {o['name'] for o in by_id['build_nvfp4_pack']['outputs']}
     assert 'sources' not in {o['name'] for o in by_id['build_q2_pack']['outputs']}
 
+    # The final Q2 compiler must seal hashed shard identities for measurement and delivery.
+    # The intermediate NVFP4 pack keeps its own format and check policy.
+    q2_checker = next(row for entry in by_id['build_q2_pack']['ccs'] for row in entry['checker']['tools']
+                      if row['outputs'] == ['compiled_pack'])
+    assert q2_checker['inputs'] == {'target': 'q2_k', 'hash': True}
+    assert q2_checker['seal'] == 'manifest'
+    nvfp4_checker = next(row for entry in by_id['build_nvfp4_pack']['ccs'] for row in entry['checker']['tools']
+                         if row['outputs'] == ['compiled_pack'])
+    assert 'inputs' not in nvfp4_checker and 'seal' not in nvfp4_checker
+
     # 4. Candidate build carries O99
     cand_crit = ' '.join(by_id['build_candidate']['outputs'][0]['criteria'])
     assert '[O99]' in cand_crit
