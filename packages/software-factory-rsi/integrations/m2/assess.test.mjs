@@ -7,8 +7,13 @@ import { main } from '../../rsi/cli/index.js';
 import { Store } from '../../rsi/store/index.js';
 import { createTTFTFixture } from './test-support/ttft-fixture.mjs';
 
-test('assess admits one independently reproduced TTFT opportunity and rechecks the five conditions on replay', async t => {
-  const fixture = await createTTFTFixture(t);
+const decodeThroughput = {
+  quantity:'decode_tokens_per_second', unit:'tokens/s', boundary:'server_decode_after_first_token',
+  aggregation:'median', direction:'higher',
+};
+
+async function testAssessment(t, metric) {
+  const fixture = await createTTFTFixture(t, {metric});
   const {directory, measurementMapping, developmentRunIds, reproduction} = fixture;
   const factory = join(directory, 'source'), workspace = join(directory, 'controller');
   mkdirSync(factory);
@@ -91,4 +96,7 @@ test('assess admits one independently reproduced TTFT opportunity and rechecks t
   assert.ok(verifier.unavailable.some(gap => /Verifier request/.test(gap.reason)));
   assert.equal(verifier.inspections[0].revision,revision);
   assert.equal(verifier.inspections[0].run_decision,'unavailable');
-});
+}
+
+test('assess admits one independently reproduced TTFT opportunity and rechecks the five conditions on replay', t => testAssessment(t));
+test('assess uses a positive normalized headroom for a reproduced lower-throughput regression', t => testAssessment(t, decodeThroughput));

@@ -61,3 +61,34 @@ the report’s skipped tests. Confirm mandatory checks from those rows and the
 applicable target profile before opening an opportunity. A passed measurement
 comparison alone does not confirm a successful reproduction or mandatory
 behavior.
+
+Runs with a native RSI reproduction request are available as independent
+reproduction measurements through `readComparison`. They are excluded from
+recurrence measurements and baseline selection.
+
+## Reviewed metric mapping
+
+Use `software-factory-rsi/m2-metric-mapping/1` for an explicit metric mapping.
+Keep the same pair structure and five condition references. Both selectors must
+give matching `quantity`, `unit`, `boundary`, `aggregation`, and `direction`
+from the approved definitions. Use `request: null` when the report cell has no
+named request. Keep `profiler_attached: false` and pin the benchmark timing
+window, warmup and workload configuration in `protocol_ref`.
+
+| Quantity | Unit | Boundary | Aggregation | Direction |
+| --- | --- | --- | --- | --- |
+| `client_ttft_ms` | `ms` | `client_send_to_first_streamed_token` | `median` | `lower` |
+| `decode_tokens_per_second` | `tokens/s` | `server_decode_after_first_token` | `median` | `higher` |
+| `decode_ms_per_token` | `ms/token` | `server_eval_decode` | `single` | `lower` |
+| `sampled_peak_memory_bytes` | `bytes` | `engine_process_group_during_measurement` | `single` | `lower` |
+
+The Star DeepSeek v2 contract measures throughput over server-timed tokens
+generated after the first token. The development Lab queue reports latency
+from the engine's evaluation timing as one `decode_ms_per_token` value. The
+adapter reads each native quantity directly and requires matching timing
+semantics for recurrence, baseline and reproduction. A median uses measured
+raw samples or a value reported explicitly as a median. A single result
+requires the report's `statistic: "single"` and one observed value. For a
+reproduced regression, headroom is the positive gap divided by the worse
+value for a lower-is-better metric or by the better value for a higher-is-better
+metric. The existing TTFT mapping schema remains supported.

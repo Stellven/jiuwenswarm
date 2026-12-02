@@ -8,7 +8,7 @@ const named = value => typeof value === 'string' && value.trim().length > 0;
 const identity = ref => canonicalJSON([ref.id, ref.sha256]);
 
 // A retry reuses the original timestamp and verifies the retained artifact bytes.
-function retain(controller, kind, payload, refs = [], role = 'controller') {
+export function retain(controller, kind, payload, refs = [], role = 'controller') {
   const { store, factoryId } = controller;
   const id = 'm2/' + digest({factoryId, kind, payload, refs, role});
   return store.transaction(() => {
@@ -23,7 +23,7 @@ function retain(controller, kind, payload, refs = [], role = 'controller') {
   });
 }
 
-const artifact = (controller, type, content, refs, role) =>
+export const artifact = (controller, type, content, refs, role) =>
   retain(controller, 'artifact', {artifact_type:type, content}, refs, role);
 
 function reviewTargets(review) {
@@ -47,7 +47,7 @@ function reviewTargets(review) {
   return targets;
 }
 
-function localSignal(controller, run, signal, target) {
+export function localSignal(controller, run, signal, target) {
   const targetRef = retain(controller, 'target', {
     object_id:target.id, scope:'factory', mutable_paths:[], protected_paths:target.paths, effect_class:'read_only',
     target_kind:target.kind, reviewed_target_ref:target.target_ref, factory_revision:target.factory_revision,
@@ -77,14 +77,14 @@ function parentPassed(source, required) {
   return missing ? null : true;
 }
 
-async function reproductionRef(controller, adapter, candidate, target) {
+export async function reproductionRef(controller, adapter, candidate, target, {inputsRef, guards = []} = {}) {
   const pair = target.reproduction;
   if (!pair) return {ref:null, gap:'No independent reproduction selected in the review'};
   let comparison;
   try {
     validateReference(pair.target_ref);
     if (identity(pair.target_ref) !== identity(target.target_ref)) return {ref:null, gap:'Reproduction selects another target'};
-    comparison = await adapter.readComparison(pair);
+    comparison = await adapter.readComparison(pair, guards);
   }
   catch (error) { return {ref:null, gap:error.message}; }
   const {run, measurement, baseline} = comparison;
@@ -93,19 +93,37 @@ async function reproductionRef(controller, adapter, candidate, target) {
   if (key !== candidate.key || candidate.runs.includes(run.id) || run.id === baseline.run_id) {
     return {ref:null, gap:'Reproduction requires a distinct run with the same parent, baseline and measurement conditions'};
   }
-  const inputs = artifact(controller, 'm2_approved_development_inputs', {
-    workload:measurement.metric.conditions.workload, request:measurement.result.request,
-    run_id:run.id, evidence_ref:measurement.evidence_ref,
+  const inputContent = {
+    workload:measurement.metric.conditions.workload, request:measurement.metric.conditions.workload_request,
+    run_id:run.id,
+  };
+  if (inputsRef) {
+    try {
+      const inputs = controller.store.resolve(inputsRef);
+      if (inputs.kind !== 'artifact' || inputs.visibility !== 'development' || inputs.producer.role !== 'controller' ||
+          inputs.factory_id !== controller.factoryId || inputs.payload.artifact_type !== 'm2_approved_development_inputs' ||
+          canonicalJSON(inputs.payload.content) !== canonicalJSON(inputContent)) {
+        return {ref:null, gap:'Reproduction inputs differ from the approved development inputs'};
+      }
+    } catch (error) { return {ref:null, gap:error.message}; }
+  }
+  const inputs = inputsRef ?? artifact(controller, 'm2_approved_development_inputs', {
+    ...inputContent, evidence_ref:measurement.evidence_ref,
   });
-  const delta = measurement.metric.value - baseline.metric.value;
+  const higherIsBetter = measurement.metric.direction === 'higher';
+  const worse = higherIsBetter ? measurement.metric.value : baseline.metric.value;
+  const better = higherIsBetter ? baseline.metric.value : measurement.metric.value;
+  const delta = better - worse;
+  const guardFailed = comparison.guardResults?.some(row => !row.passed);
+  const parent_mandatory_passed = guardFailed ? false : parentPassed(comparison, target.mandatory_checks);
   const ref = artifact(controller, 'rsi_opportunity_reproduction', {
     candidate_id:candidate.id, comparison_key:key, run_id:run.id, parent_ref:candidate.target_ref,
     environment_ref:signal.environment_ref, inputs_ref:inputs, inputs_approved:true,
-    symptom_reproduced:delta > 0, headroom:delta > 0 ? delta / measurement.metric.value : null,
-    parent_mandatory_passed:parentPassed(comparison, target.mandatory_checks),
+    symptom_reproduced:delta > 0, headroom:delta > 0 ? delta / better : null,
+    parent_mandatory_passed, ...(guards.length ? {numeric_guards:comparison.guardResults} : {}),
     provenance:'normalized_from_observed_lab_report', measurement, baseline,
   }, [candidate.target_ref, signal.environment_ref, inputs, signal.profile_ref, ...signal.evidence_refs], 'lab');
-  return {ref, gap:null};
+  return {ref, gap:null, symptom_reproduced:delta > 0, parent_mandatory_passed};
 }
 
 /** Operator-owned entry point. Writes only the separate RSI controller store. */
