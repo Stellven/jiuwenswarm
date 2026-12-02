@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { createRecord } from '../records/index.js';
+import { createRecord, digest } from '../records/index.js';
+import { sameRef } from '../adapters/index.js';
 import { proposerHistory, retirementCandidates } from '../store/ledger.js';
-import { observe, rankOpportunities, diagnose, freezeExperiment } from './evidence.js';
+import { observe, comparisonKey, checkOpportunityBudget, rankOpportunities, diagnose, freezeExperiment } from './evidence.js';
 import { validatePairedConfirmation } from './improver.js';
 import { resolveSkillRef } from '../skills/index.js';
 export * from './evidence.js';
@@ -14,6 +15,8 @@ const stageSkill={diagnose:'diagnose',prepareSession:'make-change',makeChange:'m
 /** Reviewed integrations inject capabilities; factory text is never imported.
  * planModel supplies visible immutable context refs and budget upper bounds.
  * planOperation supplies exact refs/cost/deadline/key; the controller journals it.
+ * planOpportunityBudget returns remaining diagnosisCost and sessionCost by phase.
+ * readOpportunityReproduction supplies a retained independent evidence reference.
  * readOperation reconciles an existing key and must never submit another job. */
 export async function runLoop({controller,profile,capabilities={},ledger=()=>[],opportunities=[],skillRefs=[],mapRef,signal,onEvent=()=>{}}) {
  const report={status:'stopped',cycles:[],boundary:null,reason:null,transfer_claim:'not_claimed'};
@@ -167,10 +170,12 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   return {session_id:id,outcome:s.status};
  }
  async function sessionCycle(opportunity,scope='factory') {
-  const prepared=await model('prepareSession',{opportunity,scope},scope);
+  const prepared=await model('prepareSession',{opportunity,scope,
+    ...(opportunity.opportunityRef?{opportunityRef:opportunity.opportunityRef}:{})},scope);
   if(prepared.scope!==scope)throw new Error('Prepared session scope mismatch');
   const authorized=opportunity.diagnosis?.authorized_component;
   if(authorized?.id&&(prepared.targetRef.id!==authorized.id||prepared.targetRef.sha256!==authorized.sha256))throw new Error('Session target differs from retained diagnosis authorization');
+  if(opportunity.profile_ref&&!sameRef(prepared.profileRef,opportunity.profile_ref))throw new Error('Session profile differs from the opportunity opening profile');
   const frozen={...prepared,symptom:opportunity.symptom};
   if(opportunity.memory_entry_id)frozen.memoryEntryId=opportunity.memory_entry_id;
   if(scope==='improver')frozen.supportingPolicyClauses=opportunity.supporting_policy_clauses;
@@ -178,21 +183,92 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   if(opportunity.diagnosis?.new_diagnosis_ref)frozen.diagnosisRef=opportunity.diagnosis.new_diagnosis_ref;
   controller.startSession(frozen);return continueSession(prepared.id);
  }
+ // These two capabilities belong to the reviewed host. Model diagnosis and
+ // interpretation are downstream consumers of the independently opened case.
+ async function opening(candidate,{receipt,sessionId,phase='diagnosis'}={}) {
+  const context={candidate,phase,...(sessionId?{sessionId}:{}),
+    ...(receipt?.visible_export_ref?{visibleExportRef:receipt.visible_export_ref}:{})};
+  const costs=await capabilities.planOpportunityBudget?.(context);
+  const supplied=await capabilities.readOpportunityReproduction?.(context);
+  const reproductionRef=supplied===undefined ? receipt?.reproduction_evidence_ref??receipt?.visible_export_ref : supplied;
+  return controller.openObservedOpportunity(candidate,reproductionRef,{
+    diagnosisCost:costs?.diagnosisCost,sessionCost:costs?.sessionCost,sessionId
+  });
+ }
+ async function retainDecision(candidate,opened,{sessionId,visibleExportRef}={}) {
+  const inputKey=digest([candidate.id,candidate.runs,opened.decision.opening.reproduction.evidence_ref]);
+  const prior=controller.store.events({type:'observed_opportunity_diagnosed'}).findLast(event=>
+    event.payload.factory_id===controller.factoryId&&event.payload.input_key===inputKey&&
+    (!visibleExportRef||sameRef(event.payload.visible_export_ref,visibleExportRef)));
+  if(prior) {
+    const opportunityRef=prior.payload.decision_ref;
+    return {decision:controller.store.resolve(opportunityRef).payload,opportunityRef};
+  }
+  const evidence=await model(visibleExportRef?'interpretResults':'diagnose',
+    {opportunityRef:opened.ref,...(visibleExportRef?{visible_export_ref:visibleExportRef}:{})},'factory',sessionId);
+  const decision=diagnose(opened.decision,evidence,profile,ledger());
+  if(decision.decision==='START') {
+    const retained=controller.buildContext('orchestrator',[decision.diagnosis.new_diagnosis_ref])[0];
+    if(retained.factory_id!==controller.factoryId) throw new Error('Retained diagnosis belongs to another factory');
+  }
+  decision.memory_entry_id=decision.decision==='START'?controller.recordMemoryDiagnosis(opened.ref,decision.diagnosis):null;
+  const openingEvidenceRef=decision.opening.reproduction.evidence_ref;
+  const opportunityRef=save('opportunity',{...decision,source_opportunity_ref:opened.ref},[opened.ref,openingEvidenceRef]);
+  controller.store.appendEvent('observed_opportunity_diagnosed',{factory_id:controller.factoryId,input_key:inputKey,
+    visible_export_ref:visibleExportRef??null,decision_ref:opportunityRef});
+  return {decision,opportunityRef};
+ }
+ async function publishDecision(decision) {
+  opportunities.push(decision);
+  await emit('opportunity',decision);
+ }
+ async function startFromDecision(candidate,{decision,opportunityRef}) {
+  if(decision.decision!=='START') return false;
+  await advance();
+  if(!['A2','A3','A4'].includes(controller.status().level)) return false;
+  const attempted=Object.values(controller.status().sessions).some(session=>
+    !session.diagnostic&&session.opportunityRef&&
+    controller.store.resolve(session.opportunityRef).payload.id===candidate.id&&
+    sameRef(session.diagnosisRef,decision.diagnosis.new_diagnosis_ref));
+  if(attempted) return false;
+  const remaining=await opening(candidate,{phase:'session'});
+  if(!remaining.ref) {
+    await publishDecision(remaining.decision);
+    return false;
+  }
+  if(remaining.decision.opening.budget.autonomy_level==='A1') return false;
+  const result=await sessionCycle({...decision,opportunityRef});
+  report.cycles.push(result);
+  await emit('cycle',result);
+  await publishDecision({...decision,closed_at:new Date(controller.now()).toISOString(),session_id:result.session_id,outcome:result.outcome});
+  return true;
+ }
  async function continueDiagnostic(s) {
   activeSession=s.id;
   if(s.paused)throw new BoundaryStop('diagnostic_reconciliation','Diagnostic session is paused');
   if(!s.opportunityRef||!s.experimentRequestRef)throw new BoundaryStop('diagnostic_reconciliation','Diagnostic session lacks frozen opportunity or request references');
   const original=controller.store.resolve(s.opportunityRef).payload;
-  const result=existingReceipt(s.id,'submit_lab_experiment')??await mutate('submit_lab_experiment',{sessionId:s.id,requestRef:s.experimentRequestRef,stage:'diagnostic'});
+  let result=existingReceipt(s.id,'submit_lab_experiment');
+  if(!result) {
+    const costs=await capabilities.planOpportunityBudget?.({candidate:original,sessionId:s.id,phase:'diagnostic'});
+    const budget=checkOpportunityBudget({...costs,state:controller.status(),now:controller.now(),sessionId:s.id});
+    if(budget.status!=='passed')throw new BoundaryStop('budget',budget.reason);
+    result=await mutate('submit_lab_experiment',{sessionId:s.id,requestRef:s.experimentRequestRef,stage:'diagnostic'});
+  }
   if(!result.visible_export_ref)throw new BoundaryStop('visible_evidence','Lab did not supply a development-visible evidence export');
-  const evidence=await model('interpretResults',{opportunityRef:s.opportunityRef,visible_export_ref:result.visible_export_ref},'factory',s.id);
-  const decision=diagnose(original,evidence,profile,ledger());
-  decision.memory_entry_id=decision.decision==='START'?controller.recordMemoryDiagnosis(s.opportunityRef,decision.diagnosis):null;
-  const finalRef=save('opportunity',{...decision,source_opportunity_ref:s.opportunityRef},[s.opportunityRef]);
-  if(result.sound_diagnosis_evidence_ref)controller.recordSoundDiagnosis(s.opportunityRef,result.sound_diagnosis_evidence_ref);
-  controller.finishSession(s.id,'NO_IMPROVEMENT',{reason:'Diagnostic experiment recorded; no reusable child changed',opportunityRef:finalRef});activeSession=null;
-  await emit('opportunity',decision);opportunities.push(decision);
-  return {decision,opportunityRef:finalRef};
+  const opened=original.key&&comparisonKey(original,original)===original.key
+    ? await opening(original,{receipt:result,sessionId:s.id,phase:'interpretation'})
+    : {ref:null,decision:{...original,status:'candidate',decision:'NEEDS_REVIEW',reason:'Prior diagnostic has no canonical comparison identity'}};
+  const resolved=opened.ref
+    ? await retainDecision(original,opened,{sessionId:s.id,visibleExportRef:result.visible_export_ref})
+    : {decision:opened.decision,opportunityRef:s.opportunityRef};
+  if(original.status==='open'&&original.diagnosis?.mechanism&&result.sound_diagnosis_evidence_ref&&
+     !controller.status().soundDiagnoses.some(entry=>sameRef(entry.opportunityRef,s.opportunityRef))) {
+    controller.recordSoundDiagnosis(s.opportunityRef,result.sound_diagnosis_evidence_ref);
+  }
+  controller.finishSession(s.id,'NO_IMPROVEMENT',{reason:'Diagnostic experiment recorded; no reusable child changed',opportunityRef:resolved.opportunityRef});activeSession=null;
+  await publishDecision(resolved.decision);
+  return startFromDecision(original,resolved);
  }
  async function reconcileOutstanding() {
   for(const op of Object.values(controller.status().operations))if(['intent','outcome_unknown','running','pending','queued'].includes(op.status)) {
@@ -221,35 +297,42 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
    if(state.readiness.read_runs?.status!=='verified')throw new BoundaryStop('read_runs','Finished-run reading is not verified');
    const observed=observe(await need('readRuns')({finished_only:true,visibility:'development'}),profile);await emit('observed',observed);
    await emit('retirement_candidates',retirementCandidates(ledger(),profile));
-   let worked=false;
-   for(const op of rankOpportunities(observed.opportunities,ledger())) {
-    const opRef=save('opportunity',op);
-    let evidence=await model('diagnose',{opportunityRef:opRef});
-    let decision=diagnose(op,evidence,profile,ledger());
-    decision.memory_entry_id=decision.decision==='START'?controller.recordMemoryDiagnosis(opRef,decision.diagnosis):null;
-    const decisionRef=save('opportunity',{...decision,source_opportunity_ref:opRef},[opRef]);
-    if(decision.decision==='NEEDS_REVIEW'&&capabilities.designExperiment) {
+   let worked=false,candidateReason=null;
+   for(const candidate of rankOpportunities(observed.candidates,ledger())) {
+    const opened=await opening(candidate);
+    const resolved=opened.ref
+      ? await retainDecision(candidate,opened)
+      : {decision:opened.decision,opportunityRef:null};
+    await publishDecision(resolved.decision);
+    const {decision}=resolved;
+    candidateReason??=decision.reason;
+    if(decision.decision==='NEEDS_REVIEW'&&decision.opening?.budget.status==='passed'&&capabilities.designExperiment&&
+       controller.status().readiness.submit_lab_experiment?.status==='verified') {
+     const alreadyTried=Object.values(controller.status().sessions).some(session=>session.diagnostic&&session.opportunityRef&&
+       controller.store.resolve(session.opportunityRef).payload.id===candidate.id);
+     if(alreadyTried)continue;
+     const decisionRef=resolved.opportunityRef??save('opportunity',decision,[candidate.target_ref,candidate.environment_ref]);
      const request=freezeExperiment(await model('designExperiment',{opportunityRef:decisionRef}));
      const requestRef=save('experiment_request',request,[decisionRef]);
      const diagnostic=await model('prepareDiagnosticSession',{opportunityRef:decisionRef,requestRef});
+     if(!sameRef(diagnostic.targetRef,candidate.target_ref)||(candidate.profile_ref&&!sameRef(diagnostic.profileRef,candidate.profile_ref))) {
+      throw new Error('Diagnostic session must pin the candidate parent and target profile');
+     }
      controller.startDiagnosticSession({...diagnostic,opportunityRef:decisionRef,experimentRequestRef:requestRef});
-     const completed=await continueDiagnostic(stateSession(diagnostic.id));decision=completed.decision;decision.opportunityRef=completed.opportunityRef;
+     worked=await continueDiagnostic(stateSession(diagnostic.id));
+    } else {
+     worked=await startFromDecision(candidate,resolved);
+     if(['NO_ATTEMPT','REQUEST_NEW_CC','REPORT_INFEASIBLE'].includes(decision.decision)&&decision.status==='open') {
+      await publishDecision({...decision,closed_at:new Date(controller.now()).toISOString()});
+     }
     }
-    await emit('opportunity',decision);opportunities.push(decision);await advance();
-    if(decision.decision!=='START') {
-     if(['NO_ATTEMPT','REQUEST_NEW_CC','REPORT_INFEASIBLE'].includes(decision.decision)){const closed={...decision,closed_at:new Date(controller.now()).toISOString()};opportunities.push(closed);await emit('opportunity',closed);}
-     continue;
-    }
-    if(!['A2','A3','A4'].includes(controller.status().level))continue;
-    const result=await sessionCycle({...decision,opportunityRef:decision.opportunityRef??decisionRef});report.cycles.push(result);await emit('cycle',result);
-    const closed={...decision,closed_at:new Date(controller.now()).toISOString(),session_id:result.session_id,outcome:result.outcome};opportunities.push(closed);await emit('opportunity',closed);worked=true;break;
+    if(worked)break;
    }
    if(!worked&&['A2','A3','A4'].includes(controller.status().level)) {
-    const current=controller.status();
     const campaign=controller.skillCampaign(controller.activeSkills(skillRefs));
     if(campaign.status==='open'){report.cycles.push(await sessionCycle(campaign,'improver'));worked=true;}
    }
-   if(!worked){report.reason=observed.reason??'No eligible opportunity at the current autonomy level';break;}
+   if(!worked){report.reason=observed.reason??candidateReason??'No eligible opportunity at the current autonomy level';break;}
    if(cycle===profile.workflow.max_cycles-1)report.reason='Configured cycle limit reached';
   }
  } catch(error) {

@@ -5,6 +5,7 @@ import { MemoryIntegration } from './memory-integration.js';
 import { normalizeMemoryProvenance } from '../memory/index.js';
 import { resolveSkillRef, resolveActiveSkills, validateSkillRevision } from '../skills/index.js';
 import { selectImproverCampaign, validateImproverProbation, validatePairedConfirmation } from '../workflow/improver.js';
+import { evaluateOpportunity } from '../workflow/evidence.js';
 const CLOSED = new Set(['QUALIFIED','critic_rejected','NO_IMPROVEMENT','INVALID','ERROR','CANCELLED','SECURITY_HALTED','UNEVALUATED_CANDIDATE']);
 const RESOURCES=['spark_time_h','tokens','model_calls','hidden_loop_queries'];
 const LEVELS=['A0','A1','A2','A3','A4'];
@@ -31,6 +32,66 @@ export class Controller {
   _level(n) { ensure(LEVELS.indexOf(this.state.level)>=n,'AUTONOMY_REQUIRED',`Requires ${LEVELS[n]}`); }
   _verified(op) { ensure(this.state.readiness[op]?.status==='verified','OPERATION_UNVERIFIED',`${op} is not verified`); }
   _ledger(s,outcome,reason,extra={}) { const id=this.store.appendEvent('ledger',{factory_id:this.factoryId,session_id:s.id,target_ref:s.targetRef,change:s.change??null,outcome,reason,costs:clone(s.spent),policy_ref:s.policyRef,memory_entry_id:s.memoryEntryId??null,memory_attempt_id:s.memoryAttemptId??null,recorded_at:new Date(this.now()).toISOString(),...extra});this.#memory.ledger(s,id); }
+  readOpportunityReproduction(ref) {
+    if (!ref) return null;
+    const record = this.store.resolve(ref);
+    if (record.factory_id !== this.factoryId || record.visibility !== 'development' ||
+        !['lab','referee','custodian'].includes(record.producer.role)) return null;
+    const proof = record.kind === 'evidence_bundle' ? record.payload.opportunity_reproduction
+      : record.kind === 'artifact' && record.payload.artifact_type === 'rsi_opportunity_reproduction' ? record.payload.content : null;
+    if (!proof) return null;
+    const pins = [proof.parent_ref, proof.environment_ref, proof.inputs_ref];
+    if (!pins.every(pin => pin && record.refs.some(ref => sameRef(ref,pin)))) return null;
+    for (const pin of pins) {
+      const dependency = this.store.resolve(pin);
+      if (dependency.factory_id !== this.factoryId || dependency.visibility !== 'development') return null;
+    }
+    return {ref,producer:record.producer,visibility:record.visibility,payload:proof};
+  }
+  openObservedOpportunity(candidate, reproductionRef, costs = {}) {
+    const target = this.store.resolve(candidate.target_ref);
+    ensure(target.kind==='target'&&target.factory_id===this.factoryId&&target.visibility==='development',
+      'INVALID_OBSERVATION_TARGET','Observation needs the exact visible factory target');
+    if (target.payload.target_kind === 'verifier') {
+      return {decision:{...candidate,status:'candidate',decision:'NEEDS_REVIEW',
+        reason:'Verifier opportunities require confirmed memory, a Verifier request or human escalation'},ref:null};
+    }
+    let headroomMinimum;
+    if (candidate.profile_ref) {
+      const targetProfile = this.store.resolve(candidate.profile_ref);
+      const m2Profile = targetProfile.kind==='artifact' && targetProfile.payload.artifact_type==='m2_opportunity_profile'
+        && sameRef(targetProfile.payload.content?.parent_ref,candidate.target_ref);
+      ensure((targetProfile.kind==='target_profile'||m2Profile)&&targetProfile.factory_id===this.factoryId&&targetProfile.visibility==='development',
+        'INVALID_OBSERVATION_PROFILE','Observation needs the exact visible target profile');
+      headroomMinimum = m2Profile ? targetProfile.payload.content.headroom_minimum
+        : targetProfile.payload.headroom_minimum ?? targetProfile.payload.opportunity?.headroom_minimum;
+      ensure(Number.isFinite(headroomMinimum)&&headroomMinimum>=0&&headroomMinimum<=1,
+        'INVALID_OBSERVATION_PROFILE','The frozen target profile must specify a headroom minimum');
+    }
+    const existing = this.state.opportunityOpenings?.[candidate.id];
+    const reproduction = this.readOpportunityReproduction(reproductionRef === undefined ? existing?.reproductionRef : reproductionRef);
+    const decision = evaluateOpportunity(candidate,{reproduction,headroomMinimum,budget:{...costs,state:this.state,now:this.now()}},this.profile);
+    if (decision.status !== 'open') return {decision,ref:null};
+    if (existing) return {decision,ref:existing.ref};
+    const refs = [candidate.target_ref,candidate.environment_ref,reproduction.ref,decision.opening.budget.budget_ref];
+    for (const optional of [candidate.profile_ref,candidate.inspection_ref,...(candidate.evidence_refs ?? [])]) {
+      if (!optional || refs.some(ref => sameRef(ref,optional))) continue;
+      const record = this.store.resolve(optional);
+      ensure(record.factory_id===this.factoryId&&record.visibility==='development',
+        'INVALID_OBSERVATION_REFERENCE','Opportunity evidence must be visible in the current factory');
+      refs.push(optional);
+    }
+    const ref = this._commit(() => {
+      const ref = this.store.put(createRecord({
+        id:`opened/${digest([this.factoryId,candidate.id])}`,kind:'opportunity',factory_id:this.factoryId,
+        created_at:new Date(this.now()).toISOString(),payload:decision,refs
+      }));
+      this.state.opportunityOpenings ??= {};
+      this.state.opportunityOpenings[candidate.id] = {ref,reproductionRef:reproduction.ref};
+      return ref;
+    });
+    return {decision,ref};
+  }
   // These configuration/write methods are trusted-host APIs, never model tools.
   setMemoryProvenance(provenance,targets={}) {
     provenance=normalizeMemoryProvenance(provenance);
@@ -154,7 +215,8 @@ export class Controller {
   _security(id,code,message,details={}) { this._commit(()=>{const s=this._session(id);s.status='SECURITY_HALTED';s.securityViolation={code,message,...details};s.closedAt=new Date(this.now()).toISOString();this._ledger(s,'SECURITY_HALTED',message,{violation:details});this._drop(message);});ensure(false,code,message,details); }
   startSession(input) {
     sessionInput(input);
-    this._level(2); const b=this._budget(); ensure(input && input.id && !this.state.sessions[input.id],'REPEATED_SESSION','Session id already used or missing');
+    this._level(2); const b=this._budget(); ensure(LEVELS.indexOf(b.autonomy_level_ceiling)>=2,'AUTONOMY_REQUIRED','The human budget must permit A2');
+    ensure(input && input.id && !this.state.sessions[input.id],'REPEATED_SESSION','Session id already used or missing');
     const scope=input.scope??'factory'; ensure(['factory','improver'].includes(scope),'MIXED_SCOPE','Unknown session scope');
     const refs=['targetRef','profileRef','mapRef','policyRef','adapterRef']; const resolved={};
     for(const key of refs) { validateReference(input[key]); resolved[key]=this.store.resolve(input[key]); ensure(resolved[key].factory_id===this.factoryId,'FACTORY_MISMATCH','Frozen reference belongs to another factory'); }

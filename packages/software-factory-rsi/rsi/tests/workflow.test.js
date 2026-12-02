@@ -8,14 +8,44 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadProfile } from '../profiles/index.js';
 import { inspectSources, redact, affectedSessions } from '../inspect/index.js';
-import { observe, diagnose, rankOpportunities, freezeExperiment, runLoop, summarizeTrace } from '../workflow/index.js';
+import { observe, diagnose, evaluateOpportunity, rankOpportunities, freezeExperiment, runLoop, summarizeTrace } from '../workflow/index.js';
 import { improverMetrics, selectImproverCampaign, validatePairedConfirmation } from '../workflow/improver.js';
 import { loadSkills, skillContext } from '../skills/index.js';
 const profile=loadProfile();
 const ref={id:'parent',sha256:'a'.repeat(64)};
 const env={id:'env',sha256:'b'.repeat(64)};
-const metric=(value,status='measured')=>({quantity:'quality',unit:'count',boundary:'all',aggregation:'count',direction:'higher',value,status});
-const runs=()=>['a','b','c'].map((id,i)=>({id,status:'finished',task_id:i?'two':'one',environment_ref:env,signals:[{target_ref:ref,symptom:'quality drop',metric:metric(0),baseline:metric(1),evidence_refs:[ref]}]}));
+const conditions={workload:'p128',protocol:'warm-v1',hardware:'spark-1',model:'model-v1'};
+const metric=(value,status='measured')=>({quantity:'quality',unit:'count',boundary:'all',aggregation:'count',direction:'higher',value,status,conditions:{...conditions}});
+const runs=()=>['a','b','c'].map((id,i)=>({id,status:'finished',visibility:'development',inputs_approved:true,task_id:i?'two':'one',environment_ref:env,signals:[{target_ref:ref,symptom:'quality drop',metric:metric(0),baseline:metric(1),evidence_refs:[ref]}]}));
+const zero={spark_time_h:0,tokens:0,model_calls:0,hidden_loop_queries:0};
+const cost={...zero,tokens:20,model_calls:2};
+const allowance={id:'human-budget',spark_time_h:10,tokens:100,model_calls:10,concurrent_sessions:1,
+  hidden_loop_queries:{per_session:1,lifetime:2},improver_share:.2,autonomy_level_ceiling:'A1',expires_at:'2099-01-01T00:00:00Z'};
+const budget=()=>({now:Date.parse('2026-11-17T00:00:00Z'),diagnosisCost:cost,sessionCost:cost,
+ state:{level:'A1',budgetRef:ref,sessions:{},lifetimeQueries:0,budget:{...allowance,spent:{...zero},partitions:{factory:{...zero}}}}});
+const reproduction=op=>({ref:env,producer:{role:'lab'},visibility:'development',payload:{
+ candidate_id:op.id,comparison_key:op.key,parent_ref:op.target_ref,environment_ref:op.environment_ref,
+ run_id:'replayed-parent',inputs_ref:ref,inputs_approved:true,symptom_reproduced:true,headroom:.5,parent_mandatory_passed:true
+}});
+const diagnosisEvidence=(target=ref,diagnosisRef=env)=>({
+ alternative_causes:[{cause:'measurement artefact',rejected_by:ref},{cause:'upstream',rejected_by:ref}],success_habits:[ref],
+ factory_trace:ref,falsification_checks:['fails'],mechanism:'generalizable mechanism',attribution:'implementation',
+ authorized_component:target,new_diagnosis_ref:diagnosisRef
+});
+test('mixed prompt workloads cannot establish recurrence', () => {
+ const mixed = runs();
+ for (const [index, run] of mixed.entries()) {
+   run.visibility = 'development';
+   const signal = run.signals[0];
+   const common = { protocol: 'warm-v1', hardware: 'spark-1', model: 'model-v1' };
+   signal.metric.conditions = { ...common, workload: ['p128', 'p512', 'p2048'][index] };
+   signal.baseline.conditions = { ...common, workload: 'p128' };
+ }
+ const result = observe(mixed, profile);
+ assert.equal(result.opportunities.length, 0);
+  assert.equal(result.candidates.length, 0);
+ assert.equal(result.unavailable.length, 2);
+});
 async function fixture(t) {const root=await mkdtemp(path.join(tmpdir(),'rsi-source-'));t.after(()=>rm(root,{recursive:true,force:true}));return root;}
 
 test('bounded source inspection never executes source, excludes secrets, flags conflicting documents and code',async t=>{
@@ -48,10 +78,13 @@ test('inspection deadline and file count produce scoped partial output',async t=
 });
 test('redaction removes complete multiline key blocks',()=>{assert(!redact('-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----').includes('abc'));});
 test('single run opens no opportunity; real zero and unavailable metric remain distinct',()=>{
- assert.equal(observe(runs().slice(0,1),profile).opportunities.length,0);
- assert.equal(observe(runs(),profile).opportunities.length,1);
+ assert.equal(observe(runs().slice(0,1),profile).candidates.length,0);
+ const observed=observe(runs(),profile);
+ assert.equal(observed.opportunities.length,0);
+ assert.equal(observed.candidates[0].status,'candidate');
+ assert.equal(observed.candidates[0].metric.value,0);
  const missing=runs();missing[0].signals[0].metric=metric(null,'unavailable');
- const result=observe(missing,profile);assert.equal(result.opportunities.length,0);assert.equal(result.unavailable[0].status,'unavailable');
+ const result=observe(missing,profile);assert.equal(result.candidates.length,0);assert.equal(result.unavailable[0].status,'unavailable');
 });
 test('ranking follows tasks then contract gap then confidence then Spark cost',()=>{
  const base={tasks:['one','two'],runs:['a','b','c']};
@@ -59,22 +92,80 @@ test('ranking follows tasks then contract gap then confidence then Spark cost',(
  assert.deepEqual(ranked.map(o=>o.id),['tasks','cheap','cost']);
 });
 test('unmapped finished runs expose gaps instead of claiming no scientific recurrence',()=>{
- const unmapped=[{id:'native',status:'finished',signals:[],unavailable:['Exact reusable target and frozen environment binding missing']}];
+ const unmapped=[{id:'native',status:'finished',visibility:'development',signals:[],unavailable:['Exact reusable target and frozen environment binding missing']}];
  const result=observe(unmapped,profile);
  assert.equal(result.opportunities.length,0);
  assert.deepEqual(result.unavailable,[{run:'native',status:'unavailable',reason:'Exact reusable target and frozen environment binding missing'}]);
  assert.match(result.reason,/Observation mapping incomplete/);
- const implicit=observe([{id:'native',status:'finished',signals:[]}],profile);
+ const implicit=observe([{id:'native',status:'finished',visibility:'development',signals:[]}],profile);
  assert.equal(implicit.unavailable.length,1);assert.match(implicit.reason,/Observation mapping incomplete/);
  assert.equal(observe(runs().slice(0,1),profile).reason,'No recurring comparable symptom meets the configured run and task thresholds');
 });
-test('diagnosis refuses invented headroom and mismatched parent, requires reproduced alternatives',()=>{
- const op=observe(runs(),profile).opportunities[0];
- assert.equal(diagnose(op,{},profile).decision,'NEEDS_REVIEW');
- const evidence={reproduction:{symptom_reproduced:true,parent_ref:ref,environment_ref:env,evidence_ref:ref,headroom:.5,parent_mandatory_passed:true},alternative_causes:[{cause:'measurement artefact',rejected_by:ref},{cause:'upstream',rejected_by:ref}],success_habits:[ref],factory_trace:ref,falsification_checks:['fails'],mechanism:'generalizable mechanism',attribution:'implementation',authorized_component:ref,new_diagnosis_ref:env};
- assert.equal(diagnose(op,evidence,profile).decision,'START');
- assert.equal(diagnose(op,{...evidence,reproduction:{...evidence.reproduction,parent_ref:env}},profile).decision,'NEEDS_REVIEW');
- assert.equal(diagnose(op,{...evidence,reproduction:{...evidence.reproduction,headroom:null}},profile).decision,'NEEDS_REVIEW');
+test('all five opening checks require independent reproduction and live human budget for both phases',()=>{
+ const op=observe(runs(),profile).candidates[0];
+ const proof=reproduction(op), check=(r,b=budget())=>evaluateOpportunity(op,{reproduction:r,budget:b},profile);
+ assert.equal(check(proof).status,'open');
+ for(const field of ['parent_ref','environment_ref','inputs_ref','run_id','comparison_key','inputs_approved']) {
+  const mismatch={...proof,payload:{...proof.payload,[field]:null}};
+  assert.equal(check(mismatch).opening.reproduction.status,'unavailable',field);
+ }
+ assert.equal(check({...proof,payload:{...proof.payload,run_id:'a'}}).status,'candidate');
+ assert.equal(check({...proof,producer:{role:'orchestrator'}}).status,'candidate');
+ assert.equal(check({...proof,visibility:'restricted'}).status,'candidate');
+ const noRepro=check({...proof,payload:{...proof.payload,symptom_reproduced:false}});
+ assert.equal(noRepro.decision,'NO_ATTEMPT');assert.equal(noRepro.opening.headroom.value,null);
+ for(const [field,value,status] of [['headroom',null,'NEEDS_REVIEW'],['headroom',0,'NO_ATTEMPT'],['parent_mandatory_passed',false,'NO_ATTEMPT']]) {
+  assert.equal(check({...proof,payload:{...proof.payload,[field]:value}}).decision,status);
+ }
+ for(const adjust of [
+  b=>{b.now=Date.parse('2100-01-01T00:00:00Z');},
+  b=>{b.state.budgetRef=null;},
+  b=>{b.state.level='A0';},
+  b=>{b.state.budget.autonomy_level_ceiling='A0';},
+  b=>{b.state.budget.spent.tokens=70;},
+  b=>{b.state.budget.partitions.factory.tokens=50;},
+  b=>{b.sessionCost=null;},
+  b=>{b.diagnosisCost={...cost,model_calls:null};},
+  b=>{b.state.sessions.running={id:'running',status:'prepared'};}
+ ]) {
+  const b=budget();adjust(b);assert.equal(check(proof,b).opening.budget.status,'unavailable');
+ }
+});
+test('diagnosis consumes independent opening checks, never its own reproduction claims',()=>{
+ const op=observe(runs(),profile).candidates[0];
+ const evidence=diagnosisEvidence();
+ const modelClaims={...evidence,reproduction:reproduction(op).payload};
+ assert.equal(diagnose(op,modelClaims,profile).decision,'NEEDS_REVIEW');
+ const opened=evaluateOpportunity(op,{reproduction:reproduction(op),budget:budget()},profile);
+ assert.equal(diagnose(opened,{},profile).decision,'NEEDS_REVIEW');
+ assert.equal(diagnose(opened,modelClaims,profile).decision,'START');
+ assert.equal(diagnose(opened,modelClaims,profile).diagnosis.reproduction,undefined);
+});
+test('only finished development runs under one comparison contribute to recurrence',()=>{
+ const original=runs();
+ const [candidate]=observe(original,profile).candidates;
+ const [reordered]=observe([...original].reverse(),profile).candidates;
+ assert.deepEqual(reordered,candidate);
+ for(const change of [
+  run=>{run.status='running';},
+  run=>{run.visibility='custodian_only';},
+  run=>{run.inputs_approved=false;},
+  run=>{delete run.inputs_approved;},
+  run=>{run.environment_ref=ref;},
+  run=>{run.signals[0].baseline.direction='lower';},
+  run=>{run.signals[0].baseline.value=2;},
+  run=>{run.signals[0].parent_execution_ref=env;},
+  run=>{run.signals[0].target_kind='verifier';},
+  ...['workload','protocol','hardware','model'].map(name=>run=>{
+   run.signals[0].metric.conditions[name]='changed';run.signals[0].baseline.conditions[name]='changed';
+  })
+ ]) {
+  const input=runs();change(input[0]);assert.equal(observe(input,profile).candidates.length,0);
+ }
+ const duplicate=runs();duplicate[1].id=duplicate[0].id;
+ assert.equal(observe(duplicate,profile).candidates.length,0);
+ const oneTask=runs();oneTask[0].task_id=oneTask[1].task_id;
+ assert.equal(observe(oneTask,profile).candidates.length,0);
 });
 test('improver statistics preserve unavailable costs, deduplicate sessions and enforce evidence thresholds',()=>{
  const metrics=improverMetrics([{session_id:'one',outcome:'qualified',costs:{tokens:null},predictions:{affected_predicted:2,affected_hit:1}}]);
@@ -101,6 +192,83 @@ import { Store } from '../store/index.js';
 import { Controller } from '../core/index.js';
 import { createRecord } from '../records/index.js';
 import { main } from '../cli/index.js';
+
+test('a resumed diagnostic opens the same logical opportunity only after trusted evidence',async t=>{
+ for(const independent of [false,true]) await t.test(independent?'independent Lab proof':'model-authored proof',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'rsi-observation-')),store=new Store(dir),factoryId='observation-fixture';
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+  const controller=()=>new Controller({store,profile,factoryId});
+  const c=controller();
+  const put=(kind,payload,role='controller',refs=[])=>store.put(createRecord({kind,factory_id:factoryId,
+    payload,producer:{role,skills:[],models:[]},refs}));
+  const artifact=(artifact_type,content)=>put('artifact',{artifact_type,content});
+  const targetRef=put('target',{object_id:'worker',scope:'factory',mutable_paths:['body'],protected_paths:['judge'],effect_class:'pure'});
+  const environmentRef=artifact('environment','pinned environment');
+  const mapRef=put('factory_map_snapshot',{sources:[],findings:[],readiness:[],mapping:[],gaps:[]});
+  const policyRef=artifact('policy','reviewed policy');
+  const adapterRef=artifact('adapter',{version:'reviewed'});
+  const profileRef=put('target_profile',{mandatory_tests:['visible'],objective:'quality',margins:{gain:.1},
+   guards:{},splits:{},limits:{},actor_identities:{proposer:'proposer',critic:'independent'},headroom_minimum:.2});
+  const inputsRef=artifact('visible_inputs','approved reproduction input');
+  const diagnosisRef=artifact('retained_diagnosis','exact diagnosis evidence');
+  const observed=runs().map(run=>({...run,environment_ref:environmentRef,
+   signals:run.signals.map(signal=>({...signal,target_ref:targetRef,profile_ref:profileRef,evidence_refs:[inputsRef]}))}));
+  const [candidate]=observe(observed,profile).candidates;
+  const proof={...reproduction(candidate).payload,inputs_ref:inputsRef};
+  const proofRef=put('artifact',{artifact_type:'rsi_opportunity_reproduction',content:proof},
+    independent?'lab':'orchestrator',[targetRef,environmentRef,inputsRef]);
+  const skills=await loadSkills();
+  const skillRecords=new Map(skills.map(skill=>[skill.name,artifact('rsi_skill',skill)]));
+  const pins={targetRef,profileRef,mapRef,policyRef,adapterRef,improverRefs:[...skillRecords.values()]};
+  c.setBudget(allowance,{role:'human'});
+  for(const operation of ['read_runs','submit_lab_experiment']) c.setReadiness(operation,'verified',{source:'reviewed test capability'});
+  c.advanceAutonomy('A1',{mapRef});
+  let submitted=0,reconciled=0,interpreted=0,diagnosed=0;
+  const skillsByStage={designExperiment:'design-experiment',prepareDiagnosticSession:'design-experiment',
+   interpretResults:'interpret-results',diagnose:'diagnose'};
+  const receipt=(intent,status)=>({...intent.request,adapter_version:intent.adapter_version,arguments_used:intent.request,
+   status,job_id:'diagnostic-job',...(status==='completed'?{visible_export_ref:proofRef}: {})});
+  const capabilities={
+   readRuns:()=>observed,
+   planOpportunityBudget:()=>({diagnosisCost:cost,sessionCost:cost}),
+   planModel:({name,input})=>({skillRef:skillRecords.get(skillsByStage[name]),cost:zero,
+    contextRefs:[input.opportunityRef,input.requestRef,input.visible_export_ref].filter(Boolean)}),
+   diagnose:()=>{diagnosed++;return diagnosisEvidence(targetRef,diagnosisRef);},
+   designExperiment:()=>({id:'diagnostic-experiment',kind:'factory',question:'Does the visible symptom reproduce?',
+    arms:{A:targetRef,B:targetRef,differs_in:'visibility sample'},held_equal:['parent'],workloads:{confirmation:inputsRef},
+    target:{margin:.1},guards:[{limit:0}],protocol:{profiler_attached:false,order:'alternate',warmup_discard:1},
+    budget:zero,stop_rules:['bounded'],required_returns:[],environment_record:environmentRef,frozen_at:'2026-11-17T00:00:00Z'}),
+   prepareDiagnosticSession:()=>({id:'diagnostic-session',...pins}),
+   planOperation:()=>({idempotencyKey:'one-diagnostic-job',inputs:[targetRef],cost:zero,deadline:'2099-01-01T00:00:00Z'}),
+   executeOperation:({intent})=>{submitted++;return receipt(intent,'running');},
+   readOperation:intent=>{reconciled++;return receipt(intent,'completed');},
+   interpretResults:()=>{interpreted++;return {...diagnosisEvidence(targetRef,diagnosisRef),reproduction:proof};}
+  };
+  const run=(controller,opportunities=[])=>runLoop({controller,profile,capabilities,mapRef,skillRefs:skills,opportunities});
+  const first=await run(c);
+  assert.equal(first.boundary,'submit_lab_experiment',JSON.stringify(first));
+  assert.equal(Object.keys(c.status().opportunityOpenings??{}).length,0);
+  const reopened=controller(),decisions=[];
+  const resumed=await run(reopened,decisions);
+  assert.equal(resumed.error_code,undefined,JSON.stringify(resumed));
+  assert.equal(reopened.status().sessions['diagnostic-session'].status,'NO_IMPROVEMENT');
+  const opening=reopened.status().opportunityOpenings?.[candidate.id];
+  assert.equal(Boolean(opening),independent);
+  if(independent) {
+   assert(decisions.some(decision=>decision.status==='open'&&decision.decision==='START'));
+   const opened=store.resolve(opening.ref);
+   assert.equal(opened.payload.opening.headroom.minimum,.2);
+   assert(opened.refs.some(ref=>ref.id===inputsRef.id));
+   const costs={diagnosisCost:cost,sessionCost:cost};
+   assert.deepEqual(reopened.openObservedOpportunity(candidate,proofRef,costs).ref,opening.ref);
+   assert.equal(reopened.openObservedOpportunity(candidate,null,costs).ref,null);
+  }
+  const replay=await run(controller());
+  assert.equal(replay.error_code,undefined,JSON.stringify(replay));
+  assert.equal(submitted,1);assert.equal(reconciled,1);assert.equal(diagnosed,0);
+  assert.equal(interpreted,independent?1:0);
+ });
+});
 
 test('orchestration resumes recorded prepared session, independently qualifies and admits only sandbox',async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'rsi-workflow-')),store=new Store(dir);t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
@@ -157,12 +325,13 @@ test('CLI retains the workspace skill baseline across process restarts', async t
   const root = await fixture(t);
   const source = path.join(root, 'factory');
   await mkdir(source);
-  for (const release of ['1', '2']) {
+  for (const release of ['1', '2', '3']) {
     const workspace = path.join(root, 'workspace-' + release);
-    if (release === '1') {
+    if (release !== '3') {
       const store = new Store(workspace);
       try {
-        store.appendEvent('workspace_config', {factoryId: 'old-workspace', factoryPath: source, profile});
+        store.appendEvent('workspace_config', {factoryId: 'old-workspace', factoryPath: source, profile,
+          ...(release === '2' ? {skillRelease: '2'} : {})});
       } finally {
         store.close();
       }

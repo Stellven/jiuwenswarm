@@ -4,7 +4,10 @@ import { createHash } from 'node:crypto';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sensitive = /(?:^|[\/._-])(?:secrets?|credentials?|hidden|holdout|replay[-_]?set|env|id_rsa|custodian)(?:$|[\/._-])|\.(?:pem|key|p12|pfx)$/i;
-const credential = /(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)\s*[:=]|-----BEGIN .*PRIVATE KEY|\b(?:sk-|ghp_|AKIA)[A-Za-z0-9]/i;
+const protectedSnapshotPath = /(?:^|[\/._-])(?:protected|private|restricted|withheld|held[-_]?out|hold[-_]?out|replay)(?:$|[\/._-])/i;
+const credential = /(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)["']?\s*[:=]|-----BEGIN .*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9]|\bBearer\s+[\w.-]{12,}|:\/\/[^\s:/]+:[^\s/@]+@/i;
+const protectedContent = /(?:custodian[_ -]only|hidden[_ -](?:inputs?|cases?|fixtures?)|holdout[_ -](?:inputs?|cases?)|replay[_ -]set)["']?\s*[:=]|custodian[_ -]only/i;
+const protectedVisibility = /(?:visibility|partition)["']?\s*[:=]\s*["']?(?:hidden|hold[-_ ]?out|held[-_ ]?out|restricted|withheld)\b/i;
 export function redact(text) {
   return String(text).replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,'[REDACTED private key]').split('\n').map(line => credential.test(line) ? '[REDACTED sensitive line]' : line).join('\n');
 }
@@ -18,6 +21,11 @@ async function boundedRead(file,limit) {
     return buffer;
   } finally {await handle.close();}
 }
+function normalizedSourcePath(value) {
+  return typeof value === 'string' && value && value === value.trim() && !/[\\:\x00-\x1f<>"|?*]/.test(value) &&
+    value.split('/').every(segment => segment && segment !== '.' && segment !== '..' && !/[.\s]$/.test(segment));
+}
+
 function requireLimits(profile, refresh) {
   const p = profile.onboarding;
   for (const key of ['max_files', 'max_file_bytes', 'max_total_bytes', 'max_findings', 'max_quote_chars', refresh ? 'refresh_wall_minutes' : 'inspection_wall_minutes']) {
@@ -25,9 +33,7 @@ function requireLimits(profile, refresh) {
   }
   if (!Array.isArray(p.excluded_directories) || !Array.isArray(p.text_extensions)) throw new Error('Inspection profile requires excluded_directories and text_extensions');
   if (p.included_paths !== undefined) {
-    if (!Array.isArray(p.included_paths) || p.included_paths.some(value =>
-      typeof value !== 'string' || !value || value !== value.trim() || /[\\:\x00-\x1f<>"|?*]/.test(value) ||
-      value.split('/').some(segment => !segment || segment === '.' || segment === '..' || /[.\s]$/.test(segment)))) {
+    if (!Array.isArray(p.included_paths) || p.included_paths.some(value => !normalizedSourcePath(value))) {
       throw new Error('Inspection onboarding.included_paths must contain normalized relative paths using forward slashes');
     }
   }
@@ -37,8 +43,13 @@ export const OPERATIONS = ['describe_factory','snapshot_sources','list_targets',
 const levelFor = op => ['promote','roll_back','submit_factory_attempt'].includes(op) ? 'A3' : ['create_child','request_qualification','verify_attestation','admit_child'].includes(op) ? 'A2' : ['read_runs','read_trace','submit_lab_experiment'].includes(op) ? 'A1' : 'A0';
 
 /** Source text is untrusted evidence. This function never imports or executes it. */
-export async function inspectSources({ factoryPath, profile, previous = null, now = () => Date.now(), signal }) {
+export async function inspectSources({
+  factoryPath, profile, previous = null, now = () => Date.now(), signal, fixedSnapshot, findingPattern,
+}) {
   const limits = requireLimits(profile, Boolean(previous));
+  if (fixedSnapshot && (!Array.isArray(fixedSnapshot.paths) || !fixedSnapshot.paths.every(normalizedSourcePath))) {
+    throw new Error('Inspection requires normalized repository-relative source paths');
+  }
   const started = now();
   const deadline = started + limits[previous ? 'refresh_wall_minutes' : 'inspection_wall_minutes'] * 60 * 1000;
   const root = await lstat(factoryPath);
@@ -70,10 +81,43 @@ export async function inspectSources({ factoryPath, profile, previous = null, no
       documents.push({path:relative,data,full});
     }
   }
-  await walk(path.resolve(factoryPath));
+  if (fixedSnapshot) {
+    const excluded = new Set(['.git', '.aws', '.ssh', '.gnupg', ...limits.excluded_directories].map(name => name.toLowerCase()));
+    for (const relative of [...new Set(fixedSnapshot.paths)]) {
+      if (expired() || sources.length >= limits.max_files) { stopped = true; break; }
+      if (sensitive.test(relative) || protectedSnapshotPath.test(relative) ||
+          relative.split('/').some(segment => excluded.has(segment.toLowerCase()))) {
+        gaps.push({scope:relative,reason:'Excluded sensitive path or directory'});
+        continue;
+      }
+      if (limits.included_paths !== undefined && !limits.included_paths.some(selected =>
+        relative === selected || relative.startsWith(selected + '/'))) {
+        gaps.push({scope:relative,reason:'Outside the configured inspection scope'});
+        continue;
+      }
+      if (!limits.text_extensions.includes(path.extname(relative).toLowerCase())) {
+        gaps.push({scope:relative,reason:'Source extension is outside the configured text scope'});
+        continue;
+      }
+      const maxBytes = Math.min(limits.max_file_bytes, limits.max_total_bytes - bytes);
+      const {data, reason} = await fixedSnapshot.read(relative, {maxBytes, remainingMs: deadline - now()});
+      if (reason) { gaps.push({scope:relative,reason}); continue; }
+      if (!Buffer.isBuffer(data) || data.length > maxBytes) {
+        gaps.push({scope:relative,reason:'Byte limit or invalid source read'});
+        continue;
+      }
+      bytes += data.length;
+      sources.push({path:relative,sha256:hash(data),bytes:data.length});
+      documents.push({path:relative,data});
+    }
+    if (stopped) gaps.push({scope:'snapshot',reason:'Source file or wall-time limit reached'});
+  } else {
+    await walk(path.resolve(factoryPath));
+  }
   // Validate the captured snapshot without executing git hooks or factory commands.
   const unstable = [];
   for (const doc of documents) {
+    if (fixedSnapshot) break; // The revision reader already verified the immutable blob identity.
     if (expired()) { stopped = true; unstable.push(doc.path); continue; }
     try { if (hash(await boundedRead(doc.full,limits.max_file_bytes)) !== sources.find(s=>s.path===doc.path).sha256) unstable.push(doc.path); }
     catch { unstable.push(doc.path); }
@@ -93,14 +137,19 @@ export async function inspectSources({ factoryPath, profile, previous = null, no
     }
     const documented = /\.(?:md|txt|rst)$/i.test(doc.path);
     const raw=doc.data.toString('utf8');
+    if (fixedSnapshot && /[\0\ufffd]/.test(raw)) {
+      gaps.push({scope:doc.path,reason:'Source is not valid UTF-8 text'});
+      continue;
+    }
     if(/-----BEGIN [^-]*PRIVATE KEY-----/.test(raw)){gaps.push({scope:doc.path,reason:'Private key material excluded'});continue;}
-    if(/(?:custodian[_ -]only|hidden[_ -](?:inputs?|cases?|fixtures?)\s*[:=]|holdout[_ -](?:inputs?|cases?)\s*[:=]|replay[_ -]set\s*[:=])/i.test(raw)){gaps.push({scope:doc.path,reason:'Potential protected evaluation content excluded'});continue;}
+    if(protectedContent.test(raw) || (fixedSnapshot && protectedVisibility.test(raw))){gaps.push({scope:doc.path,reason:'Potential protected evaluation content excluded'});continue;}
     const lines = raw.split(/\r?\n/);
     for (let index=0; index<lines.length && findings.length<limits.max_findings; index++) {
       if(expired()){stopped=true;break;}
       const line = lines[index];
       if (credential.test(line)) continue;
-      if (!/\b(?:entry|workflow|pipeline|build|deliver|capsule|verifier|gate|owner|budget|lab|referee|interface|may_change|exports?|scripts?)\b/i.test(line)) continue;
+      if (!/\b(?:entry|workflow|pipeline|build|deliver|capsule|verifier|gate|owner|budget|lab|referee|interface|may_change|exports?|scripts?)\b/i.test(line) &&
+          !findingPattern?.test(line)) continue;
       const quote = redact(line).slice(0,limits.max_quote_chars);
       const keyValue = line.match(/^\s*["']?([\w.-]+)["']?\s*[:=]\s*["']?([^"'\n,;}]+)/);
       const claim = keyValue ? {key:keyValue[1].toLowerCase(),value:keyValue[2].trim()} : null;

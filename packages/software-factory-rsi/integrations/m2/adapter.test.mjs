@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createM2ObservationAdapter } from './index.js';
+import { ObserverStore } from './observer-store.js';
+import { createTTFTFixture } from './test-support/ttft-fixture.mjs';
 import { observe } from '../../rsi/workflow/evidence.js';
 import { digest as recordDigest } from '../../rsi/records/index.js';
 
@@ -170,4 +172,99 @@ test('independent Lab records join only on run, release and request, retaining f
   await assert.rejects(adapter.readTrace(id), /duplicate/);
   rows = [];
   assert.deepEqual((await adapter.readTrace(id)).requests[0].lab_trials, []);
+});
+
+const development = { finished_only: true, visibility: 'development' };
+
+test('reviewed TTFT reaches recurrence from observed root and scheduler report receipts', async t => {
+  const options = await createTTFTFixture(t);
+  const files = readdirSync(options.observerWorkspace);
+  const adapter = createM2ObservationAdapter(options);
+  const runs = await adapter.readRuns(development);
+  const measured = runs.filter(run => run.signals.length);
+  assert.equal(measured.length, 3);
+  assert.equal(runs.every(run => !Object.hasOwn(run, 'trace')), true);
+  const observed = observe(runs, { opportunity: { min_runs: 3, min_distinct_tasks: 2 } });
+  assert.equal(observed.candidates.length, 1);
+  assert.deepEqual(observed.candidates[0].tasks, ['task-one', 'task-two']);
+  const replay = await adapter.readComparison(options.reproduction);
+  assert.equal(replay.signal.metric.value, 20);
+  assert.equal(replay.signal.baseline.value, 10);
+  assert.equal(replay.measurement.receipt_ref.id.startsWith('m2-report/'), true);
+  assert.equal(replay.measurement.result.report_pointer, options.reproduction.measurement.report_pointer);
+  assert.equal(replay.checks[0].evidence_ref.pointer, '/body/checks/0');
+  assert.equal(replay.arm, 'C3');
+  assert.equal(replay.run.inputs_approved, true);
+  assert.notEqual(replay.measurement.release_digest,
+    measured[0].signals[0].evidence_refs.find(ref => ref.id.includes('/release:')).id.split('release:')[1]);
+  assert.deepEqual(replay.signal.baseline_ref, measured[0].signals[0].baseline_ref);
+  assert.deepEqual(replay.signal.parent_execution_ref, measured[0].signals[0].parent_execution_ref);
+  assert.deepEqual(readdirSync(options.observerWorkspace), files);
+});
+
+test('TTFT requires independent matching scope, pins, receipts and source evidence', async t => {
+  const options = await createTTFTFixture(t);
+  const adapter = createM2ObservationAdapter(options);
+  const change = async (field, value, reason) => {
+    const pair = structuredClone(options.reproduction);
+    pair.baseline[field] = value;
+    await assert.rejects(adapter.readComparison(pair), reason);
+  };
+  const different = { id: 'different', sha256: 'e'.repeat(64) };
+  for (const field of ['hardware_ref', 'environment_ref', 'workload_ref', 'protocol_ref', 'model_ref']) {
+    await change(field, different, /conditions differ/);
+  }
+  await change('profiler_attached', true, /unprofiled/);
+  await change('aggregation', 'mean', /median/);
+  await change('boundary', 'engine-decode-start', /median semantics/);
+  await change('run_id', 'f'.repeat(24), /development scope/);
+  await change('report_sha256', 'e'.repeat(64), /report digest differs/);
+  await change('contract_sha256', 'e'.repeat(64), /contract or Lab differs/);
+  await change('lab', { name: 'another-lab', kind: 'operator' }, /contract or Lab differs/);
+  await change('request', 'p2048', /result does not match/);
+  await change('report_pointer', '/body/results/63', /result does not match/);
+
+  const store = new ObserverStore(join(options.observerWorkspace, 'observer.sqlite'));
+  const report = store.report(options.baseline.run_id, options.baseline.request_id, options.baseline.report_sha256);
+  store.close();
+  const db = new DatabaseSync(join(options.observerWorkspace, 'observer.sqlite'));
+  try {
+    db.exec('DROP TRIGGER observed_report_delete');
+    db.prepare('DELETE FROM reports WHERE id=?').run(report.ref.id);
+  } finally {
+    db.close();
+  }
+  await assert.rejects(adapter.readComparison(options.reproduction), /No matching PR04 observer receipt/);
+  const runs = await adapter.readRuns(development);
+  assert.ok(runs.every(run => !run.signals.length));
+});
+
+test('TTFT admits result pointers beyond the observer preview and keeps check attribution arm-specific', async t => {
+  const options = await createTTFTFixture(t, { editReport: body => {
+    const selected = body.results[0];
+    body.results = Array.from({ length: 66 }, () => ({ ...selected }));
+    body.checks = body.checks.filter(check => check.test_id !== 'skipped');
+    body.checks.push({ test_id: 'other-check', check: 'shared-output-match', verdict: 'pass' });
+    body.not_run = [{ test_id: 'skipped', reason: 'interrupted' }];
+    body.outcome = 'partial';
+  } });
+  options.reproduction.measurement.report_pointer = '/body/results/65';
+  const replay = await createM2ObservationAdapter(options).readComparison(options.reproduction);
+  assert.equal(replay.report_outcome, 'partial');
+  assert.equal(replay.measurement.evidence_ref.pointer, '/body/results/65');
+  assert.deepEqual(replay.checks.map(check => check.check), ['output-match']);
+  assert.deepEqual(replay.not_run, [{ test_id: 'skipped', reason: 'interrupted' }]);
+});
+
+test('TTFT accepts a relocated root only with the identity pinned by the observer', async t => {
+  const options = await createTTFTFixture(t, { originHome: null });
+  const factoryHome = join(options.directory, 'relocated-factory');
+  renameSync(options.factoryHome, factoryHome);
+  for (const originHome of [null, factoryHome]) {
+    const mismatched = createM2ObservationAdapter({ ...options, factoryHome, originHome });
+    await assert.rejects(mismatched.readComparison(options.reproduction), /another Factory root or origin/);
+  }
+  const relocated = createM2ObservationAdapter({ ...options, factoryHome, originHome: options.factoryHome });
+  assert.equal((await relocated.readComparison(options.reproduction)).signal.metric.value, 20);
+  assert.equal((await relocated.readRuns(development)).filter(run => run.signals.length).length, 3);
 });
