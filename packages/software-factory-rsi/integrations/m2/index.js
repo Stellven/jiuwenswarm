@@ -6,10 +6,12 @@ import { promisify } from 'node:util';
 import { lookupTracedMeasurement } from '../diagnosis/index.js';
 import { factoryHomes, observerDatabase } from './observer.js';
 import { withObserverSnapshot } from './observer-store.js';
-import { indexTTFTMapping, projectTTFTComparison, validateComparison } from './ttft.js';
+import { indexMetricMapping, projectMetricComparison, validateComparison } from './ttft.js';
 
 const run = promisify(execFile);
 const reader = fileURLToPath(new URL('./trace.py', import.meta.url));
+const isReproductionRun = trace => trace.requests.some(request => request.rsi_reproduction === true);
+const recurrenceGap = 'Native RSI reproduction runs are unavailable for recurrence';
 
 /** An optional Lab-owned lookup returns records in the projection documented in README. */
 async function attachLabTrials(trace, lookup) {
@@ -51,9 +53,10 @@ export function createM2ObservationAdapter({
   }
   const scope = new Set(developmentRunIds);
   if (measurementMapping !== undefined && !observerWorkspace) {
-    throw new TypeError('A PR04 observer workspace is required for a reviewed TTFT mapping');
+    throw new TypeError('A PR04 observer workspace is required for a reviewed measurement mapping');
   }
-  const mapping = measurementMapping === undefined ? new Map() : indexTTFTMapping(measurementMapping, scope);
+  const mappingSchema = measurementMapping?.schema;
+  const mapping = measurementMapping === undefined ? new Map() : indexMetricMapping(measurementMapping, scope);
   async function readFactoryTrace(id, home = factoryHome, original = originHome) {
     if (!scope.has(id)) throw new Error('Run outside configured development scope');
     const args = ['-I', '-B', '-X', 'utf8', reader, '--home', home, '--run-id', id];
@@ -69,7 +72,7 @@ export function createM2ObservationAdapter({
     }
   }
   async function withObserver(action) {
-    if (!observerWorkspace) throw new Error('A PR04 observer workspace is required for TTFT comparisons');
+    if (!observerWorkspace) throw new Error('A PR04 observer workspace is required for measured comparisons');
     return withObserverSnapshot(join(observerWorkspace, observerDatabase), async observer => {
       const root = await realpath(factoryHome);
       const source = observer.source();
@@ -95,10 +98,11 @@ export function createM2ObservationAdapter({
         })());
         return traces.get(id);
       };
-      const readPair = async pair => {
+      const readPair = async (pair, definition, guards) => {
         const measurement = await readObserved(pair.measurement.run_id);
         const baseline = await readObserved(pair.baseline.run_id);
-        return projectTTFTComparison(pair, measurement, baseline, observer);
+        if (isReproductionRun(baseline.trace)) throw new Error('Native RSI reproduction runs are unavailable as a baseline');
+        return projectMetricComparison(pair, measurement, baseline, observer, definition, guards);
       };
       return action({ readObserved, readPair });
     });
@@ -125,11 +129,16 @@ export function createM2ObservationAdapter({
         if (!trace.finished) continue;
         const record = { id, task_id: trace.task_id, status: 'finished', visibility, environment_ref: null,
           signals: [], unavailable: [] };
+        if (isReproductionRun(trace)) {
+          record.unavailable.push(recurrenceGap);
+          runs.push(record);
+          continue;
+        }
         const pairs = mapping.get(id) ?? [];
-        if (!pairs.length) record.unavailable.push('No reviewed TTFT metric, baseline and frozen-environment mapping');
+        if (!pairs.length) record.unavailable.push('No reviewed metric, baseline and frozen-environment mapping');
         for (const pair of pairs) {
           try {
-            const { signal } = await readPair(pair);
+            const { signal } = await readPair(pair, validateComparison(pair, scope, mappingSchema));
             record.signals.push(signal);
           } catch (error) {
             record.unavailable.push(error.message);
@@ -149,15 +158,16 @@ export function createM2ObservationAdapter({
       const trace = await readTrace(id);
       if (trace.finished) {
         runs.push({ id, task_id: trace.task_id, status: 'finished', visibility, environment_ref: null,
-          signals: [], unavailable: ['No reviewed metric, baseline and frozen-environment mapping'], trace });
+          signals: [], unavailable: [isReproductionRun(trace) ? recurrenceGap :
+            'No reviewed metric, baseline and frozen-environment mapping'], trace });
       }
     }
     return runs;
   }
-  async function readComparison(pair) {
+  async function readComparison(pair, guards = []) {
     pair = structuredClone(pair);
-    validateComparison(pair, scope);
-    return withObserver(({ readPair }) => readPair(pair));
+    const definition = validateComparison(pair, scope);
+    return withObserver(({ readPair }) => readPair(pair, definition, guards));
   }
   async function lookupMeasurement(selector) {
     const trace = observerWorkspace

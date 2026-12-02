@@ -271,11 +271,11 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   return startFromDecision(original,resolved);
  }
  async function reconcileOutstanding() {
-  for(const op of Object.values(controller.status().operations))if(['intent','outcome_unknown','running','pending','queued'].includes(op.status)) {
+  for(const op of Object.values(controller.status().operations))if(!op.workerManaged&&['intent','outcome_unknown','running','pending','queued'].includes(op.status)) {
    const receipt=await controller.reconcile(op.key,need('readOperation'));
    if(!complete(receipt.status))throw new BoundaryStop('operation_reconciliation',`Operation ${op.key} remains ${receipt.status}; no duplicate dispatched`);
   }
-  for(const s of Object.values(controller.status().sessions))if(s.paused&&typeof s.pauseReason==='string'&&s.pauseReason.startsWith('Outstanding operation'))controller.resumeAfterOperationReconciliation(s.id);
+  for(const s of Object.values(controller.status().sessions))if(!s.workerManaged&&s.paused&&typeof s.pauseReason==='string'&&s.pauseReason.startsWith('Outstanding operation'))controller.resumeAfterOperationReconciliation(s.id);
  }
  try {
   if(!Number.isInteger(profile.workflow?.max_cycles)||profile.workflow.max_cycles<=0)throw new Error('Configured workflow.max_cycles required');
@@ -285,7 +285,7 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   // only allows zero-cost rollback control actions in that situation.
   for(const s of Object.values(controller.status().sessions))if(s.standing==='live_plans'&&!s.watchCompleted)report.cycles.push(await watchSession(s));
   await advance();
-  for(const s of Object.values(controller.status().sessions))if(s.diagnostic&&!terminal.has(s.status))await continueDiagnostic(s);
+  for(const s of Object.values(controller.status().sessions))if(s.diagnostic&&!s.workerManaged&&!terminal.has(s.status))await continueDiagnostic(s);
   for(const s of Object.values(controller.status().sessions))if(!s.campaignClosed&&((!terminal.has(s.status)&&!s.diagnostic)||s.standing==='factory-confirmed'||(s.standing==='rsi_sandbox'&&['A3','A4'].includes(controller.status().level))))report.cycles.push(await continueSession(s.id));
   for(let cycle=0;cycle<profile.workflow.max_cycles;cycle++) {
    if(signal?.aborted){report.reason='Cancelled at stop boundary';break;}
@@ -308,8 +308,9 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
     candidateReason??=decision.reason;
     if(decision.decision==='NEEDS_REVIEW'&&decision.opening?.budget.status==='passed'&&capabilities.designExperiment&&
        controller.status().readiness.submit_lab_experiment?.status==='verified') {
-     const alreadyTried=Object.values(controller.status().sessions).some(session=>session.diagnostic&&session.opportunityRef&&
-       controller.store.resolve(session.opportunityRef).payload.id===candidate.id);
+     const alreadyTried=Object.values(controller.status().sessions).some(session=>session.diagnostic&&
+       (session.diagnosticCandidateId===candidate.id||(session.opportunityRef&&
+        controller.store.resolve(session.opportunityRef).payload.id===candidate.id)));
      if(alreadyTried)continue;
      const decisionRef=resolved.opportunityRef??save('opportunity',decision,[candidate.target_ref,candidate.environment_ref]);
      const request=freezeExperiment(await model('designExperiment',{opportunityRef:decisionRef}));

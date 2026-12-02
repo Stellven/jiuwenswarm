@@ -20,17 +20,18 @@ function argumentsOf(args) {
     const key=flag.slice(2);
     if(!/^--[a-z-]+$/.test(flag))throw new Error('Options require --name value pairs');
     if(Object.hasOwn(options,key))throw new Error(`Repeated option --${key}`);
-    if(command==='observe'&&key==='once'&&(rest[i]===undefined||rest[i].startsWith('--'))) {
+    if(['observe','reproduce'].includes(command)&&key==='once'&&(rest[i]===undefined||rest[i].startsWith('--'))) {
       options[key]='true';
     } else {
       if(rest[i]===undefined||rest[i].startsWith('--'))throw new Error('Options require --name value pairs');
       options[key]=rest[i++];
     }
   }
-  if(!['init','status','refresh','run','observe','assess','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, ledger, memory, budget');
+  if(!['init','status','refresh','run','observe','assess','reproduce','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, reproduce, ledger, memory, budget');
   const allowed={init:['factory','workspace','profile'],status:['workspace'],refresh:['workspace'],run:['workspace'],
     observe:['workspace','home','origin-home','python','poll-ms','once'],
     assess:['workspace','observer-workspace','home','origin-home','python','review'],
+    reproduce:['workspace','observer-workspace','home','origin-home','python','review','key','once','poll-ms'],
     ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
   for(const key of Object.keys(options))if(!allowed.includes(key))throw new Error(`Unsupported --${key} for ${command}`);
   if(!options.workspace)throw new Error('--workspace is required');
@@ -73,9 +74,9 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
     return;
   }
   let observer;
-  if (command === 'assess') {
+  if (command === 'assess' || (command === 'reproduce' && options.review)) {
     if (!options.home || !options['observer-workspace'] || !options.review) {
-      throw new Error('assess requires --home, --observer-workspace and --review');
+      throw new Error(command + ' requires --home, --observer-workspace and --review');
     }
     const journal = await realpath(workspace);
     for (const input of [options.home, options['observer-workspace']]) {
@@ -113,7 +114,24 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
       if(!options.set)throw new Error('budget requires --set <JSON-or-YAML-file>; this explicit CLI command is the human budget boundary');
       controller.setBudget(readConfig(options.set),{role:'human'});write({status:'budget_set',budget:controller.status().budget});return;
     }
-    if(command==='status'){write({...controller.status(),map_ref:latestMap()??null,...(observer ? { observer } : {})});return;}
+    if(command==='status'){
+      const {listReproductions} = await import('../../integrations/m2/reproduction.js');
+      write({...controller.status(),map_ref:latestMap()??null,reproductions:listReproductions(controller),...(observer ? { observer } : {})});return;
+    }
+    if(command==='reproduce') {
+      if (options.once !== undefined && !['true','false'].includes(options.once)) throw new Error('--once must be true or false');
+      const {runReproductionHost} = await import('../../integrations/m2/reproduction-host.js');
+      const stop = new AbortController(), abort = () => stop.abort();
+      process.on('SIGINT',abort);
+      process.on('SIGTERM',abort);
+      try {
+        write(await runReproductionHost({controller,config,mapRef:latestMap(),review:options.review && readConfig(options.review),
+          key:options.key,factoryHome:options.home,originHome:options['origin-home'],observerWorkspace:options['observer-workspace'],
+          python:options.python,once:options.once==='true',pollMs:options['poll-ms'] === undefined ? undefined : Number(options['poll-ms']),
+          signal:stop.signal}));
+      } finally { process.off('SIGINT',abort); process.off('SIGTERM',abort); }
+      return;
+    }
     if(command==='ledger'){write(store.ledger());return;}
     if(command==='assess') {
       const { assessOpportunities } = await import('../../integrations/m2/assess.js');
