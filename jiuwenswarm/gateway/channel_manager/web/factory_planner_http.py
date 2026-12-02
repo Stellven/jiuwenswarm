@@ -535,10 +535,11 @@ class FactoryPlannerService:
 
         async def go():
             try:
+                chosen_invoke = self.invoke or intent_compiler.default_model_invoke()
                 await ai_planner.synthesize(
                     document,
                     directory,
-                    invoke=self.invoke,
+                    invoke=chosen_invoke,
                     cc_root=cc_root,
                     intent_run_id=intent_run_id,
                 )
@@ -576,7 +577,8 @@ class FactoryPlannerService:
 
         async def go():
             try:
-                await ai_planner.resume(directory, invoke=self.invoke, cc_root=cc_root)
+                chosen_invoke = self.invoke or intent_compiler.default_model_invoke()
+                await ai_planner.resume(directory, invoke=chosen_invoke, cc_root=cc_root)
             except Exception as exc:
                 ai_planner.PlanningRun.load(directory).update(
                     state='failed', phase=None, error=sanitize(str(exc))[:400], finished=time.time(),
