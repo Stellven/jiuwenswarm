@@ -8,7 +8,7 @@ import pytest
 from jiuwenswarm.factory import node_check, node_contract, node_finalize, scheduler, scheduler_actions
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.scheduler_brief import ccs_root
-from jiuwenswarm.factory.taskgraph import seed_plan
+from jiuwenswarm.factory.taskgraph import operator_patch, plan_get, seed_plan
 
 from test_node_check_binding import ccs, checkout  # noqa: F401
 from test_node_contracts import tiny_nodes, write_contract
@@ -28,6 +28,7 @@ def test_check_errors_retry_the_original_check(store, tmp_path, ccs, checkout, m
     store.create_task(dict(task_id=task_id, objective='test check retry', contract_id=write_contract(tmp_path, document),
                            budget=dict(max_turns=4, wall_clock_s=600), constraints={'parallel': {'max_nodes': parallel}}))
     seed_plan(store, store.get_task(task_id))
+    operator_patch(store, task_id, 'hold', 'build', 'Test stops at source verification')
     final = node_finalize.draft_final(first)
     digest = scheduler.finalize(store, task_id, node_id, final, 'bind the capsule')['digest']
     (checkout / 'a.c').write_text('int a = 1;\n')
@@ -47,8 +48,8 @@ def test_check_errors_retry_the_original_check(store, tmp_path, ccs, checkout, m
     monkeypatch.setattr('jiuwenswarm.factory.controller.configure_agent', lambda *a: None)
 
     async def worker(request):
-        controller.pause(task_id, 'worker received recovered check')
-        yield {'event': 'chat.final'}
+        pytest.fail('A recovered passing verdict closes without dispatching a worker')
+        yield  # keeps the fixture a stream
 
     def runner(home, task_id, key, mode='finalize', **kwargs):
         from jiuwenswarm.factory.run_pause import pause
@@ -71,7 +72,11 @@ def test_check_errors_retry_the_original_check(store, tmp_path, ccs, checkout, m
     if verdict == 'fail':
         assert 'called scheduler in revise mode' in status['stop_reason']
     elif verdict == 'pass':
-        assert 'worker received recovered check' in status['stop_reason']
+        graph = plan_get(store, task_id)
+        assert graph['history'][-1]['patch'] == {'complete': [
+            dict(node_id=node_id, evidence_ids=[signed['obs_id'], records[-1]['obs_id']])]}
+        assert 'Test stops at source verification' in status['stop_reason']
+        assert status['budget_used']['turns'] == 0
     else:
         assert node_id in status['stop_reason'] and 'fixture reviewer offline' in status['stop_reason']
         assert status['budget_used']['turns'] == 0

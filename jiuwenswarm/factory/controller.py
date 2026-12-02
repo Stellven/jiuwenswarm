@@ -121,10 +121,10 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     With ``node_id`` (parallel execution, parallel.py) the profile is the node's own: its MCP config carries
     FACTORY_NODE_ID, so every capability call is bound to that node, its agent data (Codex profile) is separate and
     the agent works in ``cwd`` (the node's worktree) when given."""
+    from .node_worker import worker_data
     home = Path(home or factory_home()).resolve()
-    workspace, data = home / 'agent-workspace', home / 'agent-data'
+    workspace, data = home / 'agent-workspace', worker_data(home, node_id)
     if node_id is not None:
-        data = home / 'agent-data-nodes' / node_id
         if cwd and Path(cwd).is_dir():
             workspace = Path(cwd).resolve()
     for directory in (home, workspace, data, home / 'sessions', home / 'ccstore'):
@@ -183,7 +183,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
 
 STALL_TURNS = 3
 # Agent turn errors after which the session cannot continue: the controller starts a new session at once.
-SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT'}
+SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT', 'TURN_FAILED'}
 SCHEDULER_TRIES = 3  # scheduler agent proposals per node before the run pauses on it
 SCHEDULER_MIN_TURN_S = 60  # remaining wall-clock seconds below which no scheduler turn starts
 
@@ -610,9 +610,12 @@ class Controller:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if (turn_error == 'TURN_FAILED' and not produced_work and not (tokens or {}).get('output_tokens')
+        if (turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
+                and not produced_work and not (tokens or {}).get('output_tokens')
                 and evidence_signature() == initial_signature):
             from .run_pause import pause
+            if turn_error in {'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}:
+                error_detail = 'Renew the ChatGPT sign-in for this run’s private Factory worker profile, then resume.'
             reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
             pause(self.store, task_id, reason, by='controller',
                   unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
@@ -667,12 +670,22 @@ class Controller:
                 # Also reconciles on ordinary run, making restart safe by default.
                 self._reconcile(task_id)
                 from . import scheduler as _sched
+                from .scheduler_actions import complete_verified_node
                 _sched.reconcile_turns(self.store, task_id)
-                if self.scheduler is None and not self._paused(task_id, state):  # the scheduler agent (Codex) finalizes nodes: stop now if it cannot run
-                    from .scheduler_agent import unavailable
-                    if _sched.next_work(self.store, task_id).get('to_finalize') and (missing := unavailable(self.home, task_id)):
-                        state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
-                        return self._finish(task_id, state, 'paused')
+                if not self._paused(task_id, state):
+                    if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
+                        state['idle_turns'] = 0
+                    work = _sched.next_work(self.store, task_id)
+                    if self.facade is None:
+                        from .node_worker import worker_start_problem
+                        if problem := worker_start_problem(self.home, work):
+                            state['stop_reason'] = problem
+                            return self._finish(task_id, state, 'paused')
+                    if self.scheduler is None and work.get('to_finalize'):
+                        from .scheduler_agent import unavailable
+                        if missing := unavailable(self.home, task_id):
+                            state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
+                            return self._finish(task_id, state, 'paused')
                 from .parallel import settings
                 cap, per_node, worktrees = settings(task)
                 if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
@@ -693,6 +706,9 @@ class Controller:
                     if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
                         self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
                         return self._finish(task_id, state, action)
+                    if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
+                        state['idle_turns'] = 0
+                        continue
                     if remaining['turns'] <= 0:
                         return self._finish(task_id, state, 'partial')
                     active = [a for a in self._snapshot(task_id)['attempts'] if a['state'] in ACTIVE]

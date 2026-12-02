@@ -222,6 +222,51 @@ def close_failed_attempts(host, task_id, busy=()):
             _apply_patch(host, task_id, {'update': updates}, graph['rev'], decision)
 
 
+def complete_verified_node(host, task_id, *, busy=(), stepped=()):
+    """Publish one current, already verified node without spending another actor turn."""
+    from .halt_policy import policy
+    from .loop import owned_attempts
+    from .node_check import _decision_state
+    from .parallel import holds, settings
+    from .run_pause import current
+    from .scheduler import _graph
+    from .taskgraph import _apply_patch, dispatch_precondition
+
+    with host._transaction():
+        if current(host, task_id) or run_end(host, task_id):
+            return None
+        graph = _graph(host, task_id)
+        nodes = {node['node_id']: node for node in graph['nodes']}
+        task = host.get_task(task_id)
+        halt = policy(task)
+        active = {(job.get('request') or {}).get('node_id') if job['task_id'] == task_id else None
+                  for job in owned_attempts(host, task_id) if job['state'] in {'queued', 'running', 'unknown'}}
+        if None in active:
+            return None
+        hold = holds(task, settings(task)[2])
+        occupied = set(busy) | active | {key for key, node in nodes.items() if node['state'] == 'running'}
+        resources = {key: hold(nodes[key]) for key in occupied if key in nodes}
+        for key, node in nodes.items():
+            if (node['state'] not in {'proposed', 'ready', 'running'} or not node.get('final_contract')
+                    or node.get('hold') or key in busy or key in active
+                    or ((halt['step'] or key in (halt.get('step_nodes') or ())) and key not in stepped)
+                    or any(nodes[dep]['state'] != 'done' for dep in node['depends_on'])):
+                continue
+            if any(key != owner and hold(node) & held for owner, held in resources.items()):
+                continue
+            parts, verdict, running = _decision_state(host, task_id, node)
+            if running or not verdict or not verdict['passed']:
+                continue
+            if any(m.get('fresh_verdict') for part in parts.values() for m in part['measurements']):
+                continue  # Publication that requires another verifier invocation stays on the actor path.
+            dispatch_precondition(host, task_id, key)
+            evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
+            _apply_patch(host, task_id, {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]},
+                         graph['rev'], 0, scheduler=True)
+            return key
+    return None
+
+
 def run_end(store, task_id):
     records = _records(_host(store), task_id, END_KIND)
     if records:

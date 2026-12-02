@@ -342,6 +342,10 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             if current(host, task_id):
                 continue  # reconciling an interrupted turn can expose a host validation error
             busy = {key for _, key in inflight}
+            if TASK_SESSION not in busy and actions.complete_verified_node(
+                    host, task_id, busy=busy, stepped=state.get('stepped', ())):
+                state['idle_turns'] = 0
+                continue
             checking, failed_retries = actions.retry_check_errors(host, task_id, busy)
             if checking:  # finish in-flight turns, then re-evaluate the check before any new dispatch
                 if inflight:

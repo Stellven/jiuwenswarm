@@ -410,7 +410,8 @@ def test_as_written_declaration_still_gets_a_stricter_scheduler_final(tmp_path):
 
 
 @pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
-def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch, parallel):
+@pytest.mark.parametrize('error', ['TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'])
+def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch, parallel, error):
     from jiuwenswarm.factory import run_pause
     from jiuwenswarm.factory.cli import readonly_status
 
@@ -430,13 +431,14 @@ def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch,
             assert json.loads(request.params['query'])['node']['capsule_repairs']['used'] == 0
             # Concurrent evidence from a different node cannot charge this repair turn.
             store.append_observation(task_id, dict(values=dict(node_id='sibling', text='progress')))
-            # Exact error-only stream from the DGX four-node run. The provider supplies no more detail.
-            yield dict(event_type='chat.error', code='TURN_FAILED', error='TURN_FAILED')
+            yield dict(event_type='chat.error', code=error, error=error)
             yield dict(is_complete=True)
 
         ctrl = Controller(store=store, grants=['process.exec'], facade=unavailable)
         result = asyncio.run(ctrl.run(task_id))
-        assert result['outcome'] == 'paused' and 'TURN_FAILED' in result['stop_reason']
+        assert result['outcome'] == 'paused' and error in result['stop_reason']
+        if error != 'TURN_FAILED':
+            assert 'private Factory worker profile' in result['stop_reason']
         assert result['budget_used']['turns'] == 0
         assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 0
         dump = store.dump(task_id)
@@ -458,3 +460,147 @@ def test_prework_provider_failure_preserves_repair_budget(tmp_path, monkeypatch,
         assert result['outcome'] == 'partial' and result['budget_used']['turns'] == 1
         assert run_pause.unworked_turns(store, task_id, key) == {1}
         assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key), final)['used'] == 1
+
+
+@pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
+def test_controller_closes_verified_node_after_interrupted_last_actor_turn(tmp_path, parallel):
+    key, task_id = 'inspect', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key], parallel=parallel)
+        store._db.execute('UPDATE tasks SET budget=? WHERE task_id=?',
+                          (json.dumps(dict(max_turns=1, wall_clock_s=600)), task_id))
+        assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        operator_patch(store, task_id, 'hold', 'deliver', 'Delivery needs operator approval')
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+        receipts = []
+
+        async def actor(request):
+            assert not receipts, 'A verifier pass must not require another actor turn'
+            item = json.loads(request.params['query'])['node']
+            assert item['node_id'] == key
+            evidence = store.append_observation(task_id, dict(values=dict(node_id=key, source='pinned fixture')))
+            for selector in ('cc:' + CC, 'node'):
+                result = decide(checks, task_id, key, selector, evidence['obs_id'])
+                assert result['passed'], result
+                receipts.append(result['obs_id'])
+            # The check was saved, but the worker never published a closure decision.
+            yield dict(event_type='chat.delta', content='Verified')
+            yield dict(event_type='chat.error', code='TURN_FAILED')
+
+        ctrl = Controller(store=store, grants=['process.exec'], facade=actor)
+        status = asyncio.run(ctrl.run(task_id))
+        graph = plan_get(store, task_id)
+        assert graph_node(store, task_id, key)['state'] == 'done'
+        assert graph_node(store, task_id, key)['evidence_ids'] == receipts
+        event = graph['history'][-1]
+        assert event['origin'] == 'scheduler' and event['decision_rev'] == 0
+        assert event['patch'] == {'complete': [dict(node_id=key, evidence_ids=receipts)]}
+        assert run_record(store, task_id)['graph'] == graph
+        assert status['budget_used']['turns'] == 1
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        assert plan_get(store, task_id) == graph
+
+
+def test_verified_completion_rolls_back_and_respects_busy_hold_and_pause(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import run_pause
+    from jiuwenswarm.factory.store import PersistenceFailed, ScopeDenied
+
+    key, task_id = 'inspect', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key, 'peer'])
+        constraints = store.get_task(task_id)['constraints']
+        constraints['parallel']['exclusive'] = {key: ['builder'], 'peer': ['builder']}
+        store._db.execute('UPDATE tasks SET constraints=? WHERE task_id=?', (json.dumps(constraints), task_id))
+        assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+        evidence = store.append_observation(task_id, dict(values=dict(node_id=key)))
+        for selector in ('cc:' + CC, 'node'):
+            assert decide(checks, task_id, key, selector, evidence['obs_id'])['passed']
+        assert scheduler_actions.complete_verified_node(store, task_id, busy={key}) is None
+        assert scheduler_actions.complete_verified_node(store, task_id, busy={'peer'}) is None
+        job = store.create_attempt(task_id, dict(kind='build', idem_key='unfinished', fingerprint='fixture',
+                                                 request=dict(node_id=key)))
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        store.transition_attempt(task_id, job['attempt_id'], 'cancelled')
+        operator_patch(store, task_id, 'hold', key, 'Inspect candidate before closure')
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        operator_patch(store, task_id, 'release', key, 'Continue')
+        run_pause.pause(store, task_id, 'Provider needs attention', by='operator')
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        run_pause.resume(store, task_id, 'Continue', by='operator')
+        before = plan_get(store, task_id)
+        with monkeypatch.context() as governed:
+            governed.setenv('FACTORY_STEP', '1')
+            assert scheduler_actions.complete_verified_node(store, task_id) is None
+
+            def denied(*_):
+                raise ScopeDenied('Resource approval is missing')
+
+            governed.setattr('jiuwenswarm.factory.taskgraph.dispatch_precondition', denied)
+            with pytest.raises(ScopeDenied, match='Resource approval is missing'):
+                scheduler_actions.complete_verified_node(store, task_id, stepped={key})
+        assert plan_get(store, task_id) == before
+
+        def interrupt(stage):
+            assert stage == 'before_commit'
+            raise RuntimeError('interrupted before closure commit')
+
+        store.fault = interrupt
+        with pytest.raises(PersistenceFailed):
+            scheduler_actions.complete_verified_node(store, task_id)
+        assert plan_get(store, task_id) == before
+        store.fault = None
+        assert scheduler_actions.complete_verified_node(store, task_id) == key
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        assert plan_get(store, task_id)['rev'] == before['rev'] + 1
+
+
+def test_verified_completion_does_not_reuse_a_pass_after_a_new_rejection(tmp_path):
+    key, task_id = 'inspect', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key])
+        assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        reviewer = ScriptedReview(fail_capsule=0, fail_node=False)
+        checks = NodeChecks(store, reviewer=reviewer)
+        evidence = store.append_observation(task_id, dict(values=dict(node_id=key, version=1)))
+        assert decide(checks, task_id, key, 'cc:' + CC, evidence['obs_id'])['passed']
+        assert decide(checks, task_id, key, 'node', evidence['obs_id'])['passed']
+        evidence = store.append_observation(task_id, dict(values=dict(node_id=key, version=2)))
+        reviewer.capsule_failures = 1
+        assert not decide(checks, task_id, key, 'cc:' + CC, evidence['obs_id'])['passed']
+        before = plan_get(store, task_id)
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        assert plan_get(store, task_id) == before
+        assert scheduler_actions.fix_progress(store, task_id, graph_node(store, task_id, key),
+                                              proposal(key, 'final'))['findings']
+
+
+@pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
+def test_transport_failure_after_work_retries_in_fresh_session(tmp_path, parallel):
+    key, task_id = 'inspect', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key], parallel=parallel)
+        store._db.execute('UPDATE tasks SET budget=? WHERE task_id=?',
+                          (json.dumps(dict(max_turns=2, wall_clock_s=600)), task_id))
+        assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        operator_patch(store, task_id, 'hold', 'deliver', 'Delivery needs operator approval')
+        sessions = []
+
+        async def actor(request):
+            query = json.loads(request.params['query'])
+            assert query['node_id'] == key and query['instructions']
+            sessions.append(request.session_id)
+            evidence = store.append_observation(task_id, dict(values=dict(node_id=key, turn=len(sessions))))
+            if len(sessions) == 1:
+                yield dict(event_type='chat.delta', content='Recorded evidence')
+                yield dict(event_type='chat.error', code='TURN_FAILED')
+                return
+            checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+            for selector in ('cc:' + CC, 'node'):
+                assert decide(checks, task_id, key, selector, evidence['obs_id'])['passed']
+            yield dict(event_type='chat.final')
+
+        status = asyncio.run(Controller(store=store, grants=['process.exec'], facade=actor).run(task_id))
+        assert len(sessions) == 2 and sessions[0] != sessions[1]
+        assert status['budget_used']['turns'] == 2
+        assert graph_node(store, task_id, key)['state'] == 'done'

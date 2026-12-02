@@ -678,6 +678,12 @@ class FactorySchedulerService:
         ctrl_probe = Controller(folder)
         try:
             task = ctrl_probe.store.get_task(tid)
+            if self.controller_facade is None:
+                from jiuwenswarm.factory.node_worker import worker_start_problem
+                from jiuwenswarm.factory.scheduler import next_work
+                if problem := worker_start_problem(folder, next_work(ctrl_probe.store, tid)):
+                    raise HTTPException(503, {'message': 'The Factory worker is not ready for this run',
+                                              'problems': [problem]})
             grants = list(task.get('allowed_effects') or ['workspace.read', 'workspace.write', 'process.exec'])
         finally:
             ctrl_probe.store.close()

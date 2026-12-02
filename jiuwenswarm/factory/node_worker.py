@@ -11,14 +11,51 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
+
+
+AUTH_FILE = Path('subscription/codex-home/auth.json')
+
+
+def worker_data(home, node_id=None):
+    home = Path(home).resolve()
+    return home / 'agent-data' if node_id is None else home / 'agent-data-nodes' / node_id
+
+
+def worker_auth_problem(home, node_id=None):
+    """Check the file this worker will read, including the run-owned login it can link."""
+    shared = worker_data(home) / AUTH_FILE
+    target = worker_data(home, node_id) / AUTH_FILE
+    source = target if target.exists() or target.is_symlink() else shared
+    if source.is_file():
+        try:
+            document = json.loads(source.read_bytes())
+        except (ValueError, OSError):
+            pass
+        else:
+            tokens = document.get('tokens') if isinstance(document, dict) else None
+            if (isinstance(tokens, dict) and document.get('auth_mode') in (None, 'chatgpt')
+                    and all(isinstance(tokens.get(key), str) and tokens[key].strip()
+                            for key in ('id_token', 'access_token'))):
+                return None
+    profile = shlex.quote(str(source.parent))
+    return ('The Factory worker has no readable ChatGPT sign-in. Sign in to its private profile before retrying: '
+            f'(umask 077 && mkdir -p {profile} && '
+            f'CODEX_HOME={profile} codex -c \'cli_auth_credentials_store="file"\' login)')
+
+
+def worker_start_problem(home, work):
+    for item in (*work.get('runnable', []), *work.get('to_finalize', [])):
+        if problem := worker_auth_problem(home, item['node_id']):
+            return problem
+    return None
 
 
 def _share_login(shared_data, node_data):
     """Link the operator login from the shared Factory profile to the isolated actor profile."""
-    relative = Path('subscription', 'codex-home', 'auth.json')
-    source = Path(shared_data).resolve() / relative
-    target = Path(node_data).resolve() / relative
+    source = Path(shared_data).resolve() / AUTH_FILE
+    target = Path(node_data).resolve() / AUTH_FILE
     if not source.is_file() or target.is_symlink() or target.exists():
         return
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -32,12 +69,18 @@ async def _run(request):
     home = Path(request['home']).resolve()
     node = request.get('node_id')
     # The Codex service caches the path on first access. Set it before importing the runtime.
-    data = home / 'agent-data-nodes' / node if node is not None else home / 'agent-data'
+    data = worker_data(home, node)
     os.environ['JIUWENSWARM_DATA_DIR'] = str(data)
     from .controller import Controller, configure_agent
     controller = Controller(home, grants=request.get('grants') or ())
     try:
         task = controller.store.get_task(request['task_id'])
+        if problem := worker_auth_problem(home, node):
+            from .run_pause import pause
+            pause(controller.store, request['task_id'], problem, by='controller',
+                  unworked=dict(node_id=node, turn=request['turn'], session=request['session_id'],
+                                code='SIGN_IN_REQUIRED', detail=problem))
+            return 'ACTOR_UNAVAILABLE'
         configure_agent(task, controller.grants, home, node_id=node, cwd=request.get('cwd'))
         if node is not None:
             _share_login(home / 'agent-data', data)

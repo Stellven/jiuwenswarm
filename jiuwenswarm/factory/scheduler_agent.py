@@ -247,7 +247,8 @@ def turn_seconds(budget_s=None):
         return TURN_TIMEOUT_S, TURN_TIMEOUT_S + GRACE_S
     budget_s = max(1.0, float(budget_s))
     grace = min(GRACE_S, budget_s / 4)
-    return max(1.0, min(TURN_TIMEOUT_S, budget_s - grace)), budget_s
+    turn_s = max(1.0, min(TURN_TIMEOUT_S, budget_s - grace))
+    return turn_s, min(budget_s, turn_s + grace)
 
 
 def _command(home, task_id, node_id, attempt, turn, timeout, mode, check_id):

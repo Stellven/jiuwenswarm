@@ -263,6 +263,62 @@ def test_scheduler_agent_finds_the_sign_in_the_agent_process_will_use(tmp_path, 
     assert scheduler_agent.login(home) == app
 
 
+def test_scheduler_start_rejects_scheduler_only_sign_in(plan_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler_agent, 'unavailable', lambda home, task_id=None: [])
+    started = []
+
+    async def run(controller, task_id):
+        started.append(task_id)
+
+    monkeypatch.setattr(Controller, 'run', run)
+    app = FastAPI()
+    service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
+                                                                             planner_root=tmp_path / 'planner'))
+    origin = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
+        assert made.status_code == 201, made.text
+        run_id = made.json()['run_id']
+        stopped = client.post(f'/api/factory/scheduler/runs/{run_id}/start', headers=origin)
+        assert stopped.status_code == 503
+        assert 'worker' in stopped.json()['detail']['message']
+        assert 'CODEX_HOME=' in stopped.json()['detail']['problems'][0]
+    assert not started and not service.active_controllers
+
+
+def test_worker_preflight_uses_only_the_login_the_isolated_worker_can_read(tmp_path):
+    from jiuwenswarm.factory import node_worker
+
+    shared = node_worker.worker_data(tmp_path) / node_worker.AUTH_FILE
+    isolated = node_worker.worker_data(tmp_path, 'inspect') / node_worker.AUTH_FILE
+    assert str(shared.parent) in node_worker.worker_auth_problem(tmp_path, 'inspect')
+    shared.parent.mkdir(parents=True)
+    for invalid in ('invalid JSON', '{"auth_mode":"apikey","OPENAI_API_KEY":"fixture"}', '{}'):
+        shared.write_text(invalid)
+        assert node_worker.worker_auth_problem(tmp_path, 'inspect')
+    shared.write_text('{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","id_token":"fixture"}}')
+    assert node_worker.worker_auth_problem(tmp_path, 'inspect') is None
+    node_worker._share_login(node_worker.worker_data(tmp_path), node_worker.worker_data(tmp_path, 'inspect'))
+    assert isolated.is_symlink() and isolated.resolve() == shared
+    assert node_worker.worker_auth_problem(tmp_path, 'inspect') is None
+    shared.unlink()
+    assert node_worker.worker_auth_problem(tmp_path, 'inspect')
+
+
+def test_worker_without_sign_in_reports_unavailable_without_starting_a_turn(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import node_worker, run_pause
+
+    monkeypatch.setattr(node_worker.os, 'environ', node_worker.os.environ.copy())
+    with Controller(tmp_path).store as store:
+        store.create_task(dict(task_id='run', objective='inspect the source'))
+        result = asyncio.run(node_worker._run(dict(home=tmp_path, task_id='run', node_id='inspect',
+                                                   turn=1, session_id='inspect-1')))
+        assert result == 'ACTOR_UNAVAILABLE'
+        assert 'CODEX_HOME=' in run_pause.current(store, 'run')['reason']
+        assert run_pause.unworked_turns(store, 'run', 'inspect') == {1}
+        assert not (tmp_path / 'sessions/run.jsonl').exists()
+
+
 def request(origin=None, host='factory.internal:19000', client='127.0.0.1', forwarded=None):
     headers = {'host': host, **({'origin': origin} if origin else {}),
                **({'x-forwarded-host': forwarded} if forwarded else {})}
