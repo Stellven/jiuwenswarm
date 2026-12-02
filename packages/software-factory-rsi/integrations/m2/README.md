@@ -50,6 +50,21 @@ return [{
 
 The adapter checks all three keys on each returned row and rejects duplicate trial identities within a request. `requests[].lab_trials` holds the results, including partial and failed trials. Each external evidence reference is marked `lab_reported`. The Lab resolves the location and owns access to its bytes. The bridge works with separate Lab and Factory stores and makes no assumptions about Lab table names. The Python CLI reads the Factory side only.
 
+## Continuous observation
+
+To follow a scheduler root or one Factory home from this package, run:
+
+```sh
+node rsi/cli/index.js observe --home "$SCHEDULER_ROOT" --workspace "$RSI_STATE"
+node rsi/cli/index.js status --workspace "$RSI_STATE"   # in another shell
+```
+
+Use a dedicated writable state directory outside the source tree. The observer initializes it on first start. The default poll interval is 15 seconds. `--poll-ms` overrides the interval, and `--once` runs one bounded poll. A relocated source can supply `--origin-home` for the original root. The [Compose service](../../../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc) mounts the volume at its producer path.
+
+Status distinguishes a discovered run from the run of the last processed report. `last_error` retains the most recent failure and its timestamp, including after recovery. `pending_reports` counts individual reports awaiting retry. An unreadable home can set `last_error` before the observer knows which reports it contains.
+
+Each receipt identifies its Factory home, run, request, report artifact and digest. It records the total number of results and attachment references, with up to 64 pointers and 64 attachment references for inspection. Use the source report for the complete contents and Lab identity. An ingested report that the Factory rejected retains the status `invalid`. Observing a report does not grant it development visibility or qualification authority.
+
 ## Verify
 
 Run `node --test integrations/m2/adapter.test.mjs` for the RSI workflow and Lab lookup contract. Set `RSI_TEST_PYTHON` to select an interpreter. On Linux in an M2 checkout with its Factory dependencies, run `python3 -B integrations/m2/test_trace.py` for the producer compatibility tests. Both suites use temporary records.

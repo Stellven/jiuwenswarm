@@ -1,11 +1,12 @@
-"""Read one M2 Factory run from its SQLite index and content-addressed files."""
+"""Read M2 Factory traces and observer pages from SQLite and content-addressed files."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -30,11 +31,12 @@ def factory_run_id(source_home, task_id):
 
 
 class Trace:
-    def __init__(self, db, home, task, verify_files):
+    def __init__(self, db, home, task, verify_files, *, include_results=True):
         self.db = db
         self.home = home
         self.task = task
         self.verify_files = verify_files
+        self.include_results = include_results
 
     def artifact(self, artifact_id, *, document=False):
         row = self.db.execute(
@@ -134,8 +136,11 @@ class Trace:
             report['admission_id'] = receipt.get('admission_id')
         out['report_status'] = 'valid'
         report.update(outcome=body['outcome'], lab=body['lab'], limits=body['limits'], checks=body['checks'],
-                      not_run=body['not_run'], files=[], trials=[], results=[
-                          dict(cell, report_pointer=f'/body/results/{i}') for i, cell in enumerate(body['results'])])
+                      not_run=body['not_run'], files=[], trials=[])
+        if self.include_results:
+            report['results'] = [dict(cell, report_pointer=f'/body/results/{i}') for i, cell in enumerate(body['results'])]
+        else:
+            report['result_count'] = len(body['results'])
         # QueueAdapter exports one result document per test/arm, including a single result for an A/B pair.
         attempts = {}
         if (body.get('setup') or {}).get('runner') == 'factory lab queue (jobq)':
@@ -182,10 +187,8 @@ class Trace:
         for (aid,) in self.db.execute(
                 "SELECT artifact_id FROM artifacts WHERE task_id=? AND artifact_id GLOB 'release:*' ORDER BY artifact_id",
                 (self.task,)):
-            ref, doc = self.artifact(aid, document=True)
             sha = aid[len('release:'):]
-            require(doc['schema'] == 'factory.release/1' and document_digest(doc) == sha, 'Invalid sealed release')
-            releases[sha] = ref
+            releases[sha] = self.release(sha)
         observations = self.db.execute(
             """SELECT obs_id, kind, "values", source_artifacts FROM observations
                WHERE task_id=? AND kind IN ('lab_request','lab_report') ORDER BY obs_id""", (self.task,))
@@ -221,6 +224,36 @@ class Trace:
                     finished=outcome in terminal, releases=[dict(release_digest=k, artifact=v) for k, v in releases.items()],
                     requests=links, native_trials=native)
 
+    def release(self, sha):
+        ref, doc = self.artifact('release:' + sha, document=True)
+        require(doc['schema'] == 'factory.release/1' and document_digest(doc) == sha, 'Invalid sealed release')
+        return ref
+
+    def observed_report(self, report_row, source_home):
+        identity = re.fullmatch(r'(labreq-[0-9a-f]{24}):report', report_row['obs_id'])
+        require(identity, 'Report observation identity mismatch')
+        rid = identity[1]
+        row = self.db.execute(
+            """SELECT obs_id, "values", source_artifacts FROM observations
+               WHERE task_id=? AND obs_id=? AND kind='lab_request'""", (self.task, rid + ':request')).fetchone()
+        require(row, 'Report without matching request')
+        sha = json.loads(row['values']).get('release_digest')
+        request = self.request(row, report_row, {sha: self.release(sha)} if sha else {})
+        report = request['report']
+        result_count = report.get('result_count', 0)
+        files = report.get('files', [])
+        refs = [report['artifact'], request['package'], request['release'], *files[:64]]
+        fields = ('artifact_id', 'sha256', 'size', 'location', 'verification')
+        evidence = [{key: ref[key] for key in fields} for ref in refs if ref is not None]
+        return dict(schema='software-factory-rsi/observed-report/1', run_id=factory_run_id(source_home, self.task),
+                    source_home=source_home, task_id=self.task, request_id=rid, observation_id=report['observation_id'],
+                    package_id=request['package_id'], lab_task_id=request['lab_task_id'],
+                    contract_id=request['contract_id'], contract_sha256=request['contract_sha256'],
+                    release_digest=request['release_digest'], admitted_release_digest=request['admitted_release_digest'],
+                    report_status=request['report_status'], outcome=report.get('outcome'), artifact=evidence[0],
+                    evidence=evidence, attachment_count=len(files),
+                    result_count=result_count, result_pointers=[f'/body/results/{i}' for i in range(min(result_count, 64))])
+
 
 def snapshot(home, destination):
     # As in M2's live monitor, copy the DB and its committed WAL together. SQLite may
@@ -252,32 +285,89 @@ def snapshot(home, destination):
     raise ValueError('Factory database changed while copying; retry the lookup')
 
 
-def trace_run(home, run_id, origin_home=None, verify_files=False):
-    require(re.fullmatch('[0-9a-f]{24}', run_id), 'Expected a 24-character Factory run ID')
-    home = Path(home).expanduser().resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='rsi-trace-') as directory:
+@contextmanager
+def snapshot_db(home, prefix):
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
         snapshot(home, Path(directory))
         uri = (Path(directory) / 'factory.sqlite').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
-            matches = [task for (task,) in db.execute('SELECT task_id FROM tasks')
-                       if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', task)
-                       and factory_run_id(origin_home or str(home), task) == run_id]
-            require(len(matches) == 1, 'Factory run ID did not resolve uniquely in this home')
-            return dict(run_id=run_id, **Trace(db, home, matches[0], verify_files).read())
+            yield db
+
+
+def trace_run(home, run_id, origin_home=None, verify_files=False):
+    require(re.fullmatch('[0-9a-f]{24}', run_id), 'Expected a 24-character Factory run ID')
+    home = Path(home).expanduser().resolve(strict=True)
+    with snapshot_db(home, 'rsi-trace-') as db:
+        matches = [task for (task,) in db.execute('SELECT task_id FROM tasks')
+                   if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', task)
+                   and factory_run_id(origin_home or str(home), task) == run_id]
+        require(len(matches) == 1, 'Factory run ID did not resolve uniquely in this home')
+        return dict(run_id=run_id, **Trace(db, home, matches[0], verify_files).read())
+
+
+def observe_reports(home, origin_home, task_cursor, report_cursor, retries):
+    """Read a bounded page of runs and reports, plus independently retry failed reports."""
+    home = Path(home).expanduser().resolve(strict=True)
+    source_home = origin_home or str(home)
+    with snapshot_db(home, 'rsi-observer-') as db:
+        # Rowids are only watermarks inside this database generation. Report
+        # identities are independently keyed by run, request and artifact digest.
+        tasks = db.execute('SELECT rowid, task_id FROM tasks WHERE rowid>? ORDER BY rowid LIMIT 65',
+                           (task_cursor,)).fetchall()
+        observations = db.execute(
+            "SELECT rowid, task_id, obs_id FROM observations WHERE rowid>? AND kind='lab_report' ORDER BY rowid LIMIT 9",
+            (report_cursor,)).fetchall()
+        runs = []
+        for row in tasks[:64]:
+            task_cursor, task = row['rowid'], row['task_id']
+            if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', task):
+                runs.append(dict(task_id=task, run_id=factory_run_id(source_home, task), source_home=source_home))
+        page = [(row['task_id'], row['obs_id']) for row in observations[:8]]
+        if len(observations) > 8:
+            report_cursor = observations[7]['rowid']
+        else:
+            report_cursor = max(report_cursor, db.execute('SELECT max(rowid) FROM observations').fetchone()[0] or 0)
+        rows = []
+        for task, observation in dict.fromkeys([*page, *map(tuple, retries)]):
+            entry = dict(task_id=task, observation_id=observation, run_id=factory_run_id(source_home, task))
+            try:
+                require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', task), 'Invalid Factory task ID')
+                row = db.execute(
+                    """SELECT obs_id, "values", source_artifacts FROM observations
+                       WHERE task_id=? AND obs_id=? AND kind='lab_report'""", (task, observation)).fetchone()
+                require(row, 'Report observation is unavailable')
+                entry['packet'] = Trace(db, home, task, False, include_results=False).observed_report(row, source_home)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
+                entry['error'] = str(exc)[:1000]
+            rows.append(entry)
+        return dict(task_cursor=task_cursor, report_cursor=report_cursor,
+                    more=len(observations) > 8 or len(tasks) > 64, runs=runs, rows=rows)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', required=True)
-    parser.add_argument('--run-id', required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--run-id')
+    mode.add_argument('--observer-cursor', type=int)
+    parser.add_argument('--observer-task-cursor', type=int, default=0)
     parser.add_argument('--origin-home', help='Exact original Factory home path for a relocated snapshot')
     parser.add_argument('--verify-files', action='store_true', help='Also hash raw evidence attachments')
+    parser.add_argument('--observer-retries', default='[]')
     args = parser.parse_args()
     try:
-        result = trace_run(args.home, args.run_id, args.origin_home, args.verify_files)
+        if args.observer_cursor is None:
+            result = trace_run(args.home, args.run_id, args.origin_home, args.verify_files)
+        else:
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            retries = json.loads(args.observer_retries)
+            require(args.observer_cursor >= 0 and args.observer_task_cursor >= 0 and isinstance(retries, list) and len(retries) <= 4
+                    and all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, str) for value in pair)
+                            for pair in retries), 'Invalid observer cursor or retry list')
+            result = observe_reports(args.home, args.origin_home, args.observer_task_cursor, args.observer_cursor, retries)
         print(json.dumps(result, allow_nan=False))
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
         sys.exit(f'M2 trace failed: {exc}')

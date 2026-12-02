@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1.7
+ARG NODE_IMAGE=node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+FROM ${NODE_IMAGE}
+
+LABEL org.opencontainers.image.title="jiuwenswarm-rsi-observer" \
+      org.jiuwenswarm.factory="1"
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin observer \
+ && install -d -m 0755 -o observer -g observer /var/lib/rsi-observer \
+      /var/lib/studio-data /var/lib/studio-data/subscription /var/lib/studio-data/subscription/codex-home
+# A fresh studio-data volume copies the same owned subscription directories from either image.
+WORKDIR /opt/software-factory-rsi
+COPY packages/software-factory-rsi/package.json ./
+COPY packages/software-factory-rsi/rsi/ ./rsi/
+COPY packages/software-factory-rsi/integrations/ ./integrations/
+
+USER observer
+CMD ["node", "rsi/cli/index.js", "observe", "--workspace", "/var/lib/rsi-observer", "--home", "/home/studio/.jiuwenswarm/factory-scheduler"]
