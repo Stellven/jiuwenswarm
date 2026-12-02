@@ -14,6 +14,8 @@ two recorded receipt IDs. It used zero actor turns. A second run kept revision
 5 and left the downstream checkpoint held. The fixture exercised source closure
 only and did not claim a delivered runtime release.
 
+If a newer lab request replaces the one cited by a passing verdict, the closing gate keeps the node open for the current request and the scheduler can recover other verified nodes. At startup, the scheduler publishes eligible completed work even when the actor profile is unavailable. Capped-run failure streaks still pause the run with their evidence before automated closure.
+
 Run targeted recovery, binding and delivery coverage on Spark with the repository's Linux Python environment and installed TLC jar.
 
 ```sh
@@ -35,3 +37,5 @@ python scripts/factory/replay_delivered_images.py /path/to/evidence
 ```
 
 The script verifies the Stories260K fixture hash, launches each exact image in an isolated container, and requires two matching 12-token greedy completions. The fixture is about 1.2 MB. The container receives the NVIDIA runtime libraries while inference uses CPU layers. Save the matrix, `integration-replay/actual-inference.json` and corresponding engine logs together. The retained Spark replay completed both calls on each of the Preload, Q2, Compose and Star images. These calls exercise image startup, tokenizer and inference paths with a common fixture. Official model-specific performance, quality and full-workload acceptance require separate results.
+
+The four-contract Stage 3 fixture exercises delivery to the LabManager through the scheduler and lab stand-ins. For the planner-generated Q2 path it checks the compiler's sealed manifest and exact shard identities, the accepted candidate source, and the measured OCI manifest, config and executable. Negative cases include a pack-only release, a stock engine assigned to a candidate arm, an unbound compiler and an image replaced after measurement. This fixture uses synthetic lab timings.

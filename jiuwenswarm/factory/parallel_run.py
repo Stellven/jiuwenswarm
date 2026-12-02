@@ -341,6 +341,14 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             sched.reconcile_turns(host, task_id, running={node for kind, node in inflight if kind in {'finalize', 'revise'}})
             if current(host, task_id):
                 continue  # reconciling an interrupted turn can expose a host validation error
+            if c._halt_failed_runs(task_id, state):
+                while inflight:
+                    remaining = c._remaining(task, state)['wall_clock_s']
+                    if remaining <= 0:
+                        await cancel_all()
+                        break
+                    await drain(min(15, remaining))
+                return finish('paused')
             busy = {key for _, key in inflight}
             if TASK_SESSION not in busy and actions.complete_verified_node(
                     host, task_id, busy=busy, stepped=state.get('stepped', ())):

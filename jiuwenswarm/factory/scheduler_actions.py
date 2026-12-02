@@ -226,10 +226,11 @@ def complete_verified_node(host, task_id, *, busy=(), stepped=()):
     """Publish one current, already verified node without spending another actor turn."""
     from .halt_policy import policy
     from .loop import owned_attempts
-    from .node_check import _decision_state
+    from .node_check import ClosureBlocked, _decision_state
     from .parallel import holds, settings
     from .run_pause import current
     from .scheduler import _graph
+    from .store import ScopeDenied
     from .taskgraph import _apply_patch, dispatch_precondition
 
     with host._transaction():
@@ -259,10 +260,16 @@ def complete_verified_node(host, task_id, *, busy=(), stepped=()):
                 continue
             if any(m.get('fresh_verdict') for part in parts.values() for m in part['measurements']):
                 continue  # Publication that requires another verifier invocation stays on the actor path.
-            dispatch_precondition(host, task_id, key)
+            try:
+                dispatch_precondition(host, task_id, key)
+            except (ValueError, ScopeDenied):
+                continue
             evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
-            _apply_patch(host, task_id, {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]},
-                         graph['rev'], 0, scheduler=True)
+            try:
+                _apply_patch(host, task_id, {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]},
+                             graph['rev'], 0, scheduler=True)
+            except ClosureBlocked:
+                continue  # Current checks can still fail a closure-time condition, such as a replaced lab request.
             return key
     return None
 

@@ -80,10 +80,9 @@ def check_streaks(host, task_id, graph_nodes, limit):
     return halts
 
 
-def find(host, task_id, graph_nodes, task):
-    """Halts that apply now: [{key, node_id, reason, evidence}]."""
-    p = policy(task)
-    halts = check_streaks(host, task_id, graph_nodes, p['failed_checks_in_a_row'])
+def run_halts(host, task_id, graph_nodes, p):
+    """Capped-run halts, including streaks that stop counting once a node is done."""
+    halts = []
     live = {n['node_id'] for n in graph_nodes if n['state'] not in {'done', 'cancelled', 'superseded'}}
     runs = {}
     for obs_id, v in _observations(host, task_id, 'capped_run'):
@@ -100,6 +99,14 @@ def find(host, task_id, graph_nodes, task):
         if len(failed) >= p['failed_runs_in_a_row']:
             halts.append(dict(key=f'runs:{node_id}:{recipe}:{failed[-1]}', node_id=node_id, evidence=failed,
                               reason=f'{len(failed)} {recipe} runs of {node_id} failed in a row'))
+    return halts
+
+
+def find(host, task_id, graph_nodes, task):
+    """Halts that apply now: [{key, node_id, reason, evidence}]."""
+    p = policy(task)
+    halts = check_streaks(host, task_id, graph_nodes, p['failed_checks_in_a_row'])
+    halts.extend(run_halts(host, task_id, graph_nodes, p))
     from .scheduler_actions import failures
     for item in failures(host, task_id):
         if item['attempts'] >= item['max_attempts']:

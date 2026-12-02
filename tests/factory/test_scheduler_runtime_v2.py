@@ -501,6 +501,80 @@ def test_controller_closes_verified_node_after_interrupted_last_actor_turn(tmp_p
         assert plan_get(store, task_id) == graph
 
 
+@pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
+def test_capped_run_halt_precedes_verified_completion(tmp_path, parallel):
+    key, task_id = 'inspect', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key], parallel=parallel)
+        store._db.execute('UPDATE tasks SET budget=? WHERE task_id=?',
+                          (json.dumps(dict(max_turns=1, wall_clock_s=600)), task_id))
+        assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        operator_patch(store, task_id, 'hold', 'deliver', 'Delivery needs operator approval')
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+        failures = []
+
+        async def actor(request):
+            assert not failures, 'Recovery should use the recorded verdict'
+            assert json.loads(request.params['query'])['node_id'] == key
+            for _ in range(2):
+                failed = store.append_observation(task_id, dict(kind='capped_run', values=dict(
+                    node_id=key, recipe='verify', outcome='failed', error=dict(code='CHECK_FAILED'))))
+                failures.append(failed['obs_id'])
+            evidence = store.append_observation(task_id, dict(values=dict(node_id=key, source='pinned fixture')))
+            for selector in ('cc:' + CC, 'node'):
+                assert decide(checks, task_id, key, selector, evidence['obs_id'])['passed']
+            yield dict(event_type='chat.final')
+
+        ctrl = Controller(store=store, grants=['process.exec'], facade=actor)
+        status = asyncio.run(ctrl.run(task_id))
+        assert status['outcome'] == 'paused' and '2 verify runs of inspect failed' in status['stop_reason']
+        assert graph_node(store, task_id, key)['state'] != 'done'
+        _, halt = halt_policy._observations(store, task_id, 'operator_halt')[0]
+        assert halt['evidence'] == failures
+        assert (store.home / 'HALT.md').is_file()
+
+        asyncio.run(ctrl.run(task_id))
+        assert graph_node(store, task_id, key)['state'] == 'done'
+        assert len(halt_policy._observations(store, task_id, 'operator_halt')) == 1
+
+
+def test_serial_terminal_decision_precedes_capped_run_halt(tmp_path):
+    key, task_id = 'inspect', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [key])
+        for _ in range(2):
+            failed = store.append_observation(task_id, dict(kind='capped_run', values=dict(
+                node_id=key, recipe='verify', outcome='failed', error=dict(code='CHECK_FAILED'))))
+        store.advance_decision(task_id, 1, dict(action=dict(type='reject'), evidence_ids=[failed['obs_id']]))
+
+        async def actor(_):
+            pytest.fail('The stored terminal decision should finish without an actor turn')
+            yield
+
+        status = asyncio.run(Controller(store=store, grants=['process.exec'], facade=actor).run(task_id))
+        assert status['outcome'] == 'reject'
+        assert not halt_policy._observations(store, task_id, 'operator_halt')
+
+
+def test_startup_recovers_all_verified_nodes_before_worker_preflight(tmp_path):
+    verified, unfinished, task_id = ['inspect', 'peer'], 'unfinished', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [*verified, unfinished])
+        for key in [*verified, unfinished]:
+            assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+        for key in verified:
+            evidence = store.append_observation(task_id, dict(values=dict(node_id=key)))
+            for selector in ('cc:' + CC, 'node'):
+                assert decide(checks, task_id, key, selector, evidence['obs_id'])['passed']
+
+        status = asyncio.run(Controller(store=store, grants=['process.exec']).run(task_id))
+        assert status['outcome'] == 'paused' and 'no readable ChatGPT sign-in' in status['stop_reason']
+        assert status['budget_used']['turns'] == 0
+        assert all(graph_node(store, task_id, key)['state'] == 'done' for key in verified)
+        assert graph_node(store, task_id, unfinished)['state'] != 'done'
+
+
 def test_verified_completion_rolls_back_and_respects_busy_hold_and_pause(tmp_path, monkeypatch):
     from jiuwenswarm.factory import run_pause
     from jiuwenswarm.factory.store import PersistenceFailed, ScopeDenied
@@ -537,8 +611,7 @@ def test_verified_completion_rolls_back_and_respects_busy_hold_and_pause(tmp_pat
                 raise ScopeDenied('Resource approval is missing')
 
             governed.setattr('jiuwenswarm.factory.taskgraph.dispatch_precondition', denied)
-            with pytest.raises(ScopeDenied, match='Resource approval is missing'):
-                scheduler_actions.complete_verified_node(store, task_id, stepped={key})
+            assert scheduler_actions.complete_verified_node(store, task_id, stepped={key}) is None
         assert plan_get(store, task_id) == before
 
         def interrupt(stage):
@@ -553,6 +626,37 @@ def test_verified_completion_rolls_back_and_respects_busy_hold_and_pause(tmp_pat
         assert scheduler_actions.complete_verified_node(store, task_id) == key
         assert scheduler_actions.complete_verified_node(store, task_id) is None
         assert plan_get(store, task_id)['rev'] == before['rev'] + 1
+
+
+def test_verified_completion_skips_stale_closure_and_continues_with_sibling(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import node_check
+
+    stale, peer, task_id = 'inspect', 'peer', 'recover'
+    with Store(tmp_path / 'home') as store:
+        write_task(store, tmp_path, task_id, [stale, peer])
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+        for key in (stale, peer):
+            assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+            evidence = store.append_observation(task_id, dict(values=dict(node_id=key)))
+            for selector in ('cc:' + CC, 'node'):
+                assert decide(checks, task_id, key, selector, evidence['obs_id'])['passed']
+
+        original = node_check._candidate_problem
+
+        def closure_problem(host, task, node, check):
+            if node['node_id'] == stale:
+                return 'The lab request is not the current request for this delivery final and dispatch'
+            return original(host, task, node, check)
+
+        monkeypatch.setattr(node_check, '_candidate_problem', closure_problem)
+        assert node_check.node_verdict(store, task_id, graph_node(store, task_id, stale))['passed']
+        before = plan_get(store, task_id)['rev']
+        assert scheduler_actions.complete_verified_node(store, task_id) == peer
+        assert graph_node(store, task_id, stale)['state'] != 'done'
+        assert graph_node(store, task_id, peer)['state'] == 'done'
+        assert plan_get(store, task_id)['rev'] == before + 1
+        assert scheduler_actions.complete_verified_node(store, task_id) is None
+        assert plan_get(store, task_id)['rev'] == before + 1
 
 
 def test_verified_completion_does_not_reuse_a_pass_after_a_new_rejection(tmp_path):

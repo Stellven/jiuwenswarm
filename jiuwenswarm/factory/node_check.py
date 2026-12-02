@@ -79,6 +79,10 @@ class CheckError(ValueError):
     pass
 
 
+class ClosureBlocked(CheckError):
+    """The node cannot close with its current checks."""
+
+
 class OutputNotAccepted(CheckError):
     """A declared output lacks a complete, decisive set of matching verdicts."""
 
@@ -666,7 +670,7 @@ def gate(host, task_id, before, after):
         if node['state'] == 'done' and previous != 'done':
             reason = pending(host, task, node, closing=True)
             if reason:
-                raise ValueError(f'Node {key} cannot be done: {reason}')
+                raise ClosureBlocked(f'Node {key} cannot be done: {reason}')
         elif node['state'] == 'running' and previous != 'running':
             reason = running_problem(host, task, node)
             if reason:

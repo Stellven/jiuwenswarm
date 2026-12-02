@@ -669,21 +669,21 @@ class FactorySchedulerService:
         folder, tid, _ = self._resolve(run_id)
         if run_id in self.active_controllers:
             raise HTTPException(409, 'Controller is already running for this scheduled task')
-        if self.scheduler_runner is None:  # the run's scheduler agent turns need Codex: refuse now, not mid-run
-            from jiuwenswarm.factory.scheduler_agent import unavailable
-            if missing := unavailable(folder, tid):
-                raise HTTPException(503, {'message': 'The scheduler agent is not available on this machine; the '
-                                          'run needs it to finalize its nodes', 'problems': missing})
-
         ctrl_probe = Controller(folder)
         try:
             task = ctrl_probe.store.get_task(tid)
-            if self.controller_facade is None:
-                from jiuwenswarm.factory.node_worker import worker_start_problem
-                from jiuwenswarm.factory.scheduler import next_work
-                if problem := worker_start_problem(folder, next_work(ctrl_probe.store, tid)):
-                    raise HTTPException(503, {'message': 'The Factory worker is not ready for this run',
-                                              'problems': [problem]})
+            if not ctrl_probe.has_session(tid):
+                if self.scheduler_runner is None:
+                    from jiuwenswarm.factory.scheduler_agent import unavailable
+                    if missing := unavailable(folder, tid):
+                        raise HTTPException(503, {'message': 'The scheduler agent is not available on this machine; the '
+                                                  'run needs it to finalize its nodes', 'problems': missing})
+                if self.controller_facade is None:
+                    from jiuwenswarm.factory.node_worker import worker_start_problem
+                    from jiuwenswarm.factory.scheduler import next_work
+                    if problem := worker_start_problem(folder, next_work(ctrl_probe.store, tid)):
+                        raise HTTPException(503, {'message': 'The Factory worker is not ready for this run',
+                                                  'problems': [problem]})
             grants = list(task.get('allowed_effects') or ['workspace.read', 'workspace.write', 'process.exec'])
         finally:
             ctrl_probe.store.close()

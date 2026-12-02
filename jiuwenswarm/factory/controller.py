@@ -337,6 +337,9 @@ class Controller:
             raise ValueError('task_id must contain only letters, digits, underscore or hyphen')
         return self.home / 'sessions' / (task_id + '.state.json')
 
+    def has_session(self, task_id):
+        return self._state_path(task_id).is_file()
+
     def _load(self, task_id):
         path = self._state_path(task_id)
         if path.exists():
@@ -672,9 +675,14 @@ class Controller:
                 from . import scheduler as _sched
                 from .scheduler_actions import complete_verified_node
                 _sched.reconcile_turns(self.store, task_id)
-                if not self._paused(task_id, state):
+                while (not self._paused(task_id, state)
+                       and (state.get('operator_notes') or pending(self.home, task_id, state)
+                            or not self._terminal_ready(task_id))):
+                    if self._halt_failed_runs(task_id, state):
+                        return self._finish(task_id, state, 'paused')
                     if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                         state['idle_turns'] = 0
+                        continue
                     work = _sched.next_work(self.store, task_id)
                     if self.facade is None:
                         from .node_worker import worker_start_problem
@@ -686,6 +694,7 @@ class Controller:
                         if missing := unavailable(self.home, task_id):
                             state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
                             return self._finish(task_id, state, 'paused')
+                    break
                 from .parallel import settings
                 cap, per_node, worktrees = settings(task)
                 if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
@@ -706,6 +715,8 @@ class Controller:
                     if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
                         self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
                         return self._finish(task_id, state, action)
+                    if self._halt_failed_runs(task_id, state):
+                        return self._finish(task_id, state, 'paused')
                     if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                         state['idle_turns'] = 0
                         continue
@@ -828,6 +839,20 @@ class Controller:
                 if self.facade is None:
                     from jiuwenswarm.server.runtime.codex_subscription.service import get_service
                     await get_service().transport.close()
+
+    def _halt_failed_runs(self, task_id, state):
+        """Record capped-run halts before automatic closure can end the failure streak."""
+        from . import halt_policy
+        from .taskgraph import plan_get
+        task = self.store.get_task(task_id)
+        nodes = plan_get(self.store, task_id)['nodes']
+        failed = halt_policy.run_halts(self.store, task_id, nodes, halt_policy.policy(task))
+        halted = halt_policy.halt(self.store, task_id, state, failed)
+        if halted:
+            state['stop_reason'] = 'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)'
+            self._save(task_id, state)
+            self._manage(task_id, state)
+        return bool(halted)
 
     def _halt(self, task_id, state):
         """Halt policy and step checkpoints (halt_policy.py): new halts, or nodes held at their step checkpoint."""

@@ -5,7 +5,7 @@
 - The planner writes preliminary node contracts with judges and the proof's parallel bounds; the hand-off checks
   them and adds nothing.
 - Preview checks the planner's contract with its eligible capsules bound, without admitting it.
-- Without the scheduler agent, finalize and start fail at once (HTTP 503), and the agent's turn returns at once.
+- Without the scheduler agent, finalize and first start return HTTP 503, and the agent's turn returns at once.
 - The cross-site guard: same origin, a trusted reverse proxy, or (no Origin) this machine only.
 - A short commit is pinned to the full commit it resolves to when the owned checkout is set up.
 
@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Event
 from types import SimpleNamespace
 
 from fastapi import FastAPI, HTTPException
@@ -284,6 +285,38 @@ def test_scheduler_start_rejects_scheduler_only_sign_in(plan_dir, tmp_path, monk
         assert 'worker' in stopped.json()['detail']['message']
         assert 'CODEX_HOME=' in stopped.json()['detail']['problems'][0]
     assert not started and not service.active_controllers
+
+
+def test_scheduler_resume_reaches_controller_without_agent_sign_in(plan_dir, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import node_worker
+
+    monkeypatch.setattr(scheduler_agent, 'unavailable', lambda *_: ['no scheduler sign-in'])
+    monkeypatch.setattr(node_worker, 'worker_start_problem', lambda *_: 'no worker sign-in')
+    resumed = Event()
+    tasks = []
+
+    async def run(controller, task_id):
+        tasks.append(task_id)
+        resumed.set()
+
+    monkeypatch.setattr(Controller, 'run', run)
+    app = FastAPI()
+    service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
+                                                                             planner_root=tmp_path / 'planner'))
+    origin = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
+        assert made.status_code == 201, made.text
+        run_id = made.json()['run_id']
+        folder, tid, _ = service._resolve(run_id)
+        controller = Controller(folder)
+        try:
+            controller._save(tid, controller._load(tid))
+        finally:
+            controller.store.close()
+        response = client.post(f'/api/factory/scheduler/runs/{run_id}/start', headers=origin)
+        assert response.status_code == 202, response.text
+        assert resumed.wait(2) and tasks == [tid]
 
 
 def test_worker_preflight_uses_only_the_login_the_isolated_worker_can_read(tmp_path):
