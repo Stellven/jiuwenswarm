@@ -45,7 +45,7 @@ import yaml
 
 from .lab_mailbox import MailboxError, TERMINAL, canonical, manager_url, open_mailbox, sha256_file
 from .pack_parts import Slice, _SliceReader
-from .store import NotFound, ScopeDenied
+from .store import ArtifactConflict, NotFound, ScopeDenied
 
 PACKAGE = 'factory.lab-package/1'
 QUEUE_LAB = 'factory-queue'
@@ -560,7 +560,19 @@ class LabManager:
         document, release_digest = rel.make(**sections)
         self._record(task_id, 'release:' + release_digest, (canonical(document) + '\n').encode(), 'application/vnd.factory.release+json')
         # Where this factory keeps the bytes: never sent, only used by send.
-        self._record(task_id, 'release-sources:' + release_digest, (canonical(sources) + '\n').encode())
+        source_id = 'release-sources:' + release_digest
+        source_data = (canonical(sources) + '\n').encode()
+        try:
+            self._record(task_id, source_id, source_data)
+        except ArtifactConflict:
+            previous = json.loads(self.store.artifact_bytes(task_id, source_id))
+            compatible = {sha: {key: value for key, value in entry.items()
+                                if key != 'root' or 'root' in previous.get(sha, {})}
+                          for sha, entry in sources.items()}
+            if previous != compatible:
+                raise
+            # Keep the immutable historical reference and retain the scope checked on this seal.
+            self._record(task_id, 'release-sources-scoped:' + release_digest, source_data)
         listed = rel.blobs(document)
         return dict(release_digest=release_digest, blobs=len(listed), bytes=sum(b['size'] for b in listed),
                     launch_digest=(sections.get('launch') or {}).get('digest'), document=document)
@@ -576,7 +588,11 @@ class LabManager:
         """Upload the release blobs the lab manager lacks; return what moved."""
         from .blobstore import push
         release_digest = package['release']['digest']
-        sources = json.loads(self.store.artifact_bytes(task_id, 'release-sources:' + release_digest))
+        try:
+            source_data = self.store.artifact_bytes(task_id, 'release-sources-scoped:' + release_digest)
+        except NotFound:
+            source_data = self.store.artifact_bytes(task_id, 'release-sources:' + release_digest)
+        sources = json.loads(source_data)
         from .release import blobs
         document = package['release']['document']
 

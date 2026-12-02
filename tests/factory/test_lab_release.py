@@ -215,6 +215,51 @@ def test_actor_release_keeps_workspace_scope_and_checks_the_path_at_upload(store
     assert manager._push_release('lt', 'request', package)['sent_bytes'] == 0
 
 
+def test_reseal_preserves_an_identical_historical_source_map(store, tmp_path, monkeypatch):
+    from jiuwenswarm.factory.store import ArtifactConflict
+
+    store.create_task(dict(task_id='lt', objective='deliver', contract_id='star-deepseek-v2'))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    payload = workspace / 'weights.gguf'
+    payload.write_bytes(b'fixture')
+    mailbox = Mailbox(tmp_path / 'lab')
+    manager = LabManager(store, mailbox)
+    record = manager._record
+
+    def historical_record(task_id, name, data, media_type='application/json'):
+        if name.startswith('release-sources:'):
+            sources = json.loads(data)
+            for source in sources.values():
+                source.pop('root', None)
+            data = (release.canonical(sources) + '\n').encode()
+        return record(task_id, name, data, media_type)
+
+    with monkeypatch.context() as fixture:
+        fixture.setattr(manager, '_record', historical_record)
+        sealed = manager.release('lt', pack_files=[payload], scope_root=workspace, shard_parts=False)
+    document, digest = sealed['document'], sealed['release_digest']
+    source_id = 'release-sources:' + digest
+    prior = store.artifact_bytes('lt', source_id)
+    sha = document['pack']['members'][0]['sha256']
+    assert json.loads(prior)[sha] == {'path': str(payload)}
+    result = manager.release('lt', pack_files=[payload], scope_root=workspace, shard_parts=False)
+    assert result['release_digest'] == digest and store.artifact_bytes('lt', source_id) == prior
+    scoped = json.loads(store.artifact_bytes('lt', 'release-sources-scoped:' + digest))
+    assert scoped[sha] == {'path': str(payload), 'root': str(workspace)}
+
+    package = dict(schema='factory.lab-package/1', release=dict(document=document, digest=digest))
+    request_id = 'labreq-' + digest[:24]
+    mailbox.open_request(request_id, package)
+    assert manager._push_release('lt', request_id, package)['sent_bytes'] == sealed['bytes']
+
+    alternate = workspace / 'alternate' / payload.name
+    alternate.parent.mkdir()
+    alternate.write_bytes(payload.read_bytes())
+    with pytest.raises(ArtifactConflict):
+        manager.release('lt', pack_files=[alternate], scope_root=workspace, shard_parts=False)
+
+
 def test_two_machine_delivery_moves_each_blob_once_and_admits_before_launch(factory, server, tmp_path):
     store, root, base = factory
     url, served = server

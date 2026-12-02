@@ -1347,18 +1347,24 @@ REPLANNER_INVOKE = None  # injectable async invoke(prompt, system) hook for dete
 async def _jiuwen_replan_invoke(prompt, system):
     """Invoke the configured model for one tool-free, bounded scheduler replan round."""
     from .agent_runtime import model_api_settings
+    from .redact import sanitize
 
     api_key, base_url, model_name = model_api_settings('planner')
     from openjiuwen.core.foundation.llm import init_model
 
     model = init_model('OpenAI', model_name, api_key, base_url, timeout=TIMEOUT_S, max_retries=0, verify_ssl=True)
-    async with asyncio.timeout(TIMEOUT_S):
-        response = await model.invoke([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
+    secrets = (api_key,) if api_key != 'not-required' else ()
+    try:
+        async with asyncio.timeout(TIMEOUT_S):
+            response = await model.invoke([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
+    except Exception as exc:
+        detail = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=secrets)
+        raise RuntimeError(f'Scheduler model API failed: {detail}') from None
     if response.tool_calls:
         raise ValueError('The scheduler replanner requires a text response')
     identity = dict(requested=model_name, effective=response.response_model, basis='configured Factory model API')
     usage = response.usage_metadata.model_dump(mode='json') if response.usage_metadata else None
-    return dict(text=response.content, identity=identity, usage=usage)
+    return dict(text=sanitize(response.content, extra_secrets=secrets), identity=identity, usage=usage)
 
 
 def _resolve_task_home(task: dict, contract: dict | None) -> Path:
