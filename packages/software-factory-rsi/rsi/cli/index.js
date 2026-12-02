@@ -27,9 +27,11 @@ function argumentsOf(args) {
       options[key]=rest[i++];
     }
   }
-  if(!['init','status','refresh','run','observe','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, ledger, memory, budget');
+  if(!['init','status','refresh','run','observe','assess','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, ledger, memory, budget');
   const allowed={init:['factory','workspace','profile'],status:['workspace'],refresh:['workspace'],run:['workspace'],
-    observe:['workspace','home','origin-home','python','poll-ms','once'],ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
+    observe:['workspace','home','origin-home','python','poll-ms','once'],
+    assess:['workspace','observer-workspace','home','origin-home','python','review'],
+    ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
   for(const key of Object.keys(options))if(!allowed.includes(key))throw new Error(`Unsupported --${key} for ${command}`);
   if(!options.workspace)throw new Error('--workspace is required');
   return {command,options};
@@ -71,6 +73,15 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
     return;
   }
   let observer;
+  if (command === 'assess') {
+    if (!options.home || !options['observer-workspace'] || !options.review) {
+      throw new Error('assess requires --home, --observer-workspace and --review');
+    }
+    const journal = await realpath(workspace);
+    for (const input of [options.home, options['observer-workspace']]) {
+      if (within(journal, await realpath(input))) throw new Error('Use a separate controller workspace outside the Factory home and observer journal');
+    }
+  }
   const observerFile = path.join(workspace, observerDatabase);
   if (command === 'status' && await exists(observerFile)) {
     const observed = new ObserverStore(observerFile);
@@ -90,7 +101,7 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
   try {
     let config=store.events().filter(e=>e.type==='workspace_config').at(-1)?.payload;
     if(command==='init'&&!config) {
-      config={factoryId:'factory/'+createHash('sha256').update(factoryPath).digest('hex'),factoryPath,profile:loadProfile(options.profile),skillRelease:'2'};
+      config={factoryId:'factory/'+createHash('sha256').update(factoryPath).digest('hex'),factoryPath,profile:loadProfile(options.profile),skillRelease:'3'};
       store.appendEvent('workspace_config',config);
     }
     if(!config)throw new Error('Workspace is not initialized; run init --factory <path> --workspace <dir>');
@@ -104,6 +115,12 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
     }
     if(command==='status'){write({...controller.status(),map_ref:latestMap()??null,...(observer ? { observer } : {})});return;}
     if(command==='ledger'){write(store.ledger());return;}
+    if(command==='assess') {
+      const { assessOpportunities } = await import('../../integrations/m2/assess.js');
+      write(await assessOpportunities({controller, config, mapRef:latestMap(), review:readConfig(options.review),
+        factoryHome:options.home, originHome:options['origin-home'], observerWorkspace:options['observer-workspace'], python:options.python}));
+      return;
+    }
     if(command==='memory'){write(controller.memoryContext('orchestrator'));return;}
     if(command==='init'||command==='refresh') {
       const budget=controller.status().budget;

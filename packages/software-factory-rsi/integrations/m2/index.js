@@ -1,7 +1,12 @@
 import { execFile } from 'node:child_process';
+import { realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { lookupTracedMeasurement } from '../diagnosis/index.js';
+import { factoryHomes, observerDatabase } from './observer.js';
+import { withObserverSnapshot } from './observer-store.js';
+import { indexTTFTMapping, projectTTFTComparison, validateComparison } from './ttft.js';
 
 const run = promisify(execFile);
 const reader = fileURLToPath(new URL('./trace.py', import.meta.url));
@@ -37,6 +42,7 @@ async function attachLabTrials(trace, lookup) {
 /** Supply these read capabilities to RSI for an explicitly scoped set of development runs. */
 export function createM2ObservationAdapter({
   factoryHome, developmentRunIds, originHome, verifyFiles = false, lookupLabTrials, corpusPath, journal,
+  observerWorkspace, measurementMapping,
   python = process.platform === 'win32' ? 'python' : 'python3',
 }) {
   if (!factoryHome || !Array.isArray(developmentRunIds) ||
@@ -44,21 +50,100 @@ export function createM2ObservationAdapter({
     throw new TypeError('A Factory home and explicit development run IDs are required');
   }
   const scope = new Set(developmentRunIds);
-  async function readFactoryTrace(id) {
+  if (measurementMapping !== undefined && !observerWorkspace) {
+    throw new TypeError('A PR04 observer workspace is required for a reviewed TTFT mapping');
+  }
+  const mapping = measurementMapping === undefined ? new Map() : indexTTFTMapping(measurementMapping, scope);
+  async function readFactoryTrace(id, home = factoryHome, original = originHome) {
     if (!scope.has(id)) throw new Error('Run outside configured development scope');
-    const args = ['-I', '-B', reader, '--home', factoryHome, '--run-id', id];
-    if (originHome) args.push('--origin-home', originHome);
+    const args = ['-I', '-B', '-X', 'utf8', reader, '--home', home, '--run-id', id];
+    if (original) args.push('--origin-home', original);
     if (verifyFiles) args.push('--verify-files');
-    const { stdout } = await run(python, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
-    return JSON.parse(stdout);
+    try {
+      const { stdout } = await run(python, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+      return JSON.parse(stdout);
+    } catch (error) {
+      const detail = error.stderr?.trim();
+      if (detail?.startsWith('M2 trace failed:')) throw new Error(detail.slice(0, 1000));
+      throw new Error('Authoritative M2 Factory trace could not be read', { cause: error });
+    }
+  }
+  async function withObserver(action) {
+    if (!observerWorkspace) throw new Error('A PR04 observer workspace is required for TTFT comparisons');
+    return withObserverSnapshot(join(observerWorkspace, observerDatabase), async observer => {
+      const root = await realpath(factoryHome);
+      const source = observer.source();
+      const pinnedOrigin = source.origin_home ?? source.factory_home;
+      const relocated = source.factory_home !== root;
+      if ((relocated || originHome != null) && originHome !== pinnedOrigin) {
+        throw new Error('PR04 observer workspace is bound to another Factory root or origin');
+      }
+      const homes = new Map();
+      for await (const candidate of factoryHomes(root, relocated ? pinnedOrigin : source.origin_home)) {
+        homes.set(candidate.original || candidate.home, candidate);
+      }
+      const traces = new Map();
+      const readObserved = id => {
+        if (!scope.has(id)) throw new Error('Run outside configured development scope');
+        if (!traces.has(id)) traces.set(id, (async () => {
+          const discovered = observer.run(id);
+          const candidate = homes.get(discovered?.source_home);
+          if (!candidate) throw new Error('Factory run is unobserved or its scheduler home is unavailable');
+          const trace = await readFactoryTrace(id, candidate.home, candidate.original);
+          if (trace.task_id !== discovered.task_id) throw new Error('Observer run differs from the authoritative Factory trace');
+          return { trace, discovered };
+        })());
+        return traces.get(id);
+      };
+      const readPair = async pair => {
+        const measurement = await readObserved(pair.measurement.run_id);
+        const baseline = await readObserved(pair.baseline.run_id);
+        return projectTTFTComparison(pair, measurement, baseline, observer);
+      };
+      return action({ readObserved, readPair });
+    });
   }
   async function readTrace(id) {
-    const trace = await readFactoryTrace(id);
+    const trace = observerWorkspace
+      ? await withObserver(async ({ readObserved }) => (await readObserved(id)).trace)
+      : await readFactoryTrace(id);
     if (lookupLabTrials) await attachLabTrials(trace, lookupLabTrials);
     return trace;
   }
   async function readRuns({ finished_only, visibility }) {
     if (finished_only !== true || visibility !== 'development') throw new Error('Unsupported run scope');
+    if (observerWorkspace) return withObserver(async ({ readObserved, readPair }) => {
+      const runs = [];
+      for (const id of scope) {
+        let trace;
+        try {
+          ({ trace } = await readObserved(id));
+        } catch (error) {
+          runs.push({ id, status: 'unavailable', visibility, signals: [], unavailable: [error.message] });
+          continue;
+        }
+        if (!trace.finished) continue;
+        const record = { id, task_id: trace.task_id, status: 'finished', visibility, environment_ref: null,
+          signals: [], unavailable: [] };
+        const pairs = mapping.get(id) ?? [];
+        if (!pairs.length) record.unavailable.push('No reviewed TTFT metric, baseline and frozen-environment mapping');
+        for (const pair of pairs) {
+          try {
+            const { signal } = await readPair(pair);
+            record.signals.push(signal);
+          } catch (error) {
+            record.unavailable.push(error.message);
+          }
+        }
+        // Comparability belongs to each cell when a run measures multiple conditions.
+        if (record.signals.length) {
+          record.inputs_approved = true;
+          record.environment_ref = record.signals[0].environment_ref;
+        }
+        runs.push(record);
+      }
+      return runs;
+    });
     const runs = [];
     for (const id of scope) {
       const trace = await readTrace(id);
@@ -69,9 +154,16 @@ export function createM2ObservationAdapter({
     }
     return runs;
   }
+  async function readComparison(pair) {
+    pair = structuredClone(pair);
+    validateComparison(pair, scope);
+    return withObserver(({ readPair }) => readPair(pair));
+  }
   async function lookupMeasurement(selector) {
-    const trace = await readFactoryTrace(selector.runId);
+    const trace = observerWorkspace
+      ? await withObserver(async ({ readObserved }) => (await readObserved(selector.runId)).trace)
+      : await readFactoryTrace(selector.runId);
     return lookupTracedMeasurement(trace, selector, { python, corpusPath, journal });
   }
-  return { readTrace, readRuns, lookupMeasurement };
+  return { readTrace, readRuns, readComparison, lookupMeasurement };
 }

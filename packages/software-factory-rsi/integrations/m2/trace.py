@@ -89,23 +89,34 @@ class Trace:
         sha = release['digest'] if release else None
         require(values.get('release_digest') == sha, 'Requested release differs from sealed release')
         release_ref = None
+        release_doc = {}
         if release:
             release_ref = releases.get(sha)
-            require(release_ref and document_digest(release['document']) == sha, 'Release document identity mismatch')
+            release_doc = release['document']
+            require(release_ref and document_digest(release_doc) == sha, 'Release document identity mismatch')
+        launch_arms = (release_doc.get('launch') or {}).get('arms', {})
         arms = {}
         for arm, spec in lab_task['arms'].items():
             subject = package['subjects'][spec['subject']]
             arms[arm] = dict(subject=spec['subject'], kind=subject['kind'], identity=subject['identity'],
-                             build_attempt_id=subject.get('build_attempt_id'))
+                             build_attempt_id=subject.get('build_attempt_id'),
+                             execution_options_sha256=document_digest(dict(args=spec.get('args', []),
+                                                                           env=spec.get('env', {}))),
+                             release_launch_sha256=document_digest(launch_arms[arm]) if arm in launch_arms else None)
+        contract_doc = contract.get('document') or {}
+        target = contract_doc.get('target')
+        lab_profile = ((lab_task.get('constraints') or {}).get('lab_profile')
+                       or (target.get('profile') if isinstance(target, dict) else target))
         out = dict(request_id=rid, lab_task_id=values['lab_task_id'], package_id=pid, package=package_ref,
                    contract_id=contract['id'], contract_sha256=contract['sha256'], arms=arms,
+                   lab_profile=lab_profile,
                    release_digest=sha, release=release_ref, admitted_release_digest=None,
                    report_status='no_ingested_report', report=None)
         if report_row:
-            self.report(out, report_row, lab_task)
+            self.report(out, report_row, lab_task, release_doc)
         return out
 
-    def report(self, out, row, lab_task):
+    def report(self, out, row, lab_task, release_doc):
         rid, pid = out['request_id'], out['package_id']
         vals = json.loads(row['values'])
         sources = json.loads(row['source_artifacts'])
@@ -132,12 +143,29 @@ class Trace:
                             decision='admitted', contract_sha256=out['contract_sha256'])
             require(all(receipt.get(k) == v for k, v in expected.items()), 'Wrong release admission receipt')
             require(receipt.get('admission_id') == vals.get('admission_id'), 'Admission ID differs from observation')
+            launch = release_doc.get('launch', {}).get('digest')
+            require(not launch or receipt.get('launch_digest') == launch, 'Admission launch differs from the sealed release')
             out['admitted_release_digest'] = receipt['release_digest']
             report['admission_id'] = receipt.get('admission_id')
+            if self.include_results:
+                pack = release_doc.get('pack')
+                if pack:
+                    pack_sha = document_digest(pack['members'])
+                    require((receipt.get('pack') or {}).get('sha256') == pack_sha,
+                            'Admission pack differs from the sealed release')
+                    report['admitted_pack_sha256'] = pack_sha
+                workload = release_doc.get('workload')
+                if workload:
+                    assets = [dict(name=item['name'], sha256=item['sha256']) for item in workload['assets']]
+                    require(receipt.get('workload', assets) == assets, 'Admission workload differs from the sealed release')
+                    report['admitted_workload_sha256'] = document_digest(assets)
         out['report_status'] = 'valid'
         report.update(outcome=body['outcome'], lab=body['lab'], limits=body['limits'], checks=body['checks'],
                       not_run=body['not_run'], files=[], trials=[])
         if self.include_results:
+            report['setup'] = body.get('setup')
+            report['builds'] = {subject: {key: build[key] for key in ('head_tree', 'executable_sha256', 'image_id')
+                                         if key in build} for subject, build in (body.get('builds') or {}).items()}
             report['results'] = [dict(cell, report_pointer=f'/body/results/{i}') for i, cell in enumerate(body['results'])]
         else:
             report['result_count'] = len(body['results'])
