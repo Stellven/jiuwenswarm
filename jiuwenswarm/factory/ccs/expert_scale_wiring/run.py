@@ -80,8 +80,9 @@ def result(checks, require=None):
     return {"done": bool(checks) and not why, "checks": checks, "stage_reached": reached, "not_done_because": why}
 
 
-def static(files, post, pre_reader):
-    return wiring_rules.wiring_checks(files, pre_reader(MODEL_FILE), post.get(MODEL_FILE), pre_reader(HEADER))
+def static(files, post, pre_reader, *, require_nvfp4_guard=False):
+    return wiring_rules.wiring_checks(files, pre_reader(MODEL_FILE), post.get(MODEL_FILE), pre_reader(HEADER),
+                                      require_nvfp4_guard=require_nvfp4_guard)
 
 
 def calibrate(pre_reader):
@@ -300,7 +301,7 @@ def do_verify(inputs):
         change = co.review_change(inputs["checkout"], inputs.get("diff_path"), inputs.get("base"),
                                   inputs.get("carried_diff"))
         files, post, pre = change["files"], change["post"], change["pre"]
-        static_checks = static(files, post, pre)
+        static_checks = static(files, post, pre, require_nvfp4_guard=inputs.get("require_nvfp4_guard", False))
     except FileNotFoundError as exc:
         if exc.filename == "git":
             return result([dict(check("patch_input", "fail", str(exc), STATIC), missing_tool="git")], require)

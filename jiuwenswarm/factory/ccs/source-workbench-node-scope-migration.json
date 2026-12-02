@@ -1,0 +1,20 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "source_workbench/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "6c951d5ef25c9d379011210ea3c7268c9ca898a068e5bd483e21fc6e204c4bfb",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.0",
+      "to_release": "3a3689914d1072df3f96ba091ae47799ea396ec348e4681da35d44566d3310d9",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "verify.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Bind source edits and verification to the registered node worktree while preserving the task-owned checkout."
+    }
+  ]
+}

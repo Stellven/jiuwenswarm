@@ -25,12 +25,18 @@ the outputs on which it works, and checker.tools for any contracted checker
 capabilities and their output coverage. Read the capsule's actor and checker
 materials to make that choice. Retain task checker tools, output coverage, stage,
 seal, and input floors. Keep the single node verifier enabled.
+For a source-edit node, bind the eligible source workbench for scoped reads and
+edits when its primary CC does not supply those capabilities. For a delivery
+node, bind the LabManager capsule for release sealing and handoff.
 
 Write output criteria that the verifier can evaluate from the candidate and its
 evidence. The current node-verifier session supplies the blocking verdict on the
 same candidate map after the capsule sign-offs. The host records that verdict and
 requires a current pass before closure. Keep review and closure in this lifecycle
-and require candidate evidence for every substantive criterion.
+and require candidate evidence for every substantive criterion. The final contract
+allows at most 12 criteria per output. Preserve the inherited criteria verbatim,
+then add criteria only within the available space. The worker brief can carry
+extra test instructions while the contract retains its acceptance criteria.
 
 Submit the final with the propose capability and explain the evidence for the
 bindings and each slot. If control refuses it, read the refusal and correct the

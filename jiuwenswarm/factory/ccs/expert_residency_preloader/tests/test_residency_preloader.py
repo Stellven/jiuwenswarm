@@ -10,6 +10,7 @@ BUNDLE = Path(__file__).resolve().parents[1]
 if str(BUNDLE) not in sys.path:
     sys.path.insert(0, str(BUNDLE))
 
+from helpers.verify_gate import check_ranking_and_arbitration_hooks  # noqa: E402
 from helpers.verify_ranking import validate_and_plan_ranking  # noqa: E402
 import run as preloader_run  # noqa: E402
 
@@ -17,6 +18,8 @@ import run as preloader_run  # noqa: E402
 def _init_fake_llama_checkout(root: Path) -> Path:
     checkout = root / "llama.cpp"
     (checkout / "src").mkdir(parents=True)
+    (checkout / "include").mkdir()
+    (checkout / "include" / "llama.h").write_text("struct llama_context;\n", encoding="utf-8")
     (checkout / "src" / "CMakeLists.txt").write_text("add_library(llama src/llama-context.cpp)\n", encoding="utf-8")
     (checkout / "src" / "llama-context.cpp").write_text("int llama_init() { return 0; }\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
@@ -194,3 +197,32 @@ def test_verify_checks_cpp_that_includes_its_own_preloader_header(tmp_path: Path
         pytest.skip(syntax["detail"])
     assert out["done"] is False
     assert (syntax["status"], syntax["stage"]) == ("fail", "compile")
+
+
+def test_verify_compiles_candidate_with_unchanged_checkout_header(tmp_path: Path):
+    checkout = _init_fake_llama_checkout(tmp_path)
+    (checkout / "src" / "llama-expert-preload.h").write_text(
+        VALID_PRELOAD_HEADER + '\n#include "llama.h"\nvoid seed(llama_context * ctx);\n',
+        encoding="utf-8",
+    )
+    (checkout / "src" / "llama-expert-preload.cpp").write_text(VALID_PRELOAD_CPP, encoding="utf-8")
+
+    out = preloader_run.verify({"checkout": str(checkout)})
+    syntax = next(check for check in out["checks"] if check["name"] == "new_files_syntax")
+    if syntax["status"] == "skipped" and syntax["detail"].startswith("No host C++ compiler"):
+        import pytest
+
+        pytest.skip(syntax["detail"])
+    assert (syntax["status"], syntax["stage"]) == ("pass", "compile")
+
+
+def test_slot_check_recognizes_upload_only_with_both_fences():
+    startup = """
+        const auto preload_share = 0.5;
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_set_async(backend, bank, data, offset, size);
+    """
+    _, unfenced = check_ranking_and_arbitration_hooks(startup)
+    _, fenced = check_ranking_and_arbitration_hooks(startup + "ggml_backend_synchronize(backend);")
+    assert unfenced[0] == "fail"
+    assert fenced[0] == "pass"

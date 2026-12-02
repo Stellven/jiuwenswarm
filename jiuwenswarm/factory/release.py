@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import sys
 import tarfile
@@ -66,6 +67,51 @@ def _blob(path, name=None, media_type=None, role=None):
     return row
 
 
+def payload_path(path, root=None, *, directory=False):
+    """Resolve a regular file or directory against a previously resolved payload root."""
+    try:
+        resolved = Path(path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError('Release payload path is missing or invalid') from exc
+    if root is not None and not resolved.is_relative_to(root):
+        raise ValueError('Release payload path is outside its authorized root')
+    if not (resolved.is_dir() if directory else resolved.is_file()):
+        raise ValueError('Release payload path must be a directory' if directory else
+                         'Release payload path must be a regular file')
+    return resolved
+
+
+def open_payload(path):
+    """Open a validated absolute payload path without following replaced symlinks."""
+    if os.open not in os.supports_dir_fd:
+        if payload_path(path) != path:
+            raise ValueError('Release payload path changed before opening')
+        return path.open('rb')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory_flags = flags | os.O_DIRECTORY
+    directory = os.open(path.anchor, directory_flags)
+    try:
+        for component in path.parts[1:-1]:
+            child = os.open(component, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        descriptor = os.open(path.name, flags, dir_fd=directory)
+    except OSError as exc:
+        raise ValueError('Release payload path changed before opening') from exc
+    finally:
+        os.close(directory)
+    stream = os.fdopen(descriptor, 'rb')
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError('Release payload path must remain a regular file')
+    return stream
+
+
+def _payload_json(path):
+    with open_payload(path) as stream:
+        return json.load(stream)
+
+
 # ---- factory side: sections ---------------------------------------------------------------
 def source_section(bundle_path, recipes=None):
     """Provenance of a ``factory.lab-source/1`` bundle (``lab_build``) and the bundle blob."""
@@ -94,7 +140,8 @@ def recipe_digest(recipe):
     return hashlib.sha256(canonical(recipe).encode()).hexdigest()
 
 
-def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=(), parts=False):
+def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=(), parts=False, *,
+                 scope_root=None):
     """A weight pack: ordered members with relative names, sizes and SHA-256.
 
     ``manifest`` is a ``factory.pack-manifest/1`` file; its digests are used as they are when
@@ -107,34 +154,39 @@ def pack_section(files=None, manifest=None, root=None, trust_manifest=True, side
     members = []
     section = {}
     if manifest:
-        manifest = Path(manifest)
-        document = json.loads(manifest.read_text())
+        original = Path(manifest).expanduser()
+        manifest = payload_path(original, scope_root)
+        root = payload_path(root or original.parent, scope_root, directory=True)
+        document = _payload_json(manifest)
         if document.get('format') != PACK_MANIFEST:
             raise ValueError(f'{manifest.name}: not a {PACK_MANIFEST}')
-        root = Path(root or manifest.parent)
         for row in document['files']:
-            path = root / safe_relative(row['name'])
-            if not path.is_file() or path.stat().st_size != row['bytes']:
+            name = safe_relative(row['name'])
+            path = payload_path(root / name, root)
+            if path.stat().st_size != row['bytes']:
                 raise ValueError(f'pack member {row["name"]}: missing or not {row["bytes"]} bytes')
             sha = row['sha256'] if trust_manifest else hash_file(path)[0]
             if sha != row['sha256']:
                 raise ValueError(f'pack member {row["name"]}: content differs from the pack manifest')
-            members.append(dict(name=safe_relative(row['name']), size=row['bytes'], sha256=sha, role='shard'))
+            members.append(dict(name=name, size=row['bytes'], sha256=sha, role='shard'))
             sources[sha] = path
         section['manifest'] = _blob(manifest, 'pack-manifest.json', MEDIA['pack-manifest'])
         sources[section['manifest']['sha256']] = manifest
     else:
-        root = Path(root) if root else None
+        original_root = Path(root).expanduser().absolute() if root else None
+        root = payload_path(original_root, scope_root, directory=True) if original_root else None
         for path in files or []:
-            path = Path(path)
-            name = path.relative_to(root).as_posix() if root else path.name
+            original = Path(path).expanduser()
+            path = payload_path(original, root or scope_root)
+            name = original.absolute().relative_to(original_root).as_posix() if root else original.name
             row = _blob(path, safe_relative(name), role='shard')
             members.append(row)
             sources[row['sha256']] = path
     for path in sidecars:
-        row = _blob(path, safe_relative(Path(path).name), role='sidecar')
+        source = payload_path(path, scope_root)
+        row = _blob(source, safe_relative(Path(path).name), role='sidecar')
         members.append(row)
-        sources[row['sha256']] = Path(path)
+        sources[row['sha256']] = source
     if not members:
         raise ValueError('A pack needs at least one member')
     if parts:
@@ -158,7 +210,9 @@ def pack_section(files=None, manifest=None, root=None, trust_manifest=True, side
 
 
 def _oci_blob(layout, digest):
-    return Path(layout) / 'blobs' / 'sha256' / digest.split(':', 1)[1]
+    if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+        raise ValueError('Invalid OCI SHA-256 digest')
+    return payload_path(layout / 'blobs' / 'sha256' / digest[7:], layout)
 
 
 def pack_identity(pack):
@@ -169,7 +223,7 @@ def pack_identity(pack):
 
 
 def engine_section(oci_layout=None, platform=None, requires=None, executable=None, entrypoint=None,
-                   repository=None, manifest_digest=None, config_digest=None, index_digest=None):
+                   repository=None, manifest_digest=None, config_digest=None, index_digest=None, *, scope_root=None):
     """An engine image by digest. From an OCI image layout directory (``docker buildx build
     --output type=oci,tar=false``), the platform manifest, config and layers become blobs a lab
     can fetch by digest; without one, the digests name an image the lab pulls or already has.
@@ -177,13 +231,13 @@ def engine_section(oci_layout=None, platform=None, requires=None, executable=Non
     sources = {}
     section = {}
     if oci_layout:
-        layout = Path(oci_layout)
-        index = json.loads((layout / 'index.json').read_text())
+        layout = payload_path(oci_layout, scope_root, directory=True)
+        index = _payload_json(payload_path(layout / 'index.json', layout))
         entries = index.get('manifests') or []
         chosen = None
         for entry in entries:
             if entry.get('mediaType', '').endswith(('image.index.v1+json', 'manifest.list.v2+json')):
-                nested = json.loads(_oci_blob(layout, entry['digest']).read_text())
+                nested = _payload_json(_oci_blob(layout, entry['digest']))
                 index_digest = index_digest or entry['digest']
                 entries.extend(nested.get('manifests') or [])
                 continue
@@ -196,9 +250,9 @@ def engine_section(oci_layout=None, platform=None, requires=None, executable=Non
         if chosen is None:
             raise ValueError('The OCI layout holds no image manifest for the requested platform')
         manifest_path = _oci_blob(layout, chosen['digest'])
-        manifest = json.loads(manifest_path.read_text())
+        manifest = _payload_json(manifest_path)
         config_path = _oci_blob(layout, manifest['config']['digest'])
-        config = json.loads(config_path.read_text())
+        config = _payload_json(config_path)
         section['manifest'] = dict(digest=chosen['digest'], size=manifest_path.stat().st_size,
                                    media_type=chosen.get('mediaType', MEDIA['oci-manifest']))
         section['config'] = dict(digest=manifest['config']['digest'], size=manifest['config']['size'])
@@ -207,7 +261,8 @@ def engine_section(oci_layout=None, platform=None, requires=None, executable=Non
         image_config = config.get('config') or {}
         entrypoint = entrypoint or image_config.get('Entrypoint')
         for row in [section['manifest'], section['config'], *section['layers']]:
-            sources[row['digest'].split(':', 1)[1]] = _oci_blob(layout, row['digest'])
+            blob = _oci_blob(layout, row['digest'])
+            sources[row['digest'][7:]] = blob
         if index_digest:
             section['index_digest'] = index_digest
     else:
@@ -239,12 +294,13 @@ def launch_section(arms):
     return dict(arms=arms, digest=hashlib.sha256(canonical(arms).encode()).hexdigest())
 
 
-def workload_section(paths):
+def workload_section(paths, *, scope_root=None):
     sources, assets = {}, []
     for path in paths:
-        row = _blob(path, safe_relative(Path(path).name), role='workload')
+        source = payload_path(path, scope_root)
+        row = _blob(source, safe_relative(Path(path).name), role='workload')
         assets.append(row)
-        sources[row['sha256']] = Path(path)
+        sources[row['sha256']] = source
     return dict(assets=assets), sources
 
 
@@ -364,11 +420,14 @@ def executable_in_layers(store, engine, path):
     return None
 
 
-def _docker_image(reference):
+def _docker_image(reference, platform=None):
     """``docker image inspect`` of a local image, or None (no Docker, or no such image)."""
     import subprocess
     try:
-        done = subprocess.run(['docker', 'image', 'inspect', reference], capture_output=True, text=True, timeout=60)
+        argv = ['docker', 'image', 'inspect']
+        if platform:
+            argv += ['--platform', platform]
+        done = subprocess.run([*argv, reference], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if done.returncode:
@@ -520,15 +579,28 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
         else:
             inspect = docker or _docker_image
             local = None
-            for reference in (image['config_digest'], image['manifest_digest']):
-                if reference:
-                    local = inspect(reference)
-                    if local:
-                        break
+            mismatch = False
+            platform = engine.get('platform') or {}
+            index = engine.get('index_digest')
+            if index and image['manifest_digest'] and platform.get('os') and platform.get('architecture'):
+                requested = '/'.join(platform[key] for key in ('os', 'architecture', 'variant') if platform.get(key))
+                # On Docker's containerd store the top-level image ID can be an
+                # index digest. Only the selected manifest identifies this platform's bytes.
+                local = docker(index) if docker else _docker_image(index, requested)
+                if local and (local.get('Descriptor') or {}).get('digest', local.get('Id')) != image['manifest_digest']:
+                    mismatch = True
+                    local = None
+            else:
+                for reference in (image['config_digest'], image['manifest_digest']):
+                    if reference:
+                        local = inspect(reference)
+                        if local:
+                            break
             if local is None:
                 image['delivery'] = 'reference'
                 image['resolved'] = False
-                problems.append('engine: image not present on this lab (pull it by digest or ship its layers)')
+                problems.append('engine/manifest: the local index selects a different platform manifest' if mismatch
+                                else 'engine: image not present on this lab (pull it by digest or ship its layers)')
             else:
                 image.update(delivery='reference', resolved=True, local_id=local.get('Id'))
                 arch = local.get('Architecture')

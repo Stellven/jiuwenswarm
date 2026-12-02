@@ -26,6 +26,7 @@ def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(st
     events = [turn_start(1, 1, 'build'), tool_call(1, 'old', 2, args),
               turn_start(2, 10, 'build'), turn_start(3, 11, 'other'),
               tool_call(3, 'other', 12, dict(inputs={'node_id': 'other'})),
+              tool_call(3, 'other-claims-build', 12, args),
               tool_call(2, 'current', 13, args),
               transcript_event('chat.tool_result', 14, tool_call_id='current', result=wrapped),
               transcript_event('turn.end', 15, turn=2)]
@@ -39,6 +40,7 @@ def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(st
                 capability='node_check.status', call_id='native-receipt', outcome='ok')
     with telemetry.open('a') as stream:
         stream.write(json.dumps(call) + '\n')
+        stream.write(json.dumps(dict(call, turn=3, call_id='foreign-receipt')) + '\n')
 
     finding = dict(what='Digest differs from the retained manifest', severity='blocker', evidence='manifest-a')
     values = dict(node_id='build', output='cc:example.cc', outcome='fail', passed=False,
@@ -115,14 +117,18 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
     attempt.mkdir(parents=True)
     (attempt / 'request.json').write_text(json.dumps(dict(
         release=release, capability='verify', inputs=inputs, resources={'private': 'private-payload'})))
-    (attempt / 'receipt.json').write_text(json.dumps(dict(outputs={'raw': 'private-payload' * 10_000})))
+    (attempt / 'receipt.json').write_text(json.dumps(dict(
+        call=call, release=release, capability='verify', outputs={'done': True, 'raw': 'private-payload' * 10_000})))
+    sealed = store.put_artifact('t', 'sealed', b'{"selected": [1, 2], "reasoning": "private-payload"}',
+                                'application/json', None)
     subject = dict(kind='evidence', refs=refs)
     candidates = {'result': node_check._sha(subject)}
     binding = dict(binding='f' * 64, generation=2)
     measurement = dict(output='result', kind='evidence', outcome='pass', obs_id='measured', **binding,
                        entry=dict(verifier=tool, inputs={'unadmitted': 'private-payload'}),
                        refs=refs, source_artifacts=['sealed'],
-                       verifier=dict(release=release, capability='verify', call=call, state='succeeded',
+                       verifier=dict(cc='example.inspector', release=release, capability='verify', call=call,
+                                     state='succeeded', sealed_artifact='sealed',
                                      checks=[dict(name='source_pin', status='pass', stage='native CC execution',
                                                   detail='private-payload')]))
     signoff = dict(passed=True, obs_id='signed', release=release, candidates=candidates, **binding,
@@ -142,17 +148,42 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
     assert packet['result']['signoffs'] == {'example.inspector': dict(
         release=release, signoff='signed', candidates=candidates, measurements=[
             dict(output='result', tool=tool, status='pass', observation='measured', refs=refs,
-                 source_artifacts=['sealed'], inputs=inputs, receipt=dict(call=call, state='succeeded'),
+                 source_artifacts=['sealed'], inputs=inputs,
+                 receipt=dict(call=call, state='succeeded', sealed_artifact='sealed', done=True),
                  checks=[dict(name='source_pin', status='pass', stage='native CC execution')])])}
+    assert packet['artifact_sources']['sealed']['sha256'] == sealed['sha256']
+    assert packet['artifact_sources']['sealed']['content'] == {'selected': [1, 2]}
     assert 'private-payload' not in json.dumps(packet)
     assert len(node_check._role_prompt('node_verifier', packet).encode()) < 4_000
 
 
-def test_oversized_complete_node_prompt_fails_before_reviewer(tmp_path):
-    packet = {'artifacts': {'result': 'x' * node_check.MAX_NODE_REVIEW_BYTES}}
+@pytest.mark.parametrize('role', ['checker', 'node_verifier'])
+def test_oversized_complete_prompt_fails_before_reviewer(tmp_path, role):
+    packet = {'artifacts': {'result': 'x' * node_check.MAX_REVIEW_BYTES}}
 
     def reviewer(*args, **kwargs):
         pytest.fail('Oversized evidence reached the reviewer')
 
     with pytest.raises(node_check.ExecutionError, match='complete evidence'):
-        node_check._role_decision(reviewer, 'node_verifier', packet, tmp_path)
+        node_check._role_decision(reviewer, role, packet, tmp_path)
+
+
+def test_evidence_measurement_cache_binds_artifact_refs(store):
+    checks = node_check.NodeChecks(store)
+    task = store.get_task('t')
+    node = dict(node_id='build')
+    entry = dict(name='result', kind='evidence')
+    context = dict(releases=None, worker_keys=set(), generation=None, binding=None, background=False)
+    evidence = store.append_observation('t', dict(values={'node_id': 'build'}))
+    store.put_artifact('t', 'receipt', b'{"done": true}', 'application/json', None)
+    refs = {'evidence_ids': [evidence['obs_id']]}
+    enhanced_refs = dict(refs, artifact_ids=['receipt'])
+
+    first = checks._start_records(task, node, entry, refs, context, {})
+    second = checks._start_records(task, node, entry, enhanced_refs, context, {})
+    repeated = checks._start_records(task, node, entry, enhanced_refs, context, {})
+
+    assert first['passed'] and second['passed'] and repeated['passed']
+    assert checks._measurement('t', first)['refs'] == refs
+    assert checks._measurement('t', second)['refs'] == enhanced_refs
+    assert checks._measurement('t', repeated)['reused_from'] == second['obs_id']

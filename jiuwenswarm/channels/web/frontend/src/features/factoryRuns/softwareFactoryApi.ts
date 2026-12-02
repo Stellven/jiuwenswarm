@@ -36,8 +36,8 @@ export type SchedulerEnvironment = {
   ready_for_rehearse: boolean;
   ready_for_live: boolean;
   git_available: boolean;
-  codex_available: boolean;
-  codex_problems: string[];
+  scheduler_available: boolean;
+  scheduler_problems: string[];
   custom_runner_injected?: boolean;
   source_mirror_dir?: string | null;
   source_mirror_exists?: boolean;

@@ -212,14 +212,12 @@ def test_background_worker_and_command_reviewer(setup, tmp_path, monkeypatch):
     assert latest['review']['reviewer'].startswith('cmd:') and 'factory-review-' in latest['review']['summary']
 
 
-def test_codex_reviewer_runs_a_fresh_read_only_session(tmp_path, monkeypatch):
-    fake = tmp_path / 'codex'
-    fake.write_text('#!' + sys.executable + '\nimport json, sys\nargs = sys.argv[1:]\n'
-                    'open(args[args.index("-o") + 1], "w").write(json.dumps(dict(verdict="pass", summary=" ".join(args), findings=[])))\n')
-    fake.chmod(0o755)
-    reply = node_check.CodexReviewer(model='small', codex=str(fake))('review this')
-    args = parse_review(reply)['summary']
-    assert all(flag in args for flag in ('exec --ephemeral', '-s read-only', '--output-schema', '-m small'))
+def test_reviewer_never_discovers_codex_from_path(monkeypatch):
+    for name in ('FACTORY_REVIEW_CMD', 'FACTORY_REVIEW_OPENAI_BASE_URL'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('CODEX_HOME', '/test/codex-home')
+    monkeypatch.setattr(node_check.shutil, 'which', lambda _: '/test/bin/codex')
+    assert node_check.default_reviewer() is None
 
 
 def test_contract_pinned_verifier_inputs():

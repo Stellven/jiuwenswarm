@@ -74,15 +74,18 @@ def check_ranking_and_arbitration_hooks(added_code: str) -> tuple[tuple[str, str
         tok in low
         for tok in ("max_share", "preload_share", "share_cap", "warming_headroom", "llama_expert_preload_max_share")
     )
-    has_lease_guard = "lease" in low or "in_use" in low or "pinned" in low or "ref_count" in low
-    if not (has_share_cap and has_lease_guard):
+    has_lease_guard = any(token in low for token in ("lease", "in_use", "pinned", "ref_count"))
+    fence = r"\bggml_backend_synchronize\s*\([^;]*\);"
+    upload = r"\bggml_backend_tensor_set_async\s*\([^;]*\);"
+    has_fenced_upload = bool(re.search(f"{fence}.*?{upload}.*?{fence}", stripped, re.DOTALL))
+    if not (has_share_cap and (has_lease_guard or has_fenced_upload)):
         arb_verdict = (
             "fail",
-            "Missing cache-slot share cap (warming headroom) or active-lease guard",
+            "Missing cache-slot share cap (warming headroom), lease guard or synchronized startup upload",
         )
     else:
         arb_verdict = (
             "pass",
-            "Bounded preload slot-share arbitration and active-lease protection verified",
+            "Preload slot-share and reader-protection source signatures present",
         )
     return rank_verdict, arb_verdict

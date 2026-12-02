@@ -1,9 +1,6 @@
-"""One node-bound worker turn in its own process (parallel execution, parallel_run.py).
+"""Run one Factory actor turn with its task- or node-bound tool profile.
 
-The Codex transport reads one MCP configuration per process, so a node's binding (FACTORY_NODE_ID) and its
-checkout must live in a process of their own: this module configures the node's profile (controller.configure_agent
-with node_id), shares the operator's Codex login with it, runs one turn and prints ``{"error": <code or null>}``.
-Input: one JSON object on stdin (home, task_id, node_id or null, query, turn, session_id, grants, cwd).
+Read one JSON request from stdin and print ``{"error": <code or null>}``.
 """
 from __future__ import annotations
 
@@ -11,41 +8,47 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 
-def _share_login(shared_data, node_data):
-    """Link the operator login from the shared Factory profile to the isolated actor profile."""
-    relative = Path('subscription', 'codex-home', 'auth.json')
-    source = Path(shared_data).resolve() / relative
-    target = Path(node_data).resolve() / relative
-    if not source.is_file() or target.is_symlink() or target.exists():
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        target.symlink_to(source)
-    except FileExistsError:
-        pass  # another turn already provisioned this profile
+def worker_start_problem(_home, work):
+    from .agent_runtime import runtime_problems
+    if work.get('runnable') or work.get('to_finalize'):
+        return '; '.join(runtime_problems('actor')) or None
+    return None
 
 
 async def _run(request):
     home = Path(request['home']).resolve()
     node = request.get('node_id')
-    # The Codex service caches the path on first access. Set it before importing the runtime.
-    data = home / 'agent-data-nodes' / node if node is not None else home / 'agent-data'
-    os.environ['JIUWENSWARM_DATA_DIR'] = str(data)
+    from .agent_runtime import runtime_problems
     from .controller import Controller, configure_agent
+    from .store import ScopeDenied
     controller = Controller(home, grants=request.get('grants') or ())
     try:
         task = controller.store.get_task(request['task_id'])
-        configure_agent(task, controller.grants, home, node_id=node, cwd=request.get('cwd'))
+        problem = '; '.join(runtime_problems('actor'))
+        code = 'MODEL_API_UNAVAILABLE'
+        if not problem:
+            try:
+                mcp = configure_agent(task, controller.grants, home, node_id=node, cwd=request.get('cwd'))
+            except ScopeDenied as exc:
+                problem, code = str(exc), 'WORKSPACE_UNAVAILABLE'
+        if problem:
+            from .run_pause import pause
+            pause(controller.store, request['task_id'], problem, by='controller',
+                  unworked=dict(node_id=node, turn=request['turn'], session=request['session_id'], code=code, detail=problem))
+            return 'ACTOR_UNAVAILABLE'
+        query = request['query']
         if node is not None:
-            _share_login(home / 'agent-data', data)
-        try:
-            return await controller._turn(request['task_id'], request['query'], request['turn'], request['session_id'], node_id=node)
-        finally:
-            from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-            await get_service().transport.close()
+            from .parallel_run import ACTOR_INSTRUCTIONS
+            message = json.loads(query)
+            message.update(objective=task['objective'], operator_labels=task.get('operator_labels', {}),
+                           resources=task.get('resources', {}), instructions=ACTOR_INSTRUCTIONS)
+            query = json.dumps(message, ensure_ascii=False)
+        return await controller._turn(request['task_id'], query, request['turn'], request['session_id'],
+                                      node_id=node, mcp_path=mcp)
     finally:
         controller.store.close()
 
@@ -64,7 +67,7 @@ def main():
 def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=None, *, scheduler=False):
     """Serve actor materials and capabilities from the exact releases available to this session."""
     from jiuwenswarm.ccv2.agent_mcp import Catalog
-    from jiuwenswarm.ccv2.ccv2 import CCError, Host
+    from jiuwenswarm.ccv2.ccv2 import CCError, Host, port
     from .cc_roles import release_kit
     from .final_binding import frozen_binding, require_binding_current
     from .scheduler_actions import require_running, selected_capsules
@@ -98,13 +101,19 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
             if cc not in releases and (scheduler or cc in control or not graph['nodes']):
                 release = host.prepare(path.parent)
                 releases[cc] = release
-    kits = {}
+    kits, artifact_ports = {}, {}
     for cc, release in releases.items():
-        kit = release_kit(*host.release(release), 'actor')
+        declaration, bundle = host.release(release)
+        kit = release_kit(declaration, bundle, 'actor')
         pin = selected.get(cc)
         if pin and pin['release'] == release:
             kit['capabilities'] = [cap for cap in kit['capabilities'] if cap in pin['capabilities']]
         kits[release] = kit
+        artifact_ports[release] = {
+            name: [key for key, spec in declaration['capabilities'][name]['takes'].items()
+                   if port(spec, declaration['defs'])['kind'] == 'artifact']
+            for name in kit['capabilities']
+        }
 
     class ActorHost(Host):
         def describe(self, release):
@@ -123,9 +132,37 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                 raise CCError('UNKNOWN_MATERIAL', name)
             return super().material(release, name)
 
-        def _admit(self, release, capability):
+        def _require_registered_artifact(self, ref):
+            digest = ref.get('sha256') if isinstance(ref, dict) else None
+            if not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
+                raise CCError('INVALID_INPUT', 'A content-addressed Factory artifact is required')
+            artifact = self.store / 'artifacts' / digest
+            if (ref.get('uri') != artifact.as_uri() or artifact.is_symlink()
+                    or artifact.parent.resolve() != artifact.parent):
+                raise CCError('ARTIFACT_NOT_REGISTERED', 'Use cc_artifact or an artifact returned by a Factory CC')
+
+        def artifact_path(self, ref):
+            self._require_registered_artifact(ref)
+            return super().artifact_path(ref)
+
+        def native_environment(self, cc_id, capability):
+            from .scheduler import DECISION_STARTS
+
+            env = super().native_environment(cc_id, capability)
+            namespace, _, name = cc_id.partition('.')
+            if namespace != 'factory' or f'{name}.{capability}' not in DECISION_STARTS:
+                for key in ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD',
+                            'FACTORY_REVIEW_OPENAI_BASE_URL'):
+                    env.pop(key, None)
+            return env
+
+        def _admit(self, release, capability, inputs):
             if capability not in kits[release]['capabilities']:
                 raise CCError('UNKNOWN_CAPABILITY', capability)
+            if isinstance(inputs, dict):
+                for name in artifact_ports[release][capability]:
+                    if name in inputs:
+                        self._require_registered_artifact(inputs[name])
             if scheduler:
                 return
             with Store(home) as store:
@@ -140,11 +177,11 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                 check_ceiling(final, declaration['id'], capability, effects=changes)
 
         def call(self, release, capability, inputs, **options):
-            self._admit(release, capability)
+            self._admit(release, capability, inputs)
             return super().call(release, capability, inputs, **options)
 
         def start(self, release, capability, inputs=None, **options):
-            self._admit(release, capability)
+            self._admit(release, capability, inputs)
             return super().start(release, capability, inputs, **options)
 
     class ActorCatalog(Catalog):

@@ -185,6 +185,13 @@ def test_one_signoff_runs_tools_then_calls_checker(store, tmp_path, tool_capsule
         (FIRST, 'change'), (SECOND, 'change')]
     if outcome == 'pass':
         assert [role for role, _ in judge.calls] == ['checker']
+        packet = judge.calls[0][1]
+        for tool_row, measurement in zip(packet['tool_rows'], result['measurements'], strict=True):
+            candidate = packet['outputs'][tool_row['output']]
+            checked = tool_row['verified_diff']
+            assert checked['sha256'] == hashlib.sha256(candidate['diff'].encode()).hexdigest()
+            assert checked['head'] == candidate['head']
+            assert checked['observation'] == measurement['obs_id']
         verdict = runner.start('tools', 'build', 'node', candidates=outputs, background=False)
         assert verdict['passed'], verdict['reason']
         update(store, 'tools', node_id='build', state='done', evidence_ids=[result['obs_id'], verdict['obs_id']])
@@ -207,6 +214,7 @@ def test_a_tool_seals_its_declared_evidence(store, tmp_path, tool_capsule):
         'refs': {'evidence_ids': [record['obs_id']]}, 'verifier_inputs': {'receipt': 'good'}}},
         step_claim='Recorded evidence', background=False)
     assert result['passed'], result['reason']
+    assert all('verified_diff' not in row for row in result['tool_rows'])
     measurement, = result['measurements']
     sealed = measurement['verifier']['sealed_artifact']
     assert json.loads(store.artifact_bytes('tools', sealed)) == {'tolerance': 1}

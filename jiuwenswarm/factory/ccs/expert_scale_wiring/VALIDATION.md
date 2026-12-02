@@ -7,6 +7,8 @@
 **Rules:**
 
 1. Require the verify receipt for this candidate to meet the requested stage and the scope and wiring gates below. Inspect the bindings by tensor name and expert selection.
+   For a candidate that handles already-scaled Q2_K weights, set `require_nvfp4_guard: true`. Each scale argument
+   must select its own loaded scale only when its own weight pointer exists and has type `GGML_TYPE_NVFP4`.
 2. For runtime sign-off require the scale-bearing expert_slice comparison for gate, up, down and output plus nvfp4_kld, no_nan and scale_free_parity. These four rows must describe runs of the candidate build.
 
 **Planted faults:**

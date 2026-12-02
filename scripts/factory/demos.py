@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the factory's offline demos. Add --live for the Codex scheduler repair drill."""
+"""Run the factory's offline demos. Add --live for the JiuwenSwarm scheduler repair drill."""
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
@@ -142,11 +142,16 @@ LIVE = {'repair-live': partial(drill_repair.run_drill, live=True)}
 
 def run_demo(name):
     demo = (OFFLINE | LIVE)[name]
+    environment = clean_factory_environment()
+    if name in LIVE:
+        for key in ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_SCHEDULER_MODEL', 'FACTORY_AGENT_API_KEY'):
+            if key in os.environ:
+                environment[key] = os.environ[key]
     with tempfile.TemporaryDirectory(prefix=f'factory-scratch-{name}-') as folder:
         scratch = Path(folder)
         home = scratch / 'factory'
         home.mkdir()
-        with patch.dict(os.environ, clean_factory_environment(), clear=True,
+        with patch.dict(os.environ, environment, clear=True,
                         FACTORY_HOME=str(home), JOBQ_DIR=str(scratch / 'jobq'),
                         FACTORY_LAB_STATE=str(scratch / 'lab-state'), FACTORY_LAB_ROUTE='mailbox',
                         TMPDIR=folder, PYTHONPATH=str(ROOT)):
@@ -161,7 +166,7 @@ def run_demo(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--live', action='store_true', help='include repair-live (requires Codex sign-in)')
+    parser.add_argument('--live', action='store_true', help='include repair-live (requires scheduler model API settings)')
     parser.add_argument('--only', metavar='NAME[,NAME...]', help=', '.join([*OFFLINE, *LIVE]))
     args = parser.parse_args(argv)
     available = OFFLINE | LIVE if args.live else OFFLINE

@@ -40,18 +40,32 @@ def test_cli_reports_every_selected_result_and_isolates_homes(monkeypatch, capsy
     assert os.environ['FACTORY_HOME'] == str(tmp_path)
 
 
-def test_live_requires_codex_sign_in(monkeypatch, capsys):
-    from jiuwenswarm.factory import scheduler_agent
-
-    monkeypatch.setattr(scheduler_agent, 'login', lambda home, task_id: None)
+def test_live_requires_scheduler_model_api_settings(monkeypatch, capsys):
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    monkeypatch.delenv('FACTORY_SCHEDULER_MODEL', raising=False)
     assert demos.main(['--live', '--only', 'repair-live']) == 1
     output = capsys.readouterr().out
-    assert output.startswith('FAIL repair-live ') and 'no Codex sign-in' in output
+    assert output.startswith('FAIL repair-live ') and 'FACTORY_SCHEDULER_MODEL' in output
+
+
+def test_live_demo_inherits_its_model_api_settings(monkeypatch):
+    settings = {'FACTORY_AGENT_OPENAI_BASE_URL': 'http://127.0.0.1:8000/v1',
+                'FACTORY_SCHEDULER_MODEL': 'scheduler-model', 'FACTORY_AGENT_API_KEY': 'test-key'}
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('FACTORY_PLANNER', 'site_planner:plan')
+
+    def probe(scratch):
+        assert {key: os.environ.get(key) for key in settings} == settings
+        assert 'FACTORY_PLANNER' not in os.environ
+
+    monkeypatch.setitem(demos.LIVE, 'probe', probe)
+    demos.run_demo('probe')
 
 
 def test_demo_discards_host_configuration(monkeypatch):
     inherited = {'FACTORY_PLANNER': 'site_planner:plan', 'JIUWENSWARM_BACKEND': 'host',
-                 'CCV2_STORE': '/host/store', 'JOBQ_RUN_OP': 'host-runner'}
+                 'CCV2_STORE': '/host/store', 'JOBQ_RUN_OP': 'host-runner', 'FACTORY_AGENT_API_KEY': 'test-key'}
     for key, value in inherited.items():
         monkeypatch.setenv(key, value)
 

@@ -410,18 +410,25 @@ def test_criteria_need_a_mandatory_decision():
     assert node_contract.obligation_problems(node) == []
 
 
-def test_a_skipped_mandatory_row_below_a_higher_pass_fails_closure(store, tmp_path, ccs, checkout):
+@pytest.mark.parametrize('status', ['skipped', 'inconclusive', 'info'])
+def test_mandatory_rows_exclude_information_but_require_checks(store, tmp_path, ccs, checkout, status):
     nodes = tiny_nodes()
     nodes['nodes'][0]['evidence_obligations'] = ['mandatory_checks']
     new_task(store, tmp_path, 'mandatory', nodes)
     script = ccs / 'thing/run.py'
-    script.write_text(script.read_text().replace('checks=checks', 'checks=checks + [dict(name="fixture", status="skipped", stage="fixture")]'))
+    extra = f'checks=checks + [dict(name="fixture", status="{status}", stage="fixture")]'
+    script.write_text(script.read_text().replace('checks=checks', extra))
     (checkout / 'a.c').write_text('int improved;')
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     part = check_diff(checks, 'mandatory', checkout)
-    assert not part['passed'] and 'mandatory_checks' in part['reason']
-    with pytest.raises(ValueError, match='passing sign-off'):
-        checks.start('mandatory', 'integrate', 'node', candidates={'change':{'checkout':str(checkout)}}, background=False)
+    candidates = {'change': {'checkout': str(checkout)}}
+    if status == 'info':
+        assert part['passed'] and part['tool_rows'][-1]['status'] == 'info'
+        assert checks.start('mandatory', 'integrate', 'node', candidates=candidates, background=False)['passed']
+    else:
+        assert not part['passed'] and 'mandatory_checks' in part['reason']
+        with pytest.raises(ValueError, match='passing sign-off'):
+            checks.start('mandatory', 'integrate', 'node', candidates=candidates, background=False)
 
 
 def test_host_judged_evidence_must_belong_to_the_node(store, tmp_path, ccs):
@@ -591,3 +598,40 @@ def test_release_stays_closed_on_a_stale_image(lab_report, monkeypatch):
     monkeypatch.setattr(node_check, 'accepted_stage', lambda *a: (None, dict(verifier=dict(sealed_artifact='sealed-other'))))
     with pytest.raises(CheckError, match='another image'):
         NodeChecks(store)._lab_report_measurement('t', dict(node_id='measure'), delivery, {'evidence_ids': ['req1:report']})
+
+
+def test_scheduler_completion_refuses_a_changed_worktree_and_old_generation(prelim):
+    from jiuwenswarm.factory.scheduler_actions import complete_verified_node
+
+    store, checks, checkout = prelim
+    assert scheduler.finalize(store, 'pf', 'integrate', good_final(), 'Inspect the exact diff')['admitted']
+    source = checkout / 'a.c'
+    source.write_text('int a = 1;\n')
+    ids, verdict = complete_diff(checks, 'pf', checkout)
+    assert verdict['passed'] and len(ids) == 2
+    before = plan_get(store, 'pf')
+    source.write_text('int a = 2;\n')
+    assert complete_verified_node(store, 'pf') is None
+    assert plan_get(store, 'pf') == before
+    source.write_text('int a = 1;\n')
+    operator_patch(store, 'pf', 'reopen', 'integrate', 'This candidate needs a new generation')
+    assert scheduler.finalize(store, 'pf', 'integrate', good_final(), 'Recheck in the new generation')['admitted']
+    before = plan_get(store, 'pf')
+    assert complete_verified_node(store, 'pf') is None
+    assert plan_get(store, 'pf') == before
+
+
+def test_scheduler_completion_uses_the_accepted_diff_for_integration(prelim):
+    from jiuwenswarm.factory.parallel import accepted_diffs
+    from jiuwenswarm.factory.scheduler_actions import complete_verified_node
+
+    store, checks, checkout = prelim
+    assert scheduler.finalize(store, 'pf', 'integrate', good_final(), 'Inspect the exact diff')['admitted']
+    (checkout / 'a.c').write_text('int a = 1;\n')
+    _, verdict = complete_diff(checks, 'pf', checkout)
+    assert complete_verified_node(store, 'pf') == 'integrate'
+    check_id, output, digest, data = accepted_diffs(store, 'pf', node_of(store, 'pf', 'integrate'))[0]
+    from hashlib import sha256
+    assert output == 'change' and check_id == verdict['measurements'][0]['obs_id']
+    assert sha256(data).hexdigest() == digest == verdict['measurements'][0]['diff_sha256']
+    assert b'+int a = 1;' in data

@@ -120,8 +120,8 @@ def _operator_lines(value):
 
 
 async def auth(command, home):
-    from .controller import configure_agent, scrub
-    configure_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
+    from .controller import configure_legacy_codex_agent, scrub
+    configure_legacy_codex_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
     from jiuwenswarm.server.runtime.codex_subscription.service import get_service
     service = get_service()
     try:
@@ -300,7 +300,7 @@ def main(argv=None):
     ask.add_argument('--branch', help='owned checkout branch for this task (default: direct-<UTC time>)')
     ask.add_argument('--max-turns', type=int)
     ask.add_argument('--wall-clock', type=int, help='seconds')
-    ask.add_argument('--model', help='agent model (sets JIUWENSWARM_CODEX_MODEL, e.g. gpt-6.1-sol)')
+    ask.add_argument('--model', help='Factory actor model (overrides FACTORY_ACTOR_MODEL)')
     ask.add_argument('--grant', action='append', help='operator grant (repeatable; default: the template allowed_effects)')
     ask.add_argument('--dry-run', action='store_true', help='print the task JSON and exit')
     ask.add_argument('--plain', action='store_true')
@@ -511,7 +511,7 @@ def main(argv=None):
                 return
             if args.model:
                 import os
-                os.environ['JIUWENSWARM_CODEX_MODEL'] = args.model
+                os.environ['FACTORY_ACTOR_MODEL'] = args.model
             controller = Controller(home, grants=args.grant or task['allowed_effects'])
             task_id = controller.init_task(task_file)
             print(f'task {task_id} · branch {task["source"]["branch"]} · follow with: jiuwenswarm-factory story {task_id} --follow --demo',

@@ -5,7 +5,7 @@
 - The planner writes preliminary node contracts with judges and the proof's parallel bounds; the hand-off checks
   them and adds nothing.
 - Preview checks the planner's contract with its eligible capsules bound, without admitting it.
-- Without the scheduler agent, finalize and start fail at once (HTTP 503), and the agent's turn returns at once.
+- Without the scheduler agent, finalize and first start return HTTP 503, and the agent's turn returns at once.
 - The cross-site guard: same origin, a trusted reverse proxy, or (no Origin) this machine only.
 - A short commit is pinned to the full commit it resolves to when the owned checkout is set up.
 
@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Event
 from types import SimpleNamespace
 
 from fastapi import FastAPI, HTTPException
@@ -213,7 +214,8 @@ def test_preview_checks_the_planner_contract_and_admits_nothing(plan_dir, tmp_pa
 
 
 def test_without_the_scheduler_agent_finalize_and_start_fail_at_once(plan_dir, tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler_agent, 'unavailable', lambda home, task_id=None: ['no Codex sign-in on this machine'])
+    problem = 'FACTORY_SCHEDULER_MODEL is required'
+    monkeypatch.setattr(scheduler_agent, 'unavailable', lambda home, task_id=None: [problem])
     app = FastAPI()
     service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
                                                                              planner_root=tmp_path / 'planner'))
@@ -225,7 +227,7 @@ def test_without_the_scheduler_agent_finalize_and_start_fail_at_once(plan_dir, t
         refused = client.post(f'/api/factory/scheduler/runs/{run_id}/finalize', json={'node_id': 'inspect_engine'},
                               headers=origin)
         assert refused.status_code == 503
-        assert refused.json()['detail']['problems'] == ['no Codex sign-in on this machine']
+        assert refused.json()['detail']['problems'] == [problem]
         assert client.post(f'/api/factory/scheduler/runs/{run_id}/start', headers=origin).status_code == 503
         preview = client.post(f'/api/factory/scheduler/runs/{run_id}/finalize',
                               json={'node_id': 'inspect_engine', 'preview_only': True}, headers=origin)
@@ -238,29 +240,158 @@ def test_without_the_scheduler_agent_finalize_and_start_fail_at_once(plan_dir, t
     assert scheduler_agent.run_subprocess(tmp_path, 'task', 'node') == scheduler_agent.UNAVAILABLE
 
 
-def test_scheduler_agent_finds_the_sign_in_the_agent_process_will_use(tmp_path, monkeypatch):
-    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
-    monkeypatch.delenv('JIUWENSWARM_DATA_DIR', raising=False)
-    monkeypatch.delenv(scheduler_agent.LOGIN_ENV, raising=False)
-    monkeypatch.setenv('FACTORY_SCHEDULER_CODEX_BIN', str(tmp_path / 'no-codex'))
-    home = tmp_path / 'factory'
-    found = scheduler_agent.unavailable(home)
-    assert any('FACTORY_SCHEDULER_CODEX_BIN' in p for p in found) and any('sign-in' in p for p in found)
-    (tmp_path / 'no-codex').write_text('#!/bin/sh\n')
-    app = tmp_path / '.jiuwenswarm/subscription/codex-home/auth.json'  # the app's (web UI) sign-in counts, last
-    app.parent.mkdir(parents=True)
-    app.write_text('{"app": 1}')
-    assert scheduler_agent.unavailable(home) == [] and scheduler_agent.login(home) == app
-    cli = tmp_path / '.codex/auth.json'  # the Codex CLI's own sign-in comes first
-    cli.parent.mkdir()
-    cli.write_text('{"cli": 1}')
-    assert scheduler_agent.login(home) == cli
-    copied = scheduler_agent.profile(home, 'task') / 'data/subscription/codex-home/auth.json'  # a task's copy first
-    copied.parent.mkdir(parents=True)
-    copied.write_text('{"copy": 1}')
-    assert scheduler_agent.login(home, 'task') == copied
-    monkeypatch.setenv(scheduler_agent.LOGIN_ENV, str(app))  # what the host hands the agent process wins next
-    assert scheduler_agent.login(home) == app
+def test_scheduler_agent_requires_its_native_model_api_settings(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    monkeypatch.delenv('FACTORY_SCHEDULER_MODEL', raising=False)
+    monkeypatch.delenv('FACTORY_AGENT_API_KEY', raising=False)
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-model')
+    found = scheduler_agent.unavailable(tmp_path)
+    assert any('FACTORY_AGENT_OPENAI_BASE_URL' in problem for problem in found)
+    assert any('FACTORY_SCHEDULER_MODEL' in problem for problem in found)
+    readiness = scheduler_handoff.scheduler_environment(tmp_path)
+    assert not readiness['scheduler_available'] and readiness['scheduler_problems'] == found
+    assert not readiness['codex_available'] and readiness['codex_problems'] == found
+    assert scheduler_handoff.scheduler_environment(tmp_path, has_custom_runner=True)['scheduler_available']
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:8000/v1')
+    monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')
+    assert scheduler_agent.unavailable(tmp_path) == []
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://[::1/v1')
+    assert 'FACTORY_AGENT_OPENAI_BASE_URL' in scheduler_agent.unavailable(tmp_path)[0]
+
+
+def test_scheduler_start_requires_the_actor_model(plan_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:8000/v1')
+    monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')
+    monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
+    started = []
+
+    async def run(controller, task_id):
+        started.append(task_id)
+
+    monkeypatch.setattr(Controller, 'run', run)
+    app = FastAPI()
+    service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
+                                                                             planner_root=tmp_path / 'planner'))
+    origin = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
+        assert made.status_code == 201, made.text
+        run_id = made.json()['run_id']
+        stopped = client.post(f'/api/factory/scheduler/runs/{run_id}/start', headers=origin)
+        assert stopped.status_code == 503
+        assert 'worker' in stopped.json()['detail']['message']
+        assert 'FACTORY_ACTOR_MODEL' in stopped.json()['detail']['problems'][0]
+    assert not started and not service.active_controllers
+
+
+def test_scheduler_resume_reaches_controller_without_model_api_configuration(plan_dir, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import node_worker
+
+    monkeypatch.setattr(scheduler_agent, 'unavailable', lambda *_: ['FACTORY_SCHEDULER_MODEL is required'])
+    monkeypatch.setattr(node_worker, 'worker_start_problem', lambda *_: 'FACTORY_ACTOR_MODEL is required')
+    resumed = Event()
+    tasks = []
+
+    async def run(controller, task_id):
+        tasks.append(task_id)
+        resumed.set()
+
+    monkeypatch.setattr(Controller, 'run', run)
+    app = FastAPI()
+    service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
+                                                                             planner_root=tmp_path / 'planner'))
+    origin = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
+        assert made.status_code == 201, made.text
+        run_id = made.json()['run_id']
+        folder, tid, _ = service._resolve(run_id)
+        controller = Controller(folder)
+        try:
+            controller._save(tid, controller._load(tid))
+        finally:
+            controller.store.close()
+        response = client.post(f'/api/factory/scheduler/runs/{run_id}/start', headers=origin)
+        assert response.status_code == 202, response.text
+        assert resumed.wait(2) and tasks == [tid]
+
+
+def test_worker_preflight_uses_its_native_model_configuration(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import node_worker
+
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
+    work = {'runnable': [{'node_id': 'inspect'}]}
+    assert node_worker.worker_start_problem(tmp_path, {}) is None
+    problem = node_worker.worker_start_problem(tmp_path, work)
+    assert 'FACTORY_AGENT_OPENAI_BASE_URL' in problem and 'FACTORY_ACTOR_MODEL' in problem
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'https://model.invalid/v1')
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-fixture')
+    assert node_worker.worker_start_problem(tmp_path, work) is None
+
+
+def test_worker_without_model_api_reports_unavailable_without_starting_a_turn(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import node_worker, run_pause
+
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    with Controller(tmp_path).store as store:
+        store.create_task(dict(task_id='run', objective='inspect the source'))
+        result = asyncio.run(node_worker._run(dict(home=tmp_path, task_id='run', node_id='inspect',
+                                                   turn=1, session_id='inspect-1')))
+        assert result == 'ACTOR_UNAVAILABLE'
+        assert 'FACTORY_AGENT_OPENAI_BASE_URL' in run_pause.current(store, 'run')['reason']
+        assert run_pause.unworked_turns(store, 'run', 'inspect') == {1}
+        assert not (tmp_path / 'sessions/run.jsonl').exists()
+
+
+def test_native_worker_replays_node_context_and_binds_its_worktree(tmp_path, monkeypatch):
+    import tomllib
+    from jiuwenswarm.factory import agent_runtime, node_worker
+
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'https://model.invalid/v1')
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-fixture')
+    checkout = tmp_path / 'node-worktrees' / 'inspect'
+    checkout.mkdir(parents=True)
+
+    async def native_stream(request, config, *, role):
+        assert role == 'actor' and request.params['model_name'] == 'actor-fixture'
+        assert request.params['factory_turn'] == 2 and request.session_id == 'inspect-1'
+        query = json.loads(request.params['query'])
+        assert query['objective'] == 'inspect the source' and query['evidence_cursor'] == 7
+        assert query['instructions'] and query['node_id'] == 'inspect'
+        cc = tomllib.loads(config.read_text(encoding='utf-8'))['mcp_servers']['cc']
+        assert cc['env']['FACTORY_NODE_ID'] == 'inspect'
+        assert cc['env']['FACTORY_WORKSPACE'] == str(checkout)
+        assert cc['args'][-2:] == ['--grant', 'process.exec']
+        yield dict(event_type='chat.response', text='Waiting for the node check.')
+
+    monkeypatch.setattr(agent_runtime, 'runtime_stream', native_stream)
+    with Controller(tmp_path).store as store:
+        store.create_task(dict(task_id='run', objective='inspect the source', allowed_effects=['process.exec']))
+        error = asyncio.run(node_worker._run(dict(home=tmp_path, task_id='run', node_id='inspect', cwd=checkout,
+            query=json.dumps(dict(node_id='inspect', evidence_cursor=7)), turn=2, session_id='inspect-1',
+            grants=['process.exec', 'gpu.use'])))
+        assert error is None
+        assert 'Waiting for the node check.' in (tmp_path / 'sessions/run.jsonl').read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('existing_file', [False, True])
+def test_native_worker_pauses_when_assigned_workspace_is_unavailable(tmp_path, monkeypatch, existing_file):
+    from jiuwenswarm.factory import node_worker, run_pause
+
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'https://model.invalid/v1')
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-fixture')
+    checkout = tmp_path / 'unavailable'
+    if existing_file:
+        checkout.touch()
+    with Controller(tmp_path).store as store:
+        store.create_task(dict(task_id='run', objective='inspect the source'))
+        error = asyncio.run(node_worker._run(dict(home=tmp_path, task_id='run', node_id='inspect',
+            cwd=checkout, turn=1, session_id='inspect-1')))
+        assert error == 'ACTOR_UNAVAILABLE'
+        assert 'Assigned node workspace' in run_pause.current(store, 'run')['reason']
+        assert run_pause.unworked_turns(store, 'run', 'inspect') == {1}
+        assert not (tmp_path / 'agent-workspace').exists()
 
 
 def request(origin=None, host='factory.internal:19000', client='127.0.0.1', forwarded=None):

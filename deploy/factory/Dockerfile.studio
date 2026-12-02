@@ -66,8 +66,7 @@ ARG TLA2TOOLS_SHA256
 ADD --chmod=0644 --checksum=sha256:${TLA2TOOLS_SHA256} \
     https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar /opt/tla/tla2tools.jar
 ENV FACTORY_TLA2TOOLS=/opt/tla/tla2tools.jar
-# The scheduler agent finalizes node contracts on the strongest Codex model, which the pinned App Server binary of
-# the "codex" extra may not list: the Codex CLI (CODEX_VERSION) is FACTORY_SCHEDULER_CODEX_BIN. Node.js runs it.
+# The standalone Codex CLI (CODEX_VERSION) remains available for app and maintenance workflows. Node.js runs it.
 # Here, before the dependency venv, so a lock change does not reinstall it.
 ARG CODEX_VERSION=0.172.0
 ARG NPM_REGISTRY=""
@@ -78,7 +77,6 @@ RUN --mount=type=cache,target=/root/.npm,sharing=locked \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && if [ -n "$NPM_REGISTRY" ]; then export npm_config_registry="$NPM_REGISTRY"; fi \
  && npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" && codex --version
-ENV FACTORY_SCHEDULER_CODEX_BIN=/usr/local/bin/codex
 
 # ---- dependencies: everything in uv.lock except the project itself; changes only when the lock or extras change.
 FROM runtime AS deps

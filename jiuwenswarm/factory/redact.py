@@ -58,8 +58,8 @@ def scrub_bytes(data):
     return _scrub_bytes(data, _environment_secrets())
 
 
-def sanitize(value):
-    secrets = _environment_secrets()
+def sanitize(value, *, extra_secrets=()):
+    secrets = _environment_secrets() + tuple(secret.encode() for secret in extra_secrets if secret)
 
     @lru_cache(maxsize=4096)
     def short_text(text):

@@ -20,7 +20,7 @@ import uuid
 
 from .run_pause import unworked_turns
 from .jobs import Jobs
-from .store import Store, TASK_INPUTS
+from .store import ScopeDenied, Store, TASK_INPUTS
 
 # Controller-owned optional inputs use Store's existing additive schema boundary.
 TASK_INPUTS.update(resources="JSON NOT NULL DEFAULT '{}'", capability_cc="TEXT NOT NULL DEFAULT ''")
@@ -116,18 +116,14 @@ def factory_home():
 
 
 def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
-    """Configure one operator-owned profile; grants are always an intersection.
-
-    With ``node_id`` (parallel execution, parallel.py) the profile is the node's own: its MCP config carries
-    FACTORY_NODE_ID, so every capability call is bound to that node, its agent data (Codex profile) is separate and
-    the agent works in ``cwd`` (the node's worktree) when given."""
+    """Write the actor's task- or node-bound CC tool configuration."""
     home = Path(home or factory_home()).resolve()
-    workspace, data = home / 'agent-workspace', home / 'agent-data'
-    if node_id is not None:
-        data = home / 'agent-data-nodes' / node_id
-        if cwd and Path(cwd).is_dir():
-            workspace = Path(cwd).resolve()
-    for directory in (home, workspace, data, home / 'sessions', home / 'ccstore'):
+    workspace = home / 'agent-workspace'
+    if node_id is not None and cwd is not None:
+        workspace = Path(cwd).resolve()
+        if not workspace.is_dir():
+            raise ScopeDenied(f'Assigned node workspace must be an existing directory: {workspace}')
+    for directory in (home, workspace, home / 'sessions', home / 'ccstore'):
         directory.mkdir(parents=True, exist_ok=True)
     effective = sorted(set(task.get('allowed_effects', [])) & set(grants))
     args = ['-m', 'jiuwenswarm.factory.node_worker', 'mcp', '--ccs', str(ROOT / 'jiuwenswarm/factory/ccs'),
@@ -139,7 +135,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
            'PYTHONPATH': os.pathsep.join(dict.fromkeys([str(ROOT), *filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep))])),
            # Bind native {python} to the controller's admitted environment.
            'CCV2_PYTHON': sys.executable, 'FACTORY_PYTHON': sys.executable,
-           'PATH': '/usr/local/cuda/bin:' + os.environ.get('PATH', '')}
+           'PATH': os.pathsep.join(('/usr/local/cuda/bin', os.environ.get('PATH', '')))}
     # FACTORY_LAB_STATE picks the jobq queue (config.LAB_STATE): without it a job the agent submits lands in the
     # default queue, which the operator's worker does not read.
     for key in ('FACTORY_BRIDGE_DIR', 'FACTORY_HOST_PYTHON', 'FACTORY_JOBQ_BIN', 'JOBQ_DIR', 'FACTORY_LAB_STATE',
@@ -165,25 +161,36 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
         env['FACTORY_NODE_ID'] = node_id
         mcp = home / 'agent-mcp-nodes' / f'{task["task_id"]}-{node_id}.toml'
         mcp.parent.mkdir(parents=True, exist_ok=True)
+    # Trusted CC tool processes inherit the reviewer configuration without serializing credentials.
+    inherited = ['FACTORY_TURN', 'HOME', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'TMP', 'TEMP',
+                 'FACTORY_REVIEW_CMD', 'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_API_KEY',
+                 'FACTORY_REVIEW_API_KEY_FILE']
     quote = json.dumps
     mcp.write_text('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
                    + 'args = ' + json.dumps(args) + '\n'
-                   + 'env_vars = ["FACTORY_TURN", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "TMP", "TEMP"]\n'
+                   + 'env_vars = ' + json.dumps(inherited) + '\n'
                    + 'startup_timeout_sec = 60\ntool_timeout_sec = 300\n'
-                   + 'default_tools_approval_mode = "approve"\n[mcp_servers.cc.env]\n'
+                   + '[mcp_servers.cc.env]\n'
                    + ''.join(f'{k} = {quote(v)}\n' for k, v in env.items()), encoding='utf-8')
-    if node_id is None:
-        os.environ.pop('FACTORY_NODE_ID', None)
-    os.environ.update(env | {'JIUWENSWARM_DATA_DIR': str(data),
+    return mcp
+
+
+def configure_legacy_codex_agent(task, grants=(), home=None):
+    """Set up the operator's private Codex profile for standalone legacy commands."""
+    home = Path(home or factory_home()).resolve()
+    mcp = configure_agent(task, grants, home)
+    data = home / 'agent-data'
+    data.mkdir(parents=True, exist_ok=True)
+    os.environ.update({'JIUWENSWARM_DATA_DIR': str(data),
         'JIUWENSWARM_AGENT_SDK': 'codex_subscription', 'JIUWENSWARM_CODEX_AGENT': '1',
-        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(cwd or workspace),
+        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(home / 'agent-workspace'),
         'JIUWENSWARM_SKIP_DOTENV': '1'})
     return mcp
 
 
 STALL_TURNS = 3
 # Agent turn errors after which the session cannot continue: the controller starts a new session at once.
-SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT'}
+SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT', 'TURN_FAILED'}
 SCHEDULER_TRIES = 3  # scheduler agent proposals per node before the run pauses on it
 SCHEDULER_MIN_TURN_S = 60  # remaining wall-clock seconds below which no scheduler turn starts
 
@@ -222,7 +229,6 @@ class Controller:
         # The run manager (run_manager.py): called once per durable halt, reject and step checkpoint with the
         # checkpoint's brief; returns proposed actions (fix notes and questions). None: no manager turns.
         self.manager = manager
-        self._live_facade = None
         self.sleep, self.clock = sleep, clock
         (self.home / 'sessions').mkdir(parents=True, exist_ok=True)
 
@@ -337,6 +343,9 @@ class Controller:
             raise ValueError('task_id must contain only letters, digits, underscore or hyphen')
         return self.home / 'sessions' / (task_id + '.state.json')
 
+    def has_session(self, task_id):
+        return self._state_path(task_id).is_file()
+
     def _load(self, task_id):
         path = self._state_path(task_id)
         if path.exists():
@@ -364,8 +373,8 @@ class Controller:
 
     @contextmanager
     def _lock(self):
-        # A profile has one MCP configuration and one Codex transport: serialize
-        # controllers across tasks. Cancellation remains independently available.
+        # Reconciliation and the task-level tool profile share FACTORY_HOME.
+        # Cancellation remains independently available.
         with (self.home / 'controller.lock').open('a') as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -429,8 +438,9 @@ class Controller:
         work = next_work(self.store, task['task_id'])
         if work['graph_rev']:
             message['next_work'] = brief(dict(work, runnable=[]))
-        if state['turns'] == 0 or state.pop('needs_context', False):
-            if state['turns']:
+        needs_context = state.pop('needs_context', False)
+        if state['turns'] == 0 or needs_context or self.facade is None:
+            if state['turns'] and needs_context:
                 message['host_observation'] = ('Controller restarted (host reboot or crash): this is a NEW agent session with no memory. '
                     'Durable evidence and decisions in the store are authoritative; read them before acting. '
                     + message.get('host_observation', ''))
@@ -501,23 +511,22 @@ class Controller:
                 except asyncio.CancelledError:
                     pass
 
-    async def _turn(self, task_id, query, turn, session_id=None, *, node_id=None):
+    async def _turn(self, task_id, query, turn, session_id=None, *, node_id=None, mcp_path=None):
         from jiuwenswarm.common.schema.agent import AgentRequest
         from jiuwenswarm.common.schema.message import ReqMethod
-        stream = self.facade
-        if stream is None:
-            if self._live_facade is None:
-                from jiuwenswarm.server.runtime.agent_adapter.interface import JiuWenSwarm
-                self._live_facade = JiuWenSwarm()
-                self._live_facade._sdk_name = 'codex_subscription'
-            stream = self._live_facade.process_message_stream
-        params = {'query': query, 'mode': 'agent.work.normal'}
-        # Optional explicit agent model (e.g. gpt-6.1-sol). Unset keeps the transport's default
-        # resolution; the governed service rejects provider fallback, so a typo fails loudly.
-        if os.environ.get('JIUWENSWARM_CODEX_MODEL'):
-            params['codex_model'] = os.environ['JIUWENSWARM_CODEX_MODEL']
+        params = {'query': query, 'mode': 'agent.work.normal', 'factory_turn': turn}
+        if model := os.environ.get('FACTORY_ACTOR_MODEL'):
+            params['model_name'] = model
         request = AgentRequest(request_id=f'{task_id}-{turn}-{uuid.uuid4().hex}', channel_id='web',
             session_id=session_id or task_id, req_method=ReqMethod.CHAT_SEND, params=params)
+        if self.facade is None:
+            from .agent_runtime import runtime_stream
+            if mcp_path is None:
+                task = self.store.get_task(task_id)
+                mcp_path = configure_agent(task, self.grants, self.home, node_id=node_id)
+            stream = runtime_stream(request, mcp_path, role='actor')
+        else:
+            stream = self.facade(request)
         log = self.home / 'sessions' / f'{task_id}.jsonl'
         from .telemetry import emit as telemetry_emit
         started = self.clock()
@@ -532,15 +541,13 @@ class Controller:
             return self.store.get_task(task_id)['evidence_cursor']
 
         initial_signature = evidence_signature()
-        os.environ['FACTORY_TURN'] = str(turn)
-        # MCP may outlive a turn; native entrypoints also read the durable reservation.
         try:
             with log.open('a', encoding='utf-8') as out:
                 def emit(payload):
                     out.write(json.dumps(scrub({'t': self.clock(), **payload}), ensure_ascii=False, default=str) + '\n')
                     out.flush()
                 emit({'event': 'turn.start', 'turn': turn, 'session_id': session_id or task_id, 'query': query})
-                async for chunk in stream(request):
+                async for chunk in stream:
                     payload = getattr(chunk, 'payload', chunk)
                     payload = payload if isinstance(payload, dict) else {'raw': str(payload)}
                     emit(payload)
@@ -610,7 +617,8 @@ class Controller:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if (turn_error == 'TURN_FAILED' and not produced_work and not (tokens or {}).get('output_tokens')
+        if (turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
+                and not produced_work and not (tokens or {}).get('output_tokens')
                 and evidence_signature() == initial_signature):
             from .run_pause import pause
             reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
@@ -651,7 +659,6 @@ class Controller:
                 # (A deliberate subset of grants is the operator's choice and stays allowed.)
                 raise ValueError('Task allows effects with no operator grant: ' + ', '.join(missing)
                                  + '. Re-run with ' + ' '.join('--grant ' + m for m in missing))
-            configure_agent(task, self.grants, self.home)
             state['started'] = state['started'] if state['started'] is not None else self.clock()
             if 'active_s' not in state:
                 state['active_s'] = max(0, self.clock() - state['started'])
@@ -663,155 +670,185 @@ class Controller:
             state['outcome'] = None
             state.pop('finished', None)
             self._save(task_id, state)
-            try:
-                # Also reconciles on ordinary run, making restart safe by default.
-                self._reconcile(task_id)
-                from . import scheduler as _sched
-                _sched.reconcile_turns(self.store, task_id)
-                if self.scheduler is None and not self._paused(task_id, state):  # the scheduler agent (Codex) finalizes nodes: stop now if it cannot run
+            # Also reconciles on ordinary run, making restart safe by default.
+            self._reconcile(task_id)
+            from . import scheduler as _sched
+            from .scheduler_actions import complete_verified_node
+            _sched.reconcile_turns(self.store, task_id)
+            while (not self._paused(task_id, state)
+                   and (state.get('operator_notes') or pending(self.home, task_id, state)
+                        or not self._terminal_ready(task_id))):
+                if self._halt_failed_runs(task_id, state):
+                    return self._finish(task_id, state, 'paused')
+                if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
+                    state['idle_turns'] = 0
+                    continue
+                work = _sched.next_work(self.store, task_id)
+                if self.facade is None:
+                    from .node_worker import worker_start_problem
+                    if problem := worker_start_problem(self.home, work):
+                        state['stop_reason'] = problem
+                        return self._finish(task_id, state, 'paused')
+                if self.scheduler is None and work.get('to_finalize'):
                     from .scheduler_agent import unavailable
-                    if _sched.next_work(self.store, task_id).get('to_finalize') and (missing := unavailable(self.home, task_id)):
+                    if missing := unavailable(self.home, task_id):
                         state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
                         return self._finish(task_id, state, 'paused')
-                from .parallel import settings
-                cap, per_node, worktrees = settings(task)
-                if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
-                    from .parallel_run import run_parallel
-                    return await run_parallel(self, task_id, task, state, cap, per_node, worktrees)
-                while True:
-                    if ended := self._scheduler_end(task_id, state):
-                        return ended
-                    self._scheduler_requests(task_id, state)  # replans to the planner seam, resolved capsule requests
-                    if self._paused(task_id, state):
-                        return self._finish(task_id, state, 'paused')
-                    remaining = self._remaining(task, state)
-                    if remaining['wall_clock_s'] <= 0:
-                        return self._finish(task_id, state, 'partial')
-                    decisions = self._snapshot(task_id)['decisions']
-                    latest = max(decisions, key=lambda d: d['rev'], default={})
-                    action = latest.get('action', {}).get('type')
-                    if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
-                        self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
-                        return self._finish(task_id, state, action)
-                    if remaining['turns'] <= 0:
-                        return self._finish(task_id, state, 'partial')
-                    active = [a for a in self._snapshot(task_id)['attempts'] if a['state'] in ACTIVE]
-                    if active:
-                        if os.environ.get('FACTORY_YIELD_ON_JOBS') == '1':
-                            state['outcome'] = 'waiting'
-                            self._save(task_id, state)
-                            return self.status(task_id)
-                        await self.sleep(min(15, remaining['wall_clock_s']))
-                        self._reconcile(task_id)
+                break
+            from .parallel import settings
+            cap, per_node, worktrees = settings(task)
+            if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
+                from .parallel_run import run_parallel
+                return await run_parallel(self, task_id, task, state, cap, per_node, worktrees)
+            while True:
+                if ended := self._scheduler_end(task_id, state):
+                    return ended
+                self._scheduler_requests(task_id, state)  # replans to the planner seam, resolved capsule requests
+                if self._paused(task_id, state):
+                    return self._finish(task_id, state, 'paused')
+                remaining = self._remaining(task, state)
+                if remaining['wall_clock_s'] <= 0:
+                    return self._finish(task_id, state, 'partial')
+                decisions = self._snapshot(task_id)['decisions']
+                latest = max(decisions, key=lambda d: d['rev'], default={})
+                action = latest.get('action', {}).get('type')
+                if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
+                    self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
+                    return self._finish(task_id, state, action)
+                if self._halt_failed_runs(task_id, state):
+                    return self._finish(task_id, state, 'paused')
+                if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
+                    state['idle_turns'] = 0
+                    continue
+                if remaining['turns'] <= 0:
+                    return self._finish(task_id, state, 'partial')
+                active = [a for a in self._snapshot(task_id)['attempts'] if a['state'] in ACTIVE]
+                if active:
+                    if os.environ.get('FACTORY_YIELD_ON_JOBS') == '1':
+                        state['outcome'] = 'waiting'
                         self._save(task_id, state)
-                        if self._paused(task_id, state):  # the jobs keep running; the next run records them
-                            return self._finish(task_id, state, 'paused')
-                        continue
-                    if self._paused(task_id, state):  # before the scheduler agent
-                        return self._finish(task_id, state, 'paused')
-                    from .scheduler_actions import pending_decisions, retry_check_errors
-                    checking, _ = retry_check_errors(self.store, task_id)
-                    if checking:
-                        if not self._paused(task_id, state):
-                            await self.sleep(min(1, remaining['wall_clock_s']))
-                        continue
-                    stuck = self._finalize_pending(task_id, state)
-                    if self._paused(task_id, state):
-                        return self._finish(task_id, state, 'paused')
-                    if stuck:
-                        state['stop_reason'] = self._stuck_reason(state)
-                        self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
-                                                           kind='reject', node_id=n) for n in stuck])
-                        return self._finish(task_id, state, 'paused')
-                    self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
-                    if self._paused(task_id, state):
-                        return self._finish(task_id, state, 'paused')
-                    if ended := self._scheduler_end(task_id, state):
-                        return ended
-                    halted = self._halt(task_id, state)
-                    self._manage(task_id, state)  # one manager turn per durable checkpoint not yet managed
-                    if halted:
-                        state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
-                                                'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
-                        return self._finish(task_id, state, 'paused')
-                    if state.get('parallel_stuck'):
-                        state['stop_reason'] = self._stuck_reason(state)
-                        return self._finish(task_id, state, 'paused')
-                    paused = self._paused_at(task_id)
-                    if paused:
-                        # Nothing can run and the frontier is held or failed: stop without spending turns.
-                        # Upstream nodes keep their outputs; release/reopen then resume continues from here.
-                        state['stop_reason'] = 'paused at ' + '; '.join(f'{k} ({v})' for k, v in paused.items())
-                        return self._finish(task_id, state, 'paused')
-                    if self._paused(task_id, state):  # before the agent turn
-                        return self._finish(task_id, state, 'paused')
-                    external, waiting = self._external_wait(task)
-                    if waiting:
-                        reason, deadline_reached = waiting
-                        state['stop_reason'] = reason
-                        self._save(task_id, state)
-                        if deadline_reached:
-                            return self._finish(task_id, state, 'partial')
-                        state['tick'] = None
-                        await self.sleep(15)
-                        state['tick'] = self.clock()
-                        continue
-                    if external:
-                        state.pop('stop_reason', None)
-                    work = _sched.next_work(self.store, task_id)
-                    pending_checks = pending_decisions(self.store, task_id)
-                    from .lab_manager import pending_reports
-                    pending_lab = pending_reports(self.store, task_id, work['runnable'])
-                    blocked = pending_checks | pending_lab
-                    work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in blocked]
-                    if blocked and not work['runnable']:
-                        await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
-                        continue
-                    if work['runnable']:
-                        from .parallel_run import serial_node_turn
-                        await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
-                        if state.get('idle_turns', 0) >= STALL_TURNS:
-                            state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without node progress'
-                            return self._finish(task_id, state, 'partial')
-                        continue
-                    query = self._message(task, state)
-                    before = self.store.get_task(task_id)['current_decision_rev']
-                    state['turns'] += 1
-                    # Reserve the turn durably before invoking the model. On
-                    # interruption the next message reports the unconfirmed turn.
-                    state['missing_decision'] = True
-                    state['pending_turn_rev'] = before
+                        return self.status(task_id)
+                    await self.sleep(min(15, remaining['wall_clock_s']))
+                    self._reconcile(task_id)
                     self._save(task_id, state)
-                    self.last_turn_error = None
-                    try:
-                        error = await self._bounded_turn(task_id, query, state['turns'],
-                            f"{task_id}-s{state['session_gen']}" if state.get('session_gen') else None,
-                            remaining['wall_clock_s'])
-                    except asyncio.TimeoutError:
-                        return self._finish(task_id, state, 'partial')
-                    if error == 'ACTOR_UNAVAILABLE':
-                        continue
-                    if self.last_turn_error in SESSION_ERRORS:
-                        # The agent session cannot continue (an interrupted or timed-out turn marks it so); every
-                        # further turn in it fails at once. Start a new session with the full context, as a restart
-                        # does, instead of spending turns until the stall rule stops the run.
-                        state['session_gen'] = state.get('session_gen', 0) + 1
-                        state['needs_context'] = True
-                        state['session_restarts'] = state.get('session_restarts', 0) + 1
-                    state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', [])) | set(state.pop('pending_operator_note_ids', [])))
-                    state['missing_decision'] = self.store.get_task(task_id)['current_decision_rev'] == before
-                    state.pop('pending_turn_rev', None)
-                    # A turn that neither advanced the decision nor started a job made no progress.
-                    started = any(a['state'] in ACTIVE for a in self._snapshot(task_id)['attempts'])
-                    state['idle_turns'] = state.get('idle_turns', 0) + 1 if state['missing_decision'] and not started else 0
-                    if state['idle_turns'] >= STALL_TURNS:
-                        state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without a decision or job'
-                        return self._finish(task_id, state, 'partial')
+                    if self._paused(task_id, state):  # the jobs keep running; the next run records them
+                        return self._finish(task_id, state, 'paused')
+                    continue
+                if self._paused(task_id, state):  # before the scheduler agent
+                    return self._finish(task_id, state, 'paused')
+                from .scheduler_actions import pending_decisions, retry_check_errors
+                checking, _ = retry_check_errors(self.store, task_id)
+                if checking:
+                    if not self._paused(task_id, state):
+                        await self.sleep(min(1, remaining['wall_clock_s']))
+                    continue
+                stuck = self._finalize_pending(task_id, state)
+                if self._paused(task_id, state):
+                    return self._finish(task_id, state, 'paused')
+                if stuck:
+                    state['stop_reason'] = self._stuck_reason(state)
+                    self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
+                                                       kind='reject', node_id=n) for n in stuck])
+                    return self._finish(task_id, state, 'paused')
+                self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
+                if self._paused(task_id, state):
+                    return self._finish(task_id, state, 'paused')
+                if ended := self._scheduler_end(task_id, state):
+                    return ended
+                halted = self._halt(task_id, state)
+                self._manage(task_id, state)  # one manager turn per durable checkpoint not yet managed
+                if halted:
+                    state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
+                                            'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
+                    return self._finish(task_id, state, 'paused')
+                if state.get('parallel_stuck'):
+                    state['stop_reason'] = self._stuck_reason(state)
+                    return self._finish(task_id, state, 'paused')
+                paused = self._paused_at(task_id)
+                if paused:
+                    # Nothing can run and the frontier is held or failed: stop without spending turns.
+                    # Upstream nodes keep their outputs; release/reopen then resume continues from here.
+                    state['stop_reason'] = 'paused at ' + '; '.join(f'{k} ({v})' for k, v in paused.items())
+                    return self._finish(task_id, state, 'paused')
+                if self._paused(task_id, state):  # before the agent turn
+                    return self._finish(task_id, state, 'paused')
+                external, waiting = self._external_wait(task)
+                if waiting:
+                    reason, deadline_reached = waiting
+                    state['stop_reason'] = reason
                     self._save(task_id, state)
-            finally:
-                if self.facade is None:
-                    from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-                    await get_service().transport.close()
+                    if deadline_reached:
+                        return self._finish(task_id, state, 'partial')
+                    state['tick'] = None
+                    await self.sleep(15)
+                    state['tick'] = self.clock()
+                    continue
+                if external:
+                    state.pop('stop_reason', None)
+                work = _sched.next_work(self.store, task_id)
+                pending_checks = pending_decisions(self.store, task_id)
+                from .lab_manager import pending_reports
+                pending_lab = pending_reports(self.store, task_id, work['runnable'])
+                blocked = pending_checks | pending_lab
+                work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in blocked]
+                if blocked and not work['runnable']:
+                    await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
+                    continue
+                if work['runnable']:
+                    from .parallel_run import serial_node_turn
+                    await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
+                    if state.get('idle_turns', 0) >= STALL_TURNS:
+                        state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without node progress'
+                        return self._finish(task_id, state, 'partial')
+                    continue
+                query = self._message(task, state)
+                before = self.store.get_task(task_id)['current_decision_rev']
+                state['turns'] += 1
+                # Reserve the turn durably before invoking the model. On
+                # interruption the next message reports the unconfirmed turn.
+                state['missing_decision'] = True
+                state['pending_turn_rev'] = before
+                self._save(task_id, state)
+                self.last_turn_error = None
+                try:
+                    error = await self._bounded_turn(task_id, query, state['turns'],
+                        f"{task_id}-s{state['session_gen']}" if state.get('session_gen') else None,
+                        remaining['wall_clock_s'])
+                except asyncio.TimeoutError:
+                    return self._finish(task_id, state, 'partial')
+                if error == 'ACTOR_UNAVAILABLE':
+                    continue
+                if self.last_turn_error in SESSION_ERRORS:
+                    # The agent session cannot continue (an interrupted or timed-out turn marks it so); every
+                    # further turn in it fails at once. Start a new session with the full context, as a restart
+                    # does, instead of spending turns until the stall rule stops the run.
+                    state['session_gen'] = state.get('session_gen', 0) + 1
+                    state['needs_context'] = True
+                    state['session_restarts'] = state.get('session_restarts', 0) + 1
+                state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', [])) | set(state.pop('pending_operator_note_ids', [])))
+                state['missing_decision'] = self.store.get_task(task_id)['current_decision_rev'] == before
+                state.pop('pending_turn_rev', None)
+                # A turn that neither advanced the decision nor started a job made no progress.
+                started = any(a['state'] in ACTIVE for a in self._snapshot(task_id)['attempts'])
+                state['idle_turns'] = state.get('idle_turns', 0) + 1 if state['missing_decision'] and not started else 0
+                if state['idle_turns'] >= STALL_TURNS:
+                    state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without a decision or job'
+                    return self._finish(task_id, state, 'partial')
+                self._save(task_id, state)
+
+    def _halt_failed_runs(self, task_id, state):
+        """Record capped-run halts before automatic closure can end the failure streak."""
+        from . import halt_policy
+        from .taskgraph import plan_get
+        task = self.store.get_task(task_id)
+        nodes = plan_get(self.store, task_id)['nodes']
+        failed = halt_policy.run_halts(self.store, task_id, nodes, halt_policy.policy(task))
+        halted = halt_policy.halt(self.store, task_id, state, failed)
+        if halted:
+            state['stop_reason'] = 'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)'
+            self._save(task_id, state)
+            self._manage(task_id, state)
+        return bool(halted)
 
     def _halt(self, task_id, state):
         """Halt policy and step checkpoints (halt_policy.py): new halts, or nodes held at their step checkpoint."""

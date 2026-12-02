@@ -605,7 +605,11 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             entry = ccs.setdefault(cc, dict(cc=cc, outputs=[], checker=dict(tools=[])))
             if output not in entry['outputs']:
                 entry['outputs'].append(output)
-            entry['checker']['tools'].append(dict(tool=tool, outputs=[output], stage=check['stage']))
+            row = dict(tool=tool, outputs=[output], stage=check['stage'])
+            for field in ('inputs', 'seal'):
+                if field in check:
+                    row[field] = check[field]
+            entry['checker']['tools'].append(row)
         if not eligible:
             problems.append(f'{key}: no eligible CC with a usable checker kit for scheduler binding')
         entry = dict(
@@ -1123,8 +1127,14 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     pack_detail = [f'Output pack passes {tool_cid}.verify_pack.']
                 packed_pack_criteria = _pack_criteria(pack_priority, pack_detail)
                 outputs.append(dict(name='compiled_pack', kind='evidence', criteria=packed_pack_criteria))
-                checks.append(dict(output='compiled_pack', tool=tool_cid + '.verify_pack',
-                                      stage='native CC execution'))
+                pack_check = dict(output='compiled_pack', tool=tool_cid + '.verify_pack',
+                                  stage='native CC execution')
+                if (req.input_id(task_input) == 'muse-q2-ttft-v2'
+                        and tool_cid == 'weights.build_weight_pack_compiler'
+                        and 'weight-pack-compiler' in step.get('parts', [])):
+                    # The measurement and delivery nodes require the accepted Q2 compiler manifest.
+                    pack_check.update(inputs=dict(target='q2_k', hash=True), seal='manifest')
+                checks.append(pack_check)
                 is_sole_final_packager = (not candidate_engine_builds) and bool(tool_builds) and sid == tool_builds[-1]
                 explicit_ship_out = bool(raw_outs and any(o['kind'] in {'source_bundle', 'image'} for o in raw_outs))
                 if is_sole_final_packager or explicit_ship_out:

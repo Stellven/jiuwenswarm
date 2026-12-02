@@ -1297,8 +1297,8 @@ def default_root():
 
 def main_synthesize(requirements_path, out_root=None, home=None, *, cc_root=None):
     """CLI: plan through the factory's Codex sign-in (``jiuwenswarm-factory login``)."""
-    from .controller import configure_agent, factory_home
-    configure_agent({'task_id': 'planner', 'allowed_effects': []}, home=home or factory_home())
+    from .controller import configure_legacy_codex_agent, factory_home
+    configure_legacy_codex_agent({'task_id': 'planner', 'allowed_effects': []}, home=home or factory_home())
     task_input = req.load(requirements_path)
     root = Path(out_root).resolve() if out_root else Path(home or factory_home()).resolve() / 'planner'
     directory = root / new_plan_id()
@@ -1315,8 +1315,8 @@ def main_synthesize(requirements_path, out_root=None, home=None, *, cc_root=None
 
 def main_resume(directory, home=None, *, cc_root=None):
     """CLI: resume an ``awaiting_cc`` planning run after the missing CC lands."""
-    from .controller import configure_agent, factory_home
-    configure_agent({'task_id': 'planner', 'allowed_effects': []}, home=home or factory_home())
+    from .controller import configure_legacy_codex_agent, factory_home
+    configure_legacy_codex_agent({'task_id': 'planner', 'allowed_effects': []}, home=home or factory_home())
     run_dir = Path(directory).resolve()
 
     async def go():
@@ -1342,6 +1342,29 @@ def _resolve_footage_target(target: str | Path) -> Path:
 
 
 REPLANNER_INVOKE = None  # injectable async invoke(prompt, system) hook for deterministic replanning tests
+
+
+async def _jiuwen_replan_invoke(prompt, system):
+    """Invoke the configured model for one tool-free, bounded scheduler replan round."""
+    from .agent_runtime import model_api_settings
+    from .redact import sanitize
+
+    api_key, base_url, model_name = model_api_settings('planner')
+    from openjiuwen.core.foundation.llm import init_model
+
+    model = init_model('OpenAI', model_name, api_key, base_url, timeout=TIMEOUT_S, max_retries=0, verify_ssl=True)
+    secrets = (api_key,) if api_key != 'not-required' else ()
+    try:
+        async with asyncio.timeout(TIMEOUT_S):
+            response = await model.invoke([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
+    except Exception as exc:
+        detail = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=secrets)
+        raise RuntimeError(f'Scheduler model API failed: {detail}') from None
+    if response.tool_calls:
+        raise ValueError('The scheduler replanner requires a text response')
+    identity = dict(requested=model_name, effective=response.response_model, basis='configured Factory model API')
+    usage = response.usage_metadata.model_dump(mode='json') if response.usage_metadata else None
+    return dict(text=sanitize(response.content, extra_secrets=secrets), identity=identity, usage=usage)
 
 
 def _resolve_task_home(task: dict, contract: dict | None) -> Path:
@@ -1472,7 +1495,7 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
     if replan_dir.exists():
         replan_dir = handoff / 'replans' / f'replan-v{next_ver}-{uuid.uuid4().hex[:8]}'
 
-    chosen_invoke = invoke or REPLANNER_INVOKE or codex_invoke
+    chosen_invoke = invoke or REPLANNER_INVOKE or _jiuwen_replan_invoke
     status = _run_coro_sync(
         synthesize(
             task_input,

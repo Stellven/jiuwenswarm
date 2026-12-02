@@ -53,6 +53,24 @@ def test_only_owner_pins_and_checkout_are_allowed(prepared):
         fixture._approved_request(store, request, work)
 
 
+def test_only_a_pinned_model_free_check_uses_the_ordinary_runner(prepared):
+    from jiuwenswarm.factory.node_check import _scoped_runner
+
+    _, request, _, _ = prepared
+    inputs = dict(build=False, require_stage='native CC execution', require_nvfp4_guard=True)
+    entry = dict(stage='native CC execution', inputs=inputs)
+    source = dict(request, entry=entry, verifier_inputs=inputs)
+    assert _scoped_runner(source) is None
+    # Retained measurements do not include the runtime input paths.
+    assert _scoped_runner({key: value for key, value in source.items() if key != 'verifier_inputs'}) is None
+    assert _scoped_runner(request) is fixture
+    assert _scoped_runner(dict(source, entry=dict(stage='native CC execution'))) is fixture
+    assert _scoped_runner(dict(source, entry=dict(entry, stage='runtime acceptance'))) is fixture
+    for override in (dict(build=True), dict(tiny_dir='/some-model'), dict(runtime_even_if_static_fails=True),
+                     dict(require_stage='runtime acceptance')):
+        assert _scoped_runner(dict(source, verifier_inputs=inputs | override)) is fixture
+
+
 def test_the_approval_names_the_task_and_node_not_the_module(prepared):
     store, request, work, _ = prepared
     assert fixture.approved(store.home, request)

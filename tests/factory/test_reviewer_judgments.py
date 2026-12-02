@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -79,13 +80,14 @@ def test_old_host_only_pass_cannot_close_node(tool_free_node, store, monkeypatch
     assert [role for role, _ in judge.calls] == ['checker', 'node_verifier']
 
 
-def test_failed_checker_rule_reaches_actor_even_without_findings(tool_free_node, store):
+@pytest.mark.parametrize('findings', [[], [dict(severity='minor', what='Improve logging', evidence='settings')]])
+def test_failed_checker_rule_reaches_actor_even_without_a_matching_finding(tool_free_node, store, findings):
     class RuleFailure:
         identity = 'offline checker fixture'
 
         def __call__(self, prompt, *, role, workspace):
             assert role == 'checker'
-            return json.dumps(dict(verdict='fail', findings=[], rules=[
+            return json.dumps(dict(verdict='fail', findings=findings, rules=[
                 dict(rule='Minimum of three samples', status='fail', evidence='The record has two samples')]))
 
     checks, _, _ = tool_free_node
@@ -93,6 +95,66 @@ def test_failed_checker_rule_reaches_actor_even_without_findings(tool_free_node,
     result = submit(tool_free_node, 'cc:test.build_thing')
     assert result['outcome'] == 'fail', result['reason']
     failure, = node_check.part_failures(store, 'review', node_of(store, 'review', 'build'))
-    assert failure['findings'] == [
+    assert failure['reason'].endswith('Failed checker rule: Minimum of three samples')
+    assert failure['findings'] == findings + [
         dict(severity='blocker', what='Failed checker rule: Minimum of three samples',
              evidence='The record has two samples')]
+
+
+def test_checker_reads_actual_output_and_only_its_own_call_receipts(tool_free_node, store):
+    _, judge, candidates = tool_free_node
+    store.put_artifact('review', 'output-log', b'recorded latency: 41 ms', 'text/plain', None)
+    store.put_artifact('review', 'sample-list', b'{"values": [40, 42]}', 'application/json', None)
+    record = store.append_observation('review', dict(source_artifacts=['sample-list']))
+    candidates['result']['refs']['artifact_ids'] = ['output-log']
+    candidates['result']['refs']['evidence_ids'].append(record['obs_id'])
+    transcript = store.home / 'sessions' / 'review.jsonl'
+    transcript.parent.mkdir(exist_ok=True)
+    timestamp = time.time()
+    events = [dict(event='turn.start', turn=1, t=timestamp - 500, query='{"node_id":"build"}'),
+              dict(event='turn.start', turn=2, t=timestamp, query='{"node_id":"build"}')]
+    for turn, event_time, cc, call_id in ((1, timestamp - 490, 'test.build_thing', 'old'),
+                                          (2, timestamp + 1, 'test.build_thing', 'current'),
+                                          (2, timestamp + 2, 'test.other', 'unrelated')):
+        events.extend([dict(event='chat.tool_call', turn=turn, t=event_time, tool_call=dict(
+            name='cc.cc_call', tool_call_id=call_id, arguments=dict(cc=cc, capability='perform'))),
+            dict(event='chat.tool_result', t=event_time + .1, tool_call_id=call_id, result='done')])
+    transcript.write_text(''.join(json.dumps(event) + '\n' for event in events))
+
+    assert submit(tool_free_node, 'cc:test.build_thing')['passed']
+    _, packet = judge.calls[-1]
+    assert packet['outputs']['result']['records'][-1]['content'] == 'recorded latency: 41 ms'
+    assert packet['artifact_sources']['sample-list']['content'] == {'values': [40, 42]}
+    assert [row['call_id'] for row in packet['traces']['calls']] == ['current']
+    assert [row['call_id'] for row in packet['traces']['tool_results']] == ['current']
+
+
+def test_checker_reports_missing_candidate_before_asking_model(tool_free_node):
+    _, judge, candidates = tool_free_node
+    candidates['result']['refs']['artifact_ids'] = ['missing-log']
+
+    failure = submit(tool_free_node, 'cc:test.build_thing')
+    assert failure['outcome'] == 'fail' and not failure['passed']
+    assert failure['findings'] == [dict(output='result', what='Submit the missing candidate record',
+                                        evidence='missing-log')]
+    assert judge.calls == []
+
+
+def test_checker_rejects_invalid_verdict_after_one_correction(tool_free_node):
+    class InvalidReply:
+        identity = 'invalid checker fixture'
+
+        def __init__(self):
+            self.prompts = []
+
+        def __call__(self, prompt, *, role, workspace):
+            self.prompts.append(prompt)
+            return 'I would pass this.'
+
+    checks, _, _ = tool_free_node
+    invalid = checks._reviewer = InvalidReply()
+    result = submit(tool_free_node, 'cc:test.build_thing')
+
+    assert result['outcome'] == 'error' and not result['passed']
+    assert 'invalid verdict after correction' in result['reason']
+    assert len(invalid.prompts) == 2 and invalid.prompts[1].endswith(invalid.prompts[0])

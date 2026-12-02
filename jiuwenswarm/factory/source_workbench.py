@@ -31,7 +31,7 @@ def _parts(value):
 
 
 class Workbench:
-    def __init__(self, store, task_id):
+    def __init__(self, store, task_id, *, checkout=None):
         if hasattr(store, '_check'):
             store._check(task_id, write=True)
         self.store = getattr(store, '_store', store)
@@ -42,14 +42,55 @@ class Workbench:
         parts = _parts(task.get('source', {}).get('subpath'))
         base = self.store.home / 'agent-workspace'
         self.root = base.joinpath(*parts)
-        # Source metadata must be an isolated clone, not a linked external worktree.
-        for path in [base, *[base.joinpath(*parts[:i]) for i in range(1, len(parts) + 1)], self.root / '.git']:
+        self.git_dir = self.common_git_dir = self.root / '.git'
+        for path in [base, *[base.joinpath(*parts[:i]) for i in range(1, len(parts) + 1)], self.git_dir]:
             if path.is_symlink() or not path.is_dir():
                 raise ScopeDenied('An isolated checkout without symlink directories is required')
-        if self.git('rev-parse', '--show-toplevel').strip() != str(self.root.resolve()):
+        from .parallel import settings
+        max_nodes, _, worktrees = settings(task)
+        node_id = os.environ.get('FACTORY_NODE_ID')
+        if node_id and max_nodes > 1 and worktrees:
+            self._bind_worktree(os.environ.get('FACTORY_WORKSPACE'), node_id)
+        if checkout is not None and Path(checkout).absolute() != self.root:
+            if node_id or max_nodes <= 1 or not worktrees:
+                raise ScopeDenied('Candidate checkout differs from the assigned workbench')
+            self._bind_worktree(checkout)
+        if self.git('rev-parse', '--show-toplevel').strip() != str(self.root):
             raise ScopeDenied('Task source must identify the Git checkout root')
-        if Path(self.git('rev-parse', '--absolute-git-dir').strip()).resolve() != (self.root / '.git').resolve():
-            raise ScopeDenied('Git metadata must belong to the isolated checkout')
+        git_dir = self.git('rev-parse', '--absolute-git-dir').strip()
+        common_dir = self.git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        if Path(git_dir).resolve() != self.git_dir or Path(common_dir).resolve() != self.common_git_dir:
+            raise ScopeDenied('Git metadata must belong to the task-owned checkout')
+        if self.git_dir != self.common_git_dir and self.git('rev-parse', '--abbrev-ref', 'HEAD').strip() != 'HEAD':
+            raise ScopeDenied('The node worktree must have a detached HEAD')
+
+    def _bind_worktree(self, checkout, node_id=None):
+        from .cleanup import registry
+        from .parallel import worktree_root
+
+        folder = worktree_root(self.store.home) / self.task_id
+        path = Path(checkout).absolute() if checkout else None
+        if (path is None or path.parent != folder
+                or any(part.is_symlink() or not part.is_dir() for part in (folder.parent, folder, path))
+                or not any(row.get('kind') == 'worktree' and row.get('task_id') == self.task_id
+                           and row.get('path') == str(path) and (node_id is None or row.get('node_id') == node_id)
+                           for row in registry(self.store.home))):
+            raise ScopeDenied('The source workbench requires its registered node worktree')
+        marker = path / '.git'
+        metadata_root = self.common_git_dir / 'worktrees'
+        if marker.is_symlink() or not marker.is_file() or metadata_root.is_symlink():
+            raise ScopeDenied('The node worktree must use task-owned Git metadata')
+        prefix, _, target = marker.read_text(encoding='utf-8').strip().partition(': ')
+        metadata = Path(target)
+        backref = metadata / 'gitdir'
+        common = metadata / 'commondir'
+        if (prefix != 'gitdir' or metadata.parent != metadata_root or metadata.is_symlink() or not metadata.is_dir()
+                or backref.is_symlink() or not backref.is_file()
+                or backref.read_text(encoding='utf-8').strip() != str(marker)
+                or common.is_symlink() or not common.is_file()
+                or (metadata / common.read_text(encoding='utf-8').strip()).resolve() != self.common_git_dir):
+            raise ScopeDenied('The node worktree must use task-owned Git metadata')
+        self.root, self.git_dir = path, metadata
 
     def git(self, *args, data=None, index=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
@@ -210,7 +251,7 @@ class Workbench:
         if self.git('diff', '--cached', '--name-only', '--no-ext-diff', '--no-textconv'):
             raise ScopeDenied('Existing staged changes must be resolved before localcommit')
         # Plumbing avoids hooks, clean filters, signing, editors and remote operations.
-        fd, name = tempfile.mkstemp(prefix='factory-index-', dir=self.root / '.git')
+        fd, name = tempfile.mkstemp(prefix='factory-index-', dir=self.git_dir)
         os.close(fd)
         os.unlink(name)
         index = Path(name)

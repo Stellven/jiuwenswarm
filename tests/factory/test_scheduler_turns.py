@@ -151,3 +151,11 @@ def test_two_tasks_in_one_home_get_separate_scheduler_profiles(tmp_path, monkeyp
     assert 'FACTORY_TASK_ID = "task-a"' in a.read_text() and 'task-b' not in a.read_text()
     with pytest.raises(ValueError):
         scheduler_agent.profile(tmp_path, '../escape')
+
+
+def test_large_run_budget_does_not_extend_one_scheduler_subprocess_deadline():
+    turn, deadline = scheduler_agent.turn_seconds(24 * 3600)
+    assert turn == scheduler_agent.TURN_TIMEOUT_S
+    assert deadline == turn + scheduler_agent.GRACE_S
+    turn, deadline = scheduler_agent.turn_seconds(20)
+    assert turn == 15 and deadline == 20

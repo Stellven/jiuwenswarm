@@ -31,6 +31,23 @@ RECIPE = 'wire_fixture'
 ATTEMPT_KIND = 'wire_fixture'
 ONCE_KEY = 'wire-expert-scales-fixture-v1'
 FILES = {'tiny-bf16.gguf', 'tiny-nvfp4-f32.gguf', 'tiny-deqref-f32.gguf'}
+SOURCE_STAGES = {'fixture', 'native CC execution'}
+SOURCE_INPUTS = {'base', 'build', 'require_stage', 'require_nvfp4_guard', 'runtime_even_if_static_fails',
+                 'kld_max', 'slice_tol'}
+
+
+def is_source_only_check(request):
+    """An admitted static diff check that cannot build or open model fixtures."""
+    verifier = request.get('verifier') or {}
+    entry = request.get('entry') or {}
+    pins = entry.get('inputs') or {}
+    effective = request.get('verifier_inputs', pins)
+    return (verifier.get('cc') == CC and verifier.get('capability') == CAPABILITY
+            and request.get('kind') == 'diff' and entry.get('stage') in SOURCE_STAGES
+            and pins.get('build') is False and effective.get('build') is False
+            and effective.get('require_stage') in SOURCE_STAGES
+            and effective.get('runtime_even_if_static_fails', False) is False
+            and set(pins) <= SOURCE_INPUTS and set(effective) <= SOURCE_INPUTS)
 
 
 def is_fixture_check(request):

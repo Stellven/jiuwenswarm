@@ -28,7 +28,7 @@ OPERATOR_OPS = ('hold', 'release', 'reopen', 'retire', 'revise')  # host-recorde
 # {node_id, reason, action} with action cancel, add (+ node) or update (+ depends_on, optional fresh contract
 # fields, unfinalize, state, was: the values before, kept for the history only).
 REVISE_UPDATE_FIELDS = {'depends_on', 'title', 'kind', 'capability', 'check', 'resources', 'state', 'unfinalize', 'was'}
-SCHEDULER_OPS = ('finalize',)  # host-recorded after scheduler.finalize admits a final node contract
+SCHEDULER_OPS = ('finalize', 'complete')  # host-recorded scheduler actions
 
 
 def initialize(db):
@@ -276,8 +276,17 @@ def _apply_revise(nodes, changes):
 
 
 def _apply_scheduler(nodes, patch):
-    """Record an admitted final node contract on its graph node: its digest and the checks it implies."""
-    _object(patch, set(SCHEDULER_OPS), set(SCHEDULER_OPS))
+    """Record the scheduler's admitted final or verified completion."""
+    _object(patch, set(SCHEDULER_OPS))
+    if set(patch) == {'complete'}:
+        change, = patch['complete']
+        _object(change, {'node_id', 'evidence_ids'}, {'node_id', 'evidence_ids'})
+        node = nodes.get(change['node_id'])
+        if not node or not node.get('final_contract') or node['state'] not in {'proposed', 'ready', 'running'}:
+            raise ValueError('Scheduler completion requires a live finalized node')
+        _apply_decision(nodes, {'update': [dict(change, state='done', reason='Scheduler closed verified work')]}, 0)
+        return
+    _object(patch, {'finalize'}, {'finalize'})
     for change in patch['finalize']:
         _object(change, {'node_id', 'digest', 'check'}, {'node_id', 'digest', 'check'})
         key = identifier(change['node_id'])
@@ -477,7 +486,7 @@ def _apply_patch(host, task_id, patch, expected_graph_rev, decision_rev, *, read
     with dispatched_catalog(host, task_id):
         _apply(nodes, patch, decision_rev, host.get_task(task_id).get('component_cc'), operator=operator, scheduler=scheduler)
         contract_gate(host, task_id, nodes)  # contracted work stays covered, with its checks
-    if not seed and not operator and not scheduler:  # a checked node is done only with its latest passing node check
+    if not seed and not operator and (not scheduler or 'complete' in patch):
         from .node_check import gate
         gate(host, task_id, before, nodes)
     if any('branch' in n for n in nodes.values()):

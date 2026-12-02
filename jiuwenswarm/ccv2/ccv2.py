@@ -318,6 +318,10 @@ def complete_result(receipt, packet):
 
 
 class Host:
+    def native_environment(self, cc_id, capability):
+        """Return the environment admitted for a native invocation."""
+        return os.environ.copy()
+
     def __init__(self, store, resources=None, delegates=None, checkers=None, python=None, session_grants=None, legacy=False):
         self.legacy = legacy
         self.store = Path(store).resolve()
@@ -712,7 +716,9 @@ class Host:
                     if '{bundle}' not in binding['command'][0]:
                         command[0] = executable['path']
                     receipt['provenance']['resolved_executable'] = {'path': command[0], 'sha256': file_sha(command[0])}
-                env = dict(os.environ, CC_OUTPUT_DIR=str(outdir), CC_BUNDLE_DIR=str(bundle), PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
+                env = dict(self.native_environment(decl['id'], capability),
+                           CC_OUTPUT_DIR=str(outdir), CC_BUNDLE_DIR=str(bundle),
+                           PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
                 cwd = str(attempt)
                 if binding['kind'] == 'image':
                     receipt['effects']['assurance'] = 'container'

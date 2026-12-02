@@ -5,7 +5,7 @@ The scheduler admits a final, the actor submits a synthetic q1_0 recipe, and the
 The actor fixes the recipe under the same final. The node verifier then requests explicit census evidence.
 A scheduler revision adds that criterion and the rerun closes under the new final.
 
-The actor and both reviewers are scripted. Use --live to run the Codex scheduler for finalization and revision.
+The actor and both reviewers are scripted. Use --live to run the JiuwenSwarm scheduler for finalization and revision.
 
 Usage (from the repo root): python scripts/factory/drill_repair.py [--live] [--keep]
 """
@@ -246,7 +246,7 @@ def run_drill(scratch, *, live=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--live', action='store_true', help='run the real scheduler agent (Codex) for steps 1 and 3')
+    parser.add_argument('--live', action='store_true', help='run the JiuwenSwarm scheduler agent for steps 1 and 3')
     parser.add_argument('--keep', action='store_true')
     args = parser.parse_args(argv)
     scratch = Path(tempfile.mkdtemp(prefix='factory-drill-'))

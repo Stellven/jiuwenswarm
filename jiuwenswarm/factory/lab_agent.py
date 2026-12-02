@@ -48,7 +48,7 @@ import sys
 import tempfile
 import time
 
-from .lab_mailbox import MailboxError, TERMINAL, canonical, default_root, now, open_mailbox
+from .lab_mailbox import MailboxError, TERMINAL, canonical, default_root, now, open_mailbox, request_published
 
 VERSION = '1'
 
@@ -96,6 +96,8 @@ class LabAgent:
             if not self.matches(package):
                 continue
             thread = self.mailbox.thread(request_id)
+            if not request_published(thread):
+                continue
             if everything or thread['state'] not in TERMINAL or thread['open_questions']:
                 rows.append(dict(request_id=request_id, state=thread['state'], lab_task_id=package['lab_task']['lab_task_id'],
                                  contract=package['contract']['id'], profile=lab_profile(package),
@@ -114,7 +116,9 @@ class LabAgent:
         """
         package = self.mailbox.package(request_id)
         request = self.mailbox.latest(request_id, 'request')
-        sent = {f['sha256']: f for f in (request or {}).get('files', [])}
+        if request is None:
+            raise MailboxError('Wait for the factory request message before fetching subjects')
+        sent = {f['sha256']: f for f in request.get('files', [])}
         fetched = {}
         for name, subject in package['subjects'].items():
             payload = subject.get('payload')
@@ -163,6 +167,8 @@ class LabAgent:
         from .blobstore import pull
         from .release import admit, blobs
         package = self.mailbox.package(request_id)
+        if self.mailbox.latest(request_id, 'request') is None:
+            raise MailboxError('Wait for the factory request message before admitting the release')
         release = package.get('release')
         if not release:
             raise MailboxError('This request carries no release')
@@ -173,7 +179,8 @@ class LabAgent:
         moved['seconds'] = round(_time.monotonic() - started, 3)
         receipt = admit(release['document'], release['digest'], store, profile=self.profile or lab_profile(package),
                         request_id=request_id, package_id=package['package_id'],
-                        contract_sha256=package['contract']['sha256'], lab=self.identity, verify=verify, docker=docker)
+                        contract_sha256=package['contract']['sha256'], lab=self.identity,
+                        verify=verify or bool(package.get('compiled_q2_pack')), docker=docker)
         receipt['transfer'] = moved
         self.admissions[request_id] = receipt
         if self.state:
@@ -566,7 +573,7 @@ def serve(agent, adapter, once=False, interval_s=10.0, log=print):
                 if not agent.matches(package):
                     continue
                 thread = agent.mailbox.thread(request_id)
-                if package.get('release') and not any(m['type'] == 'request' for m in thread['messages']):
+                if not request_published(thread):
                     continue  # the factory is still uploading the release; it posts the request when done
                 if adapter is not None and thread['state'] not in TERMINAL:
                     message = adapter.step(agent, request_id, package, thread)

@@ -212,4 +212,3 @@ def test_the_scheduler_capsule_declares_every_capability_it_routes():
     declared = yaml.safe_load((folder / 'cc.yaml').read_text(encoding='utf-8'))
     roles = json.loads((folder / 'roles.json').read_text(encoding='utf-8'))
     assert set(declared['capabilities']) == set(roles['capabilities']) == {'brief', 'propose', 'capsule', 'evidence', 'revise', 'cc_request', 'replan', 'end_run', 'reopen'}
-    assert scheduler_agent.DEFAULT_MODEL == 'gpt-6.2-astra'

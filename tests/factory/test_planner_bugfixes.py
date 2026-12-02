@@ -642,6 +642,23 @@ def test_bug2_build_roles_and_deliver_ship_ref_with_pack_retention():
     assert 'sources' not in {o['name'] for o in by_id['build_nvfp4_pack']['outputs']}
     assert 'sources' not in {o['name'] for o in by_id['build_q2_pack']['outputs']}
 
+    # The final Q2 compiler must seal hashed shard identities for measurement and delivery.
+    # The intermediate NVFP4 pack keeps its own format and check policy.
+    q2_checker = next(row for entry in by_id['build_q2_pack']['ccs'] for row in entry['checker']['tools']
+                      if row['outputs'] == ['compiled_pack'])
+    assert q2_checker['inputs'] == {'target': 'q2_k', 'hash': True}
+    assert q2_checker['seal'] == 'manifest'
+    from jiuwenswarm.factory import muse_q2_pack
+    q2_contract = {**contract_doc, 'extensions': {node_contract.EXTENSION: copy.deepcopy(doc)}}
+    assert muse_q2_pack.compiled_pack_edge(q2_contract) == 'build_q2_pack.compiled_pack'
+    engine = next(row for row in node_contract.from_contract(q2_contract)['nodes'] if row['node_id'] == 'build_candidate')
+    engine['inputs'] = [item for item in engine['inputs'] if item['name'] != 'compiled_pack']
+    with pytest.raises(ValueError, match='must bind the final compiler manifest'):
+        muse_q2_pack.compiled_pack_edge(q2_contract)
+    nvfp4_checker = next(row for entry in by_id['build_nvfp4_pack']['ccs'] for row in entry['checker']['tools']
+                         if row['outputs'] == ['compiled_pack'])
+    assert 'inputs' not in nvfp4_checker and 'seal' not in nvfp4_checker
+
     # 4. Candidate build carries O99
     cand_crit = ' '.join(by_id['build_candidate']['outputs'][0]['criteria'])
     assert '[O99]' in cand_crit

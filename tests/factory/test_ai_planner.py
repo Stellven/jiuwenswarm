@@ -10,6 +10,8 @@ import copy
 import json
 import os
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -29,6 +31,34 @@ MUSE_INPUT = REPO / 'jiuwenswarm/factory/requirements/muse-q2-ttft-v2.contract.y
 
 def nodes_of(document):
     return {n['node_id']: n for n in document['nodes']}
+
+
+def test_scheduler_replan_defaults_to_the_jiuwen_model_api(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:8000/v1')
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY', 'test-key')
+    monkeypatch.setenv('FACTORY_PLANNER_MODEL', 'planner-model')
+
+    async def invoke(messages):
+        assert messages == [{'role': 'system', 'content': 'Build a plan'}, {'role': 'user', 'content': 'Repair the plan'}]
+        return SimpleNamespace(content='{}', tool_calls=None, response_model='planner-model', usage_metadata=None)
+
+    def init_model(provider, name, api_key, base_url, **options):
+        assert (provider, name, api_key, base_url) == ('OpenAI', 'planner-model', 'test-key', 'http://127.0.0.1:8000/v1')
+        assert options == dict(timeout=ai_planner.TIMEOUT_S, max_retries=0, verify_ssl=True)
+        return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setitem(sys.modules, 'openjiuwen.core.foundation.llm', SimpleNamespace(init_model=init_model))
+
+    async def synthesize(_task_input, _directory, *, invoke, initial_feedback, **_):
+        assert 'need a new plan' in initial_feedback['problems'][0]
+        reply = await invoke('Repair the plan', 'Build a plan')
+        assert reply['text'] == '{}' and reply['identity']['effective'] == 'planner-model'
+        return dict(state='failed', error='test stops before TLC')
+
+    monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
+    task = dict(task_id='replan-subject', _base_dir=tmp_path)
+    with pytest.raises(RuntimeError, match='test stops before TLC'):
+        ai_planner.replan_for_scheduler(task, dict(contract_id='replan-subject'), None, dict(reason='need a new plan'))
 
 
 def standalone_task_input():
