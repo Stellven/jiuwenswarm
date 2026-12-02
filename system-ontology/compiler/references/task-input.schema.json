@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "intent.task-input/1 — structured task input with anchors and optional workspace resources",
+  "description": "Structured task input separating user intent (PRD §3.1.1), pinned target/engine anchors, role-tagged user workspace resources (PRD §3.1.2: documents, datasets, optional local code_dir), and factory execution constraints.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "task_id", "intent", "anchors"],
+  "properties": {
+    "schema": {"const": "intent.task-input/1"},
+    "task_id": {"$ref": "#/$defs/slug"},
+    "intent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["goal"],
+      "properties": {
+        "goal": {"type": "string", "minLength": 1},
+        "kind_hint": {"enum": ["characterize", "enable", "change", "improve", "deliver"]},
+        "desired_outcomes": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "anchors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_spec", "engine"],
+      "properties": {
+        "target_spec": {"type": "string", "minLength": 1},
+        "engine": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "revision": {"type": "string", "minLength": 7},
+            "base_revision": {"type": "string", "minLength": 7}
+          }
+        }
+      }
+    },
+    "resources": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "documents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "path", "role"],
+                "properties": {
+                  "id": {"$ref": "#/$defs/slug"},
+                  "path": {"type": "string", "minLength": 1},
+                  "role": {"enum": ["design_spec", "paper", "policy_note", "benchmark_spec", "reference"]},
+                  "note": {"type": "string"}
+                }
+              }
+            },
+            "datasets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "path", "role"],
+                "properties": {
+                  "id": {"$ref": "#/$defs/slug"},
+                  "path": {"type": "string", "minLength": 1},
+                  "role": {"enum": ["speed_prompts", "quality_eval", "calibration_ranking", "validation_other"]},
+                  "satisfies_need": {"$ref": "#/$defs/N"},
+                  "is_smoke_fixture": {"type": "boolean"},
+                  "note": {"type": "string"}
+                }
+              }
+            },
+            "code_dir": {
+              "anyOf": [
+                {"type": "null"},
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "path", "role"],
+                  "properties": {
+                    "id": {"$ref": "#/$defs/slug"},
+                    "path": {"type": "string", "minLength": 1},
+                    "role": {"enum": ["patched_engine", "reference_impl", "local_project"]},
+                    "note": {"type": "string"}
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "execution_constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_effects": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "budget": {
+          "type": "object",
+          "additionalProperties": {"type": ["integer", "number", "string"]}
+        },
+        "notes": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+      }
+    }
+  },
+  "$defs": {
+    "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+    "N": {"type": "string", "pattern": "^N-[a-z0-9-]+$"}
+  }
+}

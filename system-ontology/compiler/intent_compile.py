@@ -1,21 +1,27 @@
 """Thin deterministic CLI for the `compile-intent` Skill (v5.2).
 
     python -B intent_compile.py doctor [--ontology DIR] [--target SPEC_ID]
-    python -B intent_compile.py ground (--input FILE | --text TEXT) --out-dir DIR [--id ID] [--ontology DIR] [--target SPEC_ID] [--repo URL] [--revision REV]
+    python -B intent_compile.py ground (--task-dir DIR | --input FILE | --text TEXT) --out-dir DIR [--id ID] [--ontology DIR] [--target SPEC_ID] [--repo URL] [--revision REV] [--doc SPEC ...] [--dataset SPEC ...] [--code-dir SPEC]
     python -B intent_compile.py type <node_type_id> [<id> ...] [--ontology DIR]
-    python -B intent_compile.py verify --work-dir DIR [--ontology DIR] [--target SPEC_ID]
+    python -B intent_compile.py read-doc --work-dir DIR <doc_id> [--chunk C1[,C2] | --offset N --limit N]
+    python -B intent_compile.py check-digest --work-dir DIR --digest FILE [FILE ...] [--strict]
+    python -B intent_compile.py verify --work-dir DIR [--ontology DIR] [--target SPEC_ID] [--strict-docs] [--allow-undigested-docs]
     python -B intent_compile.py review-brief --work-dir DIR
 
 Stateless, zero LLM SDK dependency. One <work-dir> holds:
-  request.json -> ground.yaml -> decision.yaml (agent-written) -> contract.yaml + check.txt + sheet.txt
+  request.json -> ground.yaml (+ extracted_docs/<doc_id>.chunks.json for long documents,
+  with <doc_id>.receipt.json from check-digest and <doc_id>.read.json from read-doc)
+  -> decision.yaml (agent-written) -> contract.yaml + check.txt + sheet.txt
 """
 import argparse
+import hashlib
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import time
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = SKILL_ROOT / 'scripts'
@@ -23,6 +29,9 @@ REFS_DIR = SKILL_ROOT / 'references'
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 DEFAULT_TARGET = 'spec/muse-spark-open-on-dgx-spark/target'
+READ_DOC_DEFAULT_LIMIT = 4000
+READ_DOC_MAX_LIMIT = 12000
+LOCK_STALE_SECONDS = 10
 
 
 def find_default_ontology():
@@ -50,13 +59,19 @@ def cmd_doctor(args):
             print(f'Package {pkg}: MISSING')
             ok = False
 
+    try:
+        __import__('pypdf')
+        print('Package pypdf (optional, for .pdf inputs): ok')
+    except ImportError:
+        print('Package pypdf (optional, for .pdf inputs): MISSING (non-blocking; install pypdf if passing .pdf docs)')
+
     onto = pathlib.Path(args.ontology).resolve()
     nt_file = onto / 'ontology' / 'node-types.draft.yaml'
     print(f'Ontology dir: {onto} ({"ok" if nt_file.exists() else "MISSING node-types.draft.yaml"})')
     if not nt_file.exists():
         ok = False
 
-    for ref in ('checks.yaml', 'decision.schema.json', 'contract.schema.json'):
+    for ref in ('checks.yaml', 'decision.schema.json', 'contract.schema.json', 'task-input.schema.json', 'resource-digest.schema.json'):
         p = REFS_DIR / ref
         print(f'Reference {ref}: {"ok" if p.exists() else "MISSING"}')
         if not p.exists():
@@ -67,7 +82,7 @@ def cmd_doctor(args):
         so_check = ground.load_so_check(onto)
         ws = so_check.Workspace(onto)
         if args.target in ws.objects:
-            concl, _, _ = ground.parse_so_check(ground.run_so_check(onto, args.target))
+            concl, _, _ = ground.parse_so_check(ground.run_so_check(onto, args.target, ws=ws))
             print(f'Target {args.target}: ok ({concl})')
         else:
             print(f'Target {args.target}: NOT FOUND in workspace')
@@ -77,45 +92,150 @@ def cmd_doctor(args):
     return 0 if ok else 2
 
 
+def _collect_cli_resources(args, ground):
+    cwd = pathlib.Path.cwd().resolve()
+    docs = []
+    for spec in (args.doc or []):
+        d = ground.parse_doc_spec(spec)
+        d['_base_dir'] = cwd
+        docs.append(d)
+    datasets = []
+    for spec in (args.dataset or []):
+        ds = ground.parse_dataset_spec(spec)
+        ds['_base_dir'] = cwd
+        datasets.append(ds)
+    code_dir = None
+    if args.code_dir:
+        code_dir = ground.parse_code_dir_spec(args.code_dir)
+        code_dir['_base_dir'] = cwd
+    return docs, datasets, code_dir
+
+
 def cmd_ground(args):
     import ground_core as ground
 
     onto = pathlib.Path(args.ontology).resolve()
     work = pathlib.Path(args.out_dir).resolve()
-    work.mkdir(parents=True, exist_ok=True)
 
     so_check = ground.load_so_check(onto)
     ws = so_check.Workspace(onto)
-    if args.target not in ws.objects:
-        print(f'[ERROR] unknown target {args.target}', file=sys.stderr)
+
+    raw = None
+    base_dir = pathlib.Path.cwd().resolve()
+    inferred_id = args.id
+    task_resources = {}
+
+    try:
+        if args.task_dir:
+            tdir = pathlib.Path(args.task_dir).resolve()
+            if not tdir.is_dir():
+                raise ground.PreflightError(f'--task-dir does not exist or is not a directory: {args.task_dir}')
+            task_json = tdir / 'task.json'
+            if not task_json.is_file():
+                raise ground.PreflightError(f'missing task.json inside --task-dir: {tdir.name}')
+            raw = json.loads(task_json.read_text(encoding='utf-8'))
+            base_dir = tdir
+            if raw.get('schema') == 'intent.task-input/1' or (raw.get('format') != 'factory.task-input/1' and 'description' not in raw):
+                ground.validate_task_input(raw)
+            if 'resources' not in raw or raw.get('resources') is None:
+                task_resources = ground.discover_task_dir_resources(tdir)
+            else:
+                task_resources = dict(raw.get('resources') or {})
+        elif args.input:
+            raw_path = pathlib.Path(args.input).resolve()
+            if not raw_path.is_file():
+                raise ground.PreflightError(f'--input file not found: {args.input}')
+            raw = json.loads(raw_path.read_text(encoding='utf-8'))
+            base_dir = raw_path.parent
+            if raw.get('schema') == 'intent.task-input/1':
+                ground.validate_task_input(raw)
+                task_resources = dict(raw.get('resources') or {})
+            else:
+                fallback_slug = re.sub(r'[^a-z0-9-]+', '-', raw_path.stem.lower()).strip('-') or 'request'
+                inferred_id = args.id or (None if raw.get('requirements_id') else fallback_slug)
+        else:
+            raw = args.text
+
+        # Resolve target: explicit --target > anchors.target_spec > DEFAULT_TARGET
+        if args.target:
+            target_id = args.target
+        elif isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
+            target_id = (raw.get('anchors') or {}).get('target_spec') or DEFAULT_TARGET
+        else:
+            target_id = DEFAULT_TARGET
+
+        if target_id not in ws.objects:
+            raise ground.PreflightError(f'unknown target {target_id}')
+        target_obj = ws.objects[target_id]
+
+        # Merge declared/discovered resources with CLI flags
+        cli_docs, cli_datasets, cli_code_dir = _collect_cli_resources(args, ground)
+        merged_docs = [dict(d, _base_dir=base_dir) for d in (task_resources.get('documents') or [])] + cli_docs
+        merged_datasets = [dict(d, _base_dir=base_dir) for d in (task_resources.get('datasets') or [])] + cli_datasets
+        merged_code_dir = cli_code_dir
+        if merged_code_dir is None and task_resources.get('code_dir'):
+            merged_code_dir = dict(task_resources['code_dir'], _base_dir=base_dir)
+
+        ws_res, usr_res, provided_needs, res_bindings, preflight_warnings, doc_extracts = ground.preflight_resources(
+            {'documents': merged_docs, 'datasets': merged_datasets, 'code_dir': merged_code_dir},
+            base_dir=base_dir,
+            target_obj=target_obj,
+            ws=ws,
+        )
+
+        cli_warnings = []
+        if args.text is not None and not args.revision and merged_code_dir is None:
+            cli_warnings.append(
+                'Quick --text mode used without --revision or --code-dir; falling back to default engine '
+                'revision 9048bad8. Pass --revision <sha> or --code-dir <dir> (or use intent.task-input/1) '
+                'for explicit revision pinning.'
+            )
+
+        norm, req_id = ground.normalize_request(
+            raw,
+            ws,
+            target_id,
+            req_id=inferred_id,
+            engine_repo=args.repo,
+            engine_rev=args.revision,
+            workspace_resources=ws_res,
+        )
+    except (ground.PreflightError, json.JSONDecodeError) as exc:
+        print(f'[ERROR] {exc}', file=sys.stderr)
         return 1
 
-    if args.input:
-        raw_path = pathlib.Path(args.input).resolve()
-        raw = json.loads(raw_path.read_text(encoding='utf-8'))
-        fallback_slug = re.sub(r'[^a-z0-9-]+', '-', raw_path.stem.lower()).strip('-') or 'request'
-        inferred_id = args.id or (None if raw.get('requirements_id') else fallback_slug)
-        norm, req_id = ground.normalize_request(
-            raw, ws, args.target, req_id=inferred_id, engine_repo=args.repo, engine_rev=args.revision
-        )
-    else:
-        norm, req_id = ground.normalize_request(
-            args.text, ws, args.target, req_id=args.id, engine_repo=args.repo, engine_rev=args.revision
-        )
     req_id = re.sub(r'[^a-z0-9-]+', '-', str(req_id).lower()).strip('-') or 'request'
 
+    work.mkdir(parents=True, exist_ok=True)
     req_out = work / 'request.json'
     req_out.write_text(json.dumps(norm, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
     meta_out = work / 'meta.json'
-    meta_out.write_text(
-        json.dumps({'request_id': req_id, 'target': args.target, 'ontology': str(onto)}, indent=2) + '\n',
-        encoding='utf-8', newline='\n',
-    )
+    meta_obj = {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
+    if res_bindings:
+        meta_obj['resource_bindings'] = res_bindings
+    meta_out.write_text(json.dumps(meta_obj, indent=2) + '\n', encoding='utf-8', newline='\n')
+
+    chunk_files = ground.write_doc_chunks(work, {d: x['chunks'] for d, x in doc_extracts.items() if x['chunks']})
 
     ground_out = work / 'ground.yaml'
-    pkt, text = ground.build_packet(onto, args.target, req_out, ground_out)
+    pkt, text = ground.build_packet(
+        onto,
+        target_id,
+        req_out,
+        ground_out,
+        ws=ws,
+        user_resources=usr_res,
+        provided_needs=provided_needs,
+        extra_warnings=preflight_warnings,
+        doc_texts={d: x['text'] for d, x in doc_extracts.items()},
+    )
     print(f'wrote {req_out}')
     print(f'wrote {ground_out} ({len(text.splitlines())} lines) | request_id={req_id}')
+    for cf in chunk_files:
+        n_chunks = len(doc_extracts[cf.name.removesuffix(".chunks.json")]["chunks"]["chunks"])
+        print(f'wrote {cf} ({n_chunks} chunks) | needs_digest: read with `read-doc`, validate digests with `check-digest`')
+    for w in cli_warnings:
+        print(f'[WARN] {w}')
     for w in pkt.get('warnings') or []:
         print(f'[WARN] {w}')
     return 0
@@ -128,11 +248,282 @@ def cmd_type(args):
     return 0
 
 
+def _chunks_sha256(chunk_file):
+    return hashlib.sha256(chunk_file.read_bytes()).hexdigest()
+
+
+def _state_path(chunk_file, kind):
+    return chunk_file.with_name(chunk_file.name.removesuffix('.chunks.json') + f'.{kind}.json')
+
+
+def _fresh_state(chunk_file, kind, chunks_sha):
+    """Return the receipt/read state stored for exactly this chunk-file snapshot, or {} when missing or stale."""
+    try:
+        state = json.loads(_state_path(chunk_file, kind).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) and state.get('chunks_sha256') == chunks_sha else {}
+
+
+def _write_state(chunk_file, kind, state):
+    path = _state_path(chunk_file, kind)
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
+    try:
+        tmp.write_text(json.dumps(state, indent=1) + '\n', encoding='utf-8', newline='\n')
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _is_str_list(value, allow_empty=False):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value) and (allow_empty or bool(value))
+
+
+def _valid_receipt(receipt, doc_id):
+    return (
+        receipt.get('doc_id') == doc_id
+        and type(receipt.get('verified_items')) is int
+        and receipt['verified_items'] >= 1
+        and _is_str_list(receipt.get('covered_chunks'))
+        and _is_str_list(receipt.get('digest_sha256s'))
+        and _is_str_list(receipt.get('uncovered_hard_signal_chunks'), allow_empty=True)
+    )
+
+
+def _read_chunk_ids(chunk_file, chunks_sha):
+    read_chunks = _fresh_state(chunk_file, 'read', chunks_sha).get('read_chunks')
+    return set(read_chunks) if _is_str_list(read_chunks) else set()
+
+
+def _record_read(chunk_file, doc_id, chunk_ids):
+    lock = _state_path(chunk_file, 'read').with_suffix('.lock')
+    fd = None
+    for _ in range(300):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS:
+                    lock.unlink()
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.01)
+    try:
+        chunks_sha = _chunks_sha256(chunk_file)
+        seen = _read_chunk_ids(chunk_file, chunks_sha) | set(chunk_ids)
+        _write_state(chunk_file, 'read', {
+            'doc_id': doc_id, 'chunks_sha256': chunks_sha, 'read_chunks': sorted(seen, key=lambda c: (len(c), c)),
+        })
+    finally:
+        if fd is not None:
+            os.close(fd)
+            os.unlink(lock)
+
+
+def _ingestion_guard(work, strict_docs, allow_undigested):
+    chunk_files = sorted((work / 'extracted_docs').glob('*.chunks.json'))
+    if not chunk_files:
+        return 0
+    if allow_undigested:
+        print('[WARN] [INGESTION_GUARD] bypassed via --allow-undigested-docs')
+        return 0
+    blocked = False
+    for chunk_file in chunk_files:
+        doc_id = chunk_file.name.removesuffix('.chunks.json')
+        chunks_sha = _chunks_sha256(chunk_file)
+        try:
+            chunks = json.loads(chunk_file.read_text(encoding='utf-8'))['chunks']
+            hard_signal_ids = [c['chunk_id'] for c in chunks if c['hard_signal_count'] >= 2]
+            chunk_ids = {c['chunk_id'] for c in chunks}
+        except (ValueError, KeyError, TypeError):
+            chunk_ids = set()
+        receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
+        if not _valid_receipt(receipt, doc_id):
+            receipt = {}
+        read = _read_chunk_ids(chunk_file, chunks_sha)
+        if not chunk_ids or not (receipt or chunk_ids <= read):
+            print(
+                f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) '
+                f'or fully read (run read-doc) for the current ground snapshot.'
+            )
+            blocked = True
+            continue
+        seen = read | set(receipt.get('covered_chunks') or [])
+        unread = [c for c in hard_signal_ids if c not in seen]
+        if unread:
+            print(
+                f'[WARN] [INGESTION_GUARD] "{doc_id}" has unread hard-signal chunk(s): {", ".join(unread)} '
+                f'(inspect with read-doc or pass --strict-docs to gate)'
+            )
+            blocked = blocked or strict_docs
+    return 1 if blocked else 0
+
+
+def cmd_read_doc(args):
+    import ground_core as ground
+
+    work = pathlib.Path(args.work_dir).resolve()
+    chunk_file = work / 'extracted_docs' / f'{args.doc_id}.chunks.json'
+    try:
+        doc = ground.load_doc(work, args.doc_id)
+        read_ids = []
+        chunks = doc['chunks']
+        full = ''.join(c['text'] for c in chunks) + doc.get('skipped_tail_text', '')
+        sliced = args.offset is not None or args.limit is not None
+        if args.chunk is not None and sliced:
+            raise ground.PreflightError('use either --chunk or --offset/--limit, not both')
+        if args.chunk is not None:
+            by_id = {c['chunk_id']: c for c in chunks}
+            wanted = [c.strip() for c in args.chunk.split(',') if c.strip()]
+            unknown = [c for c in wanted if c not in by_id]
+            if unknown or not wanted:
+                raise ground.PreflightError(
+                    f'--chunk needs known chunk id(s) for "{args.doc_id}"; unknown: {unknown} (available: {", ".join(by_id)})'
+                )
+            for cid in wanted:
+                c = by_id[cid]
+                print(f'=== {args.doc_id} {cid} | {c["locator"]} | chars {c["char_range"][0]}-{c["char_range"][1]} ===')
+                print(c['text'])
+            read_ids = wanted
+        elif sliced:
+            offset = args.offset or 0
+            limit = min(READ_DOC_DEFAULT_LIMIT if args.limit is None else args.limit, READ_DOC_MAX_LIMIT)
+            if offset < 0 or limit <= 0:
+                raise ground.PreflightError('--offset must be >= 0 and --limit must be >= 1')
+            start = min(offset, len(full))
+            stop = min(start + limit, len(full))
+            print(f'=== {args.doc_id} | chars {start}-{stop} of {len(full)} ===')
+            print(full[start:stop])
+            read_ids = [c['chunk_id'] for c in chunks if c['char_range'][0] < stop and c['char_range'][1] > start]
+        elif doc['tier'] == 'inline':
+            print(f'=== {args.doc_id} | inline full text | chars 0-{len(full)} ===')
+            print(full)
+        else:
+            print(f'=== {args.doc_id} | {doc["role"]} | digest_template: {doc["digest_template"]} | {len(chunks)} chunks, {len(full)} chars ===')
+            for c in chunks:
+                signals = f' | hard signals ({c["hard_signal_count"]}): {"; ".join(c["hard_signals"])}' if c['hard_signal_count'] else ''
+                print(f'{c["chunk_id"]} | {c["locator"]} | {c["char_count"]} chars{signals}')
+            tail = doc.get('skipped_tail')
+            if tail:
+                print(f'skipped tail: {tail["title"]} | {tail.get("locator", "to end of document")} | chars {tail["char_range"][0]}-{tail["char_range"][1]} ({tail["note"]})')
+        if read_ids and doc['tier'] == 'chunked':
+            _record_read(chunk_file, args.doc_id, read_ids)
+    except ground.PreflightError as exc:
+        print(f'[ERROR] {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_check_digest(args):
+    import jsonschema
+    import yaml
+    import ground_core as ground
+
+    work = pathlib.Path(args.work_dir).resolve()
+    validator = jsonschema.Draft202012Validator(json.loads((REFS_DIR / 'resource-digest.schema.json').read_text(encoding='utf-8')))
+
+    def norm(s):
+        return re.sub(r'\s+', ' ', str(s)).strip()
+
+    def dewrap(s):
+        return re.sub(r'([A-Za-z])-\s*([A-Za-z])', r'\1\2', s)
+
+    docs, verified, digest_hashes, uncovered_ids = {}, {}, {}, {}
+    schema_errors = unanchored = uncovered = 0
+    for raw_path in args.digest:
+        name = pathlib.Path(raw_path).name
+        try:
+            raw = pathlib.Path(raw_path).read_bytes()
+            digest = yaml.safe_load(raw.decode('utf-8'))
+            errs = sorted(validator.iter_errors(digest), key=lambda e: list(e.absolute_path))
+            messages = [f'/{"/".join(map(str, e.absolute_path))}: {e.message}' for e in errs]
+            if not messages and digest['doc_id'] not in docs:
+                docs[digest['doc_id']] = ground.load_doc(work, digest['doc_id'])
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ground.PreflightError) as exc:
+            messages = [str(exc)]
+        if messages:
+            for msg in messages:
+                print(f'[DIGEST-SCHEMA] {name} {msg}')
+            schema_errors += len(messages)
+            continue
+
+        doc_id = digest['doc_id']
+        digest_hashes.setdefault(doc_id, set()).add(hashlib.sha256(raw).hexdigest())
+        chunk_text = {c['chunk_id']: norm(c['text']) for c in docs[doc_id]['chunks']}
+        chunk_dewrapped = {cid: dewrap(text) for cid, text in chunk_text.items()}
+
+        def anchored(quote, cid):
+            return len(quote) >= 8 and (quote in chunk_text.get(cid, '') or dewrap(quote) in chunk_dewrapped.get(cid, ''))
+
+        consistency = []
+        expected_template = docs[doc_id].get('digest_template')
+        if digest['template'] != expected_template:
+            consistency.append(f'/template: "{digest["template"]}" does not match the template of {doc_id} ("{expected_template}")')
+        consistency += [
+            f'/chunks_covered: unknown chunk "{cid}" for {doc_id}' for cid in digest['chunks_covered'] if cid not in chunk_text
+        ]
+        consistency += [
+            f'/items/{i}/chunk_id: "{item["chunk_id"]}" is not listed in chunks_covered'
+            for i, item in enumerate(digest['items']) if item['chunk_id'] not in digest['chunks_covered']
+        ]
+        for msg in consistency:
+            print(f'[DIGEST-SCHEMA] {name} {msg}')
+        schema_errors += len(consistency)
+        for i, item in enumerate(digest['items']):
+            quote, cid = norm(item['verbatim_quote']), item['chunk_id']
+            if anchored(quote, cid):
+                verified[(doc_id, cid)] = verified.get((doc_id, cid), 0) + 1
+                continue
+            elsewhere = [c for c in chunk_text if anchored(quote, c)]
+            reason = 'unknown chunk_id' if cid not in chunk_text else 'quote not found in chunk text'
+            hint = f' (found in {", ".join(elsewhere)} instead)' if elsewhere else ''
+            print(f'[UNANCHORED_QUOTE] {name} items[{i}] ({doc_id}, {cid}, {item["locator"]}): {reason}{hint}: "{item["verbatim_quote"]}"')
+            unanchored += 1
+
+    for doc_id, doc in docs.items():
+        for c in doc['chunks']:
+            if c['hard_signal_count'] >= 2 and not verified.get((doc_id, c['chunk_id'])):
+                print(
+                    f'[WARN] UNCOVERED_HARD_SIGNALS ({doc_id}, {c["chunk_id"]}, {c["locator"]}): '
+                    f'{"; ".join(c["hard_signals"][:5])} -> inspect with `read-doc --work-dir <work-dir> {doc_id} --chunk {c["chunk_id"]}`'
+                )
+                uncovered += 1
+                uncovered_ids.setdefault(doc_id, []).append(c['chunk_id'])
+
+    verified_items = sum(verified.values())
+    print(
+        f'check-digest: verified_items={verified_items} unanchored_items={unanchored} '
+        f'schema_errors={schema_errors} uncovered_hard_signal_chunks={uncovered}'
+    )
+    failed = bool(schema_errors or unanchored or (args.strict and uncovered))
+    if not failed:
+        for doc_id, doc in docs.items():
+            chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
+            covered = [c['chunk_id'] for c in doc['chunks'] if verified.get((doc_id, c['chunk_id']))]
+            if doc['tier'] != 'chunked' or not covered:
+                continue
+            _write_state(chunk_file, 'receipt', {
+                'doc_id': doc_id,
+                'chunks_sha256': _chunks_sha256(chunk_file),
+                'verified_items': sum(verified[(doc_id, cid)] for cid in covered),
+                'covered_chunks': covered,
+                'uncovered_hard_signal_chunks': uncovered_ids.get(doc_id, []),
+                'digest_sha256s': sorted(digest_hashes[doc_id]),
+            })
+            print(f'wrote extracted_docs/{doc_id}.receipt.json')
+    print('DIGEST FAILED' if failed else 'DIGEST OK')
+    return 1 if failed else 0
+
+
 def cmd_verify(args):
     import assemble_core as asm
     import sheet_core as sheet
 
     work = pathlib.Path(args.work_dir).resolve()
+    if _ingestion_guard(work, args.strict_docs, args.allow_undigested_docs):
+        return 1
     meta_p = work / 'meta.json'
     meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
     onto = pathlib.Path(args.ontology or meta.get('ontology') or find_default_ontology()).resolve()
@@ -157,7 +548,7 @@ def cmd_verify(args):
         return 1
     print(res)
 
-    # 2. Completely independent checker in a fresh subprocess (zero shared imports/state)
+    # 2. Run the independent checker in a fresh process.
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
     proc = subprocess.run(
         [
@@ -219,16 +610,20 @@ def main():
     p_doc.add_argument('--target', default=DEFAULT_TARGET)
     p_doc.set_defaults(func=cmd_doctor)
 
-    p_grd = sub.add_parser('ground', help='Normalize request (text, task-input/1, or JSON) and emit ground.yaml.')
+    p_grd = sub.add_parser('ground', help='Preflight & normalize request (task-dir, task-input/1, JSON, or text) and emit ground.yaml.')
     src_g = p_grd.add_mutually_exclusive_group(required=True)
-    src_g.add_argument('--input', help='Path to request JSON (native, 11-24 planner JSON, or factory.task-input/1)')
+    src_g.add_argument('--task-dir', help='Path to structured task directory containing task.json (and optional docs/ and datasets/)')
+    src_g.add_argument('--input', help='Path to request JSON (intent.task-input/1, factory.task-input/1, or native JSON)')
     src_g.add_argument('--text', help='Plain natural-language request string')
     p_grd.add_argument('--out-dir', required=True, help='Working directory for request.json, ground.yaml, decision.yaml, contract.yaml')
     p_grd.add_argument('--id', default=None, help='Contract/request slug (^[a-z0-9][a-z0-9-]*$)')
     p_grd.add_argument('--ontology', default=default_onto)
-    p_grd.add_argument('--target', default=DEFAULT_TARGET)
+    p_grd.add_argument('--target', default=None, help=f'Target spec ID (defaults to anchors.target_spec or {DEFAULT_TARGET})')
     p_grd.add_argument('--repo', default=None, help='Override engine git repository URL')
     p_grd.add_argument('--revision', default=None, help='Override engine git revision SHA')
+    p_grd.add_argument('--doc', action='append', default=[], help='Attach reference document (<path> or <id>:<role>=<path>; .txt/.md/.pdf)')
+    p_grd.add_argument('--dataset', action='append', default=[], help='Attach dataset (<path>, <id>:<role>=<path>, or <id>:<role>:<N-need>=<path>; .jsonl/.json/.csv/.txt)')
+    p_grd.add_argument('--code-dir', default=None, help='Attach local code directory (<path> or <id>:<role>=<path>)')
     p_grd.set_defaults(func=cmd_ground)
 
     p_typ = sub.add_parser('type', help='Inspect exact node-type definitions (forms, takes, gives, owns_state, rules).')
@@ -236,10 +631,26 @@ def main():
     p_typ.add_argument('--ontology', default=default_onto)
     p_typ.set_defaults(func=cmd_type)
 
+    p_rd = sub.add_parser('read-doc', help='Read a grounded document on demand: chunk index, exact chunk text, or an offset/limit slice.')
+    p_rd.add_argument('doc_id', help='Logical document id from ground.yaml user_resources.documents')
+    p_rd.add_argument('--work-dir', required=True, help='Directory containing ground.yaml and extracted_docs/')
+    p_rd.add_argument('--chunk', default=None, help='Chunk id(s) to print, e.g. C1 or C1,C2')
+    p_rd.add_argument('--offset', type=int, default=None, help='Start character offset into the chunked text')
+    p_rd.add_argument('--limit', type=int, default=None, help=f'Characters to print (default {READ_DOC_DEFAULT_LIMIT}, max {READ_DOC_MAX_LIMIT})')
+    p_rd.set_defaults(func=cmd_read_doc)
+
+    p_cd = sub.add_parser('check-digest', help='Validate intent.resource-digest/1 files: every verbatim quote must exist in its chunk; warn on uncovered hard signals.')
+    p_cd.add_argument('--work-dir', required=True, help='Directory containing ground.yaml and extracted_docs/')
+    p_cd.add_argument('--digest', required=True, nargs='+', help='One or more digest files (YAML or JSON); coverage is computed per document across all of them')
+    p_cd.add_argument('--strict', action='store_true', help='Also exit 1 when a chunk with hard signals has no verified item')
+    p_cd.set_defaults(func=cmd_check_digest)
+
     p_ver = sub.add_parser('verify', help='Assemble contract.yaml, run independent 16-check validator, and render sheet.txt.')
     p_ver.add_argument('--work-dir', required=True, help='Directory containing request.json and decision.yaml')
     p_ver.add_argument('--ontology', default=None)
     p_ver.add_argument('--target', default=None)
+    p_ver.add_argument('--strict-docs', action='store_true', help='Also fail when a digested chunked document still has unread hard-signal chunks')
+    p_ver.add_argument('--allow-undigested-docs', action='store_true', help='Debug escape hatch: skip the chunked-document ingestion guard')
     p_ver.set_defaults(func=cmd_verify)
 
     p_rev = sub.add_parser('review-brief', help='Print an optional blind-review prompt for a strong reviewer model.')

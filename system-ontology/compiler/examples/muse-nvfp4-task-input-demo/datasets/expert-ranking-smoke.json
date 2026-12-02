@@ -1,0 +1,37 @@
+{
+  "format": "moe-expert-frequency-ranking/1",
+  "is_smoke_fixture": true,
+  "fixture_notice": "SYNTHETIC SMOKE FIXTURE ONLY - not measured from a real DGX Spark calibration run.",
+  "model": "Muse-Spark-Open-816B-A42B-NVFP4",
+  "hardware_target": "NVIDIA DGX Spark",
+  "calibration_note": "Synthetic per-layer top-frequency expert ranking for Intent Compiler resource-binding and N-ranking satisfaction smoke testing.",
+  "layers": [
+    {
+      "layer_index": 0,
+      "ranked_experts": [
+        {"expert_id": 14, "selection_share": 0.142},
+        {"expert_id": 3, "selection_share": 0.118},
+        {"expert_id": 27, "selection_share": 0.095},
+        {"expert_id": 8, "selection_share": 0.081}
+      ]
+    },
+    {
+      "layer_index": 1,
+      "ranked_experts": [
+        {"expert_id": 5, "selection_share": 0.151},
+        {"expert_id": 19, "selection_share": 0.124},
+        {"expert_id": 2, "selection_share": 0.089},
+        {"expert_id": 31, "selection_share": 0.077}
+      ]
+    },
+    {
+      "layer_index": 2,
+      "ranked_experts": [
+        {"expert_id": 11, "selection_share": 0.136},
+        {"expert_id": 0, "selection_share": 0.109},
+        {"expert_id": 22, "selection_share": 0.092},
+        {"expert_id": 17, "selection_share": 0.074}
+      ]
+    }
+  ]
+}

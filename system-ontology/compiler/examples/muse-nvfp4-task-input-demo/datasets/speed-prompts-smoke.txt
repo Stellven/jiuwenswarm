@@ -1,0 +1,3 @@
+Explain how unified memory bandwidth and host-to-GPU expert transfer latency affect time-to-first-token for sparse mixture-of-experts models on a single workstation.
+Summarize the trade-offs between startup expert cache preloading and dynamic recency-frequency eviction when total model weights exceed allocatable GPU memory.
+Describe how to verify bit-exact or repeatability-bounded output parity between a default-off feature build and an unmodified reference inference engine.
