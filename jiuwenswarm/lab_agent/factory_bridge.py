@@ -10,7 +10,7 @@ import hashlib
 import json
 
 from .adapters import BENCHY_METRICS, HTTP_METRICS
-from .assets import exact, require, sha
+from .assets import exact, require, sha, valid_id
 from .control_plan import CONTROL, REPORT_FILE, REPORT_SECTIONS, validate_probe_control
 from .docker_backend import engine_command
 from .evidence import manifest_digest, validate_manifest
@@ -25,6 +25,14 @@ FACTORY_STATISTICS = {"fraction_correct": "ratio", "fraction_identical_to_first"
 
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def dispatch_ids(package, idempotency_key):
+    """Reproduce the identifiers assigned by LabManager.compose and LabManager.send."""
+    package_id = "labpkg-" + _digest(canonical({k: v for k, v in package.items() if k != "package_id"}))[:32]
+    identity = f"{package['origin']['task_id']}\0{package_id}\0{idempotency_key}".encode()
+    request_id = "labreq-" + _digest(identity)[:24]
+    return package_id, request_id
 
 
 def _native_plan(package, message, contract_bytes, idempotency_key):
@@ -58,9 +66,7 @@ def _native_plan(package, message, contract_bytes, idempotency_key):
         or task["contract"] != {"id": ref["id"], "sha256": contract_sha}
     ):
         raise ValueError("pinned factory contract mismatch")
-    package_id = "labpkg-" + _digest(canonical({k: v for k, v in package.items() if k != "package_id"}))[:32]
-    task_id = package["origin"]["task_id"]
-    request_id = "labreq-" + _digest(f"{task_id}\0{package_id}\0{idempotency_key}".encode())[:24]
+    package_id, request_id = dispatch_ids(package, idempotency_key)
     body = message["body"]
     if (
         package_id != package["package_id"]
@@ -312,6 +318,14 @@ def _check_release(package, message, request, policy):
         "Spark operator image pin mismatch",
     )
     config_digest = engine.get("config", {}).get("digest")
+    index_digest = engine.get("index_digest")
+    if "index_digest" in engine:
+        require(
+            not local_id
+            and probe_contract.local_image_id(index_digest)
+            and index_digest not in (config_digest, engine.get("manifest", {}).get("digest")),
+            "An OCI index must have a distinct digest and a separately pinned platform manifest",
+        )
     if local_id:
         require(
             config_digest == image and "manifest" not in engine and "repository" not in engine,
@@ -331,13 +345,17 @@ def _check_release(package, message, request, policy):
         entrypoint = [PROBE_ENTRYPOINT]
     else:
         entrypoint = ["llama-server"]
+    platform = engine["platform"]
+    require(engine.get("layers", []) == [], "Shipped OCI layers require a separate image-loading plan")
+    require("executable" not in engine, "This launch cannot attest a separately pinned executable file")
     require(
-        set(engine) <= {"manifest", "config", "repository", "platform", "requires", "entrypoint"}
-        and engine["platform"]
-        == {
-            "os": "linux",
-            "architecture": probe_contract.probe_architecture(docker) if probe else "arm64",
+        set(engine) <= {
+            "manifest", "config", "repository", "index_digest", "layers", "platform", "requires", "entrypoint"
         }
+        and set(platform) <= {"os", "architecture", "variant"}
+        and platform.get("os") == "linux"
+        and platform.get("architecture") == (probe_contract.probe_architecture(docker) if probe else "arm64")
+        and ("variant" not in platform or valid_id(platform["variant"]))
         and engine.get("entrypoint", None if probe else entrypoint) == entrypoint
         and set(requires) <= ({"profile"} if probe else {"profile", "cuda", "sm"})
         and requires.get("profile", request["target"]) == request["target"]
@@ -513,9 +531,15 @@ def factory_report(package, native_request, report, manifest, *, control_evidenc
         for row in report["checks"]
         if row["status"] in ("pass", "fail")
     ]
-    missing = sorted({r["case"] for r in report["missing"]})
+    not_run = {r["case"]: "See native missing inventory." for r in report["missing"]}
+    # Native case IDs are unique across the admitted request. A failed case can
+    # still have its requested raw file in the manifest, even if scoring failed.
+    for case in native_request["cases"]:
+        reason = report.get("case_errors", {}).get(case["arm"], {}).get(case["id"])
+        if reason:
+            not_run[case["id"]] = reason
     native_outcome = report["execution_outcome"]
-    outcome = "partial" if missing and native_outcome == "completed" else native_outcome
+    outcome = "partial" if not_run and native_outcome == "completed" else native_outcome
     summary = f"Spark attempt {attempt}: {native_outcome}."
     if (
         outcome == "completed"
@@ -536,7 +560,7 @@ def factory_report(package, native_request, report, manifest, *, control_evidenc
         outcome=outcome,
         results=results,
         checks=checks,
-        not_run=[dict(test_id=c, reason="See native missing inventory.") for c in missing],
+        not_run=[dict(test_id=c, reason=not_run[c]) for c in sorted(not_run)],
         summary=summary,
         files=files,
         limits=[

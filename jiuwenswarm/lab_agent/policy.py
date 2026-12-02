@@ -11,6 +11,7 @@ import time
 
 from .assets import canonical_bytes, digest, exact, instant, require, sha, text_field, valid_id
 from . import gsm8k, probe_contract
+from .evidence import model_report_reserve
 
 
 VERSION = "spark.lab-request/1"
@@ -219,6 +220,9 @@ class Policy:
         require(isinstance(arms, list) and len(arms) == 1, "One engine arm per attempt supported")
         arm = arms[0]
         if cfg["docker"].get("mode") == probe_contract.MODE:
+            from .docker_probe import FILE_CAP
+
+            require(limits["evidence_bytes"] >= 4 * FILE_CAP, "Insufficient infrastructure probe evidence budget")
             exact(arm, "id engine_image input", "infrastructure arm")
             image = arm["engine_image"]
             require(
@@ -334,3 +338,7 @@ class Policy:
                 gsm8k.validate_dataset(self.cache.manifest(key), self.cache.path(key), case["config"])
             elif "dataset" in case:
                 raise ValueError("This adapter does not consume a dataset")
+        require(
+            limits["evidence_bytes"] > model_report_reserve(cases),
+            "Evidence budget leaves no room for model output and its sealed report",
+        )

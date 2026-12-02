@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import http.client
 import json
 import logging
 import os
+import re
 import shutil
+import socket
 import sqlite3
 import stat
 import time
@@ -18,7 +22,7 @@ from . import control_evidence
 from .assets import digest, valid_id
 from .docker_backend import _inspect
 from .evidence import MANIFEST, manifest_digest
-from .factory_bridge import EXTENSION, factory_report, prepare_agent_request, to_agent_request
+from .factory_bridge import EXTENSION, dispatch_ids, factory_report, prepare_agent_request, to_agent_request
 from .journal import _sync_dir, check_name
 from .policy import pinned_image
 from .probe_contract import MODE as PROBE_MODE, local_image_id, probe_architecture
@@ -105,28 +109,79 @@ def bound_worker(spark, binding):
     )
 
 
+class _MailboxBindingError(ValueError):
+    """A fixed, operator-facing diagnostic. Never include package or response contents."""
+
+
+def _mailbox_failure(exc):
+    """Classify failures without exposing the response body, request contents or credentials."""
+    from jiuwenswarm.factory.lab_http import RemoteError
+
+    if isinstance(exc, _MailboxBindingError):
+        return "stop", str(exc)
+    # Both supported Muk clients encode HTTP status in RemoteError text and wrap
+    # transfer failures with an outer RemoteError. Inspect only their status prefix.
+    while isinstance(exc, RemoteError):
+        match = re.match(r"(GET|HEAD|POST|PUT|upload|download) ([^: ]+): ([1-5][0-9]{2})(?: |$)", str(exc))
+        if match:
+            method, path, raw_status = match.groups()
+            status = int(raw_status)
+            if status == 409 and method == "POST" and path.endswith("/messages"):
+                return "reconcile", "HTTP 409"
+            retry = status in (408, 425, 429, 500, 502, 503, 504)
+            return ("retry" if retry else "stop"), f"HTTP {status}"
+        cause = exc.__cause__ or exc.__context__
+        if not isinstance(cause, (RemoteError, OSError, http.client.HTTPException)):
+            break
+        exc = cause
+
+    if isinstance(exc, sqlite3.OperationalError):
+        # Extended SQLite result codes retain the primary code in the low byte.
+        retry = (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    elif isinstance(exc, socket.gaierror):
+        retry = exc.errno == socket.EAI_AGAIN
+    elif isinstance(exc, OSError):
+        # The resumable blob reader reports a truncated transfer as an OSError without errno.
+        retry = (
+            isinstance(exc, (ConnectionError, TimeoutError, BlockingIOError, InterruptedError))
+            or exc.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENOBUFS)
+            or (type(exc) is OSError and exc.args == ("Transfer ended early",))
+        )
+    else:
+        retry = isinstance(exc, (Deferred, http.client.IncompleteRead))
+    return ("retry" if retry else "stop"), type(exc).__name__
+
+
 def follow(worker, request_id, stop):
     """Retain the native service during a mailbox outage. All delivery state is replayable."""
     delay = 2
+    replayed_conflict = False
+    log = logging.getLogger(__name__)
     while not stop.is_set():
         try:
             status = worker.step(request_id)
             if status in ("acknowledged", "cancelled", "failed", "rejected"):
-                logging.getLogger(__name__).info("Factory request %s: %s", request_id, status)
+                log.info("Factory request %s: %s", request_id, status)
                 return
             delay = 2
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.OperationalError) as exc:
-            if isinstance(exc, sqlite3.OperationalError):
-                # Extended SQLite result codes retain the primary code in the low byte.
-                primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-                if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                    raise
-            # Redelivery is safe even if the previous HTTP response was lost. Keep credential
-            # contents and the full package out of service logs.
+            replayed_conflict = False
+        except (
+            OSError, http.client.HTTPException, ValueError, RuntimeError, LookupError, TypeError,
+            sqlite3.OperationalError,
+        ) as exc:
+            action, reason = _mailbox_failure(exc)
+            if action == "stop" or (action == "reconcile" and replayed_conflict):
+                log.error(
+                    "Mailbox worker stopped for request %s (%s). Inspect the binding and mailbox state.",
+                    request_id, reason,
+                )
+                return
+            # A concurrent post (e.g. cancellation) may have won between reading and writing.
+            # Fold the current thread once before treating a persistent post conflict as terminal.
+            if action == "reconcile":
+                replayed_conflict = True
             delay = min(30, delay * 2)
-            logging.getLogger(__name__).warning(
-                "Mailbox request %s: %s; retry in %ss", request_id, type(exc).__name__, delay
-            )
+            log.warning("Mailbox request %s: %s; retry in %ss", request_id, reason, delay)
         stop.wait(delay)
 
 
@@ -144,6 +199,40 @@ def _resolved_engine(pin, reference, *, probe_arch=None):
     ):
         return image
     return None
+
+
+def _release_image_resolver(pin, engine, probe_arch, docker):
+    """Verify optional OCI index membership before either supported Manager version admits the request."""
+    by_digest = docker or (lambda ref: _resolved_engine(pin, ref, probe_arch=probe_arch))
+    platform = engine["platform"]
+    index = engine.get("index_digest")
+    if not index and "variant" not in platform:
+        return by_digest
+    manifest = engine.get("manifest", {}).get("digest")
+    config = engine.get("config", {}).get("digest")
+    pinned = by_digest(manifest or config)
+    if not pinned or not local_image_id(pinned.get("Id")) or (config and pinned["Id"] != config):
+        raise ValueError("Cannot resolve the sealed image to its local configuration")
+    selected = pinned
+    if index:
+        selector = "/".join(platform[k] for k in ("os", "architecture", "variant") if k in platform)
+        # Inspect the exact index reference for the sealed platform. Image ID or
+        # RepoDigests alone cannot show which child this index selects.
+        index_ref = pin.partition("@")[0] + "@" + index
+        selected = docker(index) if docker else _inspect("image", index_ref, platform=selector)
+        if (
+            not selected
+            or (selected.get("Descriptor") or {}).get("digest") != manifest
+            or selected.get("Id") != pinned["Id"]
+        ):
+            raise ValueError("Local OCI index does not select the sealed platform manifest and configuration")
+    if (
+        selected.get("Os") != platform["os"] or selected.get("Architecture") != platform["architecture"]
+        or ("variant" in platform and selected.get("Variant") != platform["variant"])
+    ):
+        raise ValueError("Local image does not confirm the sealed platform variant or architecture")
+    verified_refs = {ref for ref in (index, manifest, config) if ref is not None}
+    return lambda ref: selected if ref in verified_refs else None
 
 
 class SparkMailboxWorker:
@@ -219,7 +308,7 @@ class SparkMailboxWorker:
         receipt = self.lab.admit(
             rid,
             verify=True,
-            docker=self.docker or (lambda ref: _resolved_engine(engine, ref, probe_arch=probe_arch)),
+            docker=_release_image_resolver(engine, document["engine"], probe_arch, self.docker),
         )
         native = to_agent_request(
             package, message, self.contract_bytes, idempotency_key=self.key, admission=receipt, policy=policy
@@ -334,12 +423,14 @@ class SparkMailboxWorker:
         box = self.lab.mailbox
         thread = box.thread(request_id)
         if thread["ignored"] or thread["invalid"]:
-            raise ValueError("Mailbox history contains conflicting or invalid messages")
+            raise _MailboxBindingError("Mailbox history contains conflicting or invalid messages")
         message = next(
             (m for m in thread["messages"] if m["sender"] == "factory" and m["type"] == "request"), None
         )
-        if message is None or not owned(self.lab, thread):
+        if message is None:
             return "waiting"
+        if not owned(self.lab, thread):
+            raise _MailboxBindingError("Another Lab Agent already owns this request")
         state = thread["state"]
         package = box.package(request_id)
         plan = control_evidence.plan_of(package)
@@ -347,22 +438,16 @@ class SparkMailboxWorker:
         if terminal and plan is None:
             return state
         if not self.lab.matches(package):
-            return "waiting"
+            raise _MailboxBindingError("Package targets a different Lab Agent profile")
         # Bind replay, including late ACKs, to this operator-selected request and the original bytes.
-        package_id = "labpkg-" + digest({k: v for k, v in package.items() if k != "package_id"})[:32]
-        rid = (
-            "labreq-"
-            + hashlib.sha256(
-                f"{package['origin']['task_id']}\0{package_id}\0{self.key}".encode()
-            ).hexdigest()[:24]
-        )
+        package_id, rid = dispatch_ids(package, self.key)
         if (
             rid != request_id
             or package_id != package["package_id"]
             or package_id != message["body"]["package_id"]
             or package["contract"]["sha256"] != hashlib.sha256(self.contract_bytes).hexdigest()
         ):
-            raise ValueError("Operator binding differs from factory request")
+            raise _MailboxBindingError("Operator binding differs from factory request")
         extension = package["lab_task"].get("extensions", {}).get(EXTENSION, {})
         attempt = extension.get("attempt_id")
         try:
@@ -435,7 +520,7 @@ class SparkMailboxWorker:
             try:
                 request = self._admit(rid, package, message)
             except RemoteError:
-                raise  # A transport failure can be retried.
+                raise  # The follower distinguishes an outage from a permanent HTTP refusal.
             except (ValueError, KeyError, TypeError, IndexError) as exc:
                 close_before_submission()
                 if state == "requested":

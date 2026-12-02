@@ -25,3 +25,10 @@ cleanup recovery. Physical Docker and cross-host execution remain open.
 The additional checks cover a damaged download cache, interrupted delivery, exact container identity, partial exports and metric-specific scoring. [Verification record](../../../../specs/lab-control-v04/tasks.md#repeated-transport-docker-and-scoring-verification).
 
 The [December 2 checks](../../../../specs/lab-control-v04/tasks.md#december-2-pre-pr-checks) cover malformed benchmark records, randomized model results and the current physical Docker qualification status.
+
+PR 32 review items 2–4 cover mailbox failure handling, case errors and Docker
+access diagnostics. [Regression checks](../../../../specs/lab-control-v04/tasks.md#pr-32-review-fixes).
+
+The [M2 merge validation](../../../../specs/lab-control-v04/tasks.md#pr-32-merge-validation-against-m2)
+covers baseline selection after a partial retry, evidence budgets and the
+Manager's receipt checks for successful artifact-only model cases.

@@ -184,7 +184,9 @@ adapter across threads. Immutable records reject conflicting retries.
 
     def get_measurements(self, version_id: str) -> list[dict]:
         with self._connect() as db:
-            rows = db.execute('SELECT document, measurements FROM feedback WHERE version=? ORDER BY rowid DESC',
+            # Unfinished runs retain their feedback with an empty canonical sample list.
+            rows = db.execute("SELECT document, measurements FROM feedback WHERE version=? "
+                              "AND measurements != '[]' ORDER BY rowid DESC",
                               (version_id,)).fetchall()
         for document, measurements in rows:
             feedback = json.loads(document)

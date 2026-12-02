@@ -1,17 +1,17 @@
 # Factory mailbox and Spark Agent
 
-Muk's Lab Manager and the Spark Agent share one durable mailbox thread for each factory request. This adapter uses the real `LabManager`, `LabAgent.admit` and HTTP mailbox from `Stellven/jiuwenswarm` at `b05166d03d80e81a90c6c536c38452fec88bd74f` on `m2-muk-2`. The operator binds a single approved request to one physical Spark. The existing Spark supervisor owns the job, hardware lock, evidence and recovery.
+Muk's Lab Manager and the Spark Agent share one durable mailbox thread for each factory request. Both use the M2 checkout's `LabManager`, `LabAgent.admit` and HTTP mailbox. The operator binds a single approved request to one physical Spark. The Spark supervisor owns the job, hardware lock, evidence and recovery.
 
-The current v0.4 browser test is described below. The [original mailbox walkthrough on port 5176](README.md#watch-one-fresh-mailbox-run-in-a-browser) exercises the older, single synthetic model request.
+The current v0.4 browser test is described below. The [original mailbox walkthrough](README.md#watch-one-fresh-mailbox-run-in-a-browser) exercises the older, single synthetic model request.
 
 ## Test the lab-manager-v04 branch with the Spark Agent
 
 Run this from the checkout containing both `jiuwenswarm/factory/lab_control` and `jiuwenswarm/lab_agent`. It uses the Manager in that checkout. The older Muk assembly script below serves the earlier mailbox compatibility tests.
 
-To run it in a browser, start the viewer from the repository root with a Python 3.12 environment containing PyYAML and jsonschema. On this Spark the command is:
+To run it in a browser, activate a Python 3.12 environment containing PyYAML and jsonschema, then start the viewer from the repository root.
 
 ```bash
-FACTORY_EXTENSIONS= /tmp/jiuwen-m2-lab-verify/bin/python -B \
+FACTORY_EXTENSIONS= python -B \
   -m deploy.lab_agent.serve_mailbox_demo --control --port 5175
 ```
 
@@ -20,9 +20,9 @@ In the VS Code Remote window, forward `5175` in the **Ports** tab and open its *
 For the same test in a terminal:
 
 ```bash
-cd /home/tpc_ws_001/Desktop/jiuwenswarm
+cd "$(git rev-parse --show-toplevel)"
 demo="$(mktemp -d)/lab-control"
-FACTORY_EXTENSIONS= /tmp/jiuwen-m2-lab-verify/bin/python -B \
+FACTORY_EXTENSIONS= python -B \
   -m deploy.lab_agent.control_roundtrip --fixture "$demo"
 cat "$demo/summary.json"
 ```
@@ -52,10 +52,12 @@ Use the Python environment with the Manager dependencies. The command checks dae
 From the `jiuwenswarm` repository root, use Linux and a Python 3.12 environment with PyYAML and jsonschema. The test creates a private temporary factory store, mailbox and Spark journal. It uses a synthetic prediction and local image-inspection fixture.
 
 ```bash
-PYTHON=/tmp/jiuwen-m2-lab-verify/bin/python deploy/lab_agent/test_muk_integration.sh
+FACTORY_EXTENSIONS= python -B -m unittest discover -s tests/unit_tests/lab_agent -p test_muk_integration.py
 ```
 
-On another machine set `PYTHON` to its Python interpreter. The script needs the pinned Git object in the local clone. If it is missing, fetch it from the fork with `git fetch https://github.com/Stellven/jiuwenswarm.git m2-muk-2`. The packaging helper extracts the exact pinned factory source and schemas, then copies the current Spark Agent modules into the same Python package in a new directory. The test concludes with unittest's `OK`. It covers both model verdicts, an incorrect execution grant, cancellation, restart, lost responses, corrupted result claims, and the actual supervisor CLI.
+This uses the current checkout. It covers both model verdicts, an incorrect execution grant, cancellation, restart, lost responses, corrupted result claims and the supervisor CLI.
+
+For compatibility with the older Muk Manager, run `PYTHON=python deploy/lab_agent/test_muk_integration.sh` from the same environment. Its packaging helper assembles the current Agent with the factory sources and schemas at `b05166d03d80e81a90c6c536c38452fec88bd74f` on `m2-muk-2`. If the clone lacks that object, fetch it with `git fetch https://github.com/Stellven/jiuwenswarm.git m2-muk-2`.
 
 ## What each side sends
 
@@ -76,14 +78,9 @@ Two compatibility details matter. At the pinned revision, `LabManager.send` emit
 
 Use the existing provisioning and preflight in [the Spark Agent deployment guide](README.md). Provision the designated Spark and confirm that its approved images and assets are already staged. This adapter accepts one explicit single-arm, single-pass workload against a locally present, digest-pinned ARM64 image. The sealed model, tokenizer, template, case inputs, arguments, mounts and budgets must match what the native worker will actually use. Source builds, shipped OCI layers, multiple arms, custom commands, unsatisfied resource limits and profiling relaunches require a different supported execution plan. The factory owns policy thresholds and cross-arm comparisons.
 
-For a deployment with separate source branches, prepare a new runtime directory on each participating Linux host. Choose a reviewed copy of the Agent and a destination writable by the deployment account.
+For a registry image pinned by its platform manifest, a release may also name a local OCI index or an explicit platform variant. The Agent inspects the selected platform on that exact local index and checks the child manifest digest and image configuration against the approved pin. An explicit variant must appear in the local image metadata. A separately pinned executable requires its own verifier.
 
-```bash
-deploy/lab_agent/prepare_muk_runtime.sh "$RUNTIME_DIR"
-cd "$RUNTIME_DIR"
-```
-
-Use that directory as the Python working directory. The pinned factory code also needs PyYAML and jsonschema in the interpreter running the adapter. The base Spark service has only standard-library dependencies. Credentials belong to the service account in private files. Use the factory role on the Manager and the lab role on Spark. Use the team's HTTPS endpoint or an HTTP endpoint on loopback reached through an existing SSH tunnel.
+For M2, install the same reviewed checkout on the Manager host and Spark. Run both commands below from their respective repository roots, with PyYAML and jsonschema available to each mailbox process. This keeps the release schema, blob inventory and evidence verifier in sync. The legacy `prepare_muk_runtime.sh` assembles older schemas that predate M2's `run_record`. Credentials belong to the service account in private files. Use the factory role on the Manager and the lab role on Spark. Use the team's HTTPS endpoint or an HTTP endpoint on loopback reached through an existing SSH tunnel.
 
 On Spark, the operator's binding JSON has exactly these fields. Replace the example values with the dispatched request and local paths. `max_release_bytes` caps unique declared input bytes, including cached objects, before Muk fetches any. Budget space for the factory release cache, separately from the Spark asset cache and output spool.
 

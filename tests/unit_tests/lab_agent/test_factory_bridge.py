@@ -16,7 +16,7 @@ from jiuwenswarm.lab_agent.factory_bridge import (
     to_agent_request,
 )
 from jiuwenswarm.lab_agent.journal import canonical
-from jiuwenswarm.lab_agent.muk_worker import _resolved_engine
+from jiuwenswarm.lab_agent.muk_worker import _release_image_resolver, _resolved_engine
 from jiuwenswarm.lab_agent.policy import Policy
 
 HERE = Path(__file__).resolve().parent
@@ -88,6 +88,23 @@ def fixture(*, case=None, metrics=None):
 
 
 class BridgeTests(unittest.TestCase):
+    def test_index_resolution_inspects_local_repository_and_selected_platform(self):
+        manifest, index, config = ["sha256:" + ch * 64 for ch in ("a", "b", "c")]
+        pin = "registry.example/engine@" + manifest
+        platform = dict(os="linux", architecture="arm64", variant="v8")
+        engine = dict(manifest={"digest": manifest}, index_digest=index, platform=platform)
+        pinned = dict(Id=config, Os="linux", Architecture="arm64", RepoDigests=[pin])
+        selected = dict(pinned, Descriptor={"digest": manifest}, Variant="v8")
+        with patch("jiuwenswarm.lab_agent.muk_worker._inspect", side_effect=[pinned, selected]) as inspect:
+            lookup = _release_image_resolver(pin, engine, None, None)
+        self.assertEqual(lookup(index), selected)
+        self.assertIsNone(lookup("sha256:" + "d" * 64))
+        inspect.assert_called_with("image", "registry.example/engine@" + index, platform="linux/arm64/v8")
+        for field, wrong in (("Variant", "v7"), ("Id", "sha256:" + "e" * 64), ("Descriptor", {})):
+            images = {manifest: pinned, index: dict(selected, **{field: wrong})}
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                _release_image_resolver(pin, engine, None, images.get)
+
     def test_local_image_id_requires_probe_profile_and_matching_arm64_image(self):
         pin = "sha256:" + "b" * 64
         inspected = {"Id": pin, "Architecture": "arm64", "Os": "linux", "RepoDigests": []}
@@ -374,6 +391,24 @@ class SealedReleaseTests(unittest.TestCase):
         self.spec["argv"][-3] = "8192"
         self.spec["limits"]["device_budget_mib"] = 256
         with self.assertRaisesRegex(ValueError, "resource limits"):
+            self.prepare()
+
+    def test_reference_only_worker_refuses_layer_delivery_and_executable_attestation(self):
+        for key, value, reason in (
+            ("layers", [{"digest": "sha256:" + "d" * 64}], "image-loading plan"),
+            ("executable", {"path": "/bin/llama-server", "sha256": "a" * 64}, "pinned executable"),
+        ):
+            with (
+                self.subTest(key=key),
+                patch.dict(self.release["engine"], {key: value}),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                self.prepare()
+
+    def test_a_platform_manifest_cannot_also_identify_its_index(self):
+        engine = self.release["engine"]
+        engine["index_digest"] = engine["manifest"]["digest"]
+        with self.assertRaisesRegex(ValueError, "distinct digest"):
             self.prepare()
 
     def test_rejects_resealed_model_or_tool_input_changes(self):

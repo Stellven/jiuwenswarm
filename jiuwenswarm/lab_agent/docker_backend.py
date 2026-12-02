@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from . import adapters, telemetry
+from .evidence import model_report_reserve
 
 MIB = 1024**2
 IMAGE = re.compile(r"[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}")
@@ -53,11 +54,49 @@ def engine_command(model_file):
 
 
 class CommandError(RuntimeError):
-    pass
+    def __init__(self, message, *, returncode=None):
+        super().__init__(message)
+        self.returncode = returncode
+
+
+# Execute the pinned client in its existing image. Only explicit bad request/data
+# errors return this reserved code. Network, disk, dependency and daemon failures
+# retain their ordinary status and must end the attempt.
+_CLIENT_ENTRY = """\
+import json, runpy, sys
+from urllib.error import HTTPError
+sys.argv = sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0], run_name='__main__')
+except (json.JSONDecodeError, UnicodeDecodeError):
+    print('lab-case: invalid JSON', file=sys.stderr)
+    sys.exit(65)
+except HTTPError as exc:
+    if exc.code not in (400, 413, 422):
+        raise
+    print(f'lab-case: HTTP {exc.code}', file=sys.stderr)
+    sys.exit(65)
+"""
+
+
+_EXPORT_CLIENT_FILE = """\
+import shutil, sys
+try:
+    stream = open(sys.argv[1], 'rb')
+except FileNotFoundError:
+    print('lab-case: missing file', file=sys.stderr)
+    sys.exit(66)
+with stream:
+    shutil.copyfileobj(stream, sys.stdout.buffer)
+"""
+
+
+class CaseClientError(ValueError):
+    """The pinned client or exporter positively identified an unusable case input/output."""
 
 
 def _command(args, *, timeout=8, data=b"", out=None, err_out=None, limit=MIB, guard=None):
-    """Limit combined stdout and stderr bytes, including streams without a file sink."""
+    """Limit combined stdout/stderr. A callable limit tracks other evidence written during capture."""
     if timeout <= 0:
         raise TimeoutError("phase deadline elapsed")
     deadline = time.monotonic() + timeout
@@ -98,7 +137,8 @@ def _command(args, *, timeout=8, data=b"", out=None, err_out=None, limit=MIB, gu
                         if not chunk:
                             sel.unregister(key.fileobj)
                         else:
-                            kept = chunk[:max(0, limit - total)]
+                            ceiling = limit() if callable(limit) else limit
+                            kept = chunk[:max(0, ceiling - total)]
                             if key.fileobj is proc.stderr:
                                 stderr.extend(kept[:max(0, 8192 - len(stderr))])
                                 if err_out is not None:
@@ -108,10 +148,13 @@ def _command(args, *, timeout=8, data=b"", out=None, err_out=None, limit=MIB, gu
                             else:
                                 out.write(kept)
                             total += len(chunk)
-                            if total > limit:
+                            if total > ceiling:
                                 raise ValueError("command output exceeds byte budget")
                 if proc.returncode:
-                    raise CommandError(stderr.decode(errors="replace")[:2048] or "command exited nonzero")
+                    raise CommandError(
+                        stderr.decode(errors="replace")[:2048] or "command exited nonzero",
+                        returncode=proc.returncode,
+                    )
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -129,11 +172,12 @@ def _timeout(deadline):
     return 8 if deadline is None else min(8, deadline - time.monotonic())
 
 
-def _inspect(kind, ref, *, timeout=8):
+def _inspect(kind, ref, *, timeout=8, platform=None):
     try:
-        return json.loads(_docker(kind, "inspect", ref, timeout=timeout))[0]
+        options = ["--platform", platform] if platform else []
+        return json.loads(_docker(kind, "inspect", *options, ref, timeout=timeout))[0]
     except CommandError as exc:
-        if re.search(r"(No such (container|network|object)|network \S+ not found)", str(exc), re.I):
+        if re.search(r"(No such (container|network|object|image)|network \S+ not found)", str(exc), re.I):
             return None
         raise
 
@@ -180,7 +224,7 @@ def _capture(path):
     if path.exists():
         raise FileExistsError(path)
     partial = path.with_name(path.name + ".partial")
-    with partial.open("xb") as stream:
+    with partial.open("xb", buffering=0) as stream:
         yield stream
     partial.rename(path)
 
@@ -644,8 +688,9 @@ class DockerBackend:
                         request["budgets"]["evidence_bytes"],
                     )
                 )
+        reserve = model_report_reserve(request.get("cases", ()))
         for tool, source, dest, ceiling in jobs:
-            remaining = _remaining(root, request["budgets"]["evidence_bytes"]) - 65536
+            remaining = _remaining(root, request["budgets"]["evidence_bytes"]) - reserve
             limit = min(ceiling, remaining)
             if limit <= 0 or deadline - time.monotonic() < 0.25:
                 break
@@ -719,6 +764,8 @@ class DockerBackend:
         ):
             raise ValueError("engine identity differs from operator build")
         cfg_cases = request["cases"]
+        report_reserve = model_report_reserve(cfg_cases)
+        telemetry_bytes = 0
         for index, case in enumerate(cfg_cases):
             adapters.validate_case(case)
             if case["adapter"] == "nsys" and (not c.get("profile_image") or index != len(cfg_cases) - 1):
@@ -726,7 +773,7 @@ class DockerBackend:
         label_phase = "startup"
 
         def guard():
-            nonlocal last_sample, last_gpu_sample
+            nonlocal last_sample, last_gpu_sample, telemetry_bytes
             if cancelled():
                 raise InterruptedError("attempt cancelled")
             if time.monotonic() >= current_end:
@@ -761,10 +808,12 @@ class DockerBackend:
                         row["gpu_utilization_reason"] = (
                             "device utilization unavailable within sampling deadline"
                         )
-                if _remaining(evidence_dir, budget["evidence_bytes"]) < 65536:
+                sample = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+                if _remaining(evidence_dir, budget["evidence_bytes"]) - report_reserve < len(sample):
                     raise ValueError("evidence budget exhausted")
-                with (evidence_dir / "resources.jsonl").open("a", encoding="utf-8") as f:
-                    print(json.dumps(row, separators=(",", ":")), file=f)
+                with (evidence_dir / "resources.jsonl").open("ab") as f:
+                    f.write(sample)
+                telemetry_bytes += len(sample)
 
         def ctl(*args, **kwargs):
             guard()
@@ -800,24 +849,85 @@ class DockerBackend:
                 pids[suffix] = (obj["State"]["Pid"], oid)
             return oid
 
+        def capture_limit(cap):
+            room = _remaining(evidence_dir, budget["evidence_bytes"]) - report_reserve
+            before = telemetry_bytes
+            # A long-running command shares the evidence budget with the sampler.
+            # Debit new samples without rescanning the spool on each output chunk.
+            return lambda: min(cap, room - (telemetry_bytes - before))
+
         def sink(path, *args):
             with _capture(path) as f:
-                ctl(*args, out=f, limit=_remaining(evidence_dir, budget["evidence_bytes"]) - 65536)
+                ctl(*args, out=f, limit=capture_limit(budget["evidence_bytes"]))
 
         def invoke_client(program, argv, config, output, cap):
-            remaining = _remaining(evidence_dir, budget["evidence_bytes"]) - 65536
-            with _capture(output) as stream:
-                ctl(
-                    "exec",
-                    "-i",
-                    client,
-                    "python3",
-                    "/opt/lab/" + program,
-                    *argv,
-                    data=json.dumps(config).encode(),
-                    out=stream,
-                    limit=min(cap, remaining),
+            try:
+                with _capture(output) as stream:
+                    ctl(
+                        "exec",
+                        "-i",
+                        client,
+                        "python3",
+                        "-c",
+                        _CLIENT_ENTRY,
+                        "/opt/lab/" + program,
+                        *argv,
+                        data=json.dumps(config).encode(),
+                        out=stream,
+                        limit=capture_limit(cap),
+                    )
+            except CommandError as exc:
+                messages = {
+                    "lab-case: invalid JSON": "Client received invalid JSON",
+                    **{
+                        f"lab-case: HTTP {code}": f"Engine rejected case input (HTTP {code})"
+                        for code in (400, 413, 422)
+                    },
+                }
+                last = str(exc).strip().splitlines()[-1:]  # Other stderr may contain raw inputs.
+                if exc.returncode == 65 and last and last[0] in messages:
+                    raise CaseClientError(messages[last[0]]) from exc
+                raise
+
+        def run_client_case(case, config, output):
+            if case["adapter"] == "gsm8k":
+                invoke_client(
+                    "gsm8k.py",
+                    [hostname + ":8080", corpus_paths[case["dataset"]]],
+                    case["config"],
+                    output / "gsm8k.jsonl",
+                    budget["evidence_bytes"],
                 )
+            elif case["adapter"] in ("llama-benchy", "infer-check"):
+                config["case"] = case["id"]
+                files = ["determinism.json"]
+                if case["adapter"] == "llama-benchy":
+                    config.update(corpus_path=corpus_paths[config["corpus"]], tokenizer_path="/tokenizer")
+                    files = adapters.BENCHY_FILES
+                invoke_client(
+                    "client.py",
+                    [case["adapter"], hostname],
+                    config,
+                    output / "client.log",
+                    c["log_bytes"],
+                )
+                for filename in files:
+                    try:
+                        sink(
+                            output / filename,
+                            "exec",
+                            client,
+                            "python3",
+                            "-c",
+                            _EXPORT_CLIENT_FILE,
+                            "/work/" + case["id"] + "/" + filename,
+                        )
+                    except CommandError as exc:
+                        if exc.returncode == 66 and str(exc).strip() == "lab-case: missing file":
+                            raise CaseClientError(f"Missing client evidence: {filename}") from exc
+                        raise
+            else:
+                invoke_client("client.py", ["smoke", hostname], config, output / "response.json", MIB)
 
         prefix = (
             "lab-"
@@ -874,6 +984,16 @@ class DockerBackend:
             "checks": checks,
             "runtime": provenance,
         }
+
+        case_errors = {}
+
+        def record_case_error(case, reason):
+            # Preserve the original failure if a rejected diagnostic also captured no kernels.
+            case_errors.setdefault(case["id"], reason[:1024])
+            result["case_errors"] = {arm["id"]: case_errors}
+            if case["required"]:
+                result["execution_outcome"] = "partial"
+
         try:
             for case in cfg_cases:
                 diag = case["adapter"] == "nsys"
@@ -943,31 +1063,11 @@ class DockerBackend:
                 current_end = min(deadline, time.monotonic() + budget["diagnostic_s" if diag else "case_s"])
                 start_utc = utc()
                 config = {**case["config"], "timeout": budget["diagnostic_s" if diag else "case_s"]}
-                if case["adapter"] == "gsm8k":
-                    invoke_client(
-                        "gsm8k.py",
-                        [hostname + ":8080", corpus_paths[case["dataset"]]],
-                        case["config"],
-                        output / "gsm8k.jsonl",
-                        budget["evidence_bytes"],
-                    )
-                elif case["adapter"] in ("llama-benchy", "infer-check"):
-                    config["case"] = case["id"]
-                    files = ["determinism.json"]
-                    if case["adapter"] == "llama-benchy":
-                        config.update(corpus_path=corpus_paths[config["corpus"]], tokenizer_path="/tokenizer")
-                        files = adapters.BENCHY_FILES
-                    invoke_client(
-                        "client.py",
-                        [case["adapter"], hostname],
-                        config,
-                        output / "client.log",
-                        c["log_bytes"],
-                    )
-                    for filename in files:
-                        sink(output / filename, "exec", client, "cat", "/work/" + case["id"] + "/" + filename)
-                else:
-                    invoke_client("client.py", ["smoke", hostname], config, output / "response.json", MIB)
+                try:
+                    run_client_case(case, config, output)
+                except CaseClientError as exc:
+                    record_case_error(case, str(exc))
+                    ctl("exec", client, "python3", "/opt/lab/client.py", "health", hostname)
                 if diag:
                     ctl("exec", engine, "nsys", "stop", "--session=labcapture")
                     while not ctl(
@@ -996,18 +1096,37 @@ class DockerBackend:
                         "import sqlite3; print(sqlite3.connect('file:/work/trace.sqlite?mode=ro',uri=True)"
                         ".execute('select count(*) from CUPTI_ACTIVITY_KIND_KERNEL').fetchone()[0])",
                     )
-                    if int(count) <= 0:
-                        raise ValueError("capture contains no CUDA kernel activity")
+                    kernels = int(count)
                     (output / "capture.json").write_text(
                         json.dumps(
                             {
-                                "cuda_kernels": int(count),
+                                "cuda_kernels": kernels,
                                 "profiler_version": c["nsight_version"],
                                 "profiled_object": engine,
                             }
                         )
                     )
-                numbers, verdicts = adapters.score_case(request, case, evidence_dir, start_utc, utc())
+                    if kernels <= 0:
+                        record_case_error(case, "Capture contains no CUDA kernel activity")
+                if case["id"] in case_errors:
+                    guard()
+                    continue
+                try:
+                    numbers, verdicts = adapters.score_case(request, case, evidence_dir, start_utc, utc())
+                except (
+                    ValueError,
+                    LookupError,
+                    TypeError,
+                    AttributeError,
+                    OverflowError,
+                    RecursionError,
+                    FileNotFoundError,
+                ) as exc:
+                    guard()
+                    detail = str(exc) or type(exc).__name__
+                    record_case_error(case, f"Unscorable {case['adapter']} evidence: {detail}")
+                    continue
+                guard()
                 obs.extend(numbers)
                 checks.extend(verdicts)
                 if observation:

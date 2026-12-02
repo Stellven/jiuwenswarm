@@ -65,7 +65,11 @@ The agreed plan names `plan_version`, `required_tests`, `smoke_tests`,
 `profile_s`). Required contract gates cannot disappear. Thresholds match
 `contract.extensions['factory.lab-control'].thresholds` exactly; acceptance
 requires `thresholds_frozen: true`. Values are `{min?, max?, min_speedup?}` per
-declared metric. No production Muse thresholds are invented by this package.
+declared metric. Historical screening checks the selected measurements against
+their absolute bounds and reports the change from the pinned baseline. A
+regression within those bounds can receive `screening_pass`. The
+`min_speedup` threshold applies to paired acceptance measurements. Production
+Muse thresholds must come from the pinned contract.
 
 `lab_task.extensions['factory.lab-control']` carries phase caps, smoke early
 abort, passes, expected telemetry, policy hash, and bound execution context.
@@ -79,7 +83,9 @@ Reports retain `factory.lab-report/1`. An ordinary SHA-256 attachment,
 `verification.evidence_plan_digest(plan)`; `context` and `plan_sha256` itself
 are excluded from hashing. Evidence must copy the sealed `context.run_id` so
 evidence from an earlier run cannot authorize a new request for the same candidate
-and proposal. Missing/invalid evidence fails closed.
+and proposal. The Agent must provide `failure_class`, `readiness` and
+`telemetry` explicitly. An empty telemetry object is valid when the plan
+requests no telemetry. Missing or invalid evidence produces inconclusive feedback.
 
 Telemetry is explicit `ok` with finite non-null JSON, or `unavailable` /
 `not_applicable` with `value: null` and a reason. Missing T3 hooks either produce

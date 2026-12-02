@@ -248,6 +248,26 @@ def test_real_ingest_historical_screening_never_promotes(loop):
     assert verifier.last_problems == []
 
 
+def test_partial_retry_preserves_latest_complete_baseline_measurements(loop):
+    run, history, verifier = loop
+    initial = run()
+    history.pin_baseline('reference', initial['version_id'])
+    # The newer complete sample is slower but still within the configured absolute bound.
+    run(mutate_report=lambda report: report['results'][1].update(samples=[75, 76]))
+    def partial(report):
+        report.update(outcome='partial', results=[], not_run=[dict(test_id='speed', reason='cancelled')])
+    interrupted = run(mutate_report=partial)
+    assert history.get_feedback(initial['version_id']) == interrupted
+    assert interrupted['acceptance_verdict'] == 'inconclusive'
+    feedback = run(baseline='reference')
+    assert feedback['comparison_mode'] == 'historical', verifier.last_problems
+    cell = feedback['baseline_deltas']['client_ttft_ms/p512/speed/C1']
+    assert (cell['base'], cell['candidate']) == (75.5, 25.5)
+    assert history.get_feedback(initial['version_id'], interrupted['proposal_id']) == interrupted
+    isolated = run(mutate_report=partial, mutate_lineage=lambda line: line.update(target_id='spark-team-b'))
+    assert history.get_measurements(isolated['version_id']) == []
+
+
 def test_diagnostic_profile_has_no_scored_thresholds_or_promotion(loop):
     run, _, verifier = loop
     feedback = run(purpose='diagnostic_profiling', profile_only=True)
@@ -267,6 +287,20 @@ def test_real_report_paired_acceptance_and_exact_samples(loop):
                   mutate_evidence=lambda e: e['paired_samples'][0].update(candidate=7))
     assert refused['acceptance_verdict'] == 'inconclusive'
     assert any('raw report samples' in problem for problem in verifier.last_problems)
+
+
+@pytest.mark.parametrize('field', ['telemetry', 'failure_class', 'readiness'])
+def test_acceptance_requires_explicit_control_status_fields(loop, field):
+    run, history, verifier = loop
+    initial = run()
+    history.pin_baseline('reference', initial['version_id'])
+    feedback = run('acceptance_validation', baseline='reference',
+                   mutate_task=lambda task: task['extensions']['factory.lab-control'].update(expected_telemetry={}),
+                   mutate_evidence=lambda evidence: evidence.pop(field))
+    assert feedback['report_validity'] == 'invalid'
+    assert feedback['acceptance_verdict'] == 'inconclusive'
+    assert feedback['machine_readiness'] == 'degraded'
+    assert any(field in problem for problem in verifier.last_problems)
 
 
 @pytest.mark.parametrize('mutation', [
@@ -321,6 +355,7 @@ def test_paired_speedup_direction_comes_from_contract(better, expected):
     lambda e: e.update(plan_sha256='0' * 64),
     lambda e: e.update(run_id='old-run'),
     lambda e: e['telemetry']['L3.step'].update(value=0),
+    lambda e: e['telemetry'].update({'invalid metric id': {'status': 'ok', 'value': 1}}),
 ])
 def test_verified_attachment_still_rejects_control_identity_or_telemetry_errors(loop, mutation):
     run, _, verifier = loop

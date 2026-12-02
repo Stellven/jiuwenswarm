@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from deploy.lab_agent.mailbox_fixture import dispatch_smoke, mailbox_peers, smoke_worker
 from deploy.lab_agent.offline_demo import FixtureBackend, setup
@@ -50,6 +50,14 @@ class RealMailboxTests(unittest.TestCase):
     def step(self):
         self.worker.step(self.request_id)
 
+    def follow(self, max_steps):
+        from jiuwenswarm.lab_agent.muk_worker import follow
+
+        stop = Mock()
+        stop.is_set.side_effect = [False] * max_steps + [True]
+        follow(self.worker, self.request_id, stop)
+        return stop
+
     def thread(self):
         return self.manager.mailbox.thread(self.request_id)
 
@@ -59,6 +67,46 @@ class RealMailboxTests(unittest.TestCase):
         self.assertEqual(self.backend.launches, 1)
         self.step()
         self.assertEqual(self.thread()["state"], "reported")
+
+    def _send_indexed_image(self):
+        release = self.manager.release
+        index = "sha256:" + "a" * 64
+        manifest = self.native["arms"][0]["engine_image"].partition("@")[2]
+        config = "sha256:" + "b" * 64
+
+        def indexed_release(*args, engine, **kwargs):
+            engine = dict(engine, platform="linux/arm64/v8", index_digest=index, config_digest=config)
+            return release(*args, engine=engine, **kwargs)
+
+        with patch.object(self.manager, "release", side_effect=indexed_release):
+            self.send()
+        image = dict(Id=config, Os="linux", Architecture="arm64", Variant="v8")
+        lookup = {manifest: image, index: dict(image, Descriptor={"digest": manifest})}
+        self.worker.docker = lookup.get
+        return lookup[index]
+
+    def test_indexed_image_executes_same_pinned_manifest_and_returns_custody(self):
+        from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
+
+        self._send_indexed_image()
+        self.execute()
+        package = self.manager.mailbox.package(self.request_id)
+        engine = package["release"]["document"]["engine"]
+        image = self.muk.admission(self.request_id)["image"]
+        self.assertEqual(image["platform"], engine["platform"])
+        self.assertEqual(image["local_id"], engine["config"]["digest"])
+        self.assertEqual(image["manifest_digest"], engine["manifest"]["digest"])
+        receipt = receive_spark_report(self.manager, self.task_id, self.request_id, self.request)
+        self.step()
+        self.assertEqual(self.agent.journal.get(self.attempt)["receipt_sha256"], receipt["receipt_sha256"])
+
+    def test_index_with_same_config_and_wrong_child_manifest_cannot_launch(self):
+        selected = self._send_indexed_image()
+        selected["Descriptor"] = {"digest": "sha256:" + "0" * 64}
+        self.assertEqual(self.worker.step(self.request_id), "rejected")
+        self.assertEqual(self.thread()["state"], "rejected")
+        self.assertEqual(self.backend.launches, 0)
+        self.assertIsNone(self.agent.journal.active())
 
     def test_manager_ingests_all_bytes_before_replayed_custody_ack(self):
         from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
@@ -209,6 +257,53 @@ class RealMailboxTests(unittest.TestCase):
         self.assertIsNone(self.agent.journal.get(self.attempt)["receipt_sha256"])
         self.assertEqual(self.thread()["open_questions"], [])
 
+    def test_manager_rejects_unreportable_evidence_budget_before_accepting_an_attempt(self):
+        budget = self.native["budgets"]["evidence_bytes"]
+        self.native["budgets"]["evidence_bytes"] = 1
+        self.send()
+        self.step()
+        thread = self.thread()
+        self.assertEqual(thread["state"], "rejected")
+        self.assertIn("Evidence budget", str(thread["messages"][-1]["body"]))
+        self.assertIsNone(self.agent.journal.active())
+        self.assertEqual(self.backend.launches, 0)
+
+        self.task_id, self.idem = "next-smoke", "feasible-budget"
+        self.native["budgets"]["evidence_bytes"] = budget
+        self.send()
+        self.execute()
+
+    def test_manager_receives_case_error_and_retains_unscorable_response(self):
+        from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
+
+        self.send()
+        case = self.request["cases"][0]
+        reason = "Missing token counts in response"
+        raw = b'{"response": {}}'
+
+        def unscorable_result(request, assets, directory, **callbacks):
+            path = directory / case["arm"] / case["id"] / "response.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(raw)
+            return {"execution_outcome": "partial", "case_errors": {case["arm"]: {case["id"]: reason}}}
+
+        self.step()
+        with patch.object(self.backend, "execute", side_effect=unscorable_result) as execute:
+            self.assertTrue(self.agent.once())
+            execute.assert_called_once()
+        self.step()
+        result = self.manager.report(self.task_id, self.request_id)
+        self.assertTrue(result["valid"], result["problems"])
+        report = result["report"]
+        self.assertEqual(report["outcome"], "partial")
+        self.assertEqual(report["not_run"], [{"test_id": case["id"], "reason": reason}])
+        self.assertEqual((report["results"], report["checks"]), ([], []))
+        raw_file = next(row for row in report["files"] if row["sha256"] == hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.manager.store.artifact_bytes(self.task_id, raw_file["artifact_id"]), raw)
+        ack = receive_spark_report(self.manager, self.task_id, self.request_id, self.request)
+        self.step()
+        self.assertEqual(self.agent.journal.get(self.attempt)["receipt_sha256"], ack["receipt_sha256"])
+
     def test_failed_correctness_check_still_returns_verifiable_evidence(self):
         from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
 
@@ -270,6 +365,115 @@ class RealMailboxTests(unittest.TestCase):
         self.assertEqual(self.agent.journal.get(self.attempt)["receipt_sha256"], ack["receipt_sha256"])
         self.assertEqual(self.thread()["open_questions"], [])
         self.assertEqual(self.backend.launches, 1)
+
+    def test_follow_stops_on_wrong_binding_and_denied_http_token(self):
+        self.send()
+        for field, value, expected in (
+            (self.worker, {"key": "different-key"}, "Operator binding differs"),
+            (self.lab_box, {"token": "invalid-fixture-token"}, "HTTP 401"),
+            (self.lab_box, {"token": self.manager.mailbox.token}, "HTTP 403"),
+        ):
+            with self.subTest(expected=expected), patch.multiple(field, **value):
+                with self.assertLogs("jiuwenswarm.lab_agent.muk_worker", level="ERROR") as logs:
+                    stop = self.follow(2)
+                stop.wait.assert_not_called()
+                self.assertIn("stopped for request " + self.request_id, logs.output[0])
+                self.assertIn(expected, logs.output[0])
+                self.assertFalse(next(iter(value.values())) in logs.output[0])
+                self.assertEqual([m["type"] for m in self.thread()["messages"]], ["request"])
+                self.assertIsNone(self.agent.journal.active())
+
+    def test_unpublished_request_waits_but_other_profile_and_owner_stop(self):
+        self.send()
+        with patch.object(self, "request_id", "labreq-" + "a" * 24):
+            self.follow(1).wait.assert_called_once_with(2)
+
+        with patch.object(self.muk, "profile", "another-spark"):
+            with self.assertLogs("jiuwenswarm.lab_agent.muk_worker", level="ERROR") as logs:
+                self.follow(2).wait.assert_not_called()
+            self.assertIn("different Lab Agent profile", logs.output[0])
+        self.assertEqual(self.thread()["state"], "requested")
+        with patch.object(self.muk, "name", "another-agent"):
+            self.muk.accept(self.request_id)
+        with self.assertLogs("jiuwenswarm.lab_agent.muk_worker", level="ERROR") as logs:
+            self.follow(2).wait.assert_not_called()
+        self.assertIn("Another Lab Agent already owns", logs.output[0])
+        self.assertEqual([m["type"] for m in self.thread()["messages"]], ["request", "accepted"])
+        self.assertIsNone(self.agent.journal.active())
+
+    def test_follow_reconciles_cancel_that_won_the_accept_race(self):
+        self.send()
+        original_accept = self.muk.accept
+
+        def raced_accept(rid, note):
+            self.manager.cancel(self.task_id, rid, "cancelled during admission")
+            self.muk.cancelled(rid)  # A second worker acknowledged the cancellation first.
+            return original_accept(rid, note)
+
+        with patch.object(self.muk, "accept", side_effect=raced_accept):
+            stop = self.follow(3)
+        stop.wait.assert_called_once()
+        self.assertEqual(self.thread()["state"], "cancelled")
+        self.assertIsNone(self.agent.journal.active())
+        self.assertEqual(self.backend.launches, 0)
+
+    def test_follow_stops_on_permanent_local_errors_and_omits_message_contents(self):
+        self.send()
+        for kind in (KeyError, TypeError, RuntimeError, PermissionError, sqlite3.OperationalError):
+            with self.subTest(kind=kind), patch.object(
+                self.worker, "step", side_effect=kind("private detail")
+            ) as step:
+                with self.assertLogs("jiuwenswarm.lab_agent.muk_worker", level="ERROR") as logs:
+                    stop = self.follow(2)
+                stop.wait.assert_not_called()
+                step.assert_called_once_with(self.request_id)
+                self.assertIn(kind.__name__, logs.output[0])
+                self.assertNotIn("private detail", logs.output[0])
+
+    def test_follow_stops_on_persistent_message_conflict(self):
+        self.send()
+        # Posting progress before accepting consistently returns HTTP 409.
+        with patch.object(self.muk, "accept", side_effect=self.muk.progress) as writes:
+            with self.assertLogs("jiuwenswarm.lab_agent.muk_worker", level="ERROR") as logs:
+                stop = self.follow(4)
+        self.assertIn("HTTP 409", logs.output[0])
+        self.assertEqual(writes.call_count, 2)
+        stop.wait.assert_called_once()
+        self.assertEqual(self.thread()["state"], "requested")
+        self.assertEqual(self.backend.launches, 0)
+
+    def test_follow_retries_transient_errors_and_resets_backoff_after_progress(self):
+        from jiuwenswarm.factory.lab_http import RemoteError
+        from jiuwenswarm.lab_agent.service import Deferred
+
+        self.send(approved=False)
+        original_step = self.worker.step
+        events = iter((
+            ConnectionResetError(), RemoteError("GET /v1/requests: 503 busy"), "waiting", Deferred(),
+        ))
+
+        def step(rid):
+            event = next(events, None)
+            if event is None:
+                return original_step(rid)
+            if isinstance(event, ConnectionResetError):
+                # Exercise Muk's RemoteError wrapping a real transport exception.
+                with patch.object(self.lab_box, "_connection") as connection:
+                    connection.return_value.request.side_effect = event
+                    self.lab_box.post(rid, "lab", "accepted", {})
+            if isinstance(event, Exception):
+                raise event
+            return event
+
+        with patch.object(self.worker, "step", side_effect=step):
+            stop = self.follow(6)
+        self.assertEqual(stop.wait.call_args_list, [call(4), call(8), call(2), call(4)])
+        self.assertEqual(self.thread()["state"], "rejected")
+        self.assertIsNone(self.agent.journal.active())
+        # Only the request with the invalid grant was rejected.
+        self.task_id, self.idem = "successor", "approve-successor"
+        self.send()
+        self.execute()
 
     def test_cancel_before_admission_leaves_no_native_attempt(self):
         self.send()

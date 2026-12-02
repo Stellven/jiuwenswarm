@@ -11,6 +11,20 @@ import stat
 from .docker_backend import DOCKER, IMAGE, _command, _docker
 
 
+def _user_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def _group_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
 def inspect_access(service_user="spark-lab", image=None):
     if image is not None and not (
         IMAGE.fullmatch(image) or re.fullmatch(r"sha256:[0-9a-f]{64}", image)
@@ -26,7 +40,7 @@ def inspect_access(service_user="spark-lab", image=None):
     result = {
         "endpoint": DOCKER[-1],
         "architecture": platform.machine(),
-        "invoking_user": pwd.getpwuid(uid).pw_name,
+        "invoking_user": _user_name(uid),
         "uid": uid,
         "effective_group_ids": sorted({os.getegid(), *os.getgroups()}),
         "service_user": service_user,
@@ -45,11 +59,11 @@ def inspect_access(service_user="spark-lab", image=None):
         sock = os.stat(DOCKER[-1].removeprefix("unix://"))
         result["socket"] = {
             "is_socket": stat.S_ISSOCK(sock.st_mode),
-            "owner": pwd.getpwuid(sock.st_uid).pw_name,
-            "group": grp.getgrgid(sock.st_gid).gr_name,
+            "owner": _user_name(sock.st_uid),
+            "group": _group_name(sock.st_gid),
             "mode": format(stat.S_IMODE(sock.st_mode), "04o"),
         }
-    except (OSError, KeyError) as exc:
+    except OSError as exc:
         result["errors"].append(str(exc)[:300])
     try:
         result["client_version"] = _command(["docker", "--version"]).decode().strip()

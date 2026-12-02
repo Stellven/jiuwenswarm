@@ -50,3 +50,12 @@ sealed plan. The model-score mapping applies to the ordinary factory mailbox.
 Spark collection verifies HTTP attachment bytes before immutable registration and can retry an interrupted transfer under the original lease. [Transport and scoring verification](../../../../specs/lab-control-v04/tasks.md#repeated-transport-docker-and-scoring-verification).
 
 The ordinary model mailbox uses strict integer workload and token fields when verifying native llama-benchy measurements. [December 2 verification](../../../../specs/lab-control-v04/tasks.md#december-2-pre-pr-checks).
+
+When an individual model case cannot produce a score, the Agent retains its
+raw output and returns its reason in the native report and the factory
+report's `not_run` entry. The Manager-side Spark receipt verifier uses the
+same projection as the Agent. Deploy them together when updating this path.
+
+Control acceptance requires explicit telemetry, failure class and readiness.
+An empty retry stays in Lab history. Historical screening uses the latest
+eligible measured baseline for the pinned version.

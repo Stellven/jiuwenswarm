@@ -128,6 +128,7 @@ class PolicyAndCacheTests(unittest.TestCase):
             self.admit()
             self.assertEqual(asset_digests(self.request), [input_digest])
         for mutate in (
+            lambda r: r["budgets"].update(evidence_bytes=(256 << 10) - 1),
             lambda r: r["cases"][0]["config"].update(extra=True),
             lambda r: r["cases"][0].update(adapter="smoke"),
             lambda r: r["cases"][0].update(checks=[]),

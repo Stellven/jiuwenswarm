@@ -191,6 +191,75 @@ All four custody receipts matched the Agent journal and the target returned to
 ready. Docker was simulated. A separate cache check changed one byte in a
 run record and confirmed rejection before execution.
 
+### PR 32 review fixes
+
+Starting from `db50aeeb7`, the request-bound mailbox follower stops and logs
+permanent binding or authorization errors. A temporary transport failure or
+SQLite lock can still be retried. A message-post conflict gets one chance to
+read the updated mailbox state.
+
+For model requests, a case with invalid output can return a reason alongside
+its retained evidence. Independent cases continue. A required case error
+makes an otherwise finished attempt partial. Cancellation, expired deadlines
+and Docker infrastructure failures still stop the attempt. The Docker access
+diagnostic can display numeric user and group IDs when the host lacks names.
+
+Two CPU probe requests over HTTP and two over HTTPS ran with a simulated
+Docker CLI. Each returned nine verified attachments and a custody receipt
+matching the Agent journal. Each target returned to ready. A separate HTTP
+regression returned an unscorable model response and its reason to the
+Manager and confirmed custody of the original bytes. In a two-case HTTP
+fixture, the Manager returned `partial` with the first case in `not_run`,
+a passing check and three measurements for the second case, and an
+acknowledged custody receipt.
+
+The Agent suite passed 184 tests and skipped the opt-in live Docker test.
+All 414 selected factory Lab tests passed. The older pinned Muk runtime
+also passed 21 mailbox integration tests and three Docker probe exchange
+tests. A read-only diagnostic reached the host Docker daemon. Numeric
+UID/GID fallback used simulated missing account records.
+
+### PR 32 merge validation against M2
+
+The local branch includes M2 `372c4cbf0`, which adds the RSI reproduction
+handoff. Relative to that base the only edit to an existing M2 file is an
+extra package-data entry for the Lab Control README. The Agent, Lab Control
+implementation and their tests are additions.
+
+The Manager requires explicit readiness, failure class and telemetry before
+accepting control evidence. An empty retry stays in history and preserves the
+last measured baseline for the same version. The Spark receipt verifier also
+checks a successful artifact-only model case against its saved bytes. Model
+capture reserves space for the report and charges telemetry as it is written.
+Requests with insufficient evidence budgets are rejected before execution.
+
+The image admission regressions use the real HTTP mailbox and simulated
+Docker metadata. An optional OCI index must select the approved child
+manifest and configuration on the requested platform. The tests cover both
+matching and mismatched child digests. Physical image selection, container
+cleanup under the service identity, and a cross-host GPU run require separate
+deployment qualification.
+
+| Verification | Observed result |
+| --- | --- |
+| Agent suite | 193 passed. The opt-in physical Docker test was skipped. |
+| Factory Lab and Manager suites | 419 passed. |
+| Compatibility with Muk's pinned runtime | 24 mailbox tests and three probe exchanges passed. |
+| Current Manager–Agent handoff | Two CPU fixture requests over HTTP and two over HTTPS. All four returned nine hash-verified attachments, a matching custody receipt and a ready target. |
+| Model scoring and retry | 24 HTTP exchanges with synthetic model responses, including 13 expected passes and 11 expected failures. All 240 stored objects verified. Replaying each receipt preserved the original execution. |
+| RSI on the new M2 base | 133 JavaScript tests and 15 Python integration tests passed. The JavaScript inspection tests required Git supporting `--no-lazy-fetch` on this host. |
+
+The v0.4 browser fixture preserved its run ID and receipts when refreshed
+during execution and after completion. The built wheel matched 39 checked
+Lab modules, schemas and other runtime files byte for byte.
+
+In the first complete Factory run on the locally merged branch, 3,103 tests
+passed, 24 failed, 15 had setup errors and three were skipped. All 39
+failures and setup errors reproduced on clean M2 `372c4cbf0`. Five passed
+when rerun with the pinned llama.cpp source or OpenJiuwen runtime. The
+other 34 comprised 31 cases requiring external capsule patch files and
+three existing Planner or Studio test expectations.
+
 ## Final acceptance — 2026-12-01
 
 **Step 1 is COMPLETE and ACCEPTED under the user's explicit final acceptance

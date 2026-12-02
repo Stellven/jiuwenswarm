@@ -13,6 +13,7 @@ from statistics import median
 
 from ..lab_manager import admission_problems, report_problems
 from .history import HistoryStore, canonical, compatibility_problems, digest, record_ingest
+from .interfaces import ControlError, identifier
 
 EVIDENCE_FILE = 'control-evidence.json'
 FAILURES = {'none', 'build_failed', 'smoke_failed', 'test_failed', 'contaminated', 'infra_failed'}
@@ -40,6 +41,11 @@ def telemetry_problems(telemetry: dict, expected: dict) -> list[str]:
         if name not in telemetry:
             found.append(f'telemetry/{name}: missing explicit status')
     for name, entry in telemetry.items():
+        try:
+            identifier(name, 'telemetry metric')
+        except ControlError as exc:
+            found.append(str(exc))
+            continue
         if not isinstance(entry, dict) or entry.get('status') not in ('ok', 'unavailable', 'not_applicable'):
             found.append(f'telemetry/{name}: expected ok, unavailable or not_applicable')
             continue
@@ -372,13 +378,13 @@ class ReportVerifier:
                                   proposal_id=request['proposal_id']).items():
             if context.get(key) != expected:
                 found.append(f'context/{key}: differs from the selected history and request')
-        telemetry = evidence.get('telemetry', {})
+        telemetry = evidence.get('telemetry')
         found += telemetry_problems(telemetry, plan.get('expected_telemetry', {}))
-        failure = evidence.get('failure_class', 'none')
+        failure = evidence.get('failure_class')
         if not isinstance(failure, str) or failure not in FAILURES:
             found.append('failure_class: unknown class')
             failure = 'none'
-        readiness = evidence.get('readiness', 'ready')
+        readiness = evidence.get('readiness')
         if readiness not in ('ready', 'degraded'):
             found.append('readiness: expected ready or degraded')
             readiness = 'degraded'

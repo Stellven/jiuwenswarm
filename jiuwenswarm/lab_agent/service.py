@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .assets import digest as payload_digest, instant
+from .assets import canonical_bytes, digest as payload_digest, instant
 from .policy import asset_digests
 from . import probe_contract
 from .evidence import manifest_digest, validate_manifest
@@ -316,7 +316,7 @@ class SparkAgent:
                     "reason": str(exc)[:1024],
                 }
         frozen = journal.begin_finalization(attempt)
-        if frozen["cancel_requested"] and result["execution_outcome"] == "completed":
+        if frozen["cancel_requested"] and result["execution_outcome"] in ("completed", "partial"):
             result["execution_outcome"] = "cancelled"
         result["verified_inputs"] = verified_inputs
         if self.policy.config["docker"].get("mode") == probe_contract.MODE:
@@ -357,7 +357,14 @@ def build_report(request, generation, result, cleanup, directory):
                 problems.append(f"Wrong row identity {identity}")
     expected = set()
     failed = False
+    case_errors = result.get("case_errors", {})
     for case in request["cases"]:
+        case_error = case_errors.get(case["arm"], {}).get(case["id"])
+        common_reason = case_error or result.get("reason")
+        if common_reason and len(canonical_bytes(common_reason)) > 1024:
+            # Preserve the full diagnostic once. JSON escaping can otherwise
+            # repeat several KiB for every missing result in a large plan.
+            common_reason = "See case_errors in the native report." if case_error else "See reason in the native report."
         for group, key in [("metrics", "metric"), ("checks", "check")]:
             for name in case[group]:
                 identity = (case["arm"], case["id"], key, name)
@@ -366,7 +373,7 @@ def build_report(request, generation, result, cleanup, directory):
                 if not row or row.get("status") == "unavailable":
                     reason = (
                         (row or {}).get("reason")
-                        or result.get("reason")
+                        or common_reason
                         or (f"No scored result. Execution outcome: {result['execution_outcome']}.")
                     )
                     missing.append(
@@ -396,7 +403,7 @@ def build_report(request, generation, result, cleanup, directory):
                         "arm": case["arm"],
                         "case": case["id"],
                         "kind": "artifact",
-                        "reason": "Requested regular artifact absent at finalization",
+                        "reason": common_reason if case_error else "Requested regular artifact absent at finalization",
                         "name": name,
                         "required": case["required"],
                     }
@@ -404,7 +411,10 @@ def build_report(request, generation, result, cleanup, directory):
     if lookup.keys() - expected:
         problems.append("Unexpected observation/check rows")
     outcome = result["execution_outcome"]
-    if outcome == "completed" and any(x["required"] for x in missing):
+    required_case_error = any(
+        case["required"] and case["id"] in case_errors.get(case["arm"], {}) for case in request["cases"]
+    )
+    if outcome == "completed" and (required_case_error or any(x["required"] for x in missing)):
         outcome = "partial"
     requested_checks = any(case["checks"] for case in request["cases"])
     check_outcome = (
@@ -441,6 +451,7 @@ def build_report(request, generation, result, cleanup, directory):
         "observations": result.get("observations", []),
         "runtime": result.get("runtime", {}),
         "missing": missing,
+        **({"case_errors": case_errors} if case_errors else {}),
         "problems": problems,
         "reason": result.get("reason"),
         "finalizing_utc": utc(),
@@ -484,6 +495,15 @@ def verify_received_report(request, report, manifest, objects=None):
     files = validate_manifest(manifest, request["attempt_id"])
     expected, missing, actual, seen = set(), set(), {}, set()
     required = {(c["arm"], c["id"]): c["required"] for c in request["cases"]}
+    case_errors = report.get("case_errors", {})
+    if not isinstance(case_errors, dict):
+        raise ValueError("Invalid case errors")
+    for arm, errors in case_errors.items():
+        if not isinstance(errors, dict) or not errors:
+            raise ValueError("Invalid case errors")
+        for case_id, reason in errors.items():
+            if (arm, case_id) not in required or not isinstance(reason, str) or not reason.strip():
+                raise ValueError("Unbound case error or missing reason")
     for c in request["cases"]:
         for field, kind in [("metrics", "metric"), ("checks", "check"), ("artifacts", "artifact")]:
             expected.update((c["arm"], c["id"], kind, name) for name in c[field])
@@ -543,7 +563,11 @@ def verify_received_report(request, report, manifest, objects=None):
     if present & missing or present | missing != expected:
         raise ValueError("Incomplete or unexpected case coverage")
     for c in request["cases"]:
-        case_missing = any(key[:2] == (c["arm"], c["id"]) for key in missing)
+        key = (c["arm"], c["id"])
+        errored = c["id"] in case_errors.get(c["arm"], {})
+        if errored and any(row_key[:2] == key for row_key in actual):
+            raise ValueError("Case with an execution or scoring error has scored results")
+        case_missing = errored or any(row_key[:2] == key for row_key in missing)
         if case_missing and c["required"] and report["execution_outcome"] == "completed":
             raise ValueError("Completed report missing required work")
     check_verdicts = [row["status"] for key, row in actual.items() if key[2] == "check"]
@@ -581,11 +605,25 @@ def verify_received_report(request, report, manifest, objects=None):
                 path.symlink_to(objects / ref["sha256"])
             for c in request["cases"]:
                 recorded = [r for k, r in actual.items() if k[:2] == (c["arm"], c["id"])]
-                if not recorded:
+                if recorded:
+                    window = recorded[0]["sampling_window"]
+                    started, finished = window["started_utc"], window["finished_utc"]
+                elif (
+                    c["artifacts"] and not c["metrics"] and not c["checks"]
+                    and report["execution_outcome"] in ("completed", "partial")
+                    and c["id"] not in case_errors.get(c["arm"], {})
+                    and not any(key[:2] == (c["arm"], c["id"]) for key in missing)
+                ):
+                    # The adapter validates the saved bytes even when the request
+                    # selected no rows. No observation needs a sampling window.
+                    started = finished = None
+                else:
                     continue
-                window = recorded[0]["sampling_window"]
                 scorer = probe_contract.score_probe if c["adapter"] == probe_contract.ADAPTER else score_case
-                observations, checks = scorer(request, c, root, window["started_utc"], window["finished_utc"])
+                try:
+                    observations, checks = scorer(request, c, root, started, finished)
+                except (LookupError, TypeError, ValueError, AttributeError, OverflowError, RecursionError) as exc:
+                    raise ValueError(f"Unscorable stored evidence for {c['arm']}/{c['id']}") from exc
                 for row in observations + checks:
                     field = "metric" if "metric" in row else "check"
                     if actual.get((c["arm"], c["id"], field, row[field])) != row:

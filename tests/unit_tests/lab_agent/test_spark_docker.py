@@ -25,6 +25,269 @@ PROFILE = {"docker": {"owner": "spark", "log_bytes": 4096, "stop_grace_s": 1}}
 
 
 class DockerBoundaryTests(TestCase):
+    def _run_case_sequence(
+        self, root, failure, *, required=True, artifact_only=False, native=False, diagnostic=False
+    ):
+        from deploy.lab_agent.offline_demo import setup
+        from jiuwenswarm.lab_agent.assets import digest
+        from jiuwenswarm.lab_agent.evidence import model_report_reserve
+        from jiuwenswarm.lab_agent.receiver import FixtureReceiver
+        from jiuwenswarm.lab_agent.service import verify_received_report
+
+        request, cfg, agent = setup(root, None)
+        before = request["cases"][0]
+        subject = {**before, "id": "bad", "required": required}
+        if native:
+            subject.update(
+                adapter="infer-check",
+                version="0.2.6",
+                scorer_revision="0.2.6",
+                config={"runs": 2, "max_tokens": 4, "prompt": "Return OK"},
+                metrics=["determinism_score"],
+                checks=["identical_outputs"],
+                artifacts=["determinism.json"],
+            )
+            cfg["adapters"]["infer-check"] = subject["version"]
+        if artifact_only:
+            subject.update(metrics=[], checks=[], scorer_revision=None)
+        request["cases"] = [before, subject, {**before, "id": "after"}]
+        if failure == "capture shares budget":
+            request["budgets"]["evidence_bytes"] = model_report_reserve(request["cases"]) + (12 << 10)
+        if diagnostic:
+            request["cases"][-1]["adapter"] = "nsys"
+            request["cases"][-1]["artifacts"] = ["response.json", "trace.nsys-rep"]
+            cfg["adapters"]["nsys"] = "1"
+            cfg["docker"]["profile_image"] = cfg["docker"]["engine_image"]
+        request["policy_sha256"] = agent.policy.security_digest()
+        request["contract_sha256"] = digest(
+            {k: request[k] for k in ("schema", "policy_sha256", "cases", "arms", "budgets")}
+        )
+        request["package_sha256"] = digest(
+            {k: request[k] for k in ("contract_sha256", "target", "request_id")}
+        )
+        cfg["grants"][request["authorization"]]["request_sha256"] = digest(request)
+        agent.backend = backend = docker.DockerBackend(cfg)
+        backend.conf.update(driver_version="1.0", gpu_name="NVIDIA GB10")
+        host = {
+            "ready": True,
+            "reasons": [],
+            "adapter_versions": cfg["adapters"],
+            "image_ids": {"engine": ID, "client": ID, "profile": ID},
+        }
+        calls = []
+        profile_events = []
+        created = iter(["1" * 64, "2" * 64, "3" * 64, "4" * 64])
+        raw = json.dumps(
+            {
+                "request": {"prompt": "Return OK", "n_predict": 4},
+                "response": {
+                    "content": "OK",
+                    "tokens_evaluated": 2,
+                    "tokens_predicted": 1,
+                    "truncated": False,
+                },
+                "latency_s": 0.125,
+            }
+        ).encode()
+
+        run_subprocess = docker._command
+
+        def cli(*args, **kwargs):
+            if args[:2] in (("network", "create"), ("container", "create")):
+                return next(created).encode()
+            if args[:2] == ("exec", "-i"):
+                output = Path(kwargs["out"].name)
+                case_id = output.parent.name
+                calls.append(case_id)
+                if case_id == "after" and failure == "rejected diagnostic":
+                    raise docker.CommandError("lab-case: HTTP 422", returncode=65)
+                if case_id == "bad" and failure == "cancel":
+                    agent.journal.cancel(request["attempt_id"])
+                    kwargs["guard"]()
+                if case_id == "bad" and isinstance(failure, Exception):
+                    raise failure
+                if case_id == "bad" and failure == "capture shares budget":
+                    room = docker._remaining(output.parents[2], request["budgets"]["evidence_bytes"])
+                    initial_limit = room - model_report_reserve(request["cases"])
+                    clock = time.monotonic
+                    # Advance one sampling tick inside the real subprocess reader.
+                    with mock.patch.object(time, "monotonic", side_effect=lambda: clock() + 2):
+                        return run_subprocess(
+                            [sys.executable, "-c", "import os,sys; os.write(1,b'x'*int(sys.argv[1]))", str(initial_limit)],
+                            **kwargs,
+                        )
+                if case_id == "bad" and failure == "malformed":
+                    kwargs["out"].write(b"{")
+                else:
+                    kwargs["out"].write(raw)
+            elif args[2:4] == ("nsys", "stop"):
+                profile_events.append("stop")
+            elif args[0] == "exec" and args[-1] == "/work/trace.nsys-rep" and "cat" in args:
+                profile_events.append("collect")
+                self.assertEqual(args[1], "4" * 64)
+                kwargs["out"].write(b"NVIDIA Tegra Profiler Report " + b"fixture")
+            elif args[0] == "exec" and args[-1] == "test ! -f /work/exited || echo exited":
+                return b"exited"
+            elif args[2:4] == ("nsys", "export"):
+                profile_events.append("export")
+            elif args[0] == "exec" and "CUPTI_ACTIVITY_KIND_KERNEL" in args[-1]:
+                self.assertEqual(profile_events, ["stop", "collect", "export"])
+                return b"0" if failure in ("empty trace", "rejected diagnostic") else b"7"
+            elif args[0] == "exec" and args[-1] == "/work/bad/determinism.json":
+                raise docker.CommandError("lab-case: missing file", returncode=66)
+            return b""
+
+        inspected = {"Internal": True, "State": {"Running": True, "Pid": 42}}
+        with (
+            mock.patch.object(backend, "_configured"),
+            mock.patch.object(backend, "_salvage"),
+            mock.patch.object(backend, "_shutdown_engine"),
+            mock.patch.object(backend, "doctor", return_value=host),
+            mock.patch.object(backend, "_gpu"),
+            mock.patch.object(backend, "ownership_inventory", return_value=[]),
+            mock.patch.object(backend, "_effective_limits", return_value={}),
+            mock.patch.object(
+                backend, "cleanup", return_value={"machine_readiness": "ready", "cleanup_status": "clean"}
+            ),
+            mock.patch.object(docker, "_owned", return_value=inspected),
+            mock.patch.object(docker, "_docker", side_effect=cli),
+            mock.patch.object(docker, "_command", return_value=b"0"),
+            mock.patch.object(docker.telemetry, "available_memory", return_value=2**32),
+            mock.patch.object(docker.telemetry, "sample", return_value={}),
+        ):
+            agent.submit(request)
+            self.assertTrue(agent.once())
+
+        attempt = request["attempt_id"]
+        report = agent.evidence.pending_report(attempt)
+        manifest = agent.evidence.manifest(attempt)
+        receiver = FixtureReceiver(root / "receiver")
+        ack = receiver.receive(
+            attempt,
+            manifest,
+            agent.evidence.open_artifact,
+            verify_report=lambda r: verify_received_report(request, r, manifest, receiver.objects),
+        )
+        self.assertEqual(ack["attempt_id"], attempt)
+        return report, calls, {f["name"]: f for f in manifest["artifacts"]}
+
+    def test_malformed_case_retains_raw_bytes_and_independent_results(self):
+        from hashlib import sha256
+
+        for required in (True, False):
+            for artifact_only in (True, False):
+                with (
+                    self.subTest(required=required, artifact_only=artifact_only),
+                    TemporaryDirectory() as tmp,
+                ):
+                    report, calls, files = self._run_case_sequence(
+                        Path(tmp),
+                        "malformed",
+                        required=required,
+                        artifact_only=artifact_only,
+                    )
+                    self.assertEqual(calls, ["example-case", "bad", "after"])
+                    self.assertEqual(report["execution_outcome"], "partial" if required else "completed")
+                    self.assertEqual([row["case"] for row in report["checks"]], ["example-case", "after"])
+                    self.assertEqual(len(report["observations"]), 6)
+                    self.assertEqual(files["single/bad/response.json"]["sha256"], sha256(b"{").hexdigest())
+                    reason = report["case_errors"]["single"]["bad"]
+                    self.assertIn("Unscorable smoke evidence:", reason)
+                    self.assertEqual(len(report["missing"]), 0 if artifact_only else 4)
+                    self.assertTrue(all(row["reason"] == reason for row in report["missing"]))
+
+    def test_client_data_error_and_missing_native_file_preserve_later_cases(self):
+        for native, failure, reason in [
+            (
+                False,
+                docker.CommandError("private raw stderr\nlab-case: HTTP 422", returncode=65),
+                "Engine rejected case input (HTTP 422)",
+            ),
+            (True, None, "Missing client evidence: determinism.json"),
+        ]:
+            with self.subTest(native=native), TemporaryDirectory() as tmp:
+                report, calls, files = self._run_case_sequence(Path(tmp), failure, native=native)
+                self.assertEqual(calls, ["example-case", "bad", "after"])
+                self.assertEqual(report["execution_outcome"], "partial")
+                self.assertEqual(report["case_errors"]["single"]["bad"], reason)
+                self.assertTrue(all(row["reason"] == reason for row in report["missing"]))
+                artifact = "determinism.json" if native else "response.json"
+                self.assertIn(f"single/bad/{artifact}.partial", files)
+                self.assertNotIn(f"single/bad/{artifact}", files)
+
+    def test_system_failures_end_attempt_and_preserve_completed_case(self):
+        for failure, expected in [
+            (docker.CommandError("daemon unavailable"), "failed"),
+            (docker.CommandError("unrecognized exit", returncode=65), "failed"),
+            (ValueError("command output exceeds byte budget"), "failed"),
+            (TimeoutError("case deadline exceeded"), "timed_out"),
+            ("cancel", "cancelled"),
+        ]:
+            with self.subTest(failure=failure), TemporaryDirectory() as tmp:
+                report, calls, _ = self._run_case_sequence(Path(tmp), failure)
+                self.assertEqual(calls, ["example-case", "bad"])
+                self.assertEqual(report["execution_outcome"], expected)
+                self.assertEqual([row["case"] for row in report["checks"]], ["example-case"])
+
+    def test_telemetry_and_streamed_output_share_one_evidence_budget(self):
+        with TemporaryDirectory() as tmp:
+            report, calls, files = self._run_case_sequence(Path(tmp), "capture shares budget")
+        self.assertEqual(calls, ["example-case", "bad"])
+        self.assertEqual(report["execution_outcome"], "failed")
+        self.assertIn("command output exceeds byte budget", report["reason"])
+        raw = sum(ref["size"] for name, ref in files.items() if name != "report.json")
+        self.assertEqual(raw, 12 << 10)
+        self.assertGreater(files["single/bad/response.json.partial"]["size"], 0)
+
+    def test_separate_final_diagnostic_retains_native_capture_and_independent_scores(self):
+        for failure in ("malformed", "empty trace", "rejected diagnostic"):
+            with self.subTest(failure=failure), TemporaryDirectory() as tmp:
+                report, calls, files = self._run_case_sequence(Path(tmp), failure, diagnostic=True)
+                self.assertEqual(calls, ["example-case", "bad", "after"])
+                self.assertIn("single/after/trace.nsys-rep", files)
+                self.assertIn("single/after/capture.json", files)
+                self.assertEqual(report["execution_outcome"], "partial")
+                if failure == "rejected diagnostic":
+                    self.assertEqual(report["case_errors"]["single"]["after"], "Engine rejected case input (HTTP 422)")
+                    self.assertIn("single/after/response.json.partial", files)
+                    self.assertNotIn("single/after/response.json", files)
+                    self.assertEqual([row["case"] for row in report["checks"]], ["example-case", "bad"])
+                    self.assertFalse(any(row["case"] == "after" for row in report["observations"]))
+                elif failure == "empty trace":
+                    self.assertEqual(
+                        report["case_errors"]["single"]["after"], "Capture contains no CUDA kernel activity"
+                    )
+                else:
+                    self.assertEqual([row["case"] for row in report["checks"]], ["example-case", "after"])
+
+    def test_pinned_client_exit_codes_distinguish_case_input_from_service_failure(self):
+        scripts = [
+            ("import json; json.loads('!')", 65, "lab-case: invalid JSON"),
+            (
+                "from urllib.error import HTTPError; raise HTTPError('example', 400, '', {}, None)",
+                65,
+                "lab-case: HTTP 400",
+            ),
+            (
+                "from urllib.error import HTTPError; raise HTTPError('example', 503, '', {}, None)",
+                1,
+                "HTTP Error 503",
+            ),
+            ("raise TimeoutError('engine unavailable')", 1, "TimeoutError"),
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "client.py"
+            path.write_text("import sys; print(sys.argv[1], sys.stdin.read())")
+            cmd = [sys.executable, "-c", docker._CLIENT_ENTRY, str(path), "smoke"]
+            self.assertEqual(docker._command(cmd, data=b"payload"), b"smoke payload\n")
+            for source, code, detail in scripts:
+                with self.subTest(detail=detail):
+                    path.write_text(source)
+                    with self.assertRaises(docker.CommandError) as error:
+                        docker._command(cmd)
+                    self.assertEqual(error.exception.returncode, code)
+                    self.assertIn(detail, str(error.exception))
+
     def test_unconfigured_doctor_never_probes_gpu(self):
         with mock.patch.object(docker, "_command", side_effect=AssertionError):
             self.assertFalse(docker.DockerBackend({}).doctor()["ready"])

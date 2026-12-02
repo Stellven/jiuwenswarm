@@ -21,13 +21,13 @@ To test the working-tree v0.4 Manager and Agent together from a browser, run the
 
 ## Watch one fresh mailbox run in a browser
 
-From the repository root on Spark, use a Python interpreter with the pinned mailbox test dependencies (PyYAML and jsonschema). On the development host:
+Activate a Python 3.12 environment with PyYAML and jsonschema. From the repository root on Spark, start the single-request viewer:
 
 ```bash
-PYTHON=/tmp/jiuwen-m2-lab-verify/bin/python deploy/lab_agent/start_mailbox_demo.sh
+PYTHON=python deploy/lab_agent/start_mailbox_demo.sh --port 5175
 ```
 
-In a VS Code Remote SSH window, forward **5176** from the Ports panel and open the forwarded address. Click **Start a run**. The page follows one new request through the real Manager, HTTP mailbox, Agent journal, returned report and evidence receipt. Click a stage to inspect its data. Refreshing the page reconnects to the same run. Another click after completion starts a new request with its own identifiers.
+In a VS Code Remote SSH window, forward **5175** from the Ports panel and open the forwarded address. Both walkthroughs use this port, so run one viewer at a time. Click **Start a run**. The page follows one new request through the real Manager, HTTP mailbox, Agent journal, returned report and evidence receipt. Click a stage to inspect its data. Refreshing the page reconnects to the same run. Another click after completion starts a new request with its own identifiers.
 
 The engine response and inference metrics come from a CPU fixture. A short presentation pause between actions gives the browser time to show each handoff. The start command prints the local evidence directory. The viewer binds to loopback and exits with Ctrl+C.
 

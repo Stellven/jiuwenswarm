@@ -15,6 +15,16 @@ MAX_METADATA = 2 * 1024 * 1024
 MANIFEST = "manifest.json"
 
 
+def model_report_reserve(cases):
+    """Bytes retained for sealing after collecting model outputs and cleanup logs."""
+    outputs = sum(len(case.get(group, ())) for case in cases for group in ("metrics", "checks", "artifacts"))
+    # A native observation or missing-result row includes repeated request/case
+    # identities and provenance. Each case may also carry a separate 1,024-char
+    # diagnostic (up to 6 KiB JSON-escaped) and a verified input reference.
+    # Preserve the existing 64 KiB reserve for small plans.
+    return max(64 << 10, (16 + 8 * len(cases) + 2 * outputs) << 10)
+
+
 def manifest_digest(manifest):
     return hashlib.sha256(canonical(manifest)).hexdigest()
 
