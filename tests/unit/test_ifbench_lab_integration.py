@@ -125,7 +125,9 @@ def _make_synthetic_bundle(root: Path) -> tuple[Path, Path]:
     rev4 = root / 'rev4'
     rev4.mkdir(parents=True)
     (rev4 / 'coverage-rev4.json').write_text(json.dumps({
-        'L0.time_to_ready': {'status': 'ok', 'value': 283.5},
+        'L0.time_to_ready': {'status': 'ok', 'value': 283.5, 'evidence': 'runs/formal/telemetry.jsonl'},
+        'L0.weight_load': {'status': 'ok', 'value': {'seconds': 283.5, 'start': 'cold'},
+                           'evidence': 'runs/formal/telemetry.jsonl'},
         'M.gpu_working_set': {'status': 'ok', 'value': 45.66},
         'M.host_memory': {'status': 'ok', 'value': {'anonymous': 0.22}},
         'M.mem_available_min': {'status': 'ok', 'value': 70.64},
@@ -313,6 +315,7 @@ def test_command_adapter_end_to_end_with_m2_lab_agent(tmp_path):
     _schema_validator('lab-package-1.schema.json').validate(package)
     request_id = 'labreq-2026112600000001'
     mailbox.open_request(request_id, package)
+    mailbox.post(request_id, 'factory', 'request')
     bundle_dir, rev4_dir = _make_synthetic_bundle(tmp_path)
 
     cmd = (
@@ -934,8 +937,251 @@ def _standard_measured_run(root: Path, run_id: str = 'formal') -> Path:
             't_send_monotonic': start, 't_send_unix': start, 't_done_unix': start + elapsed,
             'finish_reason': 'length', 'text': 'synthetic measured output', 'events': [],
         })
+    ruler_inputs = [json.loads(line) for line in
+                    (REPO / 'benchmarks/ifbench/data/compact-ruler-inputs.jsonl').read_text(encoding='utf-8').splitlines()]
+    for name, start, maximum, prompts, inputs in (
+        ('gsm8k', 101, 1024, ['question one', 'question two', 'question three'], [512] * 3),
+        ('ruler', 121, 128, [row['prompt'] for row in ruler_inputs], [1892, 2044]),
+        ('infer', 141, 512, ['determinism fixture'] * 2, [64] * 2),
+    ):
+        for index, (prompt, tokens) in enumerate(zip(prompts, inputs)):
+            body = {'prompt': prompt, 'max_tokens': maximum, 'temperature': 0, 'cache_prompt': False}
+            if name == 'ruler':
+                body['stop'] = ['\nQuestion:']
+            elif name == 'infer':
+                body.update(seed=1234, reasoning_effort='low')
+            rows.append({'request_id': f'{name}-{index}', 'request': body,
+                         'ok': True, 'http_status': 200, 'finish_reason': 'stop', 'error': None,
+                         'input_tokens': tokens, 'output_tokens': 16, 'text': 'synthetic answer',
+                         'e2e_output_tok_s': 16.0, 'token_count_source': 'usage.completion_tokens',
+                         't_send_unix': start + index * 2, 't_done_unix': start + index * 2 + 1,
+                         't_send_monotonic': start + index * 2, 'elapsed_s': 1, 'timings': {}})
     (run / 'requests.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
     return run
+
+
+def _rewrite_requests(run: Path, change) -> None:
+    path = run / 'requests.jsonl'
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    change(rows)
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+
+
+@pytest.mark.parametrize('name,index,metric,gate', [
+    ('gsm8k_sample', 1, 'gsm8k_exact_match', 'gsm8k_gate'),
+    ('ruler_sample', 2, 'ruler_match', 'ruler_gate'),
+    ('infer_check_sample', 3, 'determinism_score', 'determinism_gate'),
+])
+@pytest.mark.parametrize('bad', ['missing', 'extra', 'duplicate_id', 'failed', 'truncated',
+                                 'cached', 'temperature', 'max_tokens', 'outside_window'])
+def test_compact_quality_requires_complete_matching_raw_workload(tmp_path, name, index, metric, gate, bad):
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics, build_lab_report
+    run = _standard_measured_run(tmp_path)
+    benchmark = json.loads((run / 'report.json').read_text())['benchmarks'][index]
+
+    def change(rows):
+        group = [row for row in rows if benchmark['t_start'] <= row['t_send_unix'] <= benchmark['t_end']]
+        row = group[0]
+        if bad == 'missing':
+            rows.remove(row)
+        elif bad == 'extra':
+            rows.append({**row, 'request_id': 'extra-request'})
+        elif bad == 'duplicate_id':
+            row['request_id'] = group[1]['request_id']
+        elif bad == 'failed':
+            row['ok'] = False
+        elif bad == 'truncated':
+            row['finish_reason'] = 'length'
+        elif bad == 'cached':
+            row['request']['cache_prompt'] = True
+        elif bad == 'temperature':
+            row['request']['temperature'] = 0.8
+        elif bad == 'max_tokens':
+            row['request']['max_tokens'] = 16
+        else:
+            row['t_done_unix'] = benchmark['t_end'] + 1
+
+    _rewrite_requests(run, change)
+    bundle = _standard_bundle(tmp_path, [run])
+    assert verify(bundle)['ok']
+    extracted = _extract_bundle_metrics(bundle)
+    assert metric not in extracted['metrics'] and gate not in extracted['checks']
+    assert len(extracted['checks']) == 2, 'unaffected quality groups remain usable'
+    package, _ = _write_package(tmp_path, _quality_and_speed_task())
+    body = build_lab_report(package, extracted)
+    assert body['outcome'] == 'partial'
+    assert {row['test_id'] for row in body['not_run']} == {package['lab_task']['tests'][index]['id']}
+
+
+@pytest.mark.parametrize('bad', ['gsm_count', 'gsm_duplicate_prompt', 'ruler_20k', 'ruler_wrong_task',
+                                 'infer_distinct_prompts', 'infer_distinct_replies', 'infer_seed',
+                                 'infer_reasoning', 'missing_tool_output', 'score_mismatch'])
+def test_compact_quality_cross_checks_counts_context_and_tool_evidence(tmp_path, bad):
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    run = _standard_measured_run(tmp_path)
+    def change(rows):
+        if bad == 'gsm_duplicate_prompt':
+            rows[4]['request']['prompt'] = rows[3]['request']['prompt']
+        elif bad == 'ruler_20k':
+            rows[6]['input_tokens'] = 20000
+        elif bad == 'ruler_wrong_task':
+            rows[6]['request']['prompt'] = 'a different RULER task'
+        elif bad == 'infer_distinct_prompts':
+            rows[8]['request']['prompt'] = 'another prompt'
+        elif bad == 'infer_distinct_replies':
+            rows[8]['text'] = 'another answer'
+        elif bad == 'infer_seed':
+            for row in rows[8:]:
+                row['request']['seed'] = 42
+        elif bad == 'infer_reasoning':
+            for row in rows[8:]:
+                row['request']['reasoning_effort'] = 'high'
+    _rewrite_requests(run, change)
+    if bad == 'gsm_count':
+        _rewrite_json(run / 'bench/gsm8k_sample/results_fixture.json',
+                      lambda doc: doc.update({'n-samples': {'gsm8k': {'effective': 1}}}))
+    elif bad == 'missing_tool_output':
+        (run / 'bench/gsm8k_sample/results_fixture.json').unlink()
+    elif bad == 'score_mismatch':
+        _rewrite_json(run / 'report.json', lambda doc: doc['benchmarks'][1]['scores'].update(
+            {'gsm8k exact_match,strict-match': 0.5}))
+    metric = ('ruler_match' if bad.startswith('ruler') else 'determinism_score'
+              if bad.startswith('infer') else 'gsm8k_exact_match')
+    extracted = _extract_bundle_metrics(_standard_bundle(tmp_path, [run]))
+    assert metric not in extracted['metrics']
+    assert len(extracted['checks']) == 2
+
+
+def test_matching_compact_quality_failure_is_reported_as_fail_not_missing(tmp_path):
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    run = _standard_measured_run(tmp_path)
+    _rewrite_json(run / 'bench/gsm8k_sample/results_fixture.json',
+                  lambda doc: doc['results']['gsm8k'].update({'exact_match,strict-match': 0.3333}))
+    _rewrite_json(run / 'report.json', lambda doc: doc['benchmarks'][1]['scores'].update(
+        {'gsm8k exact_match,strict-match': 0.3333}))
+    extracted = _extract_bundle_metrics(_standard_bundle(tmp_path, [run]))
+    assert extracted['metrics']['gsm8k_exact_match']['value'] == 0.3333
+    assert extracted['checks']['gsm8k_gate']['verdict'] == 'fail'
+
+
+@pytest.mark.parametrize('curated', [False, True], ids=['standard-pack', 'curated'])
+@pytest.mark.parametrize('case', ['cold', 'warm', 'unknown', 'missing', 'different_seconds',
+                                 'different_evidence', 'contradictory_note'])
+def test_cold_load_requires_matching_explicit_cold_observation(tmp_path, curated, case):
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    if curated:
+        bundle, supplement = _make_synthetic_bundle(tmp_path)
+        path = supplement / 'coverage-rev4.json'
+    else:
+        run = _standard_measured_run(tmp_path)
+        records = [
+            {'id': 'L0.time_to_ready', 'status': 'ok', 'value': 283.5, 'note': 'cold start'},
+            {'id': 'L0.weight_load', 'status': 'ok', 'value': {'seconds': 283.5, 'start': 'cold'}},
+        ]
+        (run / 'telemetry.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in records))
+        bundle = _standard_bundle(tmp_path, [run])
+        supplement = None
+        path = bundle / 'coverage.json'
+    def change(doc):
+        load = doc['L0.weight_load']
+        if case in ('warm', 'unknown'):
+            load['value']['start'] = case if case == 'warm' else None
+        elif case == 'missing':
+            doc.pop('L0.weight_load')
+        elif case == 'different_seconds':
+            load['value']['seconds'] = 1.0
+        elif case == 'different_evidence':
+            load['evidence'] = 'runs/another/telemetry.jsonl'
+        elif case == 'contradictory_note':
+            doc['L0.time_to_ready']['note'] = 'warm start (cached weights)'
+    _rewrite_json(path, change)
+    if not curated:
+        _rehash_bundle(bundle)
+    metrics = _extract_bundle_metrics(bundle, supplement)['metrics']
+    if case == 'cold':
+        assert metrics['cold_load_seconds']['value'] == 283.5
+    else:
+        assert 'cold_load_seconds' not in metrics
+
+
+def _stats_run(root: Path, name: str, rate: float = 1.0) -> Path:
+    run = _offline_make_run(root, name)
+    _rewrite_json(run / 'manifest.json', lambda doc: doc.update(
+        engine={'version': 'same-engine', 'command': ['llama-server', '-m', 'model with spaces.gguf']},
+        checkpoint={'id': 'same-checkpoint-hash'}, generation={'seed': 1234}))
+    _rewrite_json(run / 'report.json', lambda doc: doc.update(
+        probe=[{'depth_words': 0, 'engine': {'predicted_per_second': rate}}],
+        benchmarks=[{'benchmark': 'gsm8k', 'outcome': 'ok', 'scores': {'exact_match': 1.0}}]))
+    folder = run / 'bench/gsm8k'
+    folder.mkdir(parents=True)
+    (folder / 'samples_gsm8k_2026-12-02T000000.jsonl').write_text(json.dumps(
+        {'metrics': ['exact_match'], 'exact_match': 1.0, 'doc_id': 0, 'filter': 'strict'}))
+    return run
+
+
+@pytest.mark.parametrize('command,warning', [
+    (['llama-server', '-m', 'model with spaces.gguf'], False),
+    ('llama-server -m "model with spaces.gguf"', False),
+    (['llama-server', '-m', 'another model.gguf'], True),
+])
+def test_noise_cli_supports_portable_argv_and_equivalent_quoted_command(tmp_path, command, warning):
+    reference, repeat = _stats_run(tmp_path, 'reference'), _stats_run(tmp_path, 'repeat')
+    _rewrite_json(repeat / 'manifest.json', lambda doc: doc['engine'].update(command=command))
+    out = tmp_path / 'noise.json'
+    proc = subprocess.run([sys.executable, '-B', '-S', '-m', 'benchmarks.ifbench', 'noise',
+                           str(reference), str(repeat), '--out', str(out)], cwd=REPO,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    result = json.loads(out.read_text())
+    assert result['speed']['probe depth 0w decode_tok_s']['noise_rel'] == 0
+    assert any('engine version or server command' in item for item in result['warnings']) == warning
+
+
+@pytest.mark.parametrize('case', ['contended', 'missing_comparable', 'truthy_comparable', 'failed',
+                                 'incomplete', 'manifest_profiler', 'report_profiler'])
+@pytest.mark.parametrize('side', ['reference', 'candidate'])
+def test_stats_excludes_ineligible_runs_before_any_official_statistics(tmp_path, case, side):
+    from benchmarks.ifbench.stats import compare, noise, to_markdown
+    reference, candidate = _stats_run(tmp_path, 'reference'), _stats_run(tmp_path, 'candidate', 2.0)
+    bad = reference if side == 'reference' else candidate
+    if case == 'manifest_profiler':
+        _rewrite_json(bad / 'manifest.json', lambda doc: doc.update(profiler={'tool': 'Nsight Systems'}))
+    else:
+        def change(doc):
+            if case == 'contended':
+                doc['comparable'] = False
+            elif case == 'missing_comparable':
+                doc.pop('comparable')
+            elif case == 'truthy_comparable':
+                doc['comparable'] = 1
+            elif case in ('failed', 'incomplete'):
+                doc['status'] = case
+            else:
+                doc['profile'] = []
+        _rewrite_json(bad / 'report.json', change)
+    directories = [str(reference), str(candidate)]
+    aa = noise(directories, out=str(tmp_path / 'noise.json'))
+    assert aa['result'] == 'blocked'
+    assert all(not aa[key] for key in ('speed', 'score', 'items', 'token_probs'))
+    assert 'Blocked' in to_markdown(aa)
+    result = compare(directories[:1], directories[1:], out_dir=str(tmp_path / 'comparison'))
+    assert result['result'] == 'blocked'
+    assert all(not result[key] for key in ('speed', 'quality', 'score', 'memory', 'token_probs'))
+    assert result['warnings']
+    assert json.loads((tmp_path / 'comparison/compare.json').read_text()) == result
+    assert 'blocked' in (tmp_path / 'comparison/compare.md').read_text()
+
+
+def test_compare_keeps_valid_improvement_and_rejects_blocked_noise_evidence(tmp_path):
+    from benchmarks.ifbench.stats import compare
+    reference, candidate = _stats_run(tmp_path, 'reference'), _stats_run(tmp_path, 'candidate', 2.0)
+    result = compare([str(reference)], [str(candidate)])
+    assert result['result'] == 'pass'
+    assert result['speed'][0]['verdict'] == 'improved'
+    noise = tmp_path / 'noise.json'
+    noise.write_text(json.dumps({'result': 'blocked', 'speed': {}}))
+    result = compare([str(reference)], [str(candidate)], noise_file=str(noise))
+    assert result['result'] == 'blocked' and result['speed'] == []
 
 
 def _standard_bundle(root: Path, runs: list[Path]) -> Path:

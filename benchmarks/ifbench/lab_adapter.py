@@ -98,9 +98,100 @@ def _performance_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, A
     }
 
 
+def _quality_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, Any]:
+    """A tool name or score alone cannot establish the compact contract workload."""
+    from .benchmarks import scores as tool_scores
+
+    name = benchmark['benchmark']
+    count, max_tokens = {'gsm8k_sample': (3, 1024), 'ruler_sample': (2, 128),
+                         'infer_check_sample': (2, 512)}[name]
+    start, end = benchmark.get('t_start'), benchmark.get('t_end')
+    path = run_dir / 'requests.jsonl'
+    if not (_finite_number(start) and _finite_number(end) and end > start and path.is_file()):
+        return {}
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    if any(not isinstance(row, dict) or not _finite_number(row.get('t_send_unix')) for row in rows):
+        return {}
+    group = [row for row in rows if start <= row['t_send_unix'] <= end]
+    if len(group) != count or len({row.get('request_id') for row in group}) != count:
+        return {}
+    for row in group:
+        body = row.get('request')
+        if (not isinstance(body, dict) or row.get('ok') is not True
+                or row.get('http_status') != 200 or row.get('error')
+                or row.get('finish_reason') != 'stop'
+                or not _finite_number(row.get('elapsed_s')) or row['elapsed_s'] <= 0
+                or not _finite_number(row.get('t_done_unix')) or row['t_done_unix'] > end
+                or row['t_done_unix'] <= row['t_send_unix']
+                or not _finite_number(row.get('input_tokens')) or row['input_tokens'] <= 0
+                or not _finite_number(row.get('output_tokens')) or not 0 < row['output_tokens'] <= max_tokens
+                or body.get('cache_prompt') is not False
+                or not _finite_number(body.get('temperature')) or body['temperature'] != 0
+                or not _finite_number(body.get('max_tokens')) or body['max_tokens'] != max_tokens):
+            return {}
+    scores = benchmark.get('scores')
+    raw_scores = tool_scores(name, str(run_dir / 'bench' / name))
+    if not isinstance(scores, dict) or not isinstance(raw_scores, dict):
+        return {}
+
+    def score(key):
+        value = scores.get(key)
+        return (_finite_number(value) and 0 <= value <= 1
+                and _finite_number(raw_scores.get(key)) and raw_scores[key] == value)
+
+    if name == 'gsm8k_sample':
+        key = 'gsm8k exact_match,strict-match'
+        prompts = [row['request'].get('prompt') for row in group]
+        if (not score(key) or any(not isinstance(prompt, str) or not prompt for prompt in prompts)
+                or len(set(prompts)) != 3):
+            return {}
+        # lm-eval versions differ: sample_len may be absent, but an explicit
+        # contradictory count is never replaced by a count inferred from requests.
+        for values in (scores, raw_scores):
+            if 'gsm8k sample_len' in values and (not _finite_number(values['gsm8k sample_len'])
+                                                or values['gsm8k sample_len'] != 3):
+                return {}
+        for result in (run_dir / 'bench' / name).rglob('results_*.json'):
+            samples = (_read_json(result).get('n-samples') or {}).get('gsm8k')
+            if samples is not None and (not isinstance(samples, dict)
+                    or not _finite_number(samples.get('effective')) or samples['effective'] != 3):
+                return {}
+        return {**benchmark, 'scores': {key: scores[key], 'gsm8k sample_len': 3}}
+    if name == 'ruler_sample':
+        inputs = Path(__file__).with_name('data') / 'compact-ruler-inputs.jsonl'
+        tasks = {row['prompt']: row['task'] for row in
+                 (json.loads(line) for line in inputs.read_text(encoding='utf-8').splitlines() if line.strip())}
+        observed = set()
+        for row in group:
+            body = row['request']
+            task = tasks.get(body.get('prompt')) if isinstance(body.get('prompt'), str) else None
+            if (task is None or task in observed or not 1800 <= row['input_tokens'] <= 2306
+                    or body.get('stop') != ['\nQuestion:'] or not score(f'{task} selected_sample_match')
+                    or not _finite_number(raw_scores.get(f'{task} actual_input_tokens'))
+                    or raw_scores[f'{task} actual_input_tokens'] != row['input_tokens']
+                    or raw_scores.get(f'{task} truncated') != 0):
+                return {}
+            observed.add(task)
+        return {**benchmark, 'scores': {f'{task} selected_sample_match': scores[f'{task} selected_sample_match']
+                                       for task in sorted(observed)}}
+    key = 'determinism_score_mean'
+    if (not score(key) or any(not _finite_number(values.get('prompts')) or values['prompts'] != 1
+                             for values in (scores, raw_scores))
+            or group[0]['request'] != group[1]['request']):
+        return {}
+    body = group[0]['request']
+    if (not _finite_number(body.get('seed')) or body['seed'] != 1234
+            or body.get('reasoning_effort') != 'low'
+            or not (body.get('prompt') or body.get('messages'))
+            or any(not isinstance(row.get('text'), str) or not row['text'] for row in group)
+            or (scores[key] == 1 and group[0]['text'] != group[1]['text'])):
+        return {}
+    return benchmark
+
+
 def _standard_selection(bundle_dir: Path, handoff: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     """Read standard pack output without inventing a curated baseline selection."""
-    benchmarks: dict[str, list[dict[str, Any]]] = {}
+    benchmarks: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
     performance_windows: list[tuple[Path, dict[str, Any]]] = []
     eligible_runs: set[str] = set()
     for run in handoff.get('runs') or []:
@@ -125,7 +216,7 @@ def _standard_selection(bundle_dir: Path, handoff: dict[str, Any]) -> tuple[dict
                 continue
             name = benchmark.get('benchmark')
             if name in {'gsm8k_sample', 'ruler_sample', 'infer_check_sample'}:
-                benchmarks.setdefault(name, []).append(benchmark)
+                benchmarks.setdefault(name, []).append((run_dir, benchmark))
             elif isinstance(name, str) and (name == 'pp512_tg32' or name.startswith('llama_benchy')):
                 performance_windows.append((run_dir, benchmark))
     # Repeated sources cannot be assigned an unambiguous compact workload by name alone.
@@ -133,14 +224,9 @@ def _standard_selection(bundle_dir: Path, handoff: dict[str, Any]) -> tuple[dict
     for name, rows in benchmarks.items():
         if len(rows) != 1:
             continue
-        benchmark = rows[0]
-        if name == 'ruler_sample':
-            scores = benchmark.get('scores') or {}
-            keys = ('niah_single_2 selected_sample_match', 'ruler_qa_hotpot selected_sample_match')
-            if not isinstance(scores, dict) or not all(_finite_number(scores.get(key)) for key in keys):
-                continue
-            benchmark = {**benchmark, 'scores': {key: scores[key] for key in keys}}
-        selected_benchmarks[name] = benchmark
+        benchmark = _quality_window(*rows[0])
+        if benchmark:
+            selected_benchmarks[name] = benchmark
     selection = {'benchmarks': selected_benchmarks}
     if len(performance_windows) == 1:
         selection['performance'] = _performance_window(*performance_windows[0])
@@ -253,7 +339,17 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
         metrics['mem_available_min_gib'] = {'value': float(mem_min), 'samples': [float(mem_min)], 'statistic': 'min'}
 
     ttr = measured(coverage, 'L0.time_to_ready')
-    if _finite_number(ttr):
+    weight_load = measured(coverage, 'L0.weight_load')
+    ready_record = coverage.get('L0.time_to_ready') or {}
+    load_record = coverage.get('L0.weight_load') or {}
+    # Readiness also measures warm starts. Require a matching, explicitly cold
+    # weight-load observation from the same telemetry evidence.
+    if (_finite_number(ttr) and ttr > 0 and isinstance(weight_load, dict)
+            and weight_load.get('start') == 'cold'
+            and _finite_number(weight_load.get('seconds')) and weight_load['seconds'] == ttr
+            and isinstance(ready_record.get('evidence'), str) and ready_record['evidence']
+            and ready_record['evidence'] == load_record.get('evidence')
+            and 'warm start' not in str(ready_record.get('note', '')).lower()):
         metrics['cold_load_seconds'] = {'value': float(ttr), 'samples': [float(ttr)], 'statistic': 'single'}
 
     if _finite_number(gpu_ws) and _finite_number(mem_min):

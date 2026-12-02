@@ -251,12 +251,25 @@ Budget probes, warm-ups, profiling, quality requests and token-probability
 requests cannot replace the formal performance group. Missing or invalid
 requests invalidate that group; repeats are never assembled across runs.
 Multiple performance windows or repeated compact benchmark names are ambiguous
-and remain `not_run`. Standard-bundle coverage is accepted only when its
+and remain `not_run`. Compact quality scores also require the tool's raw output
+and a complete request window: three distinct GSM8K questions, the two frozen
+RULER tasks with 1800–2306 observed input tokens each, or one identical
+infer-check request repeated twice. Token limits, temperature, prompt caching,
+natural completion and infer-check seed/reasoning settings must match the
+contract. A successful tool exit or a matching benchmark name alone is
+insufficient; incompatible full workloads remain `not_run` for this contract.
+Standard-bundle coverage is accepted only when its
 `evidence` names an eligible run's telemetry file, excluding diagnostic and
 simulation records. Booleans, numeric strings, NaN and infinity are rejected
 as measurements throughout extraction. Missing data is reported through
 `not_run`, and requested prose sections describe the actual outcome, measured
 arms, result/check counts and missing-test reasons.
+`cold_load_seconds` additionally requires an explicit cold `L0.weight_load`
+observation with matching seconds and telemetry evidence; warm or unknown
+readiness is not a cold-load measurement. Offline `noise` and `compare` block
+formal statistics if any input run is incomplete, not explicitly comparable,
+or profiled. A blocked A/A file cannot supply comparison thresholds. Both
+string and argv-list server commands are supported by A/A analysis.
 An existing benchmark window containing warm-up or calibration requests in
 addition to the three measured requests needs a curated selection or a separate
 measured window. The fallback does not guess which extra requests to discard.

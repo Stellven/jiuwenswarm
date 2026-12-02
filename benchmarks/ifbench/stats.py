@@ -9,7 +9,7 @@ compare: reference runs vs candidate runs, paired in the order given (run them i
   memory   reported side by side (budgets are checked against the use-case setting, not here).
 Thresholds are inputs (flags or the noise file); freeze them before looking at candidate results.
 """
-import glob, json, math, os, random, re
+import glob, json, math, os, random, re, shlex
 from .engine import compare_token_probs
 from .benchmarks import scores as bench_scores
 
@@ -33,6 +33,7 @@ def load_run(run_dir):
     man = _json(os.path.join(run_dir, "manifest.json")) or {}
     run = {"run_id": rep.get("run_id") or os.path.basename(run_dir.rstrip("/")), "dir": run_dir,
            "status": rep.get("status"), "comparable": rep.get("comparable"),
+           "profiled": bool(man.get("profiler")) or rep.get("profile") is not None,
            "engine": (man.get("engine") or {}).get("version"), "engine_command": (man.get("engine") or {}).get("command"),
            "checkpoint": (man.get("checkpoint") or {}).get("id"), "set": man.get("set"),
            "generation": man.get("generation"), "speed": {}, "score": {}, "items": {}, "memory": {}}
@@ -108,20 +109,37 @@ def _settings_warnings(runs, same_engine):
         w.append("runs use different generation settings")
     if len({r["set"] for r in runs}) > 1:
         w.append("runs come from different sets (smoke / baseline); only shared numbers are compared")
-    if same_engine and len({(r["engine"], r["engine_command"]) for r in runs}) > 1:
+    def command_key(command):
+        # Configs support both a shell-like string and an argv list. Preserve
+        # argument boundaries, including quoted paths, when comparing them.
+        if isinstance(command, str):
+            command = shlex.split(command)
+        return json.dumps(command, sort_keys=True)
+
+    if same_engine and len({(r["engine"], command_key(r["engine_command"])) for r in runs}) > 1:
         w.append("A/A runs differ in engine version or server command")
     for r in runs:
-        if r["comparable"] is False:
-            w.append(f"{r['run_id']}: marked not comparable (other GPU workloads or a profiler)")
+        if r["comparable"] is not True:
+            w.append(f"{r['run_id']}: not explicitly comparable (other GPU workloads or missing evidence)")
         if r["status"] != "completed":
             w.append(f"{r['run_id']}: status is '{r['status']}'")
+        if r["profiled"]:
+            w.append(f"{r['run_id']}: profiler attached; excluded from formal statistics")
     return w
+
+def _eligible(run):
+    return run["status"] == "completed" and run["comparable"] is True and not run["profiled"]
 
 def noise(run_dirs, out=None):
     """A/A: spread of every number across runs of the same engine. Needs at least 2 runs; 3+ recommended."""
     runs = [load_run(d) for d in run_dirs]
     res = {"kind": "aa_noise", "runs": [r["run_id"] for r in runs], "warnings": _settings_warnings(runs, True),
            "speed": {}, "score": {}, "items": {}, "token_probs": {}}
+    if len(runs) < 2 or not all(_eligible(run) for run in runs):
+        res.update(result="blocked", result_note="A/A needs at least two completed, comparable, unprofiled runs")
+        if out:
+            json.dump(res, open(out, "w"), indent=2)
+        return res
     for k in sorted(set.intersection(*[set(r["speed"]) for r in runs])):
         per_run = [_mean(r["speed"][k]) for r in runs]
         within = [_rel_spread(r["speed"][k]) for r in runs if len(r["speed"][k]) > 1]
@@ -164,6 +182,10 @@ def compare(ref_dirs, cand_dirs, noise_file=None, multiplier=2.0, min_gain=0.01,
     res = {"kind": "paired_comparison", "reference": [r["run_id"] for r in ref], "candidate": [r["run_id"] for r in cand],
            "thresholds": {"noise_file": noise_file, "multiplier": multiplier, "min_gain": min_gain, "min_top1": min_top1},
            "warnings": _settings_warnings(ref + cand, False), "speed": [], "quality": [], "score": [], "memory": [], "token_probs": None}
+    if not ref or not all(_eligible(run) for run in ref + cand) or (nz or {}).get("result") == "blocked":
+        res.update(result="blocked", result_note="comparison requires completed, comparable, unprofiled runs and usable A/A evidence")
+        _write_comparison(res, out_dir)
+        return res
     if not nz:
         res["warnings"].append("no A/A noise file: speed verdicts use min_gain only and are provisional")
     if len(ref) < 3:
@@ -223,11 +245,14 @@ def compare(ref_dirs, cand_dirs, noise_file=None, multiplier=2.0, min_gain=0.01,
     missing = not (res["speed"] and res["quality"]) or (res["token_probs"] or {}).get("verdict") == "unavailable"
     res["result"] = "blocked" if blocked else ("fail" if bad else ("incomplete" if missing else "pass"))
     res["result_note"] = "result covers quality and token probabilities; speed verdicts are reported, not gated (plan 5.4)"
+    _write_comparison(res, out_dir)
+    return res
+
+def _write_comparison(res, out_dir):
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
         json.dump(res, open(os.path.join(out_dir, "compare.json"), "w"), indent=2)
         open(os.path.join(out_dir, "compare.md"), "w").write(to_markdown(res))
-    return res
 
 def _pct(v):
     return "" if v is None else f"{v * 100:+.1f}%"
@@ -235,6 +260,8 @@ def _pct(v):
 def to_markdown(res):
     if res["kind"] == "aa_noise":
         L = ["# A/A noise", "", "Runs: " + ", ".join(res["runs"]), ""] + [f"- Warning: {w}" for w in res["warnings"]] + [""]
+        if res.get("result") == "blocked":
+            L += ["**Blocked:** " + res["result_note"], ""]
         L += ["| speed metric | per run | noise (max-min)/mean | within one run |", "|---|---|---|---|"]
         for k, v in res["speed"].items():
             within = "" if v["within_run_rel"] is None else f"{v['within_run_rel'] * 100:.2f}%"
