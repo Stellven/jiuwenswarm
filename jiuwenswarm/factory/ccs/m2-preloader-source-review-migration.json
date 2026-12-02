@@ -1,0 +1,21 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "06015f2d353c619fb74fe23866cf9844762ee2070ff3f60293cff3c73992f261",
+      "from_commit": "e73709eab9a37ffe71b609e2b8d4b49ed08eec55",
+      "to_version": "1.0.3",
+      "to_release": "bad6fa7aef774c6cc25f020ab81aa85fdfb306d94310ee457c6dbd5a49b4b186",
+      "changed_files": [
+        "cc.yaml",
+        "helpers/verify_gate.py",
+        "run.py",
+        "tests/test_residency_preloader.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Recognize synchronized NVFP4 uploads and check syntax with the owned checkout include roots."
+    }
+  ]
+}

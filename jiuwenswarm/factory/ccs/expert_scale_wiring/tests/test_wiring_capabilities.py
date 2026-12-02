@@ -113,6 +113,34 @@ def test_verify_good_static_only(checkout):
     assert not any(c["status"] == "pass" and c["stage"] in ("compile", "runtime acceptance") for c in out["checks"])
 
 
+@pytest.mark.parametrize("fault", [None, "unguarded", "other_weight", "other_scale", "q2_guard"])
+def test_verify_requires_an_independent_nvfp4_guard_for_each_projection(checkout, tmp_path, fault):
+    diff = (FIXTURES / "good.diff").read_text(encoding="utf-8")
+    for projection in ("up", "gate", "down"):
+        weight = f"model.layers[il].ffn_{projection}_exps"
+        slot = f"+                {weight}_s,"
+        assert slot in diff
+        diff = diff.replace(slot,
+                            f"+                {weight} && {weight}->type == GGML_TYPE_NVFP4 ? {weight}_s : nullptr,")
+    gate = "model.layers[il].ffn_gate_exps"
+    up = "model.layers[il].ffn_up_exps"
+    gate_condition = f"{gate} && {gate}->type == GGML_TYPE_NVFP4"
+    if fault == "unguarded":
+        diff = diff.replace(f"{gate_condition} ? {gate}_s : nullptr", f"{gate}_s")
+    elif fault == "other_weight":
+        diff = diff.replace(gate_condition, f"{up} && {up}->type == GGML_TYPE_NVFP4")
+    elif fault == "other_scale":
+        diff = diff.replace(f"? {gate}_s : nullptr", f"? {up}_s : nullptr")
+    elif fault == "q2_guard":
+        diff = diff.replace(gate_condition, f"{gate} && {gate}->type == GGML_TYPE_Q2_K")
+    patch = tmp_path / "candidate.diff"
+    patch.write_text(diff)
+    out = call(checkout=str(checkout), diff_path=str(patch), build=False, require_stage=STATIC,
+               require_nvfp4_guard=True)
+    assert out["done"] == (fault is None), out["checks"]
+    assert ("scale_args" in failed(out)) == (fault is not None)
+
+
 @pytest.mark.parametrize("diff,expected", sorted(FAULTS.items()))
 def test_verify_rejects_planted_faults(checkout, diff, expected):
     out = call(checkout=str(checkout), diff_path=str(FIXTURES / diff))

@@ -1,0 +1,22 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_scale_wiring/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "abb7bc159f234b341c4492e100902d4674619252c2d4b0a60027e6dba85a7dd2",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.3.2",
+      "to_release": "f059a6baebe2b706333fc6112254a6d2bde570dcb3fc63ff4accf34f5b6098cd",
+      "changed_files": [
+        "VALIDATION.md",
+        "cc.yaml",
+        "helpers/wiring_rules.py",
+        "run.py",
+        "tests/test_wiring_capabilities.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Verify independent per-projection NVFP4 scale guards while preserving the legacy direct wiring contract"
+    }
+  ]
+}
