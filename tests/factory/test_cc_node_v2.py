@@ -201,7 +201,7 @@ def test_model_api_runs_separate_jiuwen_review_agents(run_node, store, monkeypat
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             requests.append((self.path, data))
-            role = data['messages'][0]['content']
+            role = data['messages'][0]['content'].splitlines()[0]
             packet = json.loads(data['messages'][-1]['content'].splitlines()[-1])
             if role == 'checker':
                 verdict = dict(verdict='pass', rules=[dict(rule='good', status='pass', evidence='a.c')], findings=[])
@@ -242,7 +242,9 @@ def test_model_api_runs_separate_jiuwen_review_agents(run_node, store, monkeypat
         ('factory-checker', part['session_id']), ('factory-node_verifier', verdict['session_id'])]
     assert part['session_id'] != verdict['session_id']
     assert [path for path, _ in requests] == ['/v1/chat/completions'] * 2
-    assert [entry['messages'][0]['content'] for _, entry in requests] == ['checker', 'node_verifier']
+    prompts = [entry['messages'][0]['content'] for _, entry in requests]
+    assert [prompt.splitlines()[0] for prompt in prompts] == ['checker', 'node_verifier']
+    assert all(node_check.REVIEW_EVIDENCE_BOUNDARY in prompt for prompt in prompts)
 
 
 def test_failed_tool_stops_checker_and_goes_to_actor(run_node, store):

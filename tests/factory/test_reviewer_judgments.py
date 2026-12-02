@@ -80,13 +80,14 @@ def test_old_host_only_pass_cannot_close_node(tool_free_node, store, monkeypatch
     assert [role for role, _ in judge.calls] == ['checker', 'node_verifier']
 
 
-def test_failed_checker_rule_reaches_actor_even_without_findings(tool_free_node, store):
+@pytest.mark.parametrize('findings', [[], [dict(severity='minor', what='Improve logging', evidence='settings')]])
+def test_failed_checker_rule_reaches_actor_even_without_a_matching_finding(tool_free_node, store, findings):
     class RuleFailure:
         identity = 'offline checker fixture'
 
         def __call__(self, prompt, *, role, workspace):
             assert role == 'checker'
-            return json.dumps(dict(verdict='fail', findings=[], rules=[
+            return json.dumps(dict(verdict='fail', findings=findings, rules=[
                 dict(rule='Minimum of three samples', status='fail', evidence='The record has two samples')]))
 
     checks, _, _ = tool_free_node
@@ -94,7 +95,8 @@ def test_failed_checker_rule_reaches_actor_even_without_findings(tool_free_node,
     result = submit(tool_free_node, 'cc:test.build_thing')
     assert result['outcome'] == 'fail', result['reason']
     failure, = node_check.part_failures(store, 'review', node_of(store, 'review', 'build'))
-    assert failure['findings'] == [
+    assert failure['reason'].endswith('Failed checker rule: Minimum of three samples')
+    assert failure['findings'] == findings + [
         dict(severity='blocker', what='Failed checker rule: Minimum of three samples',
              evidence='The record has two samples')]
 
@@ -136,3 +138,23 @@ def test_checker_reports_missing_candidate_before_asking_model(tool_free_node):
     assert failure['findings'] == [dict(output='result', what='Submit the missing candidate record',
                                         evidence='missing-log')]
     assert judge.calls == []
+
+
+def test_checker_rejects_invalid_verdict_after_one_correction(tool_free_node):
+    class InvalidReply:
+        identity = 'invalid checker fixture'
+
+        def __init__(self):
+            self.prompts = []
+
+        def __call__(self, prompt, *, role, workspace):
+            self.prompts.append(prompt)
+            return 'I would pass this.'
+
+    checks, _, _ = tool_free_node
+    invalid = checks._reviewer = InvalidReply()
+    result = submit(tool_free_node, 'cc:test.build_thing')
+
+    assert result['outcome'] == 'error' and not result['passed']
+    assert 'invalid verdict after correction' in result['reason']
+    assert len(invalid.prompts) == 2 and invalid.prompts[1].endswith(invalid.prompts[0])

@@ -215,7 +215,10 @@ def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path
     verdict = checks.start(task_id, 'deliver', 'node', candidates=subject, background=False)
     assert part['passed'] and verdict['passed'], (part.get('reason'), verdict.get('reason'))
     assert part['session_id'] != verdict['session_id']
-    assert [request['messages'][0]['content'] for request in calls[-3:]] == ['checker', 'checker', 'node_verifier']
+    review_systems = [request['messages'][0] for request in calls[-3:]]
+    assert [message['content'].splitlines()[0] for message in review_systems] == ['checker', 'checker', 'node_verifier']
+    assert all(message['role'] == 'system' and node_check.REVIEW_EVIDENCE_BOUNDARY in message['content']
+               for message in review_systems)
     first_review, corrected_review = [request['messages'][-1]['content'] for request in calls[-3:-1]]
     assert 'Correct the format' in corrected_review
     first_packet, corrected_packet = [json.loads(prompt.splitlines()[-1])
