@@ -207,6 +207,7 @@ def presets(*, ontology_dir: str | Path | None = None) -> list[dict[str, Any]]:
             'summary': req.summary_metadata(doc) if not probs else None,
         }
 
+    official_ids = set(OFFICIAL_TASK_ORDER)
     examples_root = onto / 'compiler' / 'examples'
     if examples_root.is_dir():
         for folder in sorted(p for p in examples_root.iterdir() if p.is_dir()):
@@ -219,6 +220,8 @@ def presets(*, ontology_dir: str | Path | None = None) -> list[dict[str, Any]]:
             doc = yaml.safe_load(raw_yaml) or {}
             req_data = json.loads(req_p.read_text(encoding='utf-8')) if req_p.is_file() else {}
             cid = str(req.input_id(doc) or folder.name)
+            if cid not in official_ids:
+                continue
             by_id[cid] = _build_entry(
                 cid,
                 doc,
@@ -230,7 +233,7 @@ def presets(*, ontology_dir: str | Path | None = None) -> list[dict[str, Any]]:
             )
 
     for cid, (doc, raw_yaml, filename) in sorted(req.shipped_with_raw().items()):
-        if cid in by_id:
+        if cid not in official_ids or cid in by_id:
             continue
         by_id[cid] = _build_entry(
             cid,
@@ -602,6 +605,18 @@ def materialize_preset(
     raise ValueError(f'Unknown intent preset: {preset_id}')
 
 
+def default_model_invoke():
+    """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
+    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``ai_planner.codex_invoke``."""
+    base_url = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
+    model_name = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
+    if base_url and model_name:
+        jiuwen_fn = getattr(ai_planner, '_jiuwen_replan_invoke', None)
+        if callable(jiuwen_fn):
+            return jiuwen_fn
+    return ai_planner.codex_invoke
+
+
 async def compile_intent(
     text_or_input: str | dict[str, Any],
     directory: str | Path,
@@ -616,7 +631,7 @@ async def compile_intent(
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     onto = ontology_root(ontology_dir)
-    invoke = invoke or ai_planner.codex_invoke
+    invoke = invoke or default_model_invoke()
     run = IntentRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
     intent_id = run.directory.name

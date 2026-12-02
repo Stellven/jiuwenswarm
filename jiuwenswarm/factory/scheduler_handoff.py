@@ -349,6 +349,71 @@ def prepare_owned_checkout(
     }
 
 
+WORKER_AUTH_REL = Path('agent-data') / 'subscription' / 'codex-home' / 'auth.json'
+
+
+def _has_chatgpt_worker_tokens(path: Path) -> bool:
+    """Return True if ``path`` holds readable ChatGPT tokens accepted by ``node_worker.worker_auth_problem``."""
+    try:
+        document = json.loads(path.read_bytes())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(document, dict) or document.get('auth_mode') not in (None, 'chatgpt'):
+        return False
+    tokens = document.get('tokens')
+    return isinstance(tokens, dict) and all(
+        isinstance(tokens.get(key), str) and tokens[key].strip()
+        for key in ('id_token', 'access_token')
+    )
+
+
+def prepare_worker_login(home: str | Path) -> dict[str, Any]:
+    """Stage a readable ChatGPT Codex sign-in into ``<home>/agent-data/subscription/codex-home/auth.json``
+    for fresh ``live`` scheduler homes so isolated node workers pass preflight without manual per-run copies."""
+    home_path = Path(home).expanduser().resolve()
+    target = home_path / WORKER_AUTH_REL
+    if target.exists() or target.is_symlink():
+        return {'prepared': _has_chatgpt_worker_tokens(target), 'existing': True, 'path': str(target)}
+
+    candidates: list[Path] = []
+    for env_key in ('FACTORY_WORKER_LOGIN', 'FACTORY_SCHEDULER_LOGIN'):
+        raw = (os.environ.get(env_key) or '').strip()
+        if raw:
+            candidates.append(Path(raw).expanduser())
+    codex_home = (os.environ.get('CODEX_HOME') or '').strip()
+    if codex_home:
+        candidates.append(Path(codex_home).expanduser() / 'auth.json')
+    data_dir = Path(os.environ.get('JIUWENSWARM_DATA_DIR') or Path.home() / '.jiuwenswarm').expanduser()
+    candidates.append(data_dir / 'subscription' / 'codex-home' / 'auth.json')
+    candidates.append(Path.home() / '.codex' / 'auth.json')
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not cand.is_file() or not _has_chatgpt_worker_tokens(cand):
+            continue
+        seen.add(resolved)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+        try:
+            target.symlink_to(resolved)
+        except OSError:
+            shutil.copyfile(resolved, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        return {'prepared': True, 'path': str(target), 'source': str(resolved)}
+
+    return {'prepared': False, 'path': str(target)}
+
+
 def scheduler_environment(
     home: str | Path | None = None,
     *,
@@ -490,8 +555,10 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         if checkout_info.get('prepared'):
             envelope['source'] = dict(envelope['source'], pre_integration_commit=checkout_info['commit'])
             constraints['local_commits'] = True
+        worker_login_info = prepare_worker_login(home)
     else:
         checkout_info = {'prepared': False, 'mode': 'rehearse'}
+        worker_login_info = {'prepared': False, 'mode': 'rehearse'}
 
     envelope['constraints'] = constraints
     envelope['operator_labels'] = labels
@@ -514,13 +581,15 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         ctrl.store.close()
     meta = dict(schema=HANDOFF, created_at=time.time(), mode=mode, task_id=seeded, run_id=run_id,
                 source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
-                contract_sha256=contract_sha256, checkout=checkout_info)
+                contract_sha256=contract_sha256, checkout=checkout_info,
+                worker_login={'prepared': bool(worker_login_info.get('prepared'))})
     if receipt:
         meta['planner_handoff_receipt'] = receipt['obs_id']
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return dict(run_id=run_id, task_id=seeded, factory_home=str(home), mode=mode, source_plan_id=plan_id,
                 source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance,
                 checkout=checkout_info,
+                worker_login={'prepared': bool(worker_login_info.get('prepared'))},
                 **({'planner_handoff_receipt': receipt['obs_id']} if receipt else {}))
 
 
