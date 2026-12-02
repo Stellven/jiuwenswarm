@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import PurePosixPath
 import re
 
 from .blobstore import safe_relative
@@ -11,30 +12,34 @@ from .taskgraph import plan_get
 
 COMPILER = 'weights.build_weight_pack_compiler.verify_pack'
 REPORT_SECTION = 'q2_pack_manifests'
-DELIVERY_NODES = {'measure_candidate', 'deliver'}
+DELIVERY_KINDS = {'measure', 'deliver'}
 
 
-def applies(contract):
-    """Select the Planner-generated Q2 workflow with a typed compiled pack edge."""
+def compiled_pack_edge(contract):
+    """Find the typed compiler output carried into the Q2 engine build."""
     if contract.get('contract_id') != 'muse-q2-ttft-v2':
-        return False
-    from .node_contract import from_contract, node
-    build = node(from_contract(contract), 'build_candidate')
-    return any(edge['name'] == 'compiled_pack' for edge in (build or {}).get('inputs', []))
+        return None
+    from .node_contract import from_contract
+    document = from_contract(contract) or {}
+    sources = {edge['from'] for node in document.get('nodes', [])
+               if node['kind'] == 'build' and any(out['kind'] == 'source_bundle' for out in node['outputs'])
+               for edge in node.get('inputs', []) if edge['name'] == 'compiled_pack'}
+    if len(sources) > 1:
+        raise ValueError('The Q2 engine build must name a single compiled pack producer')
+    return next(iter(sources), None)
 
 
 def accepted_pack(store, task, contract, node_id):
     from .node_check import accepted_entries, accepted_tool_receipts
-    from .node_contract import from_contract, node
-    if not applies(contract):
+    edge = compiled_pack_edge(contract)
+    if edge is None:
         return None
     task_id = task['task_id']
     nodes = {item['node_id']: item for item in plan_get(store, task_id)['nodes']}
     consumer = nodes.get(node_id) or {}
-    if consumer.get('node_contract') not in DELIVERY_NODES:
+    if not consumer.get('node_contract') or consumer['kind'] not in DELIVERY_KINDS:
         raise ValueError('The compiled Q2 pack requires a linked measurement or delivery node')
-    build = node(from_contract(contract), 'build_candidate')
-    producer, output = next(edge['from'].split('.') for edge in build['inputs'] if edge['name'] == 'compiled_pack')
+    producer, output = edge.split('.')
     compiled = [item for item in nodes.values() if item.get('node_contract') == producer and item['state'] == 'done']
     if len(compiled) != 1:
         raise ValueError('The official Q2 pack requires its completed compiler node')
@@ -52,13 +57,13 @@ def accepted_pack(store, task, contract, node_id):
     sha256 = hashlib.sha256(data).hexdigest()
     if record['sha256'] != sha256:
         raise ValueError('The sealed Q2 compiler manifest changed')
-    if consumer['node_contract'] == 'deliver':
+    if consumer['kind'] == 'deliver':
         predecessors = [nodes[dep] for dep in consumer['depends_on']
-                        if nodes[dep].get('node_contract') == 'measure_candidate' and nodes[dep]['state'] == 'done']
+                        if nodes[dep]['kind'] == 'measure' and nodes[dep]['state'] == 'done']
         if len(predecessors) != 1:
             raise ValueError('The Q2 delivery needs its accepted measurement predecessor')
         measurement, = predecessors
-        checks = accepted_entries(store, task_id, measurement, 'measure_candidate_out')
+        checks = accepted_entries(store, task_id, measurement, measurement['node_contract'] + '_out')
         ids = {ref for check in checks for ref in check['refs']['evidence_ids']}
         require_measurement(store, task, measurement, [store.read(task_id, ref) for ref in ids])
     return sha256, manifest_members(json.loads(data))
@@ -73,6 +78,23 @@ def manifest_members(manifest):
                    or not re.fullmatch('[0-9a-f]{64}', sha) for _, size, sha in rows)):
         raise ValueError('The Q2 compiler manifest requires unique sized members with full SHA-256 hashes')
     return tuple(rows)
+
+
+def isolated_pack_mount(mounts):
+    pack_mounts = [mount for mount in mounts if mount['role'] == 'pack']
+    if len(pack_mounts) != 1 or pack_mounts[0].get('readonly') is not True:
+        return False
+    target = PurePosixPath(pack_mounts[0]['target'])
+    if target.root != '/' or target == PurePosixPath('/') or '..' in target.parts:
+        return False
+    for mount in mounts:
+        if mount['role'] == 'pack':
+            continue
+        other = PurePosixPath(mount['target'])
+        if (other.root != '/' or '..' in other.parts
+                or target.is_relative_to(other) or other.is_relative_to(target)):
+            return False
+    return True
 
 
 def require_release(expected, document, lab_task, contract):
@@ -108,10 +130,7 @@ def require_release(expected, document, lab_task, contract):
                         '--models-dir', '--models-preset'}
         model_env = {'LLAMA_ARG_MODEL', 'LLAMA_ARG_MODEL_URL', 'LLAMA_ARG_HF_REPO', 'LLAMA_ARG_HF_FILE',
                      'LLAMA_ARG_MODELS_DIR', 'LLAMA_ARG_MODELS_PRESET'}
-        mounts = spec.get('mounts', [])
-        pack_mounts = [mount for mount in mounts if mount['role'] == 'pack']
-        if (selectors != [model] or len(pack_mounts) != 1 or pack_mounts[0].get('readonly') is not True
-                or sum(mount['target'] == pack_mounts[0]['target'] for mount in mounts) != 1
+        if (selectors != [model] or not isolated_pack_mount(spec.get('mounts', []))
                 or alternatives.intersection(arg.partition('=')[0] for arg in argv)
                 or model_env.intersection(spec.get('env', {}))):
             raise ValueError(f'Q2 arm {arm} must load the exact sealed pack through its read-only mount')

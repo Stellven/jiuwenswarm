@@ -396,9 +396,10 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
     manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     artifact = 'verified-manifest'
     store.put_artifact(task_id, artifact, manifest_path, 'application/json', None)
-    nodes = [dict(node_id='compiler', node_contract='compiler', state='done'),
-             dict(node_id='measure_candidate', node_contract='measure_candidate', state='proposed'),
-             dict(node_id='deliver', node_contract='deliver', state='proposed', depends_on=['measure_candidate'])]
+    nodes = [dict(node_id='compiler', node_contract='compiler', kind='build', state='done'),
+             dict(node_id='measure_runtime', node_contract='review_q2_runtime', kind='measure', state='proposed'),
+             dict(node_id='send_image', node_contract='deliver', kind='deliver', state='proposed',
+                  depends_on=['measure_runtime'])]
     monkeypatch.setattr(muse_q2_pack, 'plan_get', lambda *_: dict(nodes=nodes))
     monkeypatch.setattr(taskgraph, 'dispatch_precondition', lambda *_: None)
     measurement = nodes[1]
@@ -442,6 +443,12 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
     wrong_launch = manager.release(task_id, launch=launch_with_other_model, **manifest_options)
     with pytest.raises(ValueError, match=f'arm {arms[-1]} must load'):
         manager.compose(task_id, lab_task, node_id=node, release=wrong_launch['release_digest'])
+
+    shadow = dict(model_args, mounts=[*model_args['mounts'],
+                  dict(role='scratch', target='/models/' + files[0].name)])
+    shadow_release = manager.release(task_id, launch=dict.fromkeys(arms, shadow), **manifest_options)
+    with pytest.raises(ValueError, match='must load the exact sealed pack'):
+        manager.compose(task_id, lab_task, node_id=node, release=shadow_release['release_digest'])
 
     composed = manager.compose(task_id, lab_task, node_id=node, release=sealed['release_digest'])
     assert composed['release_digest'] == sealed['release_digest']
@@ -488,10 +495,14 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, tmp_path, monk
     with pytest.raises(ValueError, match='exact cited attachment'):
         muse_q2_pack.require_measurement(store, task, measurement, [record], evidence=dict(linked, sha256='0' * 64))
     with pytest.raises(ValueError, match='accepted measurement predecessor'):
-        manager.compose(task_id, lab_task, node_id='deliver', release=sealed['release_digest'])
+        manager.compose(task_id, lab_task, node_id='send_image', release=sealed['release_digest'])
     measurement['state'] = 'done'
-    monkeypatch.setattr(node_check, 'accepted_entries', lambda *_: [dict(refs=dict(evidence_ids=[record['obs_id']]))])
-    delivery = manager.compose(task_id, lab_task, node_id='deliver', release=sealed['release_digest'])
+    def accepted_measurement(_store, _task_id, node, output):
+        assert node == measurement and output == 'review_q2_runtime_out'
+        return [dict(refs=dict(evidence_ids=[record['obs_id']]))]
+
+    monkeypatch.setattr(node_check, 'accepted_entries', accepted_measurement)
+    delivery = manager.compose(task_id, lab_task, node_id='send_image', release=sealed['release_digest'])
     received = manager.send(task_id, delivery['package_id'], 'fixture-delivery')['request_id']
     agent.accept(received, 'Inspect the same fixture for delivery')
     assert agent.admit(received)['decision'] == 'admitted'

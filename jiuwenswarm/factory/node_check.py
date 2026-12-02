@@ -2573,7 +2573,7 @@ class NodeChecks:
         reviewer = self._reviewer_identity(entry)
         verifier = self._prepare_verifier(entry, context['releases'])
         records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
-        if node.get('node_contract') == 'measure_candidate' and entry['name'] == 'measure_candidate_out':
+        if node['kind'] == 'measure' and entry['name'] == f"{node.get('node_contract')}_out":
             from .muse_q2_pack import require_measurement
             require_measurement(getattr(self.store, '_store', self.store), task, node, records,
                                 (verifier_inputs or {}).get('evidence'))
@@ -3295,7 +3295,7 @@ class NodeChecks:
             return found
         task_id, node_id = task['task_id'], node['node_id']
         host = getattr(self.store, '_store', self.store)
-        if node['node_contract'] == 'measure_candidate':
+        if node['kind'] == 'measure':
             from .muse_q2_pack import require_measurement
             records = [self.store.read(task_id, ref) for ref in found['evidence_ids']]
             require_measurement(host, task, node, records)
