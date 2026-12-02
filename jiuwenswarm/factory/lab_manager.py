@@ -218,7 +218,8 @@ def report_problems(report, package):
     for section in lab_task.get('deliverables', {}).get('sections', []):
         if section not in report.get('sections', {}) and report['outcome'] != 'failed':
             found.append(f'sections: deliverable section {section!r} is missing')
-    return found
+    from .muse_q2_pack import report_problems as q2_report_problems
+    return found + q2_report_problems(report, package)
 
 
 def verdict_of(report):
@@ -618,6 +619,13 @@ class LabManager:
             if pinned and pinned != digest:
                 raise ValueError('The release was sealed under another contract digest than the lab task')
             package['release'] = dict(digest=release, document=document, fetch=dict(blobs='lab-manager'))
+        from .muse_q2_pack import REPORT_SECTION, accepted_pack, require_release
+        if expected := accepted_pack(self.store, task, contract, node_id):
+            package['compiled_q2_pack'] = require_release(expected, (package.get('release') or {}).get('document'),
+                                                          lab_task, contract)
+            sections = lab_task.setdefault('deliverables', {}).setdefault('sections', [])
+            if REPORT_SECTION not in sections:
+                sections.append(REPORT_SECTION)
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
@@ -657,11 +665,16 @@ class LabManager:
         except NotFound:
             raise ValueError('Unknown lab package; compose it first') from None
         task = self.store.get_task(task_id)
-        _, current_digest = self._contract(task, package['contract']['id'])
+        contract, current_digest = self._contract(task, package['contract']['id'])
         if package['contract']['sha256'] != current_digest:
             raise ValueError('The lab package was sealed under a stale contract. Compose it again.')
         delivery = {}
         node_id = package['origin'].get('node_id')
+        from .muse_q2_pack import accepted_pack, check_package
+        if expected := accepted_pack(self.store, task, contract, node_id):
+            from .taskgraph import dispatch_precondition
+            dispatch_precondition(self.store, task_id, node_id)
+            check_package(expected, package, contract)
         if node_id:
             from .taskgraph import plan_get
             graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), {})
@@ -811,12 +824,14 @@ class LabManager:
         admission = body.get('admission') if valid else None
         values = dict(request_id=request_id, package_id=package['package_id'], valid=valid, problems=found,
                       lab_task_id=package['lab_task']['lab_task_id'], contract=package['contract']['id'],
+                      node_id=package['origin'].get('node_id'),
                       contract_sha256=package['contract']['sha256'],
                       release_digest=(package.get('release') or {}).get('digest'),
                       admission_id=(admission or {}).get('admission_id'),
                       admitted_image=(admission or {}).get('image'),
                       admitted_executable_sha256=(admission or {}).get('executable_sha256'),
                       admitted_pack_sha256=((admission or {}).get('pack') or {}).get('sha256'),
+                      admitted_pack_manifest_sha256=((admission or {}).get('pack') or {}).get('manifest_sha256'),
                       admitted_launch_digest=(admission or {}).get('launch_digest'),
                       verdict=verdict_of(body) if valid else 'invalid')
         if valid:

@@ -505,6 +505,12 @@ def _candidate_problem(host, task_id, node, check):
     return None
 
 
+def _mandatory_check_rows(rows, stage):
+    limit = STAGES.index(stage) if stage in STAGES else len(STAGES) - 1
+    return [row for row in rows if row.get('status') != 'info'
+            and (row.get('stage') not in STAGES or STAGES.index(row['stage']) <= limit)]
+
+
 def obligation_results(context, spec, decided):
     """Problems of the decided checks against the node contract's evidence obligations (see the module doc)."""
     from .node_contract import obligation_problems
@@ -524,13 +530,11 @@ def obligation_results(context, spec, decided):
             if not entry.get('verifier'):
                 continue
             verifier = check.get('verifier') or {}
-            rows = verifier.get('checks') or []
             claimed = entry.get('stage') or verifier.get('stage_reached')
-            limit = STAGES.index(claimed) if claimed in STAGES else len(STAGES) - 1
+            rows = _mandatory_check_rows(verifier.get('checks') or [], claimed)
             if not rows:
                 found.append(f'output {name}: mandatory_checks needs the verifier check rows; none were recorded')
-            missing = [r.get('name', '?') for r in rows if r.get('status') != 'pass'
-                       and (r.get('stage') not in STAGES or STAGES.index(r['stage']) <= limit)]
+            missing = [r.get('name', '?') for r in rows if r.get('status') != 'pass']
             if missing:
                 found.append(f'output {name}: mandatory_checks: verifier rows at or below {claimed or "the claimed stage"} '
                              f'did not pass: {", ".join(missing)}')
@@ -903,7 +907,11 @@ def _packet_digest(request):
 def _scoped_runner(request):
     from importlib import import_module
     module = HOST_SCOPED_VERIFIERS.get((request.get('verifier') or {}).get('cc'))
-    return import_module(module) if module else None
+    if module:
+        runner = import_module(module)
+        if not runner.is_source_only_check(request):
+            return runner
+    return None
 
 
 def _require_policy(runner, home, request):
@@ -1174,7 +1182,11 @@ def _role_prompt(role, packet):
     schema = ROLE_SCHEMAS[role]
     instruction = ('Check this CC against its checker rules. The candidate copies and checker materials are in '
                    'the working directory if further inspection is needed. Judge each applicable rule separately '
-                   'and cite the observed evidence for each status. Give the actor concrete findings for failures, '
+                   'and cite the observed evidence for each status. A tool row with verified_diff is linked by '
+                   'the host to the exact patch bytes and base revision that the tool checked. '
+                   'Use passing tool results for the mechanical properties they check, such as whether the '
+                   'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
+                   'Give the actor concrete findings for failures, '
                    'including what to fix and the '
                    'exact candidate or tool evidence.' if role == 'checker' else
                    'Judge every submitted output together against the node contract. Report issues with concrete '
@@ -2094,16 +2106,17 @@ class NodeChecks:
             measured = self._measure(task, node, context, entry, **supplied)
             row = self._measurement(task['task_id'], measured)
             values['measurements'].append(row)
-            if row['kind'] == 'diff' and (row['head'], row['diff_sha256']) != (
-                    subjects[name]['head'], subjects[name]['diff_sha256']):
-                raise ExecutionError(f'{name}: {tool} checked a different patch than the reserved candidate')
+            tool_context = dict(tool=tool, output=name)
+            if row['kind'] == 'diff':
+                if (row['head'], row['diff_sha256']) != (subjects[name]['head'], subjects[name]['diff_sha256']):
+                    raise ExecutionError(f'{name}: {tool} checked a different patch than the reserved candidate')
+                tool_context['verified_diff'] = dict(head=row['head'], sha256=row['diff_sha256'],
+                                                     observation=row['obs_id'])
             receipt = row.get('verifier') or {}
             checks = receipt.get('checks', [])
-            values['tool_rows'].extend(dict(check, tool=tool, output=name) for check in checks)
+            values['tool_rows'].extend(dict(check, **tool_context) for check in checks)
             if row['passed'] and 'mandatory_checks' in context['final'].get('evidence_obligations', []):
-                limit = entry.get('stage') or receipt.get('stage_reached')
-                required = [r for r in checks if not limit or r.get('stage') not in STAGES or
-                            STAGES.index(r['stage']) <= STAGES.index(limit)]
+                required = _mandatory_check_rows(checks, entry.get('stage') or receipt.get('stage_reached'))
                 unmet = [r for r in required if r['status'] != 'pass']
                 if not required or unmet:
                     values.update(reason='mandatory_checks requires passing tool rows at the claimed stage', outcome='fail')
@@ -2213,6 +2226,19 @@ class NodeChecks:
                             f"at {admitted['release']}, measured {verifier['capability']} at {verifier['release']}"
                         )
                     measurement['inputs'] = sanitize(admitted['inputs'])
+                    if verifier.get('sealed_artifact'):
+                        receipt_path = path.with_name('receipt.json')
+                        try:
+                            native = json.loads(receipt_path.read_bytes())
+                        except FileNotFoundError:
+                            pass  # The stored verdict and seal remain available for archived calls.
+                        else:
+                            if (native.get('call'), native.get('release'), native.get('capability')) != (
+                                    call, verifier['release'], verifier['capability']):
+                                raise ExecutionError(f'Capsule {verifier["cc"]} call {call}: native receipt identity changed')
+                            done = (native.get('outputs') or {}).get('done')
+                            if type(done) is bool:
+                                measurement['receipt']['done'] = done
             measurements.append(measurement)
         return dict(release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
                     measurements=measurements)
@@ -2250,6 +2276,12 @@ class NodeChecks:
                 values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
                                              likely_cause='work', severity='blocker'))
         all_measures = [m for part in signed.values() for m in part['measurements']]
+        for measurement in all_measures:
+            aid = (measurement.get('verifier') or {}).get('sealed_artifact')
+            if aid and aid not in submitted and aid not in linked:
+                artifact = self.store.read_artifact(task_id, aid)
+                linked[aid] = self._node_review_artifact(task_id, _trace_fields(
+                    artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt')))
         for name, subject in subjects.items():
             require_signed_candidate(name, req, signed, subject)
         from .node_contract import obligation_problems
@@ -2541,6 +2573,10 @@ class NodeChecks:
         reviewer = self._reviewer_identity(entry)
         verifier = self._prepare_verifier(entry, context['releases'])
         records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
+        if node.get('node_contract') == 'measure_candidate' and entry['name'] == 'measure_candidate_out':
+            from .muse_q2_pack import require_measurement
+            require_measurement(getattr(self.store, '_store', self.store), task, node, records,
+                                (verifier_inputs or {}).get('evidence'))
         subjects = self._admit_subject_inputs(entry, verifier, verifier_inputs, context['worker_keys'], records)
         subject = json.dumps([review_record(r) for r in records], indent=1, sort_keys=True, default=str).encode()
         provenance = (task.get('constraints') or {}).get('runtime_check_revision')
@@ -2551,7 +2587,7 @@ class NodeChecks:
         candidate = self._candidate_digest(entry, verifier, verifier_inputs or {}, files) if verifier else None
         siblings = _sibling_checks(self.store, task['task_id'], node, entry, verifier_inputs or {})
         full = _sha(json.dumps(records, sort_keys=True, default=str).encode())
-        key = _sha(dict(format=FORMAT, task=task['task_id'], node=node['node_id'], entry=entry, records=full,
+        key = _sha(dict(format=FORMAT, task=task['task_id'], node=node['node_id'], entry=entry, records=full, refs=refs,
                         subject=_sha(subject), candidate_sha256=candidate, file_digests=files, sibling_checks=siblings,
                         verifier=verifier, inputs=verifier_inputs or {}, reviewer=reviewer,
                         generation=context['generation'], binding=context['binding'],
@@ -3177,6 +3213,16 @@ class NodeChecks:
         package_digest = package['contract']['sha256']
         if pinned and package_digest != pinned:
             raise CheckError('The lab request was sealed under a stale contract')
+        from .muse_q2_pack import accepted_pack, check_package
+        try:
+            expected = accepted_pack(getattr(self.store, '_store', self.store), task,
+                                     package['contract']['document'], node['node_id'])
+            if expected:
+                check_package(expected, package, package['contract']['document'])
+        except ValueError as exc:
+            raise CheckError(str(exc)) from exc
+        if expected and not refs.get('report_id'):
+            raise CheckError('The Q2 delivery requires the validated consumer report')
         lab_task = package['lab_task']
         tested = dict(arm={a for test in lab_task['tests'] for a in test['arms']},
                       check={test['check'] for test in lab_task['tests'] if test.get('check')},
@@ -3226,7 +3272,8 @@ class NodeChecks:
             values = report['values']
             if (report['kind'] != 'lab_report' or not values.get('valid') or values.get('verdict') != 'pass'
                     or values.get('request_id') != request_id or values.get('package_id') != found['package_id']
-                    or values.get('contract_sha256') != package_digest or values.get('release_digest') != release_digest):
+                    or values.get('contract_sha256') != package_digest or values.get('release_digest') != release_digest
+                    or expected and values.get('admitted_pack_manifest_sha256') != expected[0]):
                 raise CheckError('The lab report must pass for this request, package, contract and release')
             found['evidence_ids'] = [report_id]
             found['artifacts'].extend(report['source_artifacts'])
@@ -3248,6 +3295,10 @@ class NodeChecks:
             return found
         task_id, node_id = task['task_id'], node['node_id']
         host = getattr(self.store, '_store', self.store)
+        if node['node_contract'] == 'measure_candidate':
+            from .muse_q2_pack import require_measurement
+            records = [self.store.read(task_id, ref) for ref in found['evidence_ids']]
+            require_measurement(host, task, node, records)
 
         def attempt_of_node(attempt_id):
             try:

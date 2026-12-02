@@ -364,11 +364,14 @@ def executable_in_layers(store, engine, path):
     return None
 
 
-def _docker_image(reference):
+def _docker_image(reference, platform=None):
     """``docker image inspect`` of a local image, or None (no Docker, or no such image)."""
     import subprocess
     try:
-        done = subprocess.run(['docker', 'image', 'inspect', reference], capture_output=True, text=True, timeout=60)
+        argv = ['docker', 'image', 'inspect']
+        if platform:
+            argv += ['--platform', platform]
+        done = subprocess.run([*argv, reference], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if done.returncode:
@@ -520,15 +523,28 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
         else:
             inspect = docker or _docker_image
             local = None
-            for reference in (image['config_digest'], image['manifest_digest']):
-                if reference:
-                    local = inspect(reference)
-                    if local:
-                        break
+            mismatch = False
+            platform = engine.get('platform') or {}
+            index = engine.get('index_digest')
+            if index and image['manifest_digest'] and platform.get('os') and platform.get('architecture'):
+                requested = '/'.join(platform[key] for key in ('os', 'architecture', 'variant') if platform.get(key))
+                # On Docker's containerd store the top-level image ID can be an
+                # index digest. Only the selected manifest identifies this platform's bytes.
+                local = docker(index) if docker else _docker_image(index, requested)
+                if local and (local.get('Descriptor') or {}).get('digest', local.get('Id')) != image['manifest_digest']:
+                    mismatch = True
+                    local = None
+            else:
+                for reference in (image['config_digest'], image['manifest_digest']):
+                    if reference:
+                        local = inspect(reference)
+                        if local:
+                            break
             if local is None:
                 image['delivery'] = 'reference'
                 image['resolved'] = False
-                problems.append('engine: image not present on this lab (pull it by digest or ship its layers)')
+                problems.append('engine/manifest: the local index selects a different platform manifest' if mismatch
+                                else 'engine: image not present on this lab (pull it by digest or ship its layers)')
             else:
                 image.update(delivery='reference', resolved=True, local_id=local.get('Id'))
                 arch = local.get('Architecture')

@@ -410,18 +410,25 @@ def test_criteria_need_a_mandatory_decision():
     assert node_contract.obligation_problems(node) == []
 
 
-def test_a_skipped_mandatory_row_below_a_higher_pass_fails_closure(store, tmp_path, ccs, checkout):
+@pytest.mark.parametrize('status', ['skipped', 'inconclusive', 'info'])
+def test_mandatory_rows_exclude_information_but_require_checks(store, tmp_path, ccs, checkout, status):
     nodes = tiny_nodes()
     nodes['nodes'][0]['evidence_obligations'] = ['mandatory_checks']
     new_task(store, tmp_path, 'mandatory', nodes)
     script = ccs / 'thing/run.py'
-    script.write_text(script.read_text().replace('checks=checks', 'checks=checks + [dict(name="fixture", status="skipped", stage="fixture")]'))
+    extra = f'checks=checks + [dict(name="fixture", status="{status}", stage="fixture")]'
+    script.write_text(script.read_text().replace('checks=checks', extra))
     (checkout / 'a.c').write_text('int improved;')
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
     part = check_diff(checks, 'mandatory', checkout)
-    assert not part['passed'] and 'mandatory_checks' in part['reason']
-    with pytest.raises(ValueError, match='passing sign-off'):
-        checks.start('mandatory', 'integrate', 'node', candidates={'change':{'checkout':str(checkout)}}, background=False)
+    candidates = {'change': {'checkout': str(checkout)}}
+    if status == 'info':
+        assert part['passed'] and part['tool_rows'][-1]['status'] == 'info'
+        assert checks.start('mandatory', 'integrate', 'node', candidates=candidates, background=False)['passed']
+    else:
+        assert not part['passed'] and 'mandatory_checks' in part['reason']
+        with pytest.raises(ValueError, match='passing sign-off'):
+            checks.start('mandatory', 'integrate', 'node', candidates=candidates, background=False)
 
 
 def test_host_judged_evidence_must_belong_to_the_node(store, tmp_path, ccs):

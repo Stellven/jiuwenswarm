@@ -150,6 +150,11 @@ def fold(request_id, messages, invalid=()):
                 answered=answered, open_questions=[q for q in questions if q not in answered])
 
 
+def request_published(thread):
+    """The sender posts this message after transferring the sealed payload."""
+    return any(m['sender'] == 'factory' and m['type'] == 'request' for m in thread['messages'])
+
+
 def check_message(sender, kind, body, thread):
     """Raise unless ``sender`` may post ``kind`` on a request in this thread."""
     if sender not in SENDERS or kind not in SENDERS[sender]:
@@ -158,12 +163,14 @@ def check_message(sender, kind, body, thread):
         raise MailboxError('Message body must be an object')
     state = thread['state']
     if sender == 'factory':
-        if kind == 'request' and any(m['type'] == 'request' for m in thread['messages']):
+        if kind == 'request' and request_published(thread):
             raise MailboxError('The request message is already posted')
-        if kind != 'request' and not any(m['type'] == 'request' for m in thread['messages']):
+        if kind != 'request' and not request_published(thread):
             raise MailboxError('Post the request first')
         if kind == 'cancel' and state in TERMINAL:
             raise MailboxError(f'Request is already {state}')
+    elif not request_published(thread):
+        raise MailboxError('Wait for the factory request message before acting on the package')
     elif kind == 'answer':
         question = (body or {}).get('question')
         if question not in {m['id'] for m in thread['messages'] if m['type'] == 'question'}:
