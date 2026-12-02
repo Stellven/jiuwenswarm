@@ -181,18 +181,16 @@ Start the M2 Lab Agent with `CommandAdapter` pointing at `benchmarks.ifbench.lab
 
 ```bash
 # Live execution mode (runs ifbench on the Spark host)
-export IFBENCH_CONFIG=/path/to/spark-config.toml
-export IFBENCH_SET=smoke
-jiuwenswarm-factory lab-agent serve \
-  --profile spark-gb10 \
+export IFBENCH_CONFIG="$PWD/benchmarks/ifbench/configs/muse-nvfp4-compact.toml"
+export IFBENCH_SET=compact
+jiuwenswarm-factory lab-agent --profile spark-gb10 serve \
   --adapter command \
   --command "python -m benchmarks.ifbench.lab_adapter {package} {output} {payloads}"
 
 # Offline conversion mode (ingests an already-verified ifbench bundle)
 export IFBENCH_BUNDLE=/path/to/lab-agent-nvfp4-baseline
 export IFBENCH_REV4_DIR=/path/to/rev4-offline
-jiuwenswarm-factory lab-agent serve \
-  --profile spark-gb10 \
+jiuwenswarm-factory lab-agent --profile spark-gb10 serve \
   --adapter command \
   --command "python -m benchmarks.ifbench.lab_adapter {package} {output} {payloads}"
 ```
@@ -282,6 +280,28 @@ The adapter uses only the Python standard library and the local `ifbench` packag
 Its supported contract is `muse-nvfp4-spark-v2`, with the documented draft compact
 thresholds. Live adapter mode defaults to `--set compact`; full reference sets
 remain standalone ifbench workloads, not measurements for this compact contract.
+Other contract IDs are rejected before execution. A task's request list selects
+the applicable compact workloads: each metric retains its actual request ID,
+including when M2 `draft_task` lists all requests in one measurement test.
+
+Supported file deliverables are `ifbench_summary.json` (extracted metrics by arm)
+and `report.json` (the actual lab report body). Other names or formats, including
+`samples.tar.gz`, fail before live execution. Raw numeric samples remain available
+in report results; bundles retain their raw request files.
+
+Live mode enforces the package's `lab_task.constraints.wall_clock_s` (default six
+hours, matching M2), reserving up to 30 seconds for cleanup. Timeout fails the
+command and stops owned engine/tool process groups and the telemetry sampler;
+it does not produce a successful lab report. `--no-server` excludes the detected
+external service PID from competition checks and never terminates that service.
+Live deadline enforcement requires the Linux main thread. A shorter outer
+CommandAdapter timeout must also be reflected in the package budget.
+
+Curated and standard telemetry both require evidence from a completed,
+comparable, unprofiled run in the bundle. Missing, foreign, simulated or diagnostic
+evidence cannot satisfy a formal gate. A/A speed comparisons exclude probe data;
+when `--min-top1` is set, missing token probabilities in any pair yield an
+incomplete result.
 Other contract IDs are rejected explicitly. General contract-driven extraction
 and threshold evaluation are outside this adapter's current scope.
 

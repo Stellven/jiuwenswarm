@@ -37,7 +37,7 @@ def load_run(run_dir):
            "profiled": bool(man.get("profiler")) or rep.get("profile") is not None,
            "engine": (man.get("engine") or {}).get("version"), "engine_command": (man.get("engine") or {}).get("command"),
            "checkpoint": (man.get("checkpoint") or {}).get("id"), "set": man.get("set"),
-           "generation": man.get("generation"), "speed": {}, "score": {}, "items": {}, "memory": {}}
+           "generation": man.get("generation"), "speed": {}, "probe": {}, "score": {}, "items": {}, "memory": {}}
     for p in rep.get("probe") or []:
         e = p.get("engine") or {}
         k = f"probe depth {p['depth_words']}w"
@@ -45,7 +45,7 @@ def load_run(run_dir):
                         ("decode_tok_s", e.get("predicted_per_second") or p.get("decode_tok_s_client")),
                         ("ttft_ms", p.get("ttft_ms"))):
             if v:
-                run["speed"][f"{k} {name}"] = [float(v)]
+                run["probe"][f"{k} {name}"] = [float(v)]
     for b in rep.get("benchmarks") or []:
         name = re.sub(r"_smoke$", "", b["benchmark"])
         bdir = os.path.join(run_dir, "bench", b["benchmark"])
@@ -232,16 +232,31 @@ def compare(ref_dirs, cand_dirs, noise_file=None, multiplier=2.0, min_gain=0.01,
     for k in sorted(set(a["memory"]) & set(b["memory"])):
         res["memory"].append({"metric": k, "reference": a["memory"][k], "candidate": b["memory"][k],
                               "diff": round(b["memory"][k] - a["memory"][k], 4)})
-    if a["token_probs"] and b["token_probs"]:
-        tp = compare_token_probs(a["token_probs"], b["token_probs"])
-        tp["text_identity"] = _text_identity(a["token_probs"], b["token_probs"])
+    if min_top1 is not None or any(r['token_probs'] for r in ref + cand):
+        # Every pair must supply every prompt and token position when gating.
+        # Concatenating first would align unrelated prompts across missing runs.
+        pairs = []
+        for a, b in zip(ref, cand):
+            left, right = a['token_probs'], b['token_probs']
+            tp = compare_token_probs(left, right)
+            complete = bool(left) and len(left) == len(right)
+            for x, y in zip(left, right):
+                xp, yp = x.get('top_logprobs') or [], y.get('top_logprobs') or []
+                complete = complete and bool(xp) and len(xp) == len(yp) and all(xp) and all(yp)
+            pairs.append({**tp, 'complete': bool(complete)})
+        available = [p for p in pairs if p['top1_match'] is not None]
+        tp = {'pairs': pairs, 'positions': sum(p['positions'] for p in pairs),
+              'top1_match': min(p['top1_match'] for p in available) if available else None,
+              'mean_kl_on_shared_topk': max((p['mean_kl_on_shared_topk'] or 0 for p in available), default=None)}
+        ident = [_text_identity(a['token_probs'], b['token_probs']) for a, b in zip(ref, cand)]
+        tp["text_identity"] = min((v for v in ident if v is not None), default=None)
         tp["aa_top1_match"] = ((nz or {}).get("token_probs") or {}).get("top1_match_min")
         usable = lambda rows: sum(1 for x in rows if x.get("top_logprobs"))
-        tp["prompts_compared"] = min(usable(a["token_probs"]), usable(b["token_probs"]))
-        tp["prompts_expected"] = max(len(a["token_probs"]), len(b["token_probs"]))
+        tp["prompts_compared"] = sum(min(usable(a['token_probs']), usable(b['token_probs'])) for a, b in zip(ref, cand))
+        tp["prompts_expected"] = sum(max(len(a['token_probs']), len(b['token_probs'])) for a, b in zip(ref, cand))
         if tp["prompts_compared"] < tp["prompts_expected"]:
             res["warnings"].append(f"token probabilities: only {tp['prompts_compared']} of {tp['prompts_expected']} prompts usable in both runs")
-        if tp["top1_match"] is None:
+        if tp["top1_match"] is None or (min_top1 is not None and not all(p['complete'] for p in pairs)):
             tp["verdict"] = "unavailable"
         else:
             tp["verdict"] = "report only (no min_top1 set)" if min_top1 is None else ("pass" if tp["top1_match"] >= min_top1 else "fail")

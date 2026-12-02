@@ -1,5 +1,5 @@
 """Orchestration: one run = manifest + server + sampler + probe + benchmarks + token probs + report."""
-import hashlib, json, os, platform, re, shlex, shutil, signal, subprocess, time, tomllib
+import hashlib, json, os, platform, re, shlex, shutil, signal, subprocess, sys, time, tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from . import __version__
@@ -301,7 +301,9 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
     server = Server(cfg, run_dir, prefix=prefix,
                     finalize_timeout_s=cfg.get("profile", {}).get("finalize_timeout_s", 1800))
     pid_fn = (lambda: server.pid) if not no_server else (lambda: find_pid(cfg["server"].get("pid_match", "llama-server")))
-    others = machine_static(rec, os.path.dirname(files[0]) if files else "/", own_pids=())
+    external_pid = pid_fn() if no_server else None
+    others = machine_static(rec, os.path.dirname(files[0]) if files else "/",
+                            own_pids=(external_pid,) if external_pid else ())
     report = {"run_id": run_id, "other_workloads": others, "benchmarks": [], "status": "started"}
     if not is_profile and (reuse_probe or (cfg.get("reuse_probe_for_budget") and settings.get("time_budget_min") is not None)):
         previous = matching_probe(cfg, manifest, out_root)
@@ -312,7 +314,6 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                 report["status"] = f"stopped: estimated {estimate['total_minutes']} min exceeds budget {estimate['budget_minutes']} min"
                 return finish(run_dir, report, rec)
     sampler = Sampler(run_dir, cfg["server"]["base_url"], pid_fn, cfg.get("sample_interval_s", 1.0))
-    sampler.start()
     previous_handler = None
     audit_proxy = None
 
@@ -325,6 +326,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
             raise MemoryFloorExceeded(available)
 
     try:
+        sampler.start()
         if min_mem_available_gib is not None:
             previous_handler = signal.signal(signal.SIGALRM, check_memory)
             check_memory()
@@ -445,15 +447,24 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         rec.add("M.mem_available_min", round(available, 3), source="/proc/meminfo", note="memory stop")
         return finish(run_dir, report, rec)
     finally:
-        if audit_proxy:
-            audit_proxy.shutdown()
-            audit_proxy.server_close()
-        if previous_handler is not None:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous_handler)
-        sampler.stop()
-        if not no_server:
-            server.stop()
+        interrupted = sys.exc_info()[0] is not None
+        # Stop owned engines first so outstanding proxy/sampler HTTP calls wake.
+        # An externally managed --no-server service is never ours to terminate.
+        try:
+            if not no_server:
+                server.stop(grace_seconds=1 if interrupted else 30, finalize=not interrupted)
+        finally:
+            try:
+                if audit_proxy:
+                    try:
+                        audit_proxy.shutdown()
+                    finally:
+                        audit_proxy.server_close()
+            finally:
+                if previous_handler is not None:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, previous_handler)
+                sampler.stop()
 
 def analyze_profile(cfg, rec, run_dir, report):
     # The repository keeps data inside the package; portable bundles use

@@ -18,7 +18,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import statistics
 from typing import Any
 
@@ -243,11 +242,11 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
             raise ValueError(f'Invalid bundle {bundle_dir}: {verification["errors"]}')
     handoff = _read_json(bundle_dir / 'handoff.json')
     selection_path = bundle_dir / 'preflight' / 'final-baseline-selection.json'
+    standard_selection, eligible_runs = _standard_selection(bundle_dir, handoff)
     if selection_path.is_file():
-        selection = _read_json(selection_path)
-        eligible_runs = None
+        selection = _read_json(selection_path) if eligible_runs else {}
     else:
-        selection, eligible_runs = _standard_selection(bundle_dir, handoff)
+        selection = standard_selection
 
     coverage_path = (rev4_dir / 'coverage-rev4.json') if (rev4_dir and (rev4_dir / 'coverage-rev4.json').is_file()) else (bundle_dir / 'coverage.json')
     coverage = _read_json(coverage_path) if coverage_path.is_file() else {}
@@ -322,10 +321,11 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
         records = record.get('observations', [record])
         if not isinstance(records, list):
             return None
-        allowed = None if eligible_runs is None else {f'runs/{rid}/telemetry.jsonl' for rid in eligible_runs}
+        allowed = {f'runs/{rid}/telemetry.jsonl' for rid in eligible_runs
+                   if (bundle_dir / 'runs' / rid / 'telemetry.jsonl').is_file()}
         records = [r for r in records if isinstance(r, dict) and r.get('status') == 'ok'
                    and r.get('measurement_kind') not in {'simulation', 'diagnostic'}
-                   and (allowed is None or r.get('evidence') in allowed)]
+                   and r.get('evidence') in allowed]
         return merge_telemetry(key, records).get('value')
 
     gpu_ws = measured(coverage, 'M.gpu_working_set')
@@ -455,10 +455,8 @@ def build_lab_report(
                 sample_data = available_metrics[metric_name]
                 req = sample_data.get('request')
                 if req and test_requests is not None:
-                    missing_requests = [request for request in test_requests if request != req]
-                    if missing_requests:
-                        missing_parts.append(f'arm:{arm} metric:{metric_name} request(s):{",".join(missing_requests)}')
                     if req not in test_requests:
+                        missing_parts.append(f'arm:{arm} metric:{metric_name} request(s):{",".join(test_requests)}')
                         continue
                 row: dict[str, Any] = {
                     'test_id': test_id,
@@ -485,10 +483,8 @@ def build_lab_report(
                 verdict_info = available_checks[check_name]
                 req = verdict_info.get('request')
                 if req and test_requests is not None:
-                    missing_requests = [request for request in test_requests if request != req]
-                    if missing_requests:
-                        missing_parts.append(f'arm:{arm} check:{check_name} request(s):{",".join(missing_requests)}')
                     if req not in test_requests:
+                        missing_parts.append(f'arm:{arm} check:{check_name} request(s):{",".join(test_requests)}')
                         continue
                 entry: dict[str, Any] = {
                     'test_id': test_id,
@@ -647,6 +643,10 @@ def run_command_adapter(
 ) -> dict[str, Any]:
     """Execute the CommandAdapter contract: read package, write report.json + files/."""
     package = _read_json(package_path)
+    wanted_files = (package['lab_task'].get('deliverables') or {}).get('files') or []
+    names = [item['name'] for item in wanted_files] or ['ifbench_summary.json']
+    if any(name not in {'ifbench_summary.json', 'report.json'} for name in names):
+        raise ValueError('Unsupported deliverable: compact adapter supports only ifbench_summary.json and report.json')
     payloads = _read_json(payloads_path) if payloads_path else {}
     if not isinstance(payloads, dict):
         raise ValueError('payloads must map subject names to local payload records')
@@ -658,6 +658,8 @@ def run_command_adapter(
                          '--bundle, --rev4 and --config are single-arm options')
     if (package.get('contract') or {}).get('id') != 'muse-nvfp4-spark-v2':
         raise ValueError('This adapter implements the muse-nvfp4-spark-v2 compact contract only')
+    if config_path is not None and set_name != 'compact':
+        raise ValueError('Live lab adapter supports --set compact only; use standalone ifbench for other sets')
     if bundles and (bundle_dir is not None or config_path is not None or rev4_dir is not None):
         raise ValueError('Use either per-arm bundles/supplements or single-arm --bundle/--config/--rev4')
     unknown = (set(bundles) | set(supplements)) - set(task_arms)
@@ -688,11 +690,14 @@ def run_command_adapter(
     if not bundles and bundle_dir is None and config_path is not None:
         from .bundle import pack
         from .run import run as run_ifbench
+        from .engine import execution_budget
         run_root = out / 'ifbench-runs'
         run_root.mkdir(parents=True, exist_ok=True)
-        run_ifbench(str(config_path), set_name, str(run_root))
-        run_dirs = sorted(p for p in run_root.iterdir() if p.is_dir() and not p.name.startswith('.'))
-        packed = pack([str(p) for p in run_dirs], str(out / 'ifbench-bundle'), scope='lab-agent command run')
+        budget = (package['lab_task'].get('constraints') or {}).get('wall_clock_s', 6 * 3600)
+        with execution_budget(budget):
+            run_ifbench(str(config_path), set_name, str(run_root))
+            run_dirs = sorted(p for p in run_root.iterdir() if p.is_dir() and not p.name.startswith('.'))
+            packed = pack([str(p) for p in run_dirs], str(out / 'ifbench-bundle'), scope='lab-agent command run')
         bundle_dir = Path(packed['bundle'])
 
     if bundle_dir is not None:
@@ -729,13 +734,10 @@ def run_command_adapter(
     if len(task_arms) == 1:
         summary_payload.update(metrics=extracted_by_arm[task_arms[0]]['metrics'],
                                checks=extracted_by_arm[task_arms[0]]['checks'])
-    wanted_files = (package['lab_task'].get('deliverables') or {}).get('files') or []
-    names = [item['name'] for item in wanted_files] or ['ifbench_summary.json']
-    if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name) for name in names):
-        raise ValueError('Deliverable names must be plain lab-report filenames')
     files_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
-        (files_dir / name).write_text(json.dumps(summary_payload, indent=2) + '\n', encoding='utf-8')
+        payload = report if name == 'report.json' else summary_payload
+        (files_dir / name).write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
 
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     return report

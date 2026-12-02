@@ -4,6 +4,8 @@ Uses only the OpenAI-compatible API plus llama.cpp's optional extras (/health, /
 "timings" in responses). Anything an engine does not provide is reported as unavailable.
 """
 import json, math, os, shlex, signal, subprocess, time, urllib.request
+from contextlib import contextmanager
+import threading
 from .requests import counts, rates
 
 def _post(url, body, timeout=600):
@@ -18,6 +20,62 @@ def healthy(base_url):
         except Exception:
             pass
     return False
+
+
+class _ExecutionDeadline(BaseException):
+    """Must cross HTTP/tool handlers that catch Exception to report unavailable data."""
+
+
+@contextmanager
+def execution_budget(seconds):
+    """Linux live execution deadline, leaving time for owned resources to close."""
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds) or seconds <= 0):
+        raise ValueError('wall_clock_s must be a positive finite number')
+    if not hasattr(signal, 'setitimer') or threading.current_thread() is not threading.main_thread():
+        raise ValueError('Live compact execution requires the Linux main thread for wall_clock_s enforcement')
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise ValueError('Live execution cannot replace an active deadline timer')
+    def expired(signum, frame):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        raise _ExecutionDeadline(f'ifbench wall_clock_s budget exhausted ({seconds:g}s); execution aborted')
+    previous = {sig: signal.signal(sig, expired) for sig in (signal.SIGALRM, signal.SIGTERM)}
+    signal.setitimer(signal.ITIMER_REAL, seconds - min(30, seconds / 4))
+    try:
+        yield
+    except _ExecutionDeadline as exc:
+        raise TimeoutError(str(exc)) from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def stop_process_group(proc, grace_seconds=1):
+    """Stop only a process we launched in a new session, including orphaned children."""
+    if proc is None:
+        return
+    if os.name == 'posix':
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    elif proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        pass
+    # A launcher can exit before its child; don't use poll() to decide whether
+    # the process group still needs terminating.
+    if os.name == 'posix':
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=grace_seconds)
 
 class Server:
     """Starts the engine from a command template and records L0.time_to_ready."""
@@ -72,8 +130,20 @@ class Server:
         except OSError:
             return False
 
-    def stop(self, grace_seconds=30):
-        if self.prefix and self.proc and self.proc.poll() is None:
+    def stop(self, grace_seconds=30, *, finalize=True):
+        try:
+            self._stop(grace_seconds, finalize)
+        except BaseException:
+            # A deadline can arrive during normal shutdown/finalization too.
+            stop_process_group(self.proc, grace_seconds=1)
+            self.proc = None
+            raise
+        finally:
+            if getattr(self, 'log', None):
+                self.log.close()
+
+    def _stop(self, grace_seconds, finalize):
+        if finalize and self.prefix and self.proc and self.proc.poll() is None:
             # stop only the engine; the launcher (profiler) then writes its report and exits by itself
             child = self.pid
             if child:
@@ -89,15 +159,8 @@ class Server:
                         self.proc.wait(300)
                     except subprocess.TimeoutExpired:
                         pass
-        if self.proc and self.proc.poll() is None:
-            os.killpg(self.proc.pid, signal.SIGTERM)
-            try:
-                self.proc.wait(grace_seconds)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-                self.proc.wait()
-        if getattr(self, "log", None):
-            self.log.close()
+        stop_process_group(self.proc, grace_seconds)
+        self.proc = None
 
 def descendant_named(root_pid, name):
     """First process below root_pid (any depth) whose executable name is `name`."""

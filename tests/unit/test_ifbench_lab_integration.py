@@ -148,7 +148,231 @@ def _make_synthetic_bundle(root: Path) -> tuple[Path, Path]:
             },
         },
     }), encoding='utf-8')
+    telemetry = []
+    for filename in ('coverage-rev4.json', 'rev4-summary.json'):
+        path = rev4 / filename
+        document = json.loads(path.read_text())
+        for key, row in document.items():
+            row['evidence'] = 'runs/formal/telemetry.jsonl'
+            telemetry.append({'id': key, **row})
+        path.write_text(json.dumps(document))
+    (run / 'telemetry.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in telemetry))
     return bundle, rev4
+
+
+@pytest.mark.parametrize('missing_pair', [0, 1])
+@pytest.mark.parametrize('side', ['ref', 'cand'])
+def test_remaining_required_token_probabilities_cover_every_pair(tmp_path, missing_pair, side):
+    from benchmarks.ifbench.stats import compare
+    refs = [_stats_run(tmp_path, f'ref{i}') for i in range(2)]
+    cands = [_stats_run(tmp_path, f'cand{i}') for i in range(2)]
+    row = {'text': 'ok', 'top_logprobs': [{'ok': -0.1}]}
+    for path in refs + cands:
+        (path / 'token_probs.jsonl').write_text(json.dumps(row) + '\n')
+    assert compare(list(map(str, refs)), list(map(str, cands)), min_top1=0.99)['result'] == 'pass'
+    (refs if side == 'ref' else cands)[missing_pair].joinpath('token_probs.jsonl').write_text('')
+    assert compare(list(map(str, refs)), list(map(str, cands)), min_top1=0.99)['result'] == 'incomplete'
+
+
+def test_remaining_probe_never_contributes_formal_speed(tmp_path):
+    from benchmarks.ifbench.stats import load_run, compare
+    ref, cand = _stats_run(tmp_path, 'ref'), _stats_run(tmp_path, 'cand')
+    _rewrite_json(cand / 'report.json', lambda doc: doc['probe'][0]['engine'].update(predicted_per_second=999))
+    assert all('probe' not in name for name in load_run(str(cand))['speed'])
+    assert all(row['verdict'] == 'no change' for row in compare([str(ref)], [str(cand)])['speed'])
+    for path in (ref, cand):
+        (path / 'bench/llama_benchy/result.json').unlink()
+    assert compare([str(ref)], [str(cand)])['result'] == 'incomplete'
+
+
+@pytest.mark.parametrize('evidence', [None, '../outside.jsonl', 'runs/profile/telemetry.jsonl'])
+def test_remaining_curated_telemetry_requires_eligible_evidence(tmp_path, evidence):
+    from benchmarks.ifbench.lab_adapter import _extract_bundle_metrics
+    bundle, supplement = _make_synthetic_bundle(tmp_path)
+    _rewrite_json(supplement / 'coverage-rev4.json', lambda doc: doc['M.mem_available_min'].update(evidence=evidence))
+    extracted = _extract_bundle_metrics(bundle, supplement)
+    assert 'mem_available_min_gib' not in extracted['metrics']
+    assert 'memory_budget_gate' not in extracted['checks']
+
+
+@pytest.mark.parametrize('name', ['samples.tar.gz', 'readme.txt', 'unrecognized.json'])
+def test_remaining_unsupported_deliverable_fails_before_execution(tmp_path, monkeypatch, name):
+    from benchmarks.ifbench import run as runner
+    task = _sample_lab_task()
+    task['deliverables']['files'] = [{'name': name}]
+    _, path = _write_package(tmp_path, task)
+    def forbidden(*args, **kwargs):
+        pytest.fail('invalid deliverable must be rejected before live execution')
+    monkeypatch.setattr(runner, 'run', forbidden)
+    with pytest.raises(ValueError, match='[Dd]eliverable'):
+        run_command_adapter(path, tmp_path / 'out', config_path=tmp_path / 'unused.toml')
+
+
+def test_remaining_report_deliverable_contains_report(tmp_path):
+    task = _sample_lab_task()
+    task['deliverables']['files'] = [{'name': 'report.json'}, {'name': 'ifbench_summary.json'}]
+    _, path = _write_package(tmp_path, task)
+    bundle, supplement = _make_synthetic_bundle(tmp_path)
+    out = tmp_path / 'out'
+    report = run_command_adapter(path, out, bundle_dir=bundle, rev4_dir=supplement)
+    assert json.loads((out / 'files/report.json').read_text()) == report
+    assert 'arms' in json.loads((out / 'files/ifbench_summary.json').read_text())
+
+
+def test_remaining_compact_manager_draft_accepts_mixed_request_metrics(tmp_path):
+    with Store(tmp_path / 'factory') as store:
+        store.create_task({'task_id': 'compact-draft', 'objective': 'offline draft compatibility',
+                           'contract_id': 'muse-nvfp4-spark-v2'})
+        manager = LabManager(store, Mailbox(tmp_path / 'mailbox'), route='mailbox')
+        draft = manager.draft_task('compact-draft', {'baseline': 'baseline_engine'}, _sample_lab_task()['subjects'])
+        assert draft['problems'] == []
+        package, path = _write_package(tmp_path, draft['lab_task'])
+        bundle, supplement = _make_synthetic_bundle(tmp_path)
+        out = tmp_path / 'out'
+        report = run_command_adapter(path, out, bundle_dir=bundle, rev4_dir=supplement)
+        _assert_report_body(package, report, out)
+        assert report['outcome'] == 'completed'
+        assert not report['not_run']
+
+
+def _remaining_process_alive(pid):
+    # A terminated orphan may briefly remain a zombie until container init reaps it.
+    path = Path(f'/proc/{pid}/stat')
+    return path.exists() and path.read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+
+
+def _remaining_child_command(tmp_path):
+    script = tmp_path / 'sleep_tree.py'
+    script.write_text('import os, subprocess, sys, time\n'
+                      'from pathlib import Path\n'
+                      'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+                      'Path(sys.argv[1]).write_text(str(os.getpid()) + " " + str(child.pid))\n'
+                      'time.sleep(60)\n')
+    return [sys.executable, str(script), str(tmp_path / 'pids')]
+
+
+@pytest.mark.parametrize('timeout_source', ['tool', 'lab_budget'])
+def test_remaining_tool_timeout_cleans_child_group(tmp_path, timeout_source):
+    import shlex
+    from benchmarks.ifbench.benchmarks import _execute
+    from benchmarks.ifbench.engine import execution_budget
+    command = shlex.join(_remaining_child_command(tmp_path))
+    if timeout_source == 'tool':
+        result = _execute({}, command, {'timeout_min': 0.01}, str(tmp_path), lambda: True)
+        assert result['outcome'] == 'incomplete'
+    else:
+        with pytest.raises(TimeoutError, match='wall_clock_s'):
+            with execution_budget(0.8):
+                _execute({}, command, {'timeout_min': 1}, str(tmp_path), lambda: True)
+    assert all(not _remaining_process_alive(int(pid)) for pid in (tmp_path / 'pids').read_text().split())
+
+
+def _remaining_runner_fixture(tmp_path, monkeypatch, argv):
+    from benchmarks.ifbench import run as runner, telemetry, engine
+    model = tmp_path / 'model.bin'
+    model.write_bytes(b'offline synthetic model')
+    config = tmp_path / 'test.toml'
+    config.write_text('# fixture loaded below\n')
+    cfg = {'checkpoint': {'path': str(model)}, 'generation': {},
+           'server': {'command': argv, 'base_url': 'http://127.0.0.1:1', 'ready_timeout_s': 60},
+           'sets': {'compact': {'budget': {}, 'benchmarks': []}}, 'sample_interval_s': 0.01}
+    monkeypatch.setattr(runner, 'load', lambda _: copy.deepcopy(cfg))
+    monkeypatch.setattr(runner, '_input_assets', lambda _: {})
+    monkeypatch.setattr(runner, 'sh', lambda _: '')
+    monkeypatch.setattr(engine, 'healthy', lambda _: False)
+    monkeypatch.setattr(telemetry, 'nvidia_smi_sample', lambda: {})
+    monkeypatch.setattr(telemetry, 'gpu_processes', lambda: [])
+    monkeypatch.setattr(telemetry, 'scrape_metrics', lambda _: {})
+    monkeypatch.setattr(telemetry, 'get_json', lambda *args, **kwargs: {})
+    samplers = []
+    def sampler(*args, **kwargs):
+        item = telemetry.Sampler(*args, **kwargs)
+        samplers.append(item)
+        return item
+    monkeypatch.setattr(runner, 'Sampler', sampler)
+    return runner, config, samplers
+
+
+def test_remaining_live_package_budget_stops_server_and_sampler(tmp_path, monkeypatch):
+    runner, config, samplers = _remaining_runner_fixture(tmp_path, monkeypatch, _remaining_child_command(tmp_path))
+    monkeypatch.setattr(runner, 'machine_static', lambda *args, **kwargs: [])
+    task = _sample_lab_task()
+    task['constraints'] = {'wall_clock_s': 1}
+    _, path = _write_package(tmp_path, task)
+    out = tmp_path / 'out'
+    with pytest.raises(TimeoutError, match='wall_clock_s'):
+        run_command_adapter(path, out, config_path=config)
+    assert samplers and all(not sampler.is_alive() for sampler in samplers)
+    assert all(not _remaining_process_alive(int(pid)) for pid in (tmp_path / 'pids').read_text().split())
+    assert not (out / 'report.json').exists()
+    assert not (out / 'ifbench-bundle').exists()
+
+
+def test_remaining_no_server_excludes_but_never_stops_external_pid(tmp_path, monkeypatch):
+    from benchmarks.ifbench.engine import stop_process_group
+    external = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+    try:
+        runner, config, samplers = _remaining_runner_fixture(tmp_path, monkeypatch, [sys.executable])
+        observed = []
+        monkeypatch.setattr(runner, 'find_pid', lambda _: external.pid)
+        def static(*args, **kwargs):
+            observed.append(kwargs['own_pids'])
+            return []
+        monkeypatch.setattr(runner, 'machine_static', static)
+        monkeypatch.setattr(runner, 'healthy', lambda _: False)
+        runner.run(str(config), 'compact', str(tmp_path / 'runs'), no_server=True)
+        assert observed == [(external.pid,)]
+        assert external.poll() is None
+        assert samplers and all(not sampler.is_alive() for sampler in samplers)
+    finally:
+        stop_process_group(external)
+
+
+def test_remaining_budget_cannot_be_swallowed_as_http_error():
+    import signal
+    import time
+    from benchmarks.ifbench.engine import execution_budget
+    old = signal.getsignal(signal.SIGALRM)
+    with pytest.raises(TimeoutError, match='wall_clock_s'):
+        with execution_budget(0.1):
+            try:
+                time.sleep(5)
+            except Exception:
+                pytest.fail('HTTP error handlers must not swallow cancellation')
+    assert signal.getsignal(signal.SIGALRM) == old
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_remaining_deadline_during_server_shutdown_still_cleans_group(tmp_path):
+    import time
+    from benchmarks.ifbench.engine import Server, execution_budget
+    script = tmp_path / 'ignore_term.py'
+    script.write_text('import signal, time\nfrom pathlib import Path\n'
+                      'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                      'Path("ready").touch()\ntime.sleep(60)\n')
+    server = Server({'server': {'command': [sys.executable]}}, str(tmp_path))
+    server.proc = subprocess.Popen([sys.executable, str(script)], cwd=tmp_path, start_new_session=True)
+    pid = server.proc.pid
+    try:
+        until = time.monotonic() + 3
+        while not (tmp_path / 'ready').exists() and time.monotonic() < until:
+            time.sleep(0.01)
+        assert (tmp_path / 'ready').exists()
+        with pytest.raises(TimeoutError, match='wall_clock_s'):
+            with execution_budget(0.2):
+                server.stop()
+        assert not _remaining_process_alive(pid)
+    finally:
+        server.stop(grace_seconds=0.1, finalize=False)
+
+
+@pytest.mark.parametrize('set_name', ['smoke', 'baseline', 'baseline_short', 'profile'])
+def test_remaining_noncompact_live_set_is_rejected(tmp_path, monkeypatch, set_name):
+    from benchmarks.ifbench import run as runner
+    _, path = _write_package(tmp_path)
+    monkeypatch.setattr(runner, 'run', lambda *args: pytest.fail('unsupported live set must not start'))
+    with pytest.raises(ValueError, match='compact only'):
+        run_command_adapter(path, tmp_path / 'out', config_path=tmp_path / 'unused.toml', set_name=set_name)
 
 
 def _package(task: dict | None = None) -> dict:
@@ -1284,7 +1508,12 @@ def _stats_run(root: Path, name: str, rate: float = 1.0) -> Path:
         checkpoint={'id': 'same-checkpoint-hash'}, generation={'seed': 1234}))
     _rewrite_json(run / 'report.json', lambda doc: doc.update(
         probe=[{'depth_words': 0, 'engine': {'predicted_per_second': rate}}],
-        benchmarks=[{'benchmark': 'gsm8k', 'outcome': 'ok', 'scores': {'exact_match': 1.0}}]))
+        benchmarks=[{'benchmark': 'gsm8k', 'outcome': 'ok', 'scores': {'exact_match': 1.0}},
+                    {'benchmark': 'llama_benchy', 'outcome': 'ok'}]))
+    speed = run / 'bench/llama_benchy'
+    speed.mkdir(parents=True)
+    (speed / 'result.json').write_text(json.dumps({'benchmarks': [
+        {'context_size': 512, 'tg_throughput': {'values': [rate, rate, rate]}}]}))
     folder = run / 'bench/gsm8k'
     folder.mkdir(parents=True)
     (folder / 'samples_gsm8k_2026-12-02T000000.jsonl').write_text(json.dumps(
@@ -1306,7 +1535,7 @@ def test_noise_cli_supports_portable_argv_and_equivalent_quoted_command(tmp_path
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     result = json.loads(out.read_text())
-    assert result['speed']['probe depth 0w decode_tok_s']['noise_rel'] == 0
+    assert result['speed']['llama-benchy depth 512 decode_tok_s']['noise_rel'] == 0
     assert any('engine version or server command' in item for item in result['warnings']) == warning
 
 
@@ -1623,9 +1852,9 @@ def test_live_config_path_packs_run_output_and_returns_measured_values_offline(t
 
     monkeypatch.setattr(runner, 'run', synthetic_run)
     out = tmp_path / 'out'
-    body = run_command_adapter(path, out, config_path=config, set_name='smoke')
+    body = run_command_adapter(path, out, config_path=config, set_name='compact')
     _assert_report_body(package, body, out)
-    assert invoked == [(str(config), 'smoke')]
+    assert invoked == [(str(config), 'compact')]
     assert verify(out / 'ifbench-bundle')['ok']
     assert not (out / 'ifbench-bundle/preflight/final-baseline-selection.json').exists()
     values = {row['metric']: row['value'] for row in body['results']}
@@ -2297,7 +2526,7 @@ def test_compact_template_matches_contract_and_pins_frozen_ruler_inputs(tmp_path
         assert int(option('infer_check_sample', flag)) == requests['infer_check_sample'][parameter]
     assert float(option('infer_check_sample', '--temperature')) == requests['infer_check_sample']['temperature']
     determinism = cfg['assets']['determinism_prompts']
-    assert option('infer_check_sample', '--prompts') == determinism['path']
+    assert Path(option('infer_check_sample', '--prompts')).resolve() == Path(determinism['path']).resolve()
     prompts = [json.loads(line) for line in Path(determinism['path']).read_text(encoding='utf-8').splitlines()]
     assert len(prompts) == requests['infer_check_sample']['prompts']
     assert prompts[0]['max_tokens'] == requests['infer_check_sample']['max_tokens']

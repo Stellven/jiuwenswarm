@@ -300,6 +300,8 @@ class Sampler(threading.Thread):
                 s = {"t": t, "mem_available_gib": mi.get("MemAvailable"), "cached_gib": mi.get("Cached"),
                      "cpu_per_core": per_core, "disk_read_sectors": disk_read_sectors(),
                      "gpu": nvidia_smi_sample()}
+                if self.stop_evt.is_set():
+                    break
                 if pid:
                     s.update({"pid": pid, "proc_mem": proc_smaps_gib(pid),
                               "proc_read_bytes": proc_io_read_bytes(pid), "proc_cpu_s": proc_cpu_seconds(pid),
@@ -311,10 +313,14 @@ class Sampler(threading.Thread):
                                           'read_bytes': proc_io_read_bytes(child)} for child in descendants]
                     s['tree_pss_gib'] = sum((row['memory_gib'] or {}).get('pss') or 0 for row in s['process_tree'])
                 apps = gpu_processes()
+                if self.stop_evt.is_set():
+                    break
                 s['gpu_compute_processes'] = apps
                 s['other_gpu_processes'] = [row for row in (apps or []) if row['pid'] not in process_tree(pid)] if pid else apps
                 if self.base_url:
                     s["metrics"] = scrape_metrics(self.base_url)
+                    if self.stop_evt.is_set():
+                        break
                     s["slots"] = get_json(self.base_url.rstrip("/") + "/slots", timeout=2)
                 with self.lock:
                     self.samples.append(s)
@@ -322,7 +328,11 @@ class Sampler(threading.Thread):
                 self.stop_evt.wait(max(0.0, self.interval - (time.time() - t)))
 
     def stop(self):
-        self.stop_evt.set(); self.join(timeout=10)
+        self.stop_evt.set()
+        if self.ident is not None:
+            self.join(timeout=20)  # each blocking poll has a <= 10s timeout
+        if self.is_alive():
+            raise RuntimeError('telemetry sampler did not stop')
 
     def window(self, t0, t1):
         with self.lock:

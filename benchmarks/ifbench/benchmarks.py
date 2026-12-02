@@ -47,17 +47,23 @@ def run_one(name, spec, cfg, out_dir, engine_alive):
     finally:
         if srv:
             srv.shutdown()
+            srv.server_close()
 
 def _execute(res, cmd, spec, bdir, engine_alive):
     t0 = time.time()
     with open(os.path.join(bdir, "stdout.log"), "w") as log:
+        from .engine import stop_process_group
+        p = None
         try:
-            p = subprocess.run(shlex.split(cmd), stdout=log, stderr=subprocess.STDOUT,
-                               timeout=spec.get("timeout_min", 240) * 60, cwd=bdir)
+            p = subprocess.Popen(shlex.split(cmd), stdout=log, stderr=subprocess.STDOUT,
+                                 cwd=bdir, start_new_session=True)
+            p.wait(timeout=spec.get("timeout_min", 240) * 60)
             outcome = "ok" if p.returncode == 0 else ("blocked" if not engine_alive() else "fail")
             res.update(returncode=p.returncode)
         except subprocess.TimeoutExpired:
             outcome = "incomplete"
+        finally:
+            stop_process_group(p)
     res.update(outcome=outcome, t_start=t0, t_end=time.time(), minutes=round((time.time() - t0) / 60, 1))
     if outcome == "fail":
         res["reason"] = "non-zero exit; see stdout.log"
