@@ -197,16 +197,33 @@ def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path
 
     scripted.extend([
         lambda _: dict(role='assistant', content=json.dumps(dict(
+            verdict='pass', rules=[dict(rule='exact delivery', status='pass', evidence='   ')], findings=[]))),
+        lambda _: dict(role='assistant', content=json.dumps(dict(
             verdict='pass', rules=[dict(rule='exact delivery', status='pass', evidence=request_id)], findings=[]))),
         lambda _: dict(role='assistant', content=json.dumps(dict(
             verdict='pass', outputs=[dict(output='receipt', status='pass', evidence=report['evidence_id'])], issues=[]))),
     ])
     checks = node_check.NodeChecks(store)
     subject = {'receipt': {'refs': {'request_id': request_id, 'report_id': report['evidence_id']}}}
+    missing_report = {'receipt': {'refs': {'request_id': request_id, 'report_id': 'unrelated-report'}}}
+    rejected = checks.start(task_id, 'deliver', 'cc:factory.lab_manager', candidates=missing_report,
+                            step_claim='The Test Lab accepted the sealed image and pack.', background=False)
+    assert not rejected['passed'] and 'report for this lab request' in rejected['reason']
+    assert rejected['agent_reply'] is None
     part = checks.start(task_id, 'deliver', 'cc:factory.lab_manager', candidates=subject,
                         step_claim='The Test Lab accepted the sealed image and pack.', background=False)
     verdict = checks.start(task_id, 'deliver', 'node', candidates=subject, background=False)
     assert part['passed'] and verdict['passed'], (part.get('reason'), verdict.get('reason'))
     assert part['session_id'] != verdict['session_id']
-    assert [request['messages'][0]['content'] for request in calls[-2:]] == ['checker', 'node_verifier']
+    assert [request['messages'][0]['content'] for request in calls[-3:]] == ['checker', 'checker', 'node_verifier']
+    first_review, corrected_review = [request['messages'][-1]['content'] for request in calls[-3:-1]]
+    assert 'Correct the format' in corrected_review
+    first_packet, corrected_packet = [json.loads(prompt.splitlines()[-1])
+                                      for prompt in (first_review, corrected_review)]
+    assert first_packet == corrected_packet and first_packet['session_id'] == part['session_id']
+    reviewed_delivery = first_packet['outputs']['receipt']['delivery']
+    assert reviewed_delivery['release_digest'] == package['release']['digest']
+    reviewed_report, = reviewed_delivery['report']
+    assert reviewed_report['values']['admitted_image'] == admission['image']
+    assert reviewed_report['values']['admitted_pack_sha256'] == admission['pack']['sha256']
     assert scheduler_actions.complete_verified_node(store, task_id) == 'deliver'

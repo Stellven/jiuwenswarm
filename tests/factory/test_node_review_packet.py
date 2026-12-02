@@ -26,6 +26,7 @@ def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(st
     events = [turn_start(1, 1, 'build'), tool_call(1, 'old', 2, args),
               turn_start(2, 10, 'build'), turn_start(3, 11, 'other'),
               tool_call(3, 'other', 12, dict(inputs={'node_id': 'other'})),
+              tool_call(3, 'other-claims-build', 12, args),
               tool_call(2, 'current', 13, args),
               transcript_event('chat.tool_result', 14, tool_call_id='current', result=wrapped),
               transcript_event('turn.end', 15, turn=2)]
@@ -39,6 +40,7 @@ def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(st
                 capability='node_check.status', call_id='native-receipt', outcome='ok')
     with telemetry.open('a') as stream:
         stream.write(json.dumps(call) + '\n')
+        stream.write(json.dumps(dict(call, turn=3, call_id='foreign-receipt')) + '\n')
 
     finding = dict(what='Digest differs from the retained manifest', severity='blocker', evidence='manifest-a')
     values = dict(node_id='build', output='cc:example.cc', outcome='fail', passed=False,
@@ -155,14 +157,15 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
     assert len(node_check._role_prompt('node_verifier', packet).encode()) < 4_000
 
 
-def test_oversized_complete_node_prompt_fails_before_reviewer(tmp_path):
-    packet = {'artifacts': {'result': 'x' * node_check.MAX_NODE_REVIEW_BYTES}}
+@pytest.mark.parametrize('role', ['checker', 'node_verifier'])
+def test_oversized_complete_prompt_fails_before_reviewer(tmp_path, role):
+    packet = {'artifacts': {'result': 'x' * node_check.MAX_REVIEW_BYTES}}
 
     def reviewer(*args, **kwargs):
         pytest.fail('Oversized evidence reached the reviewer')
 
     with pytest.raises(node_check.ExecutionError, match='complete evidence'):
-        node_check._role_decision(reviewer, 'node_verifier', packet, tmp_path)
+        node_check._role_decision(reviewer, role, packet, tmp_path)
 
 
 def test_evidence_measurement_cache_binds_artifact_refs(store):
