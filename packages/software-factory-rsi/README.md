@@ -23,6 +23,8 @@ Each `run` invokes a bounded loop. Without a factory adapter, a budgeted run rep
 
 The optional [M2 observation adapter](integrations/m2/README.md) looks up a Factory run by its UI ID and follows the sealed release, Lab Manager reports, trials and evidence. It can also join a Lab-owned read-only lookup.
 
+The [continuous PC observer](../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc) discovers Studio runs and ingested Lab reports automatically. Its journal and status survive service restarts.
+
 To find prior evidence about a particular measurement, select its lab request and result pointer and run `npm run diagnose:measurement`. The [diagnosis lookup](integrations/diagnosis/README.md) returns the measured cell, its release and report citation, and ranked findings with their original workloads and units.
 
 ## Policy and compatibility

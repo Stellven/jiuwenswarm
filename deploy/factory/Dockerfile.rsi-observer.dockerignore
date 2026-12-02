@@ -1,0 +1,8 @@
+*
+!packages/software-factory-rsi/package.json
+!packages/software-factory-rsi/rsi/
+!packages/software-factory-rsi/integrations/
+**/tests/
+**/*.test.*
+**/test_*.py
+**/__pycache__/

@@ -5,3 +5,4 @@
 | [RSI-CORE](RSI-CORE/TASK.md) | Package the third-draft policy and standalone controller for M2. [Scope](../01-scope.md), [Planner changes](../05-changes.md), [memory](../09-rsi-memory.md). | Node.js 24 or later |
 | [RSI-M2-TRACE](RSI-M2-TRACE/TASK.md) | Trace a Factory run to its sealed releases, Lab measurements and evidence. | M2 Factory records, Python 3.9 or later |
 | [RSI-DIAGNOSIS-LOOKUP](RSI-DIAGNOSIS-LOOKUP/TASK.md) | Retrieve cited prior findings for a selected M2 report cell. | M2 trace adapter, SQLite FTS5 |
+| [RSI-M2-OBSERVER](RSI-M2-OBSERVER/TASK.md) | Continuously discover reports ingested by the demo Studio scheduler and retain an RSI receipt across restarts. | M2 trace adapter, Studio scheduler volume, Node 24 and Python |

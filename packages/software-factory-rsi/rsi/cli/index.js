@@ -10,29 +10,82 @@ import { loadProfile, readConfig } from '../profiles/index.js';
 import { inspectSources, affectedSessions } from '../inspect/index.js';
 import { runLoop } from '../workflow/index.js';
 import { loadSkills } from '../skills/index.js';
+import { observeFactory, observerDatabase } from '../../integrations/m2/observer.js';
+import { ObserverStore } from '../../integrations/m2/observer-store.js';
 
 function argumentsOf(args) {
   const [command,...rest]=args,options={};
-  for(let i=0;i<rest.length;i+=2) {
-    if(!/^--[a-z-]+$/.test(rest[i])||rest[i+1]===undefined||rest[i+1].startsWith('--'))throw new Error('Options require --name value pairs');
-    const key=rest[i].slice(2); if(Object.hasOwn(options,key))throw new Error(`Repeated option --${key}`);options[key]=rest[i+1];
+  for(let i=0;i<rest.length;) {
+    const flag=rest[i++];
+    const key=flag.slice(2);
+    if(!/^--[a-z-]+$/.test(flag))throw new Error('Options require --name value pairs');
+    if(Object.hasOwn(options,key))throw new Error(`Repeated option --${key}`);
+    if(command==='observe'&&key==='once'&&(rest[i]===undefined||rest[i].startsWith('--'))) {
+      options[key]='true';
+    } else {
+      if(rest[i]===undefined||rest[i].startsWith('--'))throw new Error('Options require --name value pairs');
+      options[key]=rest[i++];
+    }
   }
-  if(!['init','status','refresh','run','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, ledger, memory, budget');
-  const allowed={init:['factory','workspace','profile'],status:['workspace'],refresh:['workspace'],run:['workspace'],ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
+  if(!['init','status','refresh','run','observe','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, ledger, memory, budget');
+  const allowed={init:['factory','workspace','profile'],status:['workspace'],refresh:['workspace'],run:['workspace'],
+    observe:['workspace','home','origin-home','python','poll-ms','once'],ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
   for(const key of Object.keys(options))if(!allowed.includes(key))throw new Error(`Unsupported --${key} for ${command}`);
   if(!options.workspace)throw new Error('--workspace is required');
   return {command,options};
 }
 const within=(child,parent)=>{const relative=path.relative(parent,child);return relative==='' || (!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative));};
+async function exists(file) {
+  try {
+    await access(file);
+    return true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+async function runObserver(workspace, options, now) {
+  if (!options.home) throw new Error('observe requires --home <Factory home or scheduler root>');
+  if (options.once !== undefined && !['true', 'false'].includes(options.once)) throw new Error('--once must be true or false');
+  const stop = new AbortController();
+  const abort = () => stop.abort();
+  process.on('SIGINT', abort);
+  process.on('SIGTERM', abort);
+  try {
+    return await observeFactory({
+      workspace, factoryHome: options.home, originHome: options['origin-home'], python: options.python,
+      pollMs: options['poll-ms'] === undefined ? undefined : Number(options['poll-ms']),
+      once: options.once === 'true', now, signal: stop.signal,
+    });
+  } finally {
+    process.off('SIGINT', abort);
+    process.off('SIGTERM', abort);
+  }
+}
+
 export async function main(args=process.argv.slice(2),{write=value=>process.stdout.write(JSON.stringify(value,null,2)+'\n'),capabilities={},boundary,now=()=>Date.now()}={}) {
   const {command,options}=argumentsOf(args),workspace=path.resolve(options.workspace);
+  if (command === 'observe') {
+    write({ observer: await runObserver(workspace, options, now) });
+    return;
+  }
+  let observer;
+  const observerFile = path.join(workspace, observerDatabase);
+  if (command === 'status' && await exists(observerFile)) {
+    const observed = new ObserverStore(observerFile);
+    try { observer = observed.status(); } finally { observed.close(); }
+  }
   let factoryPath;
   if(command==='init') {
     if(!options.factory)throw new Error('init requires --factory <local-directory>');
     factoryPath=await realpath(path.resolve(options.factory));
     if(within(workspace,factoryPath))throw new Error('Workspace must be outside the read-only factory source scope');
   }
-  if(command!=='init') {try {await access(path.join(workspace,'journal.sqlite'));}catch {throw new Error('Workspace is not initialized; run init first');}}
+  if(command!=='init' && !await exists(path.join(workspace,'journal.sqlite'))) {
+    if (observer) { write({ observer }); return; }
+    throw new Error('Workspace is not initialized; run init first');
+  }
   const store=new Store(workspace);
   try {
     let config=store.events().filter(e=>e.type==='workspace_config').at(-1)?.payload;
@@ -49,7 +102,7 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
       if(!options.set)throw new Error('budget requires --set <JSON-or-YAML-file>; this explicit CLI command is the human budget boundary');
       controller.setBudget(readConfig(options.set),{role:'human'});write({status:'budget_set',budget:controller.status().budget});return;
     }
-    if(command==='status'){write({...controller.status(),map_ref:latestMap()??null});return;}
+    if(command==='status'){write({...controller.status(),map_ref:latestMap()??null,...(observer ? { observer } : {})});return;}
     if(command==='ledger'){write(store.ledger());return;}
     if(command==='memory'){write(controller.memoryContext('orchestrator'));return;}
     if(command==='init'||command==='refresh') {

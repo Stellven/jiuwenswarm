@@ -90,6 +90,46 @@ Compared with `Dockerfile.claw` it drops: the Tsinghua/npmmirror mirrors, the CJ
 
 **The factory runs in the studio.** The scheduler agent and node workers are JiuwenSwarm agents, so they run here, not in the factory image. The runtime stage therefore carries, before the dependency venv: Java 17 and the pinned `tla2tools.jar` (`$FACTORY_TLA2TOOLS`) for the planner's TLC check, the C/C++ toolchain with CMake, Ninja and ccache for node builds, and the Docker CLI with buildx (client only) for lab builds. The wheel carries the Factory run-time data. Set the role models and model API addresses as described in [Factory controller](../../docs/architecture/factory/CONTROLLER.md#live-operator-procedure). Compose forwards the non-secret settings. For a provider that requires credentials, mount the key files read-only using a Compose override and set the corresponding `FACTORY_AGENT_API_KEY_FILE` and `FACTORY_REVIEW_API_KEY_FILE` variables to their container paths. The `studio-codex` volume serves the Studio chat sign-in.
 
+## Continuous RSI observer on the Factory PC
+
+Enable the optional `compose.rsi.yaml` file in the **same Compose project as Studio**. If Studio was launched with a project name or an override file, use those options here too. A different project name selects different named volumes.
+
+```sh
+dc() { docker compose -f deploy/factory/compose.yaml -f deploy/factory/compose.rsi.yaml --profile studio "$@"; }
+dc up --build -d rsi-observer
+rsi_status() { dc exec -T rsi-observer node rsi/cli/index.js status --workspace /var/lib/rsi-observer; }
+rsi_status
+```
+
+RSI can start on an empty installation. A one-shot initializer creates the scheduler directory on the existing `studio-data` volume. The long-running process mounts only that directory, read-only, at the original Studio path and persists its own SQLite journal in `rsi-observer-state`. The service has Node 24, Python, no network or GPU, and defaults to half a CPU and 512 MiB of RAM. `RSI_OBSERVER_CPUS`, `RSI_OBSERVER_MEMORY` and `RSI_OBSERVER_TMP_SIZE` control the service limits. The temporary filesystem must fit a copy of the largest active Factory SQLite index and its WAL. Keep the journal volume when restarting or recreating the service.
+
+**Verify the producer on the installation.** Studio runs the scheduler and workers. The separate `factory` operator shell writes its own home. With Studio running, check the scheduler's resolved root and the homes where the demo actually created a database:
+
+```sh
+dc exec -T studio python -c 'from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import default_root; r=default_root(); print(r); print(*sorted(r.glob("sched-*/factory.sqlite")), sep="\n")'
+```
+
+The stock deployment uses `/home/studio/.jiuwenswarm/factory-scheduler`. Run identity includes the absolute producer home. If the installation overrides `FACTORY_SCHEDULER_ROOT` or the Studio data mount, match the observer's read-only source and producer path in the installation's Compose override before collecting evidence.
+
+For the hardware run, configure the remote Lab Manager on the **Studio service** in the PC's installation override. The base Compose file supplies its Lab connection settings only to the operator shell. Give Studio the installation's `FACTORY_LAB_MANAGER_URL`, the `factory_lab_token` secret and `FACTORY_LAB_TOKEN_FILE=/run/secrets/factory_lab_token`. The Intel build worker also needs the configured Docker builder and the mounted CUDA cross toolchain named by `FACTORY_CROSS_TOOLCHAIN`. These settings belong to the producer. RSI needs only the scheduler volume.
+
+**Hardware acceptance.** Start RSI first and retain its initial status. In Studio, run the configured Spark build on the Intel PC. Record the scheduler run ID, its home and the sealed release digest. Use the installation's existing Lab Manager route to send that release. On the Spark, retain the admission receipt, test outcome and report. On the PC, verify that the normal Factory report ingestion completed. The [delivery protocol](../../docs/architecture/factory/DELIVERY.md) identifies the responsible component at each step.
+
+1. Wait for RSI status to show the run and report. Match the request ID and report artifact hash with the Factory-ingested report. Verify the admission and release digest using the existing [trace reader](../../packages/software-factory-rsi/integrations/m2/README.md). A successful read alone does not establish that the hardware test passed.
+2. Run `dc restart rsi-observer`. Wait for `last_poll_at` to advance. Verify the same report still has its original record reference and processing timestamp and exactly one retained row.
+3. Dispatch a later request, allow the Spark to report, and verify the new request has its own receipt. In a quiet demo the processed count advances by one. On a busy PC, count by run and request instead. Set `RUN_ID` and `REQUEST_ID` from the actual Factory records:
+
+```sh
+dc exec -T rsi-observer python3 - "$RUN_ID" "$REQUEST_ID" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect("file:/var/lib/rsi-observer/observer.sqlite?mode=ro", uri=True)
+for row in db.execute("SELECT id, sha256, processed_at FROM reports WHERE run_id=? AND request_id=?", sys.argv[1:]):
+    print(*row)
+PY
+```
+
+Keep the Lab's machine identity with each report. If a second Spark is added, its measurements belong to that machine's environment.
+
 ## Two machines: factory here, lab manager on the lab
 
 On the **lab machine** (for example the Spark), run the lab manager bound to its private address, and a lab agent next to it that reads the same directory:

@@ -1,0 +1,51 @@
+# Optional RSI services. Load alongside compose.yaml on the observer PC.
+x-rsi-observer: &rsi-observer
+  image: ${RSI_OBSERVER_IMAGE:-jiuwenswarm-rsi-observer:dev}
+  build:
+    context: ../..
+    dockerfile: deploy/factory/Dockerfile.rsi-observer
+  profiles: ["studio"]
+  network_mode: none
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: ${RSI_OBSERVER_CPUS:-0.5}
+  mem_limit: ${RSI_OBSERVER_MEMORY:-512m}
+  labels:
+    org.jiuwenswarm.factory: "1"
+
+services:
+  # Seed the volume subdirectory on fresh installs and existing Studio volumes.
+  rsi-observer-init:
+    <<: *rsi-observer
+    command:
+      - sh
+      - -ec
+      - >-
+        root=/var/lib/studio-data/factory-scheduler;
+        test ! -L "$$root";
+        exec mkdir -p "$$root"
+    volumes:
+      - studio-data:/var/lib/studio-data
+
+  # The original absolute scheduler path keeps the run IDs identical to Studio's.
+  rsi-observer:
+    <<: *rsi-observer
+    init: true
+    depends_on:
+      rsi-observer-init:
+        condition: service_completed_successfully
+    volumes:
+      - type: volume
+        source: studio-data
+        target: /home/studio/.jiuwenswarm/factory-scheduler
+        read_only: true
+        volume:
+          nocopy: true
+          subpath: factory-scheduler
+      - rsi-observer-state:/var/lib/rsi-observer
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=${RSI_OBSERVER_TMP_SIZE:-256m},mode=1777"]
+    restart: unless-stopped
+
+volumes:
+  rsi-observer-state:
