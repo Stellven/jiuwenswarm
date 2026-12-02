@@ -1,7 +1,52 @@
 import { DatabaseSync } from 'node:sqlite';
+import { copyFile, mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { canonicalJSON, digest } from '../../rsi/records/index.js';
 
 const retryDelayMs = 60_000;
+
+async function stamp(file) {
+  try {
+    const item = await stat(file, { bigint: true });
+    return [item.dev, item.ino, item.size, item.mtimeNs, item.ctimeNs].join('/');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+/** Read a stable journal and its committed WAL without creating source-side SQLite files. */
+export async function withObserverSnapshot(file, read) {
+  const scratch = await mkdtemp(join(tmpdir(), 'rsi-observer-read-'));
+  const sourceWal = file + '-wal';
+  const snapshot = join(scratch, basename(file));
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const [databaseStamp, walStamp] = await Promise.all([stamp(file), stamp(sourceWal)]);
+      if (!databaseStamp) throw new Error('PR04 observer journal is unavailable');
+      try {
+        await copyFile(file, snapshot);
+        if (walStamp) await copyFile(sourceWal, snapshot + '-wal');
+        else await rm(snapshot + '-wal', { force: true });
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      const [nextDatabase, nextWal] = await Promise.all([stamp(file), stamp(sourceWal)]);
+      if (nextDatabase !== databaseStamp || nextWal !== walStamp) continue;
+      const store = new ObserverStore(snapshot);
+      try {
+        return await read(store);
+      } finally {
+        store.close();
+      }
+    }
+    throw new Error('PR04 observer journal changed while copying; retry the assessment');
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
 
 export class ObserverStore {
   constructor(file, source) {
@@ -139,6 +184,26 @@ export class ObserverStore {
       discovered_runs: row.discovered_runs, last_discovered_run: row.last_discovered_run,
       last_processed_run: lastReport?.run_id ?? null, last_processed_report: lastReport,
       last_error: JSON.parse(row.last_error), processed_reports: row.processed_reports, pending_reports: row.pending_reports,
+    };
+  }
+
+  source() {
+    return JSON.parse(this.db.prepare('SELECT source FROM observer_state WHERE slot=1').get().source);
+  }
+
+  run(id) {
+    return this.db.prepare('SELECT run_id, task_id, source_home FROM runs WHERE run_id=?').get(id);
+  }
+
+  report(runId, requestId, sha256) {
+    const id = 'm2-report/' + digest({ run_id: runId, request_id: requestId, sha256 });
+    const receipt = this.db.prepare('SELECT * FROM reports WHERE id=?').get(id);
+    if (!receipt) return null;
+    if (receipt.run_id !== runId || receipt.request_id !== requestId || receipt.sha256 !== sha256 ||
+        digest(receipt.packet) !== receipt.record_sha256) throw new Error('Observer receipt identity mismatch');
+    return {
+      packet: JSON.parse(receipt.packet),
+      ref: { id, sha256: receipt.record_sha256 },
     };
   }
 

@@ -65,6 +65,8 @@ Status distinguishes a discovered run from the run of the last processed report.
 
 Each receipt identifies its Factory home, run, request, report artifact and digest. It records the total number of results and attachment references, with up to 64 pointers and 64 attachment references for inspection. Use the source report for the complete contents and Lab identity. An ingested report that the Factory rejected retains the status `invalid`. Observing a report does not grant it development visibility or qualification authority.
 
+To use the receipts for opportunity assessment, supply the reviewed development scope and [client TTFT mapping](ttft.md) to the [host assessment command](../../README.md#assess-m2-development-runs).
+
 ## Verify
 
 Run `node --test integrations/m2/adapter.test.mjs` for the RSI workflow and Lab lookup contract. Set `RSI_TEST_PYTHON` to select an interpreter. On Linux in an M2 checkout with its Factory dependencies, run `python3 -B integrations/m2/test_trace.py` for the producer compatibility tests. Both suites use temporary records.

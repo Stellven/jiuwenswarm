@@ -37,7 +37,7 @@ async function fingerprint(home) {
   return { fileKey: `${db.dev}/${db.ino}`, stamp: `${stamp(db)}:${stamp(wal)}` };
 }
 
-async function* factoryHomes(root, origin) {
+export async function* factoryHomes(root, origin) {
   yield { home: root, original: origin };
   let entries;
   try {
