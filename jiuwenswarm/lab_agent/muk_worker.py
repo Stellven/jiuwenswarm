@@ -184,13 +184,21 @@ class SparkMailboxWorker:
         if not package.get("release") or package["lab_task"].get("questions", {}).get("allowed") is False:
             raise ValueError("A sealed release with custody questions enabled is required")
         contract = package["contract"]
+        document = package["release"]["document"]
         issues = (
             contract_problems(contract["document"])
             or task_problems(package["lab_task"], contract["document"], contract["sha256"])
-            or problems_of(package["release"]["document"])
+            or problems_of(document)
         )
         if issues:
             raise ValueError("Invalid factory release or task: " + issues[0][:300])
+        descriptors = blobs(document)
+        record = document.get("run_record")
+        # Muk transfers a shared digest once. Its verified size must also cover the run record.
+        if record is not None and not any(
+            row["sha256"] == record["sha256"] and row["size"] == record["size"] for row in descriptors
+        ):
+            raise ValueError("Factory run record differs from the release blob inventory")
         policy = self.spark.policy
         deadline = time.monotonic() + min(10, policy.config["limits"]["staging_s"])
         with self.spark.cache.deadline(deadline):
@@ -198,7 +206,6 @@ class SparkMailboxWorker:
                 package, message, self.contract_bytes, idempotency_key=self.key, policy=policy
             )
             policy.validate(request, self.spark.backend.catalog(deadline=deadline))
-        descriptors = blobs(package["release"]["document"])
         if sum(row["size"] for row in descriptors) > self.max_release_bytes:
             raise ValueError("Sealed inputs exceed the operator's release byte ceiling")
         store = self.lab.blob_store()

@@ -65,7 +65,7 @@ class ControlAdmissionTests(unittest.TestCase):
         self.plan = self.task["extensions"]["factory.lab-control"]
         self.native_plan = self.task["extensions"][EXTENSION]
 
-    def reject(self, reason, *, recompute_plan=True):
+    def reseal(self, *, recompute_plan=True):
         from jiuwenswarm.factory.lab_control.verification import evidence_plan_digest
 
         # Recompute all outer pins (and normally the plan pin). A stale envelope must
@@ -81,6 +81,10 @@ class ControlAdmissionTests(unittest.TestCase):
         task_id = self.package["origin"]["task_id"]
         rid = "labreq-" + hashlib.sha256(f"{task_id}\0{pkg}\0{self.idem}".encode()).hexdigest()[:24]
         self.message["request_id"] = rid
+        return rid
+
+    def reject(self, reason, *, recompute_plan=True):
+        rid = self.reseal(recompute_plan=recompute_plan)
         with self.assertRaisesRegex(ValueError, reason):
             prepare_agent_request(
                 self.package, self.message, self.contract_bytes, idempotency_key=self.idem, policy=self.policy
@@ -92,6 +96,35 @@ class ControlAdmissionTests(unittest.TestCase):
             worker._admit(rid, self.package, self.message)
         backend.catalog.assert_not_called()
         lab.admit.assert_not_called()
+
+    def test_deduplicated_run_record_must_match_the_transferred_blob_size(self):
+        from jiuwenswarm.lab_agent import probe_contract
+
+        document = self.package["release"]["document"]
+        shared = document["workload"]["assets"][0]
+        record = document["run_record"]
+        record["sha256"] = shared["sha256"]
+        policy = Policy(copy.deepcopy(self.config), self.cache)
+        catalog = probe_contract.probe_catalog()
+        catalog[probe_contract.ADAPTER]["available"] = True
+        backend, lab = Mock(), Mock()
+        backend.catalog.return_value = catalog
+        spark = SimpleNamespace(policy=policy, cache=self.cache, backend=backend)
+        worker = SparkMailboxWorker(lab, spark, contract_bytes=self.contract_bytes,
+                                    idempotency_key=self.idem, max_release_bytes=0)
+        # A consistent alias reaches the ordinary transfer budget; a conflict stops earlier.
+        for size, reason in ((shared["size"], "release byte ceiling"),
+                             (shared["size"] + 1, "run record differs")):
+            with self.subTest(size=size):
+                record["size"] = size
+                rid = self.reseal()
+                request = prepare_agent_request(
+                    self.package, self.message, self.contract_bytes, idempotency_key=self.idem, policy=policy
+                )
+                policy.config["grants"][request["authorization"]]["request_sha256"] = digest(request)
+                with self.assertRaisesRegex(ValueError, reason):
+                    worker._admit(rid, self.package, self.message)
+                lab.blob_store.assert_not_called()
 
     def test_rejects_fresh_outer_envelope_with_stale_control_plan_pin(self):
         self.plan["plan_sha256"] = "0" * 64

@@ -176,6 +176,21 @@ NVFP4 reader tests both expect capsule version 1.2.0. Their declarations
 specify 1.2.1. Both assertions also failed on the clean Manager base
 `e811ed40b`.
 
+### PR 32 sync with M2
+
+The first Manager–Agent round trip after merging M2 commit `54dcb2864`
+failed at admission. M2 now seals the factory run record in the release.
+The Agent accepts its descriptor, binds it to the approved package, and
+verifies the file through the existing input transfer. The older pinned Muk
+Manager can still send a release without a run record.
+
+After the fix, two CPU probe requests over authenticated HTTP and two over
+HTTPS completed with nine verified output attachments per request. The factory
+store, mailbox and Agent cache contained the same 511-byte input run record.
+All four custody receipts matched the Agent journal and the target returned to
+ready. Docker was simulated. A separate cache check changed one byte in a
+run record and confirmed rejection before execution.
+
 ## Final acceptance — 2026-12-01
 
 **Step 1 is COMPLETE and ACCEPTED under the user's explicit final acceptance

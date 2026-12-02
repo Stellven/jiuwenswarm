@@ -295,6 +295,28 @@ class SealedReleaseTests(unittest.TestCase):
             self.p, self.m, self.seal(), idempotency_key="initial", policy=self.policy
         )
 
+    def test_run_record_is_bound_to_the_release_without_changing_the_plan(self):
+        previous = self.prepare()
+        self.release["run_record"] = {
+            "name": "run-record.json", "role": "run-record",
+            "media_type": "application/vnd.factory.run-record+json",
+            "sha256": sha(b"{}"), "size": 2,
+        }
+        current = self.prepare()
+        self.assertNotEqual(current["package_sha256"], previous["package_sha256"])
+        self.assertEqual(current["cases"], previous["cases"])
+        contract = self.seal()
+        self.release["run_record"]["sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            prepare_agent_request(self.p, self.m, contract, idempotency_key="initial", policy=self.policy)
+
+        for field, value in (("name", "other.json"), ("role", "workload"), ("media_type", "text/plain"),
+                             ("sha256", "bad"), ("size", 0), ("size", True), ("argv", ["ignored"])):
+            with self.subTest(field=field, value=value):
+                with patch.dict(self.release["run_record"], {field: value}):
+                    with self.assertRaisesRegex(ValueError, "run record"):
+                        self.prepare()
+
     def test_preflight_binds_all_staged_inputs_and_requires_local_admission(self):
         native = self.prepare()
         self.assertEqual(native["request_id"], self.m["request_id"])

@@ -10,7 +10,7 @@ import hashlib
 import json
 
 from .adapters import BENCHY_METRICS, HTTP_METRICS
-from .assets import require
+from .assets import exact, require, sha
 from .control_plan import CONTROL, REPORT_FILE, REPORT_SECTIONS, validate_probe_control
 from .docker_backend import engine_command
 from .evidence import manifest_digest, validate_manifest
@@ -271,6 +271,20 @@ def _check_release(package, message, request, policy):
     task = package["lab_task"]
     controlled = CONTROL in task["extensions"]
     sections = {"schema", "engine", "workload", "launch", "contract"}
+    if "run_record" in document:
+        # Current M2 seals provenance as a regular release blob. The worker's
+        # existing admit(verify=True) checks its bytes before native submission.
+        record = document["run_record"]
+        exact(record, "name role media_type sha256 size", "factory run record")
+        require(
+            record["name"] == "run-record.json"
+            and record["role"] == "run-record"
+            and record["media_type"] == "application/vnd.factory.run-record+json"
+            and sha(record["sha256"])
+            and type(record["size"]) is int and record["size"] > 0,
+            "Invalid factory run record descriptor",
+        )
+        sections.add("run_record")
     extensions = {EXTENSION}
     if controlled:
         require(probe, "v0.4 fast screening requires the CPU infrastructure profile")

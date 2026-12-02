@@ -59,6 +59,12 @@ On another machine set `PYTHON` to its Python interpreter. The script needs the 
 
 ## What each side sends
 
+M2 includes a `run_record` descriptor in the sealed release. It identifies the
+factory's `run-record.json` provenance file by size and SHA-256. The Agent
+counts that file in the release transfer budget and verifies the received bytes
+through the existing admission path. Releases from the older pinned Muk
+Manager can omit this descriptor.
+
 1. Muk's Manager composes the task and sealed release, uploads missing blobs and posts a factory request. A blob is file content addressed by its SHA-256 digest. The task's `extensions["spark.agent-v1"]` declares the Spark attempt, policy, grant, target, one engine arm, cases, features and budgets. The factory retains its own copy of the approved native request for result verification.
 2. The Spark process polls the mailbox using the lab role. Its operator supplies the original contract bytes and the same idempotency key that the Manager used in `send`. Together they bind the remote message to a specific approved request. The Agent checks the native grant, sealed launch and staged assets, uses Muk's verified release admission and checks the grant again at native submission. The lab posts `accepted` and observed progress. Reconnecting uses the same attempt in the local journal. A pending factory cancellation before admission produces a `cancelled` response. A cancellation after native admission can still return a sealed report with the native outcome.
 3. The native supervisor executes its pinned plan and seals the evidence. The mailbox adapter attaches the exact native `spark-report.json`, `spark-manifest.json` and the remaining files. Each `artifact-NNNN` attachment corresponds to that position in the native manifest, which preserves the original filename. The lab posts a single `factory.lab-report/1` with the original admission receipt and attachment identities. The native polling interval can skip intermediate stage transitions. The complete local event history remains available through the Spark control API.
