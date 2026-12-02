@@ -186,7 +186,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     target = ws.objects[target_id]
     nt_doc = ground.load_node_types(onto)
     TYPES = {t['id']: t for t in nt_doc['types']}
-    so_text = ground.run_so_check(onto, target_id)
+    so_text = ground.run_so_check(onto, target_id, ws=ws)
     concl, findings, mechs = ground.parse_so_check(so_text)
     u_map = ground.canonical_u_map(findings)
     auto_defects = ground.detect_target_defects(ws, target)

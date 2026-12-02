@@ -260,6 +260,17 @@ def feat_compiler_pipeline(out: pathlib.Path, log, proof: Proof) -> dict:
         else:
             forbidden = {item for item in imports if item.split(".")[0] not in sys.stdlib_module_names | {"yaml"}}
         proof.expect(f"{name} AST import isolation", not forbidden, f"imports={sorted(imports)}, forbidden={sorted(forbidden)}")
+    duplicate_workspace = make_scratch("duplicate-key")
+    shutil.copytree(ONTO / "ontology", duplicate_workspace / "ontology")
+    (duplicate_workspace / "duplicate.yaml").write_text("a: 1\na: 2\n", encoding="utf-8")
+    code, stdout, _, _ = log(
+        [sys.executable, "-B", str(ONTO / "tools/so_check.py"), "--root", str(duplicate_workspace), "validate"],
+        REPO,
+    )
+    proof.expect("duplicate description keys produce a blocking schema error with a source location",
+                 code == 1 and "[schema] duplicate.yaml" in stdout
+                 and "line 2, column 1: the key 'a' is written twice" in stdout, stdout)
+
     # 1. intent_compile.py doctor
     code, stdout, stderr, _ = log(
         [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "doctor"],
@@ -1727,14 +1738,144 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     def inject_clean_part(doc):
         doc["scope"]["parts"].append(clean_acted[0])
 
+    def inject_fresh_ndesc(doc):
+        doc["open"]["needs"].append({
+            "id": "N-desc",
+            "need": "description",
+            "met": False,
+            "says": "Inspect pinned commit and local workspace edits before editing source.",
+            "settled_by": "Inspection of pinned engine tree.",
+        })
+        doc["obligations"][0].setdefault("depends_on", []).append("N-desc")
+
+    def inject_undeclared_u_in_rule(doc):
+        ob = next(o for o in doc["obligations"] if "rule" in (o.get("verdict") or {}))
+        ob["verdict"]["rule"] = ob["verdict"]["rule"] + " Record U-release-exception as unresolved."
+
+    def inject_declared_u_in_rule(doc):
+        ob = next(o for o in doc["obligations"] if "rule" in (o.get("verdict") or {}))
+        ob["verdict"]["rule"] = ob["verdict"]["rule"] + " Enforce U-allowed once settled."
+
     for label, mutate, finding in (
         ("missing-local-need", remove_local_need, "[SCOPE_HONESTY] /open/needs/N-local-diff"),
         ("settled-local-need", settle_local_need, "[SCOPE_HONESTY] /open/needs/N-local-diff"),
         ("missing-drift", strip_drift, "[SOURCE] /subject/engine/description_status"),
         ("dirty-acted-through", inject_clean_part, "[SCOPE_HONESTY] /scope/parts/"),
+        ("fresh-ndesc-nonstale", inject_fresh_ndesc, "[SCOPE_HONESTY] /open/needs/N-desc"),
     ):
         code, result = run_tamper(label, mutate, tmp_cd_dirty, pinned_ontology)
         proof.expect(f"independent checker rejects {label}", code == 1 and finding in result, result)
+
+    ru_code, ru_out = run_tamper("rule-undeclared-u", inject_undeclared_u_in_rule)
+    rd_code, rd_out = run_tamper("rule-declared-u", inject_declared_u_in_rule)
+    proof.expect(
+        "independent checker rejects undeclared U-* in obligation text and any U-* cited inside verdict.rule",
+        ru_code == 1
+        and "[SOURCE] /obligations/" in ru_out
+        and "[BINDING] /obligations/" in ru_out
+        and rd_code == 1
+        and "[BINDING] /obligations/" in rd_out,
+        f"undeclared=({ru_code}, source={'[SOURCE] /obligations/' in ru_out}, binding={'[BINDING] /obligations/' in ru_out}), declared=({rd_code}, binding={'[BINDING] /obligations/' in rd_out})",
+    )
+
+    tmp_char = make_scratch("char-repeat-no-baseline")
+    char_g_code, _, _, _ = log(
+        [
+            sys.executable,
+            "-B",
+            str(COMPILER / "intent_compile.py"),
+            "ground",
+            "--text",
+            "Characterize baseline TTFT and repeatability on the unchanged pinned engine.",
+            "--id",
+            "char-repeat-regression",
+            "--revision",
+            "9048bad8d6e3a0f9f1726e238e451181c7e02613",
+            "--out-dir",
+            str(tmp_char),
+        ],
+        REPO,
+    )
+    char_dec = {
+        "schema": "intent.decision/1",
+        "request_id": "char-repeat-regression",
+        "objective": {"kind": "characterize", "in_target_terms": {"requirements": ["c-ttft"]}},
+        "scope": {
+            "parts": [
+                {"node_type": "configuration", "role": "relied_on", "why": "Resolve reference workload settings."},
+                {"node_type": "telemetry", "role": "relied_on", "why": "Record request timing events."},
+            ]
+        },
+        "arms": {
+            "list": [{"id": "reference", "settings": "Unchanged pinned engine at 0 earlier context, 2000-token prompt, 128 output tokens, prompt cache disabled."}],
+            "held_equal": ["Checkpoint digest, build, prompt tokens, and seed across repeats."],
+            "recorded_settings": ["configuration: resolved engine settings and seed.", "telemetry: request timing endpoints."],
+        },
+        "not_observed": [
+            {"requirement": "c-mem", "because": "Only TTFT repeatability is measured in this regression check."},
+            {"requirement": "c-context", "because": "Only TTFT repeatability is measured in this regression check."},
+            {"requirement": "c-quality", "because": "Only TTFT repeatability is measured in this regression check."},
+            {"requirement": "c-decode", "because": "Only TTFT repeatability is measured in this regression check."},
+            {"requirement": "c-peak", "because": "Only TTFT repeatability is measured in this regression check."},
+        ],
+        "obligations": [
+            {
+                "id": "O1",
+                "form": "report",
+                "from": {"origin": "kind", "item": "CHAR-COMPLETES"},
+                "statement": "Report whether the unchanged engine completes the reference request.",
+                "arms": ["reference"],
+                "observe": "Request completion status under configuration and telemetry logging.",
+                "judged_by": "measurement",
+                "verdict": {"none": "Completion is a reportable observation.", "who_could": "Bench owner.", "instrument": "Engine request event log."},
+            },
+            {
+                "id": "O2",
+                "form": "provide",
+                "from": {"origin": "kind", "item": "EVIDENCE"},
+                "statement": "Provide reference evidence covering c-ttft.",
+                "deliverable": {"kind": "evidence", "per_arm": True, "verifies": ["c-ttft"]},
+                "arms": ["reference"],
+                "depends_on": ["O1"],
+                "judged_by": "inspection",
+                "verdict": {"rule": "Evidence records pinned build, settings, and per-repeat timings.", "instrument": "Ontology evidence validator."},
+            },
+            {
+                "id": "O3",
+                "form": "report",
+                "from": {"origin": "target_requirement", "item": "CHAR-REPORT", "requirement": "c-ttft", "as": "report"},
+                "statement": "Report c-ttft across repeated reference runs.",
+                "observe": "c-ttft",
+                "arms": ["reference"],
+                "depends_on": ["O2"],
+                "judged_by": "measurement",
+                "verdict": {"none": "Report observed TTFT distribution.", "who_could": "Bench owner.", "instrument": "Request-level timing harness."},
+            },
+            {
+                "id": "O4",
+                "form": "report",
+                "from": {"origin": "kind", "item": "CHAR-REPEAT"},
+                "statement": "Report within-arm repeatability spread of repeated reference runs.",
+                "observe": "Spread across repeated runs of the reference arm.",
+                "arms": ["reference"],
+                "depends_on": ["O2"],
+                "judged_by": "comparison",
+                "verdict": {"none": "Report repeat spread without an external baseline.", "who_could": "Bench owner.", "instrument": "Statistical spread calculation over recorded repeat traces."},
+            },
+        ],
+    }
+    (tmp_char / "decision.yaml").write_text(yaml.safe_dump(char_dec, sort_keys=False), encoding="utf-8", newline="\n")
+    char_v_code, char_v_out, _, _ = log(
+        [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "verify", "--work-dir", str(tmp_char)],
+        REPO,
+    )
+    char_c = yaml.safe_load((tmp_char / "contract.yaml").read_text(encoding="utf-8")) if (tmp_char / "contract.yaml").exists() else {}
+    char_need_ids = [n["id"] for n in ((char_c or {}).get("open") or {}).get("needs") or []]
+    proof.expect(
+        "single-arm characterize CHAR-REPEAT verifies cleanly without requiring a circular N-baseline dependency",
+        char_g_code == 0 and char_v_code == 0 and "0 findings" in char_v_out and "N-baseline" not in char_need_ids,
+        f"ground={char_g_code}, verify={char_v_code}, needs={char_need_ids}, tail={last_nonempty(char_v_out)[:120]}",
+    )
 
     duplicate_code, duplicate_out = run_tamper("duplicate-ranking", duplicate_ranking_need)
     proof.expect("duplicate supplied needs fail the one-to-one source check",

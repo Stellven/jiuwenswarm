@@ -10,7 +10,9 @@ Zero LLM calls. Zero hardcoded project names.
 Host absolute paths for user-supplied resources are NEVER written to request.json, ground.yaml,
 or contract.yaml; they are returned separately as resource_bindings for meta.json only.
 """
+import argparse
 import collections
+from contextlib import redirect_stdout
 import csv
 import hashlib
 import io
@@ -23,6 +25,8 @@ import sys
 
 import jsonschema
 import yaml
+
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -908,17 +912,18 @@ def load_so_check(onto_dir):
     return so_check
 
 
-def run_so_check(onto_dir, target_id):
-    onto = pathlib.Path(onto_dir).resolve()
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
-    return subprocess.run(
-        [sys.executable, '-B', 'tools/so_check.py', '--root', str(onto), 'check', target_id],
-        cwd=onto, capture_output=True, text=True, encoding='utf-8', env=env,
-    ).stdout.replace('\r\n', '\n')
+def run_so_check(onto_dir, target_id, ws=None):
+    so_check = load_so_check(onto_dir)
+    if ws is None:
+        ws = so_check.Workspace(pathlib.Path(onto_dir).resolve())
+    output = io.StringIO()
+    with redirect_stdout(output):
+        so_check.cmd_check(ws, argparse.Namespace(spec=target_id))
+    return output.getvalue()
 
 
 def load_node_types(onto_dir):
-    return yaml.safe_load((pathlib.Path(onto_dir) / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'))
+    return yaml.load((pathlib.Path(onto_dir) / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
 
 
 def rev_matches(rev_a, rev_b):
@@ -949,7 +954,7 @@ def load_engine_inventory(onto_dir, engine_name, revision=None):
         for path in sorted(inv_dir.glob('*.yaml')):
             if path.name.startswith('check-'):
                 continue
-            doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not _engine_matches(doc, engine_name):
                 continue
             inv_rev = str(doc.get('revision', '')).split()[0] if doc.get('revision') else None
@@ -969,7 +974,7 @@ def load_engine_inventory(onto_dir, engine_name, revision=None):
         if not map_dir.is_dir():
             continue
         for path in sorted(map_dir.glob('check-*.yaml')):
-            doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not _engine_matches(doc, engine_name):
                 continue
             map_rev = str(doc.get('revision', '')).split()[0] if doc.get('revision') else None
@@ -1328,14 +1333,15 @@ def canonical_u_map(findings):
     return grouped
 
 
-def build_packet(onto_dir, target_id, request_file, out_file=None, *, user_resources=None, provided_needs=None, extra_warnings=None, doc_texts=None):
+def build_packet(onto_dir, target_id, request_file, out_file=None, *, ws=None, user_resources=None, provided_needs=None, extra_warnings=None, doc_texts=None):
     onto = pathlib.Path(onto_dir).resolve()
     so_check = load_so_check(onto)
-    ws = so_check.Workspace(onto)
+    if ws is None:
+        ws = so_check.Workspace(onto)
     target = ws.objects[target_id]
     req = json.loads(pathlib.Path(request_file).read_text(encoding='utf-8'))
     nt_doc = load_node_types(onto)
-    so_text = run_so_check(onto, target_id)
+    so_text = run_so_check(onto, target_id, ws=ws)
     concl, findings, mechs = parse_so_check(so_text)
 
     engine_name = req['source']['repository'].rstrip('/').split('/')[-1]

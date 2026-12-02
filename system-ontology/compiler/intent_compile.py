@@ -82,7 +82,7 @@ def cmd_doctor(args):
         so_check = ground.load_so_check(onto)
         ws = so_check.Workspace(onto)
         if args.target in ws.objects:
-            concl, _, _ = ground.parse_so_check(ground.run_so_check(onto, args.target))
+            concl, _, _ = ground.parse_so_check(ground.run_so_check(onto, args.target, ws=ws))
             print(f'Target {args.target}: ok ({concl})')
         else:
             print(f'Target {args.target}: NOT FOUND in workspace')
@@ -223,6 +223,7 @@ def cmd_ground(args):
         target_id,
         req_out,
         ground_out,
+        ws=ws,
         user_resources=usr_res,
         provided_needs=provided_needs,
         extra_warnings=preflight_warnings,
@@ -547,7 +548,7 @@ def cmd_verify(args):
         return 1
     print(res)
 
-    # 2. Completely independent checker in a fresh subprocess (zero shared imports/state)
+    # 2. Run the independent checker in a fresh process.
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
     proc = subprocess.run(
         [

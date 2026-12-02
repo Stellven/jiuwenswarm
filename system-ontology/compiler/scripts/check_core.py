@@ -7,16 +7,18 @@ node types, evidence files, request JSON, checks.yaml, and contract.schema.json 
 """
 import argparse
 from collections import Counter
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
-import os
 import pathlib
 import re
-import subprocess
 import sys
 
 import jsonschema
 import yaml
+
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REFS_DIR = SCRIPT_DIR.parent / 'references'
@@ -86,7 +88,7 @@ def main():
         print(f'[PIN] /basis/target/spec: unknown target {target_id}')
         raise SystemExit(1)
 
-    nt_doc = yaml.safe_load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'))
+    nt_doc = yaml.load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
     TYPES = {t['id']: t for t in nt_doc['types']}
     REQS = {r['id']: r for r in target['contract']['requirements']}
     POLARITY = {k: dict(v) for k, v in checks.get('quantity_polarity', {}).items()}
@@ -103,11 +105,10 @@ def main():
             pol_entry['absolute_relation'] = 'at_most' if pol_entry['better'] == 'lower' else 'at_least'
     OPEN_CANDIDATES = checks.get('open_means_primary_candidates', {})
 
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
-    so_text = subprocess.run(
-        [sys.executable, '-B', 'tools/so_check.py', '--root', str(onto), 'check', target_id],
-        cwd=onto, capture_output=True, text=True, encoding='utf-8', env=env,
-    ).stdout.replace('\r\n', '\n')
+    output = io.StringIO()
+    with redirect_stdout(output):
+        so_check.cmd_check(ws, argparse.Namespace(spec=target_id))
+    so_text = output.getvalue()
     head = so_text.split('Left to the factory')[0].split('Mechanism matching')[0].split('Conclusion:')[0]
     blocking_part = head.split('Non-blocking issues', 1)[0]
     BLOCKING = []
@@ -149,7 +150,7 @@ def main():
         for path in sorted(inv_dir.glob('*.yaml')):
             if path.name.startswith('check-'):
                 continue
-            doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not isinstance(doc, dict):
                 continue
             eng = str(doc.get('engine', ''))
@@ -171,7 +172,7 @@ def main():
         if not map_dir.is_dir():
             continue
         for path in sorted(map_dir.glob('check-*.yaml')):
-            doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not isinstance(doc, dict):
                 continue
             eng = str(doc.get('engine', ''))
@@ -522,8 +523,8 @@ def main():
 
     if KIND['engine_changed'] and not INV_FRESH and 'N-desc' not in needs:
         bad('SCOPE_HONESTY', '/open/needs', f'engine_changed contract with stale inventory ({inv_rev} != {revision[:8]}) must carry N-desc')
-    if KIND['engine_changed'] and INV_FRESH and 'N-desc' in needs and 'stale' in str(needs['N-desc'].get('says', '')).lower():
-        bad('SCOPE_HONESTY', '/open/needs/N-desc', f'inventory at {inv_rev[:8]} matches pinned {revision[:8]}; do not attach stale N-desc')
+    if KIND['engine_changed'] and INV_FRESH and 'N-desc' in needs:
+        bad('SCOPE_HONESTY', '/open/needs/N-desc', f'inventory at {inv_rev[:8]} matches pinned {revision[:8]}; do not attach N-desc (use N-local-diff for local uncommitted/unversioned drift)')
     if c['scope']['means'] == 'open':
         if c['scope'].get('changed_parts') != 'open':
             bad('KIND', '/scope/changed_parts', 'open means requires changed_parts: open')
@@ -636,6 +637,13 @@ def main():
             used_u.add(w)
             if w not in undecided:
                 bad('SOURCE', p + '/verdict/withheld', f'undeclared undecided item {w}')
+        u_in_ob = set(re.findall(r'\bU-[a-z0-9-]+\b', json.dumps({'statement': o.get('statement', ''), 'observe': o.get('observe', ''), 'verdict': v}, ensure_ascii=False)))
+        for uid in sorted(u_in_ob):
+            if uid not in undecided:
+                bad('SOURCE', p, f'undeclared undecided item {uid} referenced in obligation')
+        u_in_rule = sorted(set(re.findall(r'\bU-[a-z0-9-]+\b', str(v.get('rule', '')))))
+        if u_in_rule:
+            bad('BINDING', p + '/verdict/rule', f'verdict.rule cites undecided item(s) {u_in_rule}; use verdict.withheld instead')
         deps = o.get('depends_on', [])
         for d in deps:
             if d.startswith('N-'):
@@ -680,7 +688,11 @@ def main():
         compares_baseline = (
             (o['form'] == 'bound' and o['bound']['basis'] == 'relative_to_ref')
             or (f.get('item') == 'OPT-OFF')
-            or (o['judged_by'] == 'comparison' and ('reference' in o.get('arms', []) or 'baseline' in (o.get('observe', '') + ' ' + str(v)).lower()))
+            or (
+                kind != 'characterize'
+                and o['judged_by'] == 'comparison'
+                and ('reference' in o.get('arms', []) or 'baseline' in (o.get('observe', '') + ' ' + str(v)).lower())
+            )
         )
         if compares_baseline and not isinstance(ref_ev, list):
             needs_baseline_any = True
