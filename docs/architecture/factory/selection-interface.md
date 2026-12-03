@@ -216,3 +216,18 @@ with stock caching enabled, and choose a workload where stock loses reuse
 measure the effect on prefill latency and retained memory. If the intent
 only requires a generated token count, preserve that acceptance test and
 record any speed experiment separately.
+
+A second Spark experiment illustrates why the scheduler needs an end-user
+metric alongside an activation counter. With stock ngram speculation enabled,
+an adaptive-depth candidate reduced the number of drafted tokens on eight
+held-out Gemma prompts. It preserved greedy outputs across 96 measured
+requests per arm. Median request latency nevertheless rose from 92.14 to
+129.97 ms. Across six counterbalanced blocks the paired median difference was
++36.36 ms, with a 95% bootstrap interval of +29.76 to +46.27 ms. Keep this
+workload-specific regression attached to the candidate when selecting a CC
+for latency. A functional source verdict and measured target performance
+answer different questions.
+
+[Stock cache measurements](../../../ops/spark/capsule-selection-20261203/stock-cache-ab.json)
+and [held-out speculative decoding measurements](../../../ops/spark/capsule-selection-20261203/speculative-gemma-heldout.json)
+include arm order, per-block medians, model identity and original evidence digests.
