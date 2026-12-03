@@ -22,9 +22,20 @@ export type FactoryEntry =
       runId?: string;
       tab?: PlannerTab;
     }
-  | LegacyFactoryEntry;
+  | LegacyFactoryEntry
+  | { view: 'capsuleSwarm'; swarmRunId?: string };
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
+
+export function navigationSection(entry?: FactoryEntry) {
+  if (!entry) return undefined;
+  return entry.view === 'capabilityCapsules' || entry.view === 'capsuleSwarm'
+    ? 'capabilityCapsules' : 'softwareFactory';
+}
+
+export function capsuleSwarmHref(runId?: string): string {
+  return runId ? `#capsule-swarm/${encodeURIComponent(runId)}` : '#capsule-swarm';
+}
 
 export function factoryHref(stage?: FactoryStage, id?: string): string {
   if (!stage) return '#factory';
@@ -42,6 +53,16 @@ export function plannerHref(plan?: string, tab?: PlannerTab): string {
 
 export function readFactoryEntry(hash: string): FactoryEntry | undefined {
   if (!hash || !hash.startsWith('#')) return undefined;
+
+  const swarmMatch = /^#\/?(?:(?:software-)?factory\/)?capsule-swarm(?:\/([^/?#]+))?\/?$/.exec(hash);
+  if (swarmMatch) {
+    try {
+      const swarmRunId = swarmMatch[1] ? decodeURIComponent(swarmMatch[1]) : undefined;
+      return !swarmRunId || SAFE_ID.test(swarmRunId) ? { view: 'capsuleSwarm', swarmRunId } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   const studioMatch = /^#\/?(?:software-)?factory(?:\/(intent|planner|scheduler)(?:\/([^/?#]+))?)?\/?(?:\?([^#]*))?$/.exec(hash);
   if (studioMatch) {

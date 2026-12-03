@@ -5,14 +5,16 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
 
 from jiuwenswarm.ccv2.ccv2 import CCError, Host, load
 from jiuwenswarm.factory import (
-    cc_qualification as qualification, cc_selection, node_contract, scheduler, scheduler_actions,
+    cc_factory, cc_qualification as qualification, cc_selection, node_contract, scheduler, scheduler_actions,
 )
+from jiuwenswarm.factory.node_worker import actor_catalog
 from jiuwenswarm.factory.store import NotFound, ScopeDenied, Store
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 from test_cc_qualification import pair_v2
@@ -100,6 +102,10 @@ def test_wrong_request_and_failed_qualification_do_not_register(intake):
     wrong_capability = request(store, original, capability=f'{CC}.coverage')
     with pytest.raises(ValueError, match='requested capability coverage is outside'):
         cc_selection.register(store, 'task', wrong_capability, POLICY, [passing])
+    missing_bare = request(store, original, capability='absent_operation')
+    with pytest.raises(ValueError, match='requested capability absent_operation is outside'):
+        cc_selection.register(store, 'task', missing_bare, POLICY, [passing])
+    assert cc_selection.resolve(store, 'task', missing_bare) is None
     valid = request(store, original)
     with pytest.raises(ValueError, match='Required verification units not passed'):
         cc_selection.register(store, 'task', valid, POLICY, [failing])
@@ -144,6 +150,39 @@ def test_selection_refuses_tampered_sealed_bundle(intake):
     assert error.value.code == 'DIGEST_MISMATCH'
 
 
+def test_late_registration_stays_expired_on_each_poll(intake):
+    store, original, release = intake
+    now = time.time()
+    request_id = scheduler.host_record(
+        store, 'task', 'cc_request',
+        dict(kind='revise', target={'cc': CC}, target_release=original, node_id='inspect',
+             at=now - 2, deadline=now - 1),
+        by='scheduler', module='scheduler_actions', limitations='Test scheduler request')['obs_id']
+    cc_selection.register(store, 'task', request_id, POLICY, [verify(store, release)])
+
+    assert scheduler_actions.poll_cc_requests(store, 'task') == []
+    assert scheduler_actions.poll_cc_requests(store, 'task') == []
+    assert [row['obs_id'] for row in scheduler_actions.open_cc_requests(store, 'task')] == [request_id]
+    assert not scheduler_actions.selected_capsules(store, 'task', 'inspect')
+    expired = scheduler._host_records(store, 'task', 'cc_request_expired')
+    assert [value['request_id'] for _, value, _ in expired] == [request_id]
+
+
+def test_wait_uses_committed_registration_time_even_when_polling_late(intake, monkeypatch):
+    store, original, release = intake
+    now = time.time()
+    request_id = scheduler.host_record(
+        store, 'task', 'cc_request',
+        dict(kind='revise', target={'cc': CC}, target_release=original, node_id='inspect', at=now, deadline=now + 60),
+        by='scheduler', module='scheduler_actions', limitations='Test scheduler request')['obs_id']
+    claim = cc_factory.claim_rsi_wait(store, 'task', request_id, 'rsi', 'session-1', 30)
+    cc_selection.register(store, 'task', request_id, POLICY, [verify(store, release)])
+    monkeypatch.setattr(time, 'time', lambda: claim['deadline'] + 1)
+    resolved, = scheduler_actions.poll_cc_requests(store, 'task')
+    assert resolved['request_id'] == request_id
+    assert cc_factory.rsi_wait(store, 'task', request_id)['status'] == 'finished'
+
+
 def test_scheduler_request_holds_then_resolves_factory_registration(intake, monkeypatch, tmp_path):
     store, _, release = intake
     contract = json.loads((SOURCE.parents[1] / 'contracts' / 'star-deepseek-v2.json').read_text())
@@ -185,6 +224,12 @@ def test_scheduler_request_holds_then_resolves_factory_registration(intake, monk
     resolved, = scheduler_actions.poll_cc_requests(store, task_id)
     assert resolved['request_id'] == request_id
     assert resolved['selected']['registration'] == selected['registration']
+    from jiuwenswarm.factory.scheduler_brief import _registration_scope
+    scope = _registration_scope(store, task_id, resolved['selected'])
+    assert scope['runtime_qualified'] is False
+    assert scope['verification_ids'] == [verification]
+    with pytest.raises(ValueError, match='differs from the trusted registration'):
+        _registration_scope(store, task_id, dict(resolved['selected'], capabilities=['coverage']))
     assert resolved['selected']['release'] == release
     assert not scheduler_actions.open_cc_requests(store, task_id)
     resumed = next(n for n in plan_get(store, task_id)['nodes'] if n['node_id'] == node_id)
@@ -199,6 +244,17 @@ def test_scheduler_request_holds_then_resolves_factory_registration(intake, monk
     assert binding['final_digest'] == admitted['digest']
     assert binding['releases'][CC]['release'] == release
     assert scheduler.actor_kits(store, binding)[CC]['capabilities'] == ['apply']
+    host = Host(store.home / 'ccstore')
+    assert 'coverage' in host.describe(release)['capabilities']
+
+    scheduler.host_record(store, task_id, cc_factory.STAGE,
+                          dict(stage='cc_defect', status='completed', details={'release': release}),
+                          **cc_factory.PROVENANCE, limitations='Fixture defect in the frozen release')
+    assert CC not in scheduler.selected_catalog(store, task_id, node_id)
+    assert scheduler.actor_kits(store, binding)[CC]['capabilities'] == ['apply']
+    actor = actor_catalog([SOURCE.parent], store.home / 'ccstore', ['process.exec'], tmp_path,
+                          store.home, task_id, node_id)
+    assert list(actor.host.describe(release)['capabilities']) == ['apply']
 
 
 def test_qualified_operator_request_policy_is_immutable_and_scoped(intake):

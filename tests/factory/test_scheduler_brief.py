@@ -103,6 +103,21 @@ def test_the_brief_shows_the_task_the_plan_and_the_capsules(planned, monkeypatch
     assert scheduler.catalog()[CC]['purpose']  # cc v2 capsules get a purpose from their doc
 
 
+def test_model_brief_preserves_contract_and_pages_capsule_detail(planned, monkeypatch):
+    monkeypatch.setattr(scheduler_brief, 'MODEL_BRIEF_BYTES', 48_000)
+    brief = scheduler.finalize_brief(planned, 'pf', 'integrate', model_packet=True)
+    assert brief['draft_final'] == draft_final(brief['preliminary'])
+    assert brief['bounds']['brief_chars'] == 48_000
+    assert scheduler_brief._size(brief) <= 48_000
+    rows = scheduler_brief._capsules(
+        {'fixture.unrelated': dict(version='1.2.3', purpose='Optional machinery', folder='other')},
+        None, {}, 100, detail={CC},
+    )
+    assert rows['fixture.unrelated']['purpose'] == 'Optional machinery'
+    assert 'factory.scheduler.capsule' in rows['fixture.unrelated']['reading']
+    assert 'files' not in rows['fixture.unrelated']
+
+
 def test_the_brief_records_where_a_capsule_was_bound_and_the_done_nodes(planned):
     final = good_final()
     assert scheduler.finalize(planned, 'pf', 'integrate', final, 'tolerance 2 from obs-1')['admitted']
@@ -212,3 +227,45 @@ def test_the_scheduler_capsule_declares_every_capability_it_routes():
     declared = yaml.safe_load((folder / 'cc.yaml').read_text(encoding='utf-8'))
     roles = json.loads((folder / 'roles.json').read_text(encoding='utf-8'))
     assert set(declared['capabilities']) == set(roles['capabilities']) == {'brief', 'propose', 'capsule', 'evidence', 'revise', 'cc_request', 'replan', 'end_run', 'reopen'}
+
+
+def test_paged_capsule_retains_operation_audience_and_fixture_scope():
+    entry = dict(version='1', folder='fixture', purpose='Recover output', capabilities=['apply','verify'],
+                 capability_roles={'apply':'actor','verify':'checker'},
+                 qualification_scope={'runtime_qualified': False, 'scientific_benefit':'not_evaluated'})
+    rows = scheduler_brief._capsules({'fixture.test':entry}, [], {}, 0, detail=set())
+    assert rows['fixture.test']['capability_roles'] == entry['capability_roles']
+    assert rows['fixture.test']['qualification_scope'] == entry['qualification_scope']
+
+
+def test_capsule_selection_scope_survives_compact_view(planned):
+    known = scheduler.catalog()
+    folder = scheduler_brief.ccs_root() / known[CC]['folder']
+    path = folder / 'VERIFICATION-UNITS.json'
+    unit = dict(id='cpu-fixture', capabilities=['build'], claim='Fixture build only',
+                execution_requirements=['CPU toolchain'])
+    declared = dict(scope='Local fixture', runtime_qualified=False, limits=['GPU unmeasured'], units=[unit])
+    path.write_text(json.dumps(declared), encoding='utf-8')
+
+    cached = {}
+    summary = scheduler_brief._capsules(known, [], {}, 0, detail=set(), summaries=cached)[CC]
+    detailed = scheduler.finalize_brief(planned, 'pf', 'integrate')['capsules'][CC]
+    for capsule in (summary, detailed):
+        assert capsule['declared_verification_scope'] == {path.name: declared}
+    assert 'docs' not in summary and 'cc_yaml' not in summary
+    assert 'Fixture build only' in scheduler_brief.capsule_read(CC, path.name)['text']
+
+    path.write_text(json.dumps(dict(declared, scope='a' * 5000)), encoding='utf-8')
+    assert scheduler_brief._capsules(known, [], {}, 0, detail=set(), summaries=cached)[CC] == summary
+    scope = scheduler_brief._capsules(known, [], {}, 0, detail=set())[CC]['declared_verification_scope']
+    assert len(scope['preview']) == scheduler_brief.VERIFICATION_SCOPE_LIMIT
+    assert 'factory.scheduler.capsule' in scope['cut']
+
+
+def test_capsule_verification_scope_ignores_paths_outside_package(tmp_path):
+    folder = tmp_path / 'package'
+    folder.mkdir()
+    external = tmp_path / 'EXTERNAL-VERIFICATION.json'
+    external.write_text(json.dumps(dict(scope='outside')), encoding='utf-8')
+    declaration = {'materials': {'verification': {'path': '../EXTERNAL-VERIFICATION.json'}}}
+    assert scheduler_brief._verification(folder, declaration) == {}

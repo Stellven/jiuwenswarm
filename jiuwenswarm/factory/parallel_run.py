@@ -452,6 +452,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 await c.sleep(min(15, remaining['wall_clock_s']))
                 c._save(task_id, state)
                 continue
+            if await c._wait_for_cc(task_id, state, remaining['wall_clock_s'], work):
+                continue
             if blocked and not work['delivered']:
                 state['stop_reason'] = 'no node can run: ' + '; '.join(f'{k} ({v})' for k, v in blocked.items())
                 return finish('partial')

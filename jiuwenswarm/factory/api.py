@@ -165,7 +165,8 @@ def _route(store, task_id, capability, packet, inputs):
             return {'record': evidence_read(store, task_id, inputs['id'], inputs.get('offset', 0))}
         if capability == 'scheduler.brief':
             fields(inputs, {'node_id'}, {'node_id'})
-            return {'brief': finalize_brief(store, task_id, inputs['node_id'])}
+            return {'brief': finalize_brief(store, task_id, inputs['node_id'],
+                                            model_packet=os.environ.get('FACTORY_AGENT_ROLE') == 'scheduler')}
         if os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
             raise ScopeDenied('Only the scheduler agent proposes final node contracts')
         fields(inputs, {'node_id', 'final', 'rationale'}, {'node_id', 'final', 'rationale'})

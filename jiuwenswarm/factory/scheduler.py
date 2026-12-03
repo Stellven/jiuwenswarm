@@ -673,18 +673,19 @@ def actor_kits(host, binding):
     from .cc_roles import release_kit
 
     from .scheduler_actions import selected_capsules
-    selected = selected_capsules(host, binding['task_id'], binding['node_id'])
+    bound = {cc: pin['release'] for cc, pin in binding['releases'].items()}
+    selected = selected_capsules(host, binding['task_id'], binding['node_id'], bound_releases=bound)
     capsules = Host(host.home / 'ccstore')
     kits = {}
-    for cc, pin in binding['releases'].items():
-        declaration, bundle = capsules.release(pin['release'])
+    for cc, release in bound.items():
+        declaration, bundle = capsules.release(release)
         kit = release_kit(declaration, bundle, 'actor')
         # Material names are read through the actor MCP under the same release pin.
         qualification = selected.get(cc)
         caps = kit['capabilities']
-        if qualification and qualification['release'] == pin['release']:
+        if qualification:
             caps = [cap for cap in caps if cap in qualification['capabilities']]
-        kits[cc] = dict(release=pin['release'], materials=list(kit['materials']), capabilities=caps)
+        kits[cc] = dict(release=release, materials=list(kit['materials']), capabilities=caps)
     return kits
 
 
@@ -708,6 +709,7 @@ def catalog():
     import yaml
     from .cc_declaration import parse_declaration
     from .scheduler_brief import ccs_root, doc_purpose
+    from jiuwenswarm.ccv2.roles import read_audience_roles
     found = {}
     root = ccs_root()
     for path in sorted(set(root.glob('*/cc.yaml')) | set(root.glob('*/components/*/cc.yaml'))):
@@ -721,6 +723,13 @@ def catalog():
             found[declaration['id']] = dict(version=str(declaration.get('version', '')), folder=str(path.parent.relative_to(root)),
                                             purpose=str(purpose)[:300],
                                             capabilities=sorted((declaration.get('capabilities') or {}).keys()))
+            entry = found[declaration['id']]
+            try:
+                roles = read_audience_roles(declaration, path.parent)['capabilities']
+            except ValueError as exc:
+                entry['role_evidence_gap'] = str(exc)[:240]
+            else:
+                entry['capability_roles'] = {name: role['for'] for name, role in roles.items()}
     return found
 
 
@@ -738,16 +747,17 @@ def _failures(host, task_id, graph, name):
                      for r in finals]
 
 
-def finalize_brief(store, task_id, node_id):
+def finalize_brief(store, task_id, node_id, *, model_packet=False):
     """What the scheduler agent reads before it finalizes one node. Pure read (see scheduler_brief.py)."""
     from . import scheduler_brief
-    brief = scheduler_brief.finalize_brief(store, task_id, node_id)
+    brief = scheduler_brief.finalize_brief(store, task_id, node_id, model_packet=model_packet)
     ended = turn_outcomes(store, task_id, node_id)
     if ended and ended[-1].get('error'):
         last = ended[-1]
         brief['previous_turn'] = dict(record=last['obs_id'], outcome=last['outcome'], error=last['error'][:2000])
-        if scheduler_brief._size(brief) > scheduler_brief.BRIEF_CHARS:
-            brief = scheduler_brief._fit(brief, scheduler_brief.BRIEF_CHARS)
+        budget = scheduler_brief.MODEL_BRIEF_BYTES if model_packet else scheduler_brief.BRIEF_CHARS
+        if scheduler_brief._size(brief) > budget:
+            brief = scheduler_brief._fit(brief, budget)
     return brief
 
 

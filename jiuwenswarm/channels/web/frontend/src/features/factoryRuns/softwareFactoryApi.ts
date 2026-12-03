@@ -349,6 +349,69 @@ async function fetchJson<T>(prefix: string, path: string, init?: RequestInit): P
   return response.json();
 }
 
+export type CapsuleSwarmResult = {
+  proposal: {
+    mechanism?: string;
+    source_path: string;
+    line: number;
+    actor_job?: string;
+    positive_case?: string;
+    negative_case?: string;
+    limits?: string;
+  };
+  review: {
+    decision: 'reuse' | 'upgrade' | 'new' | 'defer' | 'extend' | 'discard' | 'investigate';
+    reason: string;
+    existing_cc?: string;
+    existing_operation?: string;
+    gap?: string;
+    evidence_ids?: string[];
+    next_test?: string;
+  };
+  proof: string;
+  related_findings?: Array<{ repo: string; revision: string; run_id: string; mechanism: string }>;
+};
+
+export type CapsuleSwarmLane = {
+  name: string;
+  status: string;
+  result?: CapsuleSwarmResult;
+  error?: string | null;
+};
+
+export type CapsuleSwarmRun = {
+  id: string;
+  repo: string;
+  status: string;
+  revision?: string | null;
+  created_at: number | string;
+  lanes: CapsuleSwarmLane[];
+  evidence?: Array<{
+    name: string;
+    kind: string;
+    status: string;
+    detail: string;
+    artifact?: string | null;
+    download?: string | null;
+  }>;
+  error?: string | null;
+};
+
+export const capsuleSwarmApi = {
+  runs: (signal: AbortSignal) =>
+    fetchJson<{ runs: CapsuleSwarmRun[] }>('/api/factory/capsule-swarm', '', { signal, cache: 'no-store' }),
+  evidenceUrl: (path?: string | null) =>
+    path && /^\/api\/factory\/capsule-swarm\/evidence\/[a-f0-9]{64}$/.test(path) ? `${getApiBase()}${path}` : undefined,
+  retry: (id: string) =>
+    fetchJson<CapsuleSwarmRun>('/api/factory/capsule-swarm', `/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+  start: (repo: string) =>
+    fetchJson<CapsuleSwarmRun>('/api/factory/capsule-swarm', '', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo }),
+    }),
+};
+
 export const intentApi = {
   environment: () => fetchJson<IntentEnvironment>('/api/factory/intent', '/environment'),
   presets: () => fetchJson<{ presets: IntentPreset[] }>('/api/factory/intent', '/presets'),

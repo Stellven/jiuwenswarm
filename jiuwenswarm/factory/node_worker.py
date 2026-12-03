@@ -85,7 +85,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
             require_binding_current(store, task_id, node_id, pins)
         bound = {cc: pin['release'] for cc, pin in (pins or {}).get('releases', {}).items()}
         final = None
-        selected = selected_capsules(store, task_id, node_id) if node_id else {}
+        selected = selected_capsules(store, task_id, node_id, bound_releases=bound) if node_id else {}
         if node_id:
             from .final_binding import require_final
             final = require_final(store, task_id, node_id, purpose='actor profile')['final']

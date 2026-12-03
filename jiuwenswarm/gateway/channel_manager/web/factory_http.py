@@ -1406,6 +1406,49 @@ def attach_factory_routes(app: FastAPI, channel=None, *, service=None):
         except (OSError, ValueError, KeyError, FactoryError) as exc:
             raise HTTPException(422, sanitize(str(exc))[:200]) from None
 
+    from jiuwenswarm.factory import capsule_swarm
+
+    def swarm_root():
+        value = os.environ.get('FACTORY_CAPSULE_SWARM_ROOT')
+        return Path(value).expanduser() if value else None
+
+    @app.get(PREFIX + '/capsule-swarm')
+    async def swarm_runs():
+        return {'runs': await call(capsule_swarm.runs, swarm_root())}
+
+    @app.get(PREFIX + '/capsule-swarm/evidence/{digest}')
+    async def swarm_evidence(digest: str):
+        from starlette.responses import Response
+        from urllib.parse import quote
+        entry = await call(capsule_swarm.evidence_content, swarm_root(), digest)
+        if entry is None:
+            raise HTTPException(404, 'Unknown experiment artifact')
+        return Response(entry[0], media_type='application/octet-stream',
+                        headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(entry[1], safe='')})
+
+    @app.post(PREFIX + '/capsule-swarm/{run_id}/retry', status_code=202)
+    async def swarm_retry(run_id: str, request: Request):
+        same_origin(request)
+        try:
+            return capsule_swarm.retry(swarm_root(), run_id)
+        except KeyError:
+            raise HTTPException(404, 'Unknown swarm') from None
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from None
+
+    @app.post(PREFIX + '/capsule-swarm', status_code=202)
+    async def swarm_submit(request: Request):
+        same_origin(request)
+        payload = await json_body(request)
+        if not isinstance(payload, dict) or set(payload) != {'repo'}:
+            raise HTTPException(400, 'Expected a public repository URL in repo')
+        try:
+            return capsule_swarm.submit(swarm_root(), payload['repo'])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from None
+
     @app.get(PREFIX + '/runs')
     async def runs():
         return await call(service.listing)

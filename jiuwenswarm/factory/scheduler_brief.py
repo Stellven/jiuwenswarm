@@ -38,8 +38,10 @@ import time
 FILE_CHARS = 60000           # one capsule file in the brief, and one read of factory.scheduler.capsule
 RECORD_CHARS = 8000          # one evidence record or check detail in the brief
 BRIEF_CHARS = 400000         # the whole brief, in bytes of UTF-8 JSON
+MODEL_BRIEF_BYTES = 64000
 READ_CHARS = 200000          # one read of factory.scheduler.evidence
 LIST_LIMIT = 500             # files listed per capsule
+VERIFICATION_SCOPE_LIMIT = 600  # one capsule selection preview
 QUEUE_LIMIT = 40             # jobs listed from the shared queue
 # Bounds tried in order until the brief fits BRIEF_CHARS: per capsule file, per record of this node and its direct
 # predecessors, per record of the other done nodes. The other nodes' records shrink first, the capsule docs last. A
@@ -140,9 +142,13 @@ def _verification(folder, declaration):
     if (folder / 'VERIFICATION-UNITS.json').is_file():
         paths.append('VERIFICATION-UNITS.json')
     found = {}
+    root = folder.resolve()
     for relative in dict.fromkeys(paths):
         try:
-            found[relative] = json.loads(_read_text(folder / relative))
+            target = folder / relative
+            if target.is_symlink() or not target.resolve().is_relative_to(root):
+                continue
+            found[relative] = json.loads(_read_text(target))
         except (OSError, ValueError):
             continue
     return found
@@ -156,6 +162,26 @@ def _unit_names(documents):
             if name and name not in names:
                 names.append(name)
     return names
+
+
+def _verification_scope(cc_id, documents):
+    """Project package declarations without inferring that the checks ran."""
+    scope = {}
+    for path, document in documents.items():
+        if not isinstance(document, dict):
+            continue
+        summary = {key: document[key] for key in ('scope', 'runtime_qualified', 'limits') if key in document}
+        units = document.get('units')
+        if isinstance(units, list):
+            claims = [{key: unit[key] for key in ('id', 'capabilities', 'claim', 'execution_requirements', 'limits')
+                       if key in unit}
+                      for unit in units if isinstance(unit, dict) and unit.get('id')]
+            if claims:
+                summary['units'] = claims
+        if summary:
+            scope[path] = summary
+    return _bounded(scope, VERIFICATION_SCOPE_LIMIT,
+                    f'Read the listed material with factory.scheduler.capsule {{"id": "{cc_id}", "path": "<file>"}}.')
 
 
 def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
@@ -173,6 +199,8 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
                 verification_units=_unit_names(units),
                 verification={path: _bounded(doc, max(file_chars, 2000), how % (cc_id, path)) for path, doc in units.items()},
                 files=_files(folder)[:LIST_LIMIT])
+    if scope := _verification_scope(cc_id, units):
+        view['declared_verification_scope'] = scope
     docs = []
     for relative in doc_paths(folder, declaration):
         try:
@@ -629,15 +657,48 @@ def _decision_history(host, task_id, graph):
     return capsule_history, verdict_history
 
 
-def _capsules(known, eligible, used, file_chars, *, advisory=False):
+def _registration_scope(host, task_id, pin):
+    from .cc_selection import KIND, PROVENANCE
+    record = host.read(task_id, pin['registration'])
+    values = record['values']
+    if (record.get('kind') != KIND or record.get('host_run') != PROVENANCE
+            or any(values.get(k) != pin.get(k) for k in ('cc', 'version', 'release', 'capabilities'))):
+        raise ValueError('Capsule binding differs from the trusted registration')
+    proof = values['qualification']
+    return {key: proof[key] for key in ('claim_scope', 'runtime_qualified', 'scientific_benefit',
+                                        'verification_ids') if key in proof}
+
+
+def _capsules(known, eligible, used, file_chars, *, advisory=False, detail=None, summaries=None):
+    import yaml
+    from .cc_declaration import parse_declaration
+
     out = {}
+    summaries = {} if summaries is None else summaries
     for cc, entry in known.items():
-        if eligible and cc not in eligible:
-            if not advisory:
-                continue
-            if cc not in used:
-                out[cc] = dict(entry, reading=f'Read the capsule with factory.scheduler.capsule {{"id": "{cc}"}}.')
-                continue
+        outside_shortlist = bool(eligible and cc not in eligible)
+        if outside_shortlist and not advisory:
+            continue
+        advisory_summary = outside_shortlist and cc not in used
+        if advisory_summary or (detail is not None and cc not in detail):
+            if cc not in summaries:
+                item = {key: entry[key] for key in ('version', 'purpose', 'capabilities', 'capability_roles',
+                                                     'role_evidence_gap', 'qualification_scope', 'release')
+                        if key in entry}
+                if advisory_summary:
+                    item.update(entry)
+                item['reading'] = f'Read the capsule with factory.scheduler.capsule {{"id": "{cc}"}}.'
+                folder = ccs_root() / entry['folder']
+                try:
+                    declaration = parse_declaration(_read_text(folder / 'cc.yaml')) or {}
+                    scope = _verification_scope(cc, _verification(folder, declaration))
+                except (OSError, ValueError, yaml.YAMLError, AttributeError):
+                    scope = {}
+                if scope:
+                    item['declared_verification_scope'] = scope
+                summaries[cc] = item
+            out[cc] = summaries[cc]
+            continue
         try:
             item = capsule_view(cc, entry, file_chars)
         except Exception as exc:  # noqa: BLE001 - a broken capsule folder must not stop the brief
@@ -717,7 +778,7 @@ def merge_conflict_view(host, task_id, node):
                          for r in merge_reopens(host, task_id, node['node_id'])])
 
 
-def finalize_brief(store, task_id, node_id):
+def finalize_brief(store, task_id, node_id, *, model_packet=False):
     from .contract import load_for_task
     from .node_finalize import draft_final
     from .scheduler import ContractUnavailable, _contracts, _graph, _resolve, catalog, preliminary_for, remaining_limits
@@ -738,11 +799,22 @@ def finalize_brief(store, task_id, node_id):
     plan, neighbours = _plan_view(host, task_id, graph, contracts, node_id, prelim)
     known = catalog()
     from .scheduler import planner_binding_advice, selected_catalog
-    known.update({cc: dict(pin, purpose='Qualified capsule for this node')
-                  for cc, pin in selected_catalog(host, task_id, node_id).items()})
+    for cc, pin in selected_catalog(host, task_id, node_id).items():
+        known[cc] = dict(pin, purpose='Request-qualified actor operations for this node',
+                         capability_roles={name: 'actor' for name in pin['capabilities']},
+                         qualification_scope=_registration_scope(host, task_id, pin))
     planner_advice = planner_binding_advice(host, task, prelim)
     eligible = (prelim.get('work') or {}).get('eligible_ccs')
     used = _bound_in_run(host, task_id, graph, contracts, node_id)
+    detail = None
+    budget = BRIEF_CHARS
+    levels = LEVELS
+    if model_packet:
+        budget = MODEL_BRIEF_BYTES
+        work = prelim.get('work') or {}
+        primary = [row['cc'] for row in prelim.get('ccs', [])]
+        detail = {*primary, *used, *(work.get('helpful_ccs') or []), *(eligible or [])}
+        levels = LEVELS[3:]
     capsules, verdicts = _decision_history(host, task_id, graph)
     fixed = dict(schema='factory.finalize-brief/2', task_id=task_id, node_id=node_id, state=node['state'],
                  task=_task_view(task, contract, contracts), plan=plan, neighbours=neighbours,
@@ -765,15 +837,17 @@ def finalize_brief(store, task_id, node_id):
             invocation='The worker calls factory.node_check.start with process.exec; the host runs the contracted '
                        'verifier under these independent grants. Preserve the worker authority ceiling.')
     direct = set(node.get('depends_on', []))
-    for level, (file_chars, record_chars, other_chars) in enumerate(LEVELS):
+    capsule_summaries = {}
+    for level, (file_chars, record_chars, other_chars) in enumerate(levels):
         history = _history(host, task_id, graph, node, record_chars)
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(known, eligible, used, file_chars, advisory=planner_advice),
+            capsules=_capsules(known, eligible, used, file_chars, advisory=planner_advice, detail=detail,
+                               summaries=capsule_summaries),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
-                        brief_chars=BRIEF_CHARS,
-                        **({'trimmed': f'Bounds tightened {level} step(s) to keep the brief under {BRIEF_CHARS} '
+                        brief_chars=budget,
+                        **({'trimmed': f'Bounds tightened {level} step(s) to keep the brief under {budget} '
                                        'characters; cut items say how to read them whole.'} if level else {})),
             reading='factory.scheduler.capsule {"id", "path"?, "offset"?} reads any capsule file; '
                     'factory.scheduler.evidence {"id", "offset"?} reads any record of this task in full.',
@@ -792,10 +866,10 @@ def finalize_brief(store, task_id, node_id):
                             for f in history['this_node']['earlier_finals']],
             operator_inputs=history['operator']['inputs'],
             constraints=task.get('constraints'), resources=task.get('resources') or {})
-        if _size(brief) <= BRIEF_CHARS:
+        if _size(brief) <= budget:
             break
-    if _size(brief) > BRIEF_CHARS:
-        brief = _fit(brief, BRIEF_CHARS)
+    if _size(brief) > budget:
+        brief = _fit(brief, budget)
     return brief
 
 
@@ -812,7 +886,7 @@ PAGED_LISTS = (('history', 'operator', 'host_readings'), ('history', 'operator',
                ('failure', 'checks'), ('failure', 'attempts'), ('failure', 'capped_runs'),
                ('failure', 'revisions'), ('failure', 'fix_notes'))
 # Kept whatever the budget: what the node is and the identities of what it takes.
-CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'inputs', 'limits_left', 'budget_left',
+CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'draft_final', 'inputs', 'limits_left', 'budget_left',
         'bounds', 'reading', 'rule')
 REVISE_CORE = ('failure', 'current_final', 'draft_final', 'briefing')
 
@@ -854,7 +928,7 @@ def _neighbour_ids(neighbours):
 
 REDUCERS = (
     ('upstream', _upstream_ids),
-    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'used_in_this_run') if f in c}
+    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope', 'used_in_this_run') if f in c}
                             for k, c in v.items()}),
     ('operator_inputs', lambda v: {k: {f: i.get(f) for f in ('path', 'sha256', 'artifact_id') if f in i}
                                    for k, i in v.items()}),

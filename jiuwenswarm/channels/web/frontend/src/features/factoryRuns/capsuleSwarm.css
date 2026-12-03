@@ -1,0 +1,611 @@
+.sf-studio--swarm {
+  min-width: 0;
+  width: 100%;
+}
+
+.capsule-swarm {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+  background: var(--color-surface-page);
+  color: var(--color-text-primary);
+}
+
+.swarm-shell {
+  width: min(100%, 1232px);
+  margin: 0 auto;
+  padding: 32px clamp(16px, 4vw, 56px) 56px;
+}
+
+.swarm-hero {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  padding: 34px clamp(20px, 3vw, 40px) 40px;
+  border: 1px solid var(--color-border-default);
+  border-radius: 18px 18px 0 0;
+  background: linear-gradient(115deg, var(--color-surface-card) 40%, var(--color-feedback-info-subtle));
+}
+
+.swarm-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-link);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.swarm-hero h1 {
+  margin: 10px 0 8px;
+  font-size: clamp(34px, 5vw, 56px);
+  line-height: 1.03;
+  font-weight: 730;
+  letter-spacing: -0.05em;
+}
+
+.swarm-hero p {
+  max-width: 53ch;
+  margin: 0;
+  color: var(--color-text-weak);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.swarm-hero-diagram {
+  flex: 0 0 196px;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-inline-end: clamp(0px, 4vw, 40px);
+  color: var(--color-text-link);
+  opacity: 0.8;
+}
+
+.swarm-diagram-branch {
+  position: relative;
+  width: 46px;
+  height: 110px;
+  margin-inline-start: 8px;
+  border: 1px solid var(--color-border-accent);
+  border-inline-end: 0;
+  border-radius: 14px 0 0 14px;
+}
+
+.swarm-diagram-branch::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  border-top: 1px solid var(--color-border-accent);
+}
+
+.swarm-diagram-capsules {
+  display: grid;
+  gap: 12px;
+}
+
+.swarm-diagram-capsules > svg {
+  box-sizing: content-box;
+  padding: 8px;
+  border: 1px solid var(--color-border-accent);
+  border-radius: 9px;
+  background: var(--color-surface-card);
+}
+
+.swarm-form {
+  padding: 20px clamp(20px, 3vw, 40px);
+  border: 1px solid var(--color-border-default);
+  border-top: 0;
+  border-radius: 0 0 18px 18px;
+  background: var(--color-surface-card);
+}
+
+.swarm-form label,
+.swarm-panel-heading h2,
+.swarm-lanes-heading h3,
+.swarm-experiments h3 {
+  display: block;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 680;
+}
+
+.swarm-form-controls {
+  display: flex;
+  gap: 10px;
+  margin-top: 9px;
+}
+
+.swarm-input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 10px;
+  color: var(--color-text-weak);
+}
+
+.swarm-input-wrap:focus-within {
+  border-color: var(--color-border-focus);
+  box-shadow: 0 0 0 3px var(--color-action-primary-glow);
+}
+
+.swarm-input-wrap input {
+  width: 100%;
+  min-width: 0;
+  padding: 11px 0;
+  border: 0;
+  outline: 0;
+  color: var(--color-text-primary);
+  background: transparent;
+  font: inherit;
+}
+
+.swarm-input-wrap input::placeholder {
+  color: var(--color-text-placeholder);
+}
+
+.swarm-launch,
+.swarm-load-error button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 16px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--color-action-primary);
+  color: var(--color-action-primary-text);
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.swarm-launch:hover:not(:disabled) {
+  background: var(--color-action-primary-hover);
+}
+
+.swarm-launch:disabled {
+  background: var(--color-action-primary-disabled-surface);
+  cursor: default;
+}
+
+.swarm-form p,
+.swarm-load-error p {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-weak);
+}
+
+.swarm-workspace {
+  display: grid;
+  grid-template-columns: minmax(205px, 0.34fr) minmax(0, 1fr);
+  gap: 18px;
+  margin-top: 24px;
+  align-items: start;
+}
+
+.swarm-history,
+.swarm-detail,
+.swarm-load-error {
+  border: 1px solid var(--color-border-default);
+  border-radius: 14px;
+  background: var(--color-surface-card);
+}
+
+.swarm-panel-heading,
+.swarm-detail-heading,
+.swarm-lanes-heading,
+.swarm-lane-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.swarm-panel-heading {
+  padding: 17px 16px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.swarm-active-count,
+.swarm-status {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.swarm-active-count {
+  color: var(--color-text-link);
+}
+
+.swarm-status {
+  padding: 4px 8px;
+  border-radius: 99px;
+  color: var(--color-text-weak);
+  background: var(--color-surface-muted);
+  line-height: 1.2;
+}
+
+.swarm-status > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.swarm-status[data-tone='active'] {
+  color: var(--color-text-link);
+  background: var(--color-feedback-info-subtle);
+}
+
+.swarm-status[data-tone='success'] {
+  color: var(--color-feedback-success-text);
+  background: var(--color-feedback-success-subtle);
+}
+
+.swarm-status[data-tone='error'] {
+  color: var(--color-feedback-danger);
+  background: var(--color-feedback-danger-subtle);
+}
+
+.swarm-status[data-tone='warning'] {
+  color: var(--color-text-primary);
+  background: var(--color-feedback-warning-subtle);
+}
+
+.swarm-run-list,
+.swarm-lanes {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 8px;
+  list-style: none;
+}
+
+.swarm-run-list {
+  max-height: 520px;
+  overflow: auto;
+}
+
+.swarm-run-list a {
+  display: block;
+  padding: 10px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.swarm-run-list a:hover {
+  background: var(--color-surface-hover);
+}
+
+.swarm-run-list a[aria-current='true'] {
+  border-color: var(--color-border-accent);
+  background: var(--color-feedback-info-subtle);
+}
+
+.swarm-run-list a strong {
+  display: block;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.swarm-run-list a div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.swarm-run-list time,
+.swarm-history-empty,
+.swarm-detail-empty p,
+.swarm-detail-heading p,
+.swarm-progress,
+.swarm-lanes summary {
+  font-size: 12px;
+  color: var(--color-text-weak);
+}
+
+.swarm-history-empty {
+  margin: 16px;
+}
+
+.swarm-detail {
+  padding: 18px 20px;
+}
+
+.swarm-detail-heading {
+  align-items: start;
+  padding-bottom: 17px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.swarm-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
+.swarm-run-actions button {
+  padding: 5px 8px;
+  border: 1px solid var(--color-border-default);
+  border-radius: 6px;
+  background: var(--color-action-secondary);
+  color: var(--color-action-secondary-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.swarm-run-actions button:disabled {
+  cursor: wait;
+}
+
+.swarm-detail-heading h2,
+.swarm-detail-empty h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: clamp(17px, 2.4vw, 23px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.swarm-detail-heading p {
+  margin: 5px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.swarm-detail-empty {
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding: 54px 15px;
+  text-align: center;
+}
+
+.swarm-detail-empty > svg {
+  margin-bottom: 6px;
+  color: var(--color-text-link);
+}
+
+.swarm-detail-empty p {
+  margin: 0;
+  font-size: 14px;
+}
+
+.swarm-lanes-heading {
+  flex-wrap: wrap;
+  margin: 16px 0 12px;
+}
+
+.swarm-experiments {
+  margin: 16px 0 20px;
+}
+
+.swarm-experiments li {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.swarm-experiments p {
+  margin: 6px 0;
+  color: var(--color-text-weak);
+}
+
+.swarm-experiments .swarm-experiments-intro {
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.swarm-experiment-kind,
+.swarm-experiments code {
+  font-size: 12px;
+}
+
+.swarm-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.swarm-progress progress {
+  width: 68px;
+  height: 7px;
+  border: 0;
+  border-radius: 99px;
+  appearance: none;
+}
+
+.swarm-progress progress::-webkit-progress-bar {
+  border-radius: 99px;
+  background: var(--color-surface-muted);
+}
+
+.swarm-progress progress::-webkit-progress-value {
+  border-radius: 99px;
+  background: var(--color-action-primary);
+}
+
+.swarm-lanes {
+  gap: 8px;
+  padding: 0;
+}
+
+.swarm-lanes > li {
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--color-border-default);
+  border-radius: 10px;
+}
+
+.swarm-lane-heading > svg {
+  flex-shrink: 0;
+  color: var(--color-text-link);
+}
+
+.swarm-lane-heading h4 {
+  flex: 1;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.swarm-lane-result {
+  color: var(--color-text-weak);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.swarm-lane-result p {
+  margin: 7px 0;
+}
+
+.swarm-lane-result strong {
+  color: var(--color-text-primary);
+  font-weight: 650;
+}
+
+.swarm-lane-result a,
+.swarm-lane-disposition {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.swarm-lane-result a {
+  color: var(--color-text-link);
+}
+
+.swarm-evidence-download {
+  display: block;
+  width: fit-content;
+  margin-top: 6px;
+  color: var(--color-text-link);
+}
+
+.swarm-lane-disposition {
+  margin-top: 9px;
+}
+
+.swarm-lanes details {
+  margin-top: 10px;
+}
+
+.swarm-lanes summary {
+  cursor: pointer;
+}
+
+.swarm-lanes dl {
+  display: grid;
+  gap: 8px;
+  margin: 9px 0 0;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--color-surface-muted);
+}
+
+.swarm-lanes dt {
+  font-weight: 650;
+}
+
+.swarm-lanes dd {
+  margin: 2px 0 0;
+}
+
+.swarm-proof {
+  font-size: 12px;
+}
+
+.swarm-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 8px 12px;
+}
+
+.swarm-load-error p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.swarm-error,
+.swarm-form .swarm-error,
+.swarm-load-error .swarm-error {
+  color: var(--color-feedback-danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.swarm-load-error button {
+  padding: 6px 10px;
+  background: var(--color-action-secondary);
+  color: var(--color-action-secondary-text);
+  white-space: nowrap;
+}
+
+@media (max-width: 740px) {
+  .sf-studio--swarm .sf-stage-bar {
+    flex: 1 0 100%;
+    min-width: 0;
+  }
+
+  .sf-studio--swarm .sf-stage-pill {
+    flex: 1 1 0%;
+    min-width: 0;
+    padding-inline: 8px;
+  }
+
+  .sf-studio--swarm .sf-stage-copy strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .swarm-hero-diagram {
+    display: none;
+  }
+
+  .swarm-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .swarm-run-list {
+    max-height: 180px;
+  }
+}
+
+@media (max-width: 470px) {
+  .swarm-form-controls {
+    flex-direction: column;
+  }
+}
