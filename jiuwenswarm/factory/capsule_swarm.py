@@ -392,7 +392,7 @@ def manufacturing_requests(store, task_id, source):
         return
     components, _ = cc_factory._task_controls(store, task_id)
     for request in scheduler_actions.open_cc_requests(store, task_id):
-        request_kind = request['kind']
+        request_kind = request.get('kind')
         cc = (request.get('target') or {}).get('cc')
         if not cc or request.get('deadline', 0) <= time.time():
             continue
@@ -411,7 +411,8 @@ def manufacturing_requests(store, task_id, source):
             receipt = cc_factory._source_receipt(spec['source'])
             excerpt = receipt.get('excerpt')
             target = spec['targets'][0]
-            if (receipt['kind'] != 'repository' or receipt['revision'] != source['revision']
+            if (spec['source']['reuse_approved'] is not True or receipt['kind'] != 'repository'
+                    or receipt['revision'] != source['revision']
                     or receipt['file'] != source['file']
                     or canonical_repo(receipt['locator']).casefold() != source['repo'].casefold()
                     or (excerpt and not excerpt['first_line'] <= source['line'] <= excerpt['last_line'])

@@ -1,0 +1,105 @@
+"""The CC Factory UI can launch only a scheduler's enrolled discovery intake."""
+
+import hashlib
+import json
+import time
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from jiuwenswarm.factory import capsule_swarm, cc_factory, cc_selection
+from jiuwenswarm.factory.store import Store
+from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService, attach_factory_routes
+
+from test_cc_factory import CC, create_task, intake, request, role_runner  # noqa: F401
+
+
+ROUTE = '/api/factory/capsule-swarm/discovery/manufacture'
+LANE = 'Cache and memory'
+ORIGIN = {'Origin': 'http://testserver'}
+
+
+@pytest.fixture
+def website(tmp_path, monkeypatch, intake):
+    repo = 'https://github.com/test/token-accounting'
+    intake['source']['locator'] = repo
+    intake['source']['excerpt'] = {'first_line': 1, 'last_line': 2}
+    intake_path = tmp_path / 'approved-intake.json'
+    raw = json.dumps(intake).encode()
+    intake_path.write_bytes(raw)
+    home = tmp_path / 'factory'
+    with Store(home) as store:
+        create_task(store, request_intakes={CC: {'path': str(intake_path),
+                                                'sha256': hashlib.sha256(raw).hexdigest()}})
+        request_id = request(store)
+    swarm_root = tmp_path / 'swarm'
+    monkeypatch.setenv('FACTORY_CAPSULE_SWARM_ROOT', str(swarm_root))
+    revision = intake['source']['revision']
+    source_row = dict(id='discovery', repo=repo, revision=revision, status='completed',
+                      lanes=[dict(name=LANE, status='completed', result=dict(
+                          proposal=dict(source_path='account.py', line=2),
+                          review=dict(decision='new')))])
+    db = capsule_swarm._db(swarm_root)
+    try:
+        with db:
+            db.execute('INSERT INTO runs VALUES (?,?,?)', ('discovery', 1, json.dumps(source_row)))
+    finally:
+        db.close()
+    native_run = cc_factory.run
+    monkeypatch.setattr(cc_factory, 'run', lambda *args: native_run(*args, runner=role_runner()))
+    service = FactoryHttpService(roots=[home])
+    factory_run_id = service.run_id(home.resolve(), 'task')
+    app = FastAPI()
+    attach_factory_routes(app, service=service)
+    with TestClient(app) as api:
+        yield api, home, swarm_root, source_row, {'lane': LANE, 'factory_run_id': factory_run_id,
+                                                'request_id': request_id}
+
+
+def test_source_discovery_launches_real_qualification_and_surfaces_trace(website):
+    api, home, _, _, payload = website
+    available = api.get(ROUTE, params={'lane': LANE})
+    assert available.status_code == 200, available.text
+    assert available.json()['options'] == [dict(
+        factory_run_id=payload['factory_run_id'], request_id=payload['request_id'],
+        cc=CC, task_id='task', node_id='assembly')]
+    assert available.json()['jobs'] == []
+
+    started = api.post(ROUTE, json=payload, headers=ORIGIN)
+    assert started.status_code == 202, started.text
+    assert started.json()['request_id'] == payload['request_id']
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        job, = api.get(ROUTE, params={'lane': LANE}).json()['jobs']
+        if job['status'] not in {'queued', 'running'}:
+            break
+        time.sleep(0.1)
+    assert job['status'] == 'experimental_admitted', job
+    with Store(home) as store:
+        selection = cc_selection.resolve(store, 'task', payload['request_id'])
+        terminal = store.read('task', job['record_id'])
+        assert terminal['kind'] == cc_factory.RESULT
+        assert selection['release'] == job['release']
+        assert selection['registration'] == job['registration_id']
+        assert selection['qualification']['runtime_qualified'] is False
+    detail = api.get('/api/factory/runs/' + payload['factory_run_id'])
+    assert detail.status_code == 200, detail.text
+    assert {payload['request_id'], job['record_id']} <= {
+        observation['obs_id'] for observation in detail.json()['records']['observations']
+    }
+    assert api.post(ROUTE, json=payload, headers=ORIGIN).json() == job
+
+
+@pytest.mark.parametrize(('change', 'value'), [('revision', 'a' * 40), ('line', 3)])
+def test_discovery_source_outside_the_enrolled_intake_cannot_manufacture(website, change, value):
+    api, _, swarm_root, source_row, payload = website
+    if change == 'line':
+        source_row['lanes'][0]['result']['proposal']['line'] = value
+    else:
+        source_row[change] = value
+    capsule_swarm._save(swarm_root, source_row)
+    assert api.get(ROUTE, params={'lane': LANE}).json() == {'options': [], 'jobs': []}
+    assert api.post(ROUTE, json=payload, headers=ORIGIN).status_code == 409
+    assert api.post(ROUTE, json=dict(payload, local_path='/tmp/forged.json'), headers=ORIGIN).status_code == 400
+    assert api.post(ROUTE, json=payload, headers={'Origin': 'https://other.example'}).status_code == 403

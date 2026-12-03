@@ -5277,7 +5277,7 @@
     "autoChain": "One-Click E2E Auto-Run",
     "views": {
       "pipeline": "Pipeline Studio",
-      "capsuleSwarm": "Capsule Swarm",
+      "capsuleSwarm": "CC Factory",
       "capsules": "CC Library",
       "ablation": "TLC Ablation",
       "inspector": "Run Evidence"
@@ -5319,6 +5319,17 @@
       "relatedFindings": "Related source findings from other projects",
       "evidenceIds": "Evidence references",
       "nextTest": "Next test",
+      "manufacture": {
+        "label": "Manufacture candidate",
+        "loading": "Checking enrolled CC Factory requests…",
+        "noIntake": "No open scheduler request has an operator-enrolled intake for this source revision. Use this finding’s source citation, proposed operation, and positive and rejection cases to prepare the intake.",
+        "request": "Enrolled request",
+        "choose": "Choose a request",
+        "start": "Start manufacturing",
+        "starting": "Starting…",
+        "requestLink": "Scheduler request",
+        "traceLink": "Factory trace"
+      },
       "proof": "Evidence from source inspection.",
       "decision": {
         "new": "Propose a new capsule",
@@ -5339,6 +5350,14 @@
         "passed": "Passed",
         "succeeded": "Succeeded",
         "admitted": "Admitted",
+        "experimental_admitted": "Experimental release registered",
+        "awaiting_rsi": "Waiting for RSI",
+        "expired": "Request expired",
+        "closed": "Request closed",
+        "unavailable": "Run unavailable",
+        "timed_out": "Factory timed out",
+        "capability_gap_unfilled": "Capability gap remains",
+        "repair_rejected": "Repair rejected",
         "rejected": "Rejected",
         "partial": "Partially completed",
         "failed": "Failed",

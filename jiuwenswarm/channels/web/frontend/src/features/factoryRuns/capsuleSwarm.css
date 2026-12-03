@@ -609,3 +609,37 @@
     flex-direction: column;
   }
 }
+.swarm-manufacture-form {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+}
+
+.swarm-manufacture-form label {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.swarm-manufacture-form select {
+  max-width: 100%;
+  padding: 0.4rem;
+  font: inherit;
+}
+
+.swarm-manufacture-jobs {
+  display: grid;
+  padding-left: 0;
+  gap: 0.5rem;
+  list-style: none;
+}
+
+.swarm-manufacture-jobs li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  overflow-wrap: anywhere;
+}

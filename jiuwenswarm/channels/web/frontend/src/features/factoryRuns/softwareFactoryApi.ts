@@ -397,6 +397,23 @@ export type CapsuleSwarmRun = {
   error?: string | null;
 };
 
+export type SwarmManufactureTarget = {
+  factory_run_id: string;
+  task_id: string;
+  request_id: string;
+  node_id: string;
+  cc: string;
+};
+
+export type SwarmManufactureJob = SwarmManufactureTarget & {
+  status: string;
+  record_id?: string;
+  job_id?: string;
+  release?: string;
+  registration_id?: string;
+  reason?: string;
+};
+
 export const capsuleSwarmApi = {
   runs: (signal: AbortSignal) =>
     fetchJson<{ runs: CapsuleSwarmRun[] }>('/api/factory/capsule-swarm', '', { signal, cache: 'no-store' }),
@@ -404,6 +421,18 @@ export const capsuleSwarmApi = {
     path && /^\/api\/factory\/capsule-swarm\/evidence\/[a-f0-9]{64}$/.test(path) ? `${getApiBase()}${path}` : undefined,
   retry: (id: string) =>
     fetchJson<CapsuleSwarmRun>('/api/factory/capsule-swarm', `/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+  manufactures: (id: string, lane: string, signal: AbortSignal) =>
+    fetchJson<{ options: SwarmManufactureTarget[]; jobs: SwarmManufactureJob[] }>(
+      '/api/factory/capsule-swarm',
+      `/${encodeURIComponent(id)}/manufacture?${new URLSearchParams({ lane })}`,
+      { signal, cache: 'no-store' },
+    ),
+  manufacture: (id: string, lane: string, target: SwarmManufactureTarget) =>
+    fetchJson<SwarmManufactureJob>('/api/factory/capsule-swarm', `/${encodeURIComponent(id)}/manufacture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lane, factory_run_id: target.factory_run_id, request_id: target.request_id }),
+    }),
   start: (repo: string) =>
     fetchJson<CapsuleSwarmRun>('/api/factory/capsule-swarm', '', {
       method: 'POST',

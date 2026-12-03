@@ -5273,7 +5273,7 @@
     "autoChain": "一键端到端自动推进",
     "views": {
       "pipeline": "流水线工作台",
-      "capsuleSwarm": "能力胶囊集群",
+      "capsuleSwarm": "CC 工厂",
       "capsules": "能力胶囊库",
       "ablation": "TLC 消融报告",
       "inspector": "运行证据检视"
@@ -5315,6 +5315,17 @@
       "relatedFindings": "其他项目的相关源码发现",
       "evidenceIds": "证据引用",
       "nextTest": "下一步测试",
+      "manufacture": {
+        "label": "构建候选胶囊",
+        "loading": "正在查询已登记的 CC 工厂请求…",
+        "noIntake": "目前没有调度请求登记此源码版本的输入包。请使用此发现的源码引用、拟议操作、正例与拒绝用例准备输入包。",
+        "request": "已登记请求",
+        "choose": "选择请求",
+        "start": "开始构建",
+        "starting": "正在启动…",
+        "requestLink": "调度请求",
+        "traceLink": "工厂运行记录"
+      },
       "proof": "证据来自源码检查。",
       "decision": {
         "new": "建议新增胶囊",
@@ -5335,6 +5346,14 @@
         "passed": "通过",
         "succeeded": "成功",
         "admitted": "已准入",
+        "experimental_admitted": "实验版本已登记",
+        "awaiting_rsi": "等待 RSI",
+        "expired": "请求已过期",
+        "closed": "请求已关闭",
+        "unavailable": "运行不可用",
+        "timed_out": "工厂运行超时",
+        "capability_gap_unfilled": "能力缺口尚未解决",
+        "repair_rejected": "修复未通过",
         "rejected": "已拒绝",
         "partial": "部分完成",
         "failed": "失败",

@@ -1,13 +1,20 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowRight, Box, CircleAlert, ExternalLink, GitFork, GitPullRequest, Network, Radio } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { capsuleSwarmApi, type CapsuleSwarmResult, type CapsuleSwarmRun } from './softwareFactoryApi';
-import { capsuleSwarmHref } from './softwareFactoryNav';
+import {
+  capsuleSwarmApi,
+  type CapsuleSwarmResult,
+  type CapsuleSwarmRun,
+  type SwarmManufactureJob,
+  type SwarmManufactureTarget,
+} from './softwareFactoryApi';
+import { capsuleSwarmHref, recordHref } from './softwareFactoryNav';
 import './capsuleSwarm.css';
 
 const ACTIVE = new Set(['queued', 'running', 'selecting', 'extracting', 'reviewing']);
-const POSITIVE = new Set(['completed', 'passed', 'succeeded', 'admitted']);
-const NEGATIVE = new Set(['failed', 'interrupted', 'rejected']);
+const POSITIVE = new Set(['completed', 'passed', 'succeeded', 'admitted', 'experimental_admitted']);
+const NEGATIVE = new Set(['failed', 'interrupted', 'rejected', 'expired', 'timed_out',
+  'capability_gap_unfilled', 'repair_rejected']);
 const COMPLETE = new Set([...POSITIVE, ...NEGATIVE, 'partial']);
 
 function repositoryName(repo: string): string {
@@ -56,7 +63,121 @@ function citationHref(run: CapsuleSwarmRun, proposal: CapsuleSwarmResult['propos
   return `${run.repo}/blob/${run.revision}/${parts.map(encodeURIComponent).join('/')}#L${proposal.line}`;
 }
 
-function SwarmLaneResult({ result, run }: { result: CapsuleSwarmResult; run: CapsuleSwarmRun }) {
+const MANUFACTURING = new Set(['queued', 'running', 'awaiting_rsi']);
+const manufactureKey = (option: SwarmManufactureTarget) => `${option.factory_run_id}:${option.request_id}`;
+
+function SwarmManufacture({ runId, lane }: { runId: string; lane: string }) {
+  const { t } = useTranslation();
+  const key = 'softwareFactory.swarm.manufacture';
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [options, setOptions] = useState<SwarmManufactureTarget[]>([]);
+  const [jobs, setJobs] = useState<SwarmManufactureJob[]>([]);
+  const [choice, setChoice] = useState('');
+  const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    let timer: number;
+    const poll = async () => {
+      try {
+        const result = await capsuleSwarmApi.manufactures(runId, lane, controller.signal);
+        if (controller.signal.aborted) return;
+        setOptions(result.options);
+        setJobs(result.jobs);
+        setError('');
+        if (result.jobs.some((job) => MANUFACTURING.has(job.status))) {
+          timer = window.setTimeout(() => void poll(), 2_000);
+        }
+      } catch (problem) {
+        if (!controller.signal.aborted) setError(problem instanceof Error ? problem.message : String(problem));
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    };
+    setLoading(true);
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [open, refresh, runId, lane]);
+
+  const target = options.find((option) => manufactureKey(option) === choice)
+    ?? (options.length === 1 ? options[0] : undefined);
+
+  async function manufacture(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting || !target) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const job = await capsuleSwarmApi.manufacture(runId, lane, target);
+      setJobs((previous) => [job, ...previous.filter((item) => manufactureKey(item) !== manufactureKey(job))]);
+      setOptions((previous) => previous.filter((option) => manufactureKey(option) !== manufactureKey(job)));
+      setRefresh((current) => current + 1);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <details className="swarm-manufacture" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary data-testid="factory-runs-capsule-swarm-manufacture-toggle">{t(`${key}.label`)}</summary>
+      {loading && options.length === 0 && jobs.length === 0 && <p role="status">{t(`${key}.loading`)}</p>}
+      {error && <p role="alert" className="swarm-error">{error}</p>}
+      {!loading && !error && options.length === 0 && jobs.length === 0 && <p>{t(`${key}.noIntake`)}</p>}
+      {options.length > 0 && (
+        <form className="swarm-manufacture-form" onSubmit={(event) => void manufacture(event)}>
+          <label>
+            {t(`${key}.request`)}
+            <select
+              value={target ? manufactureKey(target) : ''}
+              onChange={(event) => setChoice(event.target.value)}
+              disabled={submitting}
+              data-testid="factory-runs-capsule-swarm-manufacture-target"
+            >
+              <option value="" disabled>{t(`${key}.choose`)}</option>
+              {options.map((option) => (
+                <option key={manufactureKey(option)} value={manufactureKey(option)}>
+                  {option.task_id} / {option.node_id} · {option.cc} · {option.request_id.slice(0, 8)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button className="swarm-launch" type="submit" disabled={submitting || !target}
+                  data-testid="factory-runs-capsule-swarm-manufacture-submit">
+            {t(`${key}.${submitting ? 'starting' : 'start'}`)}
+          </button>
+        </form>
+      )}
+      {jobs.length > 0 && (
+        <ul className="swarm-manufacture-jobs">
+          {jobs.map((job) => (
+            <li key={manufactureKey(job)} data-testid="factory-runs-capsule-swarm-manufacture-job">
+              <SwarmStatus status={job.status} />
+              <strong>{job.cc}</strong>
+              {job.release && <code>{job.release}</code>}
+              {job.reason && <p>{job.reason}</p>}
+              <a href={recordHref(job.factory_run_id, job.request_id)}>{t(`${key}.requestLink`)}</a>
+              {job.record_id && job.record_id !== job.request_id && (
+                <a href={recordHref(job.factory_run_id, job.record_id)}>{t(`${key}.traceLink`)}</a>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && <button className="swarm-launch" onClick={() => setRefresh((current) => current + 1)}>{t('softwareFactory.swarm.retry')}</button>}
+    </details>
+  );
+}
+
+function SwarmLaneResult({ result, run, lane }: { result: CapsuleSwarmResult; run: CapsuleSwarmRun; lane: string }) {
   const { t } = useTranslation();
   const { proposal, review } = result;
   const citation = `${proposal.source_path}:${proposal.line}`;
@@ -122,6 +243,9 @@ function SwarmLaneResult({ result, run }: { result: CapsuleSwarmResult; run: Cap
         )}
         {result.proof === 'source inspection' && <p className="swarm-proof">{t('softwareFactory.swarm.proof')}</p>}
       </details>
+      {['new', 'upgrade', 'extend'].includes(review.decision) && (
+        <SwarmManufacture key={`${run.id}:${lane}`} runId={run.id} lane={lane} />
+      )}
     </div>
   );
 }
@@ -453,7 +577,7 @@ export function CapsuleSwarmPage({ selectedRunId }: { selectedRunId?: string }) 
                             {lane.error}
                           </p>
                         )}
-                        {lane.result && <SwarmLaneResult result={lane.result} run={selected} />}
+                        {lane.result && <SwarmLaneResult result={lane.result} run={selected} lane={lane.name} />}
                       </li>
                     ))}
                   </ul>

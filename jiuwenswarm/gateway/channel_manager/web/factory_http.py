@@ -1121,6 +1121,95 @@ class FactoryHttpService:
             raise HTTPException(403, 'Operator controls require a writable live factory home')
         return item, path
 
+    @staticmethod
+    def _swarm_source(root, discovery_id, lane):
+        from jiuwenswarm.factory.capsule_swarm import manufacturing_source
+
+        try:
+            return manufacturing_source(root, discovery_id, lane)
+        except KeyError as exc:
+            raise HTTPException(404, exc.args[0]) from None
+
+    @staticmethod
+    def _swarm_manufacture_status(store, link):
+        from jiuwenswarm.factory import cc_factory, scheduler_actions
+
+        task, request = link['task_id'], link['request_id']
+        terminal = cc_factory.result(store, task, request_id=request)
+        if terminal:
+            candidate = next(iter(terminal['candidates']), {})
+            return dict(link, status=terminal['outcome'], job_id=terminal['job_id'],
+                        record_id=terminal['obs_id'], release=candidate.get('release'),
+                        registration_id=candidate.get('registration_id'),
+                        reason=terminal.get('reason') or next(iter(candidate.get('reasons', [])), None))
+        job = cc_factory.pending_job(store, task, request)
+        if job:
+            status = 'running' if job['deadline'] > time.time() else 'expired'
+            return dict(link, status=status, job_id=job['job_id'], record_id=job['obs_id'])
+        wait = cc_factory.pending_rsi_wait(store, task, request)
+        if wait:
+            return dict(link, status='awaiting_rsi', record_id=wait['obs_id'])
+        open_request = next((row for row in scheduler_actions.open_cc_requests(store, task)
+                             if row['obs_id'] == request), None)
+        if open_request is None:
+            status = 'closed'
+        else:
+            status = 'queued' if open_request.get('deadline', 0) > time.time() else 'expired'
+        return dict(link, status=status, record_id=request)
+
+    def swarm_manufactures(self, root, discovery_id, lane):
+        from jiuwenswarm.factory import capsule_swarm
+        from jiuwenswarm.factory.store import Store
+
+        source = self._swarm_source(root, discovery_id, lane)
+        links = capsule_swarm.manufacturing_links(root, discovery_id, lane)
+        statuses = {(row['factory_run_id'], row['request_id']): dict(row, status='unavailable') for row in links}
+        options = []
+        for item, path in self.catalog():
+            if item['kind'] != 'live' or item.get('read_only') or self._historical(path):
+                continue
+            try:
+                with Store(path) as store:
+                    for key, link in tuple(statuses.items()):
+                        if key[0] == item['id'] and link['task_id'] == item['task_id']:
+                            statuses[key] = self._swarm_manufacture_status(store, link)
+                    for request, _ in capsule_swarm.manufacturing_requests(store, item['task_id'], source):
+                        if (item['id'], request['obs_id']) not in statuses:
+                            options.append(dict(factory_run_id=item['id'], task_id=item['task_id'],
+                                                request_id=request['obs_id'], node_id=request['node_id'],
+                                                cc=request['target']['cc']))
+            except (FactoryError, KeyError, OSError, ValueError):
+                continue
+        return sanitize(dict(options=options, jobs=list(statuses.values())))
+
+    def swarm_manufacture(self, root, discovery_id, lane, factory_run_id, request_id):
+        from jiuwenswarm.factory import capsule_swarm, cc_factory
+        from jiuwenswarm.factory.store import Store
+
+        source = self._swarm_source(root, discovery_id, lane)
+        item, path = self._live(factory_run_id)
+        task_id = item['task_id']
+        with Store(path) as store:
+            links = capsule_swarm.manufacturing_links(root, discovery_id, lane)
+            existing = next((row for row in links if row['factory_run_id'] == factory_run_id
+                             and row['request_id'] == request_id and row['task_id'] == task_id), None)
+            if existing:
+                current = self._swarm_manufacture_status(store, existing)
+                if current['status'] != 'queued':
+                    return sanitize(current)
+            eligible = next((match for match in capsule_swarm.manufacturing_requests(store, task_id, source)
+                             if match[0]['obs_id'] == request_id), None)
+            if eligible is None:
+                raise HTTPException(409, 'The open scheduler request does not enroll this discovery source and fixture intake')
+            request, entry = eligible
+            link = capsule_swarm.link_manufacture(root, discovery_id, lane, dict(
+                factory_run_id=factory_run_id, request_id=request_id, task_id=task_id,
+                node_id=request['node_id'], cc=request['target']['cc'], linked_at=time.time()))
+            current = self._swarm_manufacture_status(store, link)
+            if current['status'] == 'queued':
+                cc_factory.launch_request(store, task_id, request_id, entry)
+            return sanitize(current)
+
     def operator(self, run_id, op, node_id, reason):
         """Hold, release or reopen one plan node through the controller, which also notes it for the agent."""
         if op not in OPERATOR_OPS:
@@ -1435,6 +1524,20 @@ def attach_factory_routes(app: FastAPI, channel=None, *, service=None):
             raise HTTPException(404, 'Unknown swarm') from None
         except RuntimeError as exc:
             raise HTTPException(503, str(exc)) from None
+
+    @app.get(PREFIX + '/capsule-swarm/{run_id}/manufacture')
+    async def swarm_manufactures(run_id: str, lane: str):
+        return await call(service.swarm_manufactures, swarm_root(), run_id, lane)
+
+    @app.post(PREFIX + '/capsule-swarm/{run_id}/manufacture', status_code=202)
+    async def swarm_manufacture(run_id: str, request: Request):
+        same_origin(request)
+        payload = await json_body(request)
+        if (not isinstance(payload, dict) or set(payload) != {'lane', 'factory_run_id', 'request_id'}
+                or not all(isinstance(value, str) and 0 < len(value) <= 200 for value in payload.values())):
+            raise HTTPException(400, 'Choose a discovery lane and an enrolled CC Factory request')
+        return await call(service.swarm_manufacture, swarm_root(), run_id, payload['lane'],
+                          payload['factory_run_id'], payload['request_id'])
 
     @app.post(PREFIX + '/capsule-swarm', status_code=202)
     async def swarm_submit(request: Request):
