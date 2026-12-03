@@ -137,7 +137,7 @@ def request(store, previous=None, *, deadline=None):
     return host_record(store, 'task', 'cc_request', dict(kind='fix' if previous else 'new', target={'cc': CC},
         target_release=previous, target_version='1.0.0' if previous else None, capability='reserve',
         node_id='assembly', at=time.time(), deadline=deadline if deadline is not None else time.time() + 60),
-        by='scheduler', module='scheduler_actions',
+        by='scheduler', module=scheduler_actions.MODULE,
         limitations='Native fixture scheduler request')['obs_id']
 
 
@@ -336,6 +336,17 @@ def test_repair_reproduces_defect_and_preserves_prior_cases(intake, tmp_path):
         assert cc_selection.resolve(store, 'task', repair_request)['version'] == '1.0.1'
         assert Host(store.home / 'ccstore').release(original['release'])[0]['version'] == '1.0.0'
 
+        import runpy
+        from pathlib import Path
+        trace = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                  'packages/software-factory-rsi/integrations/m2/trace.py'))
+        run_id = trace['factory_run_id'](str(store.home), 'task')
+        lifecycle = trace['trace_run'](store.home, run_id, verify_files=True)
+        event, = lifecycle['cc_release_quarantines']
+        assert event['release'] == original['release']
+        assert event['observation_id'] == repaired['defect_id']
+        assert repaired['release'] not in cc_factory.quarantined_releases(store, 'task')
+
         target['version'] = '1.0.2'
         target['held_out'][-1] = case('negative-reservation', 'reserve', -10, 0)
         # Original release is correct for this new held-out input, so this is not a repair.
@@ -402,6 +413,30 @@ def test_scheduler_waits_until_registration_and_preserves_rsi_claim(intake, tmp_
         assert resolved['selected']['release'] == result['candidates'][0]['release']
         refreshed = next(row for row in plan_get(store, 'task')['nodes'] if row['node_id'] == 'assembly')
         assert not refreshed.get('hold')
+
+        advice, = scheduler_actions.planner_capsule_advice(store, 'task', 'assembly')
+        assert advice['release'] == resolved['selected']['release']
+        assert advice['registration'] == resolved['selected']['registration']
+        assert advice['operations'] == OPERATIONS and 'folder' not in advice
+        assert advice['qualification']['verification_ids'] == [result['candidates'][0]['qualification_id']]
+        assert advice['qualification']['runtime_qualified'] is False
+        assert scheduler_actions.planner_capsule_advice(store, 'task', 'deliver') == []
+        store.create_task(dict(task_id='other', objective='Separate task'))
+        assert scheduler_actions.planner_capsule_advice(store, 'other', 'assembly') == []
+
+        assert scheduler_actions.request_replan(
+            store, 'task', 'assembly', 'Plan how to use the qualified read-only helper',
+            [advice['registration']])['admitted']
+        received = []
+
+        def planner(_task, _contract, _nodes, request):
+            received.extend(request['capsule_advice'])
+            return {'outcome': 'surfaced'}
+
+        monkeypatch.setattr(scheduler_actions, '_replanner', lambda: planner)
+        replanned, = scheduler_actions.run_replans(store, 'task')
+        assert received == [advice] == replanned['capsule_advice']
+        assert replanned['outcome'] == 'surfaced'
 
 
 def test_registration_published_after_poll_snapshot_is_reconciled_on_next_poll(intake, tmp_path, monkeypatch):

@@ -1,0 +1,180 @@
+{
+  "task_id": "issue42-ds4-kv-snapshot-budget",
+  "node_id": "snapshot_preflight",
+  "request_id": "8708d605d9a24341a71bf823150ce890",
+  "previous_release": null,
+  "cc": "ds4.kv_snapshot_budget",
+  "version": "1.0.1",
+  "release": "524e60987c1c459075af544e9b1191c266a2931df95bbee18cf5626b94009a80",
+  "qualification_id": "3fefdb7a93c5498a8bfd2ea1a45f4080",
+  "registration_id": "cc-registration:8708d605d9a24341a71bf823150ce890",
+  "stage_record_ids": [
+    {
+      "obs_id": "09fd1cb39e6e46f4b247f4fd1da76119",
+      "stage": "checker_author",
+      "session_id": "cc-factory-checker_author-b05a53ba60ae4aa682ecb253a3c875ef",
+      "backend": "jiuwen",
+      "input_sha256": "6a339fa03de0890eab21aeeb74b428779ca63fe4faf4dc673280e1a54cf7494c",
+      "output_sha256": "22903c9d71164b73b10ba73eb8dcb2974993f88a4048ab116cf9f15c482fe755"
+    },
+    {
+      "obs_id": "66de45ef66dc4f72afbc505a48f8635d",
+      "stage": "actor_author",
+      "session_id": "cc-factory-actor_author-056f422b09894c2296cfb2ee3d1f860f",
+      "backend": "jiuwen",
+      "input_sha256": "db55e62961ca9fe21f696afe46797167031a8aed2b8631fd639680fbb88a49d4",
+      "output_sha256": "c81ed800bd7e5e7100658eae3cfb6b7febc65c951b55793c80f5e1ebdca3fc63"
+    },
+    {
+      "obs_id": "334165bc0c014b0ba9de663ceb628997",
+      "stage": "qualifier",
+      "session_id": "cc-factory-qualifier-43818ccd08cc4d108cfe0f04671a8a2f",
+      "backend": "jiuwen",
+      "input_sha256": "834fa33386c979ce3fb4edd26a88133b4e715efeeb39f30fa65eab2262e2b81a",
+      "output_sha256": "44dc48b5cd0635fbad15b1203f0d3f375a73ee007dfdc84cb094bcd793063e8c"
+    }
+  ],
+  "qualification": {
+    "policy_id": "cc-factory-fixture/2",
+    "verification_ids": [
+      "3fefdb7a93c5498a8bfd2ea1a45f4080"
+    ],
+    "verdict": "eligible",
+    "reasons": [],
+    "identity": {
+      "package_id": "ds4.kv_snapshot_budget",
+      "release": "524e60987c1c459075af544e9b1191c266a2931df95bbee18cf5626b94009a80",
+      "version": "1.0.1"
+    },
+    "capabilities": [
+      "fits_budget",
+      "required_bytes"
+    ],
+    "runtime_qualified": false,
+    "scientific_benefit": "not_evaluated",
+    "execution_authorized": false,
+    "promotion_authorized": false,
+    "status": "experimental",
+    "claim_scope": "Deterministic native fixtures under this task request"
+  },
+  "source": {
+    "kind": "repository",
+    "locator": "https://github.com/antirez/ds4",
+    "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+    "license": "MIT",
+    "file": "ds4_kvstore.c",
+    "sha256": "e8d9849f979470d500c5f3370a59bd5b10283eb694cae042f6103e8d1bebe2dc",
+    "excerpt": {
+      "first_line": 777,
+      "last_line": 818,
+      "sha256": "c8fa0198bca0f03979202c8e8710e4fc4b8b518c88462bd7b83cb5d2ad2b436a"
+    }
+  },
+  "by_suite": {
+    "training": 4,
+    "tool_training": 4,
+    "held_out": 16,
+    "tool_held_out": 16,
+    "planted_fault": 4,
+    "behavioral_mutant": 2
+  },
+  "negative_controls": [
+    {
+      "actual": 52,
+      "case": "required_bytes-2",
+      "control": "mutant:rounds-headroom-down",
+      "expected": 53,
+      "operation": "required_bytes",
+      "passed": true,
+      "suite": "behavioral_mutant",
+      "key": "1e33e2e5-aa65-48c5-abeb-9b1e291043e2"
+    },
+    {
+      "actual": 0,
+      "case": "fits_budget-2",
+      "control": "mutant:strict-budget-comparison",
+      "expected": 1,
+      "operation": "fits_budget",
+      "passed": true,
+      "suite": "behavioral_mutant",
+      "key": "765c9fd5-e0da-4322-9daf-03cfd6bd3976"
+    }
+  ],
+  "hold_recorded": true,
+  "hold_cleared": true,
+  "original_node_reopened": true,
+  "unseen_observed": [
+    {
+      "id": "selected-required",
+      "operation": "required_bytes",
+      "argument": {
+        "text_bytes": 0,
+        "payload_bytes": 248,
+        "trailer_bytes": 0,
+        "budget_bytes": 303
+      },
+      "expected": 303,
+      "actual": 303,
+      "key": "8594b458-f481-451f-832e-ced5210bfb97",
+      "state": "succeeded"
+    },
+    {
+      "id": "selected-fits",
+      "operation": "fits_budget",
+      "argument": {
+        "text_bytes": 0,
+        "payload_bytes": 248,
+        "trailer_bytes": 0,
+        "budget_bytes": 303
+      },
+      "expected": 1,
+      "actual": 1,
+      "key": "bcebebe8-1f21-4fd7-8303-d07cb44e6046",
+      "state": "succeeded"
+    }
+  ],
+  "fixture_scope": "CPU snapshot-size arithmetic; no SSD/GPU or whole-engine claim",
+  "implementations": {
+    "cc_factory": "4f97cc9916c71b3349cd04d7fa8d7e580f55c2f96a9e4e4754eb9e92467473b5",
+    "cc_factory_program": "1fc60c3d113b83af051f18d8868bf43725123c2684a4842e542441aa0686050b",
+    "cc_selection": "cf01c41c4dac2207fc63aac27c690e9b1a7e32671beb8a874cafd61d0e5dcf09"
+  },
+  "admission_records": {
+    "cc_request": "8708d605d9a24341a71bf823150ce890",
+    "cc_request_dispatch": "ca5de39623004421807e93f125cca8cf",
+    "cc_request_registration": "cc-registration:8708d605d9a24341a71bf823150ce890",
+    "cc_request_resolved": "c92d76108aed483e9a7d9520f285ab24"
+  },
+  "native_receipt_counts": {
+    "actor_tools": 20,
+    "fresh_builder": 20,
+    "negative_controls": 6
+  },
+  "job_id": "cc-factory-9300ccf65ea3417a8e5bb3be01f2d11a",
+  "factory_result_id": "1747ef2b5ef648ecae23cd3657f98b41",
+  "stock_oracle": {
+    "compile_command": [
+      "cc",
+      "-O2",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "native/oracle.c",
+      "native/ds4_kvstore.c",
+      "-Wl,--gc-sections",
+      "-o",
+      "native/oracle"
+    ],
+    "files": {
+      "ds4_kvstore.h": "e6d0e2836385285718436d89292d1052099b7cc9a2c8a1c79d3d59e214d81c3b",
+      "oracle.c": "197c52c18ae6a243b737cf7aeeef0cea0719ce93c5c7d46cf477853d7903545d",
+      "ds4.h": "fd34c9485866cbf9b55e6e9cefeb0c19db4023de567d9c2196ddc3b91d6bc0d4",
+      "ds4_kvstore.c": "e8d9849f979470d500c5f3370a59bd5b10283eb694cae042f6103e8d1bebe2dc",
+      "ds4_ssd.h": "61f4312a8b3686d5f5591f52365e6cb6301fd44d63775d5f490bbc2dd5c8e348"
+    },
+    "executable_sha256": "1f287bfc7343097f5eeaa79a4a2bb26c9704e735a560547a97a38fe94c528c31",
+    "matching_fixtures": 20,
+    "additional_matching_cases": 2,
+    "receipt_sha256": "f072c13cd62c61050252fe7eb7394bf1ab783fdcb5c15ae04174cf08446f5679"
+  },
+  "intake_sha256": "5a5bbc999eab90c7157bac0fd020c756582c33111487497b47d02e766bc1d01c"
+}

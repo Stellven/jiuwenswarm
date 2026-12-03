@@ -18,8 +18,135 @@ from jiuwenswarm.factory.lab_agent import LabAgent, QueueAdapter
 from jiuwenswarm.factory.lab_mailbox import Mailbox
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import Store
+from jiuwenswarm.factory import cc_factory, cc_selection, scheduler_actions
+from jiuwenswarm.factory.scheduler import host_record
 
-trace_run = runpy.run_path(str(HERE / 'trace.py'))['trace_run']
+reader = runpy.run_path(str(HERE / 'trace.py'))
+trace_run, factory_run_id = reader['trace_run'], reader['factory_run_id']
+
+
+class CapsuleTraceTest(unittest.TestCase):
+    PROGRAMS = {'add_two': {'add': [{'get': []}, {'value': 2}]},
+                'double': {'mul': [{'get': []}, {'value': 2}]}}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root / 'factory'
+        self.store = Store(self.home)
+        self.addCleanup(self.store.close)
+        self.task, self.other = 'capsule-run', 'another-run'
+        for task in (self.task, self.other):
+            self.store.create_task(dict(task_id=task, objective='exercise capsule observation',
+                allowed_effects=['process.exec'], constraints={'cc_factory': {'component_map': ['value_math']}}))
+        self.origin = '/original/factory'
+
+    def trace(self):
+        return trace_run(self.home, factory_run_id(self.origin, self.task), self.origin, True)
+
+    def request(self, task, current_release=None):
+        return host_record(self.store, task, 'cc_request', dict(node_id='build',
+            kind='fix' if current_release else 'new', target_release=current_release,
+            target={'cc': 'example.value_math'}, capability='compute both operations',
+            at=time.time(), deadline=time.time() + 300, evidence_ids=[task]), by='scheduler-agent',
+            module='jiuwenswarm.factory.scheduler_actions', limitations='Test scheduler request')['obs_id']
+
+    @classmethod
+    async def fixture_agent(cls, role, _session, payload, _timeout):
+        if role == 'checker_author':
+            return dict(rules='Compare deterministic output with the expected value.',
+                        faults=[dict(case=case['id'], wrong_output=None, reason='Output was absent')
+                                for case in payload['training']])
+        if role == 'actor_author':
+            return dict(skill='Read the value, then add or multiply by two as requested.',
+                        operations=payload['trace']['operations'], tools=cls.PROGRAMS)
+        return dict(programs=cls.PROGRAMS)
+
+    def test_factory_result_links_sealed_release_qualification_findings_and_source(self):
+        request = self.request(self.task)
+        self.request(self.other)
+        source = self.root / 'fixture.txt'
+        source.write_bytes(b'value_math operates on an input value')
+        sha = hashlib.sha256(source.read_bytes()).hexdigest()
+
+        def cases(prefix, number):
+            return [dict(id=prefix + '_add', operation='add_two', argument=number, expected=number + 2),
+                    dict(id=prefix + '_double', operation='double', argument=number, expected=number * 2)]
+        spec = dict(source=dict(kind='paper', locator='Offline fixture', local_path=str(source),
+            revision='10.9999/fixture', license='CC0-1.0', reuse_approved=True, file='fixture.txt', sha256=sha),
+            targets=[dict(target='value_math', cc='example.value_math', version='0.1.0', scope='mapped',
+                symbol='value_math', changes='Adds two deterministic operations.', preserves='Pure JSON.',
+                operations={'add_two': 'Add two.', 'double': 'Double.'}, reference_programs=self.PROGRAMS,
+                training=cases('training', 3), held_out=cases('held_out', 5), stock_fixture='An integer.')])
+        written = cc_factory.run(self.store, self.task, spec, request_id=request, runner=self.fixture_agent)
+        self.assertEqual(written['outcome'], 'experimental_admitted', written)
+        trace = self.trace()
+        self.assertEqual([row['request_id'] for row in trace['cc_requests']], [request])
+        job, = trace['cc_factory_jobs']
+        self.assertEqual(job['values']['source']['sha256'], sha)
+        self.assertNotIn('local_path', job['values']['source'])
+        self.assertGreaterEqual(job['result']['values']['elapsed_seconds'], 0)
+        result, = job['result']['values']['candidates']
+        proposal, = {row['release_digest'] for row in trace['cc_requests'][0]['proposed_releases']}
+        self.assertEqual(result['proposed_release']['release_digest'], proposal)
+        self.assertEqual(result['proposed_release']['status'], 'manifest_verified')
+        self.assertIsNone(trace['cc_requests'][0]['current_release'])
+        self.assertEqual(trace['cc_requests'][0]['registration']['observation_id'], result['registration_id'])
+        qualification, = trace['qualification_receipts']
+        self.assertEqual(qualification['observation_id'], result['qualification_id'])
+        finding, = trace['checker_findings']
+        self.assertEqual({check['suite'] for check in finding['values']['checks']},
+                         {'training', 'held_out', 'tool_training', 'tool_held_out', 'planted_fault'})
+
+        selected = cc_selection.resolve(self.store, self.task, request)
+        pin = {key: selected[key] for key in ('cc', 'version', 'release', 'folder', 'capabilities', 'registration')}
+        module = scheduler_actions.MODULE
+        host_record(self.store, self.task, 'cc_request_resolved',
+                    dict(request_id=request, node_id='build', selected=pin),
+                    by='controller', module=module, limitations='Fixture resolution')
+        advice, = scheduler_actions.planner_capsule_advice(self.store, self.task, 'build')
+        replan = host_record(self.store, self.task, 'replan_request', dict(node_id='build'),
+                             by='scheduler-agent', module=module, limitations='Fixture replan')['obs_id']
+        host_record(self.store, self.task, 'replan_result',
+                    dict(request_id=replan, outcome='surfaced', capsule_advice=[advice]),
+                    by='controller', module=module, limitations='Fixture advisory receipt')
+        host_record(self.store, self.task, 'node_dispatch_binding',
+                    dict(task_id=self.task, node_id='build', digest='b' * 64, final_digest='c' * 64, generation=1,
+                         releases={pin['cc']: {k:pin[k] for k in ('release', 'version', 'folder')}}),
+                    by='controller', module='test', limitations='Fixture dispatch')
+        traced = self.trace()
+        planned, = traced['planner_capsule_advice']
+        dispatched, = traced['cc_dispatch_bindings']
+        self.assertEqual(planned['offered_capsules'][0]['release'], proposal)
+        self.assertEqual(planned['offered_capsules'][0]['qualification']['verification_ids'],
+                         [result['qualification_id']])
+        self.assertNotIn('operations', planned['offered_capsules'][0])
+        self.assertEqual(dispatched['registration_ids'], [pin['registration']])
+        self.assertNotIn('folder', dispatched['releases'][pin['cc']])
+        manifest = self.home / result['proposed_release']['manifest']['location']
+        manifest.write_bytes(manifest.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError, 'manifest digest mismatch'):
+            self.trace()
+
+    def test_factory_job_cannot_join_request_from_another_task(self):
+        cross_task_request = self.request(self.other)
+        cc_factory._save(self.store, self.task, cc_factory.JOB, dict(task_id=self.task,
+            job_id='wrong-scope', request_id=cross_task_request, source=None))
+        with self.assertRaisesRegex(ValueError, 'Missing task-scoped CC request'):
+            self.trace()
+
+    def test_pending_wait_preserves_current_release_pin_without_manifest(self):
+        release = 'a' * 64
+        request_id = self.request(self.task, current_release=release)
+        wait = cc_factory.claim_rsi_wait(self.store, self.task, request_id, 'rsi', 'rsi-session', 30)
+        record, = self.trace()['cc_requests']
+        self.assertEqual(record['current_release'], dict(release_digest=release, manifest=None,
+                                                         status='no_local_manifest'))
+        self.assertEqual(record['proposed_releases'], [])
+        action, = record['actions']
+        self.assertEqual(action['observation_id'], wait['obs_id'])
+        self.assertEqual(action['values']['status'], 'pending')
 
 
 class M2Fixture(unittest.TestCase):

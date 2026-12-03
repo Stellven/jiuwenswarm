@@ -1033,6 +1033,36 @@ def selected_capsules(host, task_id, node_id, *, bound_releases=None):
     return {cc: pin for cc, pin in selected.items() if pin['release'] not in quarantined}
 
 
+def planner_capsule_advice(host, task_id, node_id):
+    """Return advisory facts for this node's checked registrations, without catalog promotion."""
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from .cc_selection import resolve
+
+    advice = []
+    for cc, pin in sorted(selected_capsules(host, task_id, node_id).items()):
+        registration = pin['registration']
+        request_id = registration.removeprefix('cc-registration:')
+        if request_id == registration:
+            raise ValueError(f'Invalid capsule registration for {cc}')
+        request = host.read(task_id, request_id)
+        selected = resolve(host, task_id, request_id)
+        if (request['values'].get('node_id') != node_id or not selected
+                or any(selected.get(key) != pin.get(key)
+                       for key in ('cc', 'version', 'release', 'capabilities', 'registration'))):
+            raise ValueError(f'Capsule registration does not match the requested node: {cc}')
+        declaration, _ = Host(host.home / 'ccstore').release(pin['release'])
+        proof = selected['qualification']
+        advice.append(dict(
+            cc=cc, version=pin['version'], release=pin['release'], request_id=request_id,
+            registration=registration, node_id=node_id,
+            capabilities=pin['capabilities'],
+            operations={name: declaration['capabilities'][name]['does'][:300] for name in pin['capabilities']},
+            qualification={key: proof[key] for key in ('claim_scope', 'verification_ids', 'runtime_qualified',
+                                                       'scientific_benefit')},
+        ))
+    return advice
+
+
 # -- replan --------------------------------------------------------------------------------------------------
 
 def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent', *, turn=None, plan_patch=None):
@@ -1148,6 +1178,7 @@ def run_replans(store, task_id):
     from .contract import load_for_task
     from .node_contract import for_task
     from .run_pause import current
+    from .store import NotFound
     from .taskgraph import operator_revise, plan_get
     host = _host(store)
     results = []
@@ -1181,7 +1212,17 @@ def run_replans(store, task_id):
                 result.update(outcome='surfaced', target='operator', file=str(path))
             else:
                 task = host.get_task(task_id)
-                answer = planner(task, load_for_task(task, task['contract_id']), for_task(task), request)
+                contract, nodes = load_for_task(task, task['contract_id']), for_task(task)
+                try:
+                    advice = planner_capsule_advice(host, task_id, request['node_id'])
+                except (NotFound, ValueError):
+                    # Optional advice cannot justify blocking an otherwise valid replan.
+                    advice = []
+                    result['capsule_advice_unavailable'] = 'Task-local capsule registration could not be verified'
+                if advice:
+                    result['capsule_advice'] = advice
+                    request = dict(request, capsule_advice=advice)
+                answer = planner(task, contract, nodes, request)
                 revision = answer.get('contract_revision') if isinstance(answer, dict) else None
                 if isinstance(answer, dict) and answer.get('outcome') == 'surfaced' and not revision:
                     result.update(outcome='surfaced', target='replanner')

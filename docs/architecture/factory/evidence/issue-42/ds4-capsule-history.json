@@ -1,0 +1,45 @@
+{
+  "source_revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+  "history": [
+    {
+      "phase": "earlier batch qualification",
+      "job_id": "cc-factory-f3abb5cfda024867a91566ad1d66ecb8",
+      "request_id": null,
+      "outcome": "experimental_admitted",
+      "capsule": "ds4.kv_snapshot_budget",
+      "release": "40c6eca2d372ebd9c8126fc5d4c7754c3284e64224f4f1e9de9abd341dbed10b",
+      "qualification_id": "c196ad6e1fa34166a1bc394066522551",
+      "registered": false,
+      "reasons": [],
+      "original_result_sha256": "4d89e8dd47f5ff91c1e30ea402a8955593f14ac4cf6e1db1ac9a6feddbe66132",
+      "accepted_native_fixtures": {
+        "training": 4,
+        "tool_training": 4,
+        "held_out": 16,
+        "tool_held_out": 16,
+        "planted_fault": 4
+      },
+      "rejected_native_mutations": 11
+    },
+    {
+      "phase": "continued watermark alternative",
+      "job_id": "cc-factory-852242cab8084fd5b11a794e8eeadf53",
+      "request_id": null,
+      "outcome": "capability_gap_unfilled",
+      "capsule": "ds4.kv_continued_watermark",
+      "release": "b8221332a992d7c6e5b1be404e4877c28faeb2734c33b6d6035993b12a61bda2",
+      "qualification_id": null,
+      "registered": false,
+      "reasons": [
+        "Native fixture program is invalid: Invalid or over-budget fixture expression"
+      ],
+      "original_result_sha256": "39d93b6961681d6e27b921fb7f807ecaab4f59fcd2d11f54253feb1cb1d86002"
+    }
+  ],
+  "preflight": {
+    "outcome": "failed",
+    "reason": "Initial native oracle did not link",
+    "original_summary_sha256": "10e2b26217a84d6513d97ab16daa23a72dc87c71d432fe7558456d79779dab00"
+  },
+  "scope": "Earlier batch history. Neither batch records a scheduler request or registration."
+}

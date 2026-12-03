@@ -683,7 +683,7 @@ def _capsules(known, eligible, used, file_chars, *, advisory=False, detail=None,
         if advisory_summary or (detail is not None and cc not in detail):
             if cc not in summaries:
                 item = {key: entry[key] for key in ('version', 'purpose', 'capabilities', 'capability_roles',
-                                                     'role_evidence_gap', 'qualification_scope', 'release')
+                                                     'role_evidence_gap', 'qualification_scope', 'release', 'registration')
                         if key in entry}
                 if advisory_summary:
                     item.update(entry)
@@ -928,7 +928,7 @@ def _neighbour_ids(neighbours):
 
 REDUCERS = (
     ('upstream', _upstream_ids),
-    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope', 'used_in_this_run') if f in c}
+    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope', 'release', 'registration', 'used_in_this_run') if f in c}
                             for k, c in v.items()}),
     ('operator_inputs', lambda v: {k: {f: i.get(f) for f in ('path', 'sha256', 'artifact_id') if f in i}
                                    for k, i in v.items()}),

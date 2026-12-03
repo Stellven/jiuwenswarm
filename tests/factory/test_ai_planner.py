@@ -49,8 +49,11 @@ def test_scheduler_replan_defaults_to_the_jiuwen_model_api(tmp_path, monkeypatch
 
     monkeypatch.setitem(sys.modules, 'openjiuwen.core.foundation.llm', SimpleNamespace(init_model=init_model))
 
-    async def synthesize(_task_input, _directory, *, invoke, initial_feedback, **_):
+    advice = [{'cc': 'fixture.checked', 'node_id': 'inspect', 'release': 'a' * 64}]
+
+    async def synthesize(_task_input, _directory, *, invoke, initial_feedback, capsule_advice, **_):
         assert 'need a new plan' in initial_feedback['problems'][0]
+        assert capsule_advice == advice
         reply = await invoke('Repair the plan', 'Build a plan')
         assert reply['text'] == '{}' and reply['identity']['effective'] == 'planner-model'
         return dict(state='failed', error='test stops before TLC')
@@ -58,7 +61,21 @@ def test_scheduler_replan_defaults_to_the_jiuwen_model_api(tmp_path, monkeypatch
     monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
     task = dict(task_id='replan-subject', _base_dir=tmp_path)
     with pytest.raises(RuntimeError, match='test stops before TLC'):
-        ai_planner.replan_for_scheduler(task, dict(contract_id='replan-subject'), None, dict(reason='need a new plan'))
+        ai_planner.replan_for_scheduler(task, dict(contract_id='replan-subject'), None,
+                                        dict(reason='need a new plan', capsule_advice=advice))
+
+
+def test_capsule_advice_is_outside_the_planner_catalog():
+    task_input = standalone_task_input()
+    catalog = plan_catalog.load()
+    selection = plan_select.context(task_input, catalog)
+    generated = 'fixture.task_only_capsule'
+    advice = [dict(cc=generated, release='a' * 64, node_id='inspect', capabilities=['count'])]
+    prompt = ai_planner.build_prompt(task_input, selection, catalog=catalog, capsule_advice=advice)
+    assert generated in prompt and advice[0]['release'] in prompt
+    assert 'Do not add these IDs to Plan IR capsule bindings' in prompt
+    assert generated not in catalog['capsules']
+    assert all(candidate['capsule'] != generated for candidate in selection['candidates'])
 
 
 def standalone_task_input():

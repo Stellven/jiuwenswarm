@@ -231,11 +231,14 @@ def test_the_scheduler_capsule_declares_every_capability_it_routes():
 
 def test_paged_capsule_retains_operation_audience_and_fixture_scope():
     entry = dict(version='1', folder='fixture', purpose='Recover output', capabilities=['apply','verify'],
+                 release='a' * 64, registration='cc-registration:fixture',
                  capability_roles={'apply':'actor','verify':'checker'},
                  qualification_scope={'runtime_qualified': False, 'scientific_benefit':'not_evaluated'})
     rows = scheduler_brief._capsules({'fixture.test':entry}, [], {}, 0, detail=set())
     assert rows['fixture.test']['capability_roles'] == entry['capability_roles']
     assert rows['fixture.test']['qualification_scope'] == entry['qualification_scope']
+    assert rows['fixture.test']['release'] == entry['release']
+    assert rows['fixture.test']['registration'] == entry['registration']
 
 
 def test_capsule_selection_scope_survives_compact_view(planned):
