@@ -219,6 +219,107 @@
       }
     },
     "open": {"type": "object", "additionalProperties": true},
+    "workspace_resources": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "documents": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+                  "role": {"type": "string", "minLength": 1},
+                  "format": {"type": "string", "minLength": 1},
+                  "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                  "size_bytes": {"type": "integer", "minimum": 0},
+                  "size": {"type": "integer", "minimum": 0}
+                }
+              }
+            },
+            "datasets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+                  "role": {"type": "string", "minLength": 1},
+                  "format": {"type": "string", "minLength": 1},
+                  "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                  "size_bytes": {"type": "integer", "minimum": 0},
+                  "size": {"type": "integer", "minimum": 0},
+                  "is_smoke_fixture": {"type": "boolean"},
+                  "usage_scope": {
+                    "enum": ["smoke_only", "partial", "needs_qualification", "production_candidate", "eligible"]
+                  }
+                }
+              }
+            },
+            "code_dir": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "required": ["id"],
+                  "properties": {
+                    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+                    "is_git": {"type": "boolean"},
+                    "dirty": {"type": "boolean"}
+                  }
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["id"],
+                    "properties": {
+                      "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+                      "is_git": {"type": "boolean"},
+                      "dirty": {"type": "boolean"}
+                    }
+                  }
+                }
+              ]
+            },
+            "resources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["id"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+              "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+              "size_bytes": {"type": "integer", "minimum": 0},
+              "size": {"type": "integer", "minimum": 0},
+              "usage_scope": {
+                "enum": ["smoke_only", "partial", "needs_qualification", "production_candidate", "eligible"]
+              }
+            }
+          }
+        }
+      ]
+    },
     "hints": {
       "type": "object",
       "additionalProperties": true,
