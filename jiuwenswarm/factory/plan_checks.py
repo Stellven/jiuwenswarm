@@ -40,14 +40,16 @@ def _tool_rows(node):
                 yield row['output'], dict(tool=name)
 
 
-def _has_real_artifact(owners):
-    """True when at least one step produces a required code diff or capsule-verified evidence artifact."""
+def _has_real_artifact(owners, *, allow_image: bool = False):
+    """True when at least one step produces a required code diff, capsule-verified evidence, or (for pure build) image."""
     for node in owners:
         verified = {output for output, _ in _tool_rows(node)}
         for output in node['outputs']:
             if not output.get('required', True):
                 continue
             if output['kind'] == 'diff' or (output['kind'] == 'evidence' and output['name'] in verified):
+                return True
+            if allow_image and output['kind'] == 'image':
                 return True
     return False
 
@@ -69,7 +71,7 @@ def coverage(nodes, known):
             if not non_deliver and cid not in deliver_ids:
                 found.append(f'criterion {cid}: an execution step or deliver node must own it')
         producers = [n for n in nodes.values() if n['kind'] != 'deliver']
-        if not _has_real_artifact(producers):
+        if not _has_real_artifact(producers, allow_image=bool(known.get('no_code_change'))):
             found.append('no step produces a required code change (diff) or verified artifact')
         shippers = [n for n in nodes.values() if any(o['kind'] in SHIPPED_KINDS and o.get('required', True) for o in n['outputs'])]
         if not shippers:

@@ -794,6 +794,7 @@ def test_bug4_preflight_disambiguation_and_zero_host_paths(tmp_path: Path):
 def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path: Path):
     """Part 2: stays, verdict.withheld, open.needs, open.target_defects, description_status, acted_through, misfit, and workspace_resources propagate end-to-end."""
     compose = copy.deepcopy(req.load(SHIPPED / '6-compose-ttft-features.contract.yaml'))
+    compose['subject']['engine']['description_status'] = 'stale (unverified against pinned commit)'
     compose['subject']['misfit'] = [
         {
             'id': 'M1',
@@ -873,7 +874,7 @@ def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path
     seam_ext = contract_doc['extensions']['factory.intent-seam']
     assert len(seam_ext['stays']) == 3
     assert len(seam_ext['withheld_verdicts']) == 4
-    assert len(seam_ext['open']['needs']) == 8
+    assert len(seam_ext['open']['needs']) == 7
     assert len(seam_ext['open']['target_defects']) == 5
     assert seam_ext['engine_description_stale'] is True
     assert 'offline_n_ranking' in contract_doc['inputs']
@@ -911,4 +912,446 @@ def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path
 
     decide_crit = ' '.join(by_id['decide_withheld']['outputs'][0]['criteria'])
     assert 'withheld->' in decide_crit
+
+
+def _pure_build_contract(*, contract_id: str, model_name: str, request_text: str, relied_on_parts: list[dict] | None = None) -> dict:
+    """Build a valid intent.contract/2 pure build/delivery smoke contract with scope.parts=[] (or relied_on only) and observed={}."""
+    return {
+        'schema': 'intent.contract/2',
+        'contract': {'id': contract_id, 'version': 1, 'state': 'draft'},
+        'objective': {
+            'kind': 'deliver',
+            'request': request_text,
+            'in_target_terms': {'items': ['container_image', 'smoke_probe']},
+        },
+        'subject': {
+            'engine': {
+                'name': 'llama.cpp',
+                'repository': 'https://github.com/ggml-org/llama.cpp',
+                'revision': '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+                'description_status': 'described at pinned revision (9048bad8)',
+            },
+            'model': {
+                'name': model_name,
+                'description': f'model/{contract_id}',
+                'checkpoint': {'value': f'{model_name}-GGUF', 'resolution': 'required'},
+            },
+            'machine': {
+                'name': 'NVIDIA DGX Spark',
+                'hardware': 'hw/dgx-spark',
+                'environment': 'env/dgx-spark-measured-20261119',
+                'platform': {
+                    'arch': 'arm64',
+                    'gpu': 'NVIDIA GB10 (Blackwell)',
+                    'cuda': '13.0',
+                    'unified_memory': True,
+                    'allocatable_pools': [{'pool': 'mem0', 'kind': 'unified_ram', 'value': 127.25, 'unit': 'GB', 'status': 'measured'}],
+                },
+            },
+        },
+        'scope': {
+            'means': 'none',
+            'parts': list(relied_on_parts or []),
+        },
+        'obligations': [
+            {
+                'id': 'O1',
+                'form': 'provide',
+                'statement': 'Inspect unmodified llama.cpp checkout at pinned revision 9048bad8 before image build.',
+                'from': {'origin': 'agent'},
+                'deliverable': {'kind': 'description'},
+                'judged_by': 'inspection',
+                'verdict': {'rule': 'Checkout matches 9048bad8 cleanly.', 'instrument': 'git status'},
+            },
+            {
+                'id': 'O2',
+                'form': 'provide',
+                'statement': f'Build runnable llama.cpp engine image for {model_name} on DGX Spark with zero source edits.',
+                'from': {'origin': 'kind', 'item': 'BUILD'},
+                'deliverable': {'kind': 'build'},
+                'arms': ['delivered'],
+                'judged_by': 'inspection',
+                'verdict': {'rule': 'Image builds cleanly and records digest.', 'instrument': 'factory.builder'},
+                'depends_on': ['O1'],
+            },
+        ],
+        'measurement': {
+            'workload': {'from': 'request', 'status': 'decided', 'definition': 'Startup version and smoke readiness probe only; no benchmark metrics.'},
+            'arms': [{'id': 'delivered', 'is': 'unmodified stock build image at pinned revision', 'settings': 'stock defaults'}],
+            'observed': {},
+            'reference_evidence': 'none required for pure build smoke',
+        },
+        'execution_constraints': {
+            'allowed_effects': ['workspace.read', 'process.exec'],
+            'budget': {'max_turns': 120, 'wall_clock_s': 7200},
+            'operational_notes': [
+                'The factory never starts a model: the lab agent runs every engine.',
+                'Work only in the task-owned checkout; no remotes or pushes.',
+            ],
+        },
+        'open': {'undecided': [], 'needs': []},
+    }
+
+
+def test_issue40_item1_empty_measurement_observed_intake_and_full_tlc_compile(tmp_path: Path):
+    """Issue #40 Item 1: measurement.observed == {} passes intake schema, to_contract(), M1+M2 checks, 2-pass TLC, and Stage 3 handoff."""
+    smoke_doc = _pure_build_contract(
+        contract_id='intent-20261202t183956z-177f56',
+        model_name='MiMo-7B-Base',
+        request_text='Build and deliver unmodified stock llama.cpp container image for MiMo-7B smoke check on DGX Spark with no measured metrics.',
+    )
+    assert req.problems(smoke_doc) == []
+
+    contract_doc = req.contract_of(smoke_doc)
+    assert contract_doc['measurement']['primary'] == 'primary_metric'
+    assert 'primary_metric' in contract_doc['measurement']['metrics']
+
+    pure_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Verify clean checkout at 9048bad8.', 'depends_on': []},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build runnable stock llama.cpp engine image.', 'depends_on': ['inspect_engine']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver built engine image to lab manager.', 'depends_on': ['build_candidate']},
+        ],
+    }
+
+    async def invoke_pure(_p: str, _s: str) -> dict:
+        return {'text': json.dumps(pure_ir), 'identity': 'issue40-smoke'}
+
+    plan_dir = tmp_path / 'plan-20261202T183956Z-177f56'
+    status = asyncio.run(ai_planner.synthesize(smoke_doc, plan_dir, invoke=invoke_pure))
+    assert status['state'] == 'succeeded', status
+
+    sched_home = tmp_path / 'sched-empty-observed'
+    ingested = scheduler_handoff.ingest_graph_for_scheduler(plan_dir / 'graph.json', sched_home)
+    assert ingested['task_id'] == 'intent-20261202t183956z-177f56'
+
+
+def test_issue40_item2_pr31_workspace_resources_and_dataset_qualification_gating():
+    """Issue #40 Item 2: PR #31 documents/datasets/code_dir + open.needs[*].supplied parse cleanly and block smoke_only/partial datasets from production nodes."""
+    demo_path = (
+        Path(__file__).resolve().parents[2]
+        / 'system-ontology'
+        / 'compiler'
+        / 'examples'
+        / 'muse-nvfp4-task-input-demo'
+        / 'contract.yaml'
+    )
+    demo = copy.deepcopy(req.load(demo_path))
+    assert req.problems(demo) == []
+
+    # Add partial, needs_qualification, production_candidate datasets and dirty + clean code_dir variants
+    demo['workspace_resources']['datasets'].extend([
+        {
+            'id': 'ds-partial-ruler',
+            'role': 'quality_eval',
+            'usage_scope': 'partial',
+            'format': 'jsonl',
+            'sha256': 'b' * 64,
+            'size_bytes': 4096,
+            'record_count': 12,
+            'scope_note': 'Partial RULER 4K-only subset.',
+        },
+        {
+            'id': 'ds-unscreened-calib',
+            'role': 'validation_other',
+            'format': 'json',
+            'sha256': 'c' * 64,
+            'size_bytes': 8192,
+            'satisfies_need': 'N-calib-unscreened',
+        },
+        {
+            'id': 'ds-prod-prompts',
+            'role': 'speed_prompts',
+            'usage_scope': 'production_candidate',
+            'format': 'jsonl',
+            'sha256': 'd' * 64,
+            'size_bytes': 16384,
+            'record_count': 200,
+            'is_smoke_fixture': False,
+        },
+    ])
+    demo['workspace_resources']['code_dir'] = {
+        'id': 'local-dirty-llama',
+        'role': 'patched_engine',
+        'is_git': True,
+        'head_commit': '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+        'dirty': True,
+        'changed_files_count': 2,
+        'tree_or_diff_sha256': 'e' * 64,
+        'note': 'Dirty local engine tree under /Users/bob/private/llama.cpp',
+    }
+    demo['open']['needs'].append({
+        'id': 'N-calib-unscreened',
+        'need': 'input',
+        'says': 'Unscreened calibration sample awaiting qualification.',
+        'met': False,
+        'settled_by': 'dataset qualification audit',
+        'supplied': {'resource_id': 'ds-unscreened-calib', 'status': 'needs_qualification'},
+    })
+
+    ws = {r['id']: r for r in req.workspace_resources_info(demo)}
+    assert {'doc-preload-note', 'doc-nvfp4-brief', 'ds-speed-prompts', 'ds-gsm8k-smoke', 'ds-ranking',
+            'ds-partial-ruler', 'ds-unscreened-calib', 'ds-prod-prompts', 'local-dirty-llama'} <= set(ws)
+
+    # Field alignment checks
+    doc_note = ws['doc-preload-note']
+    assert doc_note['kind'] == 'document' and doc_note['role'] == 'design_spec' and doc_note['format'] == 'md'
+    assert doc_note['size_bytes'] == 2519 and doc_note['size'] == 2519
+    assert doc_note['production_eligible'] is True
+
+    ds_rank = ws['ds-ranking']
+    assert ds_rank['kind'] == 'dataset' and ds_rank['satisfies_need'] == 'N-ranking' and ds_rank['for_need'] == 'N-ranking'
+    assert ds_rank['is_smoke_fixture'] is True and ds_rank['qualification_status'] == 'smoke_only'
+    assert ds_rank['production_eligible'] is False
+
+    assert ws['ds-partial-ruler']['qualification_status'] == 'partial'
+    assert ws['ds-partial-ruler']['production_eligible'] is False
+    assert ws['ds-unscreened-calib']['qualification_status'] == 'needs_qualification'
+    assert ws['ds-unscreened-calib']['production_eligible'] is False
+    assert ws['ds-prod-prompts']['qualification_status'] == 'production_candidate'
+    assert ws['ds-prod-prompts']['production_eligible'] is True
+
+    dirty_cd = ws['local-dirty-llama']
+    assert dirty_cd['kind'] == 'code_dir' and dirty_cd['dirty'] is True and dirty_cd['mutable'] is True
+    assert dirty_cd['tree_or_diff_sha256'] == 'e' * 64
+    assert '/Users/bob' not in json.dumps(dirty_cd)
+
+    contract_doc = req.contract_of(demo)
+    # Dirty code_dir must never enter immutable contract['inputs']
+    assert 'local-dirty-llama' not in contract_doc.get('inputs', {})
+    assert 'doc-preload-note' in contract_doc['inputs']
+    assert 'ds-prod-prompts' in contract_doc['inputs']
+    assert contract_doc['inputs']['ds-ranking']['description'].startswith('[NON-PRODUCTION:smoke_only]')
+
+    # Clean code_dir with deterministic sha256 is marked mutable=False
+    clean_demo = copy.deepcopy(demo)
+    clean_demo['workspace_resources']['code_dir'] = {
+        'id': 'clean-ref-impl',
+        'role': 'reference_impl',
+        'is_git': True,
+        'head_commit': '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+        'dirty': False,
+        'manifest_sha256': 'f' * 64,
+    }
+    clean_ws = {r['id']: r for r in req.workspace_resources_info(clean_demo)}
+    assert clean_ws['clean-ref-impl']['mutable'] is False
+    assert clean_ws['clean-ref-impl']['sha256'] == 'f' * 64
+
+    # Plan compilation gating: smoke_only & partial blocked on integrate/build/measure/accept/deliver, allowed only on explicit smoke/qualification steps
+    cat = plan_catalog.load()
+    sel = plan_select.context(demo, cat)
+    ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout and local-dirty-llama.', 'depends_on': []},
+            {'id': 'qualify_calib', 'kind': 'investigate', 'needs': ['N-calib-unscreened'],
+             'objective': 'Qualify and audit ds-unscreened-calib sample.', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'], 'needs': ['N-ranking'],
+             'objective': 'Integrate startup preloader honoring doc-preload-note.', 'depends_on': ['qualify_calib']},
+            {'id': 'build_candidate', 'kind': 'build', 'needs': ['N-ranking'],
+             'objective': 'Build candidate engine bundle.', 'depends_on': ['integrate_residency']},
+            {'id': 'verify_smoke', 'kind': 'measure',
+             'objective': 'Run smoke check using ds-speed-prompts and ds-gsm8k-smoke.', 'depends_on': ['build_candidate']},
+            {'id': 'measure_production', 'kind': 'measure', 'needs': ['N-ranking', 'N-calib-unscreened'],
+             'objective': 'Measure speed prompts and quality eval across arms on full workload.', 'depends_on': ['verify_smoke']},
+            {'id': 'accept_gates', 'kind': 'accept',
+             'objective': 'Check quality eval and ranking invariants on ds-partial-ruler.', 'depends_on': ['measure_production']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified bundle to lab.', 'depends_on': ['build_candidate', 'accept_gates']},
+        ],
+    }
+    nc_doc, plan, derivation = plan_compile.compile_plan(ir, sel, demo, catalog=cat)
+    full_contract = dict(contract_doc, extensions=dict(contract_doc['extensions'], **{node_contract.EXTENSION: nc_doc}))
+    assert node_contract.problems(nc_doc, full_contract) == []
+    assert plan_checks.run(nc_doc, plan, demo, cat)[0] == []
+
+    by_id = {n['node_id']: n for n in nc_doc['nodes']}
+    for prod_nid in ('integrate_residency', 'build_candidate', 'measure_production', 'accept_gates', 'deliver'):
+        prod_from = {i['from'] for i in by_id[prod_nid].get('inputs', [])}
+        for forbidden_ds in ('contract:ds-ranking', 'contract:ds-speed-prompts', 'contract:ds-gsm8k-smoke',
+                             'contract:ds-partial-ruler', 'contract:ds-unscreened-calib', 'contract:local-dirty-llama'):
+            assert forbidden_ds not in prod_from, f'{prod_nid} illegally bound {forbidden_ds}!'
+
+    # Production document and production_candidate dataset ARE bound appropriately
+    assert 'contract:doc-preload-note' in {i['from'] for i in by_id['integrate_residency']['inputs']}
+    assert 'contract:ds-prod-prompts' in {i['from'] for i in by_id['measure_production']['inputs']}
+
+    # Explicit smoke step binds smoke_only fixtures with non-production scope note; qualification step binds needs_qualification
+    smoke_from = {i['from'] for i in by_id['verify_smoke']['inputs']}
+    assert 'contract:ds-speed-prompts' in smoke_from and 'contract:ds-gsm8k-smoke' in smoke_from
+    assert '[resource_scope:ds-speed-prompts]' in ' '.join(by_id['verify_smoke']['outputs'][0]['criteria'])
+    assert 'contract:ds-unscreened-calib' in {i['from'] for i in by_id['qualify_calib']['inputs']}
+    assert '[resource_qualification:ds-unscreened-calib]' in ' '.join(by_id['qualify_calib']['outputs'][0]['criteria'])
+
+    # Derivation log & production node criteria record the block explicitly
+    assert any(d['node'] == 'measure_production' and d['rule'] == 'workspace_resource_blocked' for d in derivation)
+    assert '[resource_gate:ds-ranking]' in ' '.join(by_id['measure_production']['outputs'][0]['criteria'])
+
+
+def test_issue40_item3_pure_build_mimo_and_stories260k_no_overfitting_and_image_output(tmp_path: Path):
+    """Issue #40 Item 3: MiMo & Stories260K pure build/delivery (scope.parts=[] / no changed parts) bind zero feature/analysis CCs and emit required image."""
+    cat = plan_catalog.load()
+
+    mimo = _pure_build_contract(
+        contract_id='mimo-pure-build',
+        model_name='Xiaomi MiMo-7B-RL MoE',
+        request_text=(
+            'Build stock llama.cpp container image at 9048bad8 for Xiaomi MiMo safetensors expert routing '
+            'and cache size profile smoke bring-up on DGX Spark with zero engine source changes.'
+        ),
+    )
+    stories = _pure_build_contract(
+        contract_id='stories260k-pure-build',
+        model_name='Stories260K',
+        request_text=(
+            'Compile and deliver stock llama.cpp runtime image for Stories260K event timing and startup '
+            'verification on DGX Spark with no source code modifications.'
+        ),
+        relied_on_parts=[
+            {
+                'node_type': 'model-loading',
+                'role': 'relied_on',
+                'meaning': 'Open model files at startup and verify compatibility.',
+                'why': 'Loads Stories260K GGUF weights with stock model-loading.',
+            }
+        ],
+    )
+
+    for label, doc in (('mimo', mimo), ('stories260k', stories)):
+        sel = plan_select.context(doc, cat)
+        assert sel['no_code_change'] is True, label
+        assert sel['candidates'] == [], (label, sel['candidates'])
+        assert sel['missing_capabilities'] == [], (label, sel['missing_capabilities'])
+        assert sel['cc_resolution']['resolved'] == []
+        assert sel['cc_resolution']['part_to_capsule'] == {}
+        assert sel['cc_resolution']['gaps'] == []
+
+        prompt_txt = ai_planner.build_prompt(doc, sel, catalog=cat)
+        for forbidden_cc in (
+            'weights.build_muse_nvfp4_reader',
+            'observability.build_runtime_event_recorder',
+            'analysis.expert_routing_profile',
+            'analysis.cache_size_pareto',
+        ):
+            assert forbidden_cc not in prompt_txt, f'{label}: {forbidden_cc} leaked into pure-build prompt'
+
+        # Reject rogue IRs that try to inject unrelated feature/analysis CCs or integrate steps on pure build
+        rogue_ir = {
+            'format': 'factory.plan-ir/1',
+            'steps': [
+                {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect.', 'depends_on': []},
+                {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build.', 'depends_on': ['inspect_engine'],
+                 'capsules': ['weights.build_muse_nvfp4_reader', 'factory.builder']},
+                {'id': 'measure_routing', 'kind': 'measure', 'objective': 'Expert routing and cache size pareto.',
+                 'depends_on': ['build_candidate'], 'capsules': ['analysis.expert_routing_profile']},
+                {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': ['measure_routing']},
+            ],
+        }
+        rogue_probs = plan_ir.problems(rogue_ir, sel, catalog=cat)
+        assert any('unrelated feature/analysis capsule' in p for p in rogue_probs), rogue_probs
+
+        # Decoupled pure build + post-build smoke measure (mentioning expert routing / cache size / runtime events)
+        clean_ir = {
+            'format': 'factory.plan-ir/1',
+            'preflight': [],
+            'steps': [
+                {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock llama.cpp checkout.', 'depends_on': []},
+                {'id': 'build_candidate', 'kind': 'build',
+                 'objective': 'Compile unmodified stock llama.cpp engine image for DGX Spark.',
+                 'depends_on': ['inspect_engine']},
+                {'id': 'verify_smoke', 'kind': 'measure',
+                 'objective': 'Verify expert routing, cache size, and runtime event smoke probe on built image.',
+                 'depends_on': ['build_candidate']},
+                {'id': 'deliver', 'kind': 'deliver',
+                 'objective': 'Deliver verified engine image to lab manager.',
+                 'depends_on': ['build_candidate', 'verify_smoke']},
+            ],
+        }
+
+        async def invoke_clean(_p: str, _s: str, payload=clean_ir) -> dict:
+            return {'text': json.dumps(payload), 'identity': f'{label}-pure'}
+
+        run_dir = tmp_path / f'plan-{label}'
+        st = asyncio.run(ai_planner.synthesize(doc, run_dir, invoke=invoke_clean))
+        assert st['state'] == 'succeeded', (label, st)
+
+        c_doc = json.loads((run_dir / 'contract.json').read_text(encoding='utf-8'))
+        nc = node_contract.from_contract(c_doc)
+        by_id = {n['node_id']: n for n in nc['nodes']}
+
+        # build_candidate produces required kind='image' (NOT source_bundle), and deliver consumes build_candidate.image
+        assert by_id['build_candidate']['outputs'] and len(by_id['build_candidate']['outputs']) == 1
+        img_out = by_id['build_candidate']['outputs'][0]
+        assert img_out['name'] == 'image' and img_out['kind'] == 'image' and img_out.get('required', True) is True
+        deliver_in = {i['name']: i['from'] for i in by_id['deliver']['inputs']}
+        assert deliver_in['image'] == 'build_candidate.image'
+        assert 'sources' not in deliver_in
+
+        # Zero non-factory capsules anywhere in helpful_ccs, eligible_ccs, or ccs
+        for n in nc['nodes']:
+            for cc_id in [*(n['work'].get('helpful_ccs') or []), *(n['work'].get('eligible_ccs') or []),
+                          *(e['cc'] for e in n.get('ccs', []))]:
+                assert cc_id in plan_ir.PURE_BUILD_ALLOWED_CCS, f"{label}/{n['node_id']} bound forbidden CC {cc_id}"
+
+
+def test_issue40_item4_operational_notes_excluded_from_scope_excludes():
+    """Issue #40 Item 4: execution_constraints.operational_notes never enter /scope/excludes and live in provenance/execution/extensions."""
+    star = copy.deepcopy(req.load(SHIPPED / 'star-deepseek-v2.contract.yaml'))
+    star['execution_constraints']['operational_notes'] = [
+        'The factory never starts a model: the lab agent runs every engine and every measurement.',
+        'Work only in /Users/dev/checkout; no remotes or pushes.',
+    ]
+    contract = req.contract_of(star)
+    excludes = contract['scope']['excludes']
+    assert all('never starts a model' not in x and 'remotes or pushes' not in x for x in excludes), excludes
+    assert excludes == ['Only the scoped engine components and contract checks.']
+
+    prov_joined = ' '.join(contract['provenance']['notes'])
+    assert 'never starts a model' in prov_joined
+    assert 'remotes or pushes' in prov_joined
+    assert '/Users/dev' not in prov_joined and '<host-path>' in prov_joined
+    assert 'never starts a model' in contract['execution']['notes']
+    assert '/Users/dev' not in contract['execution']['notes']
+    seam_notes = contract['extensions']['factory.intent-seam']['operational_notes']
+    assert len(seam_notes) == 2 and all('/Users/dev' not in n for n in seam_notes)
+
+
+def test_issue40_item5_refreshed_6_compose_preset_clean_and_valid():
+    """Issue #40 Item 5: 6-compose-ttft-features.contract.yaml has zero stale 92192d3/N-desc/met:unknown remnants and passes upstream + planner validation."""
+    compose_path = SHIPPED / '6-compose-ttft-features.contract.yaml'
+    raw_text = compose_path.read_text(encoding='utf-8')
+    for forbidden in ('92192d3', 'N-desc', 'met: unknown'):
+        assert forbidden not in raw_text, f'Stale token {forbidden!r} still in 6-compose-ttft-features.contract.yaml'
+    assert 'stale' not in raw_text.lower()
+
+    doc = req.load(compose_path)
+    assert req.problems(doc) == []
+    assert req.engine_info(doc)['description_status'] == 'described at pinned revision (9048bad8)'
+    assert req.is_stale_description_status(req.engine_info(doc)['description_status']) is False
+    assert req.acted_through_info(doc)['status'] == 'derived from engine description at pinned revision (9048bad8)'
+
+    needs_by_id = {n['id']: n for n in req.open_info(doc)['needs']}
+    assert 'N-desc' not in needs_by_id
+    assert needs_by_id['N-model-files']['met'] is False
+    assert all(isinstance(n['met'], bool) for n in needs_by_id.values())
+
+    valid_dep_targets = {o['id'] for o in req.obligations_list(doc)} | set(needs_by_id)
+    for ob in req.obligations_list(doc):
+        for dep in ob.get('depends_on') or []:
+            assert dep in valid_dep_targets, f"{ob['id']} has dangling dependency {dep!r}"
+
+    contract_doc = req.contract_of(doc)
+    contract_v2.validate(contract_doc)
+
+    # Also validate against upstream system-ontology contract.schema.json
+    from jsonschema import Draft202012Validator
+    upstream_schema_path = (
+        Path(__file__).resolve().parents[2] / 'system-ontology' / 'compiler' / 'references' / 'contract.schema.json'
+    )
+    upstream_schema = json.loads(upstream_schema_path.read_text(encoding='utf-8'))
+    upstream_errors = list(Draft202012Validator(upstream_schema).iter_errors(doc))
+    assert upstream_errors == [], [e.message for e in upstream_errors]
+
 
