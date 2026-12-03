@@ -602,9 +602,12 @@ def workspace_resources_info(document) -> list[dict]:
         elif supplied_status == 'needs_qualification' or usage_scope == 'needs_qualification':
             rec['qualification_status'] = 'needs_qualification'
             rec['production_eligible'] = False
-        else:
+        elif usage_scope in {'', 'production_candidate', 'eligible'} and supplied_status in {'', 'production_candidate', 'eligible', 'met'}:
             rec['qualification_status'] = usage_scope or 'eligible'
             rec['production_eligible'] = True
+        else:
+            rec['qualification_status'] = usage_scope or supplied_status or 'unqualified'
+            rec['production_eligible'] = False
 
         out.append(rec)
     return out
@@ -957,16 +960,17 @@ def to_contract(document):
             'resources': ws_resources,
         })
         for r in ws_resources:
-            if not r.get('mutable') and 'sha256' in r and 'size' in r:
-                desc = r['description']
-                if r.get('production_eligible') is False:
-                    q_tag = r.get('qualification_status') or 'unqualified'
-                    desc = _safe_contract_text(f'[NON-PRODUCTION:{q_tag}] {desc}', desc)
+            if (
+                not r.get('mutable')
+                and r.get('production_eligible', True) is not False
+                and 'sha256' in r
+                and 'size' in r
+            ):
                 entry_in = {
                     'media_type': r['media_type'],
                     'sha256': r['sha256'],
                     'size': r['size'],
-                    'description': desc,
+                    'description': r['description'],
                 }
                 if r.get('repo_path'):
                     entry_in['repo_path'] = r['repo_path']

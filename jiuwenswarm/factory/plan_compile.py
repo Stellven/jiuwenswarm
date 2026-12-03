@@ -709,10 +709,24 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         skind = str(step.get('kind') or '')
         if skind not in {'measure', 'inspect', 'investigate'}:
             return False
-        blob = f"{step.get('id') or ''} {step.get('objective') or ''}".lower()
-        if not re.search(r'\bsmoke\b', blob):
+        sid_low = str(step.get('id') or '').lower()
+        obj_low = str(step.get('objective') or '').lower()
+        blob = f'{sid_low} {obj_low}'
+        if any(p in blob for p in ('full target workload', 'production acceptance', 'final delivery acceptance')):
             return False
-        return not any(p in blob for p in ('full target workload', 'production acceptance', 'final delivery acceptance'))
+        if re.search(r'\bsmoke\b', sid_low) and not re.search(r'\bnon[_-]?smoke\b', sid_low):
+            return True
+        positive_obj = re.sub(
+            r'\b(?:do\s+not|don\'t|never|without|exclud(?:e|es|ed|ing)|except|not|no|non-?)\b[^.;,\n]{0,80}?\bsmoke\b',
+            ' ',
+            obj_low,
+        )
+        positive_obj = re.sub(
+            r'\bsmoke\b[^.;,\n]{0,80}?\b(?:must\s+not|cannot|not\s+substitute|is\s+only)\b',
+            ' ',
+            positive_obj,
+        )
+        return bool(re.search(r'\bsmoke\b', positive_obj))
 
     def _is_qualification_step(step: dict) -> bool:
         skind = str(step.get('kind') or '')

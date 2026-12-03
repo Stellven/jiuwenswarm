@@ -1119,11 +1119,15 @@ def test_issue40_item2_pr31_workspace_resources_and_dataset_qualification_gating
     assert '/Users/bob' not in json.dumps(dirty_cd)
 
     contract_doc = req.contract_of(demo)
-    # Dirty code_dir must never enter immutable contract['inputs']
+    # Dirty code_dir and non-production (smoke_only / partial / needs_qualification) datasets must never enter immutable contract['inputs']
     assert 'local-dirty-llama' not in contract_doc.get('inputs', {})
     assert 'doc-preload-note' in contract_doc['inputs']
     assert 'ds-prod-prompts' in contract_doc['inputs']
-    assert contract_doc['inputs']['ds-ranking']['description'].startswith('[NON-PRODUCTION:smoke_only]')
+    for non_prod_id in ('ds-ranking', 'ds-speed-prompts', 'ds-gsm8k-smoke', 'ds-partial-ruler', 'ds-unscreened-calib'):
+        assert non_prod_id not in contract_doc.get('inputs', {}), f'{non_prod_id} polluted pinned contract inputs!'
+    ws_ext_by_id = {r['id']: r for r in contract_doc['extensions']['factory.workspace-resources']['resources']}
+    assert ws_ext_by_id['ds-ranking']['production_eligible'] is False
+    assert ws_ext_by_id['ds-ranking']['qualification_status'] == 'smoke_only'
 
     # Clean code_dir with deterministic sha256 is marked mutable=False
     clean_demo = copy.deepcopy(demo)
@@ -1353,5 +1357,117 @@ def test_issue40_item5_refreshed_6_compose_preset_clean_and_valid():
     upstream_schema = json.loads(upstream_schema_path.read_text(encoding='utf-8'))
     upstream_errors = list(Draft202012Validator(upstream_schema).iter_errors(doc))
     assert upstream_errors == [], [e.message for e in upstream_errors]
+
+
+def test_audit_fixes_smoke_negation_schema_fallback_replan_and_model_routing(tmp_path: Path, monkeypatch):
+    """Verify audit fixes: negated smoke clauses, workspace_resources schema, bundle fallback replan, and default_model_invoke."""
+    from types import SimpleNamespace
+    import sys
+
+    demo_path = (
+        Path(__file__).resolve().parents[2]
+        / 'system-ontology'
+        / 'compiler'
+        / 'examples'
+        / 'muse-nvfp4-task-input-demo'
+        / 'contract.yaml'
+    )
+    demo = copy.deepcopy(req.load(demo_path))
+
+    # 1. [P1-1] contract_v2.verify_inputs only checks production-eligible pinned inputs (documents), never laptop smoke datasets
+    projected = req.contract_of(demo)
+    assert sorted(projected['inputs'].keys()) == ['doc-nvfp4-brief', 'doc-preload-note']
+    missing_locs = contract_v2.verify_inputs(projected, {'inputs': {}})
+    assert missing_locs == ['doc-preload-note: no location', 'doc-nvfp4-brief: no location']
+
+    # 2. [P1-2] Negated "do not use smoke fixtures" objective on formal measure step never binds smoke_only datasets
+    cat = plan_catalog.load()
+    sel = plan_select.context(demo, cat)
+    neg_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'], 'needs': ['N-ranking'],
+             'objective': 'Implement startup preloader.', 'depends_on': ['inspect_engine']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.', 'depends_on': ['integrate_residency']},
+            {'id': 'measure_arms', 'kind': 'measure',
+             'objective': 'Measure TTFT and quality across reference, off, and on arms (do not use smoke fixtures).',
+             'depends_on': ['build_candidate']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified bundle.',
+             'depends_on': ['build_candidate', 'measure_arms']},
+        ],
+    }
+    nc_neg, plan_neg, _ = plan_compile.compile_plan(neg_ir, sel, demo, catalog=cat)
+    assert plan_checks.run(nc_neg, plan_neg, demo, cat)[0] == []
+    neg_by_id = {n['node_id']: n for n in nc_neg['nodes']}
+    measure_refs = {i['from'] for i in neg_by_id['measure_arms'].get('inputs', [])}
+    assert 'contract:ds-speed-prompts' not in measure_refs
+    assert 'contract:ds-gsm8k-smoke' not in measure_refs
+
+    # 3. [P2-1] Malformed workspace_resources id / usage_scope rejected by req.problems(), and unknown usage_scope fails closed
+    bad_ws = copy.deepcopy(demo)
+    bad_ws['workspace_resources'] = {
+        'datasets': [{'id': 'bad/slash/path', 'usage_scope': 'totally_invalid_enum'}]
+    }
+    assert req.problems(bad_ws) != []
+    parsed_bad = req.workspace_resources_info(bad_ws)
+    assert parsed_bad[0]['production_eligible'] is False
+
+    # 4. [P1-3] _fallback_task_input_from_runtime produces a valid intent.contract/2 and completes full TLC replan without task_input.yaml
+    pure_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Verify clean checkout.', 'depends_on': []},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build stock engine image.', 'depends_on': ['inspect_engine']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver built engine image.', 'depends_on': ['build_candidate']},
+        ],
+    }
+    fb_min = ai_planner._fallback_task_input_from_runtime(
+        {'task_id': 'bundle-replan-task', 'objective': 'Build stock image', 'allowed_effects': ['workspace.read', 'process.exec']},
+        {'contract_id': 'bundle-replan-task', 'version': 1},
+        None,
+    )
+    assert req.problems(fb_min) == []
+
+    async def replan_invoke(_p: str, _s: str) -> dict:
+        return {'text': json.dumps(pure_ir), 'identity': 'fallback-replan'}
+
+    bundle_home = tmp_path / 'bundle-home'
+    (bundle_home / 'planner_handoff').mkdir(parents=True)
+    replan_res = ai_planner.replan_for_scheduler(
+        {
+            'task_id': 'bundle-replan-task',
+            '_base_dir': str(bundle_home),
+            'objective': 'Build and deliver stock llama.cpp image',
+            'allowed_effects': ['workspace.read', 'process.exec'],
+            'source': {'subpath': 'llama.cpp', 'pre_integration_commit': '9048bad8d6e3a0f9f1726e238e451181c7e02613'},
+        },
+        {'contract_id': 'bundle-replan-task', 'version': 1},
+        None,
+        {'node_id': 'build_candidate', 'reason': 'retry clean image build', 'obs_id': 'obs-1'},
+        invoke=replan_invoke,
+    )
+    assert replan_res['contract_version'] == 2
+    assert (bundle_home / 'planner_handoff' / 'revisions' / f"{replan_res['contract_revision']}.json").is_file()
+
+    # 5. [P2-2] Direct ai_planner.synthesize() honors FACTORY_AGENT_OPENAI_BASE_URL + FACTORY_PLANNER_MODEL via default_model_invoke()
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:18081/v1')
+    monkeypatch.setenv('FACTORY_PLANNER_MODEL', 'direct-planner-model')
+    monkeypatch.setenv('FACTORY_AGENT_API_KEY', 'sk-test')
+    assert ai_planner.default_model_invoke() is ai_planner._jiuwen_replan_invoke
+
+    async def fake_llm_invoke(_msgs):
+        return SimpleNamespace(content=json.dumps(pure_ir), tool_calls=None, response_model='direct-planner-model', usage_metadata=None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        'openjiuwen.core.foundation.llm',
+        SimpleNamespace(init_model=lambda *_a, **_kw: SimpleNamespace(invoke=fake_llm_invoke)),
+    )
+    direct_status = asyncio.run(ai_planner.synthesize(fb_min, tmp_path / 'plan-direct-model-api'))
+    assert direct_status['state'] == 'succeeded', direct_status
+
 
 
