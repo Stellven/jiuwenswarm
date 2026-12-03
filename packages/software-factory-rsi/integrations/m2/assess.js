@@ -1,7 +1,7 @@
 import { canonicalJSON, createRecord, digest, validateReference } from '../../rsi/records/index.js';
 import { checkOpportunityBudget, comparisonKey, observe } from '../../rsi/workflow/evidence.js';
 import { createM2ObservationAdapter } from './index.js';
-import { inspectFactoryRevision } from './inspection.js';
+import { inspectAuthorChangeScope, inspectFactoryRevision } from './inspection.js';
 
 const reviewSchema = 'software-factory-rsi/m2-opportunity-review/1';
 const named = value => typeof value === 'string' && value.trim().length > 0;
@@ -26,6 +26,16 @@ export function retain(controller, kind, payload, refs = [], role = 'controller'
 export const artifact = (controller, type, content, refs, role) =>
   retain(controller, 'artifact', {artifact_type:type, content}, refs, role);
 
+export async function prepareAssessmentTarget({controller,config,target}) {
+  // The reviewed request can select a declaration in Git. It cannot supply an
+  // already trusted author-scope reference or mark a source file writable itself.
+  const {author_declaration_ref:ignored, ...reviewed} = target;
+  if (reviewed.author_declaration === undefined && reviewed.mutable_paths === undefined) return reviewed;
+  const scope = await inspectAuthorChangeScope({factoryPath:config.factoryPath,target:reviewed,
+    profile:config.profile,now:controller.now});
+  return {...reviewed,author_declaration_ref:artifact(controller,'m2_author_change_scope',scope)};
+}
+
 function reviewTargets(review) {
   if (review?.schema !== reviewSchema || !Array.isArray(review.targets) || !review.targets.length) {
     throw new Error('Expected a reviewed M2 opportunity scope and at least one target');
@@ -48,10 +58,17 @@ function reviewTargets(review) {
 }
 
 export function localSignal(controller, run, signal, target) {
+  const authorRef = target.author_declaration_ref;
+  const scope = authorRef ? controller.store.resolve(authorRef).payload.content : null;
+  const mutablePaths = scope?.mutable_paths ?? [];
+  const protectedPaths = [...new Set([...target.paths.filter(file => !mutablePaths.includes(file)),
+    ...(scope?.protected_paths ?? [])])];
   const targetRef = retain(controller, 'target', {
-    object_id:target.id, scope:'factory', mutable_paths:[], protected_paths:target.paths, effect_class:'read_only',
+    object_id:target.id, scope:'factory', mutable_paths:mutablePaths, protected_paths:protectedPaths,
+    effect_class:authorRef ? 'private_development_only' : 'read_only',
     target_kind:target.kind, reviewed_target_ref:target.target_ref, factory_revision:target.factory_revision,
-  });
+    ...(authorRef ? {author_declaration_ref:authorRef} : {}),
+  },authorRef ? [authorRef] : []);
   const profileRef = artifact(controller, 'm2_opportunity_profile', {
     parent_ref:targetRef, headroom_minimum:target.headroom_minimum, mandatory_checks:target.mandatory_checks,
   }, [targetRef]);
@@ -134,7 +151,11 @@ export async function assessOpportunities({controller, config, mapRef, review, f
       state.budget.autonomy_level_ceiling === 'A0') return empty('An active human budget permitting A1 is required');
   if (!mapRef) return empty('Publish the Factory map with refresh first');
   if (['blocked','stale'].includes(state.readiness.read_runs?.status)) return empty('Refresh the blocked or stale run-reading capability');
-  const targets = reviewTargets(review);
+  const rawTargets = reviewTargets(review);
+  const targets = new Map();
+  for (const [key,target] of rawTargets) {
+    targets.set(key,await prepareAssessmentTarget({controller,config,target}));
+  }
   const adapter = createM2ObservationAdapter({factoryHome, originHome, observerWorkspace, python,
     developmentRunIds:review.development_run_ids, measurementMapping:review.mapping});
   const mapped = new Set(review.mapping.measurements.map(pair => {

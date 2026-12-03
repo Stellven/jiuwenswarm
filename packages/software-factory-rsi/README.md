@@ -58,6 +58,8 @@ The `inspections` list summarizes source evidence for reviewed targets with veri
 
 Use `rsi reproduce` on the Intel PC's producer host to reproduce an approved metric on one Spark. The controller journals the request and budget reservation before using the existing Lab Manager. After restart, it recovers the original request and verifies the Factory report against the PR04 observer receipt. See the [review format, commands and status](integrations/m2/reproduction.md).
 
+Use [private development iterations](integrations/m2/iteration.md) to screen a change to the Factory's Spark build recipe after an independently reproduced opportunity opens. The producer edits and builds a private checkout under the PC's shared resource cap. The read-only observer continues separately.
+
 ## Policy and compatibility
 
 The [scope policy](01-scope.md) defines CC, verifier, and Planner targets. A library workflow belongs to the Planner. Historical workflow target records keep their original digests and map to the Planner in investigation memory. The [starter profile](profiles/starter-profile.yaml) supplies proposed values. The [runtime profile](rsi/profiles/runtime-profile.json) adds execution limits. New CLI workspaces pin skill release 3. Existing workspaces retain their baseline and historical session references. See the [skill releases](rsi/skills/README.md#skill-releases).
