@@ -15,3 +15,7 @@ CC Factory created and qualified an experimental external-repository capsule for
 The [earlier batch history](ds4-capsule-history.json) retains the initial link failure, an experimental batch qualification, and rejection of a separate continued-watermark capsule. Only the request-scoped run above registered the release. The result covers CPU snapshot-size arithmetic and task-scoped capability admission. Engine integration, SSD behavior, runtime performance and promotion remain unverified.
 
 Run `python docs/architecture/factory/evidence/issue-42/verify_ds4_release.py` from the repository root to check the portable evidence and seal identity. Pass `--capsule` to repeat the two native calls from the [portable sealed release](ds4-kv-snapshot-budget-1.0.1.zip). Pass `--source /path/to/ds4` to verify the source and excerpt against that repository's Git objects.
+
+### Does the capsule skill improve a fresh actor's result?
+
+Four fresh Jiuwen actors each received the same pinned DS4 C excerpt. Two also received the public capsule skill. Each actor implemented both budget operations without seeing the sealed helper or the test inputs. A separately compiled stock C oracle scored twelve inputs per actor. Both arms scored 48/48, including 40/40 on the ten inputs absent from qualification. The source excerpt alone sufficed for this arithmetic task. This control provides no basis for promoting the release or claiming an engine speedup. [Frozen inputs, oracle outputs and per-session results](ds4-skill-control.json)
