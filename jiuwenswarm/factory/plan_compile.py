@@ -434,6 +434,17 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     engine_desc_status = engine_meta.get('description_status', '')
     engine_desc_stale = req.is_stale_description_status(engine_desc_status)
     changed_parts_raw, relied_parts_raw, _ = req.scope_parts(task_input)
+    pure_build = bool(selection.get('no_code_change')) or req.is_pure_build_or_delivery_task(task_input)
+    part_takes_need: dict[str, str] = {}
+    part_why_blob: dict[str, str] = {}
+    for p in [*changed_parts_raw, *relied_parts_raw, *acted_through['parts']]:
+        if not isinstance(p, dict) or not p.get('node_type'):
+            continue
+        pname = str(p['node_type'])
+        part_why_blob[pname] = f"{p.get('why') or ''} {p.get('meaning') or ''}".lower()
+        pchange = p.get('change')
+        if isinstance(pchange, dict) and pchange.get('takes_from_need'):
+            part_takes_need[pname] = str(pchange['takes_from_need'])
     allowed_task_parts = {
         *(str(p.get('node_type')) for p in changed_parts_raw if p.get('node_type')),
         *(str(p.get('node_type')) for p in relied_parts_raw if p.get('node_type')),
@@ -509,14 +520,27 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             return True
         return 'prepare' in sid_low and 'engine' not in sid_low and 'binary' not in obj_low
 
+    all_engine_build_ids = [
+        st['id'] for st in ordered_steps
+        if st['kind'] == 'build' and not _has_tool_compiler(st, capsules) and not _is_non_engine_prep_build(st)
+    ]
+
     def _is_reference_build(s: dict) -> bool:
         if s.get('kind') != 'build' or _has_tool_compiler(s, capsules) or _is_non_engine_prep_build(s):
+            return False
+        if pure_build and len(all_engine_build_ids) <= 1:
             return False
         sid_low = str(s.get('id') or '').lower()
         obj_low = str(s.get('objective') or '').lower()
         if any(tok in sid_low for tok in ('reference', 'baseline', 'stock', 'control', 'unchanged')):
+            if pure_build:
+                return any(
+                    other_id != s['id']
+                    and not any(t in other_id.lower() for t in ('reference', 'baseline', 'stock', 'control'))
+                    for other_id in all_engine_build_ids
+                )
             return not _step_has_diff_ancestor(s['id'])
-        if not _step_has_diff_ancestor(s['id']):
+        if not pure_build and not _step_has_diff_ancestor(s['id']):
             ref_phrases = (
                 'stock', 'unchanged', 'unmodified', 'reference arm',
                 'reference binary', 'reference engine', 'baseline binary', 'baseline engine',
@@ -582,11 +606,14 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         derive(key, 'limits', f'{values} (defaults for {step_key}{", tightened by the plan" if tightened else ""})')
         return values
 
+    resource_gate_notes: dict[str, list[str]] = {}
+
     def node(key, kind, step_key, objective, predecessors, inputs, outputs, checks, requirement_ids, helpful,
              extra_evidence=(), step_limits=None, step_criteria=None, ws_override=None):
         extra = [_clean_text(c) for c in (list(step_criteria or []) + list((norm_ir.get('criteria') or {}).get(key, []))) if _clean_text(c)]
+        gate_notes = [_clean_text(c) for c in resource_gate_notes.get(key, []) if _clean_text(c)]
         if outputs:
-            outputs[0]['criteria'] = _pack_criteria(extra, outputs[0].get('criteria', []))
+            outputs[0]['criteria'] = _pack_criteria(extra, list(outputs[0].get('criteria', [])) + gate_notes)
             for secondary in outputs[1:]:
                 secondary['criteria'] = _pack_criteria([], secondary.get('criteria', []))
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
@@ -678,26 +705,149 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             if len(t) > 3 and t not in _STEP_STOP_WORDS
         }
 
+    def _is_explicit_smoke_step(step: dict) -> bool:
+        skind = str(step.get('kind') or '')
+        if skind not in {'measure', 'inspect', 'investigate'}:
+            return False
+        sid_low = str(step.get('id') or '').lower()
+        obj_low = str(step.get('objective') or '').lower()
+        blob = f'{sid_low} {obj_low}'
+        if any(p in blob for p in ('full target workload', 'production acceptance', 'final delivery acceptance')):
+            return False
+        if re.search(r'\bsmoke\b', sid_low) and not re.search(r'\bnon[_-]?smoke\b', sid_low):
+            return True
+        positive_obj = re.sub(
+            r'\b(?:do\s+not|don\'t|never|without|exclud(?:e|es|ed|ing)|except|not|no|non-?)\b[^.;,\n]{0,80}?\bsmoke\b',
+            ' ',
+            obj_low,
+        )
+        positive_obj = re.sub(
+            r'\bsmoke\b[^.;,\n]{0,80}?\b(?:must\s+not|cannot|not\s+substitute|is\s+only)\b',
+            ' ',
+            positive_obj,
+        )
+        return bool(re.search(r'\bsmoke\b', positive_obj))
+
+    def _is_qualification_step(step: dict) -> bool:
+        skind = str(step.get('kind') or '')
+        if skind not in {'inspect', 'investigate', 'decide', 'measure'}:
+            return False
+        blob = f"{step.get('id') or ''} {step.get('objective') or ''}".lower()
+        return bool(re.search(r'\bqualif(?:y|ication|ied)\b|\bscreen(?:ing)?\b|\baudit\b', blob))
+
+    task_obj_low = req.objective_text(task_input).lower()
+
     def _attach_workspace_resources(step: dict, inputs: list[dict]) -> list[dict]:
         if not ws_resources or len(inputs) >= MAX_NODE_INPUTS:
             return inputs
+        sid = str(step.get('id') or '')
+        skind = str(step.get('kind') or '')
         sneeds = {str(x) for x in (step.get('needs') or []) if str(x).strip()}
-        raw_blob = f"{step.get('id') or ''} {step.get('objective') or ''} {' '.join(sneeds)}".lower()
+        sparts = {str(x) for x in (step.get('parts') or []) if str(x).strip()}
+        implied_needs = {part_takes_need[p] for p in sparts if p in part_takes_need}
+        part_context = ' '.join(part_why_blob.get(p, '') for p in sparts)
+        raw_blob = f"{sid} {step.get('objective') or ''} {' '.join(sneeds)} {part_context}".lower()
         seen_names = {i['name'] for i in inputs}
         seen_from = {i['from'] for i in inputs}
         out = list(inputs)
+        smoke_step = _is_explicit_smoke_step(step)
+        qual_step = _is_qualification_step(step)
+        step_notes = resource_gate_notes.setdefault(sid, [])
+
         for r in ws_resources:
             rid = r['id']
             ref = f'contract:{rid}'
             if ref in seen_from:
                 continue
-            for_need = str(r.get('for_need') or '')
-            if (for_need and (for_need in sneeds or for_need.lower() in raw_blob)) or rid.lower() in raw_blob:
-                in_name = _unique_in_name(rid, seen_names, 'contract')
-                out.append(dict(name=in_name, **{'from': ref}))
-                seen_from.add(ref)
+            rkind = str(r.get('kind') or '')
+            rrole = str(r.get('role') or '')
+            for_need = str(r.get('satisfies_need') or r.get('for_need') or '')
+            qstat = str(r.get('qualification_status') or 'eligible')
+            prod_ok = bool(r.get('production_eligible', True))
+
+            matched = (
+                rid.lower() in raw_blob
+                or bool(for_need and (for_need in sneeds or for_need in implied_needs or for_need.lower() in raw_blob))
+                or (rkind == 'document' and skind in {'inspect', 'integrate'} and rid.lower() in task_obj_low)
+            )
+            if not matched and rkind == 'dataset' and skind in {'measure', 'accept', 'report'}:
+                if rrole == 'speed_prompts' and any(w in raw_blob for w in ('speed', 'prompt', 'ttft', 'decode')):
+                    matched = True
+                elif rrole == 'quality_eval' and any(w in raw_blob for w in ('quality', 'gsm8k', 'ruler', 'eval')):
+                    matched = True
+                elif rrole == 'calibration_ranking' and any(w in raw_blob for w in ('ranking', 'preload', 'calibration')):
+                    matched = True
+            if not matched:
+                continue
+
+            if rkind == 'code_dir' and r.get('mutable'):
+                derive(
+                    sid,
+                    'workspace_resource_mutable',
+                    f"mutable code_dir {rid} (dirty={r.get('dirty', False)}) noted without immutable contract input pin",
+                )
+                step_notes.append(
+                    f"[workspace_code_dir:{rid}] Local mutable workspace snapshot (dirty={r.get('dirty', False)}); not pinned as immutable input."
+                )
+                continue
+
+            if not prod_ok:
+                if qstat in {'smoke_only', 'partial'}:
+                    if smoke_step:
+                        in_name = _unique_in_name(rid, seen_names, 'contract')
+                        out.append(dict(name=in_name, **{'from': ref}))
+                        seen_from.add(ref)
+                        derive(
+                            sid,
+                            'workspace_resource_bound',
+                            f"bound {qstat} dataset {rid} to explicit smoke step {sid} (non-production scope)",
+                        )
+                        step_notes.append(
+                            f"[resource_scope:{rid}] Dataset {rid} is {qstat} (non-production); valid for smoke verification only."
+                        )
+                    else:
+                        derive(
+                            sid,
+                            'workspace_resource_blocked',
+                            f"blocked {qstat} dataset {rid} (need={for_need or 'none'}) from formal {skind} node {sid}",
+                        )
+                        step_notes.append(
+                            f"[resource_gate:{rid}] Blocked {qstat} dataset (need={for_need or 'input'}) from formal {skind} node; requires production-qualified dataset."
+                        )
+                        continue
+                elif qstat == 'needs_qualification':
+                    if qual_step:
+                        in_name = _unique_in_name(rid, seen_names, 'contract')
+                        out.append(dict(name=in_name, **{'from': ref}))
+                        seen_from.add(ref)
+                        derive(
+                            sid,
+                            'workspace_resource_bound',
+                            f"bound needs_qualification dataset {rid} to qualification step {sid}",
+                        )
+                        step_notes.append(
+                            f"[resource_qualification:{rid}] Qualify dataset {rid} ({for_need or 'input'}) before production measurement or acceptance."
+                        )
+                    else:
+                        derive(
+                            sid,
+                            'workspace_resource_blocked',
+                            f"blocked unqualified dataset {rid} (status=needs_qualification) from {skind} node {sid}",
+                        )
+                        step_notes.append(
+                            f"[resource_gate:{rid}] Dataset {rid} requires qualification (needs_qualification) before binding to {skind}."
+                        )
+                        continue
                 if len(out) >= MAX_NODE_INPUTS:
                     break
+                continue
+
+            in_name = _unique_in_name(rid, seen_names, 'contract')
+            out.append(dict(name=in_name, **{'from': ref}))
+            seen_from.add(ref)
+            derive(sid, 'workspace_resource_bound', f"bound {rkind or 'resource'} {rid} (role={rrole or 'default'})")
+            if len(out) >= MAX_NODE_INPUTS:
+                break
         return out
 
     def _matched_needs_for_step(step: dict, *, default_kinds: set[str] = frozenset()) -> list[dict]:
@@ -909,6 +1059,11 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         preds = list(eff_deps[sid])
         ancestors[sid] = set(preds) | {a for p in preds for a in ancestors.get(p, ())}
         scaps = list(step.get('capsules') or [])
+        if pure_build:
+            blocked_scaps = [c for c in scaps if c not in plan_ir.PURE_BUILD_ALLOWED_CCS]
+            if blocked_scaps:
+                derive(sid, 'pure_build_cc_gate', f'filtered unrelated capsules {blocked_scaps} on no-code-change task')
+            scaps = [c for c in scaps if c in plan_ir.PURE_BUILD_ALLOWED_CCS]
         ws_ovr = step.get('workspace')
         s_lim = step.get('limits')
         s_crit = step.get('criteria')
@@ -1196,6 +1351,32 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
                 )
                 derive(sid, 'build_role', 'stock_reference_baseline (omitted candidate mutation build_obs)')
+            elif pure_build:
+                inputs = _attach_workspace_resources(
+                    step,
+                    _pull_inputs('build', preds, preferred_kinds=('evidence',), skip_ports={'sources', 'image'})
+                    or [dict(name='source', **{'from': 'task:source'})],
+                )
+                build_reqs = [str(o['id']) for o in build_obs]
+                pure_priority = [
+                    _clip(step['objective']),
+                    f'Builds runnable engine image for {model_name} from unmodified pinned commit {revision} on {target_profile} with immutable build receipt.',
+                ]
+                pure_detail = [f"[{o['id']}] {o['statement']}" for o in build_obs]
+                packed_pure = _pack_criteria(pure_priority, pure_detail)
+                if raw_outs:
+                    outputs = [
+                        dict(name=_slug_id(o.get('name') or o.get('port')), kind=o['kind'], criteria=packed_pure)
+                        for o in raw_outs
+                    ]
+                else:
+                    outputs = [dict(name='image', kind='image', criteria=packed_pure)]
+                entry = node(
+                    sid, 'build', 'build', step['objective'], preds, inputs, outputs, [],
+                    build_reqs, scaps + HELPFUL['build'],
+                    step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+                )
+                derive(sid, 'build_role', 'pure_engine_image_build (scope.parts has no changed parts; emits required image)')
             else:
                 inputs = _attach_workspace_resources(
                     step,
@@ -1228,7 +1409,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
         if skind == 'deliver':
             # Rank all source_bundle / image producers so candidate engine packaging beats tool packs & reference builds
-            scored_shippers: list[tuple[int, int, int, str, str]] = []
+            scored_shippers: list[tuple[int, int, int, str, str, str]] = []
             node_order = list(node_by_id.keys())
             for idx, p in enumerate(node_order):
                 pnode = node_by_id[p]
@@ -1247,18 +1428,21 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 else:
                     tier = 1
                 in_preds = 1 if p in preds else 0
-                scored_shippers.append((tier, in_preds, idx, p, out['name']))
+                scored_shippers.append((tier, in_preds, idx, p, out['name'], out['kind']))
 
             if scored_shippers:
                 scored_shippers.sort(reverse=True)
-                _, _, _, src_node, src_port = scored_shippers[0]
+                _, _, _, src_node, src_port, src_kind = scored_shippers[0]
                 if src_node not in preds:
                     preds.append(src_node)
             else:
-                src_node, src_port = ('build_candidate', 'sources')
+                src_node = 'build_candidate'
+                src_port = 'image' if pure_build else 'sources'
+                src_kind = 'image' if pure_build else 'source_bundle'
 
-            deliver_inputs: list[dict] = [dict(name='sources', **{'from': f'{src_node}.{src_port}'})]
-            seen_in = {'sources'}
+            primary_in_name = 'image' if src_kind == 'image' else 'sources'
+            deliver_inputs: list[dict] = [dict(name=primary_in_name, **{'from': f'{src_node}.{src_port}'})]
+            seen_in = {primary_in_name}
             seen_refs = {f'{src_node}.{src_port}'}
 
             # Retain all distinct deliverable outputs (source_bundle, image, evidence) from deliver's predecessors
@@ -1331,6 +1515,13 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 deliver_detail.append(f"[stays:{s['part']}] {s['summary']}")
             for d in open_data['target_defects']:
                 deliver_detail.append(f"[defect:{d.get('about') or 'target'}] {d.get('says') or d.get('quote') or ''}")
+            non_prod_ds = [r for r in ws_resources if r.get('production_eligible') is False]
+            if non_prod_ds:
+                blocked_tags = ', '.join(f"{r['id']}({r.get('qualification_status')})" for r in non_prod_ds)
+                derive(sid, 'workspace_resource_blocked', f'non-production datasets [{blocked_tags}] excluded from delivery acceptance')
+                deliver_detail.append(
+                    f"[resource_gate] Non-production workspace datasets [{blocked_tags}] cannot satisfy production delivery."
+                )
 
             entry = node(
                 sid, 'deliver', 'deliver', step['objective'], preds,

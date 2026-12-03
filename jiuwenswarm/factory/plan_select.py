@@ -407,6 +407,7 @@ def _nearest_insufficiency(
 
 def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], rejected_by_cap: dict[str, dict]) -> dict:
     """Resolve required task capabilities purely from ``intent.contract/2`` against the live catalog."""
+    pure_build = req.is_pure_build_or_delivery_task(task_input)
     changed_parts, _, _ = req.scope_parts(task_input)
     terms = req.objective_terms(task_input)
     term_by_part = {str(t.get('part') or ''): t for t in terms}
@@ -423,7 +424,7 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         if pname and pname not in seen_p:
             seen_p.add(pname)
             req_parts.append({'node_type': pname, 'role': 'changed', 'change': {'form_added': t.get('form_added', '')}})
-    if not req_parts:
+    if not req_parts and not pure_build:
         req_parts.append({'node_type': 'task-objective', 'role': 'changed', 'why': req.objective_text(task_input)})
 
     resolved: list[dict] = []
@@ -550,23 +551,34 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
                 'nearest_existing_ccs': nearest,
             })
 
-    helper_ccs = {
-        'inspect': [c for c in ('factory.engine_inspector', 'factory.source_workbench') if c in catalog['capsules']],
-        'integrate': [c for c in ('factory.integration_skill', 'factory.source_workbench') if c in catalog['capsules']],
-        'merge': [c for c in ('factory.integration_skill', 'factory.source_workbench') if c in catalog['capsules']],
-        'build_tool': [c for c in ('engine.precision_lab',) if c in catalog['capsules']],
-        'build': [c for c in ('factory.builder', 'factory.lab_manager') if c in catalog['capsules']],
-        'measure': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-        'accept': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-        'report': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-        'deliver': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-    }
+    if pure_build:
+        helper_ccs = {
+            'inspect': [c for c in ('factory.engine_inspector', 'factory.source_workbench') if c in catalog['capsules']],
+            'build': [c for c in ('factory.builder', 'factory.lab_manager') if c in catalog['capsules']],
+            'measure': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+            'accept': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+            'report': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+            'deliver': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+        }
+    else:
+        helper_ccs = {
+            'inspect': [c for c in ('factory.engine_inspector', 'factory.source_workbench') if c in catalog['capsules']],
+            'integrate': [c for c in ('factory.integration_skill', 'factory.source_workbench') if c in catalog['capsules']],
+            'merge': [c for c in ('factory.integration_skill', 'factory.source_workbench') if c in catalog['capsules']],
+            'build_tool': [c for c in ('engine.precision_lab',) if c in catalog['capsules']],
+            'build': [c for c in ('factory.builder', 'factory.lab_manager') if c in catalog['capsules']],
+            'measure': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+            'accept': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+            'report': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+            'deliver': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
+        }
 
     return {
         'format': 'factory.cc-resolution/1',
         'task_id': req.input_id(task_input),
         'catalog_sha256': catalog['sha256'],
         'selection_mode': 'task_driven',
+        'no_code_change': pure_build,
         'hints_ignored': True,
         'resolved': resolved,
         'resolved_capsules': list(dict.fromkeys(r['capsule'] for r in resolved)),
@@ -580,15 +592,26 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
 def _policy_contradictions(task_input: dict, allowed: set[str], changed_parts: list[dict], obligations: list[dict]) -> list[str]:
     """Identify true physical/policy contradictions in TaskInput itself (NOT missing CCs)."""
     problems: list[str] = []
-    needs_source_or_build = bool(changed_parts) or any(
-        isinstance(o.get('deliverable'), dict) and o['deliverable'].get('kind') in {'source_change', 'build'}
+    needs_source_change = bool(changed_parts) or any(
+        isinstance(o.get('deliverable'), dict) and o['deliverable'].get('kind') == 'source_change'
         for o in obligations
     )
-    if needs_source_or_build:
+    needs_build_only = (not needs_source_change) and any(
+        isinstance(o.get('deliverable'), dict) and o['deliverable'].get('kind') in {'build', 'container'}
+        for o in obligations
+    )
+    if needs_source_change:
         missing_effects = {'workspace.write', 'process.exec'} - allowed
         if missing_effects:
             problems.append(
                 f"contradictory execution_constraints: task requires code/build deliverables but allowed_effects {sorted(allowed)} "
+                f"forbids {sorted(missing_effects)}"
+            )
+    elif needs_build_only:
+        missing_effects = {'workspace.read', 'process.exec'} - allowed
+        if missing_effects:
+            problems.append(
+                f"contradictory execution_constraints: task requires build deliverables but allowed_effects {sorted(allowed)} "
                 f"forbids {sorted(missing_effects)}"
             )
     return problems
@@ -639,9 +662,19 @@ def context(task_input, catalog=None):
         )
     )
 
+    pure_build = req.is_pure_build_or_delivery_task(task_input)
     for capsule in all_capsules:
         cid = capsule['id']
         if not capsule['realizable']:
+            continue
+        if pure_build and not cid.startswith('factory.'):
+            rej = dict(
+                capsule=cid,
+                rule='H1',
+                reason='scope.parts has no changed engine parts; pure build/delivery task binds only factory build/delivery helpers',
+            )
+            rejected.append(rej)
+            rejected_by_cap[cid] = rej
             continue
         spec = specs[cid]
         if profiles[cid]['offline_preload'] and not task_mentions_preload:
@@ -702,6 +735,7 @@ def context(task_input, catalog=None):
     return dict(
         format='factory.plan-selection/1',
         task_id=req.input_id(task_input),
+        no_code_change=pure_build,
         engine_revision=rev,
         engine_description_status=engine['description_status'],
         engine_description_stale=req.is_stale_description_status(engine['description_status']),

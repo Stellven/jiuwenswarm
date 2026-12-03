@@ -608,13 +608,7 @@ def materialize_preset(
 def default_model_invoke():
     """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
     ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``ai_planner.codex_invoke``."""
-    base_url = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
-    model_name = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
-    if base_url and model_name:
-        jiuwen_fn = getattr(ai_planner, '_jiuwen_replan_invoke', None)
-        if callable(jiuwen_fn):
-            return jiuwen_fn
-    return ai_planner.codex_invoke
+    return ai_planner.default_model_invoke()
 
 
 async def compile_intent(
