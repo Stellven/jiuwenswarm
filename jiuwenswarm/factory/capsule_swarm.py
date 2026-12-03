@@ -157,7 +157,10 @@ def _index(files, words):
 
 def _catalog(root):
     """Read each available declaration's operations and role metadata."""
+    from . import cc_performance, plan_catalog
+
     catalog = {}
+    performance = cc_performance.declarations(plan_catalog.load(root, include_builtin=False)['capsules'])
     paths = sorted(set(root.glob('*/cc.yaml')) | set(root.glob('*/components/*/cc.yaml')))
     for path in paths:
         cc = load(path)
@@ -170,7 +173,8 @@ def _catalog(root):
                        takes=list(op.get('takes', {})), gives=list(op.get('gives', {})))
             for name, op in cc.get('capabilities', {}).items()
         }
-        catalog[cc['id']] = dict(version=cc['version'], operations=operations)
+        catalog[cc['id']] = dict(version=cc['version'], operations=operations,
+                                 performance_scope=performance.get(cc['id']))
     return catalog
 
 
@@ -189,7 +193,8 @@ def _catalog_material(catalog, words, proposal=None):
                 ranked.append((score, capsule_id, name, entry, operation))
     entries = sorted(ranked, key=lambda entry: (-entry[0], entry[1], entry[2]))[:16]
     return dict(capsule_ids=sorted(catalog), relevant_operations=[
-        dict(cc=cc, operation=name, version=entry['version'], **operation)
+        dict(cc=cc, operation=name, version=entry['version'], **operation,
+             **({'performance_scope': entry['performance_scope']} if entry.get('performance_scope') else {}))
         for _, cc, name, entry, operation in entries])
 
 
@@ -278,6 +283,10 @@ async def _lane(lane, mirror, files, catalog, save, turn, *, evidence=(), revisi
                  'Use only the supplied evidence IDs and preserve their observed status and scope. '
                  'Related project findings are leads only. They do not establish verification, release eligibility or admission. '
                  'A passing component fixture does not qualify target runtime behavior, and source inspection proves no runtime result. '
+                 'For a performance opportunity, name the KPI, workload, active CPU/GPU path and bottleneck evidence when known. '
+                 'When the target context or measurement is missing, say so in the gap or next test. Give a falsifiable '
+                 'hypothesis and propose one matched control and treatment with activation and parity checks. '
+                 'Keep correctness and infrastructure mechanisms valuable for their own work even when no speed claim applies. '
                  'Describe the exact coverage, missing behavior or deciding evidence. Acknowledge unresolved ownership. '
                  'For new, leave both existing-operation fields empty and explain why the closest reviewed operation cannot own the proposed seam. '
                  'Return {"decision":"reuse|upgrade|new|defer","reason":"...",'

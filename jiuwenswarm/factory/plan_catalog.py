@@ -83,6 +83,7 @@ def _component(folder):
                 quantities=list(spec.get('quantities') or []),
                 base_commit=(spec.get('base') or {}).get('commit'),
                 supported_host=(spec.get('supported') or {}).get('host') or {},
+                activation_env=(spec.get('configuration') or {}).get('env') or {},
                 acceptance_type=(spec.get('acceptance') or {}).get('type')))
     return found[0] if len(found) == 1 else None
 

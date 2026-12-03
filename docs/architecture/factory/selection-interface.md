@@ -158,3 +158,61 @@ environment and workload with the available operations and their evidence.
 A cross-project measurement is useful when its applicability can be established.
 Where the target differs, record the difference and run the cheapest probe
 that would change the binding decision.
+
+### Performance-driven choice
+
+Use the primary KPI in the frozen measurement contract, with its direction and
+unit. Read the target profile, engine revision, model, launch configuration and
+request shapes alongside it. Inspect a same-target profile or baseline receipt
+for the stage limiting the KPI. A CPU expert repacker can be relevant on a
+GPU-equipped Spark when the workload actually dispatches those experts on the
+CPU. Show the active path and its contribution to the KPI before choosing it on
+performance grounds.
+
+Use Atlas and the component specification to distinguish what each capsule
+actually supplies. A correctness prerequisite can belong in the plan because
+the task needs its output. A profiler or benchmark tool can locate the
+bottleneck. A builder can supply one treatment. Discovery reviews describe a
+performance opportunity as a hypothesis until the applicable measurements
+exist. Record the missing KPI, workload, active path or bottleneck in the
+finding's gap or next test.
+
+For a performance treatment, write a falsifiable prediction about one
+mechanism and the KPI. Pin the model, input shape, target runtime, test
+protocol and stock or declared parent arm. Compare one treatment, confirm
+activation on the tested arm and pass the contracted correctness checks. Use
+a single-factor ablation before attributing a combined result to an individual
+capsule. Keep no-gain and failed results in the evidence.
+
+Estimate the opportunity before building. If the targeted stage accounts for
+5% of request latency, eliminating that entire stage can save at most 5% on
+that workload. Start with the best applicable stock configuration and hold the
+memory budget, prompt-cache policy and GPU offload fixed. Counterbalance arm
+order and report the spread of paired differences. Record cold startup, warm
+prefill and decode separately when only one of them changes. Keep a working
+prerequisite in the capability library even when its benchmark is neutral.
+
+The scheduler brief's `performance_context` reads existing LabManager
+observations. A checked pair requires the same frozen contract and target
+profile, a known workload request, one metric row per arm with matched
+sample counts, a declared control arm, and passing checks declared for the
+treatment and its control. A yardstick is comparative context. A treatment
+with no declared check remains unresolved. Missing,
+duplicated, out-of-scope and ambiguous results remain evidence gaps. Baseline
+signals and checked pairs name their report IDs and arms. Bind the exact
+capsule, candidate and release to a measured treatment before attributing
+an effect. The brief is advisory and registration still uses the existing
+qualification path.
+
+On the Spark GB10, stock llama.cpp at `9048bad8` already reused 1,022 of
+1,024 prompt tokens on a repeated-prefix Gemma 3 270M Q4_K_M workload.
+Toggling only the request's `cache_prompt` flag reduced median request time
+from 38.51 to 11.87 ms. Twelve counterbalanced pairs produced 144 measured
+responses per arm, with identical greedy text, tokens and stop reason and
+19/19 layers offloaded. Median decode time was 2.83 vs 2.81 ms.
+This changes the baseline for a proposed prefix-cache builder: compare it
+with stock caching enabled, and choose a workload where stock loses reuse
+(for example eviction under pressure). Count additional restored tokens and
+measure the effect on prefill latency and retained memory. If the intent
+only requires a generated token count, preserve that acceptance test and
+record any speed experiment separately.

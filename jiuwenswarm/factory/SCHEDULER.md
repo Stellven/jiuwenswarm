@@ -32,6 +32,24 @@ the unit, claim boundaries and execution requirements. Those are package declara
 Use independently retained results to establish applicability, matching release, source
 revision, hardware and workload to the claim. Inspect the pinned kit and latest
 same-target execution or failure when the fit remains uncertain.
+For a performance question, start with `performance_context.primary_kpi`, its
+workload and target, and the declared execution path in each capsule's
+`performance_scope`. Compare the bottleneck evidence and propose a falsifiable
+hypothesis for the path the target workload actually exercises. A CPU-side change
+on a GPU system calls for evidence that the CPU stage runs and contributes to the
+KPI. Hardware labels alone do not settle that question. Use the evidence IDs in
+the brief to inspect samples, check scope, and establish the relevant bottleneck.
+Keep functional prerequisites, correctness checks, and measurement tools in
+scope when the task needs those jobs.
+
+When the evidence is insufficient, ask for the smallest decision-changing
+probe. Keep the model, input shape, runtime and measurement protocol fixed.
+Measure the stock or declared parent arm, then one treatment. Require evidence
+that the feature activated on the candidate and that the contracted correctness
+checks passed. For combined changes, use the declared parent and a single-factor
+ablation before attributing an effect to one capsule. A checked report pair
+identifies the measured arms, test and request. Establish its release and
+single-variable attribution before applying the result to a capsule selection.
 If two candidates still fit, prefer the smallest reversible experiment that distinguishes
 them (for example a stock comparison with one feature enabled). Tell the actor what to
 measure and how that result changes the next choice. Record consequential uncertainty

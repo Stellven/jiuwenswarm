@@ -692,7 +692,8 @@ def _capsules(known, eligible, used, file_chars, *, advisory=False, detail=None,
         if advisory_summary or (detail is not None and cc not in detail):
             if cc not in summaries:
                 item = {key: entry[key] for key in ('version', 'purpose', 'capabilities', 'capability_roles',
-                                                     'role_evidence_gap', 'qualification_scope', 'release', 'registration')
+                                                     'role_evidence_gap', 'qualification_scope', 'performance_scope',
+                                                     'release', 'registration')
                         if key in entry}
                 if advisory_summary:
                     item.update(entry)
@@ -807,6 +808,12 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
         raise ContractUnavailable(f'Cannot read task contract {task["contract_id"]} for the scheduler brief: {exc}') from exc
     plan, neighbours = _plan_view(host, task_id, graph, contracts, node_id, prelim)
     known = catalog()
+    from . import cc_performance, plan_catalog
+    performance = cc_performance.context(host, task_id, contract)
+    if performance:
+        declared = cc_performance.declarations(plan_catalog.load(ccs_root(), include_builtin=False)['capsules'])
+        known = {cc: dict(entry, **({'performance_scope': declared[cc]} if cc in declared else {}))
+                 for cc, entry in known.items()}
     from .scheduler import planner_binding_advice, selected_catalog
     for cc, pin in selected_catalog(host, task_id, node_id).items():
         known[cc] = dict(pin, purpose='Request-qualified actor operations for this node',
@@ -831,6 +838,8 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
                  budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
                  **({'planner_binding_advice': True} if planner_advice else {}))
+    if performance:
+        fixed['performance_context'] = performance
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
     limits = fixed['draft_final'].get('node_limits', {})
@@ -937,8 +946,10 @@ def _neighbour_ids(neighbours):
 
 REDUCERS = (
     ('upstream', _upstream_ids),
-    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope', 'release', 'registration', 'used_in_this_run') if f in c}
+    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope', 'performance_scope', 'release', 'registration', 'used_in_this_run') if f in c}
                             for k, c in v.items()}),
+    ('performance_context', lambda v: {k: v[k] for k in ('primary_kpi', 'target', 'workload', 'status')
+                                     if k in v} | {'report_ids': [r['id'] for r in v.get('reports', [])]}),
     ('operator_inputs', lambda v: {k: {f: i.get(f) for f in ('path', 'sha256', 'artifact_id') if f in i}
                                    for k, i in v.items()}),
     ('history', lambda v: dict(operator=dict(inputs=sorted((v.get('operator') or {}).get('inputs') or {})),
