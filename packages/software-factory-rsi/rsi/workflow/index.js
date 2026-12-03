@@ -227,7 +227,7 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   await advance();
   if(!['A2','A3','A4'].includes(controller.status().level)) return false;
   const attempted=Object.values(controller.status().sessions).some(session=>
-    !session.diagnostic&&session.opportunityRef&&
+    !session.diagnostic&&!session.iteration&&session.opportunityRef&&
     controller.store.resolve(session.opportunityRef).payload.id===candidate.id&&
     sameRef(session.diagnosisRef,decision.diagnosis.new_diagnosis_ref));
   if(attempted) return false;
@@ -275,7 +275,7 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
    const receipt=await controller.reconcile(op.key,need('readOperation'));
    if(!complete(receipt.status))throw new BoundaryStop('operation_reconciliation',`Operation ${op.key} remains ${receipt.status}; no duplicate dispatched`);
   }
-  for(const s of Object.values(controller.status().sessions))if(!s.workerManaged&&s.paused&&typeof s.pauseReason==='string'&&s.pauseReason.startsWith('Outstanding operation'))controller.resumeAfterOperationReconciliation(s.id);
+  for(const s of Object.values(controller.status().sessions))if(!s.workerManaged&&!s.iteration&&s.paused&&typeof s.pauseReason==='string'&&s.pauseReason.startsWith('Outstanding operation'))controller.resumeAfterOperationReconciliation(s.id);
  }
  try {
   if(!Number.isInteger(profile.workflow?.max_cycles)||profile.workflow.max_cycles<=0)throw new Error('Configured workflow.max_cycles required');
@@ -286,7 +286,7 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   for(const s of Object.values(controller.status().sessions))if(s.standing==='live_plans'&&!s.watchCompleted)report.cycles.push(await watchSession(s));
   await advance();
   for(const s of Object.values(controller.status().sessions))if(s.diagnostic&&!s.workerManaged&&!terminal.has(s.status))await continueDiagnostic(s);
-  for(const s of Object.values(controller.status().sessions))if(!s.campaignClosed&&((!terminal.has(s.status)&&!s.diagnostic)||s.standing==='factory-confirmed'||(s.standing==='rsi_sandbox'&&['A3','A4'].includes(controller.status().level))))report.cycles.push(await continueSession(s.id));
+  for(const s of Object.values(controller.status().sessions))if(!s.iteration&&!s.campaignClosed&&((!terminal.has(s.status)&&!s.diagnostic)||s.standing==='factory-confirmed'||(s.standing==='rsi_sandbox'&&['A3','A4'].includes(controller.status().level))))report.cycles.push(await continueSession(s.id));
   for(let cycle=0;cycle<profile.workflow.max_cycles;cycle++) {
    if(signal?.aborted){report.reason='Cancelled at stop boundary';break;}
    const state=controller.status();

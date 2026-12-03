@@ -99,3 +99,9 @@ Rules:
 - **An `irreversible` object is never promoted by RSI** at any level.
 
 The same levels govern RSI's work on its own skills and code (section 8).
+
+### Private development screening
+
+Once all five opening conditions pass, a human can authorize a bounded screening session for that opportunity. The controller must have reached A1, the current human budget must allow at least A2, and the development run reader and Lab binding must be verified. The approval pins one Factory revision and author-declared target, the permitted files, the reproduced workload and Lab, model and build settings, attempt limits, costs and expiry. Each attempt draws from the same budget. Revisions within those bounds can proceed on the existing approval.
+
+The proposer edits a private copy. A separate critic reviews each diff before the private build worker executes it. The Lab screens the sealed engine on development inputs. The journal retains rejected changes, failed builds and returned measurements. This grant conveys only private screening authority. It grants zero hidden queries and gives the candidate no Factory standing. Component qualification, admission and live promotion continue through their existing gates.

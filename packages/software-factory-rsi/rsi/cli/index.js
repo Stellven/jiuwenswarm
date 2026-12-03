@@ -20,18 +20,19 @@ function argumentsOf(args) {
     const key=flag.slice(2);
     if(!/^--[a-z-]+$/.test(flag))throw new Error('Options require --name value pairs');
     if(Object.hasOwn(options,key))throw new Error(`Repeated option --${key}`);
-    if(['observe','reproduce'].includes(command)&&key==='once'&&(rest[i]===undefined||rest[i].startsWith('--'))) {
+    if(['observe','reproduce','iterate'].includes(command)&&key==='once'&&(rest[i]===undefined||rest[i].startsWith('--'))) {
       options[key]='true';
     } else {
       if(rest[i]===undefined||rest[i].startsWith('--'))throw new Error('Options require --name value pairs');
       options[key]=rest[i++];
     }
   }
-  if(!['init','status','refresh','run','observe','assess','reproduce','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, reproduce, ledger, memory, budget');
+  if(!['init','status','refresh','run','observe','assess','reproduce','iterate','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, reproduce, iterate, ledger, memory, budget');
   const allowed={init:['factory','workspace','profile'],status:['workspace'],refresh:['workspace'],run:['workspace'],
     observe:['workspace','home','origin-home','python','poll-ms','once'],
     assess:['workspace','observer-workspace','home','origin-home','python','review'],
     reproduce:['workspace','observer-workspace','home','origin-home','python','review','key','once','poll-ms'],
+    iterate:['workspace','approve','session','python','once','stop'],
     ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
   for(const key of Object.keys(options))if(!allowed.includes(key))throw new Error(`Unsupported --${key} for ${command}`);
   if(!options.workspace)throw new Error('--workspace is required');
@@ -117,6 +118,23 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
     if(command==='status'){
       const {listReproductions} = await import('../../integrations/m2/reproduction.js');
       write({...controller.status(),map_ref:latestMap()??null,reproductions:listReproductions(controller),...(observer ? { observer } : {})});return;
+    }
+    if(command==='iterate') {
+      if (Boolean(options.approve) === Boolean(options.session)) throw new Error('Choose --approve PLAN or --session ID');
+      if (options.stop !== undefined && (!options.session || !options.stop.trim())) throw new Error('--stop requires --session and a reason');
+      if (options.once !== undefined && !['true','false'].includes(options.once)) throw new Error('--once must be true or false');
+      if (options.stop) {
+        const {finishIterationSession} = await import('../../integrations/m2/iteration-authority.js');
+        const stopped=finishIterationSession({controller,sessionId:options.session,outcome:'CANCELLED',result:{reason:options.stop}});
+        write({session_id:stopped.id,status:stopped.status});return;
+      }
+      const {approveIteration,runIteration} = await import('../../integrations/m2/iteration-host.js');
+      if (options.approve) {
+        write(await approveIteration({controller,config,approval:readConfig(options.approve)}));
+      } else {
+        write(await runIteration({controller,config,sessionId:options.session,once:options.once==='true',python:options.python}));
+      }
+      return;
     }
     if(command==='reproduce') {
       if (options.once !== undefined && !['true','false'].includes(options.once)) throw new Error('--once must be true or false');

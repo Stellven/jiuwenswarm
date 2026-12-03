@@ -159,7 +159,7 @@ export class Controller {
     }
   }
   skillCampaign(skillRefs) {
-    const closedSessions=Object.values(this.state.sessions).filter(s=>CLOSED.has(s.status));
+    const closedSessions=Object.values(this.state.sessions).filter(s=>!s.iteration&&CLOSED.has(s.status));
     return selectImproverCampaign({ledger:this.store.events().filter(e=>e.type==='ledger'&&e.payload.factory_id===this.factoryId),
       opportunities:closedSessions.filter(s=>s.opportunityRef).map(s=>({id:this.store.resolve(s.opportunityRef).payload.id??digest(this.store.resolve(s.opportunityRef).payload),closed_at:s.closedAt??null})),
       closedSessions,profile:this.profile,level:this.state.level,
@@ -203,7 +203,7 @@ export class Controller {
     const started=this.now(),end=Date.parse(deadline);
     ensure(Number.isFinite(end)&&end>started&&end<=started+limits.timeout_ms&&end<=Date.parse(b.expires_at),'DEADLINE_EXCEEDED','Invocation deadline must fit timeout and budget expiry');
     const session=sessionId?this._session(sessionId):null;
-    if(session){ensure(!CLOSED.has(session.status)&&!session.paused&&session.scope===scope,'SESSION_CLOSED','Model invocation requires an active matching session');if(role!=='orchestrator')ensure(session.diagnostic!==true,'AUTONOMY_REQUIRED','Diagnostic sessions cannot authorize proposer or critic roles');this._pins(session);if(skillRef)ensure(session.improverRefs.some(ref=>same(ref,skillRef)),'UNFROZEN_SESSION','Model skill must match pinned session');if(role!=='orchestrator')ensure(typeof actorIdentity==='string'&&actorIdentity===session.profile.actor_identities[role],'MODEL_ACTOR_MISMATCH','Model actor must match frozen session role');}
+    if(session){ensure(!session.iteration,'AUTONOMY_REQUIRED','Private screening uses its own bounded prepaid attempt path');ensure(!CLOSED.has(session.status)&&!session.paused&&session.scope===scope,'SESSION_CLOSED','Model invocation requires an active matching session');if(role!=='orchestrator')ensure(session.diagnostic!==true,'AUTONOMY_REQUIRED','Diagnostic sessions cannot authorize proposer or critic roles');this._pins(session);if(skillRef)ensure(session.improverRefs.some(ref=>same(ref,skillRef)),'UNFROZEN_SESSION','Model skill must match pinned session');if(role!=='orchestrator')ensure(typeof actorIdentity==='string'&&actorIdentity===session.profile.actor_identities[role],'MODEL_ACTOR_MISMATCH','Model actor must match frozen session role');}
     const share=scope==='improver'?b.improver_share:1-b.improver_share;
     ensure(b.spent.tokens<b.tokens&&b.partitions[scope].tokens<b.tokens*share,'BUDGET_EXHAUSTED','Post-call token stop threshold reached');
     this._commit(()=>{
@@ -268,6 +268,7 @@ export class Controller {
     this._checkActiveSkillPins(input.improverRefs);
     const target=resolved.targetRef.payload,p=resolved.profileRef.payload;
     ensure(resolved.targetRef.kind==='target'&&resolved.profileRef.kind==='target_profile','INVALID_REFERENCE_KIND','Target and target profile required');
+    ensure(target.effect_class!=='private_development_only','AUTONOMY_REQUIRED','A private screening target has no standard change or qualification authority');
     for(const key of ['mandatory_tests','objective','margins','guards','splits','limits']) ensure(p[key]!==null && p[key]!==undefined && (typeof p[key]!=='object'||Object.keys(p[key]).length),'UNSET_PROFILE',`Target profile lacks ${key}`);
     const checkUnset=v=>{ ensure(v!==null && v!==undefined && !(typeof v==='string'&&(/<[^>]+>/.test(v)||v==='unset')),'UNSET_PROFILE','Profile contains an unset rule'); if(v&&typeof v==='object') Object.values(v).forEach(checkUnset); }; checkUnset(p);
     ensure(p.scoring_extensions_accepted===true || p.scoring_extensions==='disabled','UNRESOLVED_SCORING','Target scoring must explicitly accept or disable proposed extensions before scoring');
@@ -293,8 +294,8 @@ export class Controller {
       ensure(target.mutable_paths.length===1&&target.mutable_paths.every(p=>new RegExp(`^rsi/skills/${skill.name}\\.v[0-9.]+\\.md$`).test(p.replaceAll('\\','/'))),'PROTECTED_PATH','Skill campaigns can change only their named skill file');
     }
     const id=target.object_id??input.targetRef.id,judges=target.judge_ids??[];
-    ensure(!open.some(s=>s.objectId===id||s.judges.includes(id)||judges.includes(s.objectId)),'OVERLAPPING_TARGET_JUDGE','Target or its judge already in an overlapping session');
-    const prior=Object.values(this.state.sessions).filter(s=>s.objectId===id&&s.symptom===input.symptom);
+    ensure(!open.some(s=>s.objectId===id||s.judges?.includes(id)||judges.includes(s.objectId)),'OVERLAPPING_TARGET_JUDGE','Target or its judge already in an overlapping session');
+    const prior=Object.values(this.state.sessions).filter(s=>!s.iteration&&s.objectId===id&&s.symptom===input.symptom);
     ensure(!prior.some(s=>s.status==='NO_IMPROVEMENT'&&same(s.diagnosisRef??null,input.diagnosisRef??null)),'NEW_DIAGNOSIS_REQUIRED','Same target and symptom requires new diagnosis');
     const s={...clone(input),startedAt:new Date(this.now()).toISOString(),budgetRef:clone(this.state.budgetRef),scope,status:'prepared',target:clone(target),profile:clone(p),objectId:id,judges:clone(judges),standing:null,eligibleForAutonomy:true,spent:Object.fromEntries(RESOURCES.map(k=>[k,0])),attempts:[],noProgress:0,paused:false};
     s.memoryProvenance=this.#memory.provenance(s);this._commit(()=>{this.state.sessions[s.id]=s;}); return deepFreeze(clone(s));
@@ -343,7 +344,7 @@ export class Controller {
   }
   reviseChange(id,change) {const s=this._session(id);ensure(s.status==='critic_rejected','WRONG_TRANSITION','Only critic rejection permits repair');ensure(s.attempts.length<=this.profile.critic.max_repairs,'REPAIR_LIMIT','Critic repair limit reached');this._commit(()=>{this._session(id).status='prepared';delete this._session(id).closedAt;this._session(id).critic=null;});return this.proposeChange(id,change);}
   retryCriticRevision(id,change) {return this.reviseChange(id,change);}
-  recordNoProgress(id,{stronger=false}={}) {const s=this._session(id);ensure(!CLOSED.has(s.status),'SESSION_CLOSED','Session closed');this._commit(()=>{const current=this._session(id);current.noProgress=stronger?0:current.noProgress+1;if(current.noProgress>=this.profile.component_qualification.max_no_progress){current.status='NO_IMPROVEMENT';current.closedAt=new Date(this.now()).toISOString();if(current.change)this._ledger(current,'NO_IMPROVEMENT','No-progress stop rule');}});}
+  recordNoProgress(id,{stronger=false}={}) {const s=this._session(id);ensure(!s.iteration,'WRONG_TRANSITION','Private screening uses its own bounded stop rules');ensure(!CLOSED.has(s.status),'SESSION_CLOSED','Session closed');this._commit(()=>{const current=this._session(id);current.noProgress=stronger?0:current.noProgress+1;if(current.noProgress>=this.profile.component_qualification.max_no_progress){current.status='NO_IMPROVEMENT';current.closedAt=new Date(this.now()).toISOString();if(current.change)this._ledger(current,'NO_IMPROVEMENT','No-progress stop rule');}});}
   criticReview(id,review) {
     const s=this._session(id); ensure(s.status==='changed','WRONG_TRANSITION','Critic requires changed session');
     ensure(review?.producer?.role==='critic' && review.producer.id===s.profile.actor_identities.critic && review.producer.id!==s.change.proposer_id,'CRITIC_SEPARATION','Frozen independent critic identity required');
@@ -352,7 +353,7 @@ export class Controller {
   }
   beginEvaluation(id,{livenessRef}={}) { const s=this._session(id); ensure(s.status==='critic_passed','WRONG_TRANSITION','Evaluation needs critic pass');ensure(livenessRef,'LIVENESS_REQUIRED','Independent liveness evidence required');const evidence=this.store.resolve(livenessRef);ensure(evidence.kind==='evidence_bundle'&&['lab','referee','custodian'].includes(evidence.producer.role)&&evidence.factory_id===this.factoryId&&same(evidence.payload.child_ref,s.change.child_ref)&&evidence.payload.liveness_passed===true,'LIVENESS_REQUIRED','Liveness evidence must independently identify exact child'); this._commit(()=>{const current=this._session(id);this.#memory.begin(current);current.status='evaluating';current.livenessRef=clone(livenessRef);}); }
   pinEvaluationEvidence(id,evidenceRef,stage='component') { const s=this._session(id);ensure(stage==='component'?s.status==='evaluating':s.standing==='rsi_sandbox','WRONG_TRANSITION','Evidence needs active evaluation');const evidence=this.store.resolve(evidenceRef);ensure(evidence.kind==='evidence_bundle' && ['lab','referee','custodian'].includes(evidence.producer.role),'EVIDENCE_PROVENANCE','Independent evidence bundle required');ensure(evidence.factory_id===this.factoryId,'FACTORY_MISMATCH','Evidence factory mismatch');this._commit(()=>{const current=this._session(id);current.evidencePins??={};ensure(!current.evidencePins[stage] || same(current.evidencePins[stage],evidenceRef),'FROZEN_EVIDENCE','Evaluation evidence already frozen');current.evidencePins[stage]=clone(evidenceRef);}); }
-  finishSession(id,outcome,details={}) { const s=this._session(id); ensure(!CLOSED.has(s.status)&&CLOSED.has(outcome)&&outcome!=='QUALIFIED','WRONG_TRANSITION','Invalid terminal transition; qualification needs attestation'); this._commit(()=>{const current=this._session(id); current.status=outcome;current.closedAt=new Date(this.now()).toISOString();current.result=clone(details);if(current.change)this._ledger(current,outcome,details.reason??outcome);if(outcome==='SECURITY_HALTED')this._drop(outcome);}); }
+  finishSession(id,outcome,details={}) { const s=this._session(id); ensure(!s.iteration,'WRONG_TRANSITION','Private screening uses its own terminal transitions'); ensure(!CLOSED.has(s.status)&&CLOSED.has(outcome)&&outcome!=='QUALIFIED','WRONG_TRANSITION','Invalid terminal transition; qualification needs attestation'); this._commit(()=>{const current=this._session(id); current.status=outcome;current.closedAt=new Date(this.now()).toISOString();current.result=clone(details);if(current.change)this._ledger(current,outcome,details.reason??outcome);if(outcome==='SECURITY_HALTED')this._drop(outcome);}); }
   async _attestation(s,q,stage) {
     if(s.verifiedQualifications?.[stage]?.digest===digest(q)) return clone(s.verifiedQualifications[stage].qualification);
     ensure(this.boundary?.verifyAttestation,'REFEREE_UNAVAILABLE','Independent attestation verifier required');
@@ -392,7 +393,7 @@ export class Controller {
     this.state.activeSkillRefs??={};
     ensure(!this.state.activeSkillRefs[skill.name]||same(this.state.activeSkillRefs[skill.name],s.target.skill_ref),'STALE_SKILL_PARENT','Active parent changed during campaign');
     const count=this.profile.improver.probation_sessions;
-    const baseline=Object.values(this.state.sessions).filter(x=>x.scope==='factory'&&!x.diagnostic&&CLOSED.has(x.status)&&x.improverRefs.some(r=>same(r,s.target.skill_ref))).sort((a,b)=>Date.parse(a.closedAt)-Date.parse(b.closedAt)||a.id.localeCompare(b.id)).slice(-count);
+    const baseline=Object.values(this.state.sessions).filter(x=>x.scope==='factory'&&!x.diagnostic&&!x.iteration&&CLOSED.has(x.status)&&x.improverRefs.some(r=>same(r,s.target.skill_ref))).sort((a,b)=>Date.parse(a.closedAt)-Date.parse(b.closedAt)||a.id.localeCompare(b.id)).slice(-count);
     s.skillProbation={parentSkillRef:s.target.skill_ref,childSkillRef:child.skill_ref,baselineSessionIds:baseline.map(x=>x.id),existingSessionIds:Object.keys(this.state.sessions),minSessions:count};
     this.state.activeSkillRefs[skill.name]=child.skill_ref;
     // A skill version change makes prior memory advisory until revalidated.
@@ -421,7 +422,7 @@ export class Controller {
       this._commit(()=>{this._session(id).probationVerification={digest:digest(attestation),evidenceRef};delete this._session(id).probationVerificationPending;});
     }
     const baselineSessions=window.baselineSessionIds.map(key=>this._session(key));
-    const probationSessions=Object.values(this.state.sessions).filter(x=>x.scope==='factory'&&!x.diagnostic&&!window.existingSessionIds.includes(x.id)&&CLOSED.has(x.status)&&x.improverRefs.some(r=>same(r,window.childSkillRef))).sort((a,b)=>Date.parse(a.closedAt)-Date.parse(b.closedAt)||a.id.localeCompare(b.id)).slice(0,window.minSessions);
+    const probationSessions=Object.values(this.state.sessions).filter(x=>x.scope==='factory'&&!x.diagnostic&&!x.iteration&&!window.existingSessionIds.includes(x.id)&&CLOSED.has(x.status)&&x.improverRefs.some(r=>same(r,window.childSkillRef))).sort((a,b)=>Date.parse(a.closedAt)-Date.parse(b.closedAt)||a.id.localeCompare(b.id)).slice(0,window.minSessions);
     let result=validateImproverProbation(evidence.payload.probation,{...window,baselineSessions,probationSessions});
     ensure(typeof attestation.guards_passed==='boolean','WATCH_EVIDENCE_REQUIRED','Signed probation guards are required');
     if(!attestation.guards_passed)result={...result,status:'regressed',reason:'Signed probation guard regression'};
@@ -446,6 +447,7 @@ export class Controller {
   charge({scope='factory',cost,sessionId,reservationId}) {
     this._commit(()=>{
       const session=sessionId?this._session(sessionId):{scope,spent:Object.fromEntries(RESOURCES.map(k=>[k,0]))};
+      ensure(!session.iteration,'AUTONOMY_REQUIRED','Private screening charges only bounded attempt reservations');
       ensure(['factory','improver'].includes(session.scope),'MIXED_SCOPE','Unknown budget partition');
       this._reserve(session,cost);
       const entry={factory_id:this.factoryId,session_id:sessionId??null,scope:session.scope,cost};
@@ -477,7 +479,7 @@ export class Controller {
     const {idempotencyKey:key,sessionId,operation,inputs,cost,deadline,splitHandles=[]}=request;
     ensure(typeof key==='string'&&key.length,'INVALID_INPUT','Idempotency key required'); ensure(!this.state.operations[key],'REPEATED_OPERATION','Operation already committed; reconcile by its key');
     ensure(Object.hasOwn(OP_LEVEL,operation),'UNSUPPORTED','Operation not dispatchable');this._level(OP_LEVEL[operation]);this._verified(operation);
-    const s=newSession??this._session(sessionId);ensure(!CLOSED.has(s.status)||['promote','roll_back','submit_factory_attempt','admit_child','request_qualification'].includes(operation),'SESSION_CLOSED','Session is closed');this._pins(s);if(s.diagnostic)ensure(operation==='submit_lab_experiment'||operation==='cancel_operation','AUTONOMY_REQUIRED','Diagnostic sessions cannot change objects');
+    const s=newSession??this._session(sessionId);ensure(!s.iteration,'AUTONOMY_REQUIRED','Private screening cannot authorize a protected Factory operation');ensure(!CLOSED.has(s.status)||['promote','roll_back','submit_factory_attempt','admit_child','request_qualification'].includes(operation),'SESSION_CLOSED','Session is closed');this._pins(s);if(s.diagnostic)ensure(operation==='submit_lab_experiment'||operation==='cancel_operation','AUTONOMY_REQUIRED','Diagnostic sessions cannot change objects');
     ensure(Date.parse(deadline)>this.now(),'DEADLINE_EXCEEDED','Future deadline required'); ensure(Array.isArray(inputs),'INVALID_INPUT','Exact input references required');inputs.forEach(r=>this.store.resolve(r));
     ensure(inputs.some(r=>same(r,s.targetRef)),'INPUT_PIN_MISMATCH','Operation inputs must include the exact frozen parent target');
     if(operation==='request_qualification') {ensure(s.status==='evaluating'||(s.status==='QUALIFIED'&&s.standing==='rsi_sandbox'),'WRONG_TRANSITION','Qualification dispatch needs critic and liveness pass or sandbox confirmation');ensure(cost?.hidden_loop_queries>0,'HIDDEN_QUERY_UNRESERVED','Independent hidden evaluation must reserve its query cost');ensure(splitHandles.length>0,'UNFROZEN_SPLIT','Qualification split handle required');for(const handle of splitHandles)ensure(Object.values(s.profile.splits).some(value=>same(value,handle.id)||same(value,handle)),'UNFROZEN_SPLIT','Qualification split not in frozen target profile');}

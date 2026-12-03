@@ -199,7 +199,7 @@ function projectCell(selected, { trace, discovered }, observer, semantics) {
   };
 }
 
-function measuredMetric(result, semantics, conditions, name) {
+export function measuredMetric(result, semantics, conditions, name) {
   const { aggregation } = semantics;
   const samples = result.samples ?? [];
   const valid = value => Number.isFinite(value) && value >= 0;
