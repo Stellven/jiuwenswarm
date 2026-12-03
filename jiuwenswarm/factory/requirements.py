@@ -199,6 +199,27 @@ def scope_parts(document):
     return changed, relied_on, parts
 
 
+def is_pure_build_or_delivery_task(document) -> bool:
+    """True when ``document`` specifies a build/delivery/bring-up/characterize run with zero source code changes."""
+    if not isinstance(document, dict):
+        return False
+    changed_parts, _, all_parts = scope_parts(document)
+    if changed_parts or objective_terms(document):
+        return False
+    obs = obligations_list(document)
+    if any(isinstance(o.get('deliverable'), dict) and o['deliverable'].get('kind') == 'source_change' for o in obs):
+        return False
+    scope = document.get('scope')
+    if isinstance(scope, dict):
+        means = str(scope.get('means') or '').strip().lower()
+        if means == 'none' or ('parts' in scope and len(all_parts) == 0):
+            return True
+        if len(changed_parts) == 0:
+            return True
+    obj_kind = str(objective_info(document).get('kind') or '').strip().lower()
+    return obj_kind in {'deliver', 'characterize'}
+
+
 def stays_info(document) -> list[dict]:
     """Extract preserved invariants (``stays``) from ``scope.parts[*].stays`` and top-level/objective ``stays``."""
     if not isinstance(document, dict):
@@ -390,36 +411,93 @@ def is_stale_description_status(status: str | None) -> bool:
     return any(tok in low for tok in ('stale', 'outdated', 'mismatch', 'unknown', 'unverified', 'missing', 'behind', 'drift'))
 
 
+_FORMAT_MEDIA_TYPES = {
+    'md': 'text/markdown',
+    'txt': 'text/plain',
+    'pdf': 'application/pdf',
+    'json': 'application/json',
+    'jsonl': 'application/x-ndjson',
+    'csv': 'text/csv',
+}
+_SHA256_RE = re.compile(r'^[a-f0-9]{64}$')
+
+
+def _clean_sha256(value) -> str | None:
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if _SHA256_RE.fullmatch(low):
+            return low
+    return None
+
+
 def workspace_resources_info(document) -> list[dict]:
-    """Normalize optional ``workspace_resources`` / ``local_workspace`` declarations into host-free descriptors."""
+    """Normalize ``workspace_resources`` / ``local_workspace`` (PR #31 + legacy shapes) into host-free descriptors."""
     if not isinstance(document, dict):
         return []
     subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
+    engine_block = subject.get('engine') if isinstance(subject.get('engine'), dict) else {}
     raw = (
         document.get('workspace_resources')
         or document.get('local_workspace')
         or subject.get('workspace_resources')
         or subject.get('local_workspace')
+        or engine_block.get('local_workspace')
     )
-    items: list[tuple[str | None, dict]] = []
+    items: list[tuple[str | None, str | None, dict]] = []
     if isinstance(raw, dict):
-        if 'resources' in raw and isinstance(raw['resources'], list):
+        has_pr31_sections = any(k in raw for k in ('documents', 'datasets', 'code_dir'))
+        if has_pr31_sections:
+            if isinstance(raw.get('documents'), list):
+                for entry in raw['documents']:
+                    if isinstance(entry, dict):
+                        items.append((None, 'document', entry))
+            if isinstance(raw.get('datasets'), list):
+                for entry in raw['datasets']:
+                    if isinstance(entry, dict):
+                        items.append((None, 'dataset', entry))
+            code_dir_raw = raw.get('code_dir')
+            if isinstance(code_dir_raw, dict):
+                items.append((None, 'code_dir', code_dir_raw))
+            elif isinstance(code_dir_raw, list):
+                for entry in code_dir_raw:
+                    if isinstance(entry, dict):
+                        items.append((None, 'code_dir', entry))
+            for k, entry in raw.items():
+                if k in {'documents', 'datasets', 'code_dir', 'resources'}:
+                    continue
+                if isinstance(entry, dict):
+                    items.append((str(k), None, entry))
+        elif 'resources' in raw and isinstance(raw['resources'], list):
             for entry in raw['resources']:
                 if isinstance(entry, dict):
-                    items.append((None, entry))
+                    items.append((None, None, entry))
+        elif 'resource_id' in raw and 'id' not in raw:
+            items.append((str(raw['resource_id']), 'code_dir', {**raw, 'id': raw['resource_id']}))
         else:
             for k, entry in raw.items():
                 if isinstance(entry, dict):
-                    items.append((str(k), entry))
+                    items.append((str(k), None, entry))
     elif isinstance(raw, list):
         for entry in raw:
             if isinstance(entry, dict):
-                items.append((None, entry))
+                items.append((None, None, entry))
+
+    supplied_by_res: dict[str, dict[str, str]] = {}
+    for need_item in open_info(document)['needs']:
+        nid = str(need_item.get('id') or '').strip()
+        sup = need_item.get('supplied')
+        if isinstance(sup, dict) and sup.get('resource_id'):
+            s_rid = str(sup['resource_id']).strip()
+            s_stat = str(sup.get('status') or '').strip()
+            supplied_by_res[s_rid] = {'need_id': nid, 'status': s_stat}
+            norm_s_rid = re.sub(r'[^A-Za-z0-9._-]+', '_', s_rid).strip('_.-')
+            if norm_s_rid:
+                supplied_by_res.setdefault(norm_s_rid, {'need_id': nid, 'status': s_stat})
 
     out: list[dict] = []
     seen: set[str] = set()
-    for idx, (key_hint, entry) in enumerate(items):
-        raw_id = str(entry.get('id') or key_hint or f'resource_{idx + 1}')
+    for idx, (key_hint, kind_hint, entry) in enumerate(items):
+        raw_id = str(entry.get('id') or entry.get('resource_id') or key_hint or f'resource_{idx + 1}')
         rid = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_id).strip('_.-') or f'resource_{idx + 1}'
         if not rid[0].isalnum():
             rid = f'r_{rid}'
@@ -427,23 +505,107 @@ def workspace_resources_info(document) -> list[dict]:
         while rid in seen:
             rid = f'{rid[:58]}_{idx + 1}'
         seen.add(rid)
+
+        resolved_kind = _safe_contract_text(str(entry.get('kind') or kind_hint or 'artifact'), kind_hint or 'artifact')
+        fmt_raw = str(entry.get('format') or '').strip().lower()
+        default_media = _FORMAT_MEDIA_TYPES.get(fmt_raw, 'application/x-directory' if resolved_kind == 'code_dir' else 'application/octet-stream')
+        desc_raw = entry.get('description') or entry.get('summary') or entry.get('note') or entry.get('scope_note') or rid
+        is_dirty = bool(entry.get('dirty', False))
+        explicit_sha = _clean_sha256(entry.get('sha256'))
+        tree_or_diff_sha = _clean_sha256(entry.get('tree_or_diff_sha256'))
+        manifest_sha = _clean_sha256(entry.get('manifest_sha256'))
+
+        if resolved_kind == 'code_dir':
+            det_sha = None if is_dirty else (explicit_sha or manifest_sha or tree_or_diff_sha)
+            is_mutable = bool(entry.get('mutable', False)) or is_dirty or (det_sha is None)
+        else:
+            det_sha = explicit_sha
+            is_mutable = bool(entry.get('mutable', False))
+
         rec: dict = {
             'id': rid,
-            'kind': _safe_contract_text(str(entry.get('kind') or 'artifact'), 'artifact'),
-            'description': _safe_contract_text(str(entry.get('description') or entry.get('summary') or rid), rid),
-            'media_type': _safe_contract_text(str(entry.get('media_type') or 'application/octet-stream'), 'application/octet-stream'),
-            'mutable': bool(entry.get('mutable', False)),
+            'kind': resolved_kind,
+            'description': _safe_contract_text(str(desc_raw), rid),
+            'media_type': _safe_contract_text(str(entry.get('media_type') or default_media), default_media),
+            'mutable': is_mutable,
         }
+        if entry.get('role'):
+            rec['role'] = _safe_contract_text(str(entry['role']), '')
+        if fmt_raw:
+            rec['format'] = _safe_contract_text(fmt_raw, '')
+        if entry.get('note'):
+            rec['note'] = _safe_contract_text(str(entry['note']), '')
+        if entry.get('scope_note'):
+            rec['scope_note'] = _safe_contract_text(str(entry['scope_note']), '')
+
         if entry.get('repo_path'):
             clean_rel = str(entry['repo_path']).lstrip('/').replace('\\', '/')
             if not contract_v2.HOST_PATH.search(clean_rel) and re.fullmatch(r'[A-Za-z0-9._-][A-Za-z0-9._/-]*', clean_rel):
                 rec['repo_path'] = clean_rel
-        if isinstance(entry.get('sha256'), str) and re.fullmatch(r'[a-f0-9]{64}', entry['sha256'].lower()):
-            rec['sha256'] = entry['sha256'].lower()
-        if isinstance(entry.get('size'), int) and entry['size'] >= 0:
-            rec['size'] = entry['size']
-        if entry.get('for_need'):
-            rec['for_need'] = _safe_contract_text(str(entry['for_need']), rid)
+
+        if det_sha:
+            rec['sha256'] = det_sha
+
+        raw_size = entry.get('size_bytes') if entry.get('size_bytes') is not None else entry.get('size')
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+            rec['size_bytes'] = raw_size
+            rec['size'] = raw_size
+        elif resolved_kind == 'code_dir' and not is_mutable and det_sha:
+            rec['size'] = 0
+
+        for int_field in ('page_count', 'char_count', 'record_count', 'changed_files_count', 'file_count'):
+            val = entry.get(int_field)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                rec[int_field] = val
+        if entry.get('top_level_type'):
+            rec['top_level_type'] = _safe_contract_text(str(entry['top_level_type']), '')
+        for list_field in ('columns', 'keys_preview'):
+            if isinstance(entry.get(list_field), list):
+                rec[list_field] = [_safe_contract_text(str(x), '') for x in entry[list_field] if str(x).strip()]
+
+        if resolved_kind == 'code_dir' or any(k in entry for k in ('is_git', 'head_commit', 'dirty', 'tree_or_diff_sha256', 'manifest_sha256')):
+            if 'is_git' in entry:
+                rec['is_git'] = bool(entry['is_git'])
+            if 'dirty' in entry:
+                rec['dirty'] = is_dirty
+            for git_str_field in ('head_commit', 'branch', 'origin_url'):
+                if entry.get(git_str_field):
+                    rec[git_str_field] = _safe_contract_text(str(entry[git_str_field]), '')
+            if tree_or_diff_sha:
+                rec['tree_or_diff_sha256'] = tree_or_diff_sha
+            if manifest_sha:
+                rec['manifest_sha256'] = manifest_sha
+
+        sup_meta = supplied_by_res.get(raw_id) or supplied_by_res.get(rid) or {}
+        raw_need = entry.get('satisfies_need') or entry.get('for_need') or sup_meta.get('need_id')
+        if raw_need:
+            safe_need = _safe_contract_text(str(raw_need), rid)
+            rec['satisfies_need'] = safe_need
+            rec['for_need'] = safe_need
+
+        usage_scope = str(entry.get('usage_scope') or '').strip()
+        if usage_scope:
+            rec['usage_scope'] = _safe_contract_text(usage_scope, '')
+        is_smoke = bool(entry['is_smoke_fixture']) if 'is_smoke_fixture' in entry else False
+        if 'is_smoke_fixture' in entry or is_smoke:
+            rec['is_smoke_fixture'] = is_smoke
+        supplied_status = str(sup_meta.get('status') or '').strip()
+        if supplied_status:
+            rec['supplied_status'] = _safe_contract_text(supplied_status, '')
+
+        if is_smoke or usage_scope == 'smoke_only' or supplied_status == 'smoke_only':
+            rec['qualification_status'] = 'smoke_only'
+            rec['production_eligible'] = False
+        elif usage_scope == 'partial' or supplied_status == 'partial':
+            rec['qualification_status'] = 'partial'
+            rec['production_eligible'] = False
+        elif supplied_status == 'needs_qualification' or usage_scope == 'needs_qualification':
+            rec['qualification_status'] = 'needs_qualification'
+            rec['production_eligible'] = False
+        else:
+            rec['qualification_status'] = usage_scope or 'eligible'
+            rec['production_eligible'] = True
+
         out.append(rec)
     return out
 
@@ -706,7 +868,14 @@ def to_contract(document):
     if not covers:
         covers = [safe_obj[:300]]
 
-    excludes_list = [n for n in [_safe_contract_text(n, '') for n in ec['operational_notes'] if str(n or '').strip()] if n][:2]
+    safe_op_notes = [
+        cleaned
+        for raw_n in ec['operational_notes']
+        if str(raw_n or '').strip()
+        for cleaned in (_safe_contract_text(raw_n, ''),)
+        if cleaned
+    ]
+    excludes_list: list[str] = []
     for s in stays:
         s_txt = _safe_contract_text(f"Preserved boundary ({s['summary']})", '')
         if s_txt and s_txt not in excludes_list:
@@ -754,6 +923,19 @@ def to_contract(document):
         provenance_notes.append(_safe_contract_text(f"Engine description status: {engine['description_status']}", 'Engine description status recorded.'))
     if acted_through['status']:
         provenance_notes.append(_safe_contract_text(f"Acted-through status: {acted_through['status']}", 'Acted-through status recorded.'))
+    for op_note in safe_op_notes:
+        note_entry = _safe_contract_text(f'Operational note: {op_note}', '')
+        if note_entry and note_entry not in provenance_notes:
+            provenance_notes.append(note_entry)
+
+    exec_notes_base = 'Planned from intent.contract/2 YAML; executable downstream contract envelope.'
+    if safe_op_notes:
+        exec_notes = _safe_contract_text(
+            f"{exec_notes_base} Operational constraints: {'; '.join(safe_op_notes)}"[:1000],
+            exec_notes_base,
+        )
+    else:
+        exec_notes = exec_notes_base
 
     extensions: dict = {
         'factory.intent-seam': _sanitize_extension_value({
@@ -763,6 +945,7 @@ def to_contract(document):
             'open': op,
             'misfit': misfit,
             'acted_through': acted_through,
+            'operational_notes': safe_op_notes,
             'engine_description_status': engine['description_status'],
             'engine_description_stale': is_stale_description_status(engine['description_status']),
         }),
@@ -775,11 +958,15 @@ def to_contract(document):
         })
         for r in ws_resources:
             if not r.get('mutable') and 'sha256' in r and 'size' in r:
+                desc = r['description']
+                if r.get('production_eligible') is False:
+                    q_tag = r.get('qualification_status') or 'unqualified'
+                    desc = _safe_contract_text(f'[NON-PRODUCTION:{q_tag}] {desc}', desc)
                 entry_in = {
                     'media_type': r['media_type'],
                     'sha256': r['sha256'],
                     'size': r['size'],
-                    'description': r['description'],
+                    'description': desc,
                 }
                 if r.get('repo_path'):
                     entry_in['repo_path'] = r['repo_path']
@@ -828,7 +1015,7 @@ def to_contract(document):
         'acceptance': {'rules': acceptance_rules},
         'execution': {
             'by': 'lab_agent',
-            'notes': 'Planned from intent.contract/2 YAML; executable downstream contract envelope.',
+            'notes': exec_notes,
         },
         'provenance': {
             'notes': provenance_notes,
@@ -893,6 +1080,7 @@ def ids(document):
         'bound_ids': [str(o['id']) for o in obs if o.get('form') == 'bound'],
         'report_ids': [str(o['id']) for o in obs if o.get('form') == 'report'],
         'review_ids': [str(o['id']) for o in obs if o.get('judged_by') == 'review'],
+        'no_code_change': is_pure_build_or_delivery_task(document),
     }
 
 

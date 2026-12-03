@@ -184,7 +184,6 @@
         "held_equal": {"type": "array", "items": {"type": "string"}},
         "observed": {
           "type": "object",
-          "minProperties": 1,
           "additionalProperties": {
             "type": "object",
             "additionalProperties": true,

@@ -49,7 +49,7 @@ contracts, proves static checks and internal 2-pass TLC, and outputs verified st
 Reply with one JSON object (a factory.plan-ir/1) and nothing else."""
 
 RULES = """How to decide (Task-Driven Decoupled Planning):
-1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead).
+1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead). When selection.no_code_change is true (scope.parts has no changed engine parts), do NOT select or bind any feature/analysis capsules (weights.*, observability.*, analysis.*, etc.) and do NOT emit integrate/merge/tune steps; design a pure build/delivery DAG (inspect_engine -> build_candidate -> optional measure/accept/report -> deliver) using only factory.* helpers.
 2. Capability gap escalation: if any changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: When selection.missing_capabilities is empty and every changed part is already resolved in selection.cc_resolution.part_to_capsule, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notesâ€”handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
 3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every resolved part/unit whose bound capsule has a hardware risk in selection.risks. When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
 4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units are active (never pick an option absent from selection.merge_options); omit when 0 or 1. Declare a single combine step (id="combine", kind="merge") depending on the integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
@@ -81,7 +81,17 @@ def _write(path, value):
 
 def build_prompt(task_input, selection, feedback=None, *, catalog=None):
     offered = dict(selection, defaults=plan_compile.DEFAULT_LIMITS)
-    cc_view = plan_catalog.prompt_view(catalog or plan_catalog.load())
+    loaded_cat = catalog or plan_catalog.load()
+    if selection.get('no_code_change'):
+        offered['rejected'] = []
+        filtered_caps = {
+            cid: cap
+            for cid, cap in loaded_cat['capsules'].items()
+            if cid in plan_ir.PURE_BUILD_ALLOWED_CCS
+        }
+        cc_view = plan_catalog.prompt_view(dict(loaded_cat, capsules=filtered_caps))
+    else:
+        cc_view = plan_catalog.prompt_view(loaded_cat)
     doc_blocks = (plan_ir.__doc__ or '').strip().split('\n\n', 2)
     ir_doc = doc_blocks[2] if len(doc_blocks) > 2 else (plan_ir.__doc__ or '').strip()
     parts = [RULES,

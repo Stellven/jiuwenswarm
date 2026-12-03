@@ -217,6 +217,7 @@ class FactoryPlannerService:
         from jiuwenswarm.factory import intent_compiler
         import yaml
         entries = dict(req.shipped_with_raw())
+        official_ids = set(intent_compiler.OFFICIAL_TASK_ORDER)
         examples_root = intent_compiler.ontology_root() / 'compiler' / 'examples'
         if examples_root.is_dir():
             for folder in sorted(p for p in examples_root.iterdir() if p.is_dir()):
@@ -229,7 +230,7 @@ class FactoryPlannerService:
                 except (OSError, yaml.YAMLError):
                     continue
                 cid = req.input_id(doc)
-                if isinstance(doc, dict) and cid and cid not in entries:
+                if isinstance(doc, dict) and cid in official_ids and cid not in entries:
                     entries[cid] = (doc, raw_yaml, f'{folder.name}/contract.yaml')
         return entries
 
