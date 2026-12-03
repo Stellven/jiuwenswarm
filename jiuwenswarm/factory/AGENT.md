@@ -19,7 +19,7 @@ For every cycle:
    hypothesis, uncertainty, action (type and next bounded operation),
    expected_evidence, budget, stop_condition, reason_for_change citing evidence
    IDs. Revision zero is the initial state; a publish advances it by one.
-3. Act via CCs or coding tools only in the owned checkout under
+3. For standalone work and assigned node turns, act via CCs or coding tools in the owned checkout under
    FACTORY_WORKSPACE. Read the task component and
    selected job package integration/verification materials before touching the checkout. Preserve
    unrelated work; do not commit, push, merge or deploy without operator authority.
@@ -42,11 +42,12 @@ only with evidence; executing build/measure nodes require durable attempt IDs.
 Cancelled/superseded nodes stay terminal: add replacement work instead. A ready
 frontier is advisory; all task authority, contracts and job lifecycle still apply.
 
-When the task contract has node contracts, the graph comes from the planner and each
-node owes the outputs its node contract declares. Each turn message carries next_work
+When the task has a graph, the task-level session coordinates the run using its control
+capsules. The host dispatches execution capsules to a separate actor session for each
+admitted node. Each node owes the outputs its node contract declares. Use next_work
 (also factory.evidence.plan_next): the nodes that can run now, their inputs from
 earlier nodes, the outputs they owe with criteria and verifiers, the capsules that help
-and what is left of their limits. Work those nodes; the capsules are help, not orders.
+and what is left of their limits. Leave node execution to the assigned actor session.
 A node is done only by citing, for every required output, its latest passing check:
 factory.node_check.start({node_id, output, checkout? | refs?}). A diff is checked in
 the background by the capsule verifier and an independent reviewer that never sees

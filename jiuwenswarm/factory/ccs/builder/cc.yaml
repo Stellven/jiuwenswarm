@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.builder
-version: 1.3.1
+version: 1.3.3
 materials:
   checker:
     path: CHECKER.md
@@ -106,3 +106,9 @@ capabilities:
     - python
     changes:
     - process.exec
+  inspect_checkout:
+    does: Measure the original task checkout under agent-workspace after a successful build by this node. Cite the returned observation artifact when the node requires source preservation.
+    takes: {attempt_id: text}
+    gives: {artifact_id: text, measurement: json}
+    needs: [python]
+    changes: [workspace.read]

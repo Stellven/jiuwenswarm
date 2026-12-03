@@ -242,6 +242,10 @@ def engine_section(oci_layout=None, platform=None, requires=None, executable=Non
                 entries.extend(nested.get('manifests') or [])
                 continue
             plat = entry.get('platform') or {}
+            if platform is not None and not plat:
+                # Docker image save can omit this descriptor field.
+                candidate = _payload_json(_oci_blob(layout, entry['digest']))
+                plat = _payload_json(_oci_blob(layout, candidate['config']['digest']))
             if plat.get('architecture') == 'unknown':
                 continue  # attestation manifests
             if platform is None or (plat.get('os'), plat.get('architecture')) == tuple(platform.split('/')[:2]):
@@ -253,6 +257,8 @@ def engine_section(oci_layout=None, platform=None, requires=None, executable=Non
         manifest = _payload_json(manifest_path)
         config_path = _oci_blob(layout, manifest['config']['digest'])
         config = _payload_json(config_path)
+        if platform and (config.get('os'), config.get('architecture')) != tuple(platform.split('/')[:2]):
+            raise ValueError('The OCI config differs from the requested platform')
         section['manifest'] = dict(digest=chosen['digest'], size=manifest_path.stat().st_size,
                                    media_type=chosen.get('mediaType', MEDIA['oci-manifest']))
         section['config'] = dict(digest=manifest['config']['digest'], size=manifest['config']['size'])

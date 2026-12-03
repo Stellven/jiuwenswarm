@@ -17,6 +17,94 @@ from test_node_kit_fixtures import RoleReviewer, contract_capsules  # noqa: F401
 from test_scheduler_revise import fail, revised_final
 
 
+@pytest.mark.parametrize(('selector', 'disposition'), [
+    (f'cc:{CC}', 'retry'), ('node', 'retry'), ('node', 'missing_packet'), ('node', 'reopened'),
+])
+def test_interrupted_first_review_recovers_only_after_deadline_and_without_a_worker_lock(
+        store, tmp_path, ccs, checkout, monkeypatch, selector, disposition):
+    import fcntl
+    from types import SimpleNamespace
+
+    document = tiny_nodes()
+    first = document['nodes'][0]
+    first['stage'] = 'preliminary'
+    first['ccs'][0]['checker']['tools'] = []
+    task_id, node_id = 'lost-review', first['node_id']
+    store.create_task(dict(task_id=task_id, objective='recover review', contract_id=write_contract(tmp_path, document)))
+    seed_plan(store, store.get_task(task_id))
+    final = scheduler.finalize(store, task_id, node_id, node_finalize.draft_final(first), 'bind the capsule')
+    assert final['admitted'], final
+    (checkout / 'a.c').write_text('int a = 1;\n')
+    candidates = {'change': {'checkout': str(checkout)}}
+    checks = node_check.NodeChecks(store, reviewer=RoleReviewer())
+    if selector == 'node':
+        assert checks.start(task_id, node_id, f'cc:{CC}', candidates=candidates,
+                            step_claim='Update the source', background=False)['passed']
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupted(*args, **kwargs):
+        raise Interrupted
+
+    monkeypatch.setattr(node_check, '_spawn', interrupted)
+    with pytest.raises(Interrupted):
+        checks.start(task_id, node_id, selector, candidates=candidates, background=True,
+                     step_claim=None if selector == 'node' else 'Update the source')
+    graph_node = next(n for n in plan_get(store, task_id)['nodes'] if n['node_id'] == node_id)
+    reservation, = node_check.requests_for(store, task_id, graph_node, selector)
+    check_id = f'{reservation["key"]}-{reservation["seq"]}'
+    work = checks._root() / check_id
+    assert (work / 'request.json').is_file()
+    assert scheduler_actions.retry_check_errors(store, task_id) == (set(), set())
+    assert scheduler_actions.pending_decisions(store, task_id) == {node_id}
+    assert not node_check.checks_for(store, task_id, node_id, selector)
+    if disposition == 'missing_packet':
+        (work / 'request.json').unlink()  # reservation left by an older process without a packet
+    elif disposition == 'reopened':
+        operator_patch(store, task_id, 'reopen', node_id, 'replace the original dispatch')
+        new_final = scheduler.finalize(store, task_id, node_id, node_finalize.draft_final(first), 'bind again')
+        assert new_final['admitted'], new_final
+
+    created = store.read(task_id, reservation['obs_id'])['created']
+    clock = scheduler_actions.time
+    monkeypatch.setattr(scheduler_actions, 'time', SimpleNamespace(time=lambda: created + 3000))
+    with (checks._root() / (check_id + '.decision.lock')).open('a') as worker:
+        fcntl.flock(worker, fcntl.LOCK_EX)
+        assert scheduler_actions.retry_check_errors(store, task_id) == (set(), set())
+    launched = []
+    monkeypatch.setattr(node_check, '_spawn', lambda argv, **kwargs: launched.append(argv[-1]))
+    if disposition == 'reopened':
+        assert scheduler_actions.pending_decisions(store, task_id) == set()
+        assert scheduler_actions.retry_check_errors(store, task_id) == (set(), set())
+        assert not node_check.checks_for(store, task_id, node_id, selector)
+        assert not launched
+        return
+    assert scheduler_actions.retry_check_errors(store, task_id) == ({node_id}, set())
+    error, = node_check.checks_for(store, task_id, node_id, selector)
+    assert error['outcome'] == 'error' and not error['passed'] and not error.get('agent_reply')
+    assert error['request_seq'] == reservation['seq']
+    if disposition == 'missing_packet':
+        from jiuwenswarm.factory.run_pause import current
+        assert error['retry_packet_missing']
+        assert not launched
+        assert 'reserved packet is unavailable' in current(store, task_id)['reason']
+        return
+    original, retry = node_check.requests_for(store, task_id, graph_node, selector)
+    assert original == reservation
+    assert retry['seq'] == original['seq'] + 1
+    assert {r['key'] for r in (original, retry)} == {error['key']}
+    assert {r['generation']['final'] for r in (original, retry)} == {final['digest']}
+    assert retry['packet_sha256'] == original['packet_sha256']
+    assert len(launched) == 1
+    monkeypatch.setattr(scheduler_actions, 'time', clock)
+    assert scheduler_actions.retry_check_errors(store, task_id) == ({node_id}, set())
+    retry_packet = json.loads((checks._root() / f'{retry["key"]}-{retry["seq"]}' / 'request.json').read_text())
+    assert checks._decide(retry_packet)['passed']
+    assert scheduler_actions.retry_check_errors(store, task_id) == (set(), set())
+    assert len(launched) == 1
+
+
 @pytest.mark.parametrize('parallel', [1, 2])
 @pytest.mark.parametrize('verdict', ['error', 'pass', 'fail'])
 def test_check_errors_retry_the_original_check(store, tmp_path, ccs, checkout, monkeypatch, parallel, verdict):

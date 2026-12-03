@@ -210,8 +210,11 @@ def test_a_tool_seals_its_declared_evidence(store, tmp_path, tool_capsule):
     runner, _ = prepare(store, tmp_path, tool_capsule, contract)
     record = store.append_observation('tools', dict(kind='receipt', values={
         'node_id': 'build', 'receipt': 'good'}))
+    artifact = store.put_artifact('tools', 'receipt-file', b'good', 'text/plain', None)
+    # The live Builder actor grouped its build-result observation with file receipts.
+    refs = {'evidence_ids': [record['obs_id']], 'artifact_ids': [record['obs_id'], artifact['artifact_id']]}
     result = runner.start('tools', 'build', f'cc:{CC}', candidates={'receipt': {
-        'refs': {'evidence_ids': [record['obs_id']]}, 'verifier_inputs': {'receipt': 'good'}}},
+        'refs': refs, 'verifier_inputs': {'receipt': 'good'}}},
         step_claim='Recorded evidence', background=False)
     assert result['passed'], result['reason']
     assert all('verified_diff' not in row for row in result['tool_rows'])

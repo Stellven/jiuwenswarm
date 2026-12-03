@@ -75,6 +75,11 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def request_id_for(task_id, package_id, idem_key):
+    """The mailbox identity of a particular Factory send, including resumed sends."""
+    return 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+
+
 def default_root(home=None):
     configured = os.environ.get('FACTORY_LAB_MAILBOX')
     if configured:

@@ -414,12 +414,15 @@ def test_evidence_digest_tracks_the_attempt_as_it_was_checked(checked):
     attempt = store.create_attempt('run', dict(attempt_id='build-one', kind='build', idem_key='once',
                                                fingerprint='fixture', request={'node_id': 'build'}))
     entry = dict(name='sources', kind='image')
-    refs = {'build_attempt_id': 'build-one', 'image_id': 'sha256:' + 'a' * 64}
+    observation = store.append_observation('run', dict(kind='build_result', values={'status': 'fixture'}))
+    refs = {'build_attempt_id': 'build-one', 'image_id': 'sha256:' + 'a' * 64,
+            'artifact_ids': [observation['obs_id']]}
     result = NodeChecks(store).host_check(task, build_node, entry, refs)
     assert not result['passed'] and 'not a successful build' in result['reason']
     store.transition_attempt('run', 'build-one', 'running')
     measurement = _check(store, 'run', store.read('run', result['obs_id']))
-    assert measurement['evidence'] == [{'id': 'build-one', 'sha256': release.digest_of(attempt)}]
+    assert {r['id']: r['sha256'] for r in measurement['evidence']} == {
+        'build-one': release.digest_of(attempt), observation['obs_id']: release.digest_of(observation)}
 
 
 def test_scheduler_gave_up_is_host_history_for_the_affected_node(checked):

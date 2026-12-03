@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -97,10 +98,68 @@ def test_the_brief_shows_the_task_the_plan_and_the_capsules(planned, monkeypatch
     assert brief['neighbours']['hands_to']['objective'] == 'Bundle the change for the lab.'
     capsule = brief['capsules'][CC]
     assert 'capabilities:' in capsule['cc_yaml']['text'] and capsule['files'] and capsule['docs']
+    assert capsule['checker_tools_by_output'] == {'change': brief['preliminary']['ccs'][0]['checker']['tools']}
     assert any(f['path'] == 'cc.yaml' for f in capsule['files'])
     assert capsule['used_in_this_run'] == [] and brief['bounds'].get('trimmed') is None
     assert brief['machine'] == {'state': None, 'queue': {'this_task': []}}
     assert scheduler.catalog()[CC]['purpose']  # cc v2 capsules get a purpose from their doc
+
+
+def test_delivery_brief_excludes_lab_report_tool_and_shows_agent_only_form(store, tmp_path, contract_capsules):
+    from jiuwenswarm.factory.contract import load_for_task
+
+    cc, output = 'factory.lab_manager', 'lab_request'
+    shutil.copytree(CONTRACTS.with_name('ccs') / 'lab_manager', contract_capsules / 'lab_manager')
+    document = preliminary_nodes()
+    delivery = document['nodes'][-1]
+    delivery.update(stage='preliminary', verifier=dict(review=True), work=dict(eligible_ccs=[cc]),
+                    ccs=[dict(cc=cc, outputs=[output], checker=dict(tools=[]))])
+    task_id = 'lab-brief'
+    store.create_task(dict(task_id=task_id, objective='Deliver retained evidence',
+                           contract_id=write_contract(tmp_path, document)))
+    task = store.get_task(task_id)
+    seed_plan(store, task)
+    brief = scheduler.finalize_brief(store, task_id, 'deliver')
+    capsule = brief['capsules'][cc]
+    assert capsule['capability_evidence']['check']['checker']
+    assert capsule['checker_tools_by_output'] == {output: []}
+    assert all(term in brief['rule'] for term in ('fully qualified', 'checker.tools: []', 'agent-only sign-off'))
+
+    contract = load_for_task(task, task['contract_id'])
+    final = brief['draft_final']
+    for row, refusals in (
+        (dict(capability='check', outputs=[output]), ("'capability' was unexpected", "'tool' is a required property")),
+        (dict(tool='check', outputs=[output]), ("'check' does not match",)),
+        (dict(tool=f'{cc}.check', outputs=[output]), ('no candidate-bound input for a lab_request output',)),
+    ):
+        wrong = copy.deepcopy(final)
+        wrong['ccs'][0]['checker']['tools'] = [row]
+        problems = scheduler.proposal_problems(contract, document, delivery, wrong, {cc})
+        assert all(any(refusal in problem for problem in problems) for refusal in refusals), problems
+    assert final['ccs'][0]['checker']['tools'] == []
+    assert scheduler.proposal_problems(contract, document, delivery, final, {cc}) == []
+
+
+def test_advisory_checker_rows_reuse_metadata_and_exclude_retired_releases(contract_capsules, monkeypatch):
+    from jiuwenswarm.factory import node_check
+
+    known = scheduler.catalog()
+    known[CC].update(release='qualified-fixture', capabilities=[])
+    checked = []
+
+    def check_release(release, capability):
+        checked.append((release, capability))
+        raise node_check.RetiredVerifier(release, capability, 'replacement', 'fixture migration')
+
+    monkeypatch.setattr(node_check, '_require_active_release', check_release)
+    summaries = {}
+    eligible = ['test.pack_thing']
+    first = scheduler_brief._capsules(known, eligible, {}, 10, prelim(), summaries, advisory=True)
+    tighter = scheduler_brief._capsules(known, eligible, {}, 0, prelim(), summaries, advisory=True)
+    assert first[CC] == tighter[CC]
+    assert tighter[CC]['checker_tools_by_output'] == {'change': []}
+    assert checked == [('qualified-fixture', 'verify')]
+    assert CC not in scheduler_brief._capsules(known, eligible, {}, 0, prelim(), {}, advisory=False)
 
 
 def test_the_brief_records_where_a_capsule_was_bound_and_the_done_nodes(planned):

@@ -1050,6 +1050,15 @@ def review_record(record):
             out.pop('source_artifacts')
             out['values'] = {k: values[k] for k in ('node_id', 'output', 'outcome', 'passed', 'generation',
                                                      'diff_sha256', 'candidates') if k in values}
+            if record['kind'] == KIND and values.get('decided_by') == 'host' and values.get('kind') == 'image':
+                found = values.get('found') or {}
+                measured = (found.get('build') or {}).get('oci') or {}
+                if measured:
+                    # Keep the byte measurement available across repairs without embedding a prior review.
+                    out['values']['found'] = dict(
+                        _trace_fields(found, ('build_attempt_id', 'image_id')),
+                        build=dict(oci=_trace_fields(measured, ('manifest_digest', 'config_digest', 'layer_digest',
+                            'member_path', 'bytes', 'sha256', 'platform', 'source_labels'))))
             return out
         out['values'] = values if record.get('kind') in HOST_KINDS or record.get('host_run') else _without_narrative(values)
         out['host_run'] = bool(record.get('host_run'))
@@ -1205,9 +1214,21 @@ def _role_prompt(role, packet):
                    'requirement fulfilled by issuing your verdict here; no prior receipt for your own verdict '
                    'or subsequent closure is required in the candidate evidence. Evaluate every substantive '
                    'criterion and use the supplied capsule sign-offs and host measurements as evidence for your '
-                   'independent node verdict. '
+                   'independent node verdict. Use the briefing and inputs to interpret scope. Verify claims against the evidence. '
                    'If evidence required by the criteria is missing, do not pass. '
                    'Use null for an issue that applies to the node as a whole.')
+    subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
+        instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
+                        'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '
+                        'in the same manifest entry. This pin is from the original build dispatch. The '
+                        'reviewing_release identifies the capsule conducting this review or its cited signoff '
+                        'and may differ after a new dispatch or build reuse. The same call may appear with a backend '
+                        'implementation digest in traces.calls.release_sha256. Use the contracted image criteria to '
+                        'determine whether a startup probe is required. The effective verify_image=false setting records that '
+                        'the Builder did not request the isolated startup probe. For the post-build checkout '
+                        'state, rely on checkout_measurements in the host image check. An artifact with a '
+                        'producer_attempt field alone does not establish a Builder measurement.')
     return f'{instruction}\n{REVIEW_EVIDENCE_BOUNDARY}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
 
 
@@ -1376,6 +1397,31 @@ def signoffs(host, task_id, node):
 
 def node_verdict(host, task_id, node):
     return _decision_state(host, task_id, node)[1]
+
+
+def node_verification_progress(node, spec, binding, decision):
+    """Show the actor what it can submit or cite for the currently signed candidate."""
+    parts, verdict, running = decision
+    if (not binding or not parts or node.get('hold') or node['state'] not in {'proposed', 'ready', 'running'}
+            or parts.keys() != {cc['cc'] for cc in spec['ccs']}
+            or any(not row['passed'] or row['binding'] != binding['digest'] for row in parts.values())):
+        return None
+    signoff_ids = {cc: row['obs_id'] for cc, row in parts.items()}
+    if verdict:
+        if verdict['passed'] and verdict['binding'] == binding['digest']:
+            return dict(state='passed', signoff_ids=signoff_ids, node_verdict_id=verdict['obs_id'])
+        return None
+    node_id = node['node_id']
+    if 'node' in running:
+        return dict(state='running', signoff_ids=signoff_ids,
+                    call=dict(cc='factory.node_check', capability='status', inputs=dict(node_id=node_id)))
+
+    candidates = {name: {k: v for k, v in subject['inputs'].items() if k != 'verifier_inputs'}
+                  for row in parts.values() for name, subject in row['subjects'].items()}
+    required = {out['name'] for out in spec['outputs'] if out.get('required', True)}
+    return dict(state='ready', signoff_ids=signoff_ids, missing_candidates=sorted(required - candidates.keys()),
+                call=dict(cc='factory.node_check', capability='start',
+                          inputs=dict(node_id=node_id, output='node', candidates=candidates)))
 
 
 def part_failures(host, task_id, node):
@@ -1689,6 +1735,8 @@ class JiuwenReviewer:
         config.configure_prompt_template([{'role': 'system', 'content': f'{role}\n{REVIEW_EVIDENCE_BOUNDARY}'}])
         config.model_config_obj.temperature = 0
         config.model_client_config.timeout = self.timeout
+        # Each synchronous review opens a temporary loop, so its HTTP client must close on that loop.
+        config.model_client_config.use_shared_llm_http_client = False
         agent.configure(config)
         try:
             reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
@@ -1975,8 +2023,6 @@ class NodeChecks:
             return self._decide(req)
         work = self._root() / f'{req["key"]}-{req["request_seq"]}'
         try:
-            work.mkdir()
-            (work / 'request.json').write_text(json.dumps(req))
             with (work / 'worker.log').open('ab') as log:
                 _spawn([sys.executable, '-m', 'jiuwenswarm.factory.node_check', 'decision', str(work)],
                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
@@ -2035,6 +2081,8 @@ class NodeChecks:
                     packet = self._checker_packet(task, node, context, binding, req, values, subjects, workspace)
                     role = 'checker'
                     artifacts.extend(diff['artifact_id'] for diff in values.get('checked_diffs', {}).values())
+                artifacts.extend(dict.fromkeys(artifact for refs in values.get('build_evidence_artifacts', {}).values()
+                                               for artifact in refs))
                 if packet is not None:
                     values['session_id'] = uuid.uuid4().hex
                     packet['session_id'] = values['session_id']
@@ -2126,17 +2174,22 @@ class NodeChecks:
                 values['findings'].extend(dict(output=name, what='Submit the missing candidate record', evidence=ref)
                                           for ref in missing)
                 return None
-            if subject['kind'] == 'lab_request':
+            if subject['kind'] in ('image', 'lab_request'):
                 entry = next(out for out in context['check']['outputs'] if out['name'] == name)
                 measured = self._measure(task, node, context, entry, refs=subject['refs'])
                 if not measured['passed']:
                     values.update(reason=measured['reason'], outcome=measured['outcome'])
                     values['findings'].append(dict(output=name, what=measured['reason'], evidence=measured['obs_id']))
                     return None
-                delivery = self._measurement(task['task_id'], measured)['found']
-                subject['delivery'] = dict(delivery, measurement=measured['obs_id'])
-                subject['delivery']['report'] = [review_record(self.store.read(task['task_id'], report_id))
-                                                 for report_id in delivery.get('evidence_ids', [])]
+                row = self._measurement(task['task_id'], measured)
+                if subject['kind'] == 'image':
+                    subject['host_check'] = _trace_fields(row, ('passed', 'found', 'obs_id', 'source_artifacts'))
+                    self._attach_build_evidence(values, name, row)
+                else:
+                    delivery = row['found']
+                    subject['delivery'] = dict(delivery, measurement=measured['obs_id'])
+                    subject['delivery']['report'] = [review_record(self.store.read(task['task_id'], report_id))
+                                                     for report_id in delivery.get('evidence_ids', [])]
         artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {}, cc_id=cc_id)
@@ -2197,7 +2250,15 @@ class NodeChecks:
                 # The cited records are the evidence candidate. Do not dereference arbitrary
                 # paths supplied by an actor, or copy model files from outside this workspace.
                 (target / 'records.json').write_text(json.dumps(subjects[name]), encoding='utf-8')
+                # Ledger observations are already available in records.json, even when
+                # an actor cites one alongside blobs in artifact_ids.
+                observations = {row['obs_id'] for row in subjects[name].get('records', [])
+                                if 'obs_id' in row and 'artifact_id' not in row}
                 for artifact_id in item['inputs']['refs'].get('artifact_ids', []):
+                    if artifact_id in observations:
+                        continue
+                    if artifact_id in values.get('build_evidence_artifacts', {}).get(name, []):
+                        continue  # The host independently checked the stored build evidence.
                     record = self.store.read_artifact(task['task_id'], artifact_id)
                     shutil.copyfile(self.store.home / record['location'], target / record['sha256'])
             else:
@@ -2228,7 +2289,7 @@ class NodeChecks:
             except UnicodeDecodeError:
                 material['encoding'] = 'binary'
             content[name] = material
-        return dict(role='checker', cc=cc_id, release=pin, step_claim=req['step_claim'], rules=kit['rules'],
+        return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
                     traces=traces)
@@ -2236,6 +2297,12 @@ class NodeChecks:
     def _measurement(self, task_id, result):
         row = self.store._get('observations', task_id, result['obs_id'])
         return dict(row['values'], obs_id=row['obs_id'], source_artifacts=row['source_artifacts'])
+
+    @staticmethod
+    def _attach_build_evidence(values, name, row):
+        evidence = (row.get('found') or {}).get('build_evidence') or {}
+        if refs := evidence.get('result_artifact_ids'):
+            values.setdefault('build_evidence_artifacts', {})[name] = refs
 
     def _review_artifact(self, task_id, record):
         media = record['media_type'].split(';', 1)[0].strip().lower()
@@ -2320,7 +2387,7 @@ class NodeChecks:
                             if type(done) is bool:
                                 measurement['receipt']['done'] = done
             measurements.append(measurement)
-        return dict(release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
+        return dict(reviewing_release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
                     measurements=measurements)
 
     def _node_packet(self, task, node, context, req, values, subjects):
@@ -2342,6 +2409,8 @@ class NodeChecks:
             row = self._measurement(task['task_id'], measure)
             values['measurements'].append(row)
             results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
+            if out['kind'] == 'image' and row['passed']:
+                self._attach_build_evidence(values, name, row)
             if not row['passed']:
                 values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
                                              likely_cause='work', severity='blocker'))
@@ -2371,7 +2440,7 @@ class NodeChecks:
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {cc: c['step_claim'] for cc, c in signed.items()})
         return dict(role='node_verifier', objective=task['objective'],
-                    contract={k: final[k] for k in ('node_id', 'objective', 'outputs', 'requirement_ids',
+                    contract={k: final[k] for k in ('node_id', 'objective', 'briefing', 'inputs', 'outputs', 'requirement_ids',
                                                      'node_limits', 'authority_ceiling', 'evidence_obligations') if k in final},
                     artifacts=subjects, artifact_sources=linked, traces=traces, result=dict(host_checks=results, signoffs={
                         cc: self._node_review_signoff(c) for cc, c in signed.items()}))
@@ -2718,6 +2787,17 @@ class NodeChecks:
                 error={}, host_run=dict(by='node_check'), confidence=None,
                 limitations='A node check request; its result decides only while it is the latest request.',
                 created=time.time()))
+            if 'candidates' in request:
+                # A committed decision reservation can always recover its exact packet,
+                # even if this process stops before spawning the review worker.
+                work = self._root() / f'{request["key"]}-{seq}'
+                work.mkdir(parents=True, exist_ok=True)
+                with (work / 'request.json').open('w', encoding='utf-8') as packet:
+                    json.dump(dict(request, request_seq=seq), packet)
+                    packet.flush()
+                    os.fsync(packet.fileno())
+                host._fsync_dir(work)
+                host._fsync_dir(work.parent)
         return seq
 
     def _launch(self, request, subject, background):
@@ -2788,9 +2868,11 @@ class NodeChecks:
         return same[-1] if same else None
 
     def _record(self, task_id, node_id, values, artifacts):
+        from contextlib import nullcontext
+
         host = self.store
         output = values['output']
-        with host._transaction():
+        with (nullcontext() if host._db.in_transaction else host._transaction()):
             host.get_task(task_id)
             checks = checks_for(host, task_id, node_id)
             if 'subjects' in values:
@@ -3263,8 +3345,17 @@ class NodeChecks:
         receipt = json.loads(self.store.artifact_bytes(task['task_id'], attempt_id + ':receipt'))
         if receipt.get('image_id') != image:
             raise CheckError(f'the build receipt names image {receipt.get("image_id")}, not {image}')
-        return dict(build_attempt_id=attempt_id, image_id=image, artifacts=[attempt_id + ':receipt'],
-                    **({'reused_build_of': reused} if reused else {}))
+        found = dict(build_attempt_id=attempt_id, image_id=image, artifacts=[attempt_id + ':receipt'],
+                     **({'reused_build_of': reused} if reused else {}))
+        from .build_provenance import checkout_measurements, image_evidence
+        evidence, linked = image_evidence(self.store, task['task_id'], build, receipt)
+        if evidence:
+            found['build_evidence'] = evidence
+            found['artifacts'].extend(linked)
+        if measured := checkout_measurements(self.store, task['task_id'], build, image, refs):
+            found['checkout_measurements'] = measured
+            found['artifacts'].extend(item['artifact_id'] for item in measured)
+        return found
 
     def _lab_request(self, task, node, refs):
         from .store import NotFound
@@ -3513,11 +3604,17 @@ class NodeChecks:
             raise CheckError(f'No node {node_id}')
         spec = effective_spec(task, node)
         if spec and 'ccs' in spec:
-            parts, verdict, running = _decision_state(self.store, task_id, node)
+            decision = parts, verdict, running = _decision_state(self.store, task_id, node)
+            progress = None
+            if parts and node['state'] in {'proposed', 'ready', 'running'} and not node.get('hold'):
+                from .final_binding import frozen_binding
+                binding = frozen_binding(self.store, task_id, node_id)
+                progress = node_verification_progress(node, spec, binding, decision)
             return dict(node_id=node_id, state=node['state'], running=running,
                         signoffs={cc: _actor_result(row) for cc, row in parts.items()},
                         node_verdict=_actor_result(verdict) if verdict else None,
-                        done_blocked_by=pending(self.store, task, node))
+                        done_blocked_by=pending(self.store, task, node),
+                        **({'node_verification': progress} if progress else {}))
         context, _ = _context(self.store, task, node, strict=node['state'] != 'done')
         generation = generation_of(node, context)
         running = [json.loads((p / 'request.json').read_text()) for p in self._root().glob('*')
@@ -3572,7 +3669,7 @@ def runtime_evidence_source(task):
 def _actor_result(row):
     """Share decisions and repair findings without disclosing checker rules or private packets."""
     keys = ('node_id', 'output', 'obs_id', 'state', 'outcome', 'passed', 'reason', 'cc', 'release',
-            'request_seq', 'generation', 'findings', 'issues', 'cached')
+            'request_seq', 'generation', 'findings', 'issues', 'cached', 'build_evidence_artifacts')
     return {key: row[key] for key in keys if key in row}
 
 

@@ -161,6 +161,11 @@
       "additionalProperties": false,
       "description": "Engine image by digest.",
       "properties": {
+        "build_attempt_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Successful Factory build attempt that produced the sealed OCI engine image."
+        },
         "repository": {
           "type": "string",
           "description": "Optional registry repository."

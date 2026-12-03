@@ -529,6 +529,15 @@ def test_reopened_slow_turn_is_not_cancelled_by_old_terminal_decision(tmp_path,r
     assert completed==[True]
 
 
+def test_actor_receives_configured_lab_manager_endpoint(tmp_path, rig, monkeypatch):
+    endpoint = 'https://mailbox.example.test'
+    monkeypatch.delenv('FACTORY_LAB_MAILBOX', raising=False)
+    monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', endpoint)
+    task = make_task(tmp_path, rig)
+    config = tomllib.loads(configure_agent(task, rig.grants, rig.home).read_text())
+    assert config['mcp_servers']['cc']['env']['FACTORY_LAB_MANAGER_URL'] == endpoint
+
+
 def test_mcp_env_carries_the_user_bus_for_systemd_run(tmp_path, rig, monkeypatch):
     runtime = tmp_path / 'run-user'
     runtime.mkdir()

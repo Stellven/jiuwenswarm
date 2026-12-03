@@ -28,6 +28,8 @@ Each node declares one node verifier. A diff requires `verifier.review: true`. E
 
 On the pinned native planner handoff, a preliminary binding slot makes its eligible shortlist and tool-free CC suggestions advisory. Hand-authored eligibility and bindings remain task restrictions. A new scheduler attempt may reassign previously checked outputs to other admitted CCs. It can substitute a scheduler-selected tool with no explicit stage, seal or pinned input with another checker tool on the same output. Task-declared tools and prior stage, seal and input floors remain binding. Closure requires fresh sign-offs and a fresh node verdict for the new binding and candidate.
 
+After a failed check, a revision preserves every prior criterion verbatim. The scheduler can change how the worker collects evidence in the worker brief, using evidence the bound tools can produce and the reviewers can inspect. A criterion that explicitly requires a specific test or record still requires it. The revision records the exact edits alongside the failed check.
+
 The archived Muse format-1 contracts stay immutable and are superseded for admission. Earlier planner contracts retain their per-output verification and stage rules. To migrate a task pinned to a format-1 contract, use a new destination in a registered contracts directory for the format-2 revision and pass a copy of the task JSON to the converter:
 
 ```bash

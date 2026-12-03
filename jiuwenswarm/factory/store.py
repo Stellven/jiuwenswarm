@@ -8,8 +8,9 @@ process crash are harmless: evidence becomes visible only through SQLite.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -325,16 +326,16 @@ class Store:
         finally:
             os.close(fd)
 
-    def put_artifact(self, task_id, artifact_id, data, media_type, producer_attempt):
-        """data is bytes or a filesystem path; the returned location is store-relative."""
+    def put_artifact(self, task_id, artifact_id, data, media_type, producer_attempt, *, expected=None):
+        """Store bytes, a path or an open binary stream. An expected (SHA-256, size) pins the staged bytes."""
         artifact_id = identifier(artifact_id) if artifact_id is not None else uuid.uuid4().hex
         identifier(media_type)
         if producer_attempt is not None:
             if not isinstance(producer_attempt, (str, int)):
                 raise ValueError('producer_attempt must be an identifier or attempt number')
             producer_attempt = str(producer_attempt)
-        if not isinstance(data, (bytes, str, os.PathLike)):
-            raise ValueError('Artifact data must be bytes or a path')
+        if not isinstance(data, (bytes, str, os.PathLike, io.BufferedIOBase)):
+            raise ValueError('Artifact data must be bytes, a path or a binary stream')
         installed = None
         temp = None
         try:
@@ -354,15 +355,19 @@ class Store:
                     digest.update(data)
                     size = len(data)
                 else:
-                    with Path(data).open('rb') as source:
+                    with (nullcontext(data) if isinstance(data, io.BufferedIOBase) else Path(data).open('rb')) as source:
                         for block in iter(lambda: source.read(1024 * 1024), b''):
+                            size += len(block)
+                            if expected is not None and size > expected[1]:
+                                raise ArtifactConflict('Artifact bytes exceed the pinned size')
                             output.write(block)
                             digest.update(block)
-                            size += len(block)
                 output.flush()
                 os.fsync(output.fileno())
             self._fault('artifact_temp_fsynced')
             sha256 = digest.hexdigest()
+            if expected is not None and (sha256, size) != expected:
+                raise ArtifactConflict('Artifact bytes differ from the pinned digest or size')
             # Short registration: install by rename and insert, under BEGIN IMMEDIATE so a
             # concurrent cleanup of an unreferenced blob cannot interleave.
             with self._transaction():

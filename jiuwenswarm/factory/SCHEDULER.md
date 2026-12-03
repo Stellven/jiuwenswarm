@@ -25,6 +25,11 @@ the outputs on which it works, and checker.tools for any contracted checker
 capabilities and their output coverage. Read the capsule's actor and checker
 materials to make that choice. Retain task checker tools, output coverage, stage,
 seal, and input floors. Keep the single node verifier enabled.
+Use `capsules[cc].checker_tools_by_output` to find rows eligible for the actual
+output. A row has a fully qualified `tool` and a nonempty `outputs` list, for
+example `{"tool":"example.capsule.verify","outputs":["change"]}`. Use
+`checker.tools: []` when the contract allows agent-only sign-off. This keeps the
+capsule sign-off, any host output checks, and whole-node review in place.
 For a source-edit node, bind the eligible source workbench for scoped reads and
 edits when its primary CC does not supply those capabilities. For a delivery
 node, bind the LabManager capsule for release sealing and handoff.
@@ -35,8 +40,31 @@ same candidate map after the capsule sign-offs. The host records that verdict an
 requires a current pass before closure. Keep review and closure in this lifecycle
 and require candidate evidence for every substantive criterion. The final contract
 allows at most 12 criteria per output. Preserve the inherited criteria verbatim,
-then add criteria only within the available space. The worker brief can carry
-extra test instructions while the contract retains its acceptance criteria.
+then add criteria only within the available space. Put supplemental test
+instructions and evidence collection steps in the worker brief. If a criterion
+explicitly requires a particular test or record, preserve that requirement.
+
+For each criterion, identify a concrete evidence producer and a result that the
+reviewers can inspect. Use the capsule declaration, its capability audiences and
+result fields in the brief, and the host checks available for the output kind.
+Confirm that the producer runs in the allotted stage with the intended role and
+within the granted authority. Direct the actor to cite the evidence it must
+collect before submission. Identify host or checker measurements that the
+candidate will trigger during review, and name the claim each result proves.
+For a build, an admitted request, clean checkout record, and frozen source archive
+can establish the source input and bytes used for compilation. A required claim
+about the original checkout after execution needs a separate measured result. Use
+the actual provenance artifacts and observations the bound release provides.
+
+For a stock engine delivery, bind the Builder to the task's pinned source and
+deliver the resulting image with its successful build receipt. A stock build
+needs no edit or patch output. For a source-changing delivery, retain the
+accepted edits, bind the Builder to their clean candidate revision (the merged
+revision when edits came from several nodes), and pass that same attempt to
+delivery. Compare the compiled commit and the receipt's source delta with the
+accepted changes before signing off. A build from the stock revision cannot
+satisfy an edited candidate. If the planner explicitly requires a separate
+source bundle, preserve the obligation or request a plan correction.
 
 Submit the final with the propose capability and explain the evidence for the
 bindings and each slot. If control refuses it, read the refusal and correct the
@@ -54,12 +82,22 @@ the brief has paged them. The capsule capability reads catalog materials and too
 
 Choose one action and record the reason and evidence.
 
+When a review reports missing evidence, first inspect the failed attempt's
+`evidence_since_check` and the cited records. If an existing record answers
+the finding, put its ID in the worker brief and tell the actor which claim it
+supports and which retained candidate to resubmit. If the evidence still needs
+to be produced, identify the bound capability that can measure it. For a rejected
+tool call, compare the actual arguments with the capsule declaration and method,
+then give the actor the corrected input shape. Request another release only
+when the available evidence and bound tools cannot do the job.
+
 - Revise the final for another attempt. Use the evidence to correct a mistaken
   assignment, replace a scheduler-selected checker tool with no explicit stage,
   seal or input pin with another tool covering its output, or clarify the evidence
-  the actor needs to submit. Include a worker brief that names what failed and what
-  to change. Every new attempt needs current passing capsule sign-offs and a
-  passing node verdict.
+  the actor needs to submit. Preserve every prior criterion verbatim. In the worker
+  brief, specify how the evidence available from the current capabilities will
+  establish each affected criterion. Include what failed and what to change. Every
+  new attempt needs current passing capsule sign-offs and a passing node verdict.
 - Request a capsule fix, revision, or new capsule when the needed operation is absent.
   Cite the failing capsule, release, rule and evidence where available. The node waits
   for the qualified release returned for that request.
