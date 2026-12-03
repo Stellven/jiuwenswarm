@@ -39,6 +39,7 @@ in its report. Other questions wait for the operator.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -227,9 +228,10 @@ class LabAgent:
         package = self.mailbox.package(request_id)
         filled = dict(report)
         filled.setdefault('schema', 'factory.lab-report/1')
-        filled.update(request_id=request_id, package_id=package['package_id'],
-                      lab_task_id=package['lab_task']['lab_task_id'],
-                      contract=dict(id=package['contract']['id'], sha256=package['contract']['sha256']))
+        filled.setdefault('request_id', request_id)
+        filled.setdefault('package_id', package['package_id'])
+        filled.setdefault('lab_task_id', package['lab_task']['lab_task_id'])
+        filled.setdefault('contract', dict(id=package['contract']['id'], sha256=package['contract']['sha256']))
         filled.setdefault('lab', self.identity)
         if package.get('release') and 'admission' not in filled:
             receipt = self.admission(request_id)
@@ -237,31 +239,151 @@ class LabAgent:
                 filled['admission'] = {k: v for k, v in receipt.items() if k != 'transfer'}
         for key in ('results', 'checks', 'not_run', 'limits'):
             filled.setdefault(key, [])
-        listed = {f['name']: f for f in filled.get('files', [])}
-        filled['files'] = [dict(ref, **{k: v for k, v in listed.get(ref['name'], {}).items() if k == 'media_type'})
-                           for ref in attached]
+        # A draft can omit file metadata. Explicit claims must survive to validation.
+        refs = {ref['name']: ref for ref in attached}
+        declared = filled.setdefault('files', [])
+        if isinstance(declared, list):
+            merged, names = [], set()
+            for row in declared:
+                if isinstance(row, dict) and isinstance(row.get('name'), str):
+                    names.add(row['name'])
+                    merged.append({**refs.get(row['name'], {}), **row})
+                else:
+                    merged.append(row)
+            filled['files'] = merged + [dict(ref) for ref in attached if ref['name'] not in names]
         return filled
 
-    def check_report(self, request_id, report, files=None):
-        """Problems a report would have, without posting it."""
-        from .lab_manager import admission_problems, report_problems
+    def _report_parts(self, request_id, report, files):
+        from .lab_mailbox import BLOCK, FILE_NAME
+        from .lab_manager import read_report_file, return_problems
+        from .release import open_payload
+
+        attached, problems = [], []
+        files = files or {}
+        declared = report.get('files') if isinstance(report, dict) else None
+        media_types = {}
+        if isinstance(declared, list):
+            for row in declared:
+                if isinstance(row, dict) and isinstance(row.get('name'), str) and isinstance(row.get('media_type'), str):
+                    media_types[row['name']] = row['media_type']
+        if not isinstance(files, dict):
+            return None, [], ['files: expected a mapping of attachment names to paths']
+        for name in sorted(files, key=str):
+            try:
+                if not isinstance(name, str) or not FILE_NAME.fullmatch(name):
+                    raise ValueError('invalid attachment name')
+                source = files[name]
+                path = Path(source).absolute()
+                suffix = Path(name).suffix or path.suffix
+                media = ('application/json' if suffix == '.json' else 'text/plain'
+                         if suffix in ('.txt', '.md', '.log', '.csv') else 'application/octet-stream')
+                digest, size = hashlib.sha256(), 0
+                with open_payload(path) as stream:
+                    for block in iter(lambda: stream.read(BLOCK), b''):
+                        digest.update(block)
+                        size += len(block)
+                ref = dict(name=name, sha256=digest.hexdigest(), size=size, media_type=media_types.get(name, media))
+                attached.append(ref)
+            except (ValueError, OSError, TypeError) as exc:
+                problems.append(f'files/{name}: {exc}')
+        if not isinstance(report, dict):
+            return None, attached, problems + ['(top): report must be an object']
         package = self.mailbox.package(request_id)
-        attached = [dict(name=name, sha256='0' * 64, size=0) for name in (files or {})]
-        filled = self.complete_report(request_id, report, attached)
-        return report_problems(filled, package) or admission_problems(filled, package, request_id)
+        try:
+            filled = json.loads(canonical(self.complete_report(request_id, report, attached)))
+        except (ValueError, TypeError) as exc:
+            return None, attached, problems + [f'(top): report cannot be serialized: {exc}']
+        problems.extend(return_problems(filled, package, request_id, attached))
+        if not problems:
+            from .lab_observed_report import validate_observed_report
+            refs = {ref['name']: ref for ref in attached}
+
+            def read_file(name, limit):
+                return read_report_file(files[name], refs[name], limit)
+
+            problems.extend(validate_observed_report(filled, package, read_file))
+        return filled, attached, problems
+
+    def check_report(self, request_id, report, files=None):
+        """Problems in the serialized report and its evidence, without posting."""
+        return self._report_parts(request_id, report, files)[2]
+
+    def _publish_report(self, request_id, body, attached):
+        """Reconcile the one report accepted by this immutable request thread."""
+        def recorded():
+            thread = self.mailbox.thread(request_id)
+            ignored = {row['id'] for row in thread['ignored']}
+            message = next((m for m in thread['messages'] if m['type'] == 'report' and m['id'] not in ignored), None)
+            if message and (canonical(message['body']) != canonical(body)
+                            or canonical(message['files']) != canonical(attached)):
+                raise MailboxError('A different report is already recorded for this request')
+            return message
+
+        message = recorded()
+        if message:
+            return message
+        from .lab_http import RemoteError
+        for attempt in range(2):
+            try:
+                self.mailbox.post(request_id, 'lab', 'report', body, attached)
+                break
+            except (MailboxError, OSError) as exc:
+                message = recorded()
+                if message:
+                    return message
+                # Retry only transport failures. A protocol refusal is authoritative.
+                transient = (isinstance(exc, OSError)
+                             or isinstance(exc, RemoteError) and ': 4' not in str(exc))
+                if attempt or not transient:
+                    raise
+        message = recorded()
+        if message is None:
+            raise MailboxError('Report publication has no matching mailbox receipt')
+        return message
+
+    def retry_report(self, request_id, digest):
+        """Replay a validated, durably staged envelope using only its request-scoped uploaded blobs."""
+        from .lab_mailbox import REQUEST_ID, SHA256
+        from .lab_manager import read_report_file, return_problems
+        from .lab_observed_report import validate_observed_report
+
+        if not self.state or not REQUEST_ID.fullmatch(request_id) or not SHA256.fullmatch(digest):
+            raise MailboxError('Report retry requires a state directory, request ID and envelope digest')
+        envelope = json.loads((self.state / 'reports' / request_id / (digest + '.json')).read_bytes())
+        if hashlib.sha256(canonical(envelope).encode()).hexdigest() != digest:
+            raise MailboxError('Stored report envelope differs from its digest')
+        body, refs = envelope['body'], envelope['files']
+        package = self.mailbox.package(request_id)
+        problems = return_problems(body, package, request_id, refs)
+        if not problems:
+            by_name = {ref['name']: ref for ref in refs}
+
+            def read_file(name, limit):
+                ref = by_name[name]
+                if ref['size'] > limit:
+                    raise ValueError(f'files/{name}: exceeds the {limit}-byte evidence limit')
+                return read_report_file(self.mailbox.file_path(request_id, ref), ref, limit)
+
+            problems.extend(validate_observed_report(body, package, read_file))
+        if problems:
+            raise MailboxError('Stored report does not answer the package: ' + '; '.join(problems[:20]))
+        return self._publish_report(request_id, body, refs)
 
     def report(self, request_id, report, files=None):
-        from .lab_manager import report_problems
-        package = self.mailbox.package(request_id)
-        problems = self.check_report(request_id, report, files)
+        from .contract import atomic_json
+        filled, refs, problems = self._report_parts(request_id, report, files)
         if problems:
             raise MailboxError('Report does not answer the package: ' + '; '.join(problems[:20]))
-        attached = self._attach(request_id, files)
-        filled = self.complete_report(request_id, report, attached)
-        problems = report_problems(filled, package)
-        if problems:
-            raise MailboxError('Report does not answer the package: ' + '; '.join(problems[:20]))
-        return self.mailbox.post(request_id, 'lab', 'report', filled, attached)
+        for ref in refs:
+            uploaded = self.mailbox.attach(request_id, files[ref['name']], ref['name'], ref['media_type'],
+                                           sha256=ref['sha256'])
+            if uploaded != ref:
+                raise MailboxError(f"files/{ref['name']}: uploaded bytes differ from the validated report")
+        if self.state:
+            envelope = dict(body=filled, files=refs)
+            digest = hashlib.sha256(canonical(envelope).encode()).hexdigest()
+            atomic_json(self.state / 'reports' / request_id / (digest + '.json'), envelope)
+        return self._publish_report(request_id, filled, refs)
 
     def auto_answer(self, request_id):
         """Answer open questions that ask only for files, metrics or tests already reported."""

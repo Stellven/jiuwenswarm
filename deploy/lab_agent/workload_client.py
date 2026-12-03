@@ -2,12 +2,15 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
+from http.client import HTTPException
 from pathlib import Path
 import shutil
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, build_opener, ProxyHandler
 
 
@@ -53,9 +56,52 @@ async def infer_check(cfg, base, evidence):
         await backend._client.aclose()
 
 
+def stories_response(cfg, base, http):
+    """Capture one native completion inside the supervisor's already admitted private runtime."""
+    package = cfg["package"]
+    contract = package["contract"]
+    workload = contract["document"]["workload"]
+    requests = workload.get("requests", [])
+    if (contract["id"] != "studio-pinned-build-spark-acceptance" or workload.get("tool") != "llama-server"
+            or len(requests) != 1 or len(package["lab_task"]["arms"]) != 1):
+        raise ValueError("capture requires one contracted Stories request and arm")
+    params = requests[0].get("params", {})
+    if (set(params) != {"prompt", "seed", "temperature", "n_predict"}
+            or not isinstance(params["prompt"], str) or not params["prompt"]
+            or type(params["seed"]) is not int or type(params["n_predict"]) is not int or params["n_predict"] < 1
+            or type(params["temperature"]) not in (int, float)):
+        raise ValueError("capture requires explicit supported prompt, seed, temperature and generation limit")
+    if not isinstance(cfg["invocation_id"], str) or not cfg["invocation_id"] or not 0 < cfg["timeout"] < float("inf"):
+        raise ValueError("capture requires the supervisor invocation ID and remaining timeout")
+    payload = dict(params, return_tokens=True, n_probs=1)
+    result = dict(invocation_id=cfg["invocation_id"], request=payload)
+    req = Request(base + "/completion", json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    # An ambiguous transport error must never trigger another completion.
+    try:
+        try:
+            response = http.open(req, timeout=cfg["timeout"])
+        except HTTPError as exc:
+            response = exc  # Preserve the engine error body as evidence.
+        with response:
+            result["http_status"] = response.getcode()
+            body = response.read(524289)
+        if len(body) > 524288:
+            raise ValueError("engine response exceeds the 524288-byte capture limit")
+        result["response_body_base64"] = base64.b64encode(body).decode("ascii")
+        try:
+            result["response"] = json.loads(body)
+        except (UnicodeError, ValueError):
+            raise ValueError("engine returned non-JSON bytes")
+        if result["http_status"] != 200:
+            result["error"] = f"completion HTTP status {result['http_status']}"
+    except (HTTPException, OSError, ValueError) as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["health", "smoke", "llama-benchy", "infer-check"])
+    parser.add_argument("mode", choices=["health", "smoke", "stories", "llama-benchy", "infer-check"])
     parser.add_argument("hostname")
     args = parser.parse_args()
     base = f"http://{args.hostname}:8080"
@@ -66,6 +112,9 @@ def main():
                 raise ValueError("engine not ready")
         return
     cfg = json.load(sys.stdin)
+    if args.mode == "stories":
+        print(json.dumps(stories_response(cfg, base, http), ensure_ascii=True))
+        return
     if args.mode == "infer-check":
         raw = Path("/work") / cfg["case"]
         raw.mkdir()

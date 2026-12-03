@@ -35,15 +35,18 @@ manager endpoint configured. A request the queue cannot run stays open for a lab
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import math
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 
 import yaml
 
-from .lab_mailbox import MailboxError, TERMINAL, canonical, manager_url, open_mailbox, sha256_file
+from .lab_mailbox import MailboxError, TERMINAL, canonical, fold, manager_url, open_mailbox, request_published, sha256_file
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
@@ -249,6 +252,55 @@ def report_problems(report, package):
     return found + q2_report_problems(report, package)
 
 
+def return_problems(report, package, request_id, attached):
+    """Validate the wire report and its exact set of attachment identities."""
+    from .lab_mailbox import check_reference
+    found = report_problems(report, package)
+    if found:
+        return found
+    if report['request_id'] != request_id:
+        found.append('request_id: names another request')
+    listed = {row['name']: row for row in report['files']}
+    wanted_media = {row['name']: row['media_type'] for row in package['lab_task'].get('deliverables', {}).get('files', [])
+                    if 'media_type' in row}
+    seen = set()
+    for i, ref in enumerate(attached):
+        try:
+            check_reference(ref)
+        except MailboxError as exc:
+            found.append(f'files/{i}: {exc}')
+            continue
+        name = ref['name']
+        if name in seen:
+            found.append(f'files/{name}: duplicate attachment')
+        seen.add(name)
+        if name not in listed:
+            found.append(f'files/{name}: attachment is absent from report')
+            continue
+        if name in wanted_media and ref.get('media_type') != wanted_media[name]:
+            found.append(f'files/{name}/media_type: differs from the requested deliverable')
+        if 'media_type' in listed[name] and ref.get('media_type') != listed[name]['media_type']:
+            found.append(f'files/{name}/media_type: differs from attachment')
+        for key in ('sha256', 'size'):
+            if type(ref[key]) is not type(listed[name][key]) or ref[key] != listed[name][key]:
+                found.append(f'files/{name}/{key}: differs from attachment')
+    for name in sorted(listed.keys() - seen):
+        found.append(f'files/{name}: not attached to the report message')
+    return found + admission_problems(report, package, request_id)
+
+
+def read_report_file(path, reference, limit):
+    """Read a bounded evidence file and verify the bytes being interpreted."""
+    from .release import open_payload
+    if reference['size'] > limit:
+        raise ValueError(f"files/{reference['name']}: exceeds the {limit}-byte evidence limit")
+    with open_payload(Path(path).absolute()) as stream:
+        data = stream.read(limit + 1)
+    if len(data) != reference['size'] or hashlib.sha256(data).hexdigest() != reference['sha256']:
+        raise ValueError(f"files/{reference['name']}: bytes differ from the report reference")
+    return data
+
+
 def verdict_of(report):
     """One word for a valid report: fail (a check failed), pass (completed, every check passed), or incomplete."""
     verdicts = [row['verdict'] for row in report.get('checks', [])]
@@ -321,7 +373,7 @@ class LabManager:
             return None
         from .lab_agent import LabAgent, QueueAdapter, accepted_by
         thread = self.mailbox.thread(request_id)
-        if thread['state'] in TERMINAL:
+        if not request_published(thread) or thread['state'] in TERMINAL:
             return None
         owner = accepted_by(thread)
         if owner not in (None, QUEUE_LAB):
@@ -416,8 +468,10 @@ class LabManager:
     def _package_for(self, task_id, request_id):
         try:
             package = self.mailbox.package(request_id)
-        except MailboxError:
-            raise ValueError('Unknown lab request') from None
+        except MailboxError as exc:
+            if str(exc) == 'Unknown lab request':
+                raise ValueError('Unknown lab request') from None
+            raise
         if package.get('origin', {}).get('task_id') != task_id:
             raise ScopeDenied('Lab request belongs to another task')
         # Judge the lab against the package the factory sealed, never a copy in the mailbox.
@@ -739,11 +793,17 @@ class LabManager:
             from .taskgraph import dispatch_precondition
             dispatch_precondition(self.store, task_id, node_id)
             check_package(expected, package, contract)
+        wait_s = 0
+        if wait_for_report:
+            wait_s = float(os.environ.get('FACTORY_LAB_REPORT_WAIT_S', '5'))
+            if not math.isfinite(wait_s) or wait_s < 0:
+                raise ValueError('FACTORY_LAB_REPORT_WAIT_S must be a finite nonnegative duration')
+        report_required = wait_for_report
         if node_id:
             from .taskgraph import plan_get
             graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), {})
-            wait_for_report = wait_for_report or requires_lab_report(graph_node)
-        if wait_for_report:
+            report_required = report_required or requires_lab_report(graph_node)
+        if report_required:
             from .final_binding import frozen_binding, require_binding_current
             if not node_id or node_id != os.environ.get('FACTORY_NODE_ID'):
                 raise ValueError('Only the delivery node that composed the package can await its report')
@@ -753,48 +813,114 @@ class LabManager:
             require_binding_current(self.store, task_id, node_id, binding)
             delivery = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
         request_id = 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+        # The remote message log and Factory store cannot commit in one transaction.
+        # Serialize callers sharing this Factory home; the durable intent also survives a crash.
+        lock_dir = self.store.home / 'lab-send-locks'
+        lock_dir.mkdir(exist_ok=True)
+        with (lock_dir / request_id).open('a+b') as lock:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            status = self._publish(task_id, request_id, package, idem_key, delivery)
+        if wait_for_report:
+            self._wait_for_report(task_id, package, status, wait_s)
+        return status
+
+    def _publish(self, task_id, request_id, package, idem_key, delivery):
+        package_id = package['package_id']
         try:
             existing = self.store.read(task_id, request_id + ':request')['values']
         except NotFound:
-            pass
+            existing = None
+        if existing is not None and existing.get('delivery', {}) != delivery:
+            raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
+        may_publish = existing is None
+        if may_publish:
+            intent_id = request_id + ':send-intent'
+            # A route can change between calls. Only the original destination may
+            # resume an uncertain POST; other views may confirm an existing publication.
+            mailbox_id = hashlib.sha256(str(self.mailbox.root).encode()).hexdigest()
+            intent = dict(request_id=request_id, package_id=package_id, idem_key=idem_key,
+                          delivery=delivery, mailbox_sha256=mailbox_id)
+            try:
+                self._record(task_id, intent_id, canonical(intent).encode())
+            except ArtifactConflict:
+                previous = json.loads(self.store.artifact_bytes(task_id, intent_id))
+                if dict(previous, mailbox_sha256=mailbox_id) != intent:
+                    raise ValueError('Request key already belongs to another delivery dispatch or wait policy') from None
+                may_publish = False
+        if may_publish:
+            self.mailbox.open_request(request_id, package)
+            thread = self.mailbox.thread(request_id)
         else:
-            if existing.get('delivery', {}) != delivery:
-                raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
-        self.mailbox.open_request(request_id, package)
-        thread = self.mailbox.thread(request_id)
+            try:
+                remote_package = self.mailbox.package(request_id)
+                thread = self.mailbox.thread(request_id)
+            except (MailboxError, OSError) as exc:
+                known = 'Manager already recorded publication' if existing is not None else 'original mailbox required'
+                raise MailboxError(f'{request_id}: {known}; could not reconcile publication: {exc}') from exc
+            if canonical(remote_package) != canonical(package):
+                raise ScopeDenied('The mailbox copy of the lab package differs from the sealed package')
+        lab_task = package['lab_task']
+        body = dict(package_id=package_id, lab_task_id=lab_task['lab_task_id'], purpose=lab_task['purpose'],
+                    lab_profile=lab_task.get('constraints', {}).get('lab_profile') or contract_view(package['contract']['document'])['target'])
+        if package.get('release'):
+            body['release_digest'] = package['release']['digest']
+        payloads = [s['payload'] for s in package['subjects'].values() if s.get('payload')]
+        files = [{k: p[k] for k in ('name', 'sha256', 'size', 'media_type')} for p in payloads]
         transfer = None
-        if not any(m['type'] == 'request' for m in thread['messages']):
+        if not request_published(thread):
+            if not may_publish:
+                raise MailboxError(f'{request_id}: cannot reconcile publication in this mailbox; use the original mailbox')
             if package.get('release'):
                 transfer = self._push_release(task_id, request_id, package)
-            files = []
-            for name, subject in package['subjects'].items():
-                payload = subject.get('payload')
-                if payload:
-                    # The sealed digest is known: the lab manager is asked first, and holds it already
-                    # when any request sent the same bytes.
-                    files.append(self.mailbox.attach(request_id, self._payload_path(task_id, payload),
-                                                     payload['name'], payload['media_type'], sha256=payload['sha256']))
-                    if files[-1]['sha256'] != payload['sha256']:
-                        raise ValueError(f'Payload of {name} changed after the package was sealed')
-            lab_task = package['lab_task']
-            body = dict(package_id=package_id, lab_task_id=lab_task['lab_task_id'], purpose=lab_task['purpose'],
-                        lab_profile=lab_task.get('constraints', {}).get('lab_profile') or contract_view(package['contract']['document'])['target'])
-            if package.get('release'):
-                body['release_digest'] = package['release']['digest']
-            self.mailbox.post(request_id, 'factory', 'request', body, files)
+            for payload, expected in zip(payloads, files):
+                attached = self.mailbox.attach(request_id, self._payload_path(task_id, payload),
+                                               payload['name'], payload['media_type'], sha256=payload['sha256'])
+                if attached != expected:
+                    raise ValueError(f'Payload {payload["name"]} changed after the package was sealed')
+            if delivery:
+                from .final_binding import frozen_binding, require_binding_current
+                current = frozen_binding(self.store, task_id, delivery['node_id'])
+                if current is None or current['digest'] != delivery['dispatch']:
+                    raise ValueError('Delivery dispatch changed before publication')
+                require_binding_current(self.store, task_id, delivery['node_id'], current)
+            try:
+                message = self.mailbox.post(request_id, 'factory', 'request', body, files)
+            except (MailboxError, OSError):
+                # A dropped reply can follow a committed POST. Never repeat it blindly.
+                thread = self.mailbox.thread(request_id)
+                if not request_published(thread):
+                    raise
+            else:
+                thread = fold(request_id, [*thread['messages'], message], thread['invalid'])
+        published = [m for m in thread['messages'] if m['type'] == 'request' and m['sender'] == 'factory']
+        if len(published) != 1 or published[0]['body'] != body or published[0]['files'] != files:
+            raise MailboxError(f'{request_id}: published request differs from the sealed handoff')
         values = dict(request_id=request_id, package_id=package_id, idem_key=idem_key,
-                      lab_task_id=package['lab_task']['lab_task_id'], contract=package['contract']['id'])
+                      lab_task_id=lab_task['lab_task_id'], contract=package['contract']['id'])
         if package.get('release'):
             values['release_digest'] = package['release']['digest']
         if delivery:
             values['delivery'] = delivery
-            if transfer is not None:
-                values['transfer'] = transfer
+        if existing is not None:
+            transfer = existing.get('transfer')
+        if transfer is not None:
+            values['transfer'] = transfer
         self._observation(task_id, request_id + ':request', dict(
             kind='lab_request', values=values,
             source_artifacts=['lab-package:' + package_id],
             limitations='A request records what was asked of a lab, not that it was done.'))
-        status = self.status(task_id, request_id)
+        if self.route == 'queue':
+            route = self._advance(request_id, package)
+            thread = self.mailbox.thread(request_id)
+        else:
+            route = self.route
+        status = self._thread_status(thread, route)
         if transfer is not None:
             status['transfer'] = transfer
         return status
@@ -802,14 +928,74 @@ class LabManager:
     def status(self, task_id, request_id):
         package = self._package_for(task_id, request_id)
         route = self._advance(request_id, package)
-        thread = self.mailbox.thread(request_id)
+        return self._thread_status(self.mailbox.thread(request_id), route)
+
+    def _thread_status(self, thread, route):
+        published = request_published(thread)
         accepted = next((m for m in thread['messages'] if m['type'] == 'accepted'), None)
-        return dict(request_id=request_id, state=thread['state'], route=route or self.route,
+        return dict(request_id=thread['request_id'], state=thread['state'] if published else 'staged',
+                    published=published, route=route or self.route,
                     lab=(accepted or {}).get('body', {}).get('lab'),
                     messages=[dict(id=m['id'], type=m['type'], at=m['at'],
-                                   note=str(m['body'].get('note') or m['body'].get('reason') or m['body'].get('text') or '')[:300])
+                                   note=str(m['body'].get('note') or m['body'].get('reason') or m['body'].get('text') or '')[:300],
+                                   **({'problems': m['body']['problems']} if m['type'] in {'failed', 'rejected'} and
+                                      'problems' in m['body'] else {}))
                               for m in thread['messages']],
                     open_questions=thread['open_questions'], invalid=thread['invalid'], ignored=thread['ignored'])
+
+    def _wait_for_report(self, task_id, package, status, timeout_s):
+        """Bound the time spent polling for a report after durable publication.
+
+        Collection of an observed report uses the usual verified artifact transfer path.
+        """
+        from .lab_http import RemoteMailbox
+
+        deadline = time.monotonic() + timeout_s
+        request_id = status['request_id']
+        mailbox = self.mailbox
+        if isinstance(mailbox, RemoteMailbox):
+            # Default HTTP retry/backoff and socket timeouts may exceed the entire poll budget.
+            mailbox = copy.copy(mailbox)
+            mailbox.retries = 1
+        error = None
+        while status['state'] not in TERMINAL:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if isinstance(mailbox, RemoteMailbox):
+                mailbox.timeout_s = min(self.mailbox.timeout_s, remaining)
+            try:
+                route = self._advance(request_id, package)
+                status.update(self._thread_status(mailbox.thread(request_id), route))
+                error = None
+            except (MailboxError, OSError) as exc:
+                error = str(exc)
+            if status['state'] not in TERMINAL:
+                time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+        state = status['state']
+        detail = dict(timed_out=state not in TERMINAL)
+        if state == 'reported':
+            try:
+                collected = self.report(task_id, request_id)
+            except (MailboxError, OSError) as exc:
+                detail['reason'] = f'Report published; Manager collection failed: {exc}'
+            else:
+                detail.update({k: collected[k] for k in ('evidence_id', 'valid', 'problems') if k in collected})
+                detail['reason'] = ('Manager validated the received report' if collected.get('valid')
+                                    else 'Manager could not validate the received report')
+        elif state in TERMINAL:
+            detail['reason'] = next((m['note'] for m in status['messages'] if m['type'] == state and m['note']), state)
+        else:
+            detail['reason'] = {
+                'requested': 'Request published; no Lab acknowledgment observed',
+                'accepted': 'Lab accepted the request; no report observed',
+                'running': 'Lab reported progress; no report observed',
+                'cancel_requested': 'Cancellation requested; no terminal response observed',
+                'staged': 'Package staged; request publication unconfirmed',
+            }[state]
+        if error:
+            detail['poll_error'] = error
+        status['report_wait'] = detail
 
     def cancel(self, task_id, request_id, reason=None):
         self._package_for(task_id, request_id)
@@ -833,7 +1019,10 @@ class LabManager:
         for reference in files:
             path = self.mailbox.file_path(request_id, reference)
             artifact = f'{request_id}:file:{reference["sha256"][:16]}:{reference["name"]}'
-            self.store.put_artifact(task_id, artifact, path, reference.get('media_type') or 'application/octet-stream', None)
+            committed = self.store.put_artifact(
+                task_id, artifact, path, reference.get('media_type') or 'application/octet-stream', None)
+            if (committed['sha256'], committed['size']) != (reference['sha256'], reference['size']):
+                raise MailboxError(f'files/{reference["name"]}: stored bytes differ from the report attachment')
             stored.append(dict(reference, artifact_id=artifact))
         return stored
 
@@ -859,30 +1048,46 @@ class LabManager:
         package = self._package_for(task_id, request_id)
         self._advance(request_id, package)
         thread = self.mailbox.thread(request_id)
-        if thread['state'] != 'reported':
-            return dict(request_id=request_id, state=thread['state'], report=None,
-                        note='No report yet' if thread['state'] not in {'rejected', 'failed', 'cancelled'}
-                        else 'The request ended without a report')
+        published = request_published(thread)
+        state = thread['state'] if published else 'staged'
         ignored = {row['id'] for row in thread['ignored']}
+        if state != 'reported':
+            result = dict(request_id=request_id, state=state, published=published, report=None)
+            notes = dict(staged='Package staged; request publication unconfirmed',
+                         requested='Request published; no Lab acknowledgment observed',
+                         accepted='Lab accepted the request; no report observed',
+                         running='Lab reported progress; no report observed',
+                         cancel_requested='Cancellation requested; no terminal response observed')
+            if state in notes:
+                return dict(result, note=notes[state])
+            terminal = next(m for m in thread['messages'] if m['type'] == state and m['id'] not in ignored)
+            body = terminal['body']
+            return dict(result, note=body.get('reason') or body.get('note') or state,
+                        message_id=terminal['id'], problems=body.get('problems', []))
         message = next(m for m in sorted(thread['messages'], key=lambda m: (m['sender'], m['seq']))
                        if m['type'] == 'report' and m['id'] not in ignored)
         body = message['body']
-        found = report_problems(body, dict(package, package_id=package['package_id']))
-        if not found and body.get('request_id') != request_id:
-            found.append('request_id: names another request')
-        listed = {f['name']: f for f in body.get('files', [])} if isinstance(body.get('files'), list) else {}
-        attached = {f.get('name'): f for f in message['files']}
-        for name, reference in listed.items():
-            if attached.get(name, {}).get('sha256') != reference.get('sha256'):
-                found.append(f'files/{name}: not attached to the report message with this digest')
-        if not found:
-            found = admission_problems(body, package, request_id)
+        found = return_problems(body, package, request_id, message['files'])
         files = []
         if not found:
             try:
                 files = self._ingest_files(task_id, request_id, message['files'])
             except MailboxError as exc:
+                # A remote service outage cannot establish a permanent invalid receipt.
+                from .lab_http import RemoteError
+                if isinstance(exc, RemoteError):
+                    raise
                 found.append(str(exc))
+        if not found:
+            from .lab_observed_report import validate_observed_report
+            by_name = {ref['name']: ref for ref in files}
+
+            def read_file(name, limit):
+                ref = by_name[name]
+                stored = self.store.read_artifact(task_id, ref['artifact_id'])
+                return read_report_file(self.store.home / stored['location'], ref, limit)
+
+            found.extend(validate_observed_report(body, package, read_file))
         record = self._record(task_id, f'{request_id}:report.json',(canonical(message) + '\n').encode())
         valid = not found
         admission = body.get('admission') if valid else None
@@ -902,11 +1107,24 @@ class LabManager:
             values.update(outcome=body['outcome'], lab=body['lab'], summary=body['summary'], setup=body.get('setup', {}),
                           results=body['results'], checks=body['checks'], not_run=body['not_run'], files=files)
         limits = '; '.join(body.get('limits', [])) if valid else 'Report rejected by the lab manager: ' + '; '.join(found[:10])
-        observation = self._observation(task_id, f'{request_id}:report', dict(
-            kind='lab_report', values=values, source_artifacts=[record, *(f['artifact_id'] for f in files)],
-            limitations=limits or 'none stated'))
-        return dict(request_id=request_id, state='reported', valid=valid, problems=found,
-                    evidence_id=observation['obs_id'], report=values)
+        obs_id = f'{request_id}:report'
+        observation_data = dict(kind='lab_report', values=values,
+                                source_artifacts=[record, *(f['artifact_id'] for f in files)],
+                                limitations=limits or 'none stated')
+        try:
+            observation = self._observation(task_id, obs_id, observation_data)
+        except ValueError as exc:
+            # Another collector can win the unique insert after our first read.
+            try:
+                observation = self.store._get('observations', task_id, obs_id)
+            except NotFound:
+                raise exc
+        if observation['values'] != values or observation['source_artifacts'] != observation_data['source_artifacts']:
+            reason = '; '.join((found or observation['values'].get('problems') or [])[:10])
+            raise MailboxError('Stored Manager observation differs from the current report; reconcile its history. ' + reason)
+        return dict(request_id=request_id, state='reported', published=True, valid=valid, problems=found,
+                    evidence_id=observation['obs_id'], report=values, report_message_id=message['id'],
+                    report_artifact_id=record, report_sha256=hashlib.sha256(canonical(body).encode()).hexdigest())
 
 
 ASSEMBLY_FLOOR_S = 60  # how long the lab may take to install shards from their parts, beyond the bytes below
@@ -1004,7 +1222,11 @@ def dispatch(store, task_id, operation, inputs):
         return manager.send(task_id, **inputs)
     if operation in {'status', 'report'}:
         fields(inputs, {'request_id'}, {'request_id'})
-        return getattr(manager, operation)(task_id, **inputs)
+        result = getattr(manager, operation)(task_id, **inputs)
+        if operation == 'report' and result['state'] == 'reported':
+            # The released Lab Manager capsule reconstructs this product exactly from Store.
+            return {key: result[key] for key in ('request_id', 'state', 'evidence_id', 'report', 'valid', 'problems')}
+        return result
     if operation == 'cancel':
         fields(inputs, {'request_id', 'reason'}, {'request_id'})
         return manager.cancel(task_id, **inputs)

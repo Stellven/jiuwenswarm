@@ -341,7 +341,10 @@ class SparkMailboxWorker:
                 with evidence.open_artifact(attempt, control_evidence.SAMPLE) as stream:
                     sample = stream.read(control_evidence.MAX_SIZE + 1)
             sidecar = control_evidence.make_evidence(package, request, native, sample)
-        body = factory_report(package, request, native, manifest, control_evidence=sidecar)
+        body = factory_report(
+            package, request, native, manifest, control_evidence=sidecar,
+            open_artifact=lambda ref: evidence.open_artifact(attempt, ref["name"]),
+        )
         if sidecar is not None:
             from .muk_receiver import _check_budget
 

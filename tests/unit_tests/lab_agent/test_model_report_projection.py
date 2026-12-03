@@ -1,0 +1,194 @@
+"""Ordinary Spark model report deliverables, using synthetic evidence only."""
+
+import hashlib
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from deploy.lab_agent import mailbox_fixture
+from deploy.lab_agent.offline_demo import FixtureBackend, setup
+from jiuwenswarm.lab_agent import gsm8k
+from jiuwenswarm.lab_agent.factory_bridge import _model_samples, factory_report
+from jiuwenswarm.lab_agent.journal import canonical
+from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ModelReportProjectionTests(unittest.TestCase):
+    def model_request(self, *, diagnostic=False, media="application/json"):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        backend = FixtureBackend()
+        native, config, agent = setup(root / "spark", backend)
+        if diagnostic:
+            native["cases"][0].update(adapter="nsys", artifacts=["response.json", "trace.nsys-rep"])
+        agent.reconcile()
+        manager, lab = self.enterContext(mailbox_fixture.mailbox_peers(root))
+        original = mailbox_fixture.task_for
+        smoke_contract = mailbox_fixture.smoke_contract
+
+        def requested_contract(native):
+            contract = smoke_contract(native)
+            contract["workload"]["tool"] = native["cases"][0]["adapter"]
+            return contract
+
+        def with_deliverables(native, contract):
+            task = original(native, contract)
+            task["deliverables"] = dict(raw_samples=True, sections=["setup", "results", "deviations"],
+                                        files=[{"name": "spark-manifest.json", "media_type": media}])
+            return task
+
+        with patch.object(mailbox_fixture, "task_for", with_deliverables), \
+                patch.object(mailbox_fixture, "smoke_contract", requested_contract):
+            request, contract = mailbox_fixture.dispatch_smoke(root, manager, native, config, "project", "initial")
+        worker = mailbox_fixture.smoke_worker(root, lab, agent, request, contract)
+        return manager, agent, backend, request, worker
+
+    def test_requested_sections_and_raw_samples_survive_http_and_manager_custody(self):
+        manager, agent, backend, request, worker = self.model_request()
+        rid = request["request_id"]
+        worker.step(rid)
+        self.assertTrue(agent.once(), manager.mailbox.thread(rid)["state"])
+        worker.step(rid)
+        result = manager.report("project", rid)
+        self.assertTrue(result["valid"], result["problems"])
+        self.assertEqual(result["report"]["verdict"], "pass")
+        envelope = json.loads(manager.store.artifact_bytes("project", rid + ":report.json"))
+        body = envelope["body"]
+        self.assertEqual(set(body["sections"]), {"setup", "results", "deviations"})
+        self.assertIn(request["target"], body["sections"]["setup"])
+        self.assertIn("offline-fixture", body["sections"]["setup"])
+        self.assertEqual({r["metric"]: r["samples"] for r in body["results"]},
+                         {"input_tokens": [2], "output_tokens": [1], "latency_s": [0.125]})
+        stored = {r["name"]: manager.store.artifact_bytes("project", r["artifact_id"])
+                  for r in result["report"]["files"]}
+        manifest = json.loads(stored["spark-manifest.json"])
+        index, ref = next((i, r) for i, r in enumerate(manifest["artifacts"])
+                          if r["name"].endswith("/response.json"))
+        raw = stored[f"artifact-{index:04d}"]
+        self.assertEqual((len(raw), sha(raw)), (ref["size"], ref["sha256"]))
+        self.assertEqual(json.loads(raw)["response"]["content"], "OK")
+        ack = receive_spark_report(manager, "project", rid, request)
+        worker.step(rid)
+        self.assertEqual(agent.journal.get(request["attempt_id"])["receipt_sha256"], ack["receipt_sha256"])
+        self.assertEqual(backend.launches, 1)
+        # The native receipt verifier requires the immutable, original attachment list.
+        # Derive the readable copy from those same Factory-owned bytes after custody.
+        from jiuwenswarm.factory.lab_report_custody import export_received_report
+        dest = Path(self.enterContext(TemporaryDirectory())) / 'received'
+        export_received_report(manager, 'project', rid, dest)
+        rendered = (dest / 'report.md').read_text()
+        for expected in ('Synthetic execution', 'offline-fixture', 'latency_s', '0.125',
+                         'output_tokens', 'response.json', 'valid=true', 'pass'):
+            self.assertIn(expected, rendered)
+        self.assertEqual(json.loads((dest / 'report.json').read_bytes()), body)
+        self.assertEqual((dest / 'files' / f"artifact-{index:04d}").read_bytes(), raw)
+
+    def test_required_diagnostic_survives_publication_and_is_explicitly_rejected(self):
+        manager, agent, backend, request, worker = self.model_request(diagnostic=True)
+        rid = request["request_id"]
+        pack = manager.mailbox.package(rid)
+        self.assertEqual(pack["contract"]["document"]["workload"]["tool"], "nsys")
+        case, = pack["lab_task"]["extensions"]["spark.agent-v1"]["cases"]
+        self.assertTrue(case["required"])
+        self.assertIn("trace.nsys-rep", case["artifacts"])
+        self.assertEqual(worker.step(rid), "rejected")
+        thread = manager.mailbox.thread(rid)
+        rejection, = [m for m in thread["messages"] if m["type"] == "rejected"]
+        self.assertIn("capture", str(rejection["body"]))
+        from jiuwenswarm.factory.lab_report_custody import export_received_report
+        dest = Path(self.enterContext(TemporaryDirectory())) / 'rejected'
+        state = export_received_report(manager, 'project', rid, dest)
+        self.assertEqual(state['state'], 'rejected')
+        self.assertIn('capture', (dest / 'report.md').read_text())
+        self.assertFalse((dest / 'report.json').exists())
+        self.assertFalse(agent.once())
+        self.assertEqual(backend.launches, 0)
+        manager, _, backend, request, worker = self.model_request(media="application/zip")
+        self.assertEqual(worker.step(request["request_id"]), "rejected")
+        rejection = manager.mailbox.thread(request["request_id"])["messages"][-1]
+        self.assertIn("spark-manifest.json/media_type", str(rejection["body"]))
+        self.assertEqual(backend.launches, 0)
+
+    def test_failed_start_and_timeout_return_sections_and_a_receipt_without_samples(self):
+        for outcome, reason in (("failed", "Model unavailable at start"), ("timeout", "Engine deadline expired")):
+            with self.subTest(outcome=outcome):
+                manager, agent, backend, request, worker = self.model_request()
+                rid = request["request_id"]
+                worker.step(rid)
+                with patch.object(backend, "execute", return_value={"execution_outcome": outcome, "reason": reason}):
+                    self.assertTrue(agent.once())
+                worker.step(rid)
+                result = manager.report("project", rid)
+                self.assertTrue(result["valid"], result["problems"])
+                self.assertEqual(result["report"]["verdict"], "fail")
+                message = json.loads(manager.store.artifact_bytes("project", rid + ":report.json"))
+                body = message["body"]
+                self.assertEqual((body["results"], body["checks"]), ([], []))
+                self.assertIn(reason, body["sections"]["deviations"])
+                self.assertIn(outcome, body["sections"]["results"])
+                self.assertEqual([row["test_id"] for row in body["not_run"]], [request["cases"][0]["id"]])
+                ack = receive_spark_report(manager, "project", rid, request)
+                worker.step(rid)
+                self.assertEqual(agent.journal.get(request["attempt_id"])["receipt_sha256"], ack["receipt_sha256"])
+
+    def benchy(self, samples, *, saved=None, repeat=2, aggregate=3.0):
+        contract = {"id": "policy", "sha256": "d" * 64}
+        task = {"lab_task_id": "task", "contract": contract, "deliverables": {"raw_samples": True},
+                "tests": [{"id": "bench", "arms": ["single"], "measure": ["ttft_ms"]}]}
+        package = {"package_id": "pkg", "lab_task": task, "contract": {
+            "document": {"measurement": {"metrics": {"ttft_ms": {"unit": "ms"}}}}}}
+        case = {"id": "bench", "arm": "single", "adapter": "llama-benchy", "metrics": ["ttft_ms"],
+                "config": {"runs": repeat}}
+        request = {"request_id": "request", "attempt_id": "attempt", "target": "offline",
+                   "package_sha256": sha(canonical(package)), "cases": [case]}
+        path = "single/bench/benchy.json"
+        raw = canonical({"benchmarks": [{"e2e_ttft": {"mean": aggregate, "values": samples}}]})
+        report = {"schema": "spark-agent.report/1", "report_validity": "valid", "execution_outcome": "completed",
+                  "attempt_id": "attempt", "request_id": "request", "request_sha256": sha(canonical(request)),
+                  "observations": [{"case": "bench", "arm": "single", "status": "available", "metric": "ttft_ms",
+                                    "unit": "ms", "value": aggregate, "aggregation": "mean",
+                                    "sample_count": repeat, "raw_artifact": path}],
+                  "checks": [], "missing": []}
+        objects = {path: raw, "report.json": canonical(report)}
+        manifest = {"schema": "spark-agent.manifest/1", "attempt_id": "attempt",
+                    "artifacts": [{"name": k, "size": len(v), "sha256": sha(v)} for k, v in objects.items()]}
+        return factory_report(package, request, report, manifest,
+                              open_artifact=lambda ref: io.BytesIO(raw if saved is None else saved))
+
+    def test_aggregate_preserves_each_ordered_observation(self):
+        row, = self.benchy([4, 2])["results"]
+        self.assertEqual((row["value"], row["statistic"], row["samples"]), (3.0, "mean", [4, 2]))
+
+    def test_raw_samples_cannot_be_invented_or_changed(self):
+        for samples, options in (([3], {}), ([8, 8], {}), ([4, 2], {"saved": b"{}"})):
+            with self.subTest(samples=samples, options=options), self.assertRaisesRegex(ValueError, "samples"):
+                self.benchy(samples, **options)
+
+    def test_fraction_metrics_keep_ordered_per_response_and_per_example_scores(self):
+        answers = [{"question": "Add one and one.", "answer": "#### 2"},
+                   {"question": "Subtract one from two.", "answer": "#### 1"}]
+        config = {"samples": [{"index": i, "row_sha256": gsm8k.row_identity(row)}
+                              for i, row in enumerate(answers)], "max_tokens": 8, "min_accuracy": 1}
+        records = []
+        responses = iter(["#### 2", "#### 3"])
+        gsm8k.run(config, answers, lambda _: {"content": next(responses), "tokens_evaluated": 4,
+                                              "tokens_predicted": 3, "truncated": False}, records.append)
+        datasets = [
+            ("gsm8k", config, "gsm8k.jsonl", b"\n".join(map(canonical, records)), "accuracy", [1, 0]),
+            ("infer-check", {"runs": 3}, "determinism.json",
+             canonical({"samples": [{"text": "α "}, {"text": "α"}, {"text": "α "}]}),
+             "determinism_score", [1, 0, 1]),
+        ]
+        for adapter, settings, filename, raw, metric, expected in datasets:
+            with self.subTest(adapter=adapter):
+                case = {"arm": "arm1", "id": "c", "adapter": adapter, "config": settings}
+                name = "arm1/c/" + filename
+                ref = {"name": name, "size": len(raw), "sha256": sha(raw)}
+                self.assertEqual(_model_samples(case, {name: ref}, lambda _: io.BytesIO(raw)),
+                                 (name, {metric: expected}))

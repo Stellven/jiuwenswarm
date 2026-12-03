@@ -1019,6 +1019,15 @@ class DockerBackend:
                     )
                     cmd = engine_command(c["model_file"])
                     if diag:
+                        captured_identity = {}
+                        if c.get("profile_engine_sha256"):
+                            measured = ctl("exec", engine, "sh", "-ec",
+                                           'sha256sum "$(command -v llama-server)"').decode().split()[0]
+                            version = ctl("exec", engine, "nsys", "--version").decode().strip()
+                            if measured != c["profile_engine_sha256"] or not re.search(r"(?<![\w.])" + re.escape(c["nsight_version"]) + r"(?![\w.])", version):
+                                raise ValueError("Installed diagnostic engine or profiler differs from its pin")
+                            captured_identity = dict(engine_image=image, engine_executable_sha256=measured,
+                                                     version_output=version)
                         cmd = [
                             "nsys",
                             "profile",
@@ -1100,6 +1109,8 @@ class DockerBackend:
                     (output / "capture.json").write_text(
                         json.dumps(
                             {
+                                **captured_identity,
+                                "command": cmd,
                                 "cuda_kernels": kernels,
                                 "profiler_version": c["nsight_version"],
                                 "profiled_object": engine,

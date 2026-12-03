@@ -15,7 +15,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from . import control_evidence
+from . import control_evidence, profile_binding
 from .evidence import MAX_ENTRIES, MAX_METADATA
 from .factory_bridge import factory_report
 from .journal import canonical, check_digest, check_name
@@ -214,7 +214,10 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
             stored = files.get(control_evidence.FILENAME)
             if stored != (hashlib.sha256(sidecar).hexdigest(), len(sidecar)):
                 raise ValueError("Stored control evidence differs from the independently reconstructed sidecar")
-        projected = factory_report(package, native_request, report, manifest, control_evidence=sidecar)
+        projected = factory_report(
+            package, native_request, report, manifest, control_evidence=sidecar,
+            open_artifact=lambda ref: (objects / ref["sha256"]).open("rb"),
+        )
         body = dict(envelope["body"])
         if _inventory(projected.pop("files")) != files or _inventory(body.pop("files")) != files:
             raise ValueError("native manifest and factory attachment inventories differ")
@@ -224,6 +227,10 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
         if body != projected:
             raise ValueError("factory report differs from the native Spark projection")
         verify_received_report(native_request, report, manifest, objects)
+        capture = None
+        binding = package["lab_task"].get("extensions", {}).get(profile_binding.EXTENSION)
+        if binding and report["execution_outcome"] == "completed":
+            capture = profile_binding.verify_capture(binding, native_request, manifest, objects, Path(tmp))
     receipt = dict(
         schema="spark-agent.muk-receipt/1",
         request_id=request_id,
@@ -233,6 +240,8 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
         manifest_sha256=files["spark-manifest.json"][0],
         report_sha256=files["spark-report.json"][0],
     )
+    if capture is not None:
+        receipt["verified_capture"] = capture
     if sidecar is not None:
         receipt["control_evidence_sha256"] = hashlib.sha256(sidecar).hexdigest()
     return receipt

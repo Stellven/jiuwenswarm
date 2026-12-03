@@ -634,6 +634,15 @@ def test_muse_nvfp4_baseline_sample_report_passes_schema_and_contract():
     assert report_problems(sample, package) == []
 
 
+def test_ifbench_tool_coverage_uses_selected_workload_requests():
+    from jiuwenswarm.factory.lab_report_markdown import render
+    sample = json.loads(SAMPLE_REPORT_PATH.read_text())
+    view = render(sample, _package(), {})
+    for name in ('gsm8k_sample', 'ruler_sample', 'infer_check_sample', 'pp512_tg32'):
+        assert 'Requested workload `' + name + '`' in view
+    assert 'Tools outside this request' not in view
+
+
 def test_lab_adapter_cli_produces_valid_m2_report(tmp_path):
     csha = contract_v2.file_sha256(CONTRACT_PATH)
     lab_task = _sample_lab_task()
