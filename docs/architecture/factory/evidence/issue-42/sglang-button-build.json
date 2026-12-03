@@ -1,0 +1,167 @@
+{
+  "job_id": "cc-build-8bc30f62bf6e41c19338318daa03a654",
+  "source": {
+    "repo": "https://github.com/sgl-project/sglang",
+    "revision": "6c00c55741846bad2e151d78f23828890519c2c9",
+    "file": "python/sglang/srt/model_loader/expert_pack/format.py",
+    "line": 119,
+    "blob": "8a9c9a67d94a3799b969da0030449038dbdd6be8",
+    "sha256": "81d5d8f46d6f185732d5b4ae3392b664ea7fc0931ac9797bc34878fdc7c5a397"
+  },
+  "cc": "weights.sglang_expert_pack.validate_sglang_expert_pack_v1_header",
+  "operation": "validate_sglang_expert_pack_v1_header",
+  "version": "0.1.0",
+  "release": "ee0d2e871e2b8c698c23143a56370ccaf8d0bc5dd601e30c9afffe4ba12fafd0",
+  "admitted": false,
+  "attempts": [
+    {
+      "attempt": 1,
+      "failure": "Cited excerpt omitted header declarations."
+    },
+    {
+      "attempt": 2,
+      "failure": "Checker returned an invalid fixture plan."
+    },
+    {
+      "attempt": 3,
+      "status": "candidate_ready"
+    }
+  ],
+  "stages": [
+    {
+      "role": "independent_checker",
+      "session_id": "cc-discovery-independent_checker-e2795466dbf14304a08c1115b88ba715",
+      "backend": "jiuwen",
+      "status": "completed",
+      "started_at": 1796328842.4727836,
+      "finished_at": 1796328909.3046129
+    },
+    {
+      "role": "native_actor",
+      "session_id": "cc-discovery-native_actor-f33d8ee1821c46b4ba0e8536b191a17d",
+      "backend": "jiuwen",
+      "status": "completed",
+      "started_at": 1796328909.327071,
+      "finished_at": 1796328946.9973345
+    }
+  ],
+  "build_checks": [
+    {
+      "name": "one_layer_one_expert_with_data_start_at_minimum",
+      "passed": true,
+      "receipt": "63f1028f-6a28-4843-a819-a0c1bd02b98e"
+    },
+    {
+      "name": "zero_layers_with_non_power_of_two_alignment",
+      "passed": true,
+      "receipt": "eb909962-7029-4a59-9b3b-0245c69ce611"
+    },
+    {
+      "name": "truncated_header",
+      "passed": true,
+      "receipt": "93ce57d6-b98a-4362-9507-8acc638ef9f7"
+    },
+    {
+      "name": "extra_byte_after_header",
+      "passed": true,
+      "receipt": "e0b4ba51-5f09-49a6-bbaa-78ba6fdc6896"
+    },
+    {
+      "name": "incorrect_final_magic_byte",
+      "passed": true,
+      "receipt": "8667f166-5e72-4e90-9856-2bb8f63fa747"
+    },
+    {
+      "name": "unsupported_version",
+      "passed": true,
+      "receipt": "44d780f9-34b0-439a-beb8-c0777a42831a"
+    },
+    {
+      "name": "incorrect_declared_header_size",
+      "passed": true,
+      "receipt": "2cad412f-9ed8-45ed-b80d-4203259e7497"
+    },
+    {
+      "name": "incorrect_declared_entry_size",
+      "passed": true,
+      "receipt": "c668ff35-db0f-4e24-a6f5-249bb9b5fe23"
+    },
+    {
+      "name": "wrong_role_count_with_consistent_index_count",
+      "passed": true,
+      "receipt": "fc6c4961-08ee-4f02-a8ba-f3f71ccbdcdc"
+    },
+    {
+      "name": "inconsistent_index_count",
+      "passed": true,
+      "receipt": "8bed50e6-7f98-4b77-ba53-e9cb1abbfbaf"
+    },
+    {
+      "name": "aligned_data_start_before_end_of_index",
+      "passed": true,
+      "receipt": "98823597-bab7-4961-a535-f6ac4bc270c4"
+    },
+    {
+      "name": "misaligned_data_start_after_end_of_index",
+      "passed": true,
+      "receipt": "03a49376-f71a-4fc0-aef0-bace294859d0"
+    },
+    {
+      "name": "zero_alignment_with_sufficient_data_start",
+      "passed": true,
+      "receipt": "eb9fb491-98ba-4123-9b85-a8224918a425"
+    }
+  ],
+  "checker_receipt": "cf13e505-5138-424a-b19e-bc54b19e6f4d",
+  "archive_sha256": "edca99095204f0d60aa0f3d986008ce689f1ff2df0b8ad590fc7437c4cb283e3",
+  "independent_checks": [
+    {
+      "name": "valid_layout_1",
+      "passed": true
+    },
+    {
+      "name": "valid_layout_2",
+      "passed": true
+    },
+    {
+      "name": "truncation",
+      "passed": true
+    },
+    {
+      "name": "trailing_byte",
+      "passed": true
+    },
+    {
+      "name": "bad_magic",
+      "passed": true
+    },
+    {
+      "name": "bad_version",
+      "passed": true
+    },
+    {
+      "name": "bad_header_size",
+      "passed": true
+    },
+    {
+      "name": "bad_entry_size",
+      "passed": true
+    },
+    {
+      "name": "bad_role_count",
+      "passed": true
+    },
+    {
+      "name": "bad_index_count",
+      "passed": true
+    },
+    {
+      "name": "data_start_below_minimum",
+      "passed": true
+    },
+    {
+      "name": "data_start_unaligned",
+      "passed": true
+    }
+  ]
+}

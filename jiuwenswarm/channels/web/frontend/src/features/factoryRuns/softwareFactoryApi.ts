@@ -414,7 +414,27 @@ export type SwarmManufactureJob = SwarmManufactureTarget & {
   reason?: string;
 };
 
+export type DiscoveryBuildJob = {
+  job_id: string;
+  status: 'queued' | 'running' | 'candidate_ready' | 'failed' | 'interrupted';
+  stage: string;
+  cc?: string | null;
+  release?: string | null;
+  error?: string | null;
+  qualification?: { status: string; checks: { passed: boolean }[] } | null;
+  artifacts: string[];
+};
+
 export const capsuleSwarmApi = {
+  buildStatus: (id: string, lane: string, signal?: AbortSignal) =>
+    fetchJson<{ job: DiscoveryBuildJob | null }>('/api/factory/capsule-swarm',
+      `/${encodeURIComponent(id)}/build?${new URLSearchParams({ lane })}`, { signal, cache: 'no-store' }),
+  build: (id: string, lane: string) =>
+    fetchJson<DiscoveryBuildJob>('/api/factory/capsule-swarm', `/${encodeURIComponent(id)}/build`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane }),
+    }),
+  buildArtifact: (id: string, lane: string, name: 'bundle.zip' | 'records.json') =>
+    `${getApiBase()}/api/factory/capsule-swarm/${encodeURIComponent(id)}/build/artifacts/${name}?${new URLSearchParams({ lane })}`,
   runs: (signal: AbortSignal) =>
     fetchJson<{ runs: CapsuleSwarmRun[] }>('/api/factory/capsule-swarm', '', { signal, cache: 'no-store' }),
   evidenceUrl: (path?: string | null) =>

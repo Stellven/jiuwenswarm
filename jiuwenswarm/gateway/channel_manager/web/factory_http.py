@@ -1546,6 +1546,33 @@ def attach_factory_routes(app: FastAPI, channel=None, *, service=None):
     async def swarm_manufactures(run_id: str, lane: str):
         return await call(service.swarm_manufactures, swarm_root(), run_id, lane)
 
+    @app.get(PREFIX + '/capsule-swarm/{run_id}/build')
+    async def discovery_build_status(run_id: str, lane: str):
+        from jiuwenswarm.factory import discovery_build
+        return {'job': await call(discovery_build.status, swarm_root(), run_id, lane)}
+
+    @app.post(PREFIX + '/capsule-swarm/{run_id}/build', status_code=202)
+    async def build_discovery_candidate(run_id: str, request: Request):
+        from jiuwenswarm.factory import discovery_build
+        same_origin(request)
+        payload = await json_body(request)
+        if (not isinstance(payload, dict) or set(payload) != {'lane'} or
+                not isinstance(payload['lane'], str) or not 0 < len(payload['lane']) <= 200):
+            raise HTTPException(400, 'Choose a reviewed discovery lane')
+        return await call(discovery_build.start, swarm_root(), run_id, payload['lane'])
+
+    @app.get(PREFIX + '/capsule-swarm/{run_id}/build/artifacts/{name}')
+    async def discovery_build_artifact(run_id: str, lane: str, name: str):
+        from starlette.responses import Response
+        from jiuwenswarm.factory import discovery_build
+        if name not in ('bundle.zip', 'records.json'):
+            raise HTTPException(404, 'Unknown build artifact')
+        try:
+            data, media = await run_in_threadpool(discovery_build.artifact, swarm_root(), run_id, lane, name)
+        except (KeyError, FileNotFoundError):
+            raise HTTPException(404, 'Build artifact is unavailable') from None
+        return Response(data, media_type=media, headers={'Content-Disposition': f'attachment; filename="{name}"'})
+
     @app.post(PREFIX + '/capsule-swarm/{run_id}/manufacture', status_code=202)
     async def swarm_manufacture(run_id: str, request: Request):
         same_origin(request)

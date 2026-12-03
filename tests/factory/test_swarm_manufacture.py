@@ -1,4 +1,4 @@
-"""The CC Factory UI can launch only a scheduler's enrolled discovery intake."""
+"""Standalone discovery builds and manufacture against an enrolled scheduler request."""
 
 import hashlib
 import json
@@ -55,6 +55,26 @@ def website(tmp_path, monkeypatch, intake):
     with TestClient(app) as api:
         yield api, home, swarm_root, source_row, {'lane': LANE, 'factory_run_id': factory_run_id,
                                                 'request_id': request_id}
+
+
+def test_build_button_reserves_one_job_without_a_scheduler_request(website, monkeypatch):
+    from jiuwenswarm.factory import discovery_build
+
+    api, _, _, _, _ = website
+    route = '/api/factory/capsule-swarm/discovery/build'
+    params = {'lane': LANE}
+    launches = []
+    monkeypatch.setattr(discovery_build, '_launch', lambda root, job, finding: launches.append(job['job_id']))
+    assert api.get(route, params=params).json() == {'job': None}
+    assert api.post(route, json=params, headers={'Origin': 'http://other.invalid'}).status_code == 403
+    started = api.post(route, json=params, headers=ORIGIN)
+    assert started.status_code == 202
+    job = started.json()
+    assert job['status'] == 'queued' and job['admitted'] is False
+    assert api.post(route, json=params, headers=ORIGIN).json()['job_id'] == job['job_id']
+    assert launches == [job['job_id']]
+    assert api.get(route, params=params).json()['job']['job_id'] == job['job_id']
+    assert api.get(route + '/artifacts/bundle.zip', params=params).status_code == 404
 
 
 def test_source_discovery_launches_real_qualification_and_surfaces_trace(website):

@@ -359,6 +359,12 @@ def _start(root, row):
 
 def manufacturing_source(root, run_id, lane_name):
     """Resolve source coordinates from a completed discovery finding."""
+    source, _ = manufacturing_finding(root, run_id, lane_name)
+    return source
+
+
+def manufacturing_finding(root, run_id, lane_name):
+    """Resolve the recorded finding and its source coordinates."""
     if not root or not (root / 'swarm.sqlite').is_file():
         raise KeyError('Unknown swarm')
     db = _db(root)
@@ -382,7 +388,7 @@ def manufacturing_source(root, run_id, lane_name):
             or not proposal.get('source_path') or type(line) is not int or line < 1):
         raise ValueError('This finding does not have a completed manufacturing recommendation')
     return dict(repo=canonical_repo(run['repo']), revision=revision, file=proposal['source_path'],
-                line=line, kind='new' if decision == 'new' else 'repair', owner=review.get('existing_cc'))
+                line=line, kind='new' if decision == 'new' else 'repair', owner=review.get('existing_cc')), finding
 
 
 def manufacturing_requests(store, task_id, source):

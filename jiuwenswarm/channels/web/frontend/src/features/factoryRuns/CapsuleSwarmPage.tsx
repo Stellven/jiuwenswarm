@@ -3,6 +3,7 @@ import { ArrowRight, Box, CircleAlert, ExternalLink, GitFork, GitPullRequest, Ne
 import { useTranslation } from 'react-i18next';
 import {
   capsuleSwarmApi,
+  type DiscoveryBuildJob,
   type CapsuleSwarmResult,
   type CapsuleSwarmRun,
   type SwarmManufactureJob,
@@ -65,6 +66,80 @@ function citationHref(run: CapsuleSwarmRun, proposal: CapsuleSwarmResult['propos
 
 const MANUFACTURING = new Set(['queued', 'running', 'awaiting_rsi']);
 const manufactureKey = (option: SwarmManufactureTarget) => `${option.factory_run_id}:${option.request_id}`;
+
+function BuildCapsule({ runId, lane }: { runId: string; lane: string }) {
+  const { t } = useTranslation();
+  const key = 'softwareFactory.swarm.build';
+  const [job, setJob] = useState<DiscoveryBuildJob | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: number;
+    const poll = async () => {
+      try {
+        const result = await capsuleSwarmApi.buildStatus(runId, lane, controller.signal);
+        if (controller.signal.aborted) return;
+        setJob(result.job);
+        setError('');
+        if (result.job?.status === 'queued' || result.job?.status === 'running') {
+          timer = window.setTimeout(() => void poll(), 3000);
+        }
+      } catch (problem) {
+        if (!controller.signal.aborted) setError(problem instanceof Error ? problem.message : String(problem));
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    };
+    void poll();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [runId, lane, refresh]);
+
+  async function build() {
+    if (loading) return;
+    setLoading(true);
+    setError('');
+    try {
+      setJob(await capsuleSwarmApi.build(runId, lane));
+      setRefresh((n) => n + 1);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const retry = job?.status === 'failed' || job?.status === 'interrupted';
+  return (
+    <div className="swarm-build" data-testid="factory-runs-capsule-swarm-build">
+      {(!job || retry) && (
+        <button type="button" className="swarm-launch" disabled={loading} onClick={() => void build()}
+                data-testid="factory-runs-capsule-swarm-build-submit">
+          {t(`${key}.${retry ? 'retry' : 'start'}`)}
+        </button>
+      )}
+      {job && <div role="status" data-testid="factory-runs-capsule-swarm-build-status">
+        <strong>{t(`${key}.${job.status}`)}</strong>
+        {job.stage && job.status === 'running' && <span> · {job.stage.replace(/_/g, ' ')}</span>}
+        {job.qualification && <p>{t(`${key}.checks`, {
+          passed: job.qualification.checks.filter((check) => check.passed).length,
+          total: job.qualification.checks.length,
+        })}</p>}
+        {job.error && <p className="swarm-error">{job.error}</p>}
+        {(['bundle.zip', 'records.json'] as const).filter((name) => job.artifacts?.includes(name)).map((name) =>
+          <a key={name} href={capsuleSwarmApi.buildArtifact(runId, lane, name)}
+             data-testid={`factory-runs-capsule-swarm-build-${name === 'bundle.zip' ? 'bundle' : 'records'}`}>
+            {t(`${key}.${name === 'bundle.zip' ? 'bundle' : 'records'}`)}
+          </a>)}
+      </div>}
+      {error && <p role="alert" className="swarm-error">{error}{' '}
+        <button type="button" onClick={() => setRefresh((n) => n + 1)}>{t('softwareFactory.swarm.retry')}</button>
+      </p>}
+    </div>
+  );
+}
 
 function SwarmManufacture({ runId, lane }: { runId: string; lane: string }) {
   const { t } = useTranslation();
@@ -253,7 +328,10 @@ function SwarmLaneResult({ result, run, lane }: { result: CapsuleSwarmResult; ru
         {result.proof === 'source inspection' && <p className="swarm-proof">{t('softwareFactory.swarm.proof')}</p>}
       </details>
       {['new', 'upgrade', 'extend'].includes(review.decision) && (
-        <SwarmManufacture key={`${run.id}:${lane}`} runId={run.id} lane={lane} />
+        <div key={`${run.id}:${lane}`}>
+          <BuildCapsule runId={run.id} lane={lane} />
+          <SwarmManufacture runId={run.id} lane={lane} />
+        </div>
       )}
     </div>
   );
