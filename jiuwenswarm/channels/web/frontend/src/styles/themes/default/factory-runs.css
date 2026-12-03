@@ -16,6 +16,18 @@
   color-scheme: light;
 }
 
+.cc-page {
+  --color-cc-hero-surface: #102331;
+  --color-cc-hero-highlight: #1b4857;
+  --color-cc-hero-text: #f0f9fb;
+  --color-cc-hero-muted: #bdced5;
+  --color-cc-hero-accent: #85ded8;
+  --color-cc-hero-grid: rgba(173, 237, 230, 0.11);
+  --color-cc-hero-outline: rgba(173, 237, 230, 0.34);
+  --color-cc-accent: #08776d;
+  --color-cc-accent-subtle: #e7f6f2;
+}
+
 .factory-runs-page[data-appearance='dark'] {
   --color-surface-page: #111822;
   --color-surface-card: #182230;
