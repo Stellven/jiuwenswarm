@@ -9,6 +9,8 @@ Use this package to turn a pinned, clean engine revision into an inspectable run
 5. Diagnose failed builds by phase before retrying. A retry is a new recorded attempt; changing compiler flags is a new candidate. Inspect compile and package times separately. `build_cache_present` means a CMake directory existed, not that compilation was skipped. Verify actual work in Ninja output.
 6. Hand off the runtime image identity and build receipt to the experiment. Record build wall time, phase times, configure/compile seconds, host architecture, and reuse evidence. Missing legacy fields are unknown, never zero.
 
+For a question about the source used to compile an image, retrieve the successful attempt with `result` and cite its retained build provenance. When the build used the task's original checkout under `agent-workspace/<source.subpath>`, use `inspect_checkout` on that same attempt to measure the checkout after compilation. The capability requires that checkout and Git to be available to the Builder API process. Its returned artifact records when the checkout was observed and whether its bytes matched the build input. Cite the returned artifact ID in the image candidate's `refs.artifact_ids` so the host image check can authenticate the measurement.
+
 ## RSI evaluation
 
 Measure time to a usable verified image, failure/retry rate, and bytes retained. Compare cold versus warm builds of the same source and toolchain separately from an incremental patch build. Keep runtime correctness and artifact identity checks fixed while optimizing build strategy. Do not spend GPU experiments measuring a CPU build-cache improvement.

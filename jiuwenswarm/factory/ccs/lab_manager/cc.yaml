@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.lab_manager
-version: 1.1.2
+version: 1.1.3
 materials:
   product_check:
     path: check.py
@@ -75,7 +75,8 @@ capabilities:
     needs: [python]
     changes: [process.exec]
   release:
-    does: Seal a task release from the retained source, engine, pack and workload. The result identifies the release by digest.
+    does: Seal a task release from the retained source, engine, pack and workload. Pass engine with only
+      build_attempt_id to seal the retained OCI image cited by a delivery predecessor's accepted image output.
     takes:
       source_artifact: {kind: text, optional: true}
       pack_manifest: {kind: text, optional: true}

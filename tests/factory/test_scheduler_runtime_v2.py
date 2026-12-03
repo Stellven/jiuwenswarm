@@ -367,6 +367,54 @@ def test_actor_node_mcp_preserves_other_profiles(tmp_path, monkeypatch):
     assert os.environ['FACTORY_NODE_ID'] == 'operator-node'
 
 
+def test_builder_is_visible_only_in_its_fresh_admitted_node_session(tmp_path):
+    from jiuwenswarm.ccv2.ccv2 import CCError
+
+    key, builder = 'build_candidate', 'factory.builder'
+    with Store(tmp_path / 'home') as store:
+        task_id = 'build-scope'
+        task = store.create_task(dict(task_id=task_id, objective='Build the engine', target='spark-gb10',
+                                      allowed_effects=['process.exec'], budget={'max_turns': 20, 'wall_clock_s': 600}))
+        with store._transaction():
+            _apply_patch(store, task_id, {'add': [dict(node_id=key, kind='build', title='Build the engine',
+                                                       capability=builder + '.submit')]}, 0, 0, seed=True)
+
+        def bind():
+            preliminary = scheduler.preliminary_for(task, graph_node(store, task_id, key), None)
+            final = node_finalize.draft_final(preliminary)
+            final['ccs'] = [dict(cc=builder, outputs=['result'], checker={'tools': []})]
+            result = scheduler.finalize(store, task_id, key, final, 'Bind the Builder to its build node')
+            assert result['admitted'], result
+            return scheduler.bind_dispatch(store, task_id, graph_node(store, task_id, key))
+
+        def catalog(node_id=None):
+            return actor_catalog([ccs_root()], store.home / 'ccstore', ['process.exec'], tmp_path,
+                                 store.home, task_id, node_id)
+
+        first = bind()
+        old = catalog(key)
+        coordination = catalog()
+        assert 'factory.evidence' in {entry['cc'] for entry in coordination.scan()}
+        with pytest.raises(CCError, match='task-coordination session.*factory.evidence.plan_next') as denied:
+            coordination.release_for(builder)
+        assert denied.value.code == 'UNKNOWN_CC'
+        controller = Controller(store=store)
+        query = json.loads(controller._message(task, controller._load(task_id)))
+        assert 'scheduler-bound actor session' in query['scope']
+        assert 'factory.evidence.plan_next' in query['scope'] and not query['next_work']['runnable']
+
+        operator_patch(store, task_id, 'reopen', key, 'Build candidate needs a fresh dispatch')
+        second = bind()
+        assert first['digest'] != second['digest']
+        with pytest.raises(ValueError, match='dispatch binding is no longer current'):
+            old.host.call(old.release_for(builder), 'status', {'attempt_id': 'superseded-session'})
+        fresh = catalog(key)
+        assert fresh.dispatch_digest == second['digest']
+        declaration = fresh.host.describe(fresh.release_for(builder))
+        assert set(declaration['capabilities']) == {'submit', 'status', 'result', 'cancel', 'inspect_checkout'}
+        assert 'methodology' in declaration['materials']
+
+
 def test_replan_updates_dependency_and_keeps_planner_obligations(tmp_path):
     from jiuwenswarm.factory.run_pause import current, resume
 

@@ -190,11 +190,80 @@ class Builder:
             env.update(worker_environment(binding))
         return self.jobs.submit(task_id, 'build', request, idem_key, 'build', argv, request['deadline_s'], env)
 
+    def inspect_checkout(self, attempt_id):
+        """Measure the owned working tree after a successful build, without rerunning it."""
+        from .build_provenance import CHECKOUT_NAMESPACE, _result_artifact
+        from .execution_binding import digest, inventory
+        from .release import payload_path
+        import time
+
+        attempt = self.jobs._get(attempt_id)
+        task_id = attempt['task_id']
+        request = attempt['request']
+        node = os.environ.get('FACTORY_NODE_ID')
+        if not node or request.get('node_id') != node or attempt['kind'] != 'build' or attempt['state'] != 'succeeded':
+            raise ValueError('Checkout inspection requires a successful build owned by the active node')
+        task = self.store.get_task(task_id)
+        root = (self.store.home / 'agent-workspace').resolve()
+        checkout = root / task['source']['subpath']
+        if payload_path(checkout, root, directory=True) != checkout or str(checkout) != request['source']['path']:
+            raise ValueError('Source differs from the owned build checkout')
+        receipt_ref = _result_artifact(self.store, task_id, attempt, 'receipt')
+        receipt = json.loads(self.store.artifact_bytes(task_id, receipt_ref['artifact_id']))
+        ref = _result_artifact(self.store, task_id, attempt, 'build-record', receipt['build_record'])
+        if receipt['request_fingerprint'] != attempt['fingerprint']:
+            raise ValueError('Build record is outside this successful attempt')
+        compiled = json.loads(self.store.artifact_bytes(task_id, ref['artifact_id']))
+        if compiled['image']['Id'] != receipt['image_id']:
+            raise ValueError('Image differs from the build receipt')
+
+        def git(*args):
+            return subprocess.check_output(['git', '-c', 'core.fsmonitor=false', '-C', str(checkout), *args],
+                                           stdin=subprocess.DEVNULL, timeout=20, text=True).strip()
+
+        observed_at = time.time()
+        head = git('rev-parse', 'HEAD')
+        files = inventory(checkout)
+        actual = digest(files)
+        status = git('status', '--porcelain', '--untracked-files=all')
+        clean = not status
+        expected = compiled['frozen-source_sha256']
+        ggml = {name: sha for name, sha in files.items() if name.startswith('ggml/')}
+        verified = head == request['source']['commit'] and head == git('rev-parse', 'HEAD') and clean and actual == expected
+        evidence = dict(attempt_id=attempt_id, node_id=node, image_id=receipt['image_id'], observed_at=observed_at,
+                        source_subpath=task['source']['subpath'], head=head, expected_commit=request['source']['commit'],
+                        clean=clean, status=status[:2000], files=len(files), inventory_sha256=actual,
+                        expected_inventory_sha256=expected, embedded_ggml_files=len(ggml),
+                        embedded_ggml_inventory_sha256=digest(ggml), matches_build=verified)
+        payload = json.dumps(evidence, sort_keys=True).encode()
+        artifact = self.store.put_artifact(task_id, attempt_id + CHECKOUT_NAMESPACE + hashlib.sha256(payload).hexdigest(),
+                                           payload, 'application/json', attempt_id)
+        return dict(artifact_id=artifact['artifact_id'], measurement=evidence)
+
     def status(self, attempt_id):
+        attempt = self.jobs._get(attempt_id)
+        # A sealed successful build outlives the worker queue that compiled it.
+        if attempt['state'] == 'succeeded' and attempt_id + ':receipt' in attempt['result_refs']:
+            return attempt
         return self.jobs.status(attempt_id)
 
     def cancel(self, attempt_id):
         return self.jobs.cancel(attempt_id)
 
     def result(self, attempt_id):
-        return self.jobs.result(attempt_id)
+        attempt = self.status(attempt_id)
+        result = dict(attempt_id=attempt_id, state=attempt['state'],
+                      result_refs=attempt['result_refs'] if attempt['state'] == 'succeeded' else [])
+        receipt_id = attempt_id + ':receipt'
+        if result['state'] != 'succeeded' or receipt_id not in result['result_refs']:
+            return result
+        if attempt['request'].get('target') != 'spark-gb10' or not attempt['request'].get('node_id'):
+            return result
+        from .build_provenance import image_evidence
+
+        task_id = attempt['task_id']
+        receipt = json.loads(self.store.artifact_bytes(task_id, receipt_id))
+        evidence, _ = image_evidence(self.store, task_id, attempt, receipt)
+        if evidence:
+            result['result_refs'] = [*result['result_refs'], *evidence['result_artifact_ids']]
+        return result

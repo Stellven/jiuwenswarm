@@ -15,7 +15,7 @@
 * Capsule sign-off and node verdict histories by node, including pinned release identities;
 * ``machine``: the machine state file and the job queue (this task's attempts and the shared jobq);
 * ``capsules``: for each capsule the scheduler may bind, its cc.yaml, docs (SKILL.md and its skill and method
-  materials), verification units, file list and where this run bound it before.
+  materials), capability audiences and result fields, verification units, file list and where this run bound it before.
 
 Every file and record is bounded (``FILE_CHARS``, ``RECORD_CHARS``); a cut one says so and names the call that
 reads it whole: ``factory.scheduler.capsule`` for capsule files, ``factory.scheduler.evidence`` for records. The
@@ -160,6 +160,8 @@ def _unit_names(documents):
 
 def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
     """One capsule as the scheduler reads it in the brief."""
+    from jiuwenswarm.ccv2.roles import read_audience_roles
+
     folder = ccs_root() / entry['folder']
     how = 'Read it whole with factory.scheduler.capsule {"id": "%s", "path": "%s"}.'
     import yaml
@@ -173,6 +175,18 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
                 verification_units=_unit_names(units),
                 verification={path: _bounded(doc, max(file_chars, 2000), how % (cc_id, path)) for path, doc in units.items()},
                 files=_files(folder)[:LIST_LIMIT])
+    try:
+        audience_roles = read_audience_roles(declaration, folder)['capabilities']
+    except ValueError as exc:
+        view['capability_evidence_unavailable'] = str(exc)[:300]
+    else:
+        qualified = set(entry['capabilities']) if entry.get('release') else None
+        view['capability_evidence'] = {
+            name: dict(actor=role['for'] in ('actor', 'both') and (qualified is None or name in qualified),
+                       checker=role['for'] in ('checker', 'both'),
+                       result_fields=list(declaration['capabilities'][name].get('gives') or {}))
+            for name, role in audience_roles.items()
+        }
     docs = []
     for relative in doc_paths(folder, declaration):
         try:
@@ -677,6 +691,19 @@ def _failure_view(host, task_id, node, contracts):
                             'WHERE task_id=?', (task_id,))
     attempts = [dict(attempt_id=a, kind=k, state=s, started=st, ended=en, result_refs=json.loads(refs or '[]')[:12])
                 for a, k, s, r, st, en, refs in rows if json.loads(r or '{}').get('node_id') == node_id]
+    # A measurement can arrive after the verifier and after the original job result was sealed.
+    # Point the repair session to that evidence without modifying the old verdict or result.
+    if failed:
+        additions = host._db.execute("""
+            SELECT a.producer_attempt, a.artifact_id FROM artifacts a
+            JOIN attempts j ON j.task_id=a.task_id AND j.attempt_id=a.producer_attempt
+            JOIN observations v ON v.task_id=a.task_id AND v.obs_id=?
+            WHERE a.task_id=? AND json_extract(j.request, '$.node_id')=? AND a.created>v.created
+            ORDER BY a.created DESC, a.artifact_id LIMIT 12
+        """, (failed['obs_id'], task_id, node_id))
+        indexed = {attempt['attempt_id']: attempt for attempt in attempts}
+        for producer, artifact_id in additions:
+            indexed[producer].setdefault('evidence_since_check', []).append(artifact_id)
     return dict(current_final=current, draft_final=current, failure=dict(
         failed_check=failed['obs_id'] if failed else None,
         issues=(failed or {}).get('issues', []),
@@ -698,7 +725,8 @@ def _failure_view(host, task_id, node, contracts):
                  + ('; scheduler.reopen {node_id, predecessor, rationale, worker_brief}: reopen one done predecessor '
                     'named in the merge conflict with a brief for its worker (a revised final of this join instead '
                     'runs it with the diffs that apply and hands it the conflicting ones)' if conflict else '')
-                 + '. Retain every criterion and every required capsule check.'),
+                 + '. Retain every prior criterion and every required capsule check. Explain in the worker brief '
+                   'how the available evidence satisfies the affected criteria.'),
         **({'merge_conflict': conflict} if conflict else {})))
 
 

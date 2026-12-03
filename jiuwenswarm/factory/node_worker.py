@@ -19,6 +19,30 @@ def worker_start_problem(_home, work):
     return None
 
 
+def _actor_cwd(store, task, grants, node_id, cwd):
+    """Let a serial read-only delivery reach the inputs beside its owned source checkout."""
+    from .final_binding import require_final
+
+    workspace = store.home / 'agent-workspace'
+    source = (task.get('source') or {}).get('subpath')
+    if (not node_id or cwd is None or not source
+            or 'workspace.read' not in grants or 'workspace.read' not in task.get('allowed_effects', ())):
+        return cwd
+    assigned = Path(cwd).resolve()
+    if (assigned != workspace / source or not assigned.is_relative_to(workspace)
+            or not assigned.is_dir()):
+        return cwd
+    try:
+        final = require_final(store, task['task_id'], node_id, purpose='actor workspace')['final'] or {}
+    except ValueError:
+        return cwd  # This turn still uses its assigned checkout when there is no admitted final.
+    ceiling = final.get('authority_ceiling') or {}
+    if (final.get('kind') == 'deliver' and ceiling.get('workspace') == 'read'
+            and 'workspace.read' in ceiling.get('effects', ('workspace.read',))):
+        return workspace
+    return cwd
+
+
 async def _run(request):
     home = Path(request['home']).resolve()
     node = request.get('node_id')
@@ -30,9 +54,15 @@ async def _run(request):
         task = controller.store.get_task(request['task_id'])
         problem = '; '.join(runtime_problems('actor'))
         code = 'MODEL_API_UNAVAILABLE'
+        cwd = request.get('cwd')
         if not problem:
             try:
-                mcp = configure_agent(task, controller.grants, home, node_id=node, cwd=request.get('cwd'))
+                grants = controller.grants
+                assigned = _actor_cwd(controller.store, task, grants, node, cwd)
+                if assigned != cwd:
+                    grants = set(grants) - {'workspace.write'}
+                cwd = assigned
+                mcp = configure_agent(task, grants, home, node_id=node, cwd=cwd)
             except ScopeDenied as exc:
                 problem, code = str(exc), 'WORKSPACE_UNAVAILABLE'
         if problem:
@@ -44,8 +74,10 @@ async def _run(request):
         if node is not None:
             from .parallel_run import ACTOR_INSTRUCTIONS
             message = json.loads(query)
+            workspace = Path(cwd) if cwd is not None else home / 'agent-workspace'
             message.update(objective=task['objective'], operator_labels=task.get('operator_labels', {}),
-                           resources=task.get('resources', {}), instructions=ACTOR_INSTRUCTIONS)
+                           resources=task.get('resources', {}), workspace=str(workspace.resolve()),
+                           instructions=ACTOR_INSTRUCTIONS)
             query = json.dumps(message, ensure_ascii=False)
         return await controller._turn(request['task_id'], query, request['turn'], request['session_id'],
                                       node_id=node, mcp_path=mcp)
@@ -200,6 +232,10 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
 
         def release_for(self, cc):
             if cc not in releases:
+                if not scheduler and graph['nodes']:
+                    scope = f'the current dispatch of node {node_id}' if node_id else 'this task-coordination session'
+                    raise CCError('UNKNOWN_CC', f'{cc} is unavailable in {scope}. Use cc_list for available capsules '
+                                  'and factory.evidence.plan_next to inspect scheduler-bound node work.')
                 raise CCError('UNKNOWN_CC', cc)
             return releases[cc]
 

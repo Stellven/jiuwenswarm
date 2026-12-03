@@ -16,6 +16,8 @@ from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_http import MailboxServer, RemoteError, RemoteMailbox
 from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager, dispatch
+from jiuwenswarm.factory.node_check import NodeChecks
+from jiuwenswarm.factory.store import ScopeDenied
 
 from test_lab_build import RECIPES, repo  # noqa: F401  (fixture)
 from test_lab_manager import lab_task
@@ -121,6 +123,126 @@ report = dict(outcome="completed", summary="admitted and ran",
     return script
 
 
+def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, monkeypatch):
+    from jiuwenswarm.factory.final_binding import freeze_binding
+
+    store, _, _ = factory
+    mailbox = Mailbox(tmp_path / 'mailbox')
+    manager = LabManager(store, mailbox, route='mailbox')
+    attempt_id = 'build-attempt'
+    fingerprint = 'fixture-fingerprint'
+    layout = oci_layout(store.home / 'builds' / attempt_id / 'engine' / 'oci')
+    index_path = layout / 'index.json'
+    index = json.loads(index_path.read_text())
+    descriptor = index['manifests'][0]
+    # Docker's OCI export can omit the platform from the descriptor.
+    descriptor.pop('platform')
+    index_path.write_text(json.dumps(index))
+    manifest_digest = descriptor['digest']
+    config_digest = json.loads((layout / 'blobs' / 'sha256' / manifest_digest[7:]).read_text())['config']['digest']
+    receipt = dict(request_fingerprint=fingerprint, image_id=manifest_digest, target='spark-gb10',
+                   oci=dict(layout=str(layout), manifest_digest=manifest_digest, config_digest=config_digest,
+                            platform='linux/arm64', executable_path='/opt/llamacpp/llama-server'),
+                   executable_sha256=hashlib.sha256(EXECUTABLE).hexdigest())
+
+    def successful_build(build_id, image_id):
+        request = dict(node_id='build', target='spark-gb10', build_target='llama-server')
+        store.create_attempt('lt', dict(attempt_id=build_id, idem_key=build_id, kind='build', fingerprint=fingerprint,
+                                        request=request))
+        store.transition_attempt('lt', build_id, 'running')
+        receipt_id = build_id + ':receipt'
+        data = json.dumps(dict(receipt, image_id=image_id)).encode()
+        store.put_artifact('lt', receipt_id, data, 'application/json', build_id)
+        store.transition_attempt('lt', build_id, 'succeeded', result_refs=[receipt_id])
+
+    successful_build(attempt_id, receipt['image_id'])
+    successful_build('unaccepted-sibling', receipt['image_id'])
+    successful_build('unrelated-image', 'sha256:' + '0' * 64)
+    from jiuwenswarm.factory import taskgraph
+    entry = dict(name='image', kind='image')
+    producer = dict(node_id='build', kind='build', state='done', depends_on=[], check=dict(outputs=[entry]))
+    measured = NodeChecks(store).host_check(store.get_task('lt'), producer, entry,
+                                            dict(build_attempt_id=attempt_id, image_id=receipt['image_id']))
+    assert measured['passed'], measured['reason']
+    producer['evidence_ids'] = [measured['obs_id']]
+    graph = dict(taskgraph.plan_get(store, 'lt'), nodes=[
+        producer,
+        dict(node_id='deliver', kind='deliver', state='running', depends_on=['build']),
+        dict(node_id='unrelated', kind='deliver', state='running', depends_on=[]),
+    ])
+    monkeypatch.setattr(taskgraph, 'plan_get', lambda *_: graph)
+    monkeypatch.setenv('FACTORY_NODE_ID', 'unrelated')
+    args = dict(engine=dict(build_attempt_id=attempt_id))
+    with pytest.raises(ScopeDenied, match='completed predecessor'):
+        dispatch(store.scoped('lt'), 'lt', 'release', args)
+
+    monkeypatch.setenv('FACTORY_NODE_ID', 'deliver')
+    with pytest.raises(ScopeDenied, match='accepted image output'):
+        dispatch(store.scoped('lt'), 'lt', 'release', dict(engine=dict(build_attempt_id='unaccepted-sibling')))
+    with pytest.raises(ValueError, match='image ID differs from the retained OCI config and manifest'):
+        manager.release('lt', engine=dict(build_attempt_id='unrelated-image'))
+    with pytest.raises(ValueError, match='complete engine identity'):
+        dispatch(store.scoped('lt'), 'lt', 'release', dict(engine=dict(build_attempt_id=attempt_id, config_digest='other')))
+    result = dispatch(store.scoped('lt'), 'lt', 'release', args)
+    digest = result['release_digest']
+    sealed_engine = manager._release('lt', digest)['engine']
+    assert sealed_engine['build_attempt_id'] == attempt_id
+    assert sealed_engine['manifest']['digest'] == manifest_digest
+    assert sealed_engine['config']['digest'] == config_digest
+    assert sealed_engine['executable']['sha256'] == receipt['executable_sha256']
+
+    image = dict(kind='container_image', identity=dict(id=receipt['image_id']), build_attempt_id=attempt_id)
+    wrong = dict(kind='container_image', identity=dict(id=receipt['image_id']))
+    with pytest.raises(ValueError, match='must cite the successful build'):
+        manager.compose('lt', lab_task(dict(stock=wrong, cache=image)), release=digest)
+    package = manager.compose('lt', lab_task(dict(stock=image, cache=image)), node_id='deliver', release=digest)
+    freeze_binding(store, 'lt', 'deliver')
+    package_id = package['package_id']
+    with monkeypatch.context() as patch:
+        patch.setenv('FACTORY_NODE_ID', 'unrelated')
+        with pytest.raises(ScopeDenied, match='Only the delivery node'):
+            manager.send('lt', package_id, 'other-node')
+    assert mailbox.requests() == []
+
+    push_release = manager._push_release
+
+    def push_then_supersede(*args):
+        transferred = push_release(*args)
+        producer['state'] = 'superseded'
+        return transferred
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, '_push_release', push_then_supersede)
+        with pytest.raises(ValueError, match='dependency build is superseded'):
+            manager.send('lt', package_id, 'stale-in-transfer')
+    staged_request, = mailbox.requests()
+    assert mailbox.latest(staged_request, 'request') is None
+    producer['state'] = 'done'
+
+    post = mailbox.post
+
+    def post_then_interrupt(*args):
+        post(*args)
+        raise RuntimeError('interrupted after publish')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, 'post', post_then_interrupt)
+        with pytest.raises(RuntimeError, match='interrupted after publish'):
+            manager.send('lt', package_id, 'send-build')
+    producer['state'] = 'superseded'
+    sent = manager.send('lt', package_id, 'send-build')
+    assert sent['state'] == 'requested'
+    assert mailbox.package(sent['request_id'])['release']['document']['engine'] == sealed_engine
+    assert [message['type'] for message in sent['messages']] == ['request']
+    with pytest.raises(ValueError, match='dependency build is superseded'):
+        manager.send('lt', package_id, 'superseded-before-publish')
+
+    producer['state'] = 'done'
+    layout.rename(layout.with_name('moved-oci'))
+    with pytest.raises(ValueError, match='The retained OCI layout is unavailable for build build-attempt'):
+        dispatch(store.scoped('lt'), 'lt', 'release', args)
+
+
 def test_release_names_content_only_and_its_problems():
     with pytest.raises(BlobError):
         safe_relative('../escape.gguf')
@@ -189,6 +311,9 @@ def test_actor_release_keeps_workspace_scope_and_checks_the_path_at_upload(store
     payload.write_bytes(b'fixture')
     outside = tmp_path / 'fixture.bin'
     outside.write_bytes(b'fixture')
+    with pytest.raises(ValueError, match='pack_files must be a list of file path strings'):
+        dispatch(store.scoped('lt'), 'lt', 'release',
+                 dict(pack_files=[{'path': str(payload), 'mount': '/fixture.gguf'}]))
     sealed = dispatch(store.scoped('lt'), 'lt', 'release', dict(pack_files=[str(payload)], shard_parts=False))
     digest = sealed['release_digest']
     manager = LabManager(store)

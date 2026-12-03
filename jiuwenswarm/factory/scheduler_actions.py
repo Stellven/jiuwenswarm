@@ -478,9 +478,12 @@ def merge_reopens(host, task_id, node_id):
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, MERGE_REOPEN_KIND) if v.get('node_id') == node_id]
 
 
-def failures(store, task_id):
+def failures(store, task_id, *, include_running=False):
     """Revise candidates: finalized live nodes whose latest current check failed, with no job running for them, and
-    nodes whose predecessor diffs conflict at the merge (kind merge; check_id is the node_merge record)."""
+    nodes whose predecessor diffs conflict at the merge (kind merge; check_id is the node_merge record).
+
+    Actor arbitration includes a failed node still in running state before it is ready for a revise turn.
+    """
     from .parallel import open_conflict
     from .scheduler import _contracts, _graph, is_finalized
     host = _host(store)
@@ -496,8 +499,8 @@ def failures(store, task_id):
                             attempts=attempts_used(host, task_id, node['node_id'], revising=True),
                             max_attempts=max_attempts(task)))
             continue
-        if node['state'] in {'done', 'cancelled', 'superseded', 'running'} or node.get('hold') \
-                or not is_finalized(contracts, node):
+        if (node['state'] in {'done', 'cancelled', 'superseded'} or node.get('hold')
+                or (node['state'] == 'running' and not include_running) or not is_finalized(contracts, node)):
             continue
         failed = latest_failure(host, task_id, node)
         if failed is None or _active(host, task_id, node['node_id']):
@@ -505,6 +508,21 @@ def failures(store, task_id):
         out.append(dict(node_id=node['node_id'], check_id=failed['obs_id'], output=failed.get('output', 'change'),
                         attempts=attempts_used(host, task_id, node['node_id']), max_attempts=max_attempts(task)))
     return out
+
+
+def repair_turn_after(host, task_id, decision_id):
+    """A repair turn supersedes an earlier terminal decision about its node or failed check."""
+    from .scheduler import TURN_KIND
+
+    return host._db.execute('''SELECT 1 FROM evidence AS turn
+        JOIN evidence AS decision ON decision.task_id=turn.task_id AND decision.cursor < turn.cursor
+        WHERE turn.task_id=? AND decision.id=? AND decision.type='decision' AND turn.kind=?
+          AND json_extract(turn.record, '$.host_run.by')='controller'
+          AND json_extract(turn.record, '$.values.mode')='revise'
+          AND (json_extract(decision.record, '$.action.node_id')=json_extract(turn.record, '$.values.node_id')
+               OR EXISTS (SELECT 1 FROM json_each(decision.record, '$.evidence_ids') AS cited
+                          WHERE cited.value=json_extract(turn.record, '$.values.check_id')))
+        LIMIT 1''', (task_id, decision_id, TURN_KIND)).fetchone() is not None
 
 
 def worker_brief_for(host, task_id, node):

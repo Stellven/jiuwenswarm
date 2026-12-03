@@ -230,3 +230,66 @@ def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path
     assert reviewed_report['values']['admitted_image'] == admission['image']
     assert reviewed_report['values']['admitted_pack_sha256'] == admission['pack']['sha256']
     assert scheduler_actions.complete_verified_node(store, task_id) == 'deliver'
+
+
+@pytest.mark.parametrize(('kind', 'access', 'parallel', 'granted', 'shared'), [
+    ('deliver', 'read', False, True, True),
+    ('build', 'read', False, True, False),
+    ('deliver', 'write', False, True, False),
+    ('deliver', 'read', True, True, False),
+    ('deliver', 'read', False, False, False),
+])
+def test_native_worker_scopes_sibling_delivery_inputs(tmp_path, monkeypatch, kind, access, parallel, granted, shared):
+    import asyncio
+    from pathlib import Path
+    import tomllib
+    from jiuwenswarm.factory import agent_runtime, final_binding, lab_manager, node_worker
+    from jiuwenswarm.factory.controller import Controller
+    from jiuwenswarm.factory.store import ScopeDenied
+
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'https://model.invalid/v1')
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-fixture')
+    root = tmp_path / 'agent-workspace'
+    owned = root / 'source'
+    owned.mkdir(parents=True)
+    checkout = tmp_path / 'node-worktrees' / 'delivery' if parallel else owned
+    checkout.mkdir(parents=True, exist_ok=True)
+    weights = root / 'pinned-input.gguf'
+    weights.write_bytes(b'pinned delivery input')
+    monkeypatch.setattr(final_binding, 'require_final', lambda *args, **kwargs: dict(
+        final=dict(kind=kind, authority_ceiling=dict(workspace=access, effects=['process.exec', 'workspace.read']))))
+
+    def read_release(self, task_id, *, pack_files, scope_root, actor_node):
+        assert task_id == 'run' and actor_node == 'deliver'
+        assert scope_root == root and Path(pack_files[0]).read_bytes() == b'pinned delivery input'
+        return dict(release_digest='fixture')
+
+    monkeypatch.setattr(lab_manager.LabManager, 'release', read_release)
+
+    async def native_stream(request, config, *, role):
+        cc = tomllib.loads(config.read_text(encoding='utf-8'))['mcp_servers']['cc']
+        workspace = root if shared else checkout
+        assert cc['env']['FACTORY_WORKSPACE'] == json.loads(request.params['query'])['workspace'] == str(workspace)
+        assert cc['args'][cc['args'].index('--workspace') + 1] == str(workspace)
+        assert ('workspace.write' in cc['args']) is not shared
+        monkeypatch.setenv('FACTORY_WORKSPACE', cc['env']['FACTORY_WORKSPACE'])
+        monkeypatch.setenv('FACTORY_NODE_ID', cc['env']['FACTORY_NODE_ID'])
+        with Controller(tmp_path).store as release_store:
+            scoped = release_store.scoped('run')
+            if shared:
+                assert lab_manager.dispatch(scoped, 'run', 'release', dict(pack_files=[str(weights)])) == dict(
+                    release_digest='fixture')
+            else:
+                with pytest.raises(ScopeDenied, match='inside the agent workspace'):
+                    lab_manager.dispatch(scoped, 'run', 'release', dict(pack_files=[str(weights)]))
+        yield dict(event_type='chat.response', text='Delivery workspace checked.')
+
+    monkeypatch.setattr(agent_runtime, 'runtime_stream', native_stream)
+    with Controller(tmp_path).store as store:
+        effects = ['process.exec', 'workspace.read', 'workspace.write']
+        store.create_task(dict(task_id='run', objective='stage delivery', allowed_effects=effects,
+                               source=dict(subpath='source', pre_integration_commit='a' * 40)))
+        error = asyncio.run(node_worker._run(dict(home=tmp_path, task_id='run', node_id='deliver', cwd=checkout,
+            query=json.dumps(dict(node_id='deliver')), turn=1, session_id='deliver-1',
+            grants=effects if granted else ['process.exec', 'workspace.write'])))
+        assert error is None

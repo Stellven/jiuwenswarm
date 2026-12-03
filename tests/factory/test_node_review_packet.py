@@ -76,13 +76,26 @@ def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(st
     assert store.read('t', 'failed-check')['values'] == values
 
 
+def test_cited_host_image_check_keeps_measurement_separate_from_prior_judgment():
+    measured = dict(manifest_digest='manifest', member_path='/bin/engine', sha256='binary')
+    record = dict(kind=node_check.KIND, obs_id='original-check', values=dict(
+        kind='image', decided_by='host', found=dict(build_attempt_id='attempt', image_id='image',
+        build=dict(oci=measured)), agent_reply={'verdict': 'pass'}))
+    projected = node_check.review_record(record)['values']
+    assert projected['found'] == record['values']['found']
+    assert 'agent_reply' not in projected
+    record['values']['decided_by'] = 'agent'
+    assert 'found' not in node_check.review_record(record)['values']
+
+
 def test_node_packet_uses_full_candidate_and_refuses_missing_cited_evidence(store, monkeypatch):
     checks = node_check.NodeChecks(store)
     monkeypatch.setattr(node_check, 'signoffs', lambda *args: {})
     output = dict(name='result', kind='evidence', criteria=['Confirm the last element equals 41'])
     req = dict(signoffs={}, subjects={'result': dict(inputs={})})
     context = dict(check={'outputs': [output]}, final=dict(
-        outputs=[output], ccs=[], verifier={'review': True}))
+        outputs=[output], inputs=[], briefing={'summary': 'Check the entire retained series.'},
+        ccs=[], verifier={'review': True}))
     record = store.append_observation('t', dict(values=dict(passed=True, reason='passed')))
     monkeypatch.setattr(checks, '_measure', lambda *args, **kwargs: record)
     content = {'readings': ['x' * 66_000, 41]}
@@ -100,6 +113,8 @@ def test_node_packet_uses_full_candidate_and_refuses_missing_cited_evidence(stor
     assert packet['artifact_sources']['source']['content'] == 'original linked content'
     assert packet['artifact_sources']['source']['sha256'] == source['sha256']
     assert packet['contract']['outputs'] == [output]
+    assert packet['contract']['inputs'] == []
+    assert packet['contract']['briefing'] == context['final']['briefing']
     _, missing = node_check._subject(store, 't', 'evidence', {'refs': {'artifact_ids': ['missing']}})
     with pytest.raises(node_check.ExecutionError, match='missing cited record missing'):
         checks._node_packet(task, node, context, req, values, {'result': missing})
@@ -146,7 +161,7 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
                                  dict(measurements=[], issues=[]), {'result': subject})
 
     assert packet['result']['signoffs'] == {'example.inspector': dict(
-        release=release, signoff='signed', candidates=candidates, measurements=[
+        reviewing_release=release, signoff='signed', candidates=candidates, measurements=[
             dict(output='result', tool=tool, status='pass', observation='measured', refs=refs,
                  source_artifacts=['sealed'], inputs=inputs,
                  receipt=dict(call=call, state='succeeded', sealed_artifact='sealed', done=True),

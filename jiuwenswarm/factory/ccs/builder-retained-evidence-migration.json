@@ -1,0 +1,16 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "builder/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "e8f4d95d83745cf53e951e96ac3db51c94632041617e2833a5b809f8fd29c63d",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.3.3",
+      "to_release": "1c84817584196706f9fda3d3fbf6ba461ae6d10609b738c8ff34b851f560a546",
+      "changed_files": ["CHECKER.md", "JOB.md", "cc.yaml", "roles.json"],
+      "unrecorded_versions": [],
+      "reason": "Inspect a retained build checkout and check its source and original submission against the current image candidate."
+    }
+  ]
+}

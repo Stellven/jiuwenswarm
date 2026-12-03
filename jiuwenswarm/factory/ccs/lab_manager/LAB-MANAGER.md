@@ -15,6 +15,8 @@ Until a lab agent is set up, requests the factory's own lab queue can run (forma
 
 ## Lab task
 
+For a Builder result with a retained OCI image, pass `engine: {build_attempt_id: "<attempt>"}` to `release` from the delivery node. Use the build cited by a completed predecessor's accepted image output. The build receipt supplies the OCI image and executable identity. Add the pinned weights in `pack_files` and the per-arm settings in `launch`. Use `container_image` subjects that cite the same `build_attempt_id` and the receipt's image ID. Pass the resulting release digest to `compose` with the delivery node ID.
+
 ```yaml
 schema: factory.lab-task/1
 lab_task_id: ewc-ttft-01
