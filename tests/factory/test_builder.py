@@ -83,6 +83,46 @@ def test_builder_ingests_and_reuses_success(store, request_build, worker):
     assert len(list(builder.jobs.jobq_dir.glob('job-*.json'))) == 1
 
 
+@pytest.mark.parametrize('candidate', ['stock', 'edited', 'wrong_record'])
+def test_engine_delivery_keeps_delta_for_compiled_revision(store, request_build, worker, candidate):
+    root = store.home / 'agent-workspace' / 'engine'
+    root.parent.mkdir(parents=True, exist_ok=True)
+    Path(request_build['source']['path']).rename(root)
+    base = request_build['source']['commit']
+    store.create_task(dict(task_id='engine', objective='Deliver engine', source=dict(
+        subpath='engine', pre_integration_commit=base)))
+    commit = base
+    if candidate != 'stock':
+        (root / 'input').write_text('new source')
+        subprocess.run(['git', '-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        'commit', '-qam', 'edit engine'], check=True)
+        commit = subprocess.check_output(['git', '-C', root, 'rev-parse', 'HEAD'], text=True).strip()
+    if candidate == 'wrong_record':
+        engine = Path(os.environ['FACTORY_BUILD_ENGINE'])
+        engine.write_text(engine.read_text().replace("'commit':a.commit", f"'commit':{base!r}"))
+    builder = Builder(store)
+    request_build['source'] = dict(path=str(root), commit=commit)
+    aid = builder.submit('engine', request_build, 'candidate')['attempt_id']
+    worker()
+    result = until(builder.jobs, aid)
+    receipt = json.loads(store.artifact_bytes('engine', aid + ':receipt'))
+    if candidate == 'wrong_record':
+        assert result['state'] == 'failed'
+        assert store.read('engine', aid + ':build-result')['error']['code'] == 'BUILD_SOURCE_REVISION_MISMATCH'
+        return
+    assert result['state'] == 'succeeded'
+    assert receipt['image_id'] == 'sha256:fake'
+    if candidate == 'stock':
+        assert 'source_delta' not in receipt and aid + ':source.diff' not in result['result_refs']
+    else:
+        delta = receipt['source_delta']
+        assert (delta['base_commit'], delta['commit']) == (base, commit)
+        assert delta['artifact_id'] in result['result_refs']
+        expected = subprocess.check_output(['git', '-C', root, 'diff', '--binary', '--full-index', base, commit])
+        assert store.artifact_bytes('engine', delta['artifact_id']) == expected
+        assert delta['sha256'] == hashlib.sha256(expected).hexdigest()
+
+
 @pytest.mark.parametrize('change', ['tag', 'target', 'patch', 'env', 'commit'])
 def test_changed_inputs_no_reuse(store, request_build, worker, tmp_path, change):
     builder = Builder(store)

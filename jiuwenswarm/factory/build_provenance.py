@@ -265,6 +265,12 @@ def image_evidence(store, task_id, attempt, receipt):
                        request=request_ref, build_record=record_ref, inputs=pins, settings=settings,
                        **_fields(record, ('executable_sha256', 'flags', 'phase_seconds')))
     returned = []
+    if delta := receipt.get('source_delta'):
+        if delta['commit'] != pins['source']['commit']:
+            raise ValueError('Retained source diff names a different compiled revision')
+        ref = _result_artifact(store, task_id, attempt, 'source.diff', _fields(delta, ('artifact_id', 'sha256')))
+        compilation['source_delta'] = dict(ref, **_fields(delta, ('base_commit', 'commit')))
+        artifacts.append(ref['artifact_id'])
     if bundle := _archive(store, task_id, attempt, record_ref, record, pins['source']):
         compilation['source_bundle'] = bundle
         returned.append(bundle['artifact_id'])

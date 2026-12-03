@@ -56,6 +56,16 @@ can establish the source input and bytes used for compilation. A required claim
 about the original checkout after execution needs a separate measured result. Use
 the actual provenance artifacts and observations the bound release provides.
 
+For a stock engine delivery, bind the Builder to the task's pinned source and
+deliver the resulting image with its successful build receipt. A stock build
+needs no edit or patch output. For a source-changing delivery, retain the
+accepted edits, bind the Builder to their clean candidate revision (the merged
+revision when edits came from several nodes), and pass that same attempt to
+delivery. Compare the compiled commit and the receipt's source delta with the
+accepted changes before signing off. A build from the stock revision cannot
+satisfy an edited candidate. If the planner explicitly requires a separate
+source bundle, preserve the obligation or request a plan correction.
+
 Submit the final with the propose capability and explain the evidence for the
 bindings and each slot. If control refuses it, read the refusal and correct the
 proposal while the turn is open. When the task allows finalizing ahead of dependencies,

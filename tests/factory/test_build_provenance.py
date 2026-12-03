@@ -14,7 +14,7 @@ from jiuwenswarm.factory.node_check import NodeChecks, _role_prompt
 from jiuwenswarm.factory.store import ArtifactConflict, NotFound, ScopeDenied
 from jiuwenswarm.factory.taskgraph import plan_patch
 
-@pytest.mark.parametrize('original_pin', ['matching', 'mismatched', 'missing'])
+@pytest.mark.parametrize('original_pin', ['matching', 'edited', 'mismatched', 'missing'])
 def test_original_build_result_and_image_check_attach_authenticated_evidence(store, tmp_path, monkeypatch, original_pin):
     task_id, node_id = 't', 'build'
     source = store.home / 'agent-workspace' / 'source'
@@ -31,6 +31,10 @@ def test_original_build_result_and_image_check_attach_authenticated_evidence(sto
     git('init', '-q')
     git('add', '.')
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Fixture')
+    base = git('rev-parse', 'HEAD')
+    if original_pin == 'edited':
+        (source / 'CMakeLists.txt').write_text('project(candidate)\n')
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qam', 'Candidate')
     revision = dict(path=str(source), commit=git('rev-parse', 'HEAD'))
     raw = dict(target='spark-gb10', build_target='llama-server', tag='factory/llamacpp:fixture',
                source=revision, dependency=revision)
@@ -58,8 +62,13 @@ def test_original_build_result_and_image_check_attach_authenticated_evidence(sto
 
     request_ref = retain('request', json.dumps(dict(fingerprint='fresh', request=normalized)).encode())
     record_ref = retain('build-record', retained_record)
+    delta = {}
+    if original_pin == 'edited':
+        patch = subprocess.check_output(['git', '-C', source, 'diff', '--binary', '--full-index', base, revision['commit']])
+        delta['source_delta'] = dict(retain('source.diff', patch, 'text/x-diff'),
+                                     base_commit=base, commit=revision['commit'])
     receipt_ref = retain('receipt', json.dumps(dict(request_fingerprint='fresh', request=request_ref, build_record=record_ref,
-                                                    image_id=image, target=raw['target'])).encode())
+                                                    image_id=image, target=raw['target'], **delta)).encode())
     for prefix in ('', 'dependency-'):
         retain(f'engine-{prefix}head.log', revision['commit'].encode() + b'\n', 'text/plain')
         retain(f'engine-{prefix}clean.log', b'', 'text/plain')
@@ -92,7 +101,7 @@ capabilities:
     declaration.write_text(declaration.read_text().replace('1.3.2', later_version))
     reviewing_release = host.prepare(package)
     original_releases = {} if original_pin == 'missing' else {'factory.builder': (
-        dict(version='1.3.2', release=release) if original_pin == 'matching'
+        dict(version='1.3.2', release=release) if original_pin in ('matching', 'edited')
         else dict(version=later_version, release=reviewing_release))}
     store.append_observation(task_id, dict(kind=BINDING_KIND, host_run={'by': 'host'}, values=dict(
         node_id=node_id, node_contract=None, digest='test-binding', generation='first', dependencies=[],
@@ -114,7 +123,7 @@ capabilities:
     builder = Builder(store)
     monkeypatch.setattr(builder.jobs, 'status', lambda *_: pytest.fail('Sealed build queried its old queue'))
     assert builder.status(aid)['state'] == 'succeeded'
-    if original_pin != 'matching':
+    if original_pin in ('missing', 'mismatched'):
         with pytest.raises(ValueError, match='Builder pin at the original dispatch'):
             builder.result(aid)
         image_check = NodeChecks(store).host_check(store.get_task(task_id), dict(node_id='reuse'),
@@ -144,6 +153,9 @@ capabilities:
     image_check = NodeChecks(store).host_check(store.get_task(task_id), dict(node_id=node_id),
         dict(name='image', kind='image'), dict(build_attempt_id=aid, image_id=image))
     assert image_check['passed'], image_check.get('reason')
+    if delta:
+        assert document['compilation']['source_delta'] == delta['source_delta']
+        assert delta['source_delta']['artifact_id'] in store.read(task_id, image_check['obs_id'])['source_artifacts']
     assert {archive_id, provenance_id} <= set(store.read(task_id, image_check['obs_id'])['source_artifacts'])
     reused = NodeChecks(store).host_check(store.get_task(task_id), dict(node_id='reuse'),
         dict(name='image', kind='image'), dict(build_attempt_id=aid, image_id=image))

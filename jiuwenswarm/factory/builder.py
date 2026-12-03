@@ -134,8 +134,13 @@ class Builder:
             request = normalize(request, constraints.get('config_image'))
         elif isinstance(constraints, dict) and constraints.get('local_commits'):
             owned = (self.store.home / 'agent-workspace' / task['source']['subpath']).resolve()
+            from .parallel import settings
+            max_nodes, _, worktrees = settings(task)
+            if max_nodes > 1 and worktrees and os.environ.get('FACTORY_NODE_ID'):
+                from .source_workbench import Workbench
+                owned = Workbench(self.store, task_id).root
             if Path(request['source']['path']).resolve() != owned:
-                raise ValueError('Build source is outside the task-owned checkout')
+                raise ValueError('Build source is outside the task-owned checkout assigned to this actor')
             pinned_dep = constraints.get('build_request', {}).get('dependency')
             if pinned_dep is not None and request.get('dependency') != pinned_dep:
                 raise ValueError('Build dependency differs from operator input')
