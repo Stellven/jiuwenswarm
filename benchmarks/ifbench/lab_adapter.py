@@ -14,6 +14,8 @@ fields are filled in by ``LabAgent.report``) plus attachments under
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -86,15 +88,28 @@ def _performance_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, A
     decode_seconds = sum(row['timings']['predicted_ms'] / 1000 for row in group)
     if not (_finite_number(duration) and duration > 0 and _finite_number(decode_seconds) and decode_seconds > 0):
         return {}
-    return {
+    has_prefill = all(
+        _finite_number(row['timings'].get('prompt_ms'))
+        and row['timings']['prompt_ms'] > 0
+        and row['timings']['prompt_ms'] / 1000 > 0
+        and row['timings']['prompt_ms'] / 1000 <= row['elapsed_s']
+        for row in group
+    )
+    out: dict[str, Any] = {
         'aggregate_engine_decode_tok_s': sum(row['output_tokens'] - 1 for row in group) / decode_seconds,
         'aggregate_e2e_output_tok_s': sum(row['output_tokens'] for row in group) / duration,
         'requests': [{
             'engine_decode_tok_s': (row['output_tokens'] - 1) / (row['timings']['predicted_ms'] / 1000),
             'e2e_output_tok_s': row['output_tokens'] / row['elapsed_s'],
             'first_nonempty_event_s': row['ttft_s'],
+            **({'engine_prefill_tok_s': row['timings']['prompt_n'] / (row['timings']['prompt_ms'] / 1000)} if has_prefill else {}),
         } for row in group],
     }
+    if has_prefill:
+        prefill_seconds = sum(row['timings']['prompt_ms'] / 1000 for row in group)
+        if _finite_number(prefill_seconds) and prefill_seconds > 0:
+            out['aggregate_engine_prefill_tok_s'] = sum(row['timings']['prompt_n'] for row in group) / prefill_seconds
+    return out
 
 
 def _quality_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, Any]:
@@ -261,6 +276,7 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
     reqs = perf.get('requests') or []
     if isinstance(reqs, list) and reqs:
         for metric, field, factor in (
+            ('engine_prefill_tok_s', 'engine_prefill_tok_s', 1.0),
             ('engine_decode_tok_s', 'engine_decode_tok_s', 1.0),
             ('e2e_output_tok_s', 'e2e_output_tok_s', 1.0),
             ('client_ttft_ms', 'first_nonempty_event_s', 1000.0),
@@ -271,11 +287,12 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
             samples = [float(value) * factor for value in values]
             if not all(_finite_number(value) for value in samples):
                 continue
-            aggregate = perf.get('aggregate_' + metric, statistics.mean(samples))
+            default_aggregate = statistics.median(samples) if metric == 'client_ttft_ms' else statistics.mean(samples)
+            aggregate = perf.get('aggregate_' + metric, default_aggregate)
             if _finite_number(aggregate):
                 metrics[metric] = {
                     'value': float(aggregate), 'samples': samples,
-                    'statistic': ('ratio' if eligible_runs is not None and metric != 'client_ttft_ms' else 'mean'),
+                    'statistic': 'median' if metric == 'client_ttft_ms' else 'ratio',
                     'request': 'pp512_tg32',
                 }
 
@@ -392,9 +409,73 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
                     'statistic': 'max', 'request': 'pp512_tg32',
                 }
 
+    profile_runs = [
+        row for row in (handoff.get('runs') or [])
+        if isinstance(row, dict) and row.get('profiler_attached') is True
+    ]
+    if profile_runs:
+        completed_profiles = []
+        for row in profile_runs:
+            rid = row.get('run_id')
+            if not isinstance(rid, str) or not rid or Path(rid).name != rid:
+                raise ValueError('Unsafe profile run id in ifbench handoff')
+            run = (bundle_dir / 'runs' / rid).resolve()
+            if not run.is_relative_to((bundle_dir / 'runs').resolve()):
+                raise ValueError('Profile run directory escapes ifbench bundle')
+            if not (run / 'manifest.json').is_file() or not (run / 'report.json').is_file():
+                continue
+            manifest = _read_json(run / 'manifest.json')
+            profile_report = _read_json(run / 'report.json')
+            profiler = manifest.get('profiler')
+            if (row.get('status') == 'completed' and row.get('comparable') is False
+                    and profile_report.get('status') == 'completed' and profile_report.get('comparable') is False
+                    and isinstance(profiler, dict) and profiler.get('tool') == 'Nsight Systems'):
+                completed_profiles.append(row)
+        checks['nsys_profile_gate'] = {
+            'verdict': 'pass' if completed_profiles else 'fail',
+            'detail': (
+                f'Completed non-comparable Nsight Systems profile run(s): '
+                f'{", ".join(str(r.get("run_id")) for r in completed_profiles)}'
+                if completed_profiles else 'Profiler run incomplete or improperly marked comparable'
+            ),
+        }
+
+    start_ts: float | None = None
+    end_ts: float | None = None
+    for rid in sorted(eligible_runs):
+        req_path = bundle_dir / 'runs' / rid / 'requests.jsonl'
+        if not req_path.is_file():
+            continue
+        for line in req_path.read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            t_send = row.get('t_send_unix')
+            t_done = row.get('t_done_unix')
+            if not _finite_number(t_done) and _finite_number(t_send) and _finite_number(row.get('elapsed_s')):
+                t_done = float(t_send) + float(row['elapsed_s'])
+            if _finite_number(t_send):
+                start_ts = float(t_send) if start_ts is None else min(start_ts, float(t_send))
+            if _finite_number(t_done):
+                end_ts = float(t_done) if end_ts is None else max(end_ts, float(t_done))
+
+    timing: dict[str, str] = {}
+    if start_ts is not None and end_ts is not None and end_ts >= start_ts:
+        timing = {
+            'started_at': datetime.fromtimestamp(start_ts, tz=timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'ended_at': datetime.fromtimestamp(end_ts, tz=timezone.utc).isoformat().replace('+00:00', 'Z'),
+        }
+
     return {
         'handoff': handoff,
         'selection': selection,
+        'coverage': coverage,
+        'timing': timing,
         'metrics': metrics,
         'checks': checks,
     }
@@ -505,6 +586,25 @@ def build_lab_report(
     has_not_run = bool(not_run) or any(c['verdict'] == 'not_run' for c in checks)
     outcome = 'partial' if has_not_run else 'completed'
 
+    setup_block: dict[str, Any] = {
+        'profile': (contract_doc.get('target') or {}).get('profile', 'spark-gb10'),
+        'runner': runner_label,
+        'deviations': list(deviations or []),
+    }
+    starts = [
+        arm_data['timing']['started_at']
+        for arm_data in extracted_by_arm.values()
+        if isinstance(arm_data.get('timing'), dict) and arm_data['timing'].get('started_at')
+    ]
+    ends = [
+        arm_data['timing']['ended_at']
+        for arm_data in extracted_by_arm.values()
+        if isinstance(arm_data.get('timing'), dict) and arm_data['timing'].get('ended_at')
+    ]
+    if starts and ends:
+        setup_block['started_at'] = min(starts)
+        setup_block['ended_at'] = max(ends)
+
     report: dict[str, Any] = {
         'outcome': outcome,
         'summary': (
@@ -512,11 +612,7 @@ def build_lab_report(
             f'{sum(1 for c in checks if c["verdict"] == "pass")}/{len(checks)} check(s) passed, '
             f'{len(not_run)} test(s) not run.'
         ),
-        'setup': {
-            'profile': (contract_doc.get('target') or {}).get('profile', 'spark-gb10'),
-            'runner': runner_label,
-            'deviations': list(deviations or []),
-        },
+        'setup': setup_block,
         'results': results,
         'checks': checks,
         'not_run': not_run,
@@ -546,6 +642,136 @@ def build_lab_report(
     return report
 
 
+def _canonical_digest(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
+def _control_plan_digest(plan: dict[str, Any]) -> str:
+    """Match jiuwenswarm.factory.lab_control.verification.evidence_plan_digest."""
+    return _canonical_digest({k: v for k, v in plan.items() if k not in {'context', 'plan_sha256'}})
+
+
+def _normalize_telemetry_entry(metric_id: str, expected: dict[str, Any], coverage: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an ifbench coverage.json record into LabControl's strict three-state format."""
+    if expected.get('status') == 'unavailable':
+        hooks = expected.get('required_hooks') or []
+        reason = (
+            'Uninstrumented T3 hooks: ' + ', '.join(str(h) for h in hooks)
+            if hooks else 'Uninstrumented T3 metric remains unavailable'
+        )
+        return {'status': 'unavailable', 'value': None, 'reason': reason}
+    record = coverage.get(metric_id)
+    if not isinstance(record, dict):
+        return {'status': 'unavailable', 'value': None, 'reason': f'{metric_id} not present in ifbench coverage'}
+    status = record.get('status')
+    if status == 'ok' and record.get('value') is not None:
+        try:
+            json.dumps(record['value'], allow_nan=False)
+        except (TypeError, ValueError):
+            return {'status': 'unavailable', 'value': None, 'reason': f'{metric_id} value is not finite JSON'}
+        entry: dict[str, Any] = {'status': 'ok', 'value': record['value']}
+        if isinstance(record.get('source'), str) and record['source'].strip():
+            entry['source'] = record['source'].strip()
+        return entry
+    normalized_status = status if status in {'unavailable', 'not_applicable'} else 'unavailable'
+    reason = str(record.get('reason') or record.get('note') or f'{metric_id} {normalized_status}').strip()
+    return {'status': normalized_status, 'value': None, 'reason': reason or f'{metric_id} {normalized_status}'}
+
+
+def _build_control_evidence(
+    package: dict[str, Any],
+    report: dict[str, Any],
+    extracted_by_arm: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build factory.lab-control-evidence/1 attachment for LabControl.collect()."""
+    lab_task = package['lab_task']
+    plan = lab_task['extensions']['factory.lab-control']
+    context = plan.get('context') or {}
+    contract_doc = package['contract']['document']
+    roles = {arm['id']: arm['role'] for arm in contract_doc.get('arms') or []}
+    candidate_arms = [
+        arm_id for arm_id in lab_task['arms']
+        if roles.get(arm_id) in {'candidate', 'combined'} and arm_id in extracted_by_arm
+    ]
+    primary_arm = candidate_arms[0] if candidate_arms else next(iter(extracted_by_arm))
+    coverage = extracted_by_arm[primary_arm].get('coverage') or {}
+
+    telemetry = {
+        metric_id: _normalize_telemetry_entry(metric_id, spec if isinstance(spec, dict) else {}, coverage)
+        for metric_id, spec in (plan.get('expected_telemetry') or {}).items()
+    }
+
+    smoke_tests = set((plan.get('smoke_gate') or {}).get('tests') or [])
+    failed_checks = [row for row in (report.get('checks') or []) if row.get('verdict') == 'fail']
+    if any(row.get('test_id') in smoke_tests for row in failed_checks):
+        failure_class = 'smoke_failed'
+    elif failed_checks:
+        failure_class = 'test_failed'
+    else:
+        failure_class = 'none'
+
+    paired_samples: list[dict[str, Any]] = []
+    if plan.get('purpose') == 'acceptance_validation':
+        scored_tests = {
+            test_id
+            for run in (plan.get('passes') or [])
+            if not run.get('profiled')
+            for test_id in (run.get('test_ids') or [])
+        }
+        order_mode = (contract_doc.get('measurement') or {}).get('protocol', {}).get('order', 'ABBA')
+        run_id = str(context.get('run_id') or 'run')
+        baseline_version_id = context.get('baseline_version_id')
+        base_release_digest = context.get('baseline_release_digest')
+        results_by_cell: dict[tuple[str, str, str, str | None], list[float]] = {}
+        for row in report.get('results') or []:
+            key = (row['test_id'], row['arm'], row['metric'], row.get('request'))
+            results_by_cell.setdefault(key, []).extend(row.get('samples') or [])
+        for test in lab_task.get('tests') or []:
+            compare = test.get('compare')
+            if not compare or test['id'] not in scored_tests:
+                continue
+            base_arm, cand_arm = compare['base'], compare['candidate']
+            for metric in test.get('measure') or []:
+                for req in (test.get('requests') or [None]):
+                    base_vals = results_by_cell.get((test['id'], base_arm, metric, req), [])
+                    cand_vals = results_by_cell.get((test['id'], cand_arm, metric, req), [])
+                    n_pairs = min(len(base_vals), len(cand_vals))
+                    for idx in range(n_pairs):
+                        order_label = 'AB' if (order_mode == 'AB' or idx % 2 == 0) else 'BA'
+                        entry = {
+                            'test_id': test['id'],
+                            'metric': metric,
+                            'base_arm': base_arm,
+                            'candidate_arm': cand_arm,
+                            'repeat': idx,
+                            'order': order_label,
+                            'base': base_vals[idx],
+                            'candidate': cand_vals[idx],
+                            'base_execution_id': f'{run_id}-{test["id"]}-{metric}-{idx}-{base_arm}',
+                            'candidate_execution_id': f'{run_id}-{test["id"]}-{metric}-{idx}-{cand_arm}',
+                            'baseline_version_id': baseline_version_id,
+                            'base_release_digest': base_release_digest,
+                            'profiled': False,
+                        }
+                        if req is not None:
+                            entry['request'] = req
+                        paired_samples.append(entry)
+
+    return {
+        'schema': 'factory.lab-control-evidence/1',
+        'version_id': context.get('version_id'),
+        'run_id': context.get('run_id'),
+        'target_id': context.get('target_id'),
+        'proposal_id': context.get('proposal_id'),
+        'plan_sha256': _control_plan_digest(plan),
+        'telemetry': telemetry,
+        'failure_class': failure_class,
+        'readiness': 'ready',
+        'paired_samples': paired_samples,
+    }
+
+
 def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
                               payloads: dict[str, Any]) -> None:
     """Bind the measured engine and weights to the requested arm; unknown is an error."""
@@ -565,6 +791,9 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
     identity = subject.get('identity') or {}
     release = package.get('release') or {}
     document = release.get('document') or {}
+    subject_is_released = bool(release) and (
+        len(package['lab_task']['arms']) == 1 or subject_name == 'candidate'
+    )
     expected_files = (package['contract']['document'].get('subject', {}).get('model') or {}).get('files') or []
     receipt_path = os.environ.get('FACTORY_LAB_ADMISSION')
     receipt = _read_json(Path(receipt_path)) if receipt_path and release else None
@@ -596,8 +825,16 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
         build = (payloads.get(subject_name) or {}).get('build') or {}
         executable = executable or build.get('executable_sha256')
         image = image or build.get('image_id')
-        if not (executable or image):
+        released_exe = ((document.get('engine') or {}).get('executable') or {}).get('sha256') if subject_is_released else None
+        released_image = ((document.get('engine') or {}).get('config') or {}).get('digest') if subject_is_released else None
+        if subject['kind'] == 'source' and subject_is_released and not (executable or image):
+            executable = released_exe
+            image = released_image
+        source_tree = identity.get('head_tree') if subject['kind'] == 'source' else None
+        if not (executable or image or (source_tree and engine.get('source_head_tree'))):
             raise ValueError(f'{arm}: subject has no verifiable executable or image identity')
+        if source_tree and engine.get('source_head_tree') and engine.get('source_head_tree') != source_tree:
+            raise ValueError(f'{arm}: bundle source_head_tree does not match requested subject')
         if executable and engine.get('executable_sha256') != executable:
             raise ValueError(f'{arm}: bundle executable identity does not match requested subject')
         if image and engine.get('image') != image:
@@ -610,17 +847,15 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
         observed = {filename(name): value for name, value in hashes.items()}
         if len(observed) != len(hashes):
             raise ValueError(f'{arm}: ambiguous checkpoint identity filenames')
-        for label, files in [('contract model', expected_files),
-                             ('release pack', (document.get('pack') or {}).get('members') or [])]:
+        pack_members = ((document.get('pack') or {}).get('members') or []) if subject_is_released else []
+        for label, files in [('contract model', expected_files), ('release pack', pack_members)]:
             if files and observed != {filename(f['name']): f['sha256'] for f in files}:
                 raise ValueError(f'{arm}: checkpoint identity differs from {label}')
-        if release:
+        if subject_is_released:
             if manifest.get('release_digest') != release.get('digest'):
                 raise ValueError(f'{arm}: bundle release identity is missing or mismatched')
-            released_exe = ((document.get('engine') or {}).get('executable') or {}).get('sha256')
             if released_exe and engine.get('executable_sha256') != released_exe:
                 raise ValueError(f'{arm}: executable identity differs from release')
-            released_image = ((document.get('engine') or {}).get('config') or {}).get('digest')
             if released_image and engine.get('image') != released_image:
                 raise ValueError(f'{arm}: image identity differs from release')
             if receipt and receipt.get('executable_sha256') and engine.get('executable_sha256') != receipt['executable_sha256']:
@@ -643,10 +878,17 @@ def run_command_adapter(
 ) -> dict[str, Any]:
     """Execute the CommandAdapter contract: read package, write report.json + files/."""
     package = _read_json(package_path)
+    control_plan = (package['lab_task'].get('extensions') or {}).get('factory.lab-control')
+    allowed_deliverables = {'ifbench_summary.json', 'report.json'}
+    if isinstance(control_plan, dict):
+        allowed_deliverables.add('control-evidence.json')
     wanted_files = (package['lab_task'].get('deliverables') or {}).get('files') or []
     names = [item['name'] for item in wanted_files] or ['ifbench_summary.json']
-    if any(name not in {'ifbench_summary.json', 'report.json'} for name in names):
-        raise ValueError('Unsupported deliverable: compact adapter supports only ifbench_summary.json and report.json')
+    if any(name not in allowed_deliverables for name in names):
+        raise ValueError(
+            'Unsupported deliverable: compact adapter supports only '
+            + ', '.join(sorted(allowed_deliverables))
+        )
     payloads = _read_json(payloads_path) if payloads_path else {}
     if not isinstance(payloads, dict):
         raise ValueError('payloads must map subject names to local payload records')
@@ -656,8 +898,12 @@ def run_command_adapter(
     if len(task_arms) != 1 and (bundle_dir is not None or rev4_dir is not None or config_path is not None):
         raise ValueError('A multi-arm task requires --arm-bundle arm=PATH (and --arm-rev4 arm=PATH); '
                          '--bundle, --rev4 and --config are single-arm options')
-    if (package.get('contract') or {}).get('id') != 'muse-nvfp4-spark-v2':
-        raise ValueError('This adapter implements the muse-nvfp4-spark-v2 compact contract only')
+    contract_doc = (package.get('contract') or {}).get('document') or {}
+    contract_id = (package.get('contract') or {}).get('id')
+    if contract_id != 'muse-nvfp4-spark-v2' and 'factory.ifbench' not in (contract_doc.get('extensions') or {}):
+        raise ValueError(
+            'This adapter implements muse-nvfp4-spark-v2 or contracts declaring extensions.factory.ifbench'
+        )
     if config_path is not None and set_name != 'compact':
         raise ValueError('Live lab adapter supports --set compact only; use standalone ifbench for other sets')
     if bundles and (bundle_dir is not None or config_path is not None or rev4_dir is not None):
@@ -734,9 +980,18 @@ def run_command_adapter(
     if len(task_arms) == 1:
         summary_payload.update(metrics=extracted_by_arm[task_arms[0]]['metrics'],
                                checks=extracted_by_arm[task_arms[0]]['checks'])
+    control_evidence = (
+        _build_control_evidence(package, report, extracted_by_arm)
+        if isinstance(control_plan, dict) else None
+    )
     files_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
-        payload = report if name == 'report.json' else summary_payload
+        if name == 'report.json':
+            payload = report
+        elif name == 'control-evidence.json' and control_evidence is not None:
+            payload = control_evidence
+        else:
+            payload = summary_payload
         (files_dir / name).write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
 
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
