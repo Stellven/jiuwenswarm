@@ -43,7 +43,8 @@ import tempfile
 
 import yaml
 
-from .lab_mailbox import MailboxError, TERMINAL, canonical, manager_url, open_mailbox, request_published, sha256_file
+from .lab_mailbox import (MailboxError, TERMINAL, canonical, manager_url, open_mailbox, request_id_for,
+                          request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
@@ -321,7 +322,7 @@ class LabManager:
             return None
         from .lab_agent import LabAgent, QueueAdapter, accepted_by
         thread = self.mailbox.thread(request_id)
-        if thread['state'] in TERMINAL:
+        if not request_published(thread) or thread['state'] in TERMINAL:
             return None
         owner = accepted_by(thread)
         if owner not in (None, QUEUE_LAB):
@@ -843,7 +844,7 @@ class LabManager:
         document = (package.get('release') or {}).get('document') or {}
         engine = document.get('engine') or {}
         retained = engine if engine.get('build_attempt_id') else None
-        request_id = 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+        request_id = request_id_for(task_id, package_id, idem_key)
         authorization_id = 'lab-publication:' + request_id
         try:
             existing = self.store.read(task_id, request_id + ':request')['values']
@@ -939,7 +940,8 @@ class LabManager:
         route = self._advance(request_id, package)
         thread = self.mailbox.thread(request_id)
         accepted = next((m for m in thread['messages'] if m['type'] == 'accepted'), None)
-        return dict(request_id=request_id, state=thread['state'], route=route or self.route,
+        state = thread['state'] if request_published(thread) else 'staged'
+        return dict(request_id=request_id, state=state, route=route or self.route,
                     lab=(accepted or {}).get('body', {}).get('lab'),
                     messages=[dict(id=m['id'], type=m['type'], at=m['at'],
                                    note=str(m['body'].get('note') or m['body'].get('reason') or m['body'].get('text') or '')[:300])

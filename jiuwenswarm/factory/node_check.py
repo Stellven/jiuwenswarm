@@ -2023,8 +2023,6 @@ class NodeChecks:
             return self._decide(req)
         work = self._root() / f'{req["key"]}-{req["request_seq"]}'
         try:
-            work.mkdir()
-            (work / 'request.json').write_text(json.dumps(req))
             with (work / 'worker.log').open('ab') as log:
                 _spawn([sys.executable, '-m', 'jiuwenswarm.factory.node_check', 'decision', str(work)],
                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
@@ -2789,6 +2787,17 @@ class NodeChecks:
                 error={}, host_run=dict(by='node_check'), confidence=None,
                 limitations='A node check request; its result decides only while it is the latest request.',
                 created=time.time()))
+            if 'candidates' in request:
+                # A committed decision reservation can always recover its exact packet,
+                # even if this process stops before spawning the review worker.
+                work = self._root() / f'{request["key"]}-{seq}'
+                work.mkdir(parents=True, exist_ok=True)
+                with (work / 'request.json').open('w', encoding='utf-8') as packet:
+                    json.dump(dict(request, request_seq=seq), packet)
+                    packet.flush()
+                    os.fsync(packet.fileno())
+                host._fsync_dir(work)
+                host._fsync_dir(work.parent)
         return seq
 
     def _launch(self, request, subject, background):
@@ -2859,9 +2868,11 @@ class NodeChecks:
         return same[-1] if same else None
 
     def _record(self, task_id, node_id, values, artifacts):
+        from contextlib import nullcontext
+
         host = self.store
         output = values['output']
-        with host._transaction():
+        with (nullcontext() if host._db.in_transaction else host._transaction()):
             host.get_task(task_id)
             checks = checks_for(host, task_id, node_id)
             if 'subjects' in values:

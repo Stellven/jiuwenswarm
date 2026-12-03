@@ -8,8 +8,8 @@ Until a lab agent is set up, requests the factory's own lab queue can run (forma
 
 1. **Draft** (format-2 contracts): `draft_task` with `arm_subjects` (contract arm → subject name) and `subjects`. It returns a lab task that runs every contract check and metric on those arms, plus any problems. Remove the tests you do not need and add `steps` the lab must follow.
 2. **Compose**: `compose` with the lab task (an object or YAML text). It is checked against the task's pinned contract and each subject is checked against its build receipt. Fix every problem it reports; it seals nothing until the lab task is valid. A subject with `transfer: attach` is shipped with the package: a container image as a `docker save` archive, or the stored artifact named by `identity.artifact_id`.
-3. **Send**: `send` with the package id and an `idem_key`. Sending again with the same key returns the same request.
-4. **Follow**: `status`. A request is `requested`, then `accepted` or `rejected`, then `running`, then `reported` or `failed`. `cancel` asks the lab to stop.
+3. **Send** with the package ID and an `idem_key`. If the call times out, repeat `send` with the same `package_id`, `idem_key`, and `wait_for_report`. This resumes transfer or recovers the posted request.
+4. **Follow** with `status`. `staged` means the mailbox has the package and is still awaiting the request message. The lab can take it after it becomes `requested`. `cancel` asks the lab to stop.
 5. **Ask**: `ask` at any time, also after the report. Put what you want under `wants` (`files`, `metrics`, `tests`) when it is data the report may hold; a lab can answer those at once. Read the answer with `reply`.
 6. **Report**: `report` checks the report against the package and records it as `lab_report` evidence. Cite that evidence id in decisions. A report that fails the check is recorded with `valid: false` and its problems; do not use its numbers.
 

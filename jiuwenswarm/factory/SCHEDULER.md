@@ -25,6 +25,11 @@ the outputs on which it works, and checker.tools for any contracted checker
 capabilities and their output coverage. Read the capsule's actor and checker
 materials to make that choice. Retain task checker tools, output coverage, stage,
 seal, and input floors. Keep the single node verifier enabled.
+Use `capsules[cc].checker_tools_by_output` to find rows eligible for the actual
+output. A row has a fully qualified `tool` and a nonempty `outputs` list, for
+example `{"tool":"example.capsule.verify","outputs":["change"]}`. Use
+`checker.tools: []` when the contract allows agent-only sign-off. This keeps the
+capsule sign-off, any host output checks, and whole-node review in place.
 For a source-edit node, bind the eligible source workbench for scoped reads and
 edits when its primary CC does not supply those capabilities. For a delivery
 node, bind the LabManager capsule for release sealing and handoff.

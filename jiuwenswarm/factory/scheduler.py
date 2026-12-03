@@ -495,12 +495,9 @@ def bind_dispatch(host, task_id, graph_node):
     expected = proposal['cc_releases']
     if frozen is None:
         roots = capsule_roots(selected_catalog(host, task_id, node_id))
-        candidate = resolver.dispatch_binding(host, task_id, node_id, ccs_roots=roots)
-        if {cc: item['release'] for cc, item in candidate['releases'].items()} != expected:
-            raise ValueError(f'Node {node_id}: capsule release changed after finalization')
-        frozen = resolver.freeze_binding(host, task_id, node_id, ccs_roots=roots, by='scheduler dispatch')
-    else:
-        resolver.require_binding_current(host, task_id, node_id, frozen)
+        return resolver.freeze_binding(host, task_id, node_id, ccs_roots=roots, by='scheduler dispatch',
+                                       expected_releases=expected)
+    resolver.require_binding_current(host, task_id, node_id, frozen)
     if {cc: item['release'] for cc, item in frozen['releases'].items()} != expected:
         raise ValueError(f'Node {node_id}: dispatch capsule pins differ from the scheduler final')
     return frozen

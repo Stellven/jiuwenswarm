@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -14,7 +15,7 @@ from jiuwenswarm.factory import lab_build, lab_http, release
 from jiuwenswarm.factory.blobstore import BlobError, BlobStore, safe_relative
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_http import MailboxServer, RemoteError, RemoteMailbox
-from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
+from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError, request_id_for
 from jiuwenswarm.factory.lab_manager import LabManager, dispatch
 from jiuwenswarm.factory.node_check import NodeChecks
 from jiuwenswarm.factory.store import ScopeDenied
@@ -259,6 +260,46 @@ def test_release_names_content_only_and_its_problems():
     assert any('launch/digest' in p for p in problems)
     assert any('listed twice' in p for p in problems)
     assert any('absolute host path' in p for p in problems)
+
+
+def test_status_distinguishes_staging_from_publication(store, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import lab_agent
+
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
+    monkeypatch.setattr(lab_agent, 'QueueAdapter', lambda *args: pytest.fail('Unpublished request reached the local queue'))
+    mailbox = Mailbox(tmp_path / 'mailbox')
+    manager = LabManager(store, mailbox, route='queue')
+    package_id = 'labpkg-fixture'
+    package = dict(package_id=package_id, origin=dict(task_id='t'))
+    store.put_artifact('t', 'lab-package:' + package_id, json.dumps(package).encode(), 'application/json', None)
+    request_id = request_id_for('t', package_id, 'reuse-this-key')
+    mailbox.open_request(request_id, package)
+    assert manager.status('t', request_id)['state'] == 'staged'
+
+    mailbox.post(request_id, 'factory', 'request')
+    manager = LabManager(store, mailbox, route='mailbox')
+    assert manager.status('t', request_id)['state'] == 'requested'
+
+
+@pytest.mark.parametrize('capability', ['send', 'compose'])
+def test_send_deadline_carries_exact_recovery_instructions(monkeypatch, capsys, capability):
+    def expire(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+
+    inputs = dict(package_id='labpkg-fixture', idem_key='reuse-this-key', wait_for_report=True)
+    monkeypatch.setenv('FACTORY_TASK_ID', 't')
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(dict(capability=capability, inputs=inputs))))
+    monkeypatch.setattr(subprocess, 'run', expire)
+    runner = Path(__file__).resolve().parents[2] / 'jiuwenswarm/factory/ccs/lab_manager/run.py'
+    runpy.run_path(str(runner))
+    error = json.loads(capsys.readouterr().out)['error']
+    assert error['code'] == 'TIMEOUT'
+    if capability == 'send':
+        assert 'Publication is unconfirmed' in error['message']
+        assert 'same package_id, idem_key and wait_for_report' in error['message']
+        assert request_id_for('t', inputs['package_id'], inputs['idem_key']) in error['message']
+    else:
+        assert error['message'] == 'Factory API exceeded the bounded call deadline'
 
 
 def test_release_rejects_an_oci_descriptor_with_an_invalid_digest(tmp_path):
