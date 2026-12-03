@@ -227,7 +227,10 @@ def mcp(argv):
     else:
         os.environ.pop('FACTORY_ACTOR_DISPATCH_DIGEST', None)
     try:
-        build(catalog).run()
+        from .actor_source_tools import register
+        server = build(catalog)
+        register(server, catalog)
+        server.run()
     finally:
         catalog.stop_all()
 

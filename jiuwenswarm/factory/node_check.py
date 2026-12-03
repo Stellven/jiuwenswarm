@@ -869,6 +869,63 @@ def working_diff(checkout):
     return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', 'HEAD', tree, binary=True)
 
 
+def _source_file_versions(checkout, *, index_env=None):
+    """Hash the original and staged blobs in the checker's private, patch-applied checkout."""
+    records = _git(checkout, 'diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z', binary=True,
+                   env=index_env)
+    fields = records.split(b'\0')[:-1]
+    versions = {}
+    for header, filename in zip(fields[::2], fields[1::2], strict=True):
+        _, _, old, new, _ = header.decode('ascii').split()
+        identity = []
+        for oid in (old, new):
+            if not oid.strip('0'):
+                identity.append(None)
+                continue
+            with subprocess.Popen(['git', '-C', str(checkout), 'cat-file', 'blob', oid],
+                                  stdout=subprocess.PIPE) as process:
+                digest = hashlib.file_digest(process.stdout, 'sha256').hexdigest()
+                if process.wait() != 0:
+                    raise CheckError('Could not read a blob from the reserved source candidate')
+                identity.append(digest)
+        versions[filename.decode('utf-8')] = dict(base_sha256=identity[0], candidate_sha256=identity[1])
+    counts = _git(checkout, 'diff', '--cached', '--numstat', '--no-renames', '-z', binary=True, env=index_env)
+    for row in counts.split(b'\0')[:-1]:
+        added, removed, filename = row.split(b'\t', 2)
+        if added.isdigit() and removed.isdigit():
+            versions[filename.decode('utf-8')].update(lines_added=int(added), lines_removed=int(removed))
+    return versions
+
+
+def _carried_source_trace(host, task_id, node, checkout, versions):
+    """Link this generation's host-restored draft to files inspected in the checker's private clone."""
+    from .parallel import CARRY_KIND
+    from .scheduler import _host_records
+
+    generation = node.get('checks_after')
+    if not generation:
+        return None
+    for obs_id, carry, _ in reversed(_host_records(host, task_id, CARRY_KIND)):
+        if carry.get('node_id') != node['node_id'] or carry.get('generation') != generation:
+            continue
+        patch = host.artifact_bytes(task_id, carry['artifact_id'])
+        if _sha(patch) != carry['diff_sha256']:
+            raise ExecutionError('Carried source patch differs from its host receipt')
+        with tempfile.TemporaryDirectory(prefix='checker-carry-index-') as directory:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
+            _git(checkout, 'read-tree', 'HEAD', env=env)
+            subprocess.run(['git', '-C', str(checkout), 'apply', '--cached', '--binary', '-'],
+                           input=patch, env=env, capture_output=True, check=True)
+            original = _source_file_versions(checkout, index_env=env)
+        return dict(observation=obs_id, revision=carry['revision'], diff_sha256=carry['diff_sha256'],
+                    artifact_id=carry['artifact_id'], files={
+                        name: dict(inherited_sha256=row['candidate_sha256'],
+                                   unchanged_in_candidate=name in versions and
+                                   versions[name]['candidate_sha256'] == row['candidate_sha256'])
+                        for name, row in original.items()})
+    return None
+
+
 def capsule_folder(cc_id, roots=None):
     ccs = Path(__file__).resolve().parent / 'ccs'
     if roots is None:
@@ -989,7 +1046,9 @@ def assess(receipt, stage):
     if failed:
         return False, reached_name, 'verifier checks failed: ' + ', '.join(failed)
     if not flag:
-        return False, reached_name, 'the verifier reported not done'
+        outstanding = ', '.join(f'{row.get("name", "?")} ({row["status"]})' for row in _repair_rows(checks))
+        reason = 'the verifier reported not done'
+        return False, reached_name, reason + (f'; unresolved checks: {outstanding}' if outstanding else '')
     if stage and (reached is None or reached < STAGES.index(stage)):
         return False, reached_name, f'the verifier reached {reached_name or "no stage"}, the node needs {stage}'
     # Rows a verifier did not run (not applicable to this change) do not decide: the stage the node needs is
@@ -1193,21 +1252,25 @@ def _role_prompt(role, packet):
                    'the host to the exact patch bytes and base revision that the tool checked. '
                    'Use passing tool results for the mechanical properties they check, such as whether the '
                    'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
+                   'For Source Workbench, file_versions contains base and candidate SHA256 and Git-measured '
+                   'line counts after applying the exact patch in a private checkout. Use those counts for '
+                   'mechanical line totals. '
+                   'Read and edit receipts describe the file at the time of that call. Account for later writes '
+                   'when comparing a receipt with the final candidate. A carried_source observation proves how '
+                   'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
+                   'accounts for the current bytes without a new actor write. Verified operator_source_edits '
+                   'are operator-assisted Workbench edits of those exact final file bytes. Check behavior in all cases. '
                    'Give the actor concrete findings for failures, '
                    'including what to fix and the '
                    'exact candidate or tool evidence.' if role == 'checker' else
-                   'Judge every submitted output together against the node contract. Report issues with concrete '
-                   'evidence to the scheduler. Historical findings apply to the candidate named in their receipt. '
-                   'Trace receipts identify calls and jobs and do not establish the contents of their payloads. '
-                   'This session supplies the required blocking node verdict for this exact candidate map. '
-                   'Your verdict will be recorded after you respond, and the host will require a current pass '
-                   'from this review before closure. A criterion requiring that blocking review is a lifecycle '
-                   'requirement fulfilled by issuing your verdict here; no prior receipt for your own verdict '
-                   'or subsequent closure is required in the candidate evidence. Evaluate every substantive '
-                   'criterion and use the supplied capsule sign-offs and host measurements as evidence for your '
-                   'independent node verdict. '
-                   'If evidence required by the criteria is missing, do not pass. '
-                   'Use null for an issue that applies to the node as a whole.')
+                   'Judge every output against the node contract for this candidate. Use its signed capsule '
+                   'checks, artifacts and host measurements. Trace IDs identify calls and jobs. Earlier findings '
+                   'refer to their original candidate. This verdict supplies the required blocking review; the '
+                   'host records it and enforces closure afterward. Accept evidence in any form the contract '
+                   'allows. Check predecessors against the graph. Assess startup or inference when required '
+                   'by this node. For each unmet criterion, cite the evidence and distinguish observed defects '
+                   'from missing proof. Tell the scheduler the smallest observation or repair needed. '
+                   'Require evidence for every substantive criterion. Use null for node-wide issues.')
     return f'{instruction}\n{REVIEW_EVIDENCE_BOUNDARY}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
 
 
@@ -1315,7 +1378,8 @@ def _decision_state(host, task_id, node):
             running.pop(check['output'], None)
             if all(digests[k] == v for k, v in req['candidates'].items()):
                 results[check['output']] = check
-    results = {label: row for label, row in results.items() if not row['passed'] or _has_agent_judgment(row)}
+    results = {label: row for label, row in results.items()
+               if row['outcome'] != 'superseded' and (not row['passed'] or _has_agent_judgment(row))}
     if node['state'] != 'done':
         for label, row in list(results.items()):
             if any(_subject(host, task_id, item['kind'], item['inputs'])[0] != row['candidates'][name]
@@ -1343,13 +1407,15 @@ def _matching_signoffs(request, parts):
 
 
 def node_request_superseded(host, task_id, node, request, *, parts=None):
-    """Compare a node reservation with the sign-offs and candidate it bound."""
-    if request['output'] != 'node' or 'candidates' not in request:
+    """Compare a review reservation with its candidate and any required sign-offs."""
+    output = request['output']
+    if 'candidates' not in request or (output != 'node' and not output.startswith('cc:')):
         return False
-    if 'signoffs' not in request:
-        # Older reservations kept the sign-offs in the result and the prepared packet.
-        packet = next((row for row in reversed(current_checks(host, task_id, node, 'node'))
-                       if row['key'] == request['key'] and 'signoffs' in row), None)
+    if 'subjects' not in request or (output == 'node' and 'signoffs' not in request):
+        # Older reservations keep subject details in the result or prepared packet.
+        packet = next((row for row in reversed(current_checks(host, task_id, node, output))
+                       if row['key'] == request['key'] and row.get('request_seq') == request['seq']
+                       and 'subjects' in row and (output != 'node' or 'signoffs' in row)), None)
         if packet is None:
             path = host.home / 'node-checks' / f'{request["key"]}-{request["seq"]}' / 'request.json'
             try:
@@ -1360,10 +1426,11 @@ def node_request_superseded(host, task_id, node, request, *, parts=None):
                 return False
         request = packet
     try:
-        if parts is None:
-            parts = signoffs(host, task_id, node)
-        if not _matching_signoffs(request, parts):
-            return True
+        if output == 'node':
+            if parts is None:
+                parts = signoffs(host, task_id, node)
+            if not _matching_signoffs(request, parts):
+                return True
         return any(_subject(host, task_id, item['kind'], item['inputs'])[0] != request['candidates'][name]
                    for name, item in request.get('subjects', {}).items())
     except (CheckError, OSError, subprocess.CalledProcessError):
@@ -1384,6 +1451,12 @@ def part_failures(host, task_id, node):
 
 def _tool_feedback(checks):
     return [{k: row[k] for k in ('name', 'status', 'stage', 'detail') if k in row} for row in checks]
+
+
+def _repair_rows(checks):
+    """Keep concrete failures first and preserve incomplete checks with their original status."""
+    return ([row for row in checks if row.get('status') == 'fail'] +
+            [row for row in checks if row.get('status') in ('inconclusive', 'skipped')])
 
 
 def _decision_pending(host, task, node, context, closing):
@@ -1459,7 +1532,7 @@ def _trace_fields(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def _tool_trace(call_id, result):
+def _tool_trace(call_id, result, *, source_workbench=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1478,6 +1551,13 @@ def _tool_trace(call_id, result):
             receipt['error_code'] = result['error']['code']
         if result.get('cc') == '2':
             receipt.update(_trace_fields(result, ('call', 'release', 'capability', 'outcome', 'state')))
+            if source_workbench and result.get('capability') in {'read', 'write', 'edit'}:
+                output = (result.get('outputs') or {}).get('result')
+                if isinstance(output, dict):
+                    receipt['file'] = _trace_fields(output, ('path', 'before_sha256', 'sha256', 'bytes'))
+                inputs = (result.get('provenance') or {}).get('inputs')
+                if isinstance(inputs, dict):
+                    receipt['requested_file'] = _trace_fields(inputs, ('path', 'expected_sha256', 'result_sha256'))
             break
         if 'isError' in result:
             receipt['tool_error'] = result['isError']
@@ -1492,11 +1572,15 @@ def _tool_trace(call_id, result):
     return receipt
 
 
-def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None):
+def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
+    def visible(owner, capability):
+        return (cc_id is None or owner == cc_id or
+                (share_source_writes and owner == 'factory.source_workbench'
+                 and capability in ('write', 'edit', 'localcommit', 'apply_input')))
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
-    call_ids, seen_turns = set(), set()
+    call_ids, seen_turns = {}, set()
     transcript = host.home / 'sessions' / (task_id + '.jsonl')
     if transcript.is_file():
         active = {}
@@ -1519,7 +1603,12 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None):
                     args = tool.get('arguments', {})
                     if isinstance(args, str):
                         args = json.loads(args)
-                    if cc_id is not None and args.get('cc') != cc_id:
+                    owner, capability = args.get('cc'), args.get('capability')
+                    if tool['name'] == 'cc.cc_source_edit':
+                        owner, capability = 'factory.source_workbench', 'edit'
+                    elif tool['name'] == 'cc.cc_source_apply_input':
+                        owner, capability = 'factory.source_workbench', 'apply_input'
+                    if not visible(owner, capability):
                         continue
                     turn = event.get('turn')
                     if turn is None and len(active) == 1:
@@ -1530,12 +1619,15 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None):
                     if turn not in turns and (turn in seen_turns or addressed.get('node_id') != node_id):
                         continue
                     call_id = tool['tool_call_id']
-                    call_ids.add(call_id)
+                    call_ids[call_id] = owner
+                    binding = dict(cc=owner, capability=capability) if owner and capability else {}
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
-                                      arguments_sha256=_sha(args), **_trace_fields(args, ('cc', 'capability')),
+                                      arguments_sha256=_sha(args), **binding,
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
                 elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
-                    tool_results.append(_tool_trace(event['tool_call_id'], event.get('result')))
+                    call_id = event['tool_call_id']
+                    tool_results.append(_tool_trace(call_id, event.get('result'),
+                                                    source_workbench=call_ids[call_id] == 'factory.source_workbench'))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
@@ -1543,7 +1635,7 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None):
                 event = json.loads(line)
                 if event['task_id'] != task_id or event['event'] != 'cc.call' or event['ts'] < since:
                     continue
-                if cc_id is not None and event.get('capsule') != cc_id:
+                if not visible(event.get('capsule'), event.get('capability')):
                     continue
                 turn = event.get('turn')
                 addressed = event.get('inputs', {}).get('node_id')
@@ -1926,7 +2018,11 @@ class NodeChecks:
         if not required <= candidates.keys() <= allowed:
             raise CheckError(f'{selector} needs candidates for {sorted(required)}; received {sorted(candidates)}')
         subjects = {name: dict(kind=outputs[name]['kind'], inputs=inputs) for name, inputs in candidates.items()}
-        digests = {name: _subject(self.store, task_id, sub['kind'], sub['inputs'])[0] for name, sub in subjects.items()}
+        snapshots = {name: _subject(self.store, task_id, sub['kind'], sub['inputs']) for name, sub in subjects.items()}
+        digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
+        from .candidate_runtime import match_runtime_probes
+        runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
+                                       {name: snapshot[1] for name, snapshot in snapshots.items()})
         signed = {}
         if selector == 'node':
             latest = signoffs(self.store, task_id, node)
@@ -1943,6 +2039,7 @@ class NodeChecks:
         req = dict(format=FORMAT, task_id=task_id, node_id=node_id, output=selector, subjects=subjects,
                    candidates=digests, generation=generation_of(node, context), binding=binding['digest'],
                    reviewer=reviewer.identity, step_claim=claim, signoffs=signed,
+                   runtime_probe_ids=[row['obs_id'] for row in runtime],
                    catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
         req['key'] = _sha(req)
         # Serialize reservation and result lookup for this node, including concurrent retries.
@@ -2011,7 +2108,7 @@ class NodeChecks:
         try:
             node = self._node(task_id, node_id)
             if node_request_superseded(self.store, task_id, node, req):
-                raise SupersededDecision('The candidate or its CC sign-offs changed after the node verdict was reserved')
+                raise SupersededDecision('The candidate or its required sign-offs changed after review was reserved')
             reviewer = self.reviewer
             if reviewer is None:
                 raise ExecutionError(f'No reviewer configured for {selector}')
@@ -2025,7 +2122,12 @@ class NodeChecks:
             for name, item in req['subjects'].items():
                 digest, subjects[name] = _subject(self.store, task_id, item['kind'], item['inputs'])
                 if digest != req['candidates'][name]:
-                    raise ExecutionError(f'{name}: candidate changed after reservation')
+                    raise SupersededDecision(f'{name}: candidate changed after reservation')
+            from .candidate_runtime import match_runtime_probes
+            runtime = match_runtime_probes(self.store, task_id, node_id, req['binding'], subjects,
+                                           reserved=req.get('runtime_probe_ids', ()))
+            values['runtime_probes'] = runtime
+            artifacts.extend(artifact['artifact_id'] for row in runtime for artifact in row['artifacts'])
             with tempfile.TemporaryDirectory(prefix='factory-review-') as tmp:
                 workspace = Path(tmp)
                 if selector == 'node':
@@ -2036,6 +2138,7 @@ class NodeChecks:
                     role = 'checker'
                     artifacts.extend(diff['artifact_id'] for diff in values.get('checked_diffs', {}).values())
                 if packet is not None:
+                    packet['runtime_probes'] = runtime
                     values['session_id'] = uuid.uuid4().hex
                     packet['session_id'] = values['session_id']
                     aid = f'node-check-{values["session_id"]}-packet'
@@ -2085,9 +2188,7 @@ class NodeChecks:
             require_binding_current(self.store, task_id, node_id, binding)
             for name, item in req['subjects'].items():
                 if _subject(self.store, task_id, item['kind'], item['inputs'])[0] != req['candidates'][name]:
-                    if selector == 'node':
-                        raise SupersededDecision(f'{name}: candidate changed during review')
-                    raise ExecutionError(f'{name}: candidate changed during review')
+                    raise SupersededDecision(f'{name}: candidate changed during review')
         except SupersededDecision as exc:
             values.update(passed=False, outcome='superseded', reason=str(exc))
         except Exception as exc:  # Record a retryable infrastructure failure with its reason.
@@ -2139,7 +2240,7 @@ class NodeChecks:
                                                  for report_id in delivery.get('evidence_ids', [])]
         artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
-                                 {}, cc_id=cc_id)
+                                 {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()))
         for name in req['subjects'].keys() - set(cc['outputs']):
             out = next(o for o in context['check']['outputs'] if o['name'] == name)
             measured = self._measure(task, node, context, out, **req['subjects'][name]['inputs'])
@@ -2177,9 +2278,8 @@ class NodeChecks:
                     return None
             if not row['passed']:
                 values.update(reason=row['reason'], outcome=row['outcome'])
-                failed = [check for check in checks if check['status'] == 'fail']
                 values['findings'].append(dict(output=name, tool=tool, what=row['reason'],
-                                               evidence=row['obs_id'], checks=_tool_feedback(failed)))
+                                               evidence=row['obs_id'], checks=_tool_feedback(_repair_rows(checks))))
                 return None
         kit_files = workspace / 'checker'
         kit_files.mkdir()
@@ -2210,8 +2310,17 @@ class NodeChecks:
                 patch = Path(inputs['diff_path']).read_bytes() if 'diff_path' in inputs else working_diff(inputs['checkout'])
                 if _sha(patch) != subjects[name]['diff_sha256']:
                     raise ExecutionError(f'{name}: patch changed during checkout preparation')
-                subprocess.run(['git', '-C', str(target), 'apply', '--binary', '-'], input=patch, check=True,
+                subprocess.run(['git', '-C', str(target), 'apply', '--binary', '--index', '-'], input=patch, check=True,
                                capture_output=True)
+                versions = _source_file_versions(target)
+                outputs[name]['file_versions'] = versions
+                carry = _carried_source_trace(self.store, task['task_id'], node, target, versions)
+                if carry:
+                    outputs[name]['carried_source'] = carry
+                from .candidate_runtime import match_operator_source_edits
+                if assisted := match_operator_source_edits(self.store, task['task_id'], node['node_id'],
+                                                          inputs['checkout'], versions):
+                    outputs[name]['operator_source_edits'] = assisted
                 if name not in input_ports:
                     # An agent-only sign-off can supply checked patch bytes to a sibling tool.
                     artifact = self.store.put_artifact(task['task_id'],
@@ -2703,7 +2812,7 @@ class NodeChecks:
                 if node_request_superseded(host, task_id, current, request):
                     if retry:
                         return None
-                    raise CheckError('The candidate or its CC sign-offs changed before reservation; submit a fresh node check')
+                    raise CheckError('The candidate or its required sign-offs changed before reservation; submit a fresh check')
                 if retry:
                     from .taskgraph import dispatch_precondition
                     dispatch_precondition(host, task_id, node_id)
@@ -2713,8 +2822,8 @@ class NodeChecks:
                                                generation=request.get('generation'), binding=request.get('binding'),
                                                packet_sha256=digest,
                                                **({'candidates': request['candidates']} if 'candidates' in request else {}),
-                                               **({'signoffs': request['signoffs'], 'subjects': request['subjects']}
-                                                  if output == 'node' and 'subjects' in request else {})),
+                                               **({'subjects': request['subjects']} if 'subjects' in request else {}),
+                                               **({'signoffs': request['signoffs']} if 'signoffs' in request else {})),
                 error={}, host_run=dict(by='node_check'), confidence=None,
                 limitations='A node check request; its result decides only while it is the latest request.',
                 created=time.time()))
@@ -2894,8 +3003,7 @@ class NodeChecks:
         return dict(
             outcome=values.get('outcome', 'fail'), reason=values.get('reason'), output=values.get('output'),
             entry_verifier=values.get('entry', {}).get('verifier'),
-            failed_checks=[dict(name=c.get('name'), stage=c.get('stage'), detail=c.get('detail'))
-                           for c in verifier.get('checks') or [] if c.get('status') != 'pass'],
+            failed_checks=_tool_feedback(_repair_rows(verifier.get('checks') or [])),
             evidence_ids=list(refs.get('evidence_ids') or []),
             verifier={k: verifier.get(k) for k in ('cc', 'capability', 'release', 'call', 'state', 'passed',
                                                    'stage_reached', 'reason')} if verifier else None,

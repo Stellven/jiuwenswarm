@@ -5,6 +5,7 @@ Scripted in-process worker streams and fake scheduler runners only; no model cal
 import asyncio
 import json
 import os
+from pathlib import Path
 import subprocess
 from threading import Event
 
@@ -167,6 +168,28 @@ def test_max_nodes_cap_is_honoured(home):
     controller.facade = finishing_facade(controller, delay=0.1)
     assert run(controller)['outcome'] == 'report_inconclusive'
     assert max_concurrent(events(controller)) == 2
+
+
+def test_pending_review_retry_does_not_block_an_independent_worker(home, monkeypatch):
+    from jiuwenswarm.factory import scheduler_actions
+
+    controller = Controller(home)
+    make(controller, [('a', []), ('b', [])], {'max_nodes': 2})
+    for node in ('a', 'b'):
+        admit_final(controller.store, 'p', node)
+    controller.facade = finishing_facade(controller)
+    polls = 0
+
+    def wait_for_retry(store, task_id, busy):
+        nonlocal polls
+        polls += 1
+        assert polls <= 8, 'Independent work did not progress while a review retried'
+        done = {n['node_id'] for n in plan_get(store, task_id)['nodes'] if n['state'] == 'done'}
+        return (set() if 'b' in done else {'a'}), set()
+
+    monkeypatch.setattr(scheduler_actions, 'retry_check_errors', wait_for_retry)
+    assert run(controller)['outcome'] == 'report_inconclusive'
+    assert [e['node'] for e in events(controller) if e['event'] == 'node.start'] == ['b', 'a']
 
 
 def test_default_max_nodes_one_keeps_the_serial_loop(home, monkeypatch):
@@ -368,6 +391,98 @@ def _repo(path):
     return git('rev-parse', 'HEAD').stdout.strip()
 
 
+def test_partial_stall_recovers_each_unsubmitted_worktree_digest_once(home):
+    controller = Controller(home)
+    owned = home / 'agent-workspace' / 'src'
+    base = _repo(owned)
+    make(controller, [('a', [])], {'max_nodes': 2, 'worktrees': True, 'node_max_turns': 8},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
+    turns = []
+
+    async def actor(request):
+        query = json.loads(request.params['query'])
+        checkout = Path(query['checkout'])
+        if not turns:
+            (checkout / 'one.txt').write_text('retained candidate\n')
+        turns.append((request.session_id, query['node'], checkout))
+        yield {'event': 'chat.final'}
+
+    controller.facade = actor
+    first = run(controller)
+    assert first['outcome'] == 'partial' and 'stalled:' in first['stop_reason']
+    first_count = len(turns)
+    assert sum(bool(node.get('retained_handoff')) for _, node, _ in turns) == 1
+    session, handoff, checkout = turns[-1]
+    assert session != turns[-2][0]
+    assert handoff['retained_handoff']['digest']
+    assert 'first required check' in handoff['retained_handoff']['action']
+    assert all(node['final_contract'] == handoff['final_contract'] and path == checkout
+               for _, node, path in turns)
+    assert (checkout / 'one.txt').read_text() == 'retained candidate\n'
+
+    # A process restart or staging the same bytes cannot spend another recovery turn.
+    subprocess.run(['git', '-C', str(checkout), 'add', 'one.txt'], check=True)
+    assert run(controller)['outcome'] == 'partial'
+    assert len(turns) == first_count
+    (checkout / 'one.txt').write_text('corrected candidate\n')
+    restarting = Controller(home, facade=actor)
+    assert run(restarting)['outcome'] == 'partial'
+    assert len(turns) == first_count + 1
+    assert turns[-1][0] != session
+    assert turns[-1][1]['retained_handoff']['digest'] != handoff['retained_handoff']['digest']
+    assert turns[-1][1]['generation'] == handoff['generation']
+    assert turns[-1][2] == checkout
+    assert (checkout / 'one.txt').read_text() == 'corrected candidate\n'
+    assert run(restarting)['outcome'] == 'partial' and len(turns) == first_count + 1
+
+
+def test_retained_work_does_not_override_node_turn_ceiling(home):
+    controller = Controller(home)
+    owned = home / 'agent-workspace' / 'src'
+    base = _repo(owned)
+    make(controller, [('a', [])], {'max_nodes': 2, 'worktrees': True, 'node_max_turns': 3},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
+    turns = []
+
+    async def actor(request):
+        query = json.loads(request.params['query'])
+        checkout = Path(query['checkout'])
+        (checkout / 'one.txt').write_text('retained candidate\n')
+        turns.append(query['node'])
+        yield {'event': 'chat.final'}
+
+    controller.facade = actor
+    end = run(controller)
+    assert end['outcome'] == 'partial' and 'used its 3 node turns' in end['stop_reason']
+    assert run(controller)['outcome'] == 'partial'
+    assert len(turns) == 3
+    assert not any(node.get('retained_handoff') for node in turns)
+
+
+def test_submitted_current_work_is_not_redispatched_as_a_retained_handoff(home):
+    from jiuwenswarm.factory.controller import STALL_TURNS
+    from jiuwenswarm.factory.parallel_run import _retained_handoff
+
+    controller = Controller(home)
+    owned = home / 'agent-workspace' / 'src'
+    base = _repo(owned)
+    make(controller, [('a', [])], {'max_nodes': 2, 'worktrees': True},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
+    host = controller.store
+    admit_final(host, 'p', 'a')
+    checkout, _ = parallel.node_worktree(host, 'p', 'a', owned, base)
+    (checkout / 'one.txt').write_text('retained candidate\n')
+    graph = plan_get(host, 'p')['nodes']
+    item, = scheduler.next_work(host, 'p')['runnable']
+    info = dict(final=[item['final_contract'], item['generation']], idle=STALL_TURNS)
+    assert _retained_handoff(host, host.get_task('p'), graph[0], graph, item, info)
+    checker = NodeChecks(host, reviewer=RoleReviewer())
+    receipt = checker.start('p', 'a', 'cc:' + CC, candidates={'result': {'checkout': str(checkout)}},
+                            step_claim='Check the retained source change', background=False)
+    assert receipt['passed'], receipt
+    assert _retained_handoff(host, host.get_task('p'), graph[0], graph, item, info) is None
+
+
 def _diff(base_text, new_text, name):
     import difflib
     lines = difflib.unified_diff(base_text.splitlines(True), new_text.splitlines(True), f'a/{name}', f'b/{name}')
@@ -391,6 +506,78 @@ def _accept(store, node, data):
     path = store.home / f'{node}.diff'
     path.write_bytes(data)
     accept_diff(store, node, checkout, path)
+
+
+@pytest.mark.parametrize('destination', ['pristine', 'wrong_base', 'dirty'])
+def test_revision_carries_only_the_retained_patch_to_a_compatible_pristine_worktree(home, destination):
+    from copy import deepcopy
+
+    class RejectNode(RoleReviewer):
+        def __call__(self, prompt, *, role, workspace):
+            reply = json.loads(super().__call__(prompt, role=role, workspace=workspace))
+            if role == 'node_verifier':
+                reply.update(verdict='fail', issues=[dict(what='Finish the candidate', severity='blocker',
+                                                        evidence='result', likely_cause='work')])
+            return json.dumps(reply)
+
+    controller = Controller(home)
+    owned = home / 'agent-workspace' / 'src'
+    base = _repo(owned)
+    make(controller, [('a', [])], {'max_nodes': 2, 'worktrees': True},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
+    store = controller.store
+    admit_final(store, 'p', 'a')
+    before, _ = parallel.node_worktree(store, 'p', 'a', owned, base)
+    (before / 'one.txt').write_text('retained candidate\n')
+    candidate = {'result': {'checkout': str(before)}}
+    checks = NodeChecks(store, reviewer=RejectNode())
+    part = checks.start('p', 'a', 'cc:' + CC, candidates=candidate, step_claim='First draft', background=False)
+    assert part['passed'], part
+    failed = checks.start('p', 'a', 'node', candidates=candidate, background=False)
+    assert failed['outcome'] == 'fail', failed
+
+    node = graph_node(store, 'p', 'a')
+    selected, _ = scheduler.effective_contract(store, 'p', node, None)
+    final = deepcopy(selected)
+    final['outputs'][0]['criteria'].append('Complete the draft before submitting it.')
+    revised = scheduler_actions.revise_final(store, 'p', 'a', final, 'Complete the draft')
+    assert revised['admitted'], revised
+    assert checks.status('p', 'a')['node_verdict'] is None
+
+    if destination == 'wrong_base':
+        (owned / 'two.txt').write_text('different base\n')
+        parallel._git(owned, 'add', 'two.txt')
+        parallel._git(owned, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'other base')
+        base = parallel._git(owned, 'rev-parse', 'HEAD').stdout.strip()
+    elif destination == 'dirty':
+        _, stamp = parallel.merge_plan(store, 'p', 'a', base)
+        path = parallel._candidate_path(parallel.worktree_root(home), 'p', graph_node(store, 'p', 'a'), stamp, False)
+        parallel._git(owned, 'worktree', 'add', '--detach', str(path), base)
+        (path / 'two.txt').write_text('new actor work\n')
+
+    path, error = parallel.node_worktree(store, 'p', 'a', owned, base)
+    assert error is None and path != before
+    assert (before / 'one.txt').read_text() == 'retained candidate\n'
+    records = scheduler._host_records(store, 'p', parallel.CARRY_KIND)
+    if destination != 'pristine':
+        assert (path / 'one.txt').read_text() == 'one\n' and records == []
+        expected = 'different base\n' if destination == 'wrong_base' else 'new actor work\n'
+        assert (path / 'two.txt').read_text() == expected
+        return
+    assert (path / 'one.txt').read_text() == 'retained candidate\n'
+    _, carried, _ = records[0]
+    assert carried['failed_check'] == failed['obs_id']
+    assert carried['diff_sha256'] == part['checked_diffs']['result']['diff_sha256']
+    assert checks.status('p', 'a')['node_verdict'] is None
+    (path / 'one.txt').write_text('one\n')
+    assert parallel.node_worktree(store, 'p', 'a', owned, base) == (path, None)
+    assert (path / 'one.txt').read_text() == 'one\n'
+    (path / 'one.txt').write_text('retained candidate\n')
+    updated = {'result': {'checkout': str(path)}}
+    current_checks = NodeChecks(store, reviewer=RoleReviewer())
+    evidence, verdict = judge_candidate(current_checks, 'p', 'a', updated)
+    assert part['obs_id'] not in evidence and failed['obs_id'] not in evidence
+    assert verdict['generation'] != failed['generation'] and verdict['candidates'] == failed['candidates']
 
 
 @pytest.mark.parametrize('conflict', [False, True])
@@ -439,3 +626,24 @@ def test_join_conflict_stops_the_join_without_a_turn(home, tmp_path):
     assert result['outcome'] == 'partial' and 'merge conflict' in result['stop_reason']
     conflict = parallel.merge_failures(controller.store, 'p', 'join')[0]['obs_id']
     assert turns and set(turns) == {('join', 'revise', conflict)}
+
+
+def test_runnable_worker_order_fair_across_resume(tmp_path):
+    from jiuwenswarm.factory.parallel_run import _last_node_starts, _oldest_ready_first
+
+    sessions = tmp_path / 'sessions'
+    sessions.mkdir()
+    (sessions / 't.parallel.jsonl').write_text(
+        '{"event":"node.start","node":"first","turn":2}\n'
+        '{"event":"node.start","node":"second","turn":3}\n'
+        '{"event":"node.start","node":"first","turn":5}\n'
+        '{"event":"node.end","node":"first","turn":5}\n'
+        '{"event":"scheduler.start","node":"unserved"}\n'
+        '{"event":"node.start",',
+        encoding='utf-8',
+    )
+    starts = _last_node_starts(tmp_path, 't')
+    runnable = [dict(node_id=node) for node in ('first', 'second', 'unserved')]
+    assert [item['node_id'] for item in _oldest_ready_first(runnable, starts)] == ['unserved', 'second', 'first']
+    starts['unserved'] = 6
+    assert [item['node_id'] for item in _oldest_ready_first(runnable, starts)] == ['second', 'first', 'unserved']

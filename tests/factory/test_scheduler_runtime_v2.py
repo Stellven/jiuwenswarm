@@ -217,6 +217,13 @@ def test_controller_turns_repair_and_rerun(tmp_path, monkeypatch, cap, handwritt
         assert actor_queries[1]['final_contract'] == actor_queries[0]['final_contract']
         assert actor_queries[2]['final_contract'] == actor_queries[1]['final_contract']
         assert actor_queries[3]['final_contract'] != actor_queries[2]['final_contract']
+        repair = actor_queries[3]['worker_brief']
+        previous = repair['previous_failure']
+        assert previous['obs_id'] == repair['failed_check'] == repair['evidence_ids'][0]
+        assert (previous['output'], previous['outcome']) == ('node', 'fail')
+        assert previous['issues'][0]['what'] == 'Include the source origin'
+        assert len(previous['candidate_digests']['result']) == 64
+        assert {'subjects', 'measurements', 'checker_kit', 'packet'}.isdisjoint(previous)
         assert [role for role, _ in reviewer.calls] == ['checker', 'checker', 'checker', 'node_verifier', 'checker', 'node_verifier']
         assert len({session for _, session in reviewer.calls}) == len(reviewer.calls)
         if handwritten:

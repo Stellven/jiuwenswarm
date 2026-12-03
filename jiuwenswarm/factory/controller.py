@@ -651,6 +651,9 @@ class Controller:
             reopen = bool(state.get('operator_notes') or pending(self.home, task_id, state)) and state['outcome'] in {'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
             if ended := self._scheduler_end(task_id, state):
                 return ended
+            if state['outcome'] == 'partial' and not reopen:
+                from .parallel_run import resumable_retained_work
+                reopen = resumable_retained_work(self, task, state)
             if state['outcome'] in TERMINAL and not reopen:
                 return self.status(task_id)
             missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))

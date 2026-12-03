@@ -29,10 +29,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 
 MERGE_KIND = 'node_merge'
 INTEGRATION_KIND, ARCHIVE_KIND = 'node_integration', 'node_diff_archive'
+CARRY_KIND = 'node_candidate_carry'
 TERMINAL_ACTIONS = {'reject', 'accept', 'report_inconclusive', 'stop_missing_prerequisite'}
 NODE_SCOPED = ('capsule_check.', 'node_verifier.', 'node_check.', 'builder.submit', 'lab.submit', 'lab.ab_submit', 'lab_manager.compose',
                'capped_runner.start')
@@ -302,7 +304,7 @@ def _stamp(base, plan):
 
 def _path_stamp(stamp, node):
     """The worktree folder's stamp: the merge stamp, changed by each reopen (the node's ``checks_after`` generation),
-    so a reopened node starts in a fresh worktree instead of the one holding its superseded work."""
+    so a reopened node gets a separate worktree for its new attempt."""
     generation = node.get('checks_after')
     if not generation:
         return stamp
@@ -406,6 +408,137 @@ def worktree_root(home):
     return Path(home) / 'node-worktrees'
 
 
+def _candidate_path(root, task_id, node, stamp, resolve):
+    return root / task_id / (f'{node["node_id"]}-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else ''))
+
+
+def retained_work_digest(host, task_id, task, node, nodes):
+    """Fingerprint a bounded, meaningful dirty checkout without editing its index or state."""
+    source = task.get('source') or {}
+    if not source.get('pre_integration_commit'):
+        return None
+    _, stamp = merge_plan(host, task_id, node['node_id'], source['pre_integration_commit'], read=False, nodes=nodes)
+    resolve = resolving(host, task_id, node['node_id'], stamp)
+    root = worktree_root(host.home).resolve()
+    checkout = _candidate_path(root, task_id, node, stamp, resolve)
+    if checkout.is_symlink() or not (checkout / '.git').is_file():
+        return None
+    checkout = checkout.resolve()
+    if not checkout.is_relative_to(root / task_id):
+        return None
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(checkout), '-c', 'core.fsmonitor=false', 'status',
+             '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'],
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'), capture_output=True, timeout=5, check=True)
+        entries = result.stdout.split(b'\0')[:-1]
+        if not 0 < len(entries) <= 128 or len(result.stdout) > 64 * 1024:
+            return None
+        fingerprints = {}
+        remaining = 4 * 1024 * 1024
+        for entry in entries:
+            relative = Path(os.fsdecode(entry[3:]))
+            path = checkout / relative
+            if relative.is_absolute() or not path.resolve().is_relative_to(checkout):
+                return None
+            try:
+                attrs = path.lstat()
+            except FileNotFoundError:
+                fingerprints[str(relative)] = None
+                continue
+            if not stat.S_ISREG(attrs.st_mode) or attrs.st_size > min(remaining, 1024 * 1024):
+                return None
+            with path.open('rb') as stream:
+                contents = stream.read(min(remaining, 1024 * 1024) + 1)
+            if len(contents) != attrs.st_size:
+                return None
+            remaining -= len(contents)
+            fingerprints[str(relative)] = [bool(attrs.st_mode & stat.S_IXUSR), hashlib.sha256(contents).hexdigest()]
+        return hashlib.sha256(json.dumps(fingerprints, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return None  # unavailable, out-of-scope or concurrently removed work is not a recovery candidate
+
+
+def _rejected_diff(host, task_id, failed, checks):
+    """Locate immutable patch bytes for the exact diff identity submitted to the failed review."""
+    from .node_check import _sha
+    from .store import NotFound, PersistenceFailed
+
+    if failed.get('kind') == 'diff':
+        receipts = [(failed, failed.get('source_artifacts', []))]
+    else:
+        candidates = {failed['candidates'][name] for name, subject in failed.get('subjects', {}).items()
+                      if subject['kind'] == 'diff' and name in failed.get('candidates', {})}
+        if len(candidates) != 1:
+            return None  # no single patch to carry without choosing or combining outputs
+        candidate, = candidates
+        linked = {failed['obs_id'], *failed.get('signoffs', {}).values()}
+        receipts = []
+        for check in reversed(checks):
+            if check.get('generation') != failed.get('generation') or check.get('state') != 'finished':
+                continue
+            if check.get('kind') == 'diff':
+                receipts.append((check, check.get('source_artifacts', [])))
+            if check['obs_id'] in linked:
+                receipts.extend((diff, [diff['artifact_id']]) for diff in check.get('checked_diffs', {}).values()
+                                if diff['artifact_id'] in check.get('source_artifacts', []))
+        receipts = [(receipt, artifacts) for receipt, artifacts in receipts
+                    if _sha(dict(kind='diff', head=receipt.get('head'), diff_sha256=receipt.get('diff_sha256')))
+                    == candidate]
+    for receipt, artifacts in receipts:
+        for artifact_id in artifacts:
+            try:
+                artifact = host._get('artifacts', task_id, artifact_id)
+                if (artifact['media_type'] == 'text/x-diff' and artifact['sha256'] == receipt.get('diff_sha256')
+                        and 0 < artifact['size'] <= 4 * 1024 * 1024):
+                    return receipt['head'], receipt['diff_sha256'], artifact_id, host.artifact_bytes(task_id, artifact_id)
+            except (NotFound, PersistenceFailed):
+                continue
+    return None
+
+
+def _carry_rejected_diff(host, task_id, node, root, checkout, path):
+    """Seed a new attempt from a retained review subject before its first dispatch."""
+    from .final_binding import frozen_binding
+    from .node_check import checks_for
+    from .scheduler import _host_records, host_record
+    from .scheduler_actions import revisions
+
+    node_id, generation = node['node_id'], node.get('checks_after')
+    if not generation or path.is_symlink() or not path.resolve().is_relative_to(root.resolve() / task_id):
+        return
+    rev = next((r for r in reversed(revisions(host, task_id, node_id))
+                if r.get('digest') == node.get('final_contract') and r.get('generation') == generation), None)
+    if (not rev or any(v.get('revision') == rev['obs_id'] for _, v, _ in _host_records(host, task_id, CARRY_KIND))
+            or frozen_binding(host, task_id, node_id)):
+        return
+    checks = checks_for(host, task_id, node_id)
+    failed = next((row for row in checks if row['obs_id'] == rev['failed_check']), None)
+    if not failed or failed.get('state') != 'finished' or failed.get('outcome') not in {'fail', 'error'}:
+        return
+    patch = _rejected_diff(host, task_id, failed, checks)
+    if not patch:
+        return
+    head, digest, artifact, data = patch
+    try:
+        common = ('rev-parse', '--path-format=absolute', '--git-common-dir')
+        if _git(path, *common).stdout != _git(checkout, *common).stdout:
+            return
+        if _git(path, 'rev-parse', 'HEAD^{tree}').stdout != _git(path, 'rev-parse', f'{head}^{{tree}}').stdout:
+            return
+        if _git(path, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching').stdout:
+            return
+        applied = subprocess.run(['git', '-C', str(path), 'apply', '--binary', '-'], input=data, capture_output=True)
+        if applied.returncode:
+            return
+    except (OSError, subprocess.SubprocessError):
+        return
+    host_record(host, task_id, CARRY_KIND, dict(node_id=node_id, generation=generation, revision=rev['obs_id'],
+                failed_check=failed['obs_id'], head=head, diff_sha256=digest, artifact_id=artifact),
+                by='controller', module='jiuwenswarm.factory.parallel',
+                limitations='Unverified draft copied from the failed attempt. The new generation requires fresh checks.')
+
+
 def node_worktree(host, task_id, node_id, checkout, base, root=None):
     """The node's own git worktree ``<root>/<task>/<node>-<stamp>`` (root: <home>/node-worktrees), registered in
     <home>/cleanup/registry.jsonl: ``base`` plus every done ancestor's accepted diff, by digest, in topological
@@ -420,8 +553,10 @@ def node_worktree(host, task_id, node_id, checkout, base, root=None):
     plan, stamp = merge_plan(host, task_id, node_id, base, nodes=nodes)
     resolve = resolving(host, task_id, node_id, stamp)
     node = next(n for n in nodes if n['node_id'] == node_id)
-    path = root / task_id / (f'{node_id}-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else ''))
+    path = _candidate_path(root, task_id, node, stamp, resolve)
     if (path / '.git').exists():
+        if not resolve:
+            _carry_rejected_diff(host, task_id, node, root, checkout, path)
         return path, None
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(checkout, 'worktree', 'add', '--detach', str(path), base)
@@ -461,6 +596,8 @@ def node_worktree(host, task_id, node_id, checkout, base, root=None):
             node_id=node_id, outcome='merged', base=base, stamp=stamp, commit=commit, applied=applied,
             unmerged=unmerged, resolving=resolve, path=str(path)), by='controller', module='jiuwenswarm.factory.parallel',
             limitations='Host record: the accepted predecessor diffs combined into this commit for the node.')
+    if not resolve:
+        _carry_rejected_diff(host, task_id, node, root, checkout, path)
     return path, None
 
 

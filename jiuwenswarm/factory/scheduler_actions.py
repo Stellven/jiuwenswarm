@@ -313,6 +313,14 @@ def end_run(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent',
     return dict(admitted=True, outcome='ended', record=record['obs_id'])
 
 
+def _decision_retry_packet(check):
+    """Retain the originally reserved evidence selection across retries."""
+    packet = {field: check[field] for field in DECISION_PACKET_FIELDS}
+    if 'runtime_probe_ids' in check:
+        packet['runtime_probe_ids'] = check['runtime_probe_ids']
+    return packet
+
+
 def _retry_decision(host, task_id, node, check):
     """Retry the same capsule sign-off or node-verdict packet under its host reservation."""
     from .node_check import NodeChecks, _spawn
@@ -321,7 +329,7 @@ def _retry_decision(host, task_id, node, check):
     output = check['output']
     if not re.fullmatch(r'[0-9a-f]{64}', check['key']):
         raise ValueError(f'Invalid decision key in {check["obs_id"]}')
-    request = {field: check[field] for field in DECISION_PACKET_FIELDS}
+    request = _decision_retry_packet(check)
     seq = checks._request(task_id, node['node_id'], output, request)
     if seq is None:
         return False
@@ -354,7 +362,7 @@ def _lost_retry(host, task_id, request, previous):
     finished, _ = decisive(host, task_id, node, request['output'])
     if finished:
         return finished
-    packet = {field: previous[field] for field in DECISION_PACKET_FIELDS if field != 'request_seq'}
+    packet = _decision_retry_packet(previous)
     return NodeChecks(host)._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
                                    state='finished', outcome='error', passed=False, issues=[], findings=[],
                                    measurements=[], reason='Retried decision worker did not report before its deadline'), [])
@@ -508,16 +516,34 @@ def failures(store, task_id):
 
 
 def worker_brief_for(host, task_id, node):
-    """The scheduler's brief for the worker on this node's current final (from its latest revision) or on its current
-    generation (a reopen for a merge conflict at a join after it), or None."""
+    """The repair context for the node's current revision or conflict reopen."""
+    from .node_check import KIND as CHECK_KIND, _actor_result
+    from .store import NotFound
+
     for obs_id, values, _ in reversed(_records(host, task_id, MERGE_REOPEN_KIND)):
         if values.get('predecessor') == node['node_id'] and node.get('checks_after') \
                 and values.get('generation') == node.get('checks_after'):
             return dict(values['worker_brief'], merge_conflict=values['conflict'], join=values['node_id'], record=obs_id)
     for item in reversed(revisions(host, task_id, node['node_id'])):
-        if item.get('digest') == node.get('final_contract'):
-            return dict(item.get('worker_brief') or {}, revision=item.get('revision'), failed_check=item.get('failed_check'),
-                        record=item['obs_id']) if item.get('worker_brief') else None
+        if item.get('digest') != node.get('final_contract') or (
+                item.get('generation') and item['generation'] != node.get('checks_after')):
+            continue
+        failed_id = item['failed_check']
+        brief = dict(item.get('worker_brief') or {}, revision=item['revision'], failed_check=failed_id, record=item['obs_id'])
+        brief.setdefault('evidence_ids', [failed_id])
+        brief.setdefault('what_to_change', item['reason'])
+        try:
+            record = host.read(task_id, failed_id)
+        except NotFound:
+            return brief
+        if record.get('kind') == CHECK_KIND and record['values'].get('node_id') == node['node_id']:
+            check = record['values']
+            brief.setdefault('what_failed', check.get('reason'))
+            previous = _actor_result(dict(check, obs_id=failed_id))
+            if check.get('candidates'):
+                previous['candidate_digests'] = check['candidates']
+            brief['previous_failure'] = previous
+        return brief
     return None
 
 

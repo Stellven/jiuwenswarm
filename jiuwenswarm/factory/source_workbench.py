@@ -30,6 +30,22 @@ def _parts(value):
     return parts
 
 
+def replacement_text(text, replacements):
+    if not isinstance(replacements, list) or not 1 <= len(replacements) <= 64:
+        raise ValueError('Use 1..64 exact replacements')
+    for replacement in replacements:
+        _fields(replacement, ('old', 'new'))
+        old, new = replacement['old'], replacement['new']
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            raise ValueError('Replacement requires nonempty old text and string new text')
+        if text.count(old) != 1:
+            raise ValueError('Replacement must match exactly once')
+        text = text.replace(old, new, 1)
+        if len(text.encode('utf-8')) > MAX_FILE_BYTES:
+            raise ValueError('Source file exceeds 1 MiB')
+    return text
+
+
 class Workbench:
     def __init__(self, store, task_id, *, checkout=None):
         if hasattr(store, '_check'):
@@ -214,23 +230,10 @@ class Workbench:
 
     def edit(self, inputs):
         _fields(inputs, ('path', 'replacements', 'expected_sha256', 'result_sha256'))
-        replacements = inputs['replacements']
-        if not isinstance(replacements, list) or not 1 <= len(replacements) <= 64:
-            raise ValueError('Use 1..64 exact replacements')
         data, _ = self.bytes(inputs['path'])
         if hashlib.sha256(data).hexdigest() != inputs['expected_sha256']:
             raise ValueError('Source changed; read current sha256 before editing')
-        text = data.decode('utf-8')
-        for replacement in replacements:
-            _fields(replacement, ('old', 'new'))
-            old, new = replacement['old'], replacement['new']
-            if not isinstance(old, str) or not old or not isinstance(new, str):
-                raise ValueError('Replacement requires nonempty old text and string new text')
-            if text.count(old) != 1:
-                raise ValueError('Replacement must match exactly once')
-            text = text.replace(old, new, 1)
-            if len(text.encode('utf-8')) > MAX_FILE_BYTES:
-                raise ValueError('Source file exceeds 1 MiB')
+        text = replacement_text(data.decode('utf-8'), inputs['replacements'])
         if hashlib.sha256(text.encode('utf-8')).hexdigest() != inputs['result_sha256']:
             raise ValueError('Edited source does not match declared result sha256')
         return self.write(dict(path=inputs['path'], text=text,
