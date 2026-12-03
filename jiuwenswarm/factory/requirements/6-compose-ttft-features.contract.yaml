@@ -22,7 +22,7 @@ objective:
     unknown_preconditions:
     - {text: The objects are not selected equally often, property: selection_frequency_skew, need: N-mech-selection-frequency-skew}
 subject:
-  engine: {name: llama.cpp, repository: 'https://github.com/ggml-org/llama.cpp', revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, description_status: 'stale (stored description is at 92192d3, pinned is 9048bad8)'}
+  engine: {name: llama.cpp, repository: 'https://github.com/ggml-org/llama.cpp', revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, description_status: described at pinned revision (9048bad8)}
   model:
     name: Muse Spark Open
     description: model/muse-spark-open
@@ -102,12 +102,12 @@ scope:
   - {node_type: expert-source, role: relied_on, meaning: Keep every selectively used weight obtainable for the whole run from the slow place where all of them are held., why: Supplies complete expert weight blocks from slower storage for both preloading and ahead-of-need warming.}
   - {node_type: storage-reader, role: relied_on, meaning: 'Run the engine''s reads from storage for every node that needs them, so that reads the current step depends on go ahead of reads made ahead of need.', why: Arbitrates concurrent storage reads from ssd0 to mem0 so demand expert fetches are never delayed behind best-effort ahead-of-need warming reads.}
   - {node_type: configuration, role: relied_on, meaning: 'Turn the operator''s choices and the machine''s facts into one validated set of settings, and refuse combinations the engine does not support or that are known to give wrong output.', why: 'Exposes three independent off-by-default switches (preload, prefetch, telemetry), validates combinations, and refuses unsupported or wrong-output combinations.'}
-  acted_through_status: unknown until N-desc (stored description is at 92192d3, pinned is 9048bad8)
+  acted_through_status: derived from engine description at pinned revision (9048bad8)
 obligations:
 - id: O1
   form: provide
-  statement: Inspect llama.cpp at the pinned revision and produce an ontology description of the parts realising residency-policy, expert-fetch, telemetry, expert-cache, expert-source, storage-reader, and configuration (handoffs, output effects, and cache/fetch/storage/telemetry entry points).
-  from: {origin: agent, because: 'Stored engine inventory is stale (92192d3 vs pinned 9048bad8); handoffs, storage read paths, and entry points for all three composed features must be verified at the pinned revision before patching.'}
+  statement: Inspect llama.cpp at the pinned revision (9048bad8) and verify the ontology anchors, handoffs, output effects, and cache/fetch/storage/telemetry entry points of residency-policy, expert-fetch, telemetry, expert-cache, expert-source, storage-reader, and configuration.
+  from: {origin: agent, because: 'Handoffs, storage read paths, and entry points for all three composed features must be verified together at the pinned revision (9048bad8) before patching.'}
   deliverable: {kind: description}
   judged_by: inspection
   verdict: {rule: 'Passes the ontology validator and documents the seven in-scope node types, their downstream handoffs, and output effects at the pinned revision.', instrument: ontology validator + pinned-revision source inspection}
@@ -118,7 +118,7 @@ obligations:
   deliverable: {kind: source_change}
   judged_by: inspection
   verdict: {rule: 'Applies cleanly to the pinned revision, compiles for DGX Spark, passes existing engine unit tests, keeps all three switches off by default, accepts the N-ranking schema, and emits activation/event traces for each feature.', instrument: git apply + build system + engine unit test suite}
-  depends_on: [O1, N-desc]
+  depends_on: [O1]
 - id: O3
   form: provide
   statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O2.
@@ -288,8 +288,11 @@ obligations:
   arms: [on-preload, on-prefetch, on-telemetry, 'on', reference]
   judged_by: comparison
   verdict: {withheld: U-allowed, until_then: report, rule_once_decided: 'For every arm in {on-preload, on-prefetch, on-telemetry, on}, observed equivalence level against reference is at least as strict as target allowed_transformations.', instrument: bench quality harness + token-identity diff}
-  depends_on: [O1, O4, O5, N-desc, N-baseline]
-  levels: {status: 'unbounded until N-desc (stored description is at 92192d3, not pinned 9048bad8)'}
+  depends_on: [O1, O4, O5, N-baseline]
+  levels:
+    status: from pinned revision (9048bad8)
+    can_reach: [bit_exact, numeric, approximate]
+    through: [expert-cache, expert-fetch, storage-reader, telemetry]
 - id: O20
   form: report
   statement: A change of contents never makes a block unavailable to a computation already started.
@@ -454,12 +457,11 @@ open:
     comparable_evidence_for: [c-quality, c-ttft, c-decode, c-peak]
     screened_summary: '4 stored run(s) on llama.cpp/hw/dgx-spark: 0 comparable (fail model, requirement, revision, settings; stored models: UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS))'
     settled_by: a characterize baseline run with matching non-zero cache settings (after enable if 9048bad8 cannot load NVFP4)
-  - {id: N-desc, need: description, says: Ontology description of the seven in-scope node types at pinned revision 9048bad8 (stored inventory is stale at 92192d3)., met: false, settled_by: O1 of this contract}
   - {id: N-inst-activation-trace, need: instrument, says: Activation marker and residency/warming/event-recorder trace parser confirming each switch activates independently on its solo arm and together on arm on., met: false, owner: the engine builder / bench owner, settled_by: activation markers and event-recorder output added in O2 + bench trace parser}
   - {id: N-inst-c-peak, need: instrument, says: Measurement instrument computing c-peak as the target defines it (currently not computed)., met: false, for_requirement: c-peak, owner: the bench owner, settled_by: adding compliant c-peak accounting to the bench measurement tool}
   - {id: N-inst-token-diff, need: instrument, says: Token-by-token identity comparison instrument (target notes bench tool does not compare token-by-token)., met: false, owner: the bench owner, settled_by: adding exact token-sequence diff to the bench harness}
   - {id: N-mech-selection-frequency-skew, need: evidence, says: 'Unknown precondition of mech/hot-expert-residency: "The objects are not selected equally often" (no measured statement of selection_frequency_skew; an experiment is needed).', met: false, precondition_of: mech/hot-expert-residency, settled_by: a characterize run producing a workload profile for selection_frequency_skew}
-  - {id: N-model-files, need: input, says: Published Muse-Spark-Open-816B-A42B-NVFP4 checkpoint files are present on the DGX Spark., met: unknown, owner: the owner of the model source, settled_by: staging the NVFP4 files on DGX Spark}
+  - {id: N-model-files, need: input, says: Published Muse-Spark-Open-816B-A42B-NVFP4 checkpoint files are present on the DGX Spark., met: false, owner: the owner of the model source, settled_by: staging the NVFP4 files on DGX Spark}
   - {id: N-ranking, need: input, says: Offline expert-frequency ranking list (in agreed layer/expert-id schema across 62 layers x 256 experts) for Muse-Spark-Open-816B-A42B-NVFP4 on the target workload., met: false, produced_by_node_type: calibration, settled_by: an offline calibration/profiling run on NVFP4 producing per-layer expert usage counts in the agreed schema}
   target_defects:
   - {about: contract.requirements.c-quality.baseline, quote: 'bench owner, 2026-11-19. Until then this file named the published reference implementation with the NVFP4 weights as the baseline, which is not what is run. This baseline is the bench''s run of the UD-IQ2_XXS conversion; since 2026-11-25 the project''s baseline model is NVFP4, and the quality baseline has not been set again for it.', says: c-quality.baseline references a different checkpoint/conversion than delivery.model_checkpoint (Muse-Spark-Open-816B-A42B-NVFP4)., owner: the project and the bench owner}

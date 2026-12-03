@@ -159,7 +159,10 @@ def build_m1_inputs(
     allowed_task_effects = set(constraints_info(task_input)['allowed_effects'])
     policy = capability_plan_policy()
 
-    known = contract_ids(contract) if contract is not None else task_input_ids(task_input)
+    if isinstance(task_input, dict) and task_input.get('schema') == 'intent.contract/2':
+        known = task_input_ids(task_input)
+    else:
+        known = contract_ids(contract) if contract is not None else task_input_ids(task_input)
     known_req_ids = list(known.get('checks', {}).keys()) + list(known.get('metrics', []))
     known_req_set = set(known_req_ids)
 

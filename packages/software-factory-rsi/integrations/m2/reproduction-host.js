@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { canonicalJSON, digest } from '../../rsi/records/index.js';
 import { loadSkills } from '../../rsi/skills/index.js';
 import { comparisonKey } from '../../rsi/workflow/evidence.js';
-import { assessOpportunities, artifact, localSignal, reproductionRef } from './assess.js';
+import { assessOpportunities, artifact, localSignal, prepareAssessmentTarget, reproductionRef } from './assess.js';
 import { createM2ObservationAdapter } from './index.js';
 import { nativeProducer, producerBridge } from './lab-producer.js';
 import { listReproductions, pollReproduction, submitReproduction } from './reproduction.js';
@@ -81,8 +81,8 @@ async function prepare({controller, config, mapRef, review, locations, python, c
     throw new Error('Pin the independent destination to the same reviewed hardware and environment as the source');
   }
   if (!(review.diagnosis_cost?.spark_time_h > 0)) throw new Error('Reserve Spark time for the reproduction');
-  const target = review.targets.find(entry => same(entry.target_ref,sourcePair.target_ref));
-  if (!target || target.reproduction != null) throw new Error('Select a reviewed target awaiting independent reproduction');
+  const reviewedTarget = review.targets.find(entry => same(entry.target_ref,sourcePair.target_ref));
+  if (!reviewedTarget || reviewedTarget.reproduction != null) throw new Error('Select a reviewed target awaiting independent reproduction');
   if (!review.development_run_ids.includes(spec.run_id) || spec.run_id === sourcePair.baseline.run_id ||
       review.mapping.measurements.some(pair => pair.measurement.run_id === spec.run_id)) {
     throw new Error('Reproduction requires its own operator-approved development run');
@@ -93,7 +93,8 @@ async function prepare({controller, config, mapRef, review, locations, python, c
   }
   const state = controller.status();
   if (['blocked','stale'].includes(state.readiness.submit_lab_experiment?.status)) throw new Error('Submit capability is blocked or stale; refresh the Factory map');
-  const scopedReview = {...review, targets:[target], mapping:{...review.mapping,
+  const target = await prepareAssessmentTarget({controller,config,target:reviewedTarget});
+  const scopedReview = {...review, targets:[reviewedTarget], mapping:{...review.mapping,
     measurements:review.mapping.measurements.filter(pair => same(pair.target_ref,target.target_ref))}};
   const observed = await assessOpportunities({controller,config,mapRef,review:scopedReview,...locations,python});
   if (!observed.assessments.length) throw new Error(observed.reason || 'No recurring approved candidate');

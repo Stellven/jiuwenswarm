@@ -48,6 +48,18 @@ STEP_FIELDS = {
     'limits', 'criteria', 'outputs', 'workspace',
 }
 OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
+PURE_BUILD_ALLOWED_CCS = frozenset({
+    'factory.builder',
+    'factory.lab_manager',
+    'factory.engine_inspector',
+    'factory.source_workbench',
+})
+_ANALYSIS_STOP_TOKENS = frozenset({
+    'analysis', 'the', 'and', 'for', 'with', 'from', 'into', 'across', 'engine',
+    'model', 'build', 'run', 'runs', 'target', 'spark', 'dgx', 'llama', 'cpp',
+    'check', 'checks', 'verify', 'report', 'measure', 'arm', 'arms', 'pinned',
+    'revision', 'candidate', 'profile',
+})
 ID = re.compile(r'^[a-z][a-z0-9_]{0,31}$')
 UNIT_ID = re.compile(r'^[a-z][a-z0-9_]{0,19}$')
 TEXT = 600
@@ -64,6 +76,7 @@ def _match_tokens(raw: str) -> set[str]:
 
 def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) -> list[str]:
     helpers = ((selection.get('cc_resolution') or {}).get('helper_ccs_by_kind') or {})
+    no_code_change = bool(selection.get('no_code_change'))
     skind = step.get('kind', '')
     raw_needs = step.get('needs')
     safe_needs = [str(x) for x in raw_needs] if isinstance(raw_needs, list) else []
@@ -72,24 +85,28 @@ def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) 
         str(step.get('feature') or ''),
         *safe_needs,
     ]).lower()
-    req_toks = _match_tokens(reqs_text)
+    req_toks = _match_tokens(reqs_text) - _ANALYSIS_STOP_TOKENS
     bound: list[str] = []
 
-    if skind in {'measure', 'accept', 'report', 'investigate', 'decide'}:
+    if not no_code_change and skind in {'measure', 'accept', 'report', 'investigate', 'decide'}:
         # Check analysis.* / instrumentation helper capsules first if semantically requested
         for cid, cap in sorted(catalog_capsules.items()):
             if cap.get('realizable'):
                 continue
             if not cid.startswith('analysis.'):
                 continue
-            cid_toks = _match_tokens(cid.replace('.', ' ').replace('_', ' ') + ' ' + str(cap.get('summary') or ''))
-            if len(cid_toks & req_toks) >= 2:
+            id_domain_toks = _match_tokens(cid.removeprefix('analysis.').replace('_', ' ')) - _ANALYSIS_STOP_TOKENS
+            cid_toks = (_match_tokens(cid.replace('.', ' ').replace('_', ' ') + ' ' + str(cap.get('summary') or ''))
+                        - _ANALYSIS_STOP_TOKENS)
+            if (id_domain_toks & req_toks) and len(cid_toks & req_toks) >= 2:
                 bound.append(cid)
                 break
 
     for h in helpers.get(skind, []):
-        if h in catalog_capsules and h not in bound:
+        if h in catalog_capsules and h not in bound and (not no_code_change or h in PURE_BUILD_ALLOWED_CCS):
             bound.append(h)
+    if no_code_change and not bound and 'factory.source_workbench' in catalog_capsules:
+        bound.append('factory.source_workbench')
     return bound
 
 
@@ -264,6 +281,8 @@ def resolve_ir(ir, selection, catalog=None):
                 {'capsule': r['capsule'], 'why': r['why']}
                 for r in cc_res['resolved']
             ]
+        elif selection.get('no_code_change'):
+            norm['selected_capsules'] = []
         # Verify all resolved task changed parts were actually realized by at least one execution step
         if isinstance(steps_raw, list):
             bound_all = {c for b in step_bindings for c in b['bound_ccs'] if isinstance(c, str)}
@@ -524,11 +543,15 @@ def problems(ir, selection, catalog=None):
         return found
 
     decoupled = 'selected_capsules' not in ir
+    no_code_change = bool(selection.get('no_code_change'))
     norm_ir, _, res_problems = resolve_ir(ir, selection, catalog=catalog)
     found.extend(res_problems)
     offered = {c['capsule']: c for c in selection['candidates']}
     selected_list = norm_ir.get('selected_capsules')
-    if not isinstance(selected_list, list) or not selected_list:
+    if no_code_change:
+        if not isinstance(selected_list, list):
+            return found + ['selected_capsules must be a list ([] for no-code-change build/delivery tasks)']
+    elif not isinstance(selected_list, list) or not selected_list:
         return found + ['selected_capsules must list at least one {"capsule", "why"} from selection.candidates']
 
     selected = []
@@ -635,6 +658,22 @@ def problems(ir, selection, catalog=None):
 
     steps_raw = norm_ir.get('steps')
     _validate_steps(steps_raw, catalog_capsules, selected, found, require_capsules=not decoupled)
+    if no_code_change and isinstance(steps_raw, list):
+        for step in steps_raw:
+            if not isinstance(step, dict):
+                continue
+            sid = step.get('id', '?')
+            skind = step.get('kind')
+            if skind in {'integrate', 'merge', 'tune'}:
+                found.append(
+                    f'steps/{sid}/kind: {skind!r} modifies source code, which is forbidden when scope.parts has no changed parts'
+                )
+            for cid in (step.get('capsules') or []):
+                if isinstance(cid, str) and cid in catalog_capsules and cid not in PURE_BUILD_ALLOWED_CCS:
+                    found.append(
+                        f'steps/{sid}/capsules: {cid!r} is an unrelated feature/analysis capsule; '
+                        f'no-code-change tasks only bind {sorted(PURE_BUILD_ALLOWED_CCS)}'
+                    )
     if not found and isinstance(steps_raw, list):
         for unit, add in decided.items():
             if not add:

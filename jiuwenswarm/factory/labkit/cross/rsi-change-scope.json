@@ -1,0 +1,13 @@
+{
+  "schema": "software-factory-rsi/m2-author-change-scope/1",
+  "object_id": "spark-llama-cross-build",
+  "target_kind": "cc",
+  "evolution": {
+    "rsi": "propose",
+    "may_change": [
+      "files:build-llama-server.sh",
+      "files:aarch64-cuda13.toolchain.cmake"
+    ]
+  },
+  "protected_paths": []
+}
