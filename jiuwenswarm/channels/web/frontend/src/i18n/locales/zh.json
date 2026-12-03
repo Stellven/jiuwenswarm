@@ -5324,6 +5324,7 @@
         "start": "开始构建",
         "starting": "正在启动…",
         "requestLink": "调度请求",
+        "retryLaunch": "重试启动",
         "traceLink": "工厂运行记录"
       },
       "proof": "证据来自源码检查。",
@@ -5348,6 +5349,7 @@
         "admitted": "已准入",
         "experimental_admitted": "实验版本已登记",
         "awaiting_rsi": "等待 RSI",
+        "launch_unconfirmed": "启动尚未确认",
         "expired": "请求已过期",
         "closed": "请求已关闭",
         "unavailable": "运行不可用",

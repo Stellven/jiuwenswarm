@@ -1133,6 +1133,7 @@ class FactoryHttpService:
     @staticmethod
     def _swarm_manufacture_status(store, link):
         from jiuwenswarm.factory import cc_factory, scheduler_actions
+        from jiuwenswarm.factory.capsule_swarm import MANUFACTURE_LAUNCH_GRACE
 
         task, request = link['task_id'], link['request_id']
         terminal = cc_factory.result(store, task, request_id=request)
@@ -1153,8 +1154,12 @@ class FactoryHttpService:
                              if row['obs_id'] == request), None)
         if open_request is None:
             status = 'closed'
+        elif open_request.get('deadline', 0) <= time.time():
+            status = 'expired'
+        elif link.get('launch_started') and time.time() - link['launch_started'] < MANUFACTURE_LAUNCH_GRACE:
+            status = 'queued'
         else:
-            status = 'queued' if open_request.get('deadline', 0) > time.time() else 'expired'
+            status = 'launch_unconfirmed'
         return dict(link, status=status, record_id=request)
 
     def swarm_manufactures(self, root, discovery_id, lane):
@@ -1195,7 +1200,7 @@ class FactoryHttpService:
                              and row['request_id'] == request_id and row['task_id'] == task_id), None)
             if existing:
                 current = self._swarm_manufacture_status(store, existing)
-                if current['status'] != 'queued':
+                if current['status'] != 'launch_unconfirmed':
                     return sanitize(current)
             eligible = next((match for match in capsule_swarm.manufacturing_requests(store, task_id, source)
                              if match[0]['obs_id'] == request_id), None)
@@ -1206,9 +1211,21 @@ class FactoryHttpService:
                 factory_run_id=factory_run_id, request_id=request_id, task_id=task_id,
                 node_id=request['node_id'], cc=request['target']['cc'], linked_at=time.time()))
             current = self._swarm_manufacture_status(store, link)
-            if current['status'] == 'queued':
-                cc_factory.launch_request(store, task_id, request_id, entry)
-            return sanitize(current)
+            if current['status'] != 'launch_unconfirmed':
+                return sanitize(current)
+            claim = capsule_swarm.claim_manufacture_dispatch(root, factory_run_id, request_id)
+            if claim:
+                try:
+                    # Reconciliation can start, pause or resolve the request while Studio makes its claim.
+                    if self._swarm_manufacture_status(store, link)['status'] == 'launch_unconfirmed':
+                        cc_factory.launch_request(store, task_id, request_id, entry)
+                except Exception:
+                    capsule_swarm.release_manufacture_dispatch(root, factory_run_id, request_id, claim)
+                    raise
+            linked = capsule_swarm.manufacturing_links(root, discovery_id, lane)
+            refreshed = next(row for row in linked if row['factory_run_id'] == factory_run_id
+                             and row['request_id'] == request_id)
+            return sanitize(self._swarm_manufacture_status(store, refreshed))
 
     def operator(self, run_id, op, node_id, reason):
         """Hold, release or reopen one plan node through the controller, which also notes it for the agent."""

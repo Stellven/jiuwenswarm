@@ -14,7 +14,7 @@ import pytest
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import cc_factory, cc_selection, node_contract, scheduler_actions
 from jiuwenswarm.factory.scheduler import host_record
-from jiuwenswarm.factory.store import Store
+from jiuwenswarm.factory.store import NotFound, Store
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 
 
@@ -114,7 +114,7 @@ def create_task(store, contract=None, **factory):
                           constraints={'cc_factory': config}, allowed_effects=['process.exec'], **kwargs))
 
 
-def role_runner(*, reserve=CORRECT, calls=None):
+def role_runner(*, reserve=CORRECT, builder_reserve=None, calls=None):
     async def run(role, session_id, payload, timeout):
         if calls is not None:
             calls.append((role, session_id, copy.deepcopy(payload), timeout))
@@ -129,7 +129,7 @@ def role_runner(*, reserve=CORRECT, calls=None):
                         operations=OPERATIONS, tools={'reserve': reserve, 'shards': SHARD})
         assert role == 'qualifier'
         assert set(payload) == {'skill', 'operations', 'references', 'fixture', 'expression_interface', 'instruction'}
-        return dict(programs={'reserve': reserve, 'shards': SHARD})
+        return dict(programs={'reserve': reserve if builder_reserve is None else builder_reserve, 'shards': SHARD})
     return run
 
 
@@ -218,27 +218,68 @@ def test_batch_admits_qualified_release_and_records_unmapped_target(intake, tmp_
         assert {check['suite'] for check in proof['checks']} == {
             'training', 'held_out', 'tool_training', 'tool_held_out', 'planted_fault'}
         assert all(check['passed'] for check in proof['checks'])
+        transfer = admitted['actor_kit_transfer']
+        assert transfer['source_only_comparison'] == 'not_run'
+        assert transfer['helper_expressions_supplied_to_builder'] is False
+        assert transfer['operations']['reserve'] == dict(
+            fresh_builder={'passed': 1, 'total': 1}, sealed_helper={'passed': 1, 'total': 1},
+            behavioral_mutants={'passed': 0, 'total': 0}, helper_expression_match=True)
         _, bundle = Host(store.home / 'ccstore').release(admitted['release'])
         assert '19' not in (bundle / 'TRAINING.json').read_text()
         assert not (bundle / 'PROGRAMS.json').exists()
 
 
-def test_failed_held_out_cannot_register_and_good_new_creates_exact_pin(intake, tmp_path):
+def test_failed_held_out_cannot_register_and_good_new_creates_exact_pin(intake, tmp_path, monkeypatch):
     with Store(tmp_path / 'factory') as store:
         create_task(store)
         failed_request = request(store)
         broken = {'value': 3}
-        failed = cc_factory.run(store, 'task', intake, failed_request, runner=role_runner(reserve=broken))
+        failed = cc_factory.run(store, 'task', intake, failed_request, runner=role_runner(builder_reserve=broken))
         assert failed['outcome'] == 'capability_gap_unfilled', failed
         assert cc_selection.resolve(store, 'task', failed_request) is None
         candidate = failed['candidates'][0]
         proof = store.read('task', candidate['qualification_id'])['values']
         assert any(check['case'] == 'reserve-held' and not check['passed'] for check in proof['checks'])
+        reserve = candidate['actor_kit_transfer']['operations']['reserve']
+        assert reserve['fresh_builder'] == {'passed': 0, 'total': 1}
+        assert reserve['sealed_helper'] == {'passed': 1, 'total': 1}
+        assert not reserve['helper_expression_match']
         good_request = request(store)
-        good = cc_factory.run(store, 'task', intake, good_request, runner=role_runner())
+        alternative = {'add': [CORRECT, {'value': 0}]}
+        good = cc_factory.run(store, 'task', intake, good_request, runner=role_runner(builder_reserve=alternative))
         assert good['outcome'] == 'experimental_admitted', good
         registered = cc_selection.resolve(store, 'task', good_request)
-        assert registered['release'] == good['candidates'][0]['release']
+        admitted = good['candidates'][0]
+        assert registered['release'] == admitted['release']
+        reserve = admitted['actor_kit_transfer']['operations']['reserve']
+        assert reserve['fresh_builder'] == reserve['sealed_helper'] == {'passed': 1, 'total': 1}
+        assert not reserve['helper_expression_match']
+        from jiuwenswarm.factory import scheduler_brief
+        scope = scheduler_brief._registration_scope(store, 'task', registered)
+        assert scope['actor_kit_transfer'] == admitted['actor_kit_transfer']
+        read = store.read
+
+        def missing_proof(task_id, record_id):
+            if record_id == admitted['qualification_id']:
+                raise NotFound('Fixture qualification is unavailable')
+            return read(task_id, record_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, 'read', missing_proof)
+            unavailable = scheduler_brief._registration_scope(store, 'task', registered)
+            assert unavailable['actor_kit_transfer_unavailable'] is True
+            assert unavailable['runtime_qualified'] is False
+        calls = store.home / 'ccstore' / 'calls.sqlite'
+        backup = calls.with_suffix('.retained')
+        calls.rename(backup)
+        try:
+            unavailable = scheduler_brief._registration_scope(store, 'task', registered)
+            assert unavailable['actor_kit_transfer_unavailable'] is True
+            assert not calls.exists()
+        finally:
+            backup.rename(calls)
+        with pytest.raises(ValueError, match='another release'):
+            cc_factory.actor_kit_transfer_evidence(store, 'task', admitted['qualification_id'], 'a' * 64)
         assert registered['qualification']['status'] == 'experimental'
         assert cc_factory.run(store, 'task', intake, good_request, runner=role_runner()) == good
         with pytest.raises(ValueError, match='atomic Factory result'):

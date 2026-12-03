@@ -113,6 +113,16 @@ registration atomically. A batch records eligible experimental candidates
 without creating a scheduler registration or changing the global catalog.
 Failed or expired jobs do not produce selectable releases.
 
+The Factory result and selected capsule's scheduler brief expose
+`actor_kit_transfer`. For each operation it reports held-out passes by the
+fresh builder and the sealed helper, and how many enrolled behavioral
+mutants the checks rejected. The fresh builder did not receive the helper
+expressions. The expression-match field compares canonical JSON. A different
+expression can still implement the same method, and there is no source-only
+comparison. Use the counts to distinguish a kit that supported the bounded
+builder exercise from a helper that worked on its own. Real engine benefit
+requires separate evidence.
+
 ## RSI delay
 
 The trusted RSI caller can claim one delay against an open capsule request.

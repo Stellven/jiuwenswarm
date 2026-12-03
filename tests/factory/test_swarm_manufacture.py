@@ -103,3 +103,54 @@ def test_discovery_source_outside_the_enrolled_intake_cannot_manufacture(website
     assert api.post(ROUTE, json=payload, headers=ORIGIN).status_code == 409
     assert api.post(ROUTE, json=dict(payload, local_path='/tmp/forged.json'), headers=ORIGIN).status_code == 400
     assert api.post(ROUTE, json=payload, headers={'Origin': 'https://other.example'}).status_code == 403
+
+
+def test_unconfirmed_launch_retries_the_same_request_without_duplicate_workers(website, monkeypatch):
+    api, home, swarm_root, _, payload = website
+    start_worker = cc_factory.launch_request
+    launched = []
+
+    def lose_dispatch(_store, _task, request_id, _entry):
+        launched.append(request_id)  # The Studio process lost the worker before it recorded a job.
+
+    monkeypatch.setattr(cc_factory, 'launch_request', lose_dispatch)
+    assert api.post(ROUTE, json=payload, headers=ORIGIN).json()['status'] == 'queued'
+    assert api.post(ROUTE, json=payload, headers=ORIGIN).json()['status'] == 'queued'
+    assert launched == [payload['request_id']]
+    db = capsule_swarm._db(swarm_root)
+    try:
+        with db:
+            db.execute('UPDATE manufacture_dispatches SET started=?',
+                       (time.time() - capsule_swarm.MANUFACTURE_LAUNCH_GRACE - 1,))
+    finally:
+        db.close()
+    records = api.get(ROUTE, params={'lane': LANE}).json()
+    assert records['options'] == []
+    assert records['jobs'][0]['status'] == 'launch_unconfirmed'
+    assert records['jobs'][0]['request_id'] == payload['request_id']
+
+    monkeypatch.setattr(cc_factory, 'launch_request', start_worker)
+    retried = api.post(ROUTE, json=payload, headers=ORIGIN)
+    assert retried.status_code == 202, retried.text
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        job, = api.get(ROUTE, params={'lane': LANE}).json()['jobs']
+        if job['status'] == 'experimental_admitted':
+            break
+        time.sleep(0.1)
+    assert job['status'] == 'experimental_admitted', job
+    with Store(home) as store:
+        assert cc_selection.resolve(store, 'task', payload['request_id'])['release'] == job['release']
+        assert len(cc_factory._rows(store, 'task', cc_factory.JOB)) == 1
+
+
+def test_synchronous_launch_failure_releases_claim(website, monkeypatch):
+    api, _, _, _, payload = website
+
+    def fail_before_launch(*args):
+        raise OSError('fixture could not start the worker')
+
+    monkeypatch.setattr(cc_factory, 'launch_request', fail_before_launch)
+    response = api.post(ROUTE, json=payload, headers=ORIGIN)
+    assert response.status_code == 422
+    assert api.get(ROUTE, params={'lane': LANE}).json()['jobs'][0]['status'] == 'launch_unconfirmed'

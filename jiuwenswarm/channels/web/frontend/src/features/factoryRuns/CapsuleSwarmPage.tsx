@@ -35,7 +35,7 @@ function SwarmStatus({ status }: { status: string }) {
   const { t } = useTranslation();
   const tone = POSITIVE.has(status)
     ? 'success'
-    : status === 'partial'
+    : status === 'partial' || status === 'launch_unconfirmed'
       ? 'warning'
       : NEGATIVE.has(status)
         ? 'error'
@@ -109,13 +109,12 @@ function SwarmManufacture({ runId, lane }: { runId: string; lane: string }) {
   const target = options.find((option) => manufactureKey(option) === choice)
     ?? (options.length === 1 ? options[0] : undefined);
 
-  async function manufacture(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (submitting || !target) return;
+  async function manufacture(candidate: SwarmManufactureTarget) {
+    if (submitting) return;
     setSubmitting(true);
     setError('');
     try {
-      const job = await capsuleSwarmApi.manufacture(runId, lane, target);
+      const job = await capsuleSwarmApi.manufacture(runId, lane, candidate);
       setJobs((previous) => [job, ...previous.filter((item) => manufactureKey(item) !== manufactureKey(job))]);
       setOptions((previous) => previous.filter((option) => manufactureKey(option) !== manufactureKey(job)));
       setRefresh((current) => current + 1);
@@ -133,7 +132,10 @@ function SwarmManufacture({ runId, lane }: { runId: string; lane: string }) {
       {error && <p role="alert" className="swarm-error">{error}</p>}
       {!loading && !error && options.length === 0 && jobs.length === 0 && <p>{t(`${key}.noIntake`)}</p>}
       {options.length > 0 && (
-        <form className="swarm-manufacture-form" onSubmit={(event) => void manufacture(event)}>
+        <form className="swarm-manufacture-form" onSubmit={(event) => {
+          event.preventDefault();
+          if (target) void manufacture(target);
+        }}>
           <label>
             {t(`${key}.request`)}
             <select
@@ -167,6 +169,13 @@ function SwarmManufacture({ runId, lane }: { runId: string; lane: string }) {
               <a href={recordHref(job.factory_run_id, job.request_id)}>{t(`${key}.requestLink`)}</a>
               {job.record_id && job.record_id !== job.request_id && (
                 <a href={recordHref(job.factory_run_id, job.record_id)}>{t(`${key}.traceLink`)}</a>
+              )}
+              {job.status === 'launch_unconfirmed' && (
+                <button type="button" className="swarm-launch" disabled={submitting}
+                        data-testid="factory-runs-capsule-swarm-manufacture-retry"
+                        onClick={() => void manufacture(job)}>
+                  {t(`${key}.retryLaunch`)}
+                </button>
               )}
             </li>
           ))}

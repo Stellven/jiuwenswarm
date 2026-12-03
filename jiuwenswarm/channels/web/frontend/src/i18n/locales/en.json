@@ -5328,6 +5328,7 @@
         "start": "Start manufacturing",
         "starting": "Starting…",
         "requestLink": "Scheduler request",
+        "retryLaunch": "Retry launch",
         "traceLink": "Factory trace"
       },
       "proof": "Evidence from source inspection.",
@@ -5352,6 +5353,7 @@
         "admitted": "Admitted",
         "experimental_admitted": "Experimental release registered",
         "awaiting_rsi": "Waiting for RSI",
+        "launch_unconfirmed": "Launch unconfirmed",
         "expired": "Request expired",
         "closed": "Request closed",
         "unavailable": "Run unavailable",

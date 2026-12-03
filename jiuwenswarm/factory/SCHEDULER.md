@@ -38,6 +38,10 @@ measure and how that result changes the next choice. Record consequential uncert
 and the evidence that would resolve it in the rationale. Reuse existing evidence when it
 settles the question. If the required operation is missing, look for another eligible kit
 or request it with the specific gap. Runtime acceptance uses target observations.
+When Factory qualification includes `actor_kit_transfer`, read the fresh
+builder and sealed helper counts separately. The held-out cases can support
+the bounded worker method. The expression match and missing source-only
+comparison leave originality and comparative uplift open.
 Retain task checker tools, output coverage, stage,
 seal, and input floors. Keep the single node verifier enabled.
 For a source-edit node, bind the eligible source workbench for scoped reads and

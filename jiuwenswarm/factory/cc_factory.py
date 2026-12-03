@@ -391,6 +391,34 @@ def _checks(programs, tools, spec, checker, execute, execute_tool, execute_fault
     return checks
 
 
+def _transfer_summary(programs, tools, checks):
+    """Compare the recorded fresh-builder and sealed-helper runs without inferring causality."""
+    operations = {}
+    for name in sorted(programs):
+        suites = {}
+        for suite in ('held_out', 'tool_held_out', 'behavioral_mutant'):
+            rows = [row for row in checks if row['operation'] == name and row['suite'] == suite]
+            suites[suite] = dict(passed=sum(row['passed'] is True for row in rows), total=len(rows))
+        operations[name] = dict(
+            fresh_builder=suites['held_out'], sealed_helper=suites['tool_held_out'],
+            behavioral_mutants=suites['behavioral_mutant'],
+            helper_expression_match=(program.canonical(programs[name]) == program.canonical(tools[name])))
+    return dict(scope='bounded_native_fixture', helper_expressions_supplied_to_builder=False,
+                source_only_comparison='not_run', operations=operations)
+
+
+def actor_kit_transfer_evidence(store, task_id, qualification_id, release):
+    """Project existing fixture evidence for one checked release without running another model or fixture."""
+    proof = _read(store, task_id, qualification_id, QUALIFICATION)
+    if proof['release'] != release:
+        raise ValueError('Actor kit transfer evidence belongs to another release')
+    ccstore = store.home / 'ccstore'
+    if not (ccstore / 'calls.sqlite').is_file():
+        raise ValueError('Actor kit transfer evidence needs the recorded native store')
+    _, bundle = Host(ccstore).release(release)
+    return _transfer_summary(proof['programs'], _read_json(bundle, 'TOOLS.json'), proof['checks'])
+
+
 def _run_cases(programs, cases, execute):
     return [dict(case=case['id'], operation=case['operation'], expected=case['expected'],
                  actual=execute(programs[case['operation']], case['argument'], case))
@@ -548,6 +576,7 @@ def _build_candidate(store, task_id, job, spec, source, source_text, runner):
             stock_fixture=spec['stock_fixture'], programs=qualified['programs'], checks=checks, native_calls=native_calls,
             policy_id=POLICY, mutants=mutants, scope='bounded_native_fixture'))
         candidate['qualification_id'] = row['obs_id']
+        candidate['actor_kit_transfer'] = _transfer_summary(qualified['programs'], actor['tools'], checks)
         if verdict != 'passed':
             candidate['reasons'] = [
                 ('Held-out fixtures did not reject ' + check['control']

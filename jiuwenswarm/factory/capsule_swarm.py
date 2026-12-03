@@ -34,6 +34,7 @@ _ACTIVE = set()
 # A queued role waits outside its model deadline; Git reads and evidence writes still run concurrently.
 _MODEL_SLOTS = asyncio.Semaphore(3)
 DEADLINE = 600
+MANUFACTURE_LAUNCH_GRACE = 45  # Also allow the task store's 30-second SQLite contention timeout.
 DISPOSITIONS = {
     'reuse': 'Use an existing catalog actor operation as declared. Identify the matching input and output scope.',
     'upgrade': 'Append or revise the closest existing capsule. Name the related operation and identify the bounded missing behavior or evidence.',
@@ -60,6 +61,8 @@ def _db(root):
                'metadata TEXT, content BLOB, PRIMARY KEY (repo, revision, digest))')
     db.execute('CREATE TABLE IF NOT EXISTS manufactures (run_id TEXT, lane TEXT, factory_run_id TEXT, '
                'request_id TEXT, data TEXT, PRIMARY KEY (run_id, lane, factory_run_id, request_id))')
+    db.execute('CREATE TABLE IF NOT EXISTS manufacture_dispatches (factory_run_id TEXT, request_id TEXT, '
+               'claim TEXT, started REAL, PRIMARY KEY (factory_run_id, request_id))')
     return db
 
 
@@ -426,8 +429,10 @@ def manufacturing_requests(store, task_id, source):
 def manufacturing_links(root, run_id, lane):
     db = _db(root)
     try:
-        return [json.loads(row[0]) for row in db.execute(
-            'SELECT data FROM manufactures WHERE run_id=? AND lane=? ORDER BY rowid DESC', (run_id, lane))]
+        return [dict(json.loads(data), launch_started=started) for data, started in db.execute(
+            'SELECT m.data, d.started FROM manufactures AS m LEFT JOIN manufacture_dispatches AS d '
+            'USING (factory_run_id, request_id) WHERE m.run_id=? AND m.lane=? ORDER BY m.rowid DESC',
+            (run_id, lane))]
     finally:
         db.close()
 
@@ -442,6 +447,33 @@ def link_manufacture(root, run_id, lane, link):
             row = db.execute('SELECT data FROM manufactures WHERE run_id=? AND lane=? AND factory_run_id=? '
                              'AND request_id=?', keys).fetchone()
             return json.loads(row[0])
+    finally:
+        db.close()
+
+
+def claim_manufacture_dispatch(root, factory_run_id, request_id):
+    """Reserve one Studio launch per request until a native job becomes visible."""
+    db = _db(root)
+    now, claim = time.time(), uuid.uuid4().hex
+    try:
+        with db:
+            changed = db.execute(
+                'INSERT INTO manufacture_dispatches VALUES (?,?,?,?) ON CONFLICT (factory_run_id,request_id) '
+                'DO UPDATE SET claim=excluded.claim, started=excluded.started '
+                'WHERE manufacture_dispatches.started <= ?',
+                (factory_run_id, request_id, claim, now, now - MANUFACTURE_LAUNCH_GRACE)).rowcount
+        return claim if changed else None
+    finally:
+        db.close()
+
+
+def release_manufacture_dispatch(root, factory_run_id, request_id, claim):
+    """Release only this launch claim after a synchronous dispatch failure."""
+    db = _db(root)
+    try:
+        with db:
+            db.execute('DELETE FROM manufacture_dispatches WHERE factory_run_id=? AND request_id=? AND claim=?',
+                       (factory_run_id, request_id, claim))
     finally:
         db.close()
 

@@ -665,8 +665,17 @@ def _registration_scope(host, task_id, pin):
             or any(values.get(k) != pin.get(k) for k in ('cc', 'version', 'release', 'capabilities'))):
         raise ValueError('Capsule binding differs from the trusted registration')
     proof = values['qualification']
-    return {key: proof[key] for key in ('claim_scope', 'runtime_qualified', 'scientific_benefit',
+    scope = {key: proof[key] for key in ('claim_scope', 'runtime_qualified', 'scientific_benefit',
                                         'verification_ids') if key in proof}
+    from .cc_factory import POLICIES, actor_kit_transfer_evidence
+    from .store import NotFound
+    if proof.get('policy_id') in POLICIES and len(proof.get('verification_ids', [])) == 1:
+        try:
+            scope['actor_kit_transfer'] = actor_kit_transfer_evidence(
+                host, task_id, proof['verification_ids'][0], pin['release'])
+        except (ValueError, OSError, KeyError, NotFound):
+            scope['actor_kit_transfer_unavailable'] = True
+    return scope
 
 
 def _capsules(known, eligible, used, file_chars, *, advisory=False, detail=None, summaries=None):
