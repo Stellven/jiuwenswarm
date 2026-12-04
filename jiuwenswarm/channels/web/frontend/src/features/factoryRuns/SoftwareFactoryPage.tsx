@@ -1766,6 +1766,59 @@ function SchedulerStage({
                     )}
                   </div>
 
+                  {finalOutputs.lab_comparison && (
+                    <div className="sf-deliverable-box sf-deliverable-lab" data-testid="sf-lab-comparison">
+                      <h4>{t('softwareFactory.scheduler.finalDeliverables.comparison.title')}</h4>
+                      <small className="factory-muted">
+                        {t('softwareFactory.scheduler.finalDeliverables.comparison.control')}{' '}
+                        <code>{finalOutputs.lab_comparison.control.lab_request}</code>
+                        {' · '}
+                        {t('softwareFactory.scheduler.finalDeliverables.comparison.candidate')}{' '}
+                        <code>{finalOutputs.lab_comparison.candidate.lab_request}</code>
+                      </small>
+                      <div style={{ overflowX: 'auto' }}>
+                        <table className="sf-diff-table">
+                          <thead>
+                            <tr>
+                              {(['prompt', 'ttft', 'ttftGain', 'decode', 'decodeGain', 'greedy'] as const).map((column) => (
+                                <th key={column}>{t(`softwareFactory.scheduler.finalDeliverables.comparison.${column}`)}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {finalOutputs.lab_comparison.metrics.map((row) => {
+                              const stock = row.stock_mxfp4_cpu;
+                              const hybrid = row.q2_k_s_hybrid;
+                              return (
+                                <tr key={row.workload}>
+                                  <td>{labNumberFormat.format(row.prompt_tokens)}</td>
+                                  <td className="sf-lab-metric-value">
+                                    {stock ? formatLabMeasurement(stock.ttft_s, 's') : '—'} → {formatLabMeasurement(hybrid.ttft_s, 's')}
+                                  </td>
+                                  <td>{row.ttft_speedup == null ? '—' : `${row.ttft_speedup.toFixed(2)}×`}</td>
+                                  <td className="sf-lab-metric-value">
+                                    {stock ? formatLabMeasurement(stock.native_decode_tokens_s) : '—'} →{' '}
+                                    {formatLabMeasurement(hybrid.native_decode_tokens_s, 'tokens/s')}
+                                  </td>
+                                  <td>{row.decode_speedup == null ? '—' : `${row.decode_speedup.toFixed(2)}×`}</td>
+                                  <td>{row.exact_greedy_match == null ? '—' : t(`softwareFactory.scheduler.finalDeliverables.comparison.${row.exact_greedy_match ? 'match' : 'different'}`)}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      <small className="factory-muted">
+                        {t('softwareFactory.scheduler.finalDeliverables.labMetrics.peak_memory')}{' '}
+                        {finalOutputs.lab_comparison.control.container_peak_bytes == null ? '—' :
+                          formatLabMeasurement(finalOutputs.lab_comparison.control.container_peak_bytes, 'bytes')}
+                        {' → '}
+                        {finalOutputs.lab_comparison.candidate.container_peak_bytes == null ? '—' :
+                          formatLabMeasurement(finalOutputs.lab_comparison.candidate.container_peak_bytes, 'bytes')}
+                      </small>
+                    </div>
+                  )}
+
                   {/* 3. Audit Ledger & Causal Footage Links */}
                   <div className="sf-deliverable-box" data-testid="sf-final-audit-links">
                     <h4>

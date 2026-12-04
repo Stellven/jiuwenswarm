@@ -460,4 +460,10 @@ def test_scheduler_detail_keeps_lab_delivery_and_each_workload_measurement(tmp_p
     groups = outputs['lab_report']['request_metrics']
     assert [row['request'] for row in groups] == ['short', 'long', None]
     assert [row['per_arm_metrics']['control']['ttft']['value'] for row in groups[:2]] == [1.5, 8.5]
+    assert outputs['lab_comparison'] is None
+    comparison = dict(schema='factory.lab-comparison/1',
+                      candidate=dict(lab_request=request_id), metrics=[dict(prompt_tokens=128, ttft_speedup=2)])
+    ctrl.store.put_artifact(task, 'lab-comparison:' + request_id, json.dumps(comparison).encode(),
+                            'application/vnd.factory.lab-comparison+json', None)
+    assert service.detail(run_id)['final_outputs']['lab_comparison'] == comparison
     ctrl.store.close()

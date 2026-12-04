@@ -551,10 +551,22 @@ class FactorySchedulerService:
                     lab_delivery['state'] = json.loads(state_row[0])['state']
                 if lab_view and lab_view.get('request_id') == request_id:
                     lab_delivery['state'] = 'reported'
+        lab_comparison = None
+        if lab_view and lab_view.get('valid') and lab_view.get('request_id'):
+            from jiuwenswarm.factory.store import NotFound
+            try:
+                comparison = json.loads(store.artifact_bytes(tid, 'lab-comparison:' + lab_view['request_id']))
+                if (comparison.get('schema') == 'factory.lab-comparison/1'
+                        and comparison.get('candidate', {}).get('lab_request') == lab_view['request_id']
+                        and isinstance(comparison.get('metrics'), list)):
+                    lab_comparison = comparison
+            except (NotFound, ValueError, AttributeError):
+                pass
         return {
             'release': release_view,
             'lab_delivery': lab_delivery,
             'lab_report': lab_view,
+            'lab_comparison': lab_comparison,
             'terminal_decision': terminal_decision,
             'run_record': run_record_summary,
             'audit_links': audit_links,

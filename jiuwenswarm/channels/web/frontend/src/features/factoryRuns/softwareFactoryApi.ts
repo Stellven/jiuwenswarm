@@ -313,10 +313,25 @@ export type TerminalDecisionView = {
   decided_at?: number | null;
 };
 
+export type LabComparisonView = {
+  control: { quantization: string; lab_request: string; container_peak_bytes: number | null };
+  candidate: { quantization: string; lab_request: string; container_peak_bytes: number | null };
+  metrics: Array<{
+    workload: string;
+    prompt_tokens: number;
+    stock_mxfp4_cpu: { ttft_s: number; native_decode_tokens_s: number } | null;
+    q2_k_s_hybrid: { ttft_s: number; native_decode_tokens_s: number };
+    ttft_speedup?: number;
+    decode_speedup?: number;
+    exact_greedy_match?: boolean;
+  }>;
+};
+
 export type FinalOutputsView = {
   release: FinalReleaseView | null;
   lab_delivery?: { request_id: string; package_id?: string; state: string } | null;
   lab_report: FinalLabReportView | null;
+  lab_comparison?: LabComparisonView | null;
   terminal_decision: TerminalDecisionView;
   run_record: {
     available: boolean;
