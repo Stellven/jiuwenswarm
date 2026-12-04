@@ -40,12 +40,421 @@ def _finite_number(value: Any) -> bool:
         return False
 
 
-def _performance_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, Any]:
-    """Recover one complete 512/32, three-repeat measurement from raw requests.
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _nonneg_number(value: Any) -> float | None:
+    if not _finite_number(value) or value < 0:
+        return None
+    return float(value)
+
+
+def _contract_policy(contract_doc: dict[str, Any] | None, contract_id: str | None = None) -> dict[str, Any]:
+    """Derive workload, threshold, memory, and live-set policies from a contract.
+
+    Legacy direct callers passing ``contract_doc=None`` and contracts with
+    ``contract_id == 'muse-nvfp4-spark-v2'`` preserve the frozen Muse compact
+    defaults unless overridden in ``extensions.factory.ifbench``.
+    """
+    doc = contract_doc if isinstance(contract_doc, dict) else None
+    cid = contract_id or (doc.get('contract_id') if doc else None)
+    is_muse = (doc is None) or (cid == 'muse-nvfp4-spark-v2')
+
+    extensions = (doc.get('extensions') or {}) if doc else {}
+    ifb = extensions.get('factory.ifbench') if isinstance(extensions.get('factory.ifbench'), dict) else {}
+    lab_ctrl = extensions.get('factory.lab-control') if isinstance(extensions.get('factory.lab-control'), dict) else {}
+    lab_ctrl_thresholds = lab_ctrl.get('thresholds') if isinstance(lab_ctrl.get('thresholds'), dict) else {}
+    ifb_gates = ifb.get('gates') if isinstance(ifb.get('gates'), dict) else {}
+    ifb_thresholds = ifb.get('thresholds') if isinstance(ifb.get('thresholds'), dict) else {}
+    limits = (doc.get('limits') or {}) if doc else {}
+    protocol = ((doc.get('measurement') or {}).get('protocol') or {}) if doc else {}
+    equivalence = ((doc.get('correctness') or {}).get('equivalence')) if doc else None
+
+    requests_list = [
+        row for row in (((doc.get('workload') or {}).get('requests') or []) if doc else [])
+        if isinstance(row, dict) and isinstance(row.get('id'), str)
+    ]
+    requests_by_id = {row['id']: row for row in requests_list}
+
+    def find_request(explicit_id: Any, default_id: str, prefixes: tuple[str, ...], *, exclude_suffixes: tuple[str, ...] = ()) -> tuple[str, dict[str, Any]]:
+        if isinstance(explicit_id, str) and explicit_id:
+            return explicit_id, requests_by_id.get(explicit_id) or {}
+        if default_id in requests_by_id:
+            return default_id, requests_by_id[default_id]
+        for row in requests_list:
+            rid = row['id']
+            if any(rid.endswith(suf) for suf in exclude_suffixes):
+                continue
+            if any(rid == pref or rid.startswith(pref) for pref in prefixes):
+                return rid, row
+        return default_id, {}
+
+    def gate_min(gate_name: str, metric_name: str, muse_default: float | None, non_muse_default: float | None = None) -> float | None:
+        gate_cfg = ifb_gates.get(gate_name)
+        if isinstance(gate_cfg, dict) and 'min' in gate_cfg:
+            val = gate_cfg['min']
+            return float(val) if _finite_number(val) else None
+        if _finite_number(gate_cfg):
+            return float(gate_cfg)
+        for key in (gate_name, metric_name):
+            entry = ifb_thresholds.get(key)
+            if isinstance(entry, dict) and 'min' in entry:
+                val = entry['min']
+                return float(val) if _finite_number(val) else None
+            if _finite_number(entry):
+                return float(entry)
+        lc_entry = lab_ctrl_thresholds.get(metric_name)
+        if isinstance(lc_entry, dict) and _finite_number(lc_entry.get('min')):
+            return float(lc_entry['min'])
+        return muse_default if is_muse else non_muse_default
+
+    # --- Performance ---
+    ifb_perf = ifb.get('performance') if isinstance(ifb.get('performance'), dict) else {}
+    perf_req_id, perf_req = find_request(
+        ifb_perf.get('request_id'), 'pp512_tg32', ('pp', 'llama_benchy', 'perf', 'speed'),
+        exclude_suffixes=('_warmup', '_probe'),
+    )
+    if not perf_req and requests_list:
+        for row in requests_list:
+            rid = row['id']
+            params = row.get('params') or {}
+            if (not rid.endswith(('_warmup', '_probe'))
+                    and any(k in params for k in ('prompt_tokens', 'n_predict'))
+                    and not any(k in params for k in ('questions', 'tasks', 'positions'))):
+                perf_req_id, perf_req = rid, row
+                break
+    perf_params = (perf_req.get('params') or {}) if isinstance(perf_req, dict) else {}
+    perf_expect = (perf_req.get('expect') or {}) if isinstance(perf_req, dict) else {}
+    perf_prompt_tokens = next(
+        (v for v in (
+            _positive_int(ifb_perf.get('prompt_tokens')),
+            _positive_int(perf_expect.get('input_tokens')),
+            _positive_int(perf_expect.get('rendered_prompt_tokens')),
+            _positive_int(perf_params.get('prompt_tokens')),
+            512 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    perf_output_tokens = next(
+        (v for v in (
+            _positive_int(ifb_perf.get('output_tokens')),
+            _positive_int(perf_expect.get('output_tokens')),
+            _positive_int(perf_params.get('max_tokens')),
+            _positive_int(perf_params.get('n_predict')),
+            32 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    perf_max_tokens = next(
+        (v for v in (
+            _positive_int(ifb_perf.get('max_tokens')),
+            _positive_int(perf_params.get('max_tokens')),
+            _positive_int(perf_params.get('n_predict')),
+            perf_output_tokens,
+        ) if v is not None),
+        None,
+    )
+    perf_repeats = next(
+        (v for v in (
+            _positive_int(ifb_perf.get('repeats')),
+            _positive_int(perf_params.get('repeats')),
+            _positive_int(protocol.get('repeats')),
+            3 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    perf_temp_raw = ifb_perf.get('temperature', perf_params.get('temperature', 0))
+    perf_temperature = float(perf_temp_raw) if _finite_number(perf_temp_raw) else 0.0
+    perf_tol_raw = ifb_perf.get('prompt_token_tolerance', perf_expect.get('input_tokens_tolerance', 0))
+    perf_tolerance = int(perf_tol_raw) if (not isinstance(perf_tol_raw, bool) and isinstance(perf_tol_raw, int) and perf_tol_raw >= 0) else 0
+    if 'require_cache_prompt_false' in ifb_perf:
+        perf_req_cache_false = bool(ifb_perf['require_cache_prompt_false'])
+    elif 'cache_prompt' in perf_params:
+        perf_req_cache_false = perf_params['cache_prompt'] is False
+    else:
+        perf_req_cache_false = is_muse
+    perf_request_ids = {perf_req_id}
+    if is_muse:
+        perf_request_ids.add('pp512_tg32')
+
+    # --- GSM8K ---
+    ifb_gsm = ifb.get('gsm8k') if isinstance(ifb.get('gsm8k'), dict) else {}
+    gsm_req_id, gsm_req = find_request(ifb_gsm.get('request_id'), 'gsm8k_sample', ('gsm8k',), exclude_suffixes=('_smoke',))
+    gsm_params = (gsm_req.get('params') or {}) if isinstance(gsm_req, dict) else {}
+    gsm_expect = (gsm_req.get('expect') or {}) if isinstance(gsm_req, dict) else {}
+    gsm_questions = next(
+        (v for v in (
+            _positive_int(ifb_gsm.get('questions')),
+            _positive_int(ifb_gsm.get('limit')),
+            _positive_int(gsm_params.get('questions')),
+            _positive_int(gsm_params.get('limit')),
+            3 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    gsm_max_tokens = next(
+        (v for v in (
+            _positive_int(ifb_gsm.get('max_tokens')),
+            _positive_int(gsm_params.get('max_tokens')),
+            1024 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    gsm_temp_raw = ifb_gsm.get('temperature', gsm_params.get('temperature', 0))
+    gsm_temperature = float(gsm_temp_raw) if _finite_number(gsm_temp_raw) else 0.0
+    gsm_natural_stop = bool(ifb_gsm.get('natural_stop', gsm_expect.get('natural_stop', True)))
+    if 'require_cache_prompt_false' in ifb_gsm:
+        gsm_req_cache_false = bool(ifb_gsm['require_cache_prompt_false'])
+    elif 'cache_prompt' in gsm_params:
+        gsm_req_cache_false = gsm_params['cache_prompt'] is False
+    else:
+        gsm_req_cache_false = is_muse
+
+    # --- RULER ---
+    ifb_ruler = ifb.get('ruler') if isinstance(ifb.get('ruler'), dict) else {}
+    ruler_req_id, ruler_req = find_request(ifb_ruler.get('request_id'), 'ruler_sample', ('ruler',), exclude_suffixes=('_smoke',))
+    ruler_params = (ruler_req.get('params') or {}) if isinstance(ruler_req, dict) else {}
+    ruler_expect = (ruler_req.get('expect') or {}) if isinstance(ruler_req, dict) else {}
+    raw_tasks = ifb_ruler.get('tasks', ruler_params.get('tasks'))
+    if isinstance(raw_tasks, list) and raw_tasks and all(isinstance(t, str) and t for t in raw_tasks):
+        ruler_tasks: list[str] | None = list(raw_tasks)
+    elif is_muse:
+        ruler_tasks = ['niah_single_2', 'ruler_qa_hotpot']
+    else:
+        ruler_tasks = None
+    ruler_max_tokens = next(
+        (v for v in (
+            _positive_int(ifb_ruler.get('max_tokens')),
+            _positive_int(ruler_params.get('max_tokens')),
+            128 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    if 'min_input_tokens' in ifb_ruler:
+        ruler_min_in = _positive_int(ifb_ruler.get('min_input_tokens'))
+    elif 'min_input_tokens' in ruler_expect:
+        ruler_min_in = _positive_int(ruler_expect.get('min_input_tokens'))
+    else:
+        ruler_min_in = 1800 if is_muse else None
+    if 'max_input_tokens' in ifb_ruler:
+        ruler_max_in = _positive_int(ifb_ruler.get('max_input_tokens'))
+    elif 'max_input_tokens' in ruler_expect:
+        ruler_max_in = _positive_int(ruler_expect.get('max_input_tokens'))
+    else:
+        ruler_max_in = 2306 if is_muse else None
+    if 'stop' in ifb_ruler:
+        ruler_stop = ifb_ruler['stop']
+    elif 'stop' in ruler_params:
+        ruler_stop = ruler_params['stop']
+    else:
+        ruler_stop = ['\nQuestion:'] if is_muse else None
+    if 'allow_truncation' in ifb_ruler:
+        ruler_allow_truncation = bool(ifb_ruler['allow_truncation'])
+    elif 'natural_stop' in ruler_expect:
+        ruler_allow_truncation = not bool(ruler_expect['natural_stop'])
+    else:
+        ruler_allow_truncation = False
+    ruler_temp_raw = ifb_ruler.get('temperature', ruler_params.get('temperature', 0))
+    ruler_temperature = float(ruler_temp_raw) if _finite_number(ruler_temp_raw) else 0.0
+    if 'require_cache_prompt_false' in ifb_ruler:
+        ruler_req_cache_false = bool(ifb_ruler['require_cache_prompt_false'])
+    elif 'cache_prompt' in ruler_params:
+        ruler_req_cache_false = ruler_params['cache_prompt'] is False
+    else:
+        ruler_req_cache_false = is_muse
+    if 'match_frozen_prompts' in ifb_ruler:
+        ruler_match_frozen = bool(ifb_ruler['match_frozen_prompts'])
+    else:
+        ruler_match_frozen = is_muse
+    ruler_inputs_file = ifb_ruler.get('inputs_file') if isinstance(ifb_ruler.get('inputs_file'), str) else None
+
+    # --- Determinism ---
+    ifb_det = ifb.get('determinism') if isinstance(ifb.get('determinism'), dict) else {}
+    det_req_id, det_req = find_request(ifb_det.get('request_id'), 'infer_check_sample', ('infer_check',), exclude_suffixes=('_smoke',))
+    det_params = (det_req.get('params') or {}) if isinstance(det_req, dict) else {}
+    det_expect = (det_req.get('expect') or {}) if isinstance(det_req, dict) else {}
+    det_prompts = next(
+        (v for v in (
+            _positive_int(ifb_det.get('prompts')),
+            _positive_int(det_params.get('prompts')),
+            1 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    det_repeats = next(
+        (v for v in (
+            _positive_int(ifb_det.get('repeats')),
+            _positive_int(det_params.get('repeats')),
+            2 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    det_max_tokens = next(
+        (v for v in (
+            _positive_int(ifb_det.get('max_tokens')),
+            _positive_int(det_params.get('max_tokens')),
+            512 if is_muse else None,
+        ) if v is not None),
+        None,
+    )
+    if 'seed' in ifb_det:
+        det_seed = ifb_det['seed'] if _finite_number(ifb_det['seed']) else None
+    elif 'seed' in det_params:
+        det_seed = det_params['seed'] if _finite_number(det_params['seed']) else None
+    else:
+        det_seed = 1234 if is_muse else None
+    if 'reasoning_effort' in ifb_det:
+        det_reasoning_effort = ifb_det['reasoning_effort']
+    elif 'reasoning_effort' in det_params:
+        det_reasoning_effort = det_params['reasoning_effort']
+    else:
+        det_reasoning_effort = 'low' if is_muse else None
+    det_temp_raw = ifb_det.get('temperature', det_params.get('temperature', 0))
+    det_temperature = float(det_temp_raw) if _finite_number(det_temp_raw) else 0.0
+    det_natural_stop = bool(ifb_det.get('natural_stop', det_expect.get('natural_stop', True)))
+    if 'require_cache_prompt_false' in ifb_det:
+        det_req_cache_false = bool(ifb_det['require_cache_prompt_false'])
+    elif 'cache_prompt' in det_params:
+        det_req_cache_false = det_params['cache_prompt'] is False
+    else:
+        det_req_cache_false = is_muse
+
+    # --- Gates ---
+    ruler_gate_cfg = ifb_gates.get('ruler_gate') if isinstance(ifb_gates.get('ruler_gate'), dict) else {}
+    ruler_mode = ruler_gate_cfg.get('mode') if ruler_gate_cfg.get('mode') in {'all', 'mean'} else ('all' if is_muse else 'mean')
+    trunc_gate_cfg = ifb_gates.get('zero_truncation_gate') if isinstance(ifb_gates.get('zero_truncation_gate'), dict) else {}
+    trunc_max_pct = _nonneg_number(trunc_gate_cfg.get('max_percent'))
+    det_non_muse_default = 1.0 if equivalence in {'byte_identical_output', 'bit_exact_tokens'} else None
+
+    # --- Memory budget ---
+    ifb_mem = ifb.get('memory_budget') if isinstance(ifb.get('memory_budget'), dict) else {}
+    ifb_mem_gate = ifb_gates.get('memory_budget_gate') if isinstance(ifb_gates.get('memory_budget_gate'), dict) else {}
+    if 'max_gpu_working_set_gib' in ifb_mem:
+        max_gpu_gib = _nonneg_number(ifb_mem['max_gpu_working_set_gib'])
+    elif 'max_gpu_working_set_gib' in ifb_mem_gate:
+        max_gpu_gib = _nonneg_number(ifb_mem_gate['max_gpu_working_set_gib'])
+    elif isinstance(lab_ctrl_thresholds.get('gpu_working_set_gib'), dict) and 'max' in lab_ctrl_thresholds['gpu_working_set_gib']:
+        max_gpu_gib = _nonneg_number(lab_ctrl_thresholds['gpu_working_set_gib']['max'])
+    elif is_muse:
+        max_gpu_gib = 64.0
+    elif _finite_number(limits.get('memory_bytes')) and limits['memory_bytes'] > 0:
+        max_gpu_gib = float(limits['memory_bytes']) / (1024 ** 3)
+    else:
+        max_gpu_gib = None
+
+    if 'min_mem_available_gib' in ifb_mem:
+        min_mem_gib = _nonneg_number(ifb_mem['min_mem_available_gib'])
+    elif 'min_mem_available_gib' in ifb_mem_gate:
+        min_mem_gib = _nonneg_number(ifb_mem_gate['min_mem_available_gib'])
+    elif isinstance(lab_ctrl_thresholds.get('mem_available_min_gib'), dict) and 'min' in lab_ctrl_thresholds['mem_available_min_gib']:
+        min_mem_gib = _nonneg_number(lab_ctrl_thresholds['mem_available_min_gib']['min'])
+    elif is_muse:
+        min_mem_gib = 8.0
+    elif _finite_number(limits.get('watchdog_available_bytes')) and limits['watchdog_available_bytes'] >= 0:
+        min_mem_gib = float(limits['watchdog_available_bytes']) / (1024 ** 3)
+    else:
+        min_mem_gib = None
+
+    # --- Live sets ---
+    raw_allowed_sets = ifb.get('allowed_sets')
+    if isinstance(raw_allowed_sets, list) and all(isinstance(s, str) and s.strip() for s in raw_allowed_sets):
+        allowed_sets: set[str] | None = set(raw_allowed_sets)
+    elif is_muse:
+        allowed_sets = {'compact'}
+    else:
+        allowed_sets = None
+
+    return {
+        'is_muse': is_muse,
+        'contract_id': cid,
+        'allowed_sets': allowed_sets,
+        'performance': {
+            'request_id': perf_req_id,
+            'request_ids': perf_request_ids,
+            'prompt_tokens': perf_prompt_tokens,
+            'output_tokens': perf_output_tokens,
+            'max_tokens': perf_max_tokens,
+            'repeats': perf_repeats,
+            'temperature': perf_temperature,
+            'prompt_token_tolerance': perf_tolerance,
+            'require_cache_prompt_false': perf_req_cache_false,
+        },
+        'gsm8k': {
+            'request_id': gsm_req_id,
+            'questions': gsm_questions,
+            'max_tokens': gsm_max_tokens,
+            'temperature': gsm_temperature,
+            'natural_stop': gsm_natural_stop,
+            'require_cache_prompt_false': gsm_req_cache_false,
+        },
+        'ruler': {
+            'request_id': ruler_req_id,
+            'tasks': ruler_tasks,
+            'max_tokens': ruler_max_tokens,
+            'min_input_tokens': ruler_min_in,
+            'max_input_tokens': ruler_max_in,
+            'stop': ruler_stop,
+            'allow_truncation': ruler_allow_truncation,
+            'temperature': ruler_temperature,
+            'require_cache_prompt_false': ruler_req_cache_false,
+            'match_frozen_prompts': ruler_match_frozen,
+            'inputs_file': ruler_inputs_file,
+        },
+        'determinism': {
+            'request_id': det_req_id,
+            'prompts': det_prompts,
+            'repeats': det_repeats,
+            'max_tokens': det_max_tokens,
+            'seed': det_seed,
+            'reasoning_effort': det_reasoning_effort,
+            'temperature': det_temperature,
+            'natural_stop': det_natural_stop,
+            'require_cache_prompt_false': det_req_cache_false,
+        },
+        'gates': {
+            'gsm8k_min': gate_min('gsm8k_gate', 'gsm8k_exact_match', 1.0, None),
+            'ruler_min': gate_min('ruler_gate', 'ruler_match', 1.0, None),
+            'ruler_mode': ruler_mode,
+            'determinism_min': gate_min('determinism_gate', 'determinism_score', 1.0, det_non_muse_default),
+            'truncation_max_percent': 0.0 if trunc_max_pct is None else trunc_max_pct,
+        },
+        'memory_budget': {
+            'max_gpu_working_set_gib': max_gpu_gib,
+            'min_mem_available_gib': min_mem_gib,
+        },
+    }
+
+
+def _cache_prompt_ok(body: dict[str, Any], require_explicit_false: bool) -> bool:
+    if 'cache_prompt' in body:
+        return body['cache_prompt'] is False
+    return not require_explicit_false
+
+
+def _performance_window(run_dir: Path, benchmark: dict[str, Any], policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Recover one complete performance measurement from raw requests.
 
     A probe, an engine/client rate summary or a successful subset of a failed
     group cannot establish the contract's aggregate timing measurements.
+    Engines without llama.cpp ``timings`` degrade gracefully to client-observed
+    ``e2e_output_tok_s`` and ``client_ttft_ms`` without fabricating engine rates.
     """
+    perf_cfg = (policy or _contract_policy(None))['performance']
+    expected_prompt = perf_cfg['prompt_tokens']
+    expected_output = perf_cfg['output_tokens']
+    expected_max_tokens = perf_cfg['max_tokens']
+    expected_repeats = perf_cfg['repeats']
+    expected_temp = perf_cfg['temperature']
+    prompt_tol = perf_cfg['prompt_token_tolerance']
+    req_cache_false = perf_cfg['require_cache_prompt_false']
+
     start, end = benchmark.get('t_start'), benchmark.get('t_end')
     request_path = run_dir / 'requests.jsonl'
     if not (_finite_number(start) and _finite_number(end) and end > start and request_path.is_file()):
@@ -55,28 +464,28 @@ def _performance_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, A
     if any(not isinstance(row, dict) or not _finite_number(row.get('t_send_unix')) for row in rows):
         return {}
     group = [row for row in rows if start <= row['t_send_unix'] <= end]
-    if len(group) != 3:
+    if not group or (expected_repeats is not None and len(group) != expected_repeats):
         return {}
     for row in group:
-        body, timings = row.get('request'), row.get('timings')
-        if not isinstance(body, dict) or not isinstance(timings, dict):
+        body = row.get('request')
+        if not isinstance(body, dict):
             return {}
+        in_tok = row.get('input_tokens')
+        out_tok = row.get('output_tokens')
+        req_max = body.get('max_tokens')
         if (row.get('ok') is not True or row.get('http_status') != 200 or row.get('error')
-                or body.get('stream') is not True or body.get('cache_prompt') is not False
+                or body.get('stream') is not True or not _cache_prompt_ok(body, req_cache_false)
                 or body.get('logprobs') is not None
-                or not _finite_number(body.get('temperature')) or body['temperature'] != 0
-                or not _finite_number(body.get('max_tokens')) or body['max_tokens'] != 32
-                or not _finite_number(row.get('input_tokens')) or row['input_tokens'] != 512
-                or not _finite_number(row.get('output_tokens')) or row['output_tokens'] != 32
-                or not _finite_number(timings.get('prompt_n')) or timings['prompt_n'] != 512
-                or not _finite_number(timings.get('predicted_n')) or timings['predicted_n'] != 32
-                or not _finite_number(timings.get('predicted_ms')) or timings['predicted_ms'] <= 0
-                or timings['predicted_ms'] / 1000 <= 0
+                or not _finite_number(body.get('temperature')) or body['temperature'] != expected_temp
+                or not _finite_number(req_max) or req_max <= 0
+                or (expected_max_tokens is not None and req_max != expected_max_tokens)
+                or not _finite_number(in_tok) or in_tok <= 0
+                or (expected_prompt is not None and abs(in_tok - expected_prompt) > prompt_tol)
+                or not _finite_number(out_tok) or out_tok <= 0
+                or (expected_output is not None and out_tok != expected_output)
                 or not _finite_number(row.get('elapsed_s')) or row['elapsed_s'] <= 0
-                or not _finite_number(row.get('ttft_s')) or not 0 <= row['ttft_s'] <= row['elapsed_s']
                 or not _finite_number(row.get('t_send_monotonic'))
                 or row['t_send_unix'] + row['elapsed_s'] > end
-                or timings['predicted_ms'] / 1000 > row['elapsed_s']
                 or (row.get('stream_completed') is not True and row.get('finish_reason') is None)):
             return {}
     group.sort(key=lambda row: row['t_send_monotonic'])
@@ -85,26 +494,54 @@ def _performance_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, A
            for left, right in zip(group, group[1:])):
         return {}
     duration = group[-1]['t_send_monotonic'] + group[-1]['elapsed_s'] - group[0]['t_send_monotonic']
-    decode_seconds = sum(row['timings']['predicted_ms'] / 1000 for row in group)
-    if not (_finite_number(duration) and duration > 0 and _finite_number(decode_seconds) and decode_seconds > 0):
+    if not (_finite_number(duration) and duration > 0):
         return {}
-    has_prefill = all(
+
+    has_ttft = all(
+        _finite_number(row.get('ttft_s')) and 0 <= row['ttft_s'] <= row['elapsed_s']
+        for row in group
+    )
+    has_engine_decode = all(
+        isinstance(row.get('timings'), dict)
+        and _finite_number(row['timings'].get('prompt_n'))
+        and row['timings']['prompt_n'] == row['input_tokens']
+        and _finite_number(row['timings'].get('predicted_n'))
+        and row['timings']['predicted_n'] == row['output_tokens']
+        and row['output_tokens'] > 1
+        and _finite_number(row['timings'].get('predicted_ms'))
+        and row['timings']['predicted_ms'] > 0
+        and row['timings']['predicted_ms'] / 1000 > 0
+        and row['timings']['predicted_ms'] / 1000 <= row['elapsed_s']
+        for row in group
+    )
+    has_prefill = has_engine_decode and all(
         _finite_number(row['timings'].get('prompt_ms'))
         and row['timings']['prompt_ms'] > 0
         and row['timings']['prompt_ms'] / 1000 > 0
         and row['timings']['prompt_ms'] / 1000 <= row['elapsed_s']
         for row in group
     )
+
+    request_rows = []
+    for row in group:
+        item: dict[str, Any] = {'e2e_output_tok_s': row['output_tokens'] / row['elapsed_s']}
+        if has_ttft:
+            item['first_nonempty_event_s'] = row['ttft_s']
+        if has_engine_decode:
+            item['engine_decode_tok_s'] = (row['output_tokens'] - 1) / (row['timings']['predicted_ms'] / 1000)
+        if has_prefill:
+            item['engine_prefill_tok_s'] = row['timings']['prompt_n'] / (row['timings']['prompt_ms'] / 1000)
+        request_rows.append(item)
+
     out: dict[str, Any] = {
-        'aggregate_engine_decode_tok_s': sum(row['output_tokens'] - 1 for row in group) / decode_seconds,
+        'request': benchmark.get('benchmark') or perf_cfg['request_id'],
         'aggregate_e2e_output_tok_s': sum(row['output_tokens'] for row in group) / duration,
-        'requests': [{
-            'engine_decode_tok_s': (row['output_tokens'] - 1) / (row['timings']['predicted_ms'] / 1000),
-            'e2e_output_tok_s': row['output_tokens'] / row['elapsed_s'],
-            'first_nonempty_event_s': row['ttft_s'],
-            **({'engine_prefill_tok_s': row['timings']['prompt_n'] / (row['timings']['prompt_ms'] / 1000)} if has_prefill else {}),
-        } for row in group],
+        'requests': request_rows,
     }
+    if has_engine_decode:
+        decode_seconds = sum(row['timings']['predicted_ms'] / 1000 for row in group)
+        if _finite_number(decode_seconds) and decode_seconds > 0:
+            out['aggregate_engine_decode_tok_s'] = sum(row['output_tokens'] - 1 for row in group) / decode_seconds
     if has_prefill:
         prefill_seconds = sum(row['timings']['prompt_ms'] / 1000 for row in group)
         if _finite_number(prefill_seconds) and prefill_seconds > 0:
@@ -112,13 +549,21 @@ def _performance_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, A
     return out
 
 
-def _quality_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, Any]:
-    """A tool name or score alone cannot establish the compact contract workload."""
+def _quality_window(run_dir: Path, benchmark: dict[str, Any], kind: str, policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Cross-check quality/determinism benchmark scores against raw requests."""
     from .benchmarks import scores as tool_scores
 
+    pol = policy or _contract_policy(None)
     name = benchmark['benchmark']
-    count, max_tokens = {'gsm8k_sample': (3, 1024), 'ruler_sample': (2, 128),
-                         'infer_check_sample': (2, 512)}[name]
+    cfg = pol[kind]
+    max_tokens = cfg['max_tokens']
+    expected_temp = cfg['temperature']
+    req_cache_false = cfg['require_cache_prompt_false']
+    if kind == 'ruler':
+        require_natural_stop = not cfg['allow_truncation']
+    else:
+        require_natural_stop = cfg['natural_stop']
+
     start, end = benchmark.get('t_start'), benchmark.get('t_end')
     path = run_dir / 'requests.jsonl'
     if not (_finite_number(start) and _finite_number(end) and end > start and path.is_file()):
@@ -127,85 +572,174 @@ def _quality_window(run_dir: Path, benchmark: dict[str, Any]) -> dict[str, Any]:
     if any(not isinstance(row, dict) or not _finite_number(row.get('t_send_unix')) for row in rows):
         return {}
     group = [row for row in rows if start <= row['t_send_unix'] <= end]
-    if len(group) != count or len({row.get('request_id') for row in group}) != count:
+    if not group or len({row.get('request_id') for row in group}) != len(group):
         return {}
+    allowed_finish = {'stop'} if require_natural_stop else {'stop', 'length'}
     for row in group:
         body = row.get('request')
+        req_max = body.get('max_tokens') if isinstance(body, dict) else None
         if (not isinstance(body, dict) or row.get('ok') is not True
                 or row.get('http_status') != 200 or row.get('error')
-                or row.get('finish_reason') != 'stop'
+                or row.get('finish_reason') not in allowed_finish
                 or not _finite_number(row.get('elapsed_s')) or row['elapsed_s'] <= 0
                 or not _finite_number(row.get('t_done_unix')) or row['t_done_unix'] > end
                 or row['t_done_unix'] <= row['t_send_unix']
                 or not _finite_number(row.get('input_tokens')) or row['input_tokens'] <= 0
-                or not _finite_number(row.get('output_tokens')) or not 0 < row['output_tokens'] <= max_tokens
-                or body.get('cache_prompt') is not False
-                or not _finite_number(body.get('temperature')) or body['temperature'] != 0
-                or not _finite_number(body.get('max_tokens')) or body['max_tokens'] != max_tokens):
+                or not _finite_number(req_max) or req_max <= 0
+                or (max_tokens is not None and req_max != max_tokens)
+                or not _finite_number(row.get('output_tokens')) or not 0 < row['output_tokens'] <= req_max
+                or not _cache_prompt_ok(body, req_cache_false)
+                or not _finite_number(body.get('temperature')) or body['temperature'] != expected_temp):
             return {}
     scores = benchmark.get('scores')
     raw_scores = tool_scores(name, str(run_dir / 'bench' / name))
     if not isinstance(scores, dict) or not isinstance(raw_scores, dict):
         return {}
 
-    def score(key):
+    def score(key: str) -> bool:
         value = scores.get(key)
         return (_finite_number(value) and 0 <= value <= 1
                 and _finite_number(raw_scores.get(key)) and raw_scores[key] == value)
 
-    if name == 'gsm8k_sample':
+    if kind == 'gsm8k':
+        expected_count = cfg['questions']
+        if expected_count is not None and len(group) != expected_count:
+            return {}
+        count = len(group)
         key = 'gsm8k exact_match,strict-match'
-        prompts = [row['request'].get('prompt') for row in group]
-        if (not score(key) or any(not isinstance(prompt, str) or not prompt for prompt in prompts)
-                or len(set(prompts)) != 3):
+        prompts = [row['request'].get('prompt') or row['request'].get('messages') for row in group]
+        if (not score(key) or any(not prompt for prompt in prompts)
+                or len({_canonical_json(prompt) for prompt in prompts}) != count):
             return {}
         # lm-eval versions differ: sample_len may be absent, but an explicit
         # contradictory count is never replaced by a count inferred from requests.
         for values in (scores, raw_scores):
             if 'gsm8k sample_len' in values and (not _finite_number(values['gsm8k sample_len'])
-                                                or values['gsm8k sample_len'] != 3):
+                                                or values['gsm8k sample_len'] != count):
                 return {}
         for result in (run_dir / 'bench' / name).rglob('results_*.json'):
             samples = (_read_json(result).get('n-samples') or {}).get('gsm8k')
             if samples is not None and (not isinstance(samples, dict)
-                    or not _finite_number(samples.get('effective')) or samples['effective'] != 3):
+                    or not _finite_number(samples.get('effective')) or samples['effective'] != count):
                 return {}
-        return {**benchmark, 'scores': {key: scores[key], 'gsm8k sample_len': 3}}
-    if name == 'ruler_sample':
-        inputs = Path(__file__).with_name('data') / 'compact-ruler-inputs.jsonl'
-        tasks = {row['prompt']: row['task'] for row in
-                 (json.loads(line) for line in inputs.read_text(encoding='utf-8').splitlines() if line.strip())}
-        observed = set()
+        return {**benchmark, 'scores': {key: scores[key], 'gsm8k sample_len': count}}
+
+    if kind == 'ruler':
+        min_in, max_in = cfg['min_input_tokens'], cfg['max_input_tokens']
+        expected_stop = cfg['stop']
+        allow_trunc = cfg['allow_truncation']
+        expected_tasks = cfg['tasks']
+
+        if cfg['match_frozen_prompts']:
+            inputs_path = Path(cfg['inputs_file']) if cfg['inputs_file'] else (Path(__file__).with_name('data') / 'compact-ruler-inputs.jsonl')
+            if not inputs_path.is_file():
+                return {}
+            tasks = {row['prompt']: row['task'] for row in
+                     (json.loads(line) for line in inputs_path.read_text(encoding='utf-8').splitlines() if line.strip())}
+            if expected_tasks is not None and len(group) != len(expected_tasks):
+                return {}
+            observed: set[str] = set()
+            for row in group:
+                body = row['request']
+                task = tasks.get(body.get('prompt')) if isinstance(body.get('prompt'), str) else None
+                if (task is None or task in observed
+                        or (expected_tasks is not None and task not in expected_tasks)
+                        or (min_in is not None and row['input_tokens'] < min_in)
+                        or (max_in is not None and row['input_tokens'] > max_in)
+                        or (expected_stop is not None and body.get('stop') != expected_stop)
+                        or not score(f'{task} selected_sample_match')
+                        or not _finite_number(raw_scores.get(f'{task} actual_input_tokens'))
+                        or raw_scores[f'{task} actual_input_tokens'] != row['input_tokens']
+                        or (not allow_trunc and raw_scores.get(f'{task} truncated') != 0)):
+                    return {}
+                observed.add(task)
+            if expected_tasks is not None and observed != set(expected_tasks):
+                return {}
+            return {**benchmark, 'scores': {f'{task} selected_sample_match': scores[f'{task} selected_sample_match']
+                                           for task in sorted(observed)}}
+
+        # General (non-Muse) RULER validation driven by contract / tool scores.
+        task_names = list(expected_tasks) if expected_tasks is not None else sorted(
+            k[:-len(' selected_sample_match')]
+            for k in raw_scores
+            if k.endswith(' selected_sample_match')
+        )
+        if not task_names or len(group) != len(task_names):
+            return {}
         for row in group:
             body = row['request']
-            task = tasks.get(body.get('prompt')) if isinstance(body.get('prompt'), str) else None
-            if (task is None or task in observed or not 1800 <= row['input_tokens'] <= 2306
-                    or body.get('stop') != ['\nQuestion:'] or not score(f'{task} selected_sample_match')
-                    or not _finite_number(raw_scores.get(f'{task} actual_input_tokens'))
-                    or raw_scores[f'{task} actual_input_tokens'] != row['input_tokens']
-                    or raw_scores.get(f'{task} truncated') != 0):
+            if (not (body.get('prompt') or body.get('messages'))
+                    or (min_in is not None and row['input_tokens'] < min_in)
+                    or (max_in is not None and row['input_tokens'] > max_in)
+                    or (expected_stop is not None and body.get('stop') != expected_stop)):
                 return {}
-            observed.add(task)
+        recorded_tokens: list[int | float] = []
+        for task in task_names:
+            if not score(f'{task} selected_sample_match'):
+                return {}
+            if not allow_trunc and f'{task} truncated' in raw_scores and raw_scores[f'{task} truncated'] != 0:
+                return {}
+            if f'{task} actual_input_tokens' in raw_scores:
+                tok = raw_scores[f'{task} actual_input_tokens']
+                if not _finite_number(tok):
+                    return {}
+                recorded_tokens.append(tok)
+        if recorded_tokens and sorted(recorded_tokens) != sorted(row['input_tokens'] for row in group):
+            return {}
         return {**benchmark, 'scores': {f'{task} selected_sample_match': scores[f'{task} selected_sample_match']
-                                       for task in sorted(observed)}}
+                                       for task in sorted(task_names)}}
+
+    # kind == 'determinism'
     key = 'determinism_score_mean'
-    if (not score(key) or any(not _finite_number(values.get('prompts')) or values['prompts'] != 1
-                             for values in (scores, raw_scores))
-            or group[0]['request'] != group[1]['request']):
+    if not score(key):
         return {}
-    body = group[0]['request']
-    if (not _finite_number(body.get('seed')) or body['seed'] != 1234
-            or body.get('reasoning_effort') != 'low'
-            or not (body.get('prompt') or body.get('messages'))
-            or any(not isinstance(row.get('text'), str) or not row['text'] for row in group)
-            or (scores[key] == 1 and group[0]['text'] != group[1]['text'])):
+    expected_prompts = cfg['prompts']
+    if expected_prompts is None:
+        raw_p = raw_scores.get('prompts')
+        if not _finite_number(raw_p) or int(raw_p) != raw_p or raw_p < 1:
+            return {}
+        expected_prompts = int(raw_p)
+    if any(not _finite_number(values.get('prompts')) or values['prompts'] != expected_prompts
+           for values in (scores, raw_scores)):
+        return {}
+    expected_repeats = cfg['repeats']
+    if expected_repeats is None:
+        if len(group) % expected_prompts != 0 or len(group) // expected_prompts < 2:
+            return {}
+        expected_repeats = len(group) // expected_prompts
+    if len(group) != expected_prompts * expected_repeats:
+        return {}
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for row in group:
+        body = row['request']
+        if (cfg['seed'] is not None and (not _finite_number(body.get('seed')) or body['seed'] != cfg['seed'])):
+            return {}
+        if (cfg['reasoning_effort'] is not None and body.get('reasoning_effort') != cfg['reasoning_effort']):
+            return {}
+        if not (body.get('prompt') or body.get('messages')):
+            return {}
+        if not isinstance(row.get('text'), str) or not row['text']:
+            return {}
+        buckets.setdefault(_canonical_json(body), []).append(row)
+    if len(buckets) != expected_prompts or any(len(items) != expected_repeats for items in buckets.values()):
+        return {}
+    if scores[key] == 1 and any(len({item['text'] for item in items}) != 1 for items in buckets.values()):
         return {}
     return benchmark
 
 
-def _standard_selection(bundle_dir: Path, handoff: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+def _standard_selection(bundle_dir: Path, handoff: dict[str, Any], policy: dict[str, Any] | None = None) -> tuple[dict[str, Any], set[str]]:
     """Read standard pack output without inventing a curated baseline selection."""
-    benchmarks: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    pol = policy or _contract_policy(None)
+    quality_names = {
+        pol['gsm8k']['request_id']: 'gsm8k',
+        pol['ruler']['request_id']: 'ruler',
+        pol['determinism']['request_id']: 'determinism',
+    }
+    perf_ids = pol['performance']['request_ids']
+
+    benchmarks: dict[str, list[tuple[Path, dict[str, Any], str]]] = {}
     performance_windows: list[tuple[Path, dict[str, Any]]] = []
     eligible_runs: set[str] = set()
     for run in handoff.get('runs') or []:
@@ -229,26 +763,38 @@ def _standard_selection(bundle_dir: Path, handoff: dict[str, Any]) -> tuple[dict
             if not isinstance(benchmark, dict) or benchmark.get('outcome') != 'ok':
                 continue
             name = benchmark.get('benchmark')
-            if name in {'gsm8k_sample', 'ruler_sample', 'infer_check_sample'}:
-                benchmarks.setdefault(name, []).append((run_dir, benchmark))
-            elif isinstance(name, str) and (name == 'pp512_tg32' or name.startswith('llama_benchy')):
+            if not isinstance(name, str):
+                continue
+            if name in quality_names:
+                kind = quality_names[name]
+                benchmarks.setdefault(kind, []).append((run_dir, benchmark, name))
+            elif (name in perf_ids
+                  or (name.startswith('llama_benchy') and not name.endswith(('_warmup', '_probe')))):
                 performance_windows.append((run_dir, benchmark))
-    # Repeated sources cannot be assigned an unambiguous compact workload by name alone.
+    # Repeated sources cannot be assigned an unambiguous workload by name alone.
     selected_benchmarks = {}
-    for name, rows in benchmarks.items():
+    for kind, rows in benchmarks.items():
         if len(rows) != 1:
             continue
-        benchmark = _quality_window(*rows[0])
-        if benchmark:
-            selected_benchmarks[name] = benchmark
-    selection = {'benchmarks': selected_benchmarks}
+        run_dir, bench, bench_name = rows[0]
+        validated = _quality_window(run_dir, bench, kind, pol)
+        if validated:
+            selected_benchmarks[bench_name] = validated
+    selection: dict[str, Any] = {'benchmarks': selected_benchmarks}
     if len(performance_windows) == 1:
-        selection['performance'] = _performance_window(*performance_windows[0])
+        selection['performance'] = _performance_window(*performance_windows[0], pol)
     return selection, eligible_runs
 
 
-def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> dict[str, Any]:
+def _extract_bundle_metrics(
+    bundle_dir: Path,
+    rev4_dir: Path | None = None,
+    *,
+    contract_doc: dict[str, Any] | None = None,
+    contract_id: str | None = None,
+) -> dict[str, Any]:
     """Extract canonical metrics and check verdicts from a verified ifbench bundle."""
+    pol = _contract_policy(contract_doc, contract_id)
     bundle_dir = Path(bundle_dir)
     if (bundle_dir / 'checksums.json').is_file():
         from .bundle import verify
@@ -257,7 +803,7 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
             raise ValueError(f'Invalid bundle {bundle_dir}: {verification["errors"]}')
     handoff = _read_json(bundle_dir / 'handoff.json')
     selection_path = bundle_dir / 'preflight' / 'final-baseline-selection.json'
-    standard_selection, eligible_runs = _standard_selection(bundle_dir, handoff)
+    standard_selection, eligible_runs = _standard_selection(bundle_dir, handoff, pol)
     if selection_path.is_file():
         selection = _read_json(selection_path) if eligible_runs else {}
     else:
@@ -273,6 +819,7 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
     checks: dict[str, dict[str, str]] = {}
 
     perf = selection.get('performance') or {}
+    perf_request = perf.get('request') or pol['performance']['request_id'] or 'pp512_tg32'
     reqs = perf.get('requests') or []
     if isinstance(reqs, list) and reqs:
         for metric, field, factor in (
@@ -293,40 +840,65 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
                 metrics[metric] = {
                     'value': float(aggregate), 'samples': samples,
                     'statistic': 'median' if metric == 'client_ttft_ms' else 'ratio',
-                    'request': 'pp512_tg32',
+                    'request': perf_request,
                 }
 
     benches = selection.get('benchmarks') or {}
-    gsm = (benches.get('gsm8k_sample') or {}).get('scores') or {}
+    gates = pol['gates']
+
+    gsm_req = pol['gsm8k']['request_id']
+    gsm_entry = benches.get(gsm_req) or benches.get('gsm8k_sample') or {}
+    gsm_used_req = gsm_req if gsm_req in benches else ('gsm8k_sample' if 'gsm8k_sample' in benches else gsm_req)
+    gsm = gsm_entry.get('scores') or {}
     if _finite_number(gsm.get('gsm8k exact_match,strict-match')):
         val = float(gsm['gsm8k exact_match,strict-match'])
-        metrics['gsm8k_exact_match'] = {'value': val, 'samples': [val], 'statistic': 'single', 'request': 'gsm8k_sample'}
+        metrics['gsm8k_exact_match'] = {'value': val, 'samples': [val], 'statistic': 'single', 'request': gsm_used_req}
+        gsm_min = gates['gsm8k_min']
+        passed = (val >= gsm_min) if gsm_min is not None else (val > 0.0)
+        threshold_note = f'min={gsm_min:.4f}' if gsm_min is not None else 'threshold=unfrozen (>0 baseline)'
         checks['gsm8k_gate'] = {
-            'verdict': 'pass' if val >= 1.0 else 'fail',
-            'request': 'gsm8k_sample',
-            'detail': f'GSM8K strict exact match = {val:.4f} (sample_len={gsm.get("gsm8k sample_len")})',
+            'verdict': 'pass' if passed else 'fail',
+            'request': gsm_used_req,
+            'detail': f'GSM8K strict exact match = {val:.4f} (sample_len={gsm.get("gsm8k sample_len")}, {threshold_note})',
         }
 
-    ruler = (benches.get('ruler_sample') or {}).get('scores') or {}
+    ruler_req = pol['ruler']['request_id']
+    ruler_entry = benches.get(ruler_req) or benches.get('ruler_sample') or {}
+    ruler_used_req = ruler_req if ruler_req in benches else ('ruler_sample' if 'ruler_sample' in benches else ruler_req)
+    ruler = ruler_entry.get('scores') or {}
     ruler_values = [v for k, v in ruler.items() if k.endswith('selected_sample_match')]
     if ruler_values and all(_finite_number(value) for value in ruler_values):
         ruler_scores = [float(value) for value in ruler_values]
         mean_r = float(statistics.mean(ruler_scores))
-        metrics['ruler_match'] = {'value': mean_r, 'samples': ruler_scores, 'statistic': 'mean', 'request': 'ruler_sample'}
+        metrics['ruler_match'] = {'value': mean_r, 'samples': ruler_scores, 'statistic': 'mean', 'request': ruler_used_req}
+        ruler_min = gates['ruler_min']
+        ruler_mode = gates['ruler_mode']
+        if ruler_min is not None:
+            passed = all(s >= ruler_min for s in ruler_scores) if ruler_mode == 'all' else (mean_r >= ruler_min)
+            threshold_note = f'min={ruler_min:.4f}, mode={ruler_mode}'
+        else:
+            passed = all(s > 0.0 for s in ruler_scores) if ruler_mode == 'all' else (mean_r > 0.0)
+            threshold_note = f'threshold=unfrozen (>0 baseline, mode={ruler_mode})'
         checks['ruler_gate'] = {
-            'verdict': 'pass' if all(s >= 1.0 for s in ruler_scores) else 'fail',
-            'request': 'ruler_sample',
-            'detail': f'RULER match = {mean_r:.4f} across {len(ruler_scores)} tasks',
+            'verdict': 'pass' if passed else 'fail',
+            'request': ruler_used_req,
+            'detail': f'RULER match = {mean_r:.4f} across {len(ruler_scores)} tasks ({threshold_note})',
         }
 
-    infer = (benches.get('infer_check_sample') or {}).get('scores') or {}
+    det_req = pol['determinism']['request_id']
+    det_entry = benches.get(det_req) or benches.get('infer_check_sample') or {}
+    det_used_req = det_req if det_req in benches else ('infer_check_sample' if 'infer_check_sample' in benches else det_req)
+    infer = det_entry.get('scores') or {}
     if _finite_number(infer.get('determinism_score_mean')):
         det = float(infer['determinism_score_mean'])
-        metrics['determinism_score'] = {'value': det, 'samples': [det], 'statistic': 'single', 'request': 'infer_check_sample'}
+        metrics['determinism_score'] = {'value': det, 'samples': [det], 'statistic': 'single', 'request': det_used_req}
+        det_min = gates['determinism_min']
+        passed = (det >= det_min) if det_min is not None else (det > 0.0)
+        threshold_note = f'min={det_min:.4f}' if det_min is not None else 'threshold=unfrozen (>0 baseline)'
         checks['determinism_gate'] = {
-            'verdict': 'pass' if det >= 1.0 else 'fail',
-            'request': 'infer_check_sample',
-            'detail': f'infer-check determinism = {det:.4f} (identical={infer.get("fully_identical_prompts")}/{infer.get("prompts")})',
+            'verdict': 'pass' if passed else 'fail',
+            'request': det_used_req,
+            'detail': f'infer-check determinism = {det:.4f} (identical={infer.get("fully_identical_prompts")}/{infer.get("prompts")}, {threshold_note})',
         }
 
     def measured(document: dict[str, Any], key: str) -> Any:
@@ -372,11 +944,40 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
             and 'warm start' not in str(ready_record.get('note', '')).lower()):
         metrics['cold_load_seconds'] = {'value': float(ttr), 'samples': [float(ttr)], 'statistic': 'single'}
 
-    if _finite_number(gpu_ws) and _finite_number(mem_min):
-        ok_mem = float(gpu_ws) <= 64.0 and float(mem_min) >= 8.0
+    max_gpu_gib = pol['memory_budget']['max_gpu_working_set_gib']
+    min_mem_gib = pol['memory_budget']['min_mem_available_gib']
+    has_gpu = _finite_number(gpu_ws)
+    has_mem = _finite_number(mem_min)
+    if has_gpu and has_mem:
+        ok_gpu = True if max_gpu_gib is None else (float(gpu_ws) <= max_gpu_gib)
+        ok_mem = True if min_mem_gib is None else (float(mem_min) >= min_mem_gib)
+        cap_desc = (
+            f'caps: max_gpu={f"{max_gpu_gib:.2f} GiB" if max_gpu_gib is not None else "unbounded"}, '
+            f'min_mem={f"{min_mem_gib:.2f} GiB" if min_mem_gib is not None else "unbounded"}'
+        )
         checks['memory_budget_gate'] = {
-            'verdict': 'pass' if ok_mem else 'fail',
-            'detail': f'gpu_working_set={gpu_ws} GiB, mem_available_min={mem_min} GiB',
+            'verdict': 'pass' if (ok_gpu and ok_mem) else 'fail',
+            'detail': f'gpu_working_set={gpu_ws} GiB, mem_available_min={mem_min} GiB ({cap_desc})',
+        }
+    elif has_mem and not has_gpu:
+        if max_gpu_gib is None:
+            ok_mem = True if min_mem_gib is None else (float(mem_min) >= min_mem_gib)
+            min_desc = f'{min_mem_gib:.2f} GiB' if min_mem_gib is not None else 'unbounded'
+            checks['memory_budget_gate'] = {
+                'verdict': 'pass' if ok_mem else 'fail',
+                'detail': f'gpu_working_set=unavailable (not constrained), mem_available_min={mem_min} GiB (min_mem={min_desc})',
+            }
+        elif min_mem_gib is not None and float(mem_min) < min_mem_gib:
+            checks['memory_budget_gate'] = {
+                'verdict': 'fail',
+                'detail': f'gpu_working_set=unavailable (max_gpu={max_gpu_gib:.2f} GiB), mem_available_min={mem_min} GiB < {min_mem_gib:.2f} GiB',
+            }
+    elif has_gpu and not has_mem and min_mem_gib is None:
+        ok_gpu = True if max_gpu_gib is None else (float(gpu_ws) <= max_gpu_gib)
+        max_desc = f'{max_gpu_gib:.2f} GiB' if max_gpu_gib is not None else 'unbounded'
+        checks['memory_budget_gate'] = {
+            'verdict': 'pass' if ok_gpu else 'fail',
+            'detail': f'gpu_working_set={gpu_ws} GiB (max_gpu={max_desc}), mem_available_min=unavailable (not constrained)',
         }
 
     trunc = measured(rev4_summary, 'L1.truncation_rate')
@@ -385,9 +986,10 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
         selected_total = selected.get('total') if isinstance(selected, dict) else None
         if isinstance(selected_total, dict) and _finite_number(selected_total.get('percent')):
             pct = float(selected_total['percent'])
+            max_pct = gates['truncation_max_percent']
             checks['zero_truncation_gate'] = {
-                'verdict': 'pass' if pct == 0.0 else 'fail',
-                'detail': f'selected formal truncation={selected_total.get("length", 0)}/{selected_total.get("requests", 0)} ({pct:.2f}%)',
+                'verdict': 'pass' if pct <= max_pct else 'fail',
+                'detail': f'selected formal truncation={selected_total.get("length", 0)}/{selected_total.get("requests", 0)} ({pct:.2f}%, max={max_pct:.2f}%)',
             }
 
     disc = measured(coverage, 'L2.disconnect_recovery')
@@ -406,7 +1008,7 @@ def _extract_bundle_metrics(bundle_dir: Path, rev4_dir: Path | None = None) -> d
                     and all(_finite_number(value) for value in bounds) and bounds[0] <= bounds[1]):
                 metrics[metric] = {
                     'value': float(bounds[1]), 'samples': [float(value) for value in bounds],
-                    'statistic': 'max', 'request': 'pp512_tg32',
+                    'statistic': 'max', 'request': perf_request,
                 }
 
     profile_runs = [
@@ -587,7 +1189,7 @@ def build_lab_report(
     outcome = 'partial' if has_not_run else 'completed'
 
     setup_block: dict[str, Any] = {
-        'profile': (contract_doc.get('target') or {}).get('profile', 'spark-gb10'),
+        'profile': (contract_doc.get('target') or {}).get('profile', 'unknown'),
         'runner': runner_label,
         'deviations': list(deviations or []),
     }
@@ -605,6 +1207,23 @@ def build_lab_report(
         setup_block['started_at'] = min(starts)
         setup_block['ended_at'] = max(ends)
 
+    contract_id = (package.get('contract') or {}).get('id') or contract_doc.get('contract_id')
+    if limits is not None:
+        report_limits = list(limits)
+    elif contract_id == 'muse-nvfp4-spark-v2':
+        report_limits = [
+            'Compact text-only baseline sample; does not cover full benchmark suites or multimodal workloads.',
+            'Native llama.cpp lacks T3 counters (L3.step_phase_split, L4.expert_selection, M.expert_tier_share, L5.fastpath_fallback_rate).',
+        ]
+    else:
+        excludes = [str(item) for item in ((contract_doc.get('scope') or {}).get('excludes') or []) if str(item).strip()]
+        report_limits = list(excludes) if excludes else [
+            'Evaluation scope and exclusions follow the bound factory contract.',
+        ]
+        report_limits.append(
+            'Uninstrumented engine-internal counters and optional metrics are reported as unavailable or not_applicable rather than fabricated.'
+        )
+
     report: dict[str, Any] = {
         'outcome': outcome,
         'summary': (
@@ -616,10 +1235,7 @@ def build_lab_report(
         'results': results,
         'checks': checks,
         'not_run': not_run,
-        'limits': list(limits or [
-            'Compact text-only baseline sample; does not cover full benchmark suites or multimodal workloads.',
-            'Native llama.cpp lacks T3 counters (L3.step_phase_split, L4.expert_selection, M.expert_tier_share, L5.fastpath_fallback_rate).',
-        ]),
+        'limits': report_limits,
     }
 
     wanted_sections = (lab_task.get('deliverables') or {}).get('sections') or []
@@ -849,8 +1465,13 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
             raise ValueError(f'{arm}: ambiguous checkpoint identity filenames')
         pack_members = ((document.get('pack') or {}).get('members') or []) if subject_is_released else []
         for label, files in [('contract model', expected_files), ('release pack', pack_members)]:
-            if files and observed != {filename(f['name']): f['sha256'] for f in files}:
-                raise ValueError(f'{arm}: checkpoint identity differs from {label}')
+            if files:
+                expected_map = {filename(f['name']): f.get('sha256') for f in files}
+                if set(observed) != set(expected_map) or any(
+                    sha is not None and observed[fname] != sha
+                    for fname, sha in expected_map.items()
+                ):
+                    raise ValueError(f'{arm}: checkpoint identity differs from {label}')
         if subject_is_released:
             if manifest.get('release_digest') != release.get('digest'):
                 raise ValueError(f'{arm}: bundle release identity is missing or mismatched')
@@ -900,12 +1521,25 @@ def run_command_adapter(
                          '--bundle, --rev4 and --config are single-arm options')
     contract_doc = (package.get('contract') or {}).get('document') or {}
     contract_id = (package.get('contract') or {}).get('id')
-    if contract_id != 'muse-nvfp4-spark-v2' and 'factory.ifbench' not in (contract_doc.get('extensions') or {}):
+    if (contract_doc.get('schema') != 'factory.contract/2'
+            and contract_id != 'muse-nvfp4-spark-v2'
+            and 'factory.ifbench' not in (contract_doc.get('extensions') or {})):
         raise ValueError(
-            'This adapter implements muse-nvfp4-spark-v2 or contracts declaring extensions.factory.ifbench'
+            'This adapter requires a factory.contract/2 document, muse-nvfp4-spark-v2, '
+            'or a contract declaring extensions.factory.ifbench'
         )
-    if config_path is not None and set_name != 'compact':
-        raise ValueError('Live lab adapter supports --set compact only; use standalone ifbench for other sets')
+    policy = _contract_policy(contract_doc, contract_id)
+    if config_path is not None:
+        if not isinstance(set_name, str) or not set_name.strip():
+            raise ValueError('Live lab adapter requires a nonempty --set name')
+        allowed_sets = policy['allowed_sets']
+        if allowed_sets is not None and set_name not in allowed_sets:
+            if allowed_sets == {'compact'}:
+                raise ValueError('Live lab adapter supports --set compact only; use standalone ifbench for other sets')
+            raise ValueError(
+                f'Live lab adapter set {set_name!r} is not allowed by contract; allowed sets: '
+                + ', '.join(sorted(allowed_sets))
+            )
     if bundles and (bundle_dir is not None or config_path is not None or rev4_dir is not None):
         raise ValueError('Use either per-arm bundles/supplements or single-arm --bundle/--config/--rev4')
     unknown = (set(bundles) | set(supplements)) - set(task_arms)
@@ -957,7 +1591,12 @@ def run_command_adapter(
     for arm, path in bundles.items():
         _validate_bundle_identity(package, arm, path, payloads)
     extracted_by_arm = {
-        arm: _extract_bundle_metrics(path, rev4_dir=supplements.get(arm))
+        arm: _extract_bundle_metrics(
+            path,
+            rev4_dir=supplements.get(arm),
+            contract_doc=contract_doc,
+            contract_id=contract_id,
+        )
         for arm, path in bundles.items()
     }
     report = build_lab_report(package, extracted_by_arm=extracted_by_arm)

@@ -996,3 +996,702 @@ def test_prefill_uses_prompt_counts_over_engine_time(synthetic_bundle):
     assert metric['statistic'] == 'ratio'
     assert metric['samples'] == pytest.approx([512 / 0.38, 512 / 0.37, 512 / 0.39])
     assert metric['value'] == pytest.approx(1536 / 1.14)
+
+
+# ---------------------------------------------------------------------------
+# Multi-model / MiMo / Dense / OpenAI-compatible generalization tests
+# ---------------------------------------------------------------------------
+
+def _make_general_bundle(
+    bundle_dir: Path,
+    *,
+    executable_sha256: str = 'f' * 64,
+    model_file_name: str = 'mimo-mxfp4.gguf',
+    model_sha256: str = '1' * 64,
+    perf_name: str = 'pp1024_tg64',
+    perf_in: int = 1024,
+    perf_out: int = 64,
+    perf_repeats: int = 2,
+    include_timings: bool = True,
+    include_cache_prompt: bool = True,
+    gsm_count: int = 2,
+    gsm_max_tokens: int = 2048,
+    gsm_score: float = 0.6667,
+    ruler_tasks: list[tuple[str, int, float]] | None = None,
+    ruler_max_tokens: int = 512,
+    ruler_stop: list[str] | None = None,
+    det_prompts: int = 1,
+    det_repeats: int = 2,
+    det_max_tokens: int = 1024,
+    det_seed: int | None = 42,
+    det_reasoning_effort: str | None = None,
+    det_score: float = 1.0,
+    gpu_ws: float | None = 18.5,
+    mem_min: float | None = 22.0,
+    dense_model: bool = False,
+) -> Path:
+    from benchmarks.ifbench.bundle import digest as file_digest
+
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    run_id = '20261204T100000Z-general'
+    run_dir = bundle_dir / 'runs' / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = 1796400000.0
+    m0 = 200.0
+    req_rows: list[dict[str, Any]] = []
+
+    # Performance window
+    perf_start = t0
+    for idx in range(perf_repeats):
+        t_send = t0 + idx * 5.0
+        elapsed = 1.2 + 0.1 * idx
+        body: dict[str, Any] = {'stream': True, 'temperature': 0, 'max_tokens': perf_out, 'logprobs': None}
+        if include_cache_prompt:
+            body['cache_prompt'] = False
+        row: dict[str, Any] = {
+            'request_id': f'perf-{idx}',
+            'ok': True,
+            'http_status': 200,
+            'error': None,
+            'stream_completed': True,
+            'finish_reason': 'length',
+            't_send_unix': t_send,
+            't_done_unix': t_send + elapsed,
+            't_send_monotonic': m0 + idx * 5.0,
+            'elapsed_s': elapsed,
+            'ttft_s': 0.25 + 0.05 * idx,
+            'input_tokens': perf_in,
+            'output_tokens': perf_out,
+            'token_count_source': 'usage',
+            'e2e_output_tok_s': perf_out / elapsed,
+            'request': body,
+        }
+        if include_timings:
+            row['timings'] = {
+                'prompt_n': perf_in,
+                'prompt_ms': 220.0 + 10.0 * idx,
+                'predicted_n': perf_out,
+                'predicted_ms': 600.0 + 20.0 * idx,
+            }
+        else:
+            row['timings'] = None
+        req_rows.append(row)
+    perf_end = t0 + perf_repeats * 5.0 + 2.0
+
+    # GSM8K window
+    gsm_start = perf_end + 10.0
+    for idx in range(gsm_count):
+        t_send = gsm_start + idx * 2.0
+        body = {'prompt': f'MiMo math problem #{idx}', 'temperature': 0, 'max_tokens': gsm_max_tokens}
+        if include_cache_prompt:
+            body['cache_prompt'] = False
+        req_rows.append({
+            'request_id': f'gsm-{idx}',
+            'ok': True,
+            'http_status': 200,
+            'error': None,
+            'finish_reason': 'stop',
+            't_send_unix': t_send,
+            't_done_unix': t_send + 0.5,
+            't_send_monotonic': m0 + 50.0 + idx * 2.0,
+            'elapsed_s': 0.5,
+            'input_tokens': 310,
+            'output_tokens': 180,
+            'token_count_source': 'usage',
+            'e2e_output_tok_s': 180.0 / 0.5,
+            'request': body,
+        })
+    gsm_end = gsm_start + gsm_count * 2.0 + 2.0
+
+    # RULER window
+    tasks_cfg = ruler_tasks or [('niah_single_2', 1420, 1.0), ('mimo_long_qa', 2890, 0.0)]
+    ruler_start = gsm_end + 10.0
+    ruler_results_obj: dict[str, dict[str, Any]] = {}
+    ruler_scores_flat: dict[str, Any] = {}
+    for idx, (task_name, in_tok, task_score) in enumerate(tasks_cfg):
+        t_send = ruler_start + idx * 2.0
+        body = {'prompt': f'Long context task {task_name} prompt', 'temperature': 0, 'max_tokens': ruler_max_tokens}
+        if include_cache_prompt:
+            body['cache_prompt'] = False
+        if ruler_stop is not None:
+            body['stop'] = list(ruler_stop)
+        req_rows.append({
+            'request_id': f'ruler-{idx}',
+            'ok': True,
+            'http_status': 200,
+            'error': None,
+            'finish_reason': 'stop',
+            't_send_unix': t_send,
+            't_done_unix': t_send + 0.6,
+            't_send_monotonic': m0 + 90.0 + idx * 2.0,
+            'elapsed_s': 0.6,
+            'input_tokens': in_tok,
+            'output_tokens': 240,
+            'token_count_source': 'usage',
+            'e2e_output_tok_s': 240.0 / 0.6,
+            'request': body,
+        })
+        ruler_results_obj[task_name] = {
+            'selected_sample_match': task_score,
+            'actual_input_tokens': in_tok,
+            'truncated': 0,
+        }
+        ruler_scores_flat[f'{task_name} selected_sample_match'] = task_score
+        ruler_scores_flat[f'{task_name} actual_input_tokens'] = in_tok
+        ruler_scores_flat[f'{task_name} truncated'] = 0
+    ruler_end = ruler_start + len(tasks_cfg) * 2.0 + 2.0
+
+    # Determinism window (supports prompts >= 1, repeats >= 2, no reasoning_effort)
+    det_start = ruler_end + 10.0
+    det_idx = 0
+    for p_idx in range(det_prompts):
+        for r_idx in range(det_repeats):
+            t_send = det_start + det_idx * 2.0
+            body = {'prompt': f'Determinism prompt {p_idx}', 'temperature': 0, 'max_tokens': det_max_tokens}
+            if include_cache_prompt:
+                body['cache_prompt'] = False
+            if det_seed is not None:
+                body['seed'] = det_seed
+            if det_reasoning_effort is not None:
+                body['reasoning_effort'] = det_reasoning_effort
+            req_rows.append({
+                'request_id': f'det-{det_idx}',
+                'ok': True,
+                'http_status': 200,
+                'error': None,
+                'finish_reason': 'stop',
+                't_send_unix': t_send,
+                't_done_unix': t_send + 0.4,
+                't_send_monotonic': m0 + 130.0 + det_idx * 2.0,
+                'elapsed_s': 0.4,
+                'input_tokens': 48,
+                'output_tokens': 32,
+                'token_count_source': 'usage',
+                'e2e_output_tok_s': 32.0 / 0.4,
+                'text': f'Stable answer {p_idx}' if det_score >= 1.0 else f'Answer {p_idx}-{r_idx}',
+                'request': body,
+            })
+            det_idx += 1
+    det_end = det_start + det_idx * 2.0 + 2.0
+
+    (run_dir / 'requests.jsonl').write_text('\n'.join(json.dumps(r) for r in req_rows) + '\n', encoding='utf-8')
+
+    gsm_dir = run_dir / 'bench' / 'gsm8k_sample'
+    gsm_dir.mkdir(parents=True, exist_ok=True)
+    write_json(gsm_dir / 'results_2026-12-04.json', {
+        'results': {'gsm8k': {'exact_match,strict-match': gsm_score}},
+        'n-samples': {'gsm8k': {'effective': gsm_count}},
+    })
+    ruler_dir = run_dir / 'bench' / 'ruler_sample'
+    ruler_dir.mkdir(parents=True, exist_ok=True)
+    write_json(ruler_dir / 'results_compact_ruler.json', {'results': ruler_results_obj})
+    det_dir = run_dir / 'bench' / 'infer_check_sample'
+    det_dir.mkdir(parents=True, exist_ok=True)
+    write_json(det_dir / 'determinism_results.json', {
+        'results': [{'prompt': f'Determinism prompt {i}', 'determinism_score': det_score} for i in range(det_prompts)],
+    })
+
+    benchmarks = [
+        {'benchmark': perf_name, 'outcome': 'ok', 't_start': perf_start, 't_end': perf_end},
+        {
+            'benchmark': 'gsm8k_sample', 'outcome': 'ok', 't_start': gsm_start, 't_end': gsm_end,
+            'scores': {'gsm8k exact_match,strict-match': gsm_score, 'gsm8k sample_len': gsm_count},
+        },
+        {
+            'benchmark': 'ruler_sample', 'outcome': 'ok', 't_start': ruler_start, 't_end': ruler_end,
+            'scores': ruler_scores_flat,
+        },
+        {
+            'benchmark': 'infer_check_sample', 'outcome': 'ok', 't_start': det_start, 't_end': det_end,
+            'scores': {
+                'determinism_score_mean': det_score,
+                'prompts': det_prompts,
+                'fully_identical_prompts': det_prompts if det_score >= 1.0 else 0,
+            },
+        },
+    ]
+    write_json(run_dir / 'manifest.json', {
+        'run_id': run_id, 'set': 'compact',
+        'engine': {'name': 'openai-compat', 'executable_sha256': executable_sha256},
+        'checkpoint': {'sha256': {model_file_name: model_sha256}},
+    })
+    (run_dir / 'config.toml').write_text('[server]\nengine_name = "openai-compat"\n', encoding='utf-8')
+    write_json(run_dir / 'report.json', {
+        'run_id': run_id, 'status': 'completed', 'comparable': True, 'profile': None, 'benchmarks': benchmarks,
+    })
+
+    ev = f'runs/{run_id}/telemetry.jsonl'
+    tel_rows: list[dict[str, Any]] = []
+    if gpu_ws is not None:
+        tel_rows.append({'id': 'M.gpu_working_set', 'status': 'ok', 'value': gpu_ws, 'source': 'nvidia-smi', 'evidence': ev})
+    else:
+        tel_rows.append({'id': 'M.gpu_working_set', 'status': 'unavailable', 'value': None, 'note': 'engine log format unsupported', 'evidence': ev})
+    if mem_min is not None:
+        tel_rows.append({'id': 'M.mem_available_min', 'status': 'ok', 'value': mem_min, 'source': '/proc/meminfo', 'evidence': ev})
+    if dense_model:
+        for tid in ('M.expert_cache_hit', 'L4.expert_selection'):
+            tel_rows.append({'id': tid, 'status': 'not_applicable', 'value': None, 'note': 'dense model has no routed MoE experts', 'evidence': ev})
+    (run_dir / 'telemetry.jsonl').write_text('\n'.join(json.dumps(r) for r in tel_rows) + '\n', encoding='utf-8')
+    write_json(bundle_dir / 'coverage.json', {r['id']: r for r in tel_rows})
+    write_json(bundle_dir / 'handoff.json', {
+        'schema_version': 1,
+        'runs': [{'run_id': run_id, 'set': 'compact', 'status': 'completed', 'comparable': True, 'profiler_attached': False, 'benchmarks': benchmarks}],
+    })
+    checksums = {
+        p.relative_to(bundle_dir).as_posix(): file_digest(p)
+        for p in sorted(bundle_dir.rglob('*'))
+        if p.is_file() and p.name != 'checksums.json'
+    }
+    write_json(bundle_dir / 'checksums.json', checksums)
+    return bundle_dir
+
+
+def _make_general_package(
+    tmp_path: Path,
+    *,
+    contract_id: str,
+    model_file_name: str = 'mimo-mxfp4.gguf',
+    model_sha256: str | None = '1' * 64,
+    executable_sha256: str = 'f' * 64,
+    perf_name: str = 'pp1024_tg64',
+    perf_in: int = 1024,
+    perf_out: int = 64,
+    perf_repeats: int = 2,
+    gsm_count: int = 2,
+    gsm_max_tokens: int = 2048,
+    ruler_tasks: list[str] | None = None,
+    ruler_max_tokens: int = 512,
+    det_prompts: int = 1,
+    det_repeats: int = 2,
+    det_max_tokens: int = 1024,
+    det_seed: int | None = 42,
+    limits: dict[str, Any] | None = None,
+    ifbench_ext: dict[str, Any] | None = None,
+    speed_metrics: list[str] | None = None,
+) -> tuple[dict[str, Any], Path]:
+    speeds = speed_metrics or ['engine_prefill_tok_s', 'engine_decode_tok_s', 'e2e_output_tok_s', 'client_ttft_ms']
+    doc: dict[str, Any] = {
+        'schema': 'factory.contract/2',
+        'contract_id': contract_id,
+        'version': 1,
+        'title': f'{contract_id} evaluation contract',
+        'purpose': 'Verify non-Muse model contract execution through ifbench lab_adapter.',
+        'scope': {'covers': ['Text workloads'], 'excludes': ['Multimodal inputs']},
+        'target': {'profile': 'rtx4080ti-x2'},
+        'subject': {
+            'engine': {'name': 'custom-engine', 'revision': 'rev-1'},
+            'model': {'name': contract_id, 'files': [{'name': model_file_name, 'size': 1024, 'sha256': model_sha256}]},
+        },
+        'workload': {
+            'tool': 'custom-server',
+            'argv': ['-m', '{model}'],
+            'requests': [
+                {'id': perf_name, 'params': {'prompt_tokens': perf_in, 'max_tokens': perf_out, 'repeats': perf_repeats, 'temperature': 0}},
+                {'id': 'gsm8k_sample', 'params': {'questions': gsm_count, 'max_tokens': gsm_max_tokens, 'temperature': 0}},
+                {'id': 'ruler_sample', 'params': {'tasks': ruler_tasks or ['niah_single_2', 'mimo_long_qa'], 'max_tokens': ruler_max_tokens, 'temperature': 0}},
+                {'id': 'infer_check_sample', 'params': {'prompts': det_prompts, 'repeats': det_repeats, 'max_tokens': det_max_tokens, **({'seed': det_seed} if det_seed is not None else {})}},
+            ],
+        },
+        'arms': [{'id': 'baseline', 'role': 'baseline', 'summary': 'Baseline engine'}],
+        'measurement': {
+            'primary': speeds[0],
+            'metrics': {
+                **{m: {'unit': 'ms' if m == 'client_ttft_ms' else 'tokens/s', 'better': 'lower' if m == 'client_ttft_ms' else 'higher', 'how': 'measured'} for m in speeds},
+                'gsm8k_exact_match': {'unit': 'ratio', 'better': 'higher', 'how': 'strict exact match'},
+                'ruler_match': {'unit': 'ratio', 'better': 'higher', 'how': 'mean ruler match'},
+                'determinism_score': {'unit': 'ratio', 'better': 'higher', 'how': 'determinism score'},
+                'mem_available_min_gib': {'unit': 'GiB', 'better': 'higher', 'how': 'min MemAvailable'},
+            },
+            'protocol': {'repeats': perf_repeats, 'order': 'sequential'},
+        },
+        'correctness': {
+            'equivalence': 'approximate',
+            'checks': [
+                {'id': cid, 'does': cid, 'applies_to': ['baseline']}
+                for cid in ('gsm8k_gate', 'ruler_gate', 'determinism_gate', 'memory_budget_gate')
+            ],
+        },
+        'limits': limits if limits is not None else {'wall_clock_s': 3600},
+        'execution': {'by': 'lab_agent', 'lab_profile': 'rtx4080ti-x2'},
+    }
+    if ifbench_ext is not None:
+        doc['extensions'] = {'factory.ifbench': ifbench_ext}
+
+    package = {
+        'schema': 'factory.lab-package/1',
+        'package_id': 'labpkg-' + '9' * 32,
+        'lab_task': {
+            'schema': 'factory.lab-task/1',
+            'lab_task_id': f'{contract_id}-task',
+            'purpose': doc['purpose'],
+            'contract': {'id': contract_id, 'sha256': '2' * 64},
+            'subjects': {'baseline_engine': {'kind': 'native_build', 'identity': {'executable_sha256': executable_sha256}}},
+            'arms': {'baseline': {'subject': 'baseline_engine'}},
+            'tests': [
+                {'id': 'perf', 'arms': ['baseline'], 'requests': [perf_name], 'measure': speeds},
+                {'id': 'gsm8k', 'arms': ['baseline'], 'requests': ['gsm8k_sample'], 'measure': ['gsm8k_exact_match'], 'check': 'gsm8k_gate'},
+                {'id': 'ruler', 'arms': ['baseline'], 'requests': ['ruler_sample'], 'measure': ['ruler_match'], 'check': 'ruler_gate'},
+                {'id': 'det', 'arms': ['baseline'], 'requests': ['infer_check_sample'], 'measure': ['determinism_score'], 'check': 'determinism_gate'},
+                {'id': 'mem', 'arms': ['baseline'], 'measure': ['mem_available_min_gib'], 'check': 'memory_budget_gate'},
+            ],
+            'deliverables': {'raw_samples': True, 'files': []},
+        },
+        'contract': {'id': contract_id, 'sha256': '2' * 64, 'format': 2, 'document': doc},
+        'subjects': {'baseline_engine': {'kind': 'native_build', 'identity': {'executable_sha256': executable_sha256}}},
+        'origin': {'task_id': f'{contract_id}-origin'},
+    }
+    pkg_path = tmp_path / f'{contract_id}-package.json'
+    write_json(pkg_path, package)
+    return package, pkg_path
+
+
+def test_mimo_contract_custom_thresholds_tokenizer_memory_and_reasoning_budget(tmp_path):
+    """MiMo contract with custom perf request, tokenizer length, memory caps, and non-1.0 gates."""
+    bundle = _make_general_bundle(
+        tmp_path / 'mimo-bundle',
+        perf_name='pp1024_tg64', perf_in=1024, perf_out=64, perf_repeats=2,
+        gsm_count=2, gsm_max_tokens=2048, gsm_score=0.6667,
+        ruler_tasks=[('niah_single_2', 1420, 1.0), ('mimo_long_qa', 2890, 0.0)],
+        ruler_max_tokens=512,
+        det_prompts=1, det_repeats=2, det_max_tokens=1024, det_seed=42, det_reasoning_effort=None, det_score=1.0,
+        gpu_ws=18.5, mem_min=22.0,
+    )
+    _, pkg_path = _make_general_package(
+        tmp_path,
+        contract_id='mimo-v2.6-flash-mxfp4-v1',
+        ifbench_ext={
+            'gates': {
+                'gsm8k_gate': {'min': 0.65},
+                'ruler_gate': {'min': 0.50, 'mode': 'mean'},
+                'determinism_gate': {'min': 0.90},
+            },
+            'memory_budget': {'max_gpu_working_set_gib': 24.0, 'min_mem_available_gib': 16.0},
+        },
+    )
+    report = run_command_adapter(pkg_path, tmp_path / 'out-pass', bundle_dir=bundle)
+    assert report['outcome'] == 'completed', report
+    assert report['not_run'] == []
+    assert report['setup']['profile'] == 'rtx4080ti-x2'
+    checks = {row['check']: row for row in report['checks']}
+    assert checks['gsm8k_gate']['verdict'] == 'pass'
+    assert checks['ruler_gate']['verdict'] == 'pass'
+    assert checks['determinism_gate']['verdict'] == 'pass'
+    assert checks['memory_budget_gate']['verdict'] == 'pass'
+    perf_rows = [row for row in report['results'] if row['test_id'] == 'perf']
+    assert all(row['request'] == 'pp1024_tg64' for row in perf_rows)
+    assert all('Native llama.cpp' not in line for line in report['limits'])
+
+    # Tighter GPU budget (16.0 GiB < observed 18.5 GiB) must fail memory_budget_gate (not Spark 64 GiB).
+    _, pkg_tight = _make_general_package(
+        tmp_path,
+        contract_id='mimo-tight-mem-v1',
+        ifbench_ext={'memory_budget': {'max_gpu_working_set_gib': 16.0, 'min_mem_available_gib': 16.0}},
+    )
+    tight_report = run_command_adapter(pkg_tight, tmp_path / 'out-tight', bundle_dir=bundle)
+    tight_checks = {row['check']: row for row in tight_report['checks']}
+    assert tight_checks['memory_budget_gate']['verdict'] == 'fail'
+
+
+def test_non_muse_contract_without_extensions_does_not_hardcode_muse_thresholds(tmp_path):
+    """Any standard factory.contract/2 works without extensions.factory.ifbench or Muse 1.0/64GiB defaults."""
+    bundle = _make_general_bundle(
+        tmp_path / 'plain-bundle',
+        gsm_score=0.5,
+        ruler_tasks=[('niah_single_2', 1200, 1.0), ('mimo_long_qa', 3400, 0.0)],
+        det_score=0.8,
+        gpu_ws=75.0,  # exceeds Spark 64 GiB but within 96 GiB contract.limits.memory_bytes
+        mem_min=6.0,  # below Spark 8 GiB but above 4 GiB contract.limits.watchdog_available_bytes
+    )
+    _, pkg_path = _make_general_package(
+        tmp_path,
+        contract_id='generic-contract-v2-no-ext',
+        model_sha256=None,  # contract/2 explicitly allows null shard sha256
+        limits={'memory_bytes': 96 * (1024 ** 3), 'watchdog_available_bytes': 4 * (1024 ** 3), 'wall_clock_s': 3600},
+        ifbench_ext=None,
+    )
+    report = run_command_adapter(pkg_path, tmp_path / 'out', bundle_dir=bundle)
+    assert report['outcome'] == 'completed', report
+    checks = {row['check']: row for row in report['checks']}
+    assert checks['gsm8k_gate']['verdict'] == 'pass'
+    assert 'unfrozen' in checks['gsm8k_gate']['detail']
+    assert checks['ruler_gate']['verdict'] == 'pass'
+    assert checks['determinism_gate']['verdict'] == 'pass'
+    assert checks['memory_budget_gate']['verdict'] == 'pass'
+
+    # A completely broken 0.0 score must still fail the unfrozen baseline gate.
+    broken_bundle = _make_general_bundle(tmp_path / 'broken-bundle', gsm_score=0.0)
+    broken_report = run_command_adapter(pkg_path, tmp_path / 'out-broken', bundle_dir=broken_bundle)
+    broken_checks = {row['check']: row for row in broken_report['checks']}
+    assert broken_checks['gsm8k_gate']['verdict'] == 'fail'
+
+
+def test_dense_non_reasoning_model_preserves_moe_not_applicable_and_multi_prompt_determinism(tmp_path):
+    """Dense / non-reasoning models omit reasoning_effort, use multi-prompt determinism, and mark MoE N/A."""
+    bundle = _make_general_bundle(
+        tmp_path / 'dense-bundle',
+        det_prompts=2, det_repeats=2, det_max_tokens=256, det_seed=None, det_reasoning_effort=None, det_score=1.0,
+        dense_model=True,
+    )
+    package, pkg_path = _make_general_package(
+        tmp_path,
+        contract_id='dense-7b-v1',
+        det_prompts=2, det_repeats=2, det_max_tokens=256, det_seed=None,
+    )
+    report = run_command_adapter(pkg_path, tmp_path / 'out', bundle_dir=bundle)
+    assert report['outcome'] == 'completed', report
+    checks = {row['check']: row for row in report['checks']}
+    assert checks['determinism_gate']['verdict'] == 'pass'
+
+    extracted = _extract_bundle_metrics(bundle, contract_doc=package['contract']['document'], contract_id='dense-7b-v1')
+    package['lab_task']['extensions'] = {
+        'factory.lab-control': {
+            'purpose': 'fast_screening',
+            'context': {'run_id': 'dense-run', 'version_id': 'v1', 'target_id': 't1', 'proposal_id': 'p1'},
+            'expected_telemetry': {
+                'M.expert_cache_hit': {'status': 'not_applicable'},
+                'L4.expert_selection': {'status': 'not_applicable'},
+                'M.mem_available_min': {'status': 'ok'},
+            },
+        },
+    }
+    evidence = _build_control_evidence(package, report, {'baseline': extracted})
+    assert evidence['telemetry']['M.expert_cache_hit']['status'] == 'not_applicable'
+    assert evidence['telemetry']['M.expert_cache_hit']['value'] is None
+    assert evidence['telemetry']['L4.expert_selection']['status'] == 'not_applicable'
+    assert evidence['telemetry']['L4.expert_selection']['value'] is None
+    assert evidence['telemetry']['M.mem_available_min']['status'] == 'ok'
+
+
+def test_openai_compat_engine_without_timings_or_gpu_working_set_degrades_gracefully(tmp_path):
+    """Standard OpenAI-compat engines without llama.cpp timings or GPU log still emit client metrics."""
+    bundle = _make_general_bundle(
+        tmp_path / 'vllm-bundle',
+        include_timings=False,
+        include_cache_prompt=False,
+        gpu_ws=None,
+        mem_min=24.0,
+    )
+    _, pkg_path = _make_general_package(
+        tmp_path,
+        contract_id='vllm-openai-compat-v1',
+        speed_metrics=['e2e_output_tok_s', 'client_ttft_ms'],
+        ifbench_ext={'memory_budget': {'max_gpu_working_set_gib': None, 'min_mem_available_gib': 8.0}},
+    )
+    report = run_command_adapter(pkg_path, tmp_path / 'out-vllm', bundle_dir=bundle)
+    assert report['outcome'] == 'completed', report
+    metrics = {row['metric']: row for row in report['results']}
+    assert 'e2e_output_tok_s' in metrics
+    assert 'client_ttft_ms' in metrics
+    assert 'engine_decode_tok_s' not in metrics
+    assert 'engine_prefill_tok_s' not in metrics
+    assert 'gpu_working_set_gib' not in metrics
+    checks = {row['check']: row for row in report['checks']}
+    assert checks['memory_budget_gate']['verdict'] == 'pass'
+    assert 'gpu_working_set=unavailable' in checks['memory_budget_gate']['detail']
+
+    # When contract explicitly caps max_gpu_working_set_gib, missing M.gpu_working_set must NOT falsely pass.
+    _, pkg_strict_gpu = _make_general_package(
+        tmp_path,
+        contract_id='vllm-strict-gpu-v1',
+        speed_metrics=['e2e_output_tok_s', 'client_ttft_ms'],
+        ifbench_ext={'memory_budget': {'max_gpu_working_set_gib': 32.0, 'min_mem_available_gib': 8.0}},
+    )
+    strict_report = run_command_adapter(pkg_strict_gpu, tmp_path / 'out-strict', bundle_dir=bundle)
+    assert 'memory_budget_gate' not in {row['check'] for row in strict_report['checks']}
+    assert any(row['test_id'] == 'mem' for row in strict_report['not_run'])
+
+
+def test_non_muse_live_set_policy_allows_other_sets_and_enforces_allowed_sets(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from benchmarks.ifbench import engine as ifbench_engine, run as ifbench_run
+
+    bundle = _make_general_bundle(tmp_path / 'template-run-src')
+    run_src = next((bundle / 'runs').iterdir())
+    invoked: list[tuple[str, str]] = []
+
+    @contextmanager
+    def fake_budget(_seconds):
+        yield
+
+    def fake_run(config_path, set_name, out_root):
+        import shutil
+        invoked.append((config_path, set_name))
+        shutil.copytree(run_src, Path(out_root) / run_src.name)
+
+    monkeypatch.setattr(ifbench_engine, 'execution_budget', fake_budget)
+    monkeypatch.setattr(ifbench_run, 'run', fake_run)
+
+    cfg = tmp_path / 'mimo.toml'
+    cfg.write_text('# mocked live config\n', encoding='utf-8')
+    _, pkg_any = _make_general_package(tmp_path, contract_id='mimo-live-any-set-v1')
+    report = run_command_adapter(pkg_any, tmp_path / 'out-live', config_path=cfg, set_name='smoke')
+    assert report['outcome'] == 'completed'
+    assert invoked == [(str(cfg), 'smoke')]
+
+    _, pkg_restricted = _make_general_package(
+        tmp_path, contract_id='mimo-live-restricted-v1',
+        ifbench_ext={'allowed_sets': ['smoke', 'compact']},
+    )
+    with pytest.raises(ValueError, match='not allowed by contract'):
+        run_command_adapter(pkg_restricted, tmp_path / 'out-bad-set', config_path=cfg, set_name='baseline')
+
+
+def test_compact_workloads_openai_compat_fallback_and_parameterized_ruler(tmp_path):
+    """Verify compact_workloads.py supports non-llama.cpp OpenAI engines and non-Muse RULER bounds."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    class OpenAICompatHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+            seen.append((self.path, body))
+            if self.path == '/tokenize':
+                self.send_response(404)
+                self.end_headers()
+                return
+            if body.get('stream'):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                chunk = {
+                    'choices': [{'text': 'hello', 'finish_reason': 'length'}],
+                    'usage': {'prompt_tokens': 248, 'completion_tokens': body['max_tokens']},
+                }
+                self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode('utf-8'))
+                return
+            idx = sum(1 for p, b in seen if p == '/v1/completions' and not b.get('stream'))
+            reply = {
+                'choices': [{
+                    'text': 'alpha answer' if idx == 1 else 'beta answer',
+                    'finish_reason': 'stop' if idx == 1 else 'length',
+                }],
+                'usage': {'prompt_tokens': 950 if idx == 1 else 4100, 'completion_tokens': 40},
+            }
+            payload = json.dumps(reply).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = HTTPServer(('127.0.0.1', 0), OpenAICompatHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f'http://127.0.0.1:{server.server_port}'
+        perf_proc = subprocess.run(
+            [
+                sys.executable, '-S', str(REPO / 'benchmarks/ifbench/compact_workloads.py'), 'performance',
+                '--base-url', url, '--model', 'mimo-v2.6-flash',
+                '--filler', str(REPO / 'benchmarks/ifbench/data/filler.txt'),
+                '--prompt-tokens', '256', '--max-tokens', '16', '--repeats', '2',
+                '--prompt-mode', 'auto', '--allow-missing-timings', '--no-llama-extras', '--timeout', '5',
+            ],
+            cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        )
+        assert perf_proc.returncode == 0, perf_proc.stderr
+        perf_doc = json.loads((tmp_path / 'performance.json').read_text(encoding='utf-8'))
+        assert perf_doc['prompt_mode'] == 'text_fallback'
+        assert len(perf_doc['requests']) == 2
+        perf_bodies = [b for p, b in seen if p == '/v1/completions' and b.get('stream')]
+        assert all(isinstance(b['prompt'], str) and 'cache_prompt' not in b and 'ignore_eos' not in b for b in perf_bodies)
+
+        inputs = tmp_path / 'mimo-ruler.jsonl'
+        inputs.write_text(
+            '\n'.join(json.dumps(row) for row in [
+                {'task': 'mimo_niah', 'prompt': 'needle alpha', 'references': ['alpha']},
+                {'task': 'mimo_qa', 'prompt': 'question beta', 'references': ['beta']},
+            ]) + '\n',
+            encoding='utf-8',
+        )
+        ruler_proc = subprocess.run(
+            [
+                sys.executable, '-S', str(REPO / 'benchmarks/ifbench/compact_workloads.py'), 'ruler',
+                '--base-url', url, '--model', 'mimo-v2.6-flash',
+                '--inputs', str(inputs), '--max-tokens', '512',
+                '--min-input-tokens', '0', '--max-input-tokens', '0',
+                '--tasks', 'any', '--allow-truncation', '--no-stop', '--no-llama-extras', '--timeout', '5',
+            ],
+            cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        )
+        assert ruler_proc.returncode == 0, ruler_proc.stderr
+        ruler_doc = json.loads((tmp_path / 'results_compact_ruler.json').read_text(encoding='utf-8'))
+        assert ruler_doc['results']['mimo_niah'] == {'selected_sample_match': 1.0, 'actual_input_tokens': 950, 'truncated': 0}
+        assert ruler_doc['results']['mimo_qa'] == {'selected_sample_match': 1.0, 'actual_input_tokens': 4100, 'truncated': 1}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_infer_check_launcher_modes_and_neutral_bundle_scope(monkeypatch):
+    import asyncio
+    from types import ModuleType
+    from benchmarks.ifbench import bundle as ifbench_bundle, infer_check_launcher
+
+    def run_mode(argv, *, env=None):
+        observed: dict[str, Any] = {'payloads': []}
+
+        class Backend:
+            def __init__(self, *args, **kwargs):
+                self._client = type('Client', (), {'timeout': None})()
+
+            async def _post_chat(self, payload):
+                observed['payloads'].append(payload)
+                return {'ok': True}
+
+        def cli_main():
+            observed['argv'] = list(sys.argv)
+            backend = Backend()
+            asyncio.run(backend._post_chat({'reasoning_effort': 'minimal'}))
+            asyncio.run(backend._post_chat({'messages': [{'role': 'user', 'content': 'hi'}]}))
+            return 0
+
+        modules = {name: ModuleType(name) for name in (
+            'httpx', 'infer_check', 'infer_check.backends', 'infer_check.backends.openai_compat', 'infer_check.cli',
+        )}
+        modules['httpx'].Timeout = lambda s: s
+        modules['infer_check'].__path__ = []
+        modules['infer_check.backends'].__path__ = []
+        modules['infer_check.backends.openai_compat'].OpenAICompatBackend = Backend
+        modules['infer_check.cli'].main = cli_main
+        for name, mod in modules.items():
+            monkeypatch.setitem(sys.modules, name, mod)
+        for key in ('IFBENCH_INFER_CHECK_REASONING_EFFORT', 'IFBENCH_INFER_CHECK_SEED'):
+            monkeypatch.delenv(key, raising=False)
+        for key, val in (env or {}).items():
+            monkeypatch.setenv(key, val)
+        assert infer_check_launcher.main(argv, timeout_s=60) == 0
+        return observed
+
+    # Default: passthrough (no Muse rewrite)
+    obs_default = run_mode(['determinism'])
+    assert obs_default['payloads'][0]['reasoning_effort'] == 'minimal'
+    assert obs_default['payloads'][0]['seed'] == 1234
+
+    # Strip mode + no seed injection (non-reasoning / strict OpenAI engine)
+    obs_strip = run_mode(['--reasoning-effort-mode', 'strip', 'determinism'], env={'IFBENCH_INFER_CHECK_SEED': 'none'})
+    assert 'reasoning_effort' not in obs_strip['payloads'][0]
+    assert 'seed' not in obs_strip['payloads'][0]
+    assert obs_strip['argv'][1:] == ['determinism']
+
+    # Explicit set:<val>
+    obs_set = run_mode(['determinism'], env={'IFBENCH_INFER_CHECK_REASONING_EFFORT': 'set:medium'})
+    assert obs_set['payloads'][0]['reasoning_effort'] == 'medium'
+    assert obs_set['payloads'][1]['reasoning_effort'] == 'medium'
+
+    # Invalid mode fails before running
+    with pytest.raises(ValueError, match='Unsupported reasoning_effort mode'):
+        infer_check_launcher.main(['--reasoning-effort-mode', 'bogus'], timeout_s=60)
+
+    # Default bundle.pack scope is neutral (no Muse rehearsal string)
+    import inspect
+    default_scope = inspect.signature(ifbench_bundle.pack).parameters['scope'].default
+    assert 'Muse' not in default_scope and 'rehearsal' not in default_scope
+

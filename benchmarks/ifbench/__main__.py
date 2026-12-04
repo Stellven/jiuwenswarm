@@ -35,7 +35,7 @@ v = sub.add_parser("coverage", help="which of the 47 telemetry IDs the given run
 v.add_argument("runs", nargs="+"); v.add_argument("--out", help="also write the table to this .md file")
 pk = sub.add_parser('pack', help='create a portable Lab Agent evidence bundle')
 pk.add_argument('runs', nargs='+'); pk.add_argument('--out', required=True); pk.add_argument('--evidence')
-pk.add_argument('--scope', default='small-model toolchain rehearsal; not Muse NVFP4 baseline')
+pk.add_argument('--scope', default='ifbench evaluation bundle')
 vf = sub.add_parser('verify', help='verify a Lab Agent bundle offline')
 vf.add_argument('folder')
 rq = sub.add_parser('request-analyze', help='offline per-benchmark request counts, truncation and throughput')

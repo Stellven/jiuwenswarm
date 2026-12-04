@@ -68,7 +68,7 @@ timeout_min = 360
 prompt_cache = "off"
 
 [benchmarks.infer_check_sample]
-command = '"{python}" "{package_dir}/infer_check_launcher.py" determinism --model "{model}" --backend openai-compat --base-url "{base_url}" --prompts "{data_dir}/compact-determinism-prompts.jsonl" --temperature 0 --runs 2 --num-prompts 1 --max-tokens 512 --output .'
+command = '"{python}" "{package_dir}/infer_check_launcher.py" --reasoning-effort-mode minimal-to-low determinism --model "{model}" --backend openai-compat --base-url "{base_url}" --prompts "{data_dir}/compact-determinism-prompts.jsonl" --temperature 0 --runs 2 --num-prompts 1 --max-tokens 512 --output .'
 timeout_min = 540
 prompt_cache = "off"
 
