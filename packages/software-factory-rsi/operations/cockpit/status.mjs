@@ -126,6 +126,7 @@ function projectReportHandoff(handoff, operator, privateValues) {
         reason: safeMessage(item.reason, privateValues),
         sourceId: id(item.source_id),
         reproductionKey: id(item.reproduction_key),
+        comparisonRefs: references(item.comparison_refs),
         assessmentRefs: references(item.assessment_refs),
         opportunityRefs: references(item.opportunity_refs),
       })),

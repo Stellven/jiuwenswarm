@@ -509,6 +509,13 @@ class Trace:
                    lab_profile=lab_profile, rsi_reproduction=idem_key.startswith('m2-reproduction/'),
                    release_digest=sha, release=release_ref, admitted_release_digest=None,
                    report_status='no_ingested_report', report=None)
+        if self.include_results:
+            # Supply the orchestrator with declarations from the verified package. Keep
+            # the immutable observer receipt and its on-disk identity unchanged.
+            measurement = contract_doc.get('measurement') or {}
+            out['comparison_plan'] = dict(
+                arms=contract_doc.get('arms'), metrics=measurement.get('metrics'),
+                tests=[fields(test, 'id arms compare measure requests check') for test in lab_task.get('tests', [])])
         if report_row:
             self.report(out, report_row, lab_task, release_doc)
         return out

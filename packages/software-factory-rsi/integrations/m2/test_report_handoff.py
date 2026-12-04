@@ -122,7 +122,9 @@ class ReportHandoffTest(M2Fixture):
         self.assertEqual(accepted['received'][0]['receipt_ref'], observed_first['record_ref'])
         self.assertEqual(accepted['received'][0]['report_sha256'], observed_first['sha256'])
         self.assertEqual(accepted['received'][0]['release_digest'], self.sha)
-        self.assertIn('No operator-reviewed', accepted['decisions'][0]['decision']['reason'])
+        decision = accepted['decisions'][0]['decision']
+        self.assertEqual(decision['comparison_refs'], [])  # The task declares only one arm.
+        self.assertRegex(decision['reason'], 'paired governed metric|baseline and candidate')
         self.assertEqual(self.poll_in_new_process(), accepted)
 
         self.post_wrong_admission(second)

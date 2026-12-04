@@ -28,8 +28,10 @@ const approvedMetrics = deepFreeze([
 ]);
 export const opportunityMetricPolicyPin = digest(approvedMetrics);
 export function isOpportunityMetric({ metric, unit }) {
-  return approvedMetrics.some(({semantics}) => semantics.quantity === metric && semantics.unit === unit);
+  return Boolean(opportunityMetric(metric, unit));
 }
+export const opportunityMetric = (quantity, unit) =>
+  approvedMetrics.find(({semantics}) => semantics.quantity === quantity && semantics.unit === unit)?.semantics;
 const semanticFields = Object.keys(ttft);
 const referenceFields = ['hardware_ref', 'environment_ref', 'workload_ref', 'protocol_ref', 'model_ref'];
 const sha256 = /^[a-f0-9]{64}$/;

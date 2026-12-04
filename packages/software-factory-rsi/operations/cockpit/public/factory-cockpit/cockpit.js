@@ -336,6 +336,7 @@ function renderHandoff(summary, operatorHandoff, operatorSources) {
       ['Lab package', item.packageId], ['Release digest', item.releaseDigest], ['Report SHA-256', item.reportSha256],
       ['Observer receipt', item.receiptId], ['Receipt SHA-256', item.receiptSha256],
       ['Source ID', item.sourceId], ['Reproduction key', item.reproductionKey],
+        ...(item.comparisonRefs ?? []).map(ref => ['Automatic comparison', [ref.id, ref.sha256].filter(Boolean).join(' · ')]),
       ...item.assessmentRefs.map(ref => ['Assessment reference', [ref.id, ref.sha256].filter(Boolean).join(' · ')]),
       ...item.opportunityRefs.map(ref => ['Opportunity reference', [ref.id, ref.sha256].filter(Boolean).join(' · ')]),
     ];

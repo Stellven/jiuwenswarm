@@ -7,7 +7,7 @@ import { canonicalJSON, digest } from '../../../rsi/records/index.js';
 import { observeFactory } from '../observer.js';
 import { ttftMappingSchema } from '../ttft.js';
 
-function writeRun(home, sourceHome, task, { baseline = false, editReport, metric, idemKey = 'first' } = {}) {
+function writeRun(home, sourceHome, task, { baseline = false, editReport, editPackage, metric, idemKey = 'first' } = {}) {
   mkdirSync(home, { recursive: true });
   const db = new DatabaseSync(join(home, 'factory.sqlite'));
   try {
@@ -65,6 +65,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport, metric
       subjects: Object.fromEntries([arm, alternate].map(id =>
         [id, { kind: 'native_build', identity: { executable_sha256: digest(id) } }])),
     };
+    editPackage?.(pkg);
     const package_id = 'labpkg-' + digest(pkg).slice(0, 32);
     const packageArtifact = 'lab-package:' + package_id;
     put(packageArtifact, { ...pkg, package_id });
@@ -107,7 +108,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport, metric
 }
 
 export async function createTTFTFixture(t, {
-  python = process.env.RSI_TEST_PYTHON, editReport, originHome = '/original/factory', metric, reproductionKey,
+  python = process.env.RSI_TEST_PYTHON, editReport, editPackage, originHome = '/original/factory', metric, reproductionKey,
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'rsi-ttft-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -121,7 +122,7 @@ export async function createTTFTFixture(t, {
   const pair = (scheduler, task, idemKey) => ({
     target_ref: { id: 'target/engine', sha256: digest('target/engine') },
     measurement: writeRun(join(factoryHome, scheduler), originPath.join(pinnedOrigin, scheduler), task,
-      { editReport, metric, idemKey }),
+      { editReport, editPackage, metric, idemKey }),
     baseline: structuredClone(baseline),
   });
   const measurements = [
