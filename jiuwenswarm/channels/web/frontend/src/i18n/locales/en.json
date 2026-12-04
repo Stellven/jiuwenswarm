@@ -5558,6 +5558,8 @@
           "skipped": "Skipped"
         }
       },
+      "automaticFinalization": "Automatic finalization",
+      "automaticFinalizationHint": "The Scheduler handles these nodes automatically while the controller is active.",
       "frontier": {
         "title": "Scheduler Frontier (next_work)",
         "toFinalize": "Ready to Finalize",

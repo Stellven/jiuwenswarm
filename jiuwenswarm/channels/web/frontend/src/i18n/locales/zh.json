@@ -5554,6 +5554,8 @@
           "skipped": "已跳过"
         }
       },
+      "automaticFinalization": "自动准入",
+      "automaticFinalizationHint": "控制器运行期间，调度器会自动处理这些节点。",
       "frontier": {
         "title": "调度前沿队列 (next_work)",
         "toFinalize": "待终态收敛",

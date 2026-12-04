@@ -1616,11 +1616,12 @@ function SchedulerStage({
                   <button
                     type="button"
                     className="planner-btn is-primary"
-                    disabled={busyAction || !detail.next_work.to_finalize?.length}
+                    disabled={busyAction || detail.controller_running || !detail.next_work.to_finalize?.length}
                     onClick={() => void handleFinalize(undefined, false)}
                     data-testid="sf-scheduler-finalize-next"
                   >
-                    {busyAction ? t('softwareFactory.scheduler.finalizing') : t('softwareFactory.scheduler.finalizeNext')}
+                    {detail.controller_running ? t('softwareFactory.scheduler.automaticFinalization')
+                      : busyAction ? t('softwareFactory.scheduler.finalizing') : t('softwareFactory.scheduler.finalizeNext')}
                   </button>
                   <button
                     type="button"
@@ -2157,6 +2158,11 @@ function SchedulerStage({
                     <span>{t('softwareFactory.scheduler.frontier.toFinalize')}</span>
                     <span className="planner-badge is-info">{detail.next_work.to_finalize?.length ?? 0}</span>
                   </h4>
+                  {detail.controller_running && !!detail.next_work.to_finalize?.length && (
+                    <p className="factory-muted" data-testid="sf-automatic-finalization">
+                      {t('softwareFactory.scheduler.automaticFinalizationHint')}
+                    </p>
+                  )}
                   {(detail.next_work.to_finalize ?? []).map((entry) => {
                     const nid = frontierNodeId(entry);
                     const obj = typeof entry === 'object' ? entry.objective : undefined;
@@ -2176,7 +2182,7 @@ function SchedulerStage({
                             type="button"
                             className="planner-btn is-primary"
                             style={{ padding: '3px 8px', fontSize: 11 }}
-                            disabled={busyAction}
+                            disabled={busyAction || detail.controller_running}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleFinalize(nid, false);
