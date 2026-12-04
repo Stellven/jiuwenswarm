@@ -51,6 +51,7 @@ export type SchedulerEnvironment = {
 export type IntentState = 'pending' | 'running' | 'succeeded' | 'failed' | 'rejected' | 'interrupted';
 
 export type IntentStatus = {
+  request_id?: string;
   state: IntentState;
   phase?: string | null;
   round?: number;

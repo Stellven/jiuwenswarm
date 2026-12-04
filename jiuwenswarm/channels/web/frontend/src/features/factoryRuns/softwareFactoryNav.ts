@@ -12,6 +12,7 @@ export { capsuleHref, nodeHref, recordHref, runFilesHref, runHref };
 
 export type PlannerTab = 'live' | 'ablation';
 export type FactoryStage = 'intent' | 'planner' | 'scheduler';
+export type FactoryTaskTab = 'intent' | 'plan' | 'scheduler' | 'results';
 
 export type FactoryEntry =
   | {
@@ -22,6 +23,7 @@ export type FactoryEntry =
       runId?: string;
       tab?: PlannerTab;
     }
+  | { view: 'softwareFactoryTask'; intentId: string; taskTab: FactoryTaskTab }
   | LegacyFactoryEntry
   | { view: 'capsuleSwarm'; swarmRunId?: string };
 
@@ -43,6 +45,10 @@ export function factoryHref(stage?: FactoryStage, id?: string): string {
   return `#factory/${stage}/${encodeURIComponent(id)}`;
 }
 
+export function factoryTaskHref(intentId: string, tab: FactoryTaskTab = 'intent'): string {
+  return `#factory/task/${encodeURIComponent(intentId)}/${tab}`;
+}
+
 export function plannerHref(plan?: string, tab?: PlannerTab): string {
   const base = plan ? `#factory/planner/${encodeURIComponent(plan)}` : '#factory/planner';
   if (tab && tab !== 'live') {
@@ -59,6 +65,18 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
     try {
       const swarmRunId = swarmMatch[1] ? decodeURIComponent(swarmMatch[1]) : undefined;
       return !swarmRunId || SAFE_ID.test(swarmRunId) ? { view: 'capsuleSwarm', swarmRunId } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  const taskMatch = /^#\/?(?:software-)?factory\/task\/([^/?#]+)(?:\/(intent|plan|scheduler|results))?\/?$/.exec(hash);
+  if (taskMatch) {
+    try {
+      const intentId = decodeURIComponent(taskMatch[1]);
+      return SAFE_ID.test(intentId)
+        ? { view: 'softwareFactoryTask', intentId, taskTab: (taskMatch[2] as FactoryTaskTab | undefined) ?? 'intent' }
+        : undefined;
     } catch {
       return undefined;
     }

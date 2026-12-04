@@ -5272,6 +5272,19 @@
     }
   },
   "softwareFactory": {
+    "taskView": {
+      "tabs": "Task tabs",
+      "intent": "Intent",
+      "plan": "Plan",
+      "scheduler": "Scheduler",
+      "results": "Results",
+      "loading": "Loading task…",
+      "contract": "Task contract",
+      "waitingPlan": "Waiting for Planner handoff.",
+      "planVerified": "Planner verified the task graph.",
+      "waitingScheduler": "Waiting for the Scheduler run.",
+      "waitingResults": "Waiting for the Lab report."
+    },
     "title": "Software Factory",
     "subtitle": "End-to-End Formal Pipeline · Intent Compiler → TaskGraph Planner → Staged Scheduler",
     "autoChain": "One-Click E2E Auto-Run",

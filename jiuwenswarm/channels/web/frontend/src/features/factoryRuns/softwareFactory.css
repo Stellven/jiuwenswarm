@@ -677,3 +677,45 @@
   background: #dcfce7;
   color: #14532d;
 }
+
+.sf-task-view-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.sf-task-view-header h1,
+.sf-task-view-panel h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.sf-task-view-header nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sf-task-view-header [aria-current='page'] {
+  border-color: var(--color-primary, #2563eb);
+}
+
+.sf-task-view-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 16px 20px;
+}
+
+.sf-task-scoped-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sf-task-intent-description {
+  white-space: pre-wrap;
+  max-width: 95ch;
+}

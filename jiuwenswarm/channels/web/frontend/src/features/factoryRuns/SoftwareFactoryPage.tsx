@@ -48,6 +48,7 @@ import {
   type SchedulerMode,
 } from './softwareFactoryApi';
 import { SchedulerActivity } from './SchedulerActivity';
+import { SoftwareFactoryTaskView } from './SoftwareFactoryTaskView';
 import { ScheduledTaskGraph } from './ScheduledTaskGraph';
 import './factoryRuns.css';
 import './planner/planner.css';
@@ -262,6 +263,13 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
     },
     [handleSendToScheduler],
   );
+
+  if (entry?.view === 'softwareFactoryTask') {
+    return (
+      <SoftwareFactoryTaskView intentId={entry.intentId} tab={entry.taskTab}
+        renderScheduler={(runId, view) => <SchedulerStage selectedRunId={runId} taskView={view} />} />
+    );
+  }
 
   return (
     <div
@@ -1191,11 +1199,13 @@ function SchedulerStage({
   incomingPlanId,
   incomingIntentId,
   handoffNotice,
+  taskView,
 }: {
   selectedRunId?: string;
   incomingPlanId?: string;
   incomingIntentId?: string;
   handoffNotice?: string;
+  taskView?: 'scheduler' | 'results';
 }) {
   const { i18n } = useTranslation();
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
@@ -1397,8 +1407,8 @@ function SchedulerStage({
   const showMetricRequest = labMetricGroups.some((group) => group.request);
 
   return (
-    <div className="sf-stage-layout" data-testid="sf-scheduler-stage">
-      <aside className="sf-rail" data-testid="sf-scheduler-rail">
+    <div className={taskView ? 'sf-stage-layout sf-task-scoped-layout' : 'sf-stage-layout'} data-testid="sf-scheduler-stage">
+      {!taskView && <aside className="sf-rail" data-testid="sf-scheduler-rail">
         <div className="factory-heading">
           <div>
             <h1 style={{ fontSize: 18, margin: 0 }}>{t('softwareFactory.scheduler.title')}</h1>
@@ -1540,7 +1550,7 @@ function SchedulerStage({
             </li>
           ))}
         </ul>
-      </aside>
+      </aside>}
 
       <section className="sf-main" data-testid="sf-scheduler-main">
         {(error || handoffNotice) && (
@@ -1558,6 +1568,7 @@ function SchedulerStage({
           </div>
         ) : (
           <>
+            {taskView !== 'results' && <>
             <div className="sf-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
                 <div>
@@ -1784,7 +1795,9 @@ function SchedulerStage({
               </div>
             )}
 
-            {finalOutputs && (
+            </>}
+
+            {taskView !== 'scheduler' && finalOutputs && (
               <div className="sf-card" data-testid="sf-scheduler-final-outputs">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
                   <h3 style={{ margin: 0, fontSize: 15 }}>
@@ -2111,7 +2124,7 @@ function SchedulerStage({
               </div>
             )}
 
-            <div className="sf-card" data-testid="sf-scheduler-frontier">
+            {taskView !== 'results' && <div className="sf-card" data-testid="sf-scheduler-frontier">
               <h3 style={{ margin: '0 0 12px', fontSize: 14 }}>{t('softwareFactory.scheduler.frontier.title')}</h3>
               <div className="sf-frontier-grid">
                 <div className="sf-frontier-col">
@@ -2286,7 +2299,7 @@ function SchedulerStage({
                   })()}
                 </div>
               </div>
-            </div>
+            </div>}
 
           </>
         )}

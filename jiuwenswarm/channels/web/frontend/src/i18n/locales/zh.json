@@ -5268,6 +5268,19 @@
     }
   },
   "softwareFactory": {
+    "taskView": {
+      "tabs": "任务标签",
+      "intent": "意图",
+      "plan": "计划",
+      "scheduler": "调度器",
+      "results": "结果",
+      "loading": "正在加载任务…",
+      "contract": "任务合约",
+      "waitingPlan": "等待计划器交接。",
+      "planVerified": "计划器已验证任务图。",
+      "waitingScheduler": "等待调度器运行。",
+      "waitingResults": "等待实验室报告。"
+    },
     "title": "软件工厂",
     "subtitle": "端到端形式化流水线 · 意图编译器 → 任务图规划器 → 分阶段调度器",
     "autoChain": "一键端到端自动推进",
