@@ -1087,7 +1087,20 @@ class LabManager:
     def status(self, task_id, request_id):
         package = self._package_for(task_id, request_id)
         route = self._advance(request_id, package)
-        return self._thread_status(self.mailbox.thread(request_id), route)
+        status = self._thread_status(self.mailbox.thread(request_id), route)
+        self._record_status(task_id, package, status)
+        return status
+
+    def _record_status(self, task_id, package, status):
+        if not status['published']:
+            return
+        request_id, state = status['request_id'], status['state']
+        package_id = package['package_id']
+        self._observation(task_id, f'{request_id}:state:{state}', dict(
+            kind='lab_status',
+            values=dict(request_id=request_id, package_id=package_id, state=state),
+            source_artifacts=['lab-package:' + package_id],
+        ))
 
     def _thread_status(self, thread, route):
         published = request_published(thread)

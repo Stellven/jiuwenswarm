@@ -218,6 +218,17 @@ class FactorySchedulerService:
             self.bind_factory_service(self.factory_service)
         return sanitize(result)
 
+    def _controller_running(self, run_id: str, ctrl: Controller) -> bool:
+        if run_id in self.active_controllers:
+            return True
+        if not (ctrl.home / 'controller.lock').is_file():
+            return False
+        try:
+            with ctrl._lock():
+                return False
+        except ValueError:
+            return True
+
     def listing(self) -> dict[str, Any]:
         rows = []
         for rid, folder, tid, meta in self._homes():
@@ -226,6 +237,7 @@ class FactorySchedulerService:
                 nw = scheduler.next_work(ctrl.store, tid)
                 paused = run_pause.current(ctrl.store, tid)
                 finals = scheduler.recorded_finals(ctrl.store, tid)
+                running = self._controller_running(rid, ctrl)
             finally:
                 ctrl.store.close()
             rows.append({
@@ -236,7 +248,7 @@ class FactorySchedulerService:
                 'created_at': meta.get('created_at'),
                 'source_plan_id': meta.get('source_plan_id'),
                 'source_intent_id': meta.get('source_intent_id'),
-                'controller_running': rid in self.active_controllers,
+                'controller_running': running,
                 'paused': paused,
                 'finalized_count': len({r['node_id'] for r in finals}),
                 'counts': {
@@ -259,6 +271,7 @@ class FactorySchedulerService:
         meta: dict[str, Any],
         nw: dict[str, Any],
         paused: Any,
+        is_running: bool,
     ) -> dict[str, Any]:
         store = ctrl.store
         # 1. Sealed Release (`factory.release/1`)
@@ -339,6 +352,7 @@ class FactorySchedulerService:
                 arm_order: list[str] = []
                 metric_order: list[str] = []
                 by_arm: dict[str, dict[str, Any]] = {}
+                request_groups: dict[str | None, dict[str, dict[str, Any]]] = {}
                 for ritem in raw_results:
                     if not isinstance(ritem, dict):
                         continue
@@ -357,12 +371,14 @@ class FactorySchedulerService:
                         if nums:
                             nums.sort()
                             val_num = nums[len(nums) // 2]
-                    by_arm.setdefault(arm, {})[metric] = {
+                    cell = {
                         'value': val_num,
                         'unit': ritem.get('unit') or '',
                         'test_id': ritem.get('test_id'),
                         'samples_count': len(samples) if isinstance(samples, list) else None,
                     }
+                    by_arm.setdefault(arm, {})[metric] = cell
+                    request_groups.setdefault(ritem.get('request'), {}).setdefault(arm, {})[metric] = cell
                 lab_view = {
                     'schema': 'factory.lab-report/1',
                     'evidence_id': lab_row[0],
@@ -383,6 +399,10 @@ class FactorySchedulerService:
                     'arms': arm_order,
                     'metrics': metric_order,
                     'per_arm_metrics': by_arm,
+                    'request_metrics': [
+                        {'request': request, 'per_arm_metrics': cells}
+                        for request, cells in request_groups.items()
+                    ],
                     'results': raw_results,
                     'checks': raw_checks,
                     'not_run': lval.get('not_run') or [],
@@ -420,7 +440,6 @@ class FactorySchedulerService:
         ctrl_err = err_log_path.read_text(encoding='utf-8').strip() if err_log_path.is_file() else None
         ctrl_outcome = state_doc.get('outcome')
         stop_reason = state_doc.get('stop_reason') or ctrl_err
-        is_running = run_id in self.active_controllers
 
         if ctrl_outcome == 'accept' or (terminal_dec and terminal_dec['action_type'] == 'accept'):
             term_status = 'accepted'
@@ -513,8 +532,28 @@ class FactorySchedulerService:
             'run_record_url': f'{PREFIX}/runs/{run_id}/run-record',
         }
 
+        request_row = store._db.execute(
+            'SELECT "values" FROM observations WHERE task_id=? AND kind=? ORDER BY rowid DESC LIMIT 1',
+            (tid, 'lab_request'),
+        ).fetchone()
+        lab_delivery = None
+        if request_row:
+            request = json.loads(request_row[0])
+            request_id = request.get('request_id')
+            if request_id:
+                lab_delivery = dict(request_id=request_id, package_id=request.get('package_id'), state='requested')
+                state_row = store._db.execute(
+                    'SELECT "values" FROM observations WHERE task_id=? AND kind=? AND obs_id LIKE ? '
+                    'ORDER BY rowid DESC LIMIT 1',
+                    (tid, 'lab_status', request_id + ':state:%'),
+                ).fetchone()
+                if state_row:
+                    lab_delivery['state'] = json.loads(state_row[0])['state']
+                if lab_view and lab_view.get('request_id') == request_id:
+                    lab_delivery['state'] = 'reported'
         return {
             'release': release_view,
+            'lab_delivery': lab_delivery,
             'lab_report': lab_view,
             'terminal_decision': terminal_decision,
             'run_record': run_record_summary,
@@ -557,7 +596,8 @@ class FactorySchedulerService:
                 'SELECT attempt_id, kind, state, started FROM attempts WHERE task_id=? ORDER BY rowid DESC LIMIT 25',
                 (tid,),
             ).fetchall()
-            final_outputs = self._extract_final_outputs(ctrl, folder, tid, run_id, meta, nw, paused)
+            running = self._controller_running(run_id, ctrl)
+            final_outputs = self._extract_final_outputs(ctrl, folder, tid, run_id, meta, nw, paused, running)
         finally:
             ctrl.store.close()
 
@@ -610,7 +650,7 @@ class FactorySchedulerService:
             'mode': meta.get('mode', 'rehearse'),
             'source_plan_id': meta.get('source_plan_id'),
             'source_intent_id': meta.get('source_intent_id'),
-            'controller_running': run_id in self.active_controllers,
+            'controller_running': running,
             'paused': paused,
             'task': task,
             'next_work': nw,
@@ -667,10 +707,10 @@ class FactorySchedulerService:
 
     def start_controller(self, run_id: str) -> dict[str, Any]:
         folder, tid, _ = self._resolve(run_id)
-        if run_id in self.active_controllers:
-            raise HTTPException(409, 'Controller is already running for this scheduled task')
         ctrl_probe = Controller(folder)
         try:
+            if self._controller_running(run_id, ctrl_probe):
+                raise HTTPException(409, 'Controller is already running for this scheduled task')
             task = ctrl_probe.store.get_task(tid)
             if not ctrl_probe.has_session(tid):
                 if self.scheduler_runner is None:

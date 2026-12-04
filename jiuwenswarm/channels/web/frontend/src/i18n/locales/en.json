@@ -5496,6 +5496,13 @@
         "title": "Factory Final Deliverables & Terminal Verdict",
         "releaseTitle": "Sealed Release (factory.release/1)",
         "labTitle": "Lab Measurement & Checks (factory.lab-report/1)",
+        "labAwaiting": "Awaiting Lab",
+        "labRequest": "Request",
+        "labWorkload": "Workload",
+        "labArm": "Arm",
+        "labWholeRun": "Whole run",
+        "labReportPending": "Benchmark measurements and checks appear when Factory validates the Lab report.",
+        "labStates": {"requested": "Sent to Lab", "accepted": "Accepted by Lab", "running": "Lab running", "reported": "Report received", "failed": "Lab failed", "rejected": "Lab rejected", "cancel_requested": "Cancellation requested", "cancelled": "Lab cancelled"},
         "auditTitle": "Audit Ledger & Causal Footage"
       }
     }

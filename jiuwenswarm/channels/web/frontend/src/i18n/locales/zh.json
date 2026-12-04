@@ -5492,6 +5492,13 @@
         "title": "工厂最终交付物与终态裁决",
         "releaseTitle": "密封发布包 (factory.release/1)",
         "labTitle": "实验室测量与核验 (factory.lab-report/1)",
+        "labAwaiting": "等待实验室",
+        "labRequest": "请求",
+        "labWorkload": "工作负载",
+        "labArm": "实验组",
+        "labWholeRun": "整次运行",
+        "labReportPending": "工厂验证实验室报告后将显示基准测量和检查结果。",
+        "labStates": {"requested": "已发送至实验室", "accepted": "实验室已接收", "running": "实验室运行中", "reported": "已收到报告", "failed": "实验室运行失败", "rejected": "实验室已拒绝", "cancel_requested": "已请求取消", "cancelled": "实验室已取消"},
         "auditTitle": "审计账本与因果决策录像"
       }
     }

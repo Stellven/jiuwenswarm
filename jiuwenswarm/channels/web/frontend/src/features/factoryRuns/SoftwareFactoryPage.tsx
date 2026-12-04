@@ -1379,6 +1379,14 @@ function SchedulerStage({
     [detail?.nodes, selectedNodeId],
   );
   const finalOutputs = detail?.final_outputs;
+  const labReport = finalOutputs?.lab_report;
+  const labDelivery = finalOutputs?.lab_delivery;
+  const labMetricGroups = labReport?.request_metrics?.length
+    ? labReport.request_metrics
+    : labReport
+      ? [{ request: null, per_arm_metrics: labReport.per_arm_metrics }]
+      : [];
+  const showMetricRequest = labMetricGroups.some((group) => group.request);
 
   return (
     <div className="sf-stage-layout" data-testid="sf-scheduler-stage">
@@ -1766,9 +1774,20 @@ function SchedulerStage({
                           {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
                         </span>
                       ) : (
-                        <span className="planner-badge">awaiting lab</span>
+                        <span className="planner-badge">
+                          {labDelivery
+                            ? t(`softwareFactory.scheduler.finalDeliverables.labStates.${labDelivery.state}`, {
+                                defaultValue: labDelivery.state
+                              })
+                            : t('softwareFactory.scheduler.finalDeliverables.labAwaiting')}
+                        </span>
                       )}
                     </h4>
+                    {labDelivery && (
+                      <small className="factory-muted" data-testid="sf-lab-request-id">
+                        {t('softwareFactory.scheduler.finalDeliverables.labRequest')} <code>{labDelivery.request_id}</code>
+                      </small>
+                    )}
                     {finalOutputs.lab_report ? (
                       <>
                         {finalOutputs.lab_report.summary && (
@@ -1779,28 +1798,38 @@ function SchedulerStage({
                             <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
                               <thead>
                                 <tr>
-                                  <th>Arm</th>
+                                  {showMetricRequest && (
+                                    <th>{t('softwareFactory.scheduler.finalDeliverables.labWorkload')}</th>
+                                  )}
+                                  <th>{t('softwareFactory.scheduler.finalDeliverables.labArm')}</th>
                                   {finalOutputs.lab_report.metrics.map((m) => (
                                     <th key={m}><code>{m}</code></th>
                                   ))}
                                 </tr>
                               </thead>
                               <tbody>
-                                {finalOutputs.lab_report.arms.map((arm) => (
-                                  <tr key={arm}>
-                                    <td><code>{arm}</code></td>
-                                    {finalOutputs.lab_report!.metrics.map((m) => {
-                                      const cell = finalOutputs.lab_report!.per_arm_metrics[arm]?.[m];
-                                      return (
-                                        <td key={`${arm}-${m}`}>
-                                          {cell && cell.value !== null && cell.value !== undefined
-                                            ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
-                                            : '—'}
+                                {labMetricGroups.flatMap(({ request, per_arm_metrics: perArm }) =>
+                                  Object.entries(perArm).map(([arm, metrics]) => (
+                                    <tr key={JSON.stringify([request, arm])}>
+                                      {showMetricRequest && (
+                                        <td>
+                                          {request ?? t('softwareFactory.scheduler.finalDeliverables.labWholeRun')}
                                         </td>
-                                      );
-                                    })}
-                                  </tr>
-                                ))}
+                                      )}
+                                      <td><code>{arm}</code></td>
+                                      {labReport?.metrics.map((metric) => {
+                                        const cell = metrics[metric];
+                                        return (
+                                          <td key={metric}>
+                                            {cell?.value != null
+                                              ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
+                                              : '—'}
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  ))
+                                )}
                               </tbody>
                             </table>
                           </div>
@@ -1823,7 +1852,7 @@ function SchedulerStage({
                       </>
                     ) : (
                       <small className="factory-muted">
-                        Per-arm benchmark metrics (c-ttft, c-decode, c-peak, c-mem, c-quality) and parity/activation checks populate upon lab report ingestion.
+                        {t('softwareFactory.scheduler.finalDeliverables.labReportPending')}
                       </small>
                     )}
                   </div>

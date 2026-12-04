@@ -292,6 +292,10 @@ export type FinalLabReportView = {
     string,
     Record<string, { value?: number | null; unit?: string; test_id?: string; samples_count?: number | null }>
   >;
+  request_metrics?: Array<{
+    request: string | null;
+    per_arm_metrics: FinalLabReportView['per_arm_metrics'];
+  }>;
   results: JsonRecord[];
   checks: Array<{ test_id?: string; check?: string; arm?: string; verdict?: string; summary?: string; detail?: string }>;
   not_run: Array<{ test_id?: string; reason?: string }>;
@@ -311,6 +315,7 @@ export type TerminalDecisionView = {
 
 export type FinalOutputsView = {
   release: FinalReleaseView | null;
+  lab_delivery?: { request_id: string; package_id?: string; state: string } | null;
   lab_report: FinalLabReportView | null;
   terminal_decision: TerminalDecisionView;
   run_record: {
