@@ -612,11 +612,13 @@ def next_work(host, task_id):
                         final_contract=node['final_contract'],
                         generation=attempt_generation(host, task_id, node, graph),
                         inputs=resolved_inputs,
-                        **({'pack_inspection': frozen['pack_inspection']} if frozen and 'pack_inspection' in frozen else {}),
                         limits_left=remaining_limits(host, task_id, key, contract_node.get('node_limits', {})),
                         authority_ceiling=contract_node.get('authority_ceiling', {}),
                         hands_to=contract_node['hands_to'],
                         **({'briefing': contract_node['briefing']} if contract_node.get('briefing') else {}))
+            if frozen and (pack_inspection := frozen.get('pack_inspection')):
+                item['pack_inspection'] = dict(
+                    pack_inspection, call_inputs={'pack': pack_inspection['workspace_path']})
             if finalized:
                 if failure := latest_failure(host, task_id, node):
                     waiting[key] = 'awaiting scheduler repair: ' + failure['reason']

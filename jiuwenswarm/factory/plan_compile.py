@@ -664,6 +664,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         )
         if pack_inspection:
             entry['work']['capability'] = PACK_CAPABILITY
+            entry['briefing']['how_to_fill'] = [
+                'Use the pack_inspection.call_inputs supplied with the frozen dispatch. '
+                'The locator is relative to the Factory workspace.'
+            ]
             derive(key, 'read_only_pack_operation', 'Bind inspect_pack only to the declared publisher, receiver and locator inputs.')
         if not entry['predecessors']:
             entry.pop('predecessors')
