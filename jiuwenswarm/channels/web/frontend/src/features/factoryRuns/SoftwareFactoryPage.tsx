@@ -1177,6 +1177,15 @@ function IntentCompilerStage({
   );
 }
 
+const labNumberFormat = new Intl.NumberFormat('en', { maximumFractionDigits: 3 });
+
+function formatLabMeasurement(value: number, unit = '') {
+  if (unit === 'bytes') {
+    return `${labNumberFormat.format(value / 2 ** 30)} GiB`;
+  }
+  return `${labNumberFormat.format(value)}${unit ? ` ${unit}` : ''}`;
+}
+
 function SchedulerStage({
   selectedRunId,
   incomingPlanId,
@@ -1757,106 +1766,6 @@ function SchedulerStage({
                     )}
                   </div>
 
-                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1`) */}
-                  <div className="sf-deliverable-box" data-testid="sf-final-lab-report">
-                    <h4>
-                      <span>{t('softwareFactory.scheduler.finalDeliverables.labTitle')}</span>
-                      {finalOutputs.lab_report ? (
-                        <span
-                          className={`planner-badge ${
-                            finalOutputs.lab_report.verdict === 'pass'
-                              ? 'is-good'
-                              : finalOutputs.lab_report.verdict === 'fail'
-                                ? 'is-bad'
-                                : 'is-warn'
-                          }`}
-                        >
-                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
-                        </span>
-                      ) : (
-                        <span className="planner-badge">
-                          {labDelivery
-                            ? t(`softwareFactory.scheduler.finalDeliverables.labStates.${labDelivery.state}`, {
-                                defaultValue: labDelivery.state
-                              })
-                            : t('softwareFactory.scheduler.finalDeliverables.labAwaiting')}
-                        </span>
-                      )}
-                    </h4>
-                    {labDelivery && (
-                      <small className="factory-muted" data-testid="sf-lab-request-id">
-                        {t('softwareFactory.scheduler.finalDeliverables.labRequest')} <code>{labDelivery.request_id}</code>
-                      </small>
-                    )}
-                    {finalOutputs.lab_report ? (
-                      <>
-                        {finalOutputs.lab_report.summary && (
-                          <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
-                        )}
-                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
-                          <div style={{ overflowX: 'auto' }}>
-                            <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
-                              <thead>
-                                <tr>
-                                  {showMetricRequest && (
-                                    <th>{t('softwareFactory.scheduler.finalDeliverables.labWorkload')}</th>
-                                  )}
-                                  <th>{t('softwareFactory.scheduler.finalDeliverables.labArm')}</th>
-                                  {finalOutputs.lab_report.metrics.map((m) => (
-                                    <th key={m}><code>{m}</code></th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {labMetricGroups.flatMap(({ request, per_arm_metrics: perArm }) =>
-                                  Object.entries(perArm).map(([arm, metrics]) => (
-                                    <tr key={JSON.stringify([request, arm])}>
-                                      {showMetricRequest && (
-                                        <td>
-                                          {request ?? t('softwareFactory.scheduler.finalDeliverables.labWholeRun')}
-                                        </td>
-                                      )}
-                                      <td><code>{arm}</code></td>
-                                      {labReport?.metrics.map((metric) => {
-                                        const cell = metrics[metric];
-                                        return (
-                                          <td key={metric}>
-                                            {cell?.value != null
-                                              ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
-                                              : '—'}
-                                          </td>
-                                        );
-                                      })}
-                                    </tr>
-                                  ))
-                                )}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                        {finalOutputs.lab_report.checks.length > 0 && (
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                            {finalOutputs.lab_report.checks.map((chk, idx) => (
-                              <span
-                                key={`${chk.test_id}-${chk.check}-${idx}`}
-                                className={`planner-badge ${
-                                  chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
-                                }`}
-                              >
-                                {chk.check ?? chk.test_id}
-                                {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <small className="factory-muted">
-                        {t('softwareFactory.scheduler.finalDeliverables.labReportPending')}
-                      </small>
-                    )}
-                  </div>
-
                   {/* 3. Audit Ledger & Causal Footage Links */}
                   <div className="sf-deliverable-box" data-testid="sf-final-audit-links">
                     <h4>
@@ -1919,6 +1828,108 @@ function SchedulerStage({
                         factory.run-record/2
                       </a>
                     </div>
+                  </div>
+
+                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1`) */}
+                  <div className="sf-deliverable-box sf-deliverable-lab" data-testid="sf-final-lab-report">
+                    <h4>
+                      <span>{t('softwareFactory.scheduler.finalDeliverables.labTitle')}</span>
+                      {finalOutputs.lab_report ? (
+                        <span
+                          className={`planner-badge ${
+                            finalOutputs.lab_report.verdict === 'pass'
+                              ? 'is-good'
+                              : finalOutputs.lab_report.verdict === 'fail'
+                                ? 'is-bad'
+                                : 'is-warn'
+                          }`}
+                        >
+                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
+                        </span>
+                      ) : (
+                        <span className="planner-badge">
+                          {labDelivery
+                            ? t(`softwareFactory.scheduler.finalDeliverables.labStates.${labDelivery.state}`, {
+                                defaultValue: labDelivery.state
+                              })
+                            : t('softwareFactory.scheduler.finalDeliverables.labAwaiting')}
+                        </span>
+                      )}
+                    </h4>
+                    {labDelivery && (
+                      <small className="factory-muted" data-testid="sf-lab-request-id">
+                        {t('softwareFactory.scheduler.finalDeliverables.labRequest')} <code>{labDelivery.request_id}</code>
+                      </small>
+                    )}
+                    {finalOutputs.lab_report ? (
+                      <>
+                        {finalOutputs.lab_report.summary && (
+                          <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
+                        )}
+                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
+                          <div style={{ overflowX: 'auto' }}>
+                            <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
+                              <thead>
+                                <tr>
+                                  {showMetricRequest && (
+                                    <th>{t('softwareFactory.scheduler.finalDeliverables.labWorkload')}</th>
+                                  )}
+                                  <th>{t('softwareFactory.scheduler.finalDeliverables.labArm')}</th>
+                                  {finalOutputs.lab_report.metrics.map((m) => (
+                                    <th key={m}>
+                                      {t(`softwareFactory.scheduler.finalDeliverables.labMetrics.${m}`, {
+                                        defaultValue: m,
+                                      })}
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {labMetricGroups.flatMap(({ request, per_arm_metrics: perArm }) =>
+                                  Object.entries(perArm).map(([arm, metrics]) => (
+                                    <tr key={JSON.stringify([request, arm])}>
+                                      {showMetricRequest && (
+                                        <td>
+                                          {request ?? t('softwareFactory.scheduler.finalDeliverables.labWholeRun')}
+                                        </td>
+                                      )}
+                                      <td><code>{arm}</code></td>
+                                      {labReport?.metrics.map((metric) => {
+                                        const cell = metrics[metric];
+                                        return (
+                                          <td key={metric} className="sf-lab-metric-value">
+                                            {cell?.value == null ? '—' : formatLabMeasurement(cell.value, cell.unit)}
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  ))
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                        {finalOutputs.lab_report.checks.length > 0 && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                            {finalOutputs.lab_report.checks.map((chk, idx) => (
+                              <span
+                                key={`${chk.test_id}-${chk.check}-${idx}`}
+                                className={`planner-badge ${
+                                  chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
+                                }`}
+                              >
+                                {chk.check ?? chk.test_id}
+                                {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <small className="factory-muted">
+                        {t('softwareFactory.scheduler.finalDeliverables.labReportPending')}
+                      </small>
+                    )}
                   </div>
                 </div>
               </div>

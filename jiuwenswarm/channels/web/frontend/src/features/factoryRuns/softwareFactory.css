@@ -442,8 +442,24 @@
 
 .sf-deliverables-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+.sf-deliverable-lab {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.sf-lab-metric-value {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 720px) {
+  .sf-deliverables-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .sf-deliverable-box {

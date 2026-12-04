@@ -5502,6 +5502,7 @@
         "labArm": "Arm",
         "labWholeRun": "Whole run",
         "labReportPending": "Benchmark measurements and checks appear when Factory validates the Lab report.",
+        "labMetrics": { "ttft": "Time to first token", "decode": "Decode throughput", "peak_memory": "Peak container memory" },
         "labStates": {"requested": "Sent to Lab", "accepted": "Accepted by Lab", "running": "Lab running", "reported": "Report received", "failed": "Lab failed", "rejected": "Lab rejected", "cancel_requested": "Cancellation requested", "cancelled": "Lab cancelled"},
         "auditTitle": "Audit Ledger & Causal Footage"
       }
