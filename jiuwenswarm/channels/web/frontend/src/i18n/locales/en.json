@@ -5273,6 +5273,11 @@
   },
   "softwareFactory": {
     "taskView": {
+      "input": "Input",
+      "output": "Output",
+      "compiled": "Submitted intent",
+      "recordedInput": "Recorded task contract",
+      "recordedPlan": "Recorded input graph",
       "reference": "Stock MXFP4 control",
       "decode": "Decode throughput",
       "peak": "Peak container memory",

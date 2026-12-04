@@ -113,6 +113,9 @@ export function SchedulerActivity({ runId, nodes, selectedId, running }: {
                       <td>{event.state || '—'}</td>
                       <td>{duration(event.seconds)}</td>
                     </tr>
+                    {event.patch && <tr data-testid="sf-source-diff">
+                      <td colSpan={all ? 5 : 4}><pre className="sf-activity-diff">{event.patch}</pre></td>
+                    </tr>}
                     {event.change?.replacements?.length && event.state === 'succeeded' ? (
                       <tr data-testid="sf-source-diff">
                         <td colSpan={all ? 5 : 4}>

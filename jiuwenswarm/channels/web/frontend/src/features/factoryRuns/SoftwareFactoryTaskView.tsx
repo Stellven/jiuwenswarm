@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { plannerApi, type PlanDetail } from './planner/plannerApi';
 import {
-  intentApi, schedulerApi, type IntentDetail, type ScheduledRunSummary,
+  intentApi, schedulerApi, type IntentDetail, type ScheduledRunDetail, type SchedulerInputPlan,
 } from './softwareFactoryApi';
 import { factoryTaskHref, type FactoryTaskTab } from './softwareFactoryNav';
 import { GraphViewer } from './views/GraphViewer';
@@ -19,25 +19,31 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
   const k = 'softwareFactory.taskView';
   const [intent, setIntent] = useState<IntentDetail>();
   const [plan, setPlan] = useState<PlanDetail>();
-  const [run, setRun] = useState<ScheduledRunSummary>();
+  const [run, setRun] = useState<ScheduledRunDetail>();
+  const [input, setInput] = useState<SchedulerInputPlan>();
   const [error, setError] = useState('');
 
   useEffect(() => {
     let active = true;
     const refresh = async () => {
       try {
-        const [upstream, plans, runs] = await Promise.all([
-          intentApi.detail(intentId),
-          plannerApi.runs(),
-          schedulerApi.runs(),
+        const runs = await schedulerApi.runs();
+        const direct = runs.runs.find((row) => row.run_id === intentId);
+        const sourceIntent = direct ? direct.source_intent_id : intentId;
+        const scheduler = direct ?? runs.runs.find((row) => row.source_intent_id === intentId);
+        const [upstream, plans, current, original] = await Promise.all([
+          sourceIntent ? intentApi.detail(sourceIntent) : undefined,
+          sourceIntent ? plannerApi.runs() : undefined,
+          scheduler ? schedulerApi.detail(scheduler.run_id) : undefined,
+          scheduler && !sourceIntent ? schedulerApi.inputPlan(scheduler.run_id) : undefined,
         ]);
-        const scheduler = runs.runs.find((row) => row.source_intent_id === intentId);
-        const planId = scheduler?.source_plan_id ?? plans.runs.find((row) => row.intent_run_id === intentId)?.id;
+        const planId = scheduler?.source_plan_id ?? plans?.runs.find((row) => row.intent_run_id === sourceIntent)?.id;
         const matchingPlan = planId ? await plannerApi.detail(planId) : undefined;
         if (!active) return;
         setIntent(upstream);
         setPlan(matchingPlan);
-        setRun(scheduler);
+        setRun(current);
+        setInput(original);
         setError('');
       } catch (err) {
         if (active) setError(String(err instanceof Error ? err.message : err));
@@ -51,12 +57,22 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
     };
   }, [intentId]);
 
-  const graph = tab === 'plan' && plan?.graph && detectGraph(plan.graph);
+  const seedGraph = input ? { nodes: input.seed.patch.add } : null;
+  const planGraph = plan?.graph ?? seedGraph;
+  const graph = tab === 'plan' && planGraph && detectGraph(planGraph);
+  const originalTask = input?.contract ?? run?.task;
+  const rawObjective = originalTask?.purpose ?? originalTask?.objective;
+  const objective = typeof intent?.request?.description === 'string' ? intent.request.description
+    : typeof rawObjective === 'string' ? rawObjective : null;
+  const lab = run?.final_outputs?.lab_report;
+  const inputKind = intent ? t(`${k}.compiled`) : t(`${k}.recordedInput`);
+  const output = lab?.valid ? `${lab.verdict ?? lab.outcome} · ${lab.request_id}`
+    : t(`${k}.waitingResults`);
 
   return (
     <div className="sf-studio" data-testid="sf-task-view">
       <header className="sf-task-view-header">
-        <h1>{intent?.status.request_id || intentId}</h1>
+        <h1>{intent?.status.request_id || run?.task_id || intentId}</h1>
         <nav aria-label={t(`${k}.tabs`)}>
           {tabs.map((name) => (
             <a key={name} href={factoryTaskHref(intentId, name)} className="planner-btn"
@@ -65,16 +81,22 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
             </a>
           ))}
         </nav>
+        <dl className="sf-task-io" data-testid="sf-task-input-output">
+          <div><dt>{t(`${k}.input`)}</dt><dd><a href={factoryTaskHref(intentId)}>{inputKind}</a></dd></div>
+          <div><dt>{t(`${k}.output`)}</dt><dd><a href={factoryTaskHref(intentId, 'results')}>{output}</a></dd></div>
+        </dl>
       </header>
       {error && <p className="factory-error" role="alert">{error}</p>}
       {tab === 'intent' && (
         <section className="sf-card sf-task-view-panel" data-testid="sf-task-intent">
           <h2>{t(`${k}.intent`)}</h2>
-          <p>{intent?.status.state ?? t(`${k}.loading`)}</p>
+          <p>{intent?.status.state ?? (originalTask ? t(`${k}.recordedInput`) : t(`${k}.loading`))}</p>
           {intent?.status.error && <p role="alert">{intent.status.error}</p>}
-          {typeof intent?.request?.description === 'string' && (
-            <p className="sf-task-intent-description">{intent.request.description}</p>
-          )}
+          {objective && <p className="sf-task-intent-description">{objective}</p>}
+          {input && run && <>
+            <a className="planner-btn" href={schedulerApi.inputPlanUrl(run.run_id)}>{t(`${k}.contract`)}</a>
+            <pre className="sf-code-block">{JSON.stringify(input.contract, null, 2)}</pre>
+          </>}
           {intent?.contract_yaml && <>
             <a className="planner-btn" href={intentApi.contractYamlUrl(intentId)}>{t(`${k}.contract`)}</a>
             <pre className="sf-code-block">{intent.contract_yaml}</pre>
@@ -84,7 +106,7 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
       {tab === 'plan' && (
         <section className="sf-card sf-task-view-panel" data-testid="sf-task-plan">
           <h2>{t(`${k}.plan`)}</h2>
-          <p>{plan?.status.state ?? t(`${k}.waitingPlan`)}</p>
+          <p>{plan?.status.state ?? (input ? t(`${k}.recordedPlan`) : t(`${k}.waitingPlan`))}</p>
           {plan?.status.error && <p role="alert">{plan.status.error}</p>}
           {plan?.verification?.passed && <p>{t(`${k}.planVerified`)}</p>}
           {graph && <div className="factory-planner-graph"><GraphViewer graph={graph} /></div>}

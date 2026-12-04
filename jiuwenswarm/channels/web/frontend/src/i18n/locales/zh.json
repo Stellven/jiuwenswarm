@@ -5269,6 +5269,11 @@
   },
   "softwareFactory": {
     "taskView": {
+      "input": "输入",
+      "output": "输出",
+      "compiled": "已提交意图",
+      "recordedInput": "已记录任务合约",
+      "recordedPlan": "原始任务图",
       "reference": "原版 MXFP4 对照",
       "decode": "解码吞吐量",
       "peak": "容器峰值内存",

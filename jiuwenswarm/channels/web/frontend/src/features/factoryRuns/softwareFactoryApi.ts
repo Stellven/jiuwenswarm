@@ -570,6 +570,12 @@ export const intentApi = {
     }),
 };
 
+export type SchedulerInputPlan = {
+  task_id: string;
+  seed: { rev: number; patch: JsonRecord };
+  contract: JsonRecord | null;
+};
+
 export type ScheduledRunActivity = {
   started: number;
   ended: number | null;
@@ -585,6 +591,7 @@ export type ScheduledRunActivity = {
     reason?: string | string[] | null;
     receipt?: string | null;
     change?: { path?: string; replacements?: { old: string; new: string }[] };
+    patch?: string;
   }[];
 };
 
@@ -594,6 +601,9 @@ export const schedulerApi = {
   detail: (runId: string) => fetchJson<ScheduledRunDetail>('/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}`),
   activity: (runId: string) => fetchJson<ScheduledRunActivity>(
     '/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}/activity`,
+  ),
+  inputPlan: (runId: string) => fetchJson<SchedulerInputPlan>(
+    '/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}/input-plan`,
   ),
   inputPlanUrl: (runId: string) =>
     `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/input-plan`,

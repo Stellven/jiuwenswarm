@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from jiuwenswarm.factory.scheduler_actions import END_KIND
+from jiuwenswarm.factory.store import NotFound
 
 
 def _actor_calls(store, task_id, node_ids):
@@ -107,6 +108,12 @@ def activity(store, task_id, node_ids):
                     if isinstance(change, dict):
                         events.append(dict(row, id=f'{obs_id}:{action}:{index}', label=f'graph_{action}',
                                            node_id=change.get('node_id'), reason=change.get('reason')))
+        if kind == 'source_diff' and value.get('patch_artifact'):
+            try:
+                patch = store.artifact_bytes(task_id, value['patch_artifact'])
+                row['patch'] = patch[:65536].decode('utf-8', errors='replace')
+            except NotFound:
+                pass
         if kind in {'lab_request', 'lab_status', 'lab_report', 'lab_reference_report', 'lab_ab_comparison'}:
             row['subject'] = value.get('request_id')
         if kind == END_KIND:

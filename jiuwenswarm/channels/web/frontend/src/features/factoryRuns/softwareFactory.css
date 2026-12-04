@@ -719,3 +719,25 @@
   white-space: pre-wrap;
   max-width: 95ch;
 }
+
+.sf-task-io {
+  display: flex;
+  gap: 20px;
+  flex-wrap: wrap;
+  width: 100%;
+  margin: 0;
+  font-size: 12px;
+}
+
+.sf-task-io div {
+  display: flex;
+  gap: 8px;
+}
+
+.sf-task-io dt {
+  font-weight: 600;
+}
+
+.sf-task-io dd {
+  margin: 0;
+}
