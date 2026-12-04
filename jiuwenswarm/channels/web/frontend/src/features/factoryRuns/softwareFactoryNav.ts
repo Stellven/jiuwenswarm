@@ -23,6 +23,7 @@ export type FactoryEntry =
       runId?: string;
       tab?: PlannerTab;
     }
+  | { view: 'softwareFactoryTasks' }
   | { view: 'softwareFactoryTask'; intentId: string; taskTab: FactoryTaskTab }
   | LegacyFactoryEntry
   | { view: 'capsuleSwarm'; swarmRunId?: string };
@@ -68,6 +69,10 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
     } catch {
       return undefined;
     }
+  }
+
+  if (/^#\/?(?:software-)?factory(?:\/tasks)?\/?$/.test(hash)) {
+    return { view: 'softwareFactoryTasks' };
   }
 
   const taskMatch = /^#\/?(?:software-)?factory\/task\/([^/?#]+)(?:\/(intent|plan|scheduler|results))?\/?$/.exec(hash);

@@ -48,6 +48,7 @@ import {
   type SchedulerMode,
 } from './softwareFactoryApi';
 import { SchedulerActivity } from './SchedulerActivity';
+import { SoftwareFactoryTaskList } from './SoftwareFactoryTaskList';
 import { SoftwareFactoryTaskView } from './SoftwareFactoryTaskView';
 import { ScheduledTaskGraph } from './ScheduledTaskGraph';
 import './factoryRuns.css';
@@ -263,6 +264,8 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
     },
     [handleSendToScheduler],
   );
+
+  if (entry?.view === 'softwareFactoryTasks') return <SoftwareFactoryTaskList />;
 
   if (entry?.view === 'softwareFactoryTask') {
     return (

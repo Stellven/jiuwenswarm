@@ -741,3 +741,34 @@
 .sf-task-io dd {
   margin: 0;
 }
+
+.sf-task-directory {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.sf-task-directory li {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(160px, auto) auto;
+  gap: 16px;
+  align-items: center;
+  padding: 12px 8px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.sf-task-directory time {
+  text-align: right;
+  font-size: 12px;
+}
+
+@media (max-width: 720px) {
+  .sf-task-directory li {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+
+  .sf-task-directory time {
+    text-align: left;
+  }
+}

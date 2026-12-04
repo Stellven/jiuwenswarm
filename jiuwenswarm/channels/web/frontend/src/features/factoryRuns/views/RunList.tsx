@@ -48,7 +48,7 @@ export function FactoryRunList({
       {(() => {
         const render = (items: typeof entries): ReactNode => items.map(({ run, source, shortId }) => {
         const demoDate = listView === 'demo' && run.contract_demo;
-        const seconds = demoDate ? run.created : run.updated;
+        const seconds = run.created ?? run.updated;
         const timestamp = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
           ? new Date(seconds * 1000)
           : null;

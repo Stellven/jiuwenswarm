@@ -156,7 +156,7 @@ function FactoryReplay({ entry, engineViewer }: FactoryRunsProps) {
     if (!background) setCatalogLoading(true);
     try {
       const result = await factoryApi.list();
-      const runs = [...result.runs].sort((a, b) => b.updated - a.updated);
+      const runs = [...result.runs].sort((a, b) => (b.created ?? b.updated) - (a.created ?? a.updated));
       setListing({ ...result, runs });
       const firstDemo = runs.filter((run) => run.demo).sort((a, b) => (a.demo_order ?? 0) - (b.demo_order ?? 0))[0];
       setSelected((old) => old || contractDemoRuns(runs)[0]?.id || (engineViewer ? firstDemo?.id : undefined) || runs.find((run) => run.featured)?.id || firstDemo?.id || runs[0]?.id || '');

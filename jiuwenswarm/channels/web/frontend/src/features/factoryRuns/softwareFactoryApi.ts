@@ -607,6 +607,9 @@ export const schedulerApi = {
   ),
   inputPlanUrl: (runId: string) =>
     `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/input-plan`,
+  runRecord: (runId: string) => fetchJson<JsonRecord>(
+    '/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}/run-record`,
+  ),
   runRecordUrl: (runId: string) =>
     `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/run-record?download=true`,
   initFromPlan: (

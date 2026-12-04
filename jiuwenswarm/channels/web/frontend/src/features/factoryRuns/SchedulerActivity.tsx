@@ -5,6 +5,7 @@ import {
   type ScheduledNodeView,
   type ScheduledRunActivity,
 } from './softwareFactoryApi';
+import { InlineJsonEvidence } from './views/InlineJsonEvidence';
 
 function duration(seconds?: number | null) {
   if (seconds == null) return '—';
@@ -59,8 +60,11 @@ export function SchedulerActivity({ runId, nodes, selectedId, running }: {
     <section data-testid="sf-run-activity" className="sf-card">
       <div className="sf-run-activity-header">
         <h3 className="sf-taskgraph-title">{t(`${k}.title`)}</h3>
-        <a className="planner-btn" href={schedulerApi.runRecordUrl(runId)}>{t(`${k}.record`)}</a>
+
       </div>
+      <InlineJsonEvidence key={runId} label={t('softwareFactory.taskView.viewRecord')}
+        load={() => schedulerApi.runRecord(runId)} download={schedulerApi.runRecordUrl(runId)}
+        testId="sf-inline-run-record" />
       {loadError && <p role="alert">{t(`${k}.unavailable`)}</p>}
       {data && (
         <>

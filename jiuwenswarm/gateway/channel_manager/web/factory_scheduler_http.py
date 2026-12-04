@@ -240,6 +240,7 @@ class FactorySchedulerService:
                 paused = run_pause.current(ctrl.store, tid)
                 finals = scheduler.recorded_finals(ctrl.store, tid)
                 running = self._controller_running(rid, ctrl)
+                created = ctrl.store.get_task(tid)['created']
             finally:
                 ctrl.store.close()
             rows.append({
@@ -247,7 +248,7 @@ class FactorySchedulerService:
                 'task_id': tid,
                 'home_name': folder.name,
                 'mode': meta.get('mode', 'rehearse'),
-                'created_at': meta.get('created_at'),
+                'created_at': meta.get('created_at') or created,
                 'source_plan_id': meta.get('source_plan_id'),
                 'source_intent_id': meta.get('source_intent_id'),
                 'controller_running': running,

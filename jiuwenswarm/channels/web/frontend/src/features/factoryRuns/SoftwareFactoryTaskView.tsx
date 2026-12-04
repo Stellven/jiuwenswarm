@@ -72,7 +72,10 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
   return (
     <div className="sf-studio" data-testid="sf-task-view">
       <header className="sf-task-view-header">
-        <h1>{intent?.status.request_id || run?.task_id || intentId}</h1>
+        <div>
+          <a href="#factory/tasks">{t(`${k}.recent`)}</a>
+          <h1>{intent?.status.request_id || run?.task_id || intentId}</h1>
+        </div>
         <nav aria-label={t(`${k}.tabs`)}>
           {tabs.map((name) => (
             <a key={name} href={factoryTaskHref(intentId, name)} className="planner-btn"

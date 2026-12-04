@@ -1,6 +1,7 @@
 import { useId, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { schedulerApi, type ScheduledNodeView } from './softwareFactoryApi';
+import { InlineJsonEvidence } from './views/InlineJsonEvidence';
 
 const nodeWidth = 204;
 const nodeHeight = 72;
@@ -56,8 +57,7 @@ export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
     <section className="sf-card" data-testid="sf-scheduler-taskgraph">
       <div className="sf-run-activity-header">
         <h3 className="sf-taskgraph-title">{t('softwareFactory.scheduler.taskGraph.title')}</h3>
-        <a className="planner-btn" href={schedulerApi.inputPlanUrl(runId)} target="_blank"
-          rel="noreferrer" data-testid="sf-input-plan">{t('softwareFactory.scheduler.taskGraph.inputPlan')}</a>
+
       </div>
       <div className="sf-taskgraph-scroll" role="region" tabIndex={0}
         aria-label={t('softwareFactory.scheduler.taskGraph.dependencies')}>
@@ -117,6 +117,8 @@ export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
           })}
         </div>
       </div>
+      <InlineJsonEvidence key={runId} label={t('softwareFactory.taskView.viewPlan')}
+        load={() => schedulerApi.inputPlan(runId)} testId="sf-input-plan" />
     </section>
   );
 }
