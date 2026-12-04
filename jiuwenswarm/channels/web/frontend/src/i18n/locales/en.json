@@ -5273,6 +5273,11 @@
   },
   "softwareFactory": {
     "taskView": {
+      "currentState": "Current state",
+      "accepted": "Accepted",
+      "rejected": "Rejected",
+      "partial": "Partial",
+      "pending": "Pending",
       "openTask": "Open task",
       "plannerGraphJson": "View Planner graph JSON",
       "recent": "Recent tasks",

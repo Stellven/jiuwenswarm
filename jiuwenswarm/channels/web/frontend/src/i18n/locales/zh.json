@@ -5269,6 +5269,11 @@
   },
   "softwareFactory": {
     "taskView": {
+      "currentState": "当前状态",
+      "accepted": "已验收",
+      "rejected": "已拒绝",
+      "partial": "部分完成",
+      "pending": "待处理",
       "openTask": "打开任务",
       "plannerGraphJson": "查看计划器任务图 JSON",
       "recent": "最近任务",

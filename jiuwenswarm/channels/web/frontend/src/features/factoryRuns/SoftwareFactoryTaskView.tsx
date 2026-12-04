@@ -69,6 +69,10 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
   const inputKind = intent ? t(`${k}.compiled`) : t(`${k}.recordedInput`);
   const output = lab?.valid ? `${lab.verdict ?? lab.outcome} · ${lab.request_id}`
     : t(`${k}.waitingResults`);
+  const currentStatus = run?.final_outputs?.terminal_decision.status;
+  const runStatus = currentStatus
+    ? t(`${k}.${currentStatus}`, { defaultValue: currentStatus })
+    : t(`${k}.waitingScheduler`);
 
   return (
     <div className="sf-studio" data-testid="sf-task-view">
@@ -88,6 +92,10 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
         <dl className="sf-task-io" data-testid="sf-task-input-output">
           <div><dt>{t(`${k}.input`)}</dt><dd><a href={factoryTaskHref(intentId)}>{inputKind}</a></dd></div>
           <div><dt>{t(`${k}.output`)}</dt><dd><a href={factoryTaskHref(intentId, 'results')}>{output}</a></dd></div>
+          <div data-testid="sf-task-current-state">
+            <dt>{t(`${k}.currentState`)}</dt>
+            <dd aria-live="polite"><a href={factoryTaskHref(intentId, 'scheduler')}>{runStatus}</a></dd>
+          </div>
         </dl>
       </header>
       {error && <p className="factory-error" role="alert">{error}</p>}
