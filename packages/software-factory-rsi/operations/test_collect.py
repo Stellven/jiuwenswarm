@@ -87,6 +87,31 @@ def content_hashes(root):
 
 
 class CollectorTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Linux mount namespace layout")
+    def test_runtime_pid_uses_kernel_mounts_without_docker_or_proc_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            root, state, proc = base / "factory", base / "state", base / "proc"
+            for folder in (root, state, proc / "123", proc / "self"):
+                folder.mkdir(parents=True)
+            journal = state / "observer.sqlite"
+            journal.touch()
+            pid = base / "init.pid"
+            pid.write_text("123")
+            (proc / "123/cmdline").write_bytes(b"node\0rsi/cli/index.js\0observe\0--home\0/store\0--workspace\0/journal\0")
+            (proc / "self/mountinfo").write_text("1 0 8:0 / / ro - ext4 /dev/demo rw\n")
+            mounts = (f"3 2 8:0 {root} /store ro - ext4 /dev/demo rw\n"
+                      f"4 2 8:0 {state} /journal rw - ext4 /dev/demo rw\n")
+            table = proc / "123/mountinfo"
+            item = dict(id="observer", root=str(root), mount="/store", pid_file=str(pid), journal=str(journal))
+            for content, expected in [(mounts, True), (mounts.replace("/store ro", "/store rw"), False),
+                                      (mounts.replace(str(state), str(root)), False),
+                                      (mounts + f"5 2 8:0 {root} /alias rw - ext4 /dev/demo rw\n", False)]:
+                table.write_text(content)
+                self.assertEqual(collect.native_observer(item, proc)["read_only"], expected)
+            pid.write_text("999")
+            self.assertFalse(collect.native_observer(item, proc)["read_only"])
+
     def test_standalone_requires_named_read_only_observer_matching_root_and_task(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
