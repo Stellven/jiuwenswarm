@@ -57,6 +57,14 @@ def digest_of(document):
     return hashlib.sha256(canonical(document).encode()).hexdigest()
 
 
+def report_admission(receipt):
+    """Publish the admitted identities while keeping local staging paths on the Lab."""
+    public = {key: value for key, value in receipt.items() if key != 'transfer'}
+    if isinstance(public.get('pack'), dict):
+        public['pack'] = {key: value for key, value in public['pack'].items() if key != 'view'}
+    return public
+
+
 def _blob(path, name=None, media_type=None, role=None):
     sha, size = hash_file(path)
     row = dict(name=name or Path(path).name, sha256=sha, size=size)

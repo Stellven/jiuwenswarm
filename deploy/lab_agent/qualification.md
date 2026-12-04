@@ -2,6 +2,28 @@
 
 The Agent runs on the Spark. The Manager or the fixture receiver runs elsewhere and retrieves evidence over the control API. This document prepares one bounded experiment. The command that writes the request does not register a grant or contact the Agent.
 
+## Factory mailbox token-evidence smoke
+
+For an authorized, single ARM64 llama-server completion, the Manager first publishes the sealed request. On the target, the operator supplies a private JSON binding for that exact mailbox request. Use a regular binding file owned by the service user or root, readable by that service, with all group and other permissions cleared (for example, mode 0600).
+
+| Binding fields | Required values |
+| --- | --- |
+| `request_id`, `package_sha256` | Published request ID and SHA-256 of the complete package encoded with `jiuwenswarm.factory.lab_mailbox.canonical(package).encode()`. The package authorizes the specific image, model, argv, limits and generation settings. |
+| `hostname`, `device`, `lab` | Exact Spark hostname, operator-reserved GPU index and mailbox Lab identity. An optional `profile` overrides the legacy `spark-gb10` default. An optional `gpu_name` pins the device name. |
+| `mailbox`, `token_file` | Manager's HTTPS endpoint or loopback HTTP tunnel, and a private file containing the Lab role token. Use the endpoint receiving this request. |
+| `host_lock`, `state` | Existing absolute lock file shared by supervisors for the physical target and a durable, host-controlled state directory writable by the Agent. |
+| `expires_at`, `total_s`, `max_release_bytes`, `mem_available_floor_bytes` | Expiration timestamp with timezone, positive execution seconds, transfer size ceiling and minimum available host bytes. The sealed task and contract can tighten these limits. |
+
+The Spark service user needs its approved Docker daemon, NVIDIA runtime, accessible idle GPU, `nvidia-smi`, `tar`, and disk space for the release and evidence. The sealed image supplies its digest-bound engine, `curl`, `cat`, and `sha256sum`. The package must match the supported single-arm, single-request `tokens_present` workload, including one read-only GGUF mount, a loopback server, and positive CPU/memory limits with zero swap.
+
+From the same checkout revision as the receiving Manager, run once using the binding path supplied by the operator.
+
+```bash
+python -m deploy.lab_agent.stories_worker --binding "$LAB_OPERATOR_BINDING"
+```
+
+The worker reads the port, prompt, sampling settings, output cap and model pin from the sealed input. It checks the mounted model and the running executable and captures the native completion response. Report publication can resume after interruption using the same state directory and binding. Reopening the request cannot extend its original execution deadline or launch an additional inference. To qualify the actual run, collect and export the receipt, JSON report, Markdown and raw token evidence from Manager storage as described in [the Lab Manager guide](../../docs/architecture/factory/LAB-MANAGER.md#retrieve-the-complete-technical-report).
+
 ## Read-only host evidence
 
 Observed on the development host on 2026-11-30 using OS files, package metadata and tool version output. No GPU probe, container launch, image pull or build was used.

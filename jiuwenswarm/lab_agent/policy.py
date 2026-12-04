@@ -82,7 +82,7 @@ class Policy:
         return digest(identity)
 
     def scorer_digest(self):
-        files = ("adapters.py", "gsm8k.py")
+        files = ("adapters.py", "gsm8k.py", "token_evidence.py")
         if self.config["docker"].get("mode") == probe_contract.MODE:
             files = ("probe_contract.py", "docker_probe.py")
         return digest(

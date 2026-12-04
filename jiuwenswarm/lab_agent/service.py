@@ -493,7 +493,7 @@ def verify_received_report(request, report, manifest, objects=None):
     if report["request_sha256"] != payload_digest(request):
         raise ValueError("Report is for another request")
     files = validate_manifest(manifest, request["attempt_id"])
-    expected, missing, actual, seen = set(), set(), {}, set()
+    expected, missing, actual, recorded_rows = set(), set(), {}, {}
     required = {(c["arm"], c["id"]): c["required"] for c in request["cases"]}
     case_errors = report.get("case_errors", {})
     if not isinstance(case_errors, dict):
@@ -516,12 +516,12 @@ def verify_received_report(request, report, manifest, objects=None):
         for row in report[collection]:
             key = (row["arm"], row["case"], kind, row[kind])
             if (
-                key in seen
+                key in recorded_rows
                 or key not in expected
                 or any(row[f] != request[f] for f in ("attempt_id", "request_id"))
             ):
                 raise ValueError("Duplicate, unbound or unbacked observation")
-            seen.add(key)
+            recorded_rows[key] = row
             if row["status"] == "unavailable":
                 if key not in missing or not row.get("reason") or row.get("value") is not None:
                     raise ValueError("Invalid missing observation")
@@ -626,6 +626,6 @@ def verify_received_report(request, report, manifest, objects=None):
                     raise ValueError(f"Unscorable stored evidence for {c['arm']}/{c['id']}") from exc
                 for row in observations + checks:
                     field = "metric" if "metric" in row else "check"
-                    if actual.get((c["arm"], c["id"], field, row[field])) != row:
+                    if recorded_rows.get((c["arm"], c["id"], field, row[field])) != row:
                         raise ValueError("Returned summary disagrees with native evidence")
     return True

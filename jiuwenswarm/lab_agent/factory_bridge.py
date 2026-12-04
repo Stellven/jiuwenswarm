@@ -7,16 +7,19 @@ selection and acceptance. These pure functions neither authorize work nor post m
 from __future__ import annotations
 
 import hashlib
+from importlib.util import find_spec
 import json
+import math
+from statistics import fmean
 
-from .adapters import BENCHY_METRICS, HTTP_METRICS
+from .adapters import BENCHY_METRICS, HTTP_METRICS, native_token_errors
 from .assets import exact, require, sha, valid_id
 from .control_plan import CONTROL, REPORT_FILE, REPORT_SECTIONS, validate_probe_control
 from .docker_backend import engine_command
-from .evidence import manifest_digest, validate_manifest
+from .evidence import MAX_METADATA, manifest_digest, validate_manifest
 from .journal import canonical
 from .policy import asset_digests, pinned_image
-from . import probe_contract
+from . import gsm8k, probe_contract
 
 EXTENSION = "spark.agent-v1"
 # The native report retains the numerator definition for each of these factory ratios.
@@ -25,6 +28,16 @@ FACTORY_STATISTICS = {"fraction_correct": "ratio", "fraction_identical_to_first"
 
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _has_readable_reports():
+    """The pinned, pre-M2 Factory has neither receiving-side validation nor a Markdown renderer."""
+    if find_spec("jiuwenswarm.factory.lab_report_markdown") is not None:
+        return True
+    from jiuwenswarm.factory import lab_manager
+
+    require(not hasattr(lab_manager, "return_problems"), "Current Factory installation is missing its report renderer")
+    return False
 
 
 def dispatch_ids(package, idempotency_key):
@@ -141,14 +154,18 @@ def _native_plan(package, message, contract_bytes, idempotency_key):
             and [row["name"] for row in wanted.get("files", [])] == [REPORT_FILE],
             "Unsupported v0.4 evidence deliverables",
         )
-    elif (
-        wanted.get("sections")
-        or wanted.get("raw_samples")
-        or any(
-            row["name"] not in ("spark-report.json", "spark-manifest.json") for row in wanted.get("files", [])
-        )
-    ):
-        raise ValueError("unsupported factory deliverable")
+    else:
+        unknown_sections = set(wanted.get("sections", [])) - REPORT_SECTIONS
+        require(not unknown_sections, f"lab_task/deliverables/sections: unsupported {sorted(unknown_sections)}")
+        for row in wanted.get("files", []):
+            require(row["name"] in ("spark-report.json", "spark-manifest.json", "report.md"),
+                    f"lab_task/deliverables/files: unsupported file {row['name']!r}")
+            allowed = ("text/markdown", "text/plain") if row["name"] == "report.md" else ("application/json",)
+            media = row.get("media_type", allowed[0])
+            require(isinstance(media, str) and media.lower() in allowed,
+                    f"lab_task/deliverables/files/{row['name']}/media_type: expected {' or '.join(allowed)}")
+            if row["name"] == "report.md":
+                require(_has_readable_reports(), "The approved Markdown deliverable requires the M2 reporting modules")
     cases = ext["cases"]
     if len(task["tests"]) != len(cases):
         raise ValueError("incomplete test plan")
@@ -291,7 +308,13 @@ def _check_release(package, message, request, policy):
             "Invalid factory run record descriptor",
         )
         sections.add("run_record")
+    from . import profile_binding
     extensions = {EXTENSION}
+    diagnostic = any(case["adapter"] == "nsys" for case in request["cases"])
+    if diagnostic:
+        require(not probe and not controlled, "Infrastructure probes cannot authorize an engine capture")
+        profile_binding.validate(task, request, docker)
+        extensions.add(profile_binding.EXTENSION)
     if controlled:
         require(probe, "v0.4 fast screening requires the CPU infrastructure profile")
         sections.add("source")
@@ -306,8 +329,7 @@ def _check_release(package, message, request, policy):
         and document["contract"] == task["contract"]
         and set(package["subjects"]) == set(task["subjects"]) == {task["arms"][arm["id"]]["subject"]}
         and not task.get("steps")
-        and set(task["extensions"]) == extensions
-        and all(case["adapter"] != "nsys" for case in request["cases"]),
+        and set(task["extensions"]) == extensions,
         "Expected a sealed single-engine release with explicit Spark tests and no additional build or capture",
     )
     engine = document["engine"]
@@ -484,7 +506,179 @@ def to_agent_request(package, message, contract_bytes, *, idempotency_key, admis
     return request
 
 
-def factory_report(package, native_request, report, manifest, *, control_evidence=None):
+def native_token_problems(report, package, read_file):
+    """Verify native per-token claims on receipt, even when raw metric samples weren't requested."""
+    task = package["lab_task"]
+    problems = []
+    claimed = [row for row in report["checks"] if row["check"] == "tokens_present" and row["verdict"] != "not_run"]
+    if not claimed:
+        return problems  # Ordinary contract validation checks explicit incomplete/failed coverage.
+    try:
+        cases = {case["id"]: case for case in task["extensions"][EXTENSION]["cases"]}
+        specs = {item["id"]: item for item in package["contract"]["document"]["workload"]["requests"]}
+        attempt_id = task["extensions"][EXTENSION]["attempt_id"]
+        manifest = json.loads(read_file("spark-manifest.json", MAX_METADATA))
+        inventory = validate_manifest(manifest, attempt_id)
+        data = read_file("spark-report.json", MAX_METADATA)
+        native = json.loads(data)
+        require(_digest(data) == inventory["report.json"]["sha256"] and len(data) == inventory["report.json"]["size"]
+                and native.get("schema") == "spark-agent.report/1" and native.get("report_validity") == "valid"
+                and native.get("request_id") == report["request_id"] and native.get("attempt_id") == attempt_id
+                and native.get("package_sha256") == _digest(canonical(package))
+                and native.get("contract_sha256") == package["contract"]["sha256"],
+                "tokens_present: native report differs from the sealed request or manifest")
+        positions = {row["name"]: (i, row) for i, row in enumerate(manifest["artifacts"])}
+        for claim in claimed:
+            case = cases[claim["test_id"]]
+            arm, config = case["arm"], case["config"]
+            spec = specs[case["id"]]
+            require(case["adapter"] == "smoke" and "tokens_present" in case["checks"]
+                    and arm == claim.get("arm") and spec["params"] == config,
+                    "tokens_present: case, request or arm differs from the sealed smoke")
+            index, ref = positions[f"{arm}/{case['id']}/response.json"]
+            data = read_file(f"artifact-{index:04d}", 1 << 20)
+            require(len(data) == ref["size"] and _digest(data) == ref["sha256"],
+                    "tokens_present: response differs from its native manifest entry")
+            errors = native_token_errors(json.loads(data), config,
+                                         exact_count=spec.get("expect", {}).get("generated_tokens"))
+            if errors:
+                problems.extend(f"checks/{case['id']}/tokens_present: {error}" for error in errors)
+            elif claim["verdict"] != "pass":
+                problems.append(f"checks/{case['id']}/tokens_present: native evidence supports pass")
+    except ValueError as exc:
+        problems.append(f"checks/tokens_present: {exc}")
+    except (KeyError, AttributeError, OSError, TypeError, IndexError, RecursionError) as exc:
+        problems.append(f"checks/tokens_present: native response evidence unavailable ({type(exc).__name__})")
+    return problems
+
+
+def _model_samples(case, inventory, open_artifact):
+    """Recover ordered observations from the sealed files the native scorers used."""
+    adapter = case["adapter"]
+    filename = {
+        "smoke": "response.json", "nsys": "response.json", "llama-benchy": "benchy.json",
+        "infer-check": "determinism.json", "gsm8k": "gsm8k.jsonl", probe_contract.ADAPTER: "output.txt",
+    }.get(adapter)
+    location = f"{case['arm']}/{case['id']}/{filename}"
+    where = f"results/{case['id']}/samples"
+    ref = inventory.get(location)
+    require(filename and ref, f"{where}: missing sealed sample source for {adapter}")
+    if adapter == probe_contract.ADAPTER:
+        return location, {"output_bytes": [ref["size"]]}
+    limit = gsm8k.MAX_ROWS * 65536 if adapter == "gsm8k" else 1 << 20
+    require(ref["size"] <= limit and open_artifact is not None, f"{where}: raw file oversized or unavailable")
+    with open_artifact(ref) as stream:
+        data = stream.read(ref["size"] + 1)
+    require(len(data) == ref["size"] and _digest(data) == ref["sha256"], f"{where}: raw file size or digest mismatch")
+    try:
+        if adapter == "gsm8k":
+            lines = data.split(b"\n", gsm8k.MAX_ROWS + 1)
+            if lines[-1] == b"":
+                lines.pop()
+            require(len(lines) == len(case["config"]["samples"]), "wrong number of GSM8K records")
+            records = [json.loads(line) for line in lines]
+            gsm8k.score(records, case["config"])  # Validate row identities, ordering and stored per-example scores.
+            return location, {"accuracy": [int(row["score"]["correct"]) for row in records]}
+        content = json.loads(data)
+        if adapter == "llama-benchy":
+            run, = content["benchmarks"]
+            return location, {
+                metric: run[BENCHY_METRICS[metric][0]]["values"] for metric in case["metrics"]
+            }
+        if adapter == "infer-check":
+            texts = [sample["text"] for sample in content["samples"]]
+            require(texts and all(isinstance(text, str) and text for text in texts), "missing repeated response")
+            return location, {"determinism_score": [int(text == texts[0]) for text in texts]}
+        response = content["response"]
+        return location, {
+            "input_tokens": [response["tokens_evaluated"]], "output_tokens": [response["tokens_predicted"]],
+            "latency_s": [content["latency_s"]],
+        }
+    except (TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise ValueError(f"{where}: malformed {filename} for {adapter}") from exc
+
+
+def _model_sections(wanted, request, native, body):
+    sections = {}
+    if "setup" in wanted:
+        engines = ", ".join(f"{arm['id']} image {arm['engine_image']}, model asset {arm.get('model', 'not requested')}"
+                            for arm in request["arms"])
+        runtime = native.get("runtime", {})
+        require(isinstance(runtime, dict), "sections/setup: invalid native runtime record")
+        backend = runtime.get("backend") or "unavailable"
+        sections["setup"] = (
+            f"Target {request['target']}. Attempt {request['attempt_id']}. Requested arms: {engines}. "
+            f"Reported backend: {backend}. See spark-report.json for verified inputs, runtime and budgets."
+        )
+    if "results" in wanted:
+        sections["results"] = (
+            f"Execution {native['execution_outcome']}. Returned {len(body['results'])} metric rows and "
+            f"{len(body['checks'])} check verdicts. spark-manifest.json names each native file. "
+            "Its artifact index identifies the corresponding numbered attachment."
+        )
+    if "deviations" in wanted:
+        deviations = [native["reason"]] if native.get("reason") else []
+        deviations.extend(f"{row['test_id']}: {row['reason']}" for row in body["not_run"])
+        deviations.extend(f"{row['test_id']}: {row['check']} failed." for row in body["checks"] if row["verdict"] == "fail")
+        if native["execution_outcome"] != "completed":
+            deviations.append(f"Execution outcome: {native['execution_outcome']}.")
+        if native.get("cleanup_status") != "clean" or native.get("machine_readiness") != "ready":
+            deviations.append(f"Cleanup: {native.get('cleanup_status', 'unavailable')}. "
+                              f"Machine readiness: {native.get('machine_readiness', 'unavailable')}.")
+        sections["deviations"] = " ".join(deviations) or "No deviation recorded in the native report."
+    return sections
+
+
+def _match_samples(row, case, source, series):
+    """Match native coverage, units of aggregation and value to the same submitted case."""
+    samples = series.get(row["metric"])
+    config = case["config"]
+    expected_count = len(config["samples"]) if case["adapter"] == "gsm8k" else config.get("runs", 1)
+    aggregate = {
+        "gsm8k": "fraction_correct", "infer-check": "fraction_identical_to_first", "llama-benchy": "mean",
+    }.get(case["adapter"], "single")
+    where = f"results/{case['id']}/{row['metric']}/samples"
+    require(
+        row.get("raw_artifact") == source and row["arm"] == case["arm"] and row["aggregation"] == aggregate
+        and type(row.get("sample_count")) is int and isinstance(samples, list) and bool(samples)
+        and len(samples) == row["sample_count"] == expected_count,
+        f"{where}: source, aggregation or sample count differs from native observation or request",
+    )
+    try:
+        valid = all(type(value) in (int, float) and math.isfinite(value) for value in samples)
+        if aggregate == "single":
+            valid = valid and samples[0] == row["value"]
+        else:
+            valid = valid and math.isclose(fmean(samples), row["value"], rel_tol=1e-12)
+    except (TypeError, OverflowError):
+        valid = False
+    require(valid, f"{where}: saved samples differ from the native observation")
+    return samples
+
+
+def native_markdown_media(package, request):
+    """Use a readable document for sealed model runs and explicitly requested deliverables."""
+    task = package["lab_task"]
+    if CONTROL in task.get("extensions", {}):
+        return None
+    for ref in task.get("deliverables", {}).get("files", []):
+        if ref["name"] == "report.md":
+            return ref.get("media_type", "text/markdown")
+    if package.get("release") and request["cases"][0]["adapter"] != probe_contract.ADAPTER and _has_readable_reports():
+        return "text/markdown"
+    return None
+
+
+def native_markdown(body, package, native, manifest, open_artifact):
+    """Render the sender's view from the completed Factory envelope and native evidence."""
+    from jiuwenswarm.factory.lab_report_markdown import native_response_reader, render
+
+    files = {"spark-manifest.json": canonical(manifest), "spark-report.json": canonical(native)}
+    reader = native_response_reader(manifest, body["files"], lambda _, ref: open_artifact(ref), received=False)
+    return render(body, package, files, native_response=reader).encode("utf-8")
+
+
+def factory_report(package, native_request, report, manifest, *, control_evidence=None, open_artifact=None):
     """Project a verified native report onto factory.lab-report/1; retain exact native bytes as attachments.
 
     Attachment artifact-NNNN uses that zero-based position in the native manifest.
@@ -510,6 +704,13 @@ def factory_report(package, native_request, report, manifest, *, control_evidenc
     files.append(
         dict(name="spark-manifest.json", sha256=manifest_digest(manifest), size=len(canonical(manifest)))
     )
+    task = package["lab_task"]
+    controlled = CONTROL in task.get("extensions", {})
+    wanted = task.get("deliverables", {})
+    model_details = not controlled and (wanted.get("sections") or wanted.get("raw_samples"))
+    cases = {case["id"]: case for case in native_request["cases"]}
+    tests = {test["id"]: test for test in task["tests"]} if model_details else {}
+    sample_sets = {}
     results = []
     for row in report["observations"]:
         if row["status"] == "available":
@@ -526,12 +727,29 @@ def factory_report(package, native_request, report, manifest, *, control_evidenc
                     statistic=FACTORY_STATISTICS.get(row["aggregation"], row["aggregation"]),
                 )
             )
+            if not controlled and wanted.get("raw_samples"):
+                case = cases[row["case"]]
+                if case["id"] not in sample_sets:
+                    sample_sets[case["id"]] = _model_samples(case, inventory, open_artifact)
+                results[-1]["samples"] = _match_samples(row, case, *sample_sets[case["id"]])
+            if model_details:
+                requests = tests[row["case"]].get("requests", [])
+                if requests:
+                    require(requests == [row["case"]], "Model observation differs from assigned request")
+                    results[-1]["request"] = requests[0]
     checks = [
         dict(test_id=row["case"], check=row["check"], arm=row["arm"], verdict=row["status"])
         for row in report["checks"]
         if row["status"] in ("pass", "fail")
     ]
     not_run = {r["case"]: "See native missing inventory." for r in report["missing"]}
+    for row in report["missing"]:
+        if row.get("kind") == "check" and row["name"] == "tokens_present" and row.get("reason"):
+            not_run[row["case"]] = row["reason"]
+    if not controlled and wanted.get("sections"):
+        for row in report["missing"]:
+            if row.get("reason"):
+                not_run[row["case"]] = f"{row['kind']} {row['name']}: {row['reason']}"
     # Native case IDs are unique across the admitted request. A failed case can
     # still have its requested raw file in the manifest, even if scoring failed.
     for case in native_request["cases"]:
@@ -587,4 +805,6 @@ def factory_report(package, native_request, report, manifest, *, control_evidenc
             "results": summary,
             "deviations": report.get("reason") or "No deviation recorded.",
         }
+    elif wanted.get("sections"):
+        body["sections"] = _model_sections(wanted["sections"], native_request, report, body)
     return body

@@ -17,7 +17,7 @@ import pytest
 
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_http import MailboxServer, RemoteMailbox
-from jiuwenswarm.factory.lab_mailbox import Mailbox
+from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.lab_control.history import SQLiteHistoryStore
 from jiuwenswarm.factory.lab_control.interfaces import LabFeedback
@@ -356,12 +356,15 @@ def test_replayed_control_evidence_cannot_pass_new_request_same_proposal(control
     agent = system['agent']
     agent.accept(second['request_id'])
     assert agent.admit(second['request_id'], verify=True)['decision'] == 'admitted'
-    # A reconnecting/buggy runner posts the previous run's actual evidence bytes
-    # under a fresh, valid report envelope and fresh admission. No workload runs.
-    replay = deepcopy(previous['body'])
-    replay.pop('admission')
-    replay.pop('files')
     files = {row['name']: agent.mailbox.file_path(first['request_id'], row) for row in previous['files']}
+    with pytest.raises(MailboxError, match='package_id|request_id|lab_task_id'):
+        agent.report(second['request_id'], previous['body'], files)
+    assert agent.mailbox.thread(second['request_id'])['state'] == 'accepted'
+    # A buggy runner can also submit the old evidence bytes under a freshly
+    # correlated envelope. LabControl must still reject the old run identity.
+    replay = deepcopy(previous['body'])
+    for key in ('request_id', 'package_id', 'lab_task_id', 'admission'):
+        replay.pop(key)
     agent.report(second['request_id'], replay, files)
     assert system['manager'].report('control', second['request_id'])['valid'] is True
     rejected = system['control'].collect(second['run_id'])

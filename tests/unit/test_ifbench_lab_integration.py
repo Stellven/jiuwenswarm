@@ -238,7 +238,11 @@ def test_remaining_compact_manager_draft_accepts_mixed_request_metrics(tmp_path)
 def _remaining_process_alive(pid):
     # A terminated orphan may briefly remain a zombie until container init reaps it.
     path = Path(f'/proc/{pid}/stat')
-    return path.exists() and path.read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    try:
+        stat = path.read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] != 'Z'
 
 
 def _remaining_child_command(tmp_path):
@@ -632,6 +636,15 @@ def test_muse_nvfp4_baseline_sample_report_passes_schema_and_contract():
         'subjects': _sample_lab_task()['subjects'],
     }
     assert report_problems(sample, package) == []
+
+
+def test_ifbench_tool_coverage_uses_selected_workload_requests():
+    from jiuwenswarm.factory.lab_report_markdown import render
+    sample = json.loads(SAMPLE_REPORT_PATH.read_text())
+    view = render(sample, _package(), {})
+    for name in ('gsm8k_sample', 'ruler_sample', 'infer_check_sample', 'pp512_tg32'):
+        assert 'Requested workload `' + name + '`' in view
+    assert 'Tools outside this request' not in view
 
 
 def test_lab_adapter_cli_produces_valid_m2_report(tmp_path):

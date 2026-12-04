@@ -142,3 +142,87 @@ The first run also found a real defect, since fixed: Docker's containerd image s
 - The lab is trusted for its numbers. The lab manager checks that a report answers its package and that files match their digests; the mailbox directory and the server's tokens are the trust boundary.
 - The queue stand-in measures only what the factory lab queue records (reference parity, engagement checks, decode ms per token, A/B gate and ratio). It is not an independent lab.
 - `factory.lab_client` remains the planned path for testing. The lab manager reaches the same queue through the `queue` route, and reaches other machines through the mailbox.
+
+## Evidence-backed smoke reports and resumable collection
+
+The retained December 3 Stories260K demonstration verified publication. Its receipt identifies an intentionally empty Spark inbox with no consumer, zero inference calls and zero Lab messages. The separate assisted smoke and its rejected report are described in the operator findings. The raw rejection and the two original contract bundles were unavailable during this repair. The reporting tests reconstruct the two obligations separately using synthetic data. [Published retained-build receipt](https://github.com/Stellven/jiuwenswarm/blob/77e555299e67e108cfcf55b4d11149ebbdea787e/docs/architecture/factory/evidence/20261203-retained-build-handoff.json)
+
+| Stage | Evidence, ownership and limits |
+| --- | --- |
+| Seal | `LabManager.release` retains `factory.release/1` and its run record. `compose` checks the task, subjects and contract, and retains the exact `factory.lab-package/1`. The approved build and frozen delivery checks still apply. |
+| Publish | `send` persists the package/key/destination binding before contacting the mailbox. A staged package can exist without a Factory request message. Publication requires the matching message and attachment identities. Use the same package and key after a caller timeout. |
+| Observe execution | `accepted` records a Lab acknowledgment. Progress records what the Lab reported. Engine readiness, actual launch and completion require observations from the remote runner. An empty inbox history alone cannot establish consumer health. |
+| Gather and post | A command adapter reads its command’s output report and files. The native Spark projection retains its sealed manifest and measurement sources. `LabAgent.check_report` and `report` validate the serialized report and references. A sender with a state directory retains its validated envelope for replay. |
+| Receive | `LabManager.report` ingests verified bytes into Factory storage and records a correlated observation. It returns validity, field diagnostics and the experiment verdict. The capsule’s native product checker independently reconstructs its product from the Store. Studio and the delivery node have their own acceptance obligations. |
+
+A `send` with `wait_for_report=false` returns the publication status. A later `status` or `report` call can collect the same request. With an explicit `true`, the Manager polls after publication for five seconds by default. Set `FACTORY_LAB_REPORT_WAIT_S` to adjust the requested polling time. Polling also stops by 45 seconds from entry to `send`, reserving time within the 49-second capsule subprocess deadline. Blob transfers and receiving-side report verification retain their separate deadlines. Retained-engine publication records the authorized delivery dispatch immediately before posting, after rechecking the build. A retry with the same key can recover its posted request after the dispatch has ended. A poll timeout leaves the request available and gives the last observed state. A failure or rejection includes the Lab's reason. The generic command consumer can mark an interrupted command terminal. A report retry can reconcile a committed report or complete an open thread. A terminal thread retains its history.
+
+### Finalize an existing captured smoke
+
+The report-only adapter consumes two JSON attachments in the command output directory. An authorized external runner must capture the actual observations. The reporter cannot produce missing hardware evidence.
+
+- `files/runtime-observation.json` identifies the request, package, release, contract, arm, workload request and invocation. Supply the attempt ID when pinned. Record the actual runner/tool, profile, timestamps, state, effective launch, manifest/config digests and executable digest when pinned. For inference include readiness and the measured model member with its mounted target. Preserve source/build/run provenance through the sealed package and admission. Indicate a deterministic narrative with the optional `report_rendering` field set to `observed-smoke/1`. Other producer prose is treated as commentary.
+- `files/execution-response.json` binds the raw response to that invocation. For Stories it contains the actual wire request and full native completion response, including effective generation settings. The pinned server can return native IDs with `return_tokens` and per-token output entries with `n_probs`. The generic exact-text smoke retains its own seed and client settings. For an authorized Stories invocation, the dedicated `stories` mode in the existing workload client uses the sealed prompt, seed, temperature and token limit and requests native token evidence. The capture includes HTTP status and the exact bounded response body as Base64. The reporter checks those bytes against the parsed response before using its count. The report preserves ID zero, spaces and Unicode. A token count remains reportable when the individual tokens are unproven. Coalesced UTF-8 output or stop filtering can make emitted byte evidence ambiguous. The supplied wording about nonempty tokens is tested only when nonempty native byte entries match each generated ID and reproduce the visible response. The historical canonical checker was unavailable. [Pinned completion API](https://github.com/ggml-org/llama.cpp/blob/9048bad8d6e3a0f9f1726e238e451181c7e02613/tools/server/README.md) · [Pinned token handling](https://github.com/ggml-org/llama.cpp/blob/9048bad8d6e3a0f9f1726e238e451181c7e02613/tools/server/server-context.cpp#L2069-L2115)
+- For the separate MiMo version probe, preserve the version command, exit status, output streams and observed checkpoint mount/load status. The cgroup sample identifies the same invocation and records the pre-teardown integer values of `memory.peak` and `memory.max` in bytes. The supported fixture checks the exact 1 GiB cap and a strictly lower peak. Recognized version output can appear on stderr. The test uses fixture check ID `version_memory_bound` and fixture metric names `cgroup_memory_peak_bytes` and `cgroup_memory_max_bytes`. Verify these against the original MiMo contract before qualification. Unknown obligations are reported explicitly. [Pinned version output](https://github.com/ggml-org/llama.cpp/blob/9048bad8d6e3a0f9f1726e238e451181c7e02613/common/build-info.cpp.in#L29-L32)
+
+Run the following **inside the authorized command adapter after evidence capture**, with the existing package, admission and output environment. It finalizes the existing `factory.lab-report/1` JSON and includes `files/report.md` in the attachment inventory. The Agent validates and publishes them using the existing mailbox. The optional runtime field `evidence_mode` distinguishes `synthetic` from runner-reported `real` execution. The lifecycle booleans `engine_started`, `model_loaded` and `inference_ran` are displayed only when supplied. An omitted observation is shown as unavailable.
+
+```bash
+python -m jiuwenswarm.factory.lab_observed_report \
+  --package "$FACTORY_LAB_PACKAGE" --admission "$FACTORY_LAB_ADMISSION" \
+  --output "$FACTORY_LAB_OUTPUT"
+```
+
+The workload supervisor can run the following inside the approved private runtime after verifying engine identity and readiness. Use the client from this checkout, the hostname of the admitted engine on port 8080, the actual invocation ID, and the remaining execution deadline in seconds. This command issues one inference request and creates its evidence file. An existing file prevents another call. The supervisor separately captures the runtime observations and owns cancellation and the overall deadline.
+
+```bash
+(
+  set -o noclobber
+  python -c 'import json,os; print(json.dumps(dict(package=json.load(open(os.environ["FACTORY_LAB_PACKAGE"])),invocation_id=os.environ["LAB_INVOCATION_ID"],timeout=float(os.environ["LAB_REMAINING_S"]))))' \
+    | python /opt/lab/client.py stories "$LAB_ENGINE_HOST" > "$FACTORY_LAB_OUTPUT/files/execution-response.json"
+)
+```
+
+### Retrieve the complete technical report
+
+On the Manager host, use the existing Factory home, task ID and Lab request ID. Give the exporter a new directory under an existing parent.
+
+```bash
+python -m jiuwenswarm.factory.lab_report_custody \
+  --home "$FACTORY_HOME" --task "$FACTORY_TASK_ID" --request "$LAB_REQUEST_ID" \
+  --output "$PWD/received-lab-report"
+```
+
+For a collected report this reads the immutable Factory observation, envelope, sealed package and attachment bytes directly from the Store. The export includes canonical `report.json`, `receipt.json`, `package.json`, the original attachment bytes under `files/`, and the Manager’s receipt-bearing `report.md`. The sender copy records that it is awaiting a receipt. The final copy records the observed message ID, validation result and experimental verdict. A native Spark report retains its existing manifest and ACK format. Its readable copy is derived at retrieval. A request that stopped before a report arrived yields its recorded status and reason.
+
+The input generation limit applies only to inference and the contracted token check. Rendering and attachment transfer use bytes. The exporter reads full verified artifacts rather than the Store’s 64 KiB display preview. The original observation bounds, HTTP size limits and authorized evidence budgets still apply.
+
+### Repeat the offline round trip
+
+From the repository root in the Factory test environment, the following runs current Factory, Spark and native HTTP boundary tests. The final command builds a small synthetic OCI layout and synthetic model file, transfers and admits them, then verifies the returned report, attachments and the real Manager capsule product. The fixture generates the inference observations. The example uses a fresh temporary directory for each invocation.
+
+```bash
+export PYTHONPATH="$PWD"
+python -B -m pytest -q -p no:cacheprovider -o addopts='' tests/factory/test_lab*.py
+python -B -m pytest -q -p no:cacheprovider -o addopts='' tests/unit_tests/lab_agent
+example_root=$(mktemp -d)
+python -B -m pytest -q -p no:cacheprovider -o addopts='' --basetemp="$example_root/pytest" \
+  tests/factory/test_lab_observed_report.py -k smoke_report_command
+find "$example_root" -name receipt.json -o -name report.md -o -name product-check.json
+```
+
+### Next authorized live check
+
+Use the running Factory delivery context supplied by the operator with its original scoped credentials, `FACTORY_HOME`, `FACTORY_TASK_ID`, `FACTORY_NODE_ID`, `FACTORY_LAB_ROUTE=mailbox`, `FACTORY_LAB_MANAGER_URL` and `FACTORY_LAB_TOKEN_FILE`. Confirm the active consumer listens to that exact mailbox and supports the original Stories contract, including capture of native token evidence. Obtain the approved newly sealed package ID in `APPROVED_PACKAGE_ID` and a fresh approved send key in `SMOKE_SEND_KEY`. The command below uses existing authorization checks. Preserve the key if the transport or capsule times out.
+
+```bash
+python -c 'import json,os; print(json.dumps({"capability":"send","inputs":{"package_id":os.environ["APPROVED_PACKAGE_ID"],"idem_key":os.environ["SMOKE_SEND_KEY"],"wait_for_report":True}}))' \
+  | python -m jiuwenswarm.factory.ccs.lab_manager.run
+```
+
+Set `LAB_REQUEST_ID` to the returned request ID. Collect the result from the same context. Verify its request, evidence ID, valid flag, verdict and per-token file on the Factory recipient. Generic return failures and missing observations remain visible. Leave MiMo qualification for its own approved version-only package and capable consumer.
+
+```bash
+python -c 'import json,os; print(json.dumps({"capability":"report","inputs":{"request_id":os.environ["LAB_REQUEST_ID"]}}))' \
+  | python -m jiuwenswarm.factory.ccs.lab_manager.run
+```
