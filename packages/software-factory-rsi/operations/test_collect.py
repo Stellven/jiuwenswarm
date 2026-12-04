@@ -87,6 +87,42 @@ def content_hashes(root):
 
 
 class CollectorTests(unittest.TestCase):
+    def test_standalone_requires_named_read_only_observer_matching_root_and_task(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            task = "operator-crossbuild"
+            make_factory(base / "producer", task)
+            factory = (base / "producer/sched-example").rename(base / "producer/factory")
+            reader, journal, _, origin = make_reader(base, "reader", factory, task)
+            with closing(sqlite3.connect(journal)) as db:
+                db.execute("UPDATE runs SET run_id=?,source_home=?", (collect.run_id(origin, task), origin))
+                db.execute("DELETE FROM reports")
+                db.commit()
+            config = base / "instances.json"
+            entry = dict(id="selected", container="reader", standalone_root=str(factory))
+            with patch.dict(os.environ, {"RSI_STUDIO_INSTANCES": str(config)}), (
+                patch.object(collect, "inspect_containers", return_value=([reader], []))
+            ), patch.object(collect, "native_studios", return_value=[]):
+                def discover():
+                    atomic_json(config, {"observers": [entry]})
+                    studios, [observer], failures = collect.topology(base / "operations")
+                    self.assertEqual(studios, [])
+                    return observer, failures
+                observer, failures = discover()
+                self.assertFalse(failures)
+                self.assertEqual(observer["_report_source"]["standalone_observer"], "selected")
+                self.assertEqual(observer["standalone_run"], collect.run_id(origin, task))
+                entry["standalone_root"] = str(factory.parent)
+                self.assertNotIn("standalone_run", discover()[0])
+                entry["standalone_root"] = str(factory)
+                reader["Mounts"][0]["RW"] = True
+                self.assertNotIn("standalone_run", discover()[0])
+                reader["Mounts"][0]["RW"] = False
+                with closing(sqlite3.connect(journal)) as db:
+                    db.execute("DELETE FROM runs")
+                    db.commit()
+                self.assertNotIn("standalone_run", discover()[0])
+
     def test_compose_studio_and_observer_use_the_same_named_volume_subpath(self):
         with tempfile.TemporaryDirectory() as temp:
             volumes = Path(temp)

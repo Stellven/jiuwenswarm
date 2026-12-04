@@ -44,11 +44,15 @@ function loadSources(directory, start, now) {
     throw Error('Waiting for fresh report sources from this warmup.');
   }
   return manifest.sources.map(source => {
+    const matches = row => row.root === source.root && row.origin_root === source.origin_root;
+    const authorized = source.standalone_observer
+      ? topology.observers.some(o => matches(o) && o.service === source.standalone_observer &&
+          o.read_only && o.running && !o.error && o.standalone_run && o.runs.some(run => run.id === o.standalone_run))
+      : topology.studios.some(s => s.active && matches(s));
     if (!path.isAbsolute(source.root) || !path.isAbsolute(source.journal) ||
         path.dirname(source.journal) !== source.observerWorkspace ||
-        !topology.studios.some(s => s.active && s.root === source.root && s.origin_root === source.origin_root) ||
-        !topology.observers.some(o => o.read_only && o.root === source.root && o.origin_root === source.origin_root)) {
-      throw Error('Report source differs from the discovered Studio and read-only observer.');
+        !authorized || !topology.observers.some(o => o.read_only && matches(o))) {
+      throw Error('Report source differs from the discovered store and read-only observer.');
     }
     return source;
   });

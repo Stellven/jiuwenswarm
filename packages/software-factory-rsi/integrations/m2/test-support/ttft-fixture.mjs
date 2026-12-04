@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
@@ -132,7 +132,8 @@ export async function createTTFTFixture(t, {
   const reproduction = pair('sched-reproduction', 'reproduction-task', reproductionKey);
   const observe = () => observeFactory({factoryHome, originHome, workspace:observerWorkspace, python, once:true});
   const receiveReproduction = async idemKey => {
-    rmSync(join(factoryHome, 'sched-reproduction'), {recursive:true, force:true});
+    // Retain the old inode while publishing the replacement database.
+    renameSync(join(factoryHome, 'sched-reproduction'), join(directory, 'previous-reproduction'));
     const received = pair('sched-reproduction', 'reproduction-task', idemKey);
     await observe();
     return received.measurement;

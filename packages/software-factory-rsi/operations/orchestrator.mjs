@@ -127,12 +127,12 @@ function verifiedStores(c,state,directory) {
   const at = Date.parse(status?.at);
   if (status?.topology_epoch!==state.start || status?.discovery?.healthy===false ||
       !(at>=Date.parse(state.startedAt)) || Math.abs(now-at)>75_000 ||
-      !Array.isArray(status.studios) || !status.studios.length || !Array.isArray(status.observers) || !status.observers.length ||
+      !Array.isArray(status.studios) || !Array.isArray(status.observers) || !status.observers.length ||
       !status.observers.every(observer=>observer?.read_only===true && observer.running===true && !observer.error &&
         Array.isArray(observer.runs) && (observer.poll===undefined || Math.abs(now-Date.parse(observer.poll))<=75_000))) {
     throw Error(waitForTopology);
   }
-  const stores = new Set();
+  const stores = new Set(status.observers.filter(o=>o.root && o.standalone_run && o.runs.some(r=>r.id===o.standalone_run)).map(o=>o.root));
   for (const studio of status.studios) {
     if (!studio?.root || studio.active===false || studio.error || !Array.isArray(studio.runs)) throw Error(waitForTopology);
     const candidates = status.observers.filter(observer=>observer.root===studio.root && observer.origin_root===studio.origin_root);
@@ -143,6 +143,7 @@ function verifiedStores(c,state,directory) {
     }
     stores.add(studio.root);
   }
+  if (!stores.size) throw Error(waitForTopology);
   return {count:stores.size,at:status.at};
 }
 

@@ -435,6 +435,8 @@ def configuration():
         elif not Path(item["socket"]).is_absolute():
             raise ValueError("Studio socket requires an absolute path")
     for item in observers:
+        if "standalone_root" in item and not Path(item["standalone_root"]).is_absolute():
+            raise ValueError("Standalone Factory home must be an absolute path")
         if "container" not in item and (
             type(item["pid"]) is not int or item["pid"] <= 0 or
             not all(Path(item[key]).is_absolute() for key in ("root", "journal")) or
@@ -451,6 +453,7 @@ def topology(ops):
     except UNAVAILABLE:
         failures["configuration"] = "Studio instance configuration unreadable or invalid"
         studios, observers = [], []
+    standalone = {item["id"]: Path(item["standalone_root"]) for item in observers if "standalone_root" in item}
     configured = [item for item in observers if "container" in item]
     containers, unavailable = inspect_containers([item["container"] for item in configured])
     for item in configured:
@@ -480,7 +483,24 @@ def topology(ops):
     for row in [*hosts, *readers]:
         if row.get("root") and ops.is_relative_to(Path(row["root"]).resolve()):
             raise ValueError("RSI_OPERATIONS_DIR must be outside Factory scheduler stores")
-    if not any(studio["active"] for studio in hosts):
+    for reader in readers:
+        root = standalone.get(reader["service"])
+        if root is None or reader["error"]:
+            continue
+        try:
+            if (root.resolve(strict=True) != root or str(root) != reader["root"] or
+                not reader["running"] or not reader["read_only"] or not reader.get("_report_source")):
+                raise ValueError("Observer does not verify the configured standalone home")
+            file = root / "factory.sqlite"
+            task = scheduler_task(file, database_file_stamp(file), database_file_stamp(root / "factory.sqlite-wal"))
+            run = run_id(reader["origin_root"], task) if task else None
+            if not any(item["id"] == run for item in reader["runs"]):
+                raise ValueError("Waiting for the standalone Factory task receipt")
+            reader["standalone_run"] = run
+            reader["_report_source"]["standalone_observer"] = reader["service"]
+        except UNAVAILABLE:
+            reader["error"] = "Standalone Factory home or matching observer task receipt unavailable"
+    if not any(studio["active"] for studio in hosts) and not any(row.get("standalone_run") for row in readers):
         failures["studios"] = "No active Studio schedulers discovered"
     for row in hosts:
         matching = [reader for reader in readers if reader["root"] == row["root"]
@@ -578,7 +598,7 @@ def publish_status(ops):
     report_sources = {}
     for reader in observers:
         source = reader.pop("_report_source", None)
-        if source and (source["root"], source["origin_root"]) in verified_stores:
+        if source and (reader.get("standalone_run") or (source["root"], source["origin_root"]) in verified_stores):
             report_sources[(source["root"], source["journal"])] = source
     previous_status = optional_json(public / "status.json")
     previous = previous_status.get("discovery", {}).get("failures", {}) if isinstance(previous_status, dict) else {}
@@ -587,9 +607,14 @@ def publish_status(ops):
                   count=previous[key]["count"] + 1 if key in previous else 1)
         for key, message in failures.items()
     }
+    worker = optional_json(ops / "orchestrator/status.json")
+    if isinstance(worker, dict):
+        # The workstation telemetry mirror reads this file directly. The cockpit
+        # gets private receipt lineage from the separate operator-side worker file.
+        worker.pop("reportHandoff", None)
     status = dict(at=at, host=socket.gethostname(), topology_epoch=epoch,
                   discovery=dict(healthy=not health, failures=health), studios=hosts, observers=observers,
-                  controller=controller, orchestration=optional_json(ops / "orchestrator/status.json"),
+                  controller=controller, orchestration=worker,
                   local_observer=optional_json(ops / "observer-state/latest.json"))
     failed = {}
     for host in hosts:

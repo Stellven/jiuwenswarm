@@ -38,12 +38,18 @@ def snapshot(*directories):
 
 
 class ReportHandoffTest(M2Fixture):
+    standalone = False
     def setUp(self):
         super().setUp()
         self.root = self.root.resolve()
         self.scheduler = self.root / 'scheduler'
         self.origin_root = '/studio/factory-scheduler'
-        self.create_factory(self.scheduler / 'sched-example', origin=self.origin_root + '/sched-example')
+        if self.standalone:
+            self.scheduler = self.root / 'cc-targets' / 'crossbuild' / 'factory'
+            self.origin_root = str(self.scheduler)
+            self.create_factory(self.scheduler, origin=self.origin_root)
+        else:
+            self.create_factory(self.scheduler / 'sched-example', origin=self.origin_root + '/sched-example')
         self.observer = self.root / 'observer'
         self.ops = self.root / 'operations'
         self.view = self.ops / 'view'
@@ -82,6 +88,10 @@ class ReportHandoffTest(M2Fixture):
                       observerWorkspace=str(self.observer), python=sys.executable)
         topology = dict(at=now, topology_epoch=self.epoch, studios=[dict(binding, active=True, runs=[self.run_id])],
                         observers=[dict(binding, read_only=True, running=True, runs=[dict(id=self.run_id)])])
+        if self.standalone:
+            source['standalone_observer'] = 'crossbuild'
+            topology['studios'] = []
+            topology['observers'][0].update(service='crossbuild', standalone_run=self.run_id)
         for name, record in [('status.json', topology), ('report-sources.json', dict(epoch=self.epoch, discovered=now,
                                                                                    sources=[source]))]:
             (self.view / name).write_text(json.dumps(record), encoding='utf-8')
@@ -127,6 +137,10 @@ class ReportHandoffTest(M2Fixture):
         for request in (first, second):
             messages = self.manager.mailbox.thread(request)['messages']
             self.assertEqual([message['type'] for message in messages if message['sender'] == 'factory'], ['request'])
+
+
+class StandaloneReportHandoffTest(ReportHandoffTest):
+    standalone = True
 
 
 if __name__ == '__main__':

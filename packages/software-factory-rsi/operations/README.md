@@ -53,6 +53,8 @@ Choose **Start RSI**, set the Codex token allowance and period, and confirm in t
 
 ## Receive a Lab report
 
+For a standalone producer, mount its exact Factory home (the directory containing `factory.sqlite`) read-only in a dedicated observer and give that observer a persistent journal. Add an entry such as `{"id":"crossbuild","container":"rsi-crossbuild","standalone_root":"/srv/crossbuild/factory"}` to the `observers` list in `RSI_STUDIO_INSTANCES`. The collector matches the configured path, actual mount, journal binding and Factory task receipt. Standalone reports can be ingested without a Studio listener.
+
 After warmup, the orchestrator reads the observer journal for each active Studio run store discovered by the collector. It cross-checks each receipt against the Factory task, Lab request, package, sealed release and report artifact. The Lab Manager owns its mailbox and Studio owns report ingestion. The observer and the orchestrator read those records through snapshots. RSI writes each verified receipt and its decision to the controller journal, with a separate restart checkpoint in `orchestrator/report-handoff.sqlite`.
 
 The public **Lab report handoff** panel shows counts. In the private cockpit, open a report to see its run, request, release digest, report and receipt hashes, decision and any linked reproduction or assessment. A pending request, a Factory rejection and a verified smoke result each have a distinct status. Recent request discovery covers up to eight requests in each of the last eight observed runs. Verified receipts are paged through the full observer journal. The cockpit displays the 40 most recently updated items.

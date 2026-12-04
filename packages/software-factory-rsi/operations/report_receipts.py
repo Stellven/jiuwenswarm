@@ -48,10 +48,10 @@ def source_paths(source):
     return root, journal, origin
 
 
-def home_for(root, origin, run, task, source_home):
+def home_for(root, origin, run, task, source_home, standalone=False):
     require(matches(RUN_ID, run) and matches(TASK_ID, task), "Invalid Factory run or task identity")
     relative = original_path(source_home).relative_to(origin)
-    require(len(relative.parts) <= 1 and ".." not in relative.parts
+    require(len(relative.parts) <= (0 if standalone else 1) and ".." not in relative.parts
             and factory_run_id(source_home, task) == run, "Observer run is outside its verified scope")
     home = root.joinpath(*relative.parts)
     require(home.is_relative_to(root) and home.resolve() == home, "Unexpected Factory home path")
@@ -67,7 +67,7 @@ def factory_trace(home, task):
         yield Trace(db, home, task, False, include_results=False, max_document_bytes=DOCUMENT_BYTES)
 
 
-def receipt(root, origin, row):
+def receipt(root, origin, row, standalone=False):
     seq, report_id, run, request, sha, record_sha, serialized, task, source_home = row
     scope = dict(seq=seq, run_id=run if matches(RUN_ID, run) else None,
                  request_id=request if matches(REQUEST_ID, request) else None)
@@ -77,7 +77,7 @@ def receipt(root, origin, row):
         packet = json.loads(serialized)
         require(packet["task_id"] == task and packet["source_home"] == source_home,
                 "Observer report differs from the observer run receipt")
-        home = home_for(root, origin, run, task, source_home)
+        home = home_for(root, origin, run, task, source_home, standalone)
     except INVALID:
         return dict(scope, status="unverified", reason="Observer receipt, scope or hash could not be verified.")
     try:
@@ -98,12 +98,12 @@ def receipt(root, origin, row):
     return dict(seq=seq, status="verified", ref=dict(id=ref["id"], sha256=ref["record_sha256"]), packet=packet)
 
 
-def recent_requests(db, root, origin):
+def recent_requests(db, root, origin, standalone=False):
     runs = db.execute("SELECT run_id,task_id,source_home FROM runs ORDER BY seq DESC LIMIT ?", (RECENT_RUNS,))
     requests = []
     for run, task, source_home in runs:
         try:
-            home = home_for(root, origin, run, task, source_home)
+            home = home_for(root, origin, run, task, source_home, standalone)
             with factory_trace(home, task) as trace:
                 requests.extend(run_requests(db, trace, run))
         except (*UNAVAILABLE, *INVALID):
@@ -198,11 +198,12 @@ def read_page(source, after=0, pending=(), anchor=None, generation=None):
             placeholders = ",".join("?" for _ in pending)
             retries = report_rows(db, f"WHERE r.seq IN ({placeholders}) ORDER BY r.seq", pending)
         cursor, next_anchor = page[-1][:2] if page else (after, checkpoint[0] if after else None)
-        receipts = [receipt(root, origin, row) for row in [*retries, *page]]
+        standalone = bool(source.get("standalone_observer"))
+        receipts = [receipt(root, origin, row, standalone) for row in [*retries, *page]]
         missing = set(pending) - {row[0] for row in retries}
         receipts.extend(dict(seq=seq, status="pending", run_id=None, request_id=None,
                              reason="The observer receipt is unavailable at its recorded sequence.") for seq in sorted(missing))
-        requests = recent_requests(db, root, origin)
+        requests = recent_requests(db, root, origin, standalone)
     require((database_file_stamp(journal) or ())[:2] == stamp[:2], "Observer journal was replaced during verification")
     return dict(cursor=cursor, anchor=next_anchor, generation=current_generation, rewound=rewound,
                 more=len(rows) > PAGE_SIZE, receipts=receipts, requests=requests)
