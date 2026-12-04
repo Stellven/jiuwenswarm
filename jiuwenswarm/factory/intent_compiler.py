@@ -213,6 +213,7 @@ OFFICIAL_TASK_ORDER = (
     'muse-nvfp4-preload',
     'muse-q2-ttft-v2',
     'star-deepseek-v2',
+    'mimo-mxfp4-spark-improve',
 )
 
 OFFICIAL_TASK_TITLES = {
@@ -220,6 +221,7 @@ OFFICIAL_TASK_TITLES = {
     'muse-nvfp4-preload': 'Muse NVFP4 Startup Expert Preload',
     'muse-q2-ttft-v2': 'Muse Q2 TTFT v2 (NVFP4 Reader + Weight Pack + Residency)',
     'star-deepseek-v2': 'Star DeepSeek v2 (5-Part Multi-Capability Composition)',
+    'mimo-mxfp4-spark-improve': 'MiMo-V2.6-Flash MXFP4 Improve (Open Means)',
 }
 
 

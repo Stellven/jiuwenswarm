@@ -5,7 +5,20 @@ contract:
   state: draft
 basis:
   request:
+    sha256: 6437780f68fd919334e84c523986435e18e2e61d3111c3fc72bc034c75577959
     origin: Muse Spark Open NVFP4 -> Q2_K ingestion, scale wiring, pack compilation, and seeded expert cache task.
+  target:
+    spec: spec/muse-spark-open-on-dgx-spark/target
+    sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c
+    checked: 'cannot be finalised (blocking 7, non-blocking 8)'
+  node_types:
+    draft: '0.9'
+    sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82
+  written_by:
+    agent: shipped-contract-maintainer
+    assembler: schema-aligned shipped intent.contract/2
+    instructions: SKILL.md
+    review: validated against compiler/references/contract.schema.json
 objective:
   kind: change
   request: >-
@@ -29,42 +42,48 @@ subject:
     name: llama.cpp
     repository: https://github.com/ggml-org/llama.cpp
     revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+    description_status: described at pinned revision (9048bad8)
   model:
     name: Muse Spark Open 816B-A42B, official NVFP4 checkpoint (unsloth/Muse-Spark-Open-816B-A42B-NVFP4)
+    description: model/muse-spark-open
     checkpoint:
       value: unsloth/Muse-Spark-Open-816B-A42B-NVFP4
-      manifest: model.safetensors.index.json
       resolution: required
     profile:
       checkpoint_format: safetensors-nvfp4
   machine:
     name: DGX Spark
     hardware: hw/dgx-spark
+    environment: env/dgx-spark-measured-20261119
     platform:
       arch: arm64
       gpu: NVIDIA GB10 (Blackwell)
       cuda: '13.0'
-      sm: '121'
       unified_memory: true
       allocatable_pools:
       - pool: mem0
         kind: unified_ram
         value: 128
         unit: GB
+        status: measured
 scope:
   means: named
   parts:
   - node_type: nvfp4-reader
     role: changed
+    meaning: Read and pack routed expert weights and their per-expert .scale tensors from official NVFP4 safetensors checkpoints.
     why: Reads and packs routed expert weights from official NVFP4 safetensors with .scale tensors.
   - node_type: expert-scale-wiring
     role: changed
+    meaning: Wire per-expert scale tensors into engine dequantization and matrix multiplication paths while preserving scale-free parity.
     why: Wires per-expert scale tensors into engine dequantization and matmul.
   - node_type: weight-pack-compiler
     role: changed
+    meaning: Compile routed expert weights into compact Q2_K weight packs while preserving non-expert tensors intact.
     why: Compiles routed expert weights to Q2_K while keeping non-experts intact.
   - node_type: residency-policy
     role: changed
+    meaning: Decide which selectively used expert weights are kept resident in fast memory via an off-by-default seeded expert weight cache.
     why: Adds off-by-default seeded expert weight cache.
 obligations:
 - id: O1
@@ -73,76 +92,110 @@ obligations:
   from: {origin: agent}
   deliverable: {kind: description}
   judged_by: inspection
-- id: nvfp4_pack_census
+  verdict:
+    rule: Source anchor description names the exact llama.cpp files and hooks at revision 9048bad8 for all four parts.
+    instrument: engine source inspection
+- id: O2
   form: provide
-  statement: Every routed expert weight of the NVFP4 pack is NVFP4 with its .scale tensor.
+  statement: Every routed expert weight of the NVFP4 pack is NVFP4 with its .scale tensor (nvfp4_pack_census).
   from: {origin: kind, item: EVIDENCE}
   deliverable: {kind: evidence}
-  verifiable_by: weights.build_muse_nvfp4_reader.verify_pack
   judged_by: inspection
-- id: scale_free_parity
+  verdict:
+    rule: Pack census confirms every routed expert tensor is stored in NVFP4 format alongside its matching .scale tensor.
+    instrument: weights.build_muse_nvfp4_reader.verify_pack
+- id: O3
   form: invariant
-  statement: A pack without expert .scale tensors gives byte-identical greedy output to stock.
+  statement: A pack without expert .scale tensors gives byte-identical greedy output to stock (scale_free_parity).
   from: {origin: kind, item: OPT-OFF}
-  verifiable_by: weights.build_expert_scale_wiring.verify
+  observe: greedy output token bytes comparing arm off without .scale tensors against reference
   arms: ['off', reference]
   judged_by: comparison
-- id: nvfp4_numerics
+  verdict:
+    rule: Greedy output on a scale-free pack matches stock llama.cpp byte-for-byte across the parity prompt set.
+    instrument: weights.build_expert_scale_wiring.verify
+- id: O4
   form: bound
-  statement: Expert matmul and layer slice of the NVFP4 pack match torch dequantization within tolerance.
+  statement: Expert matmul and layer slice of the NVFP4 pack match torch dequantization within tolerance (nvfp4_numerics).
   from: {origin: request}
   bound: {relation: holds, basis: absolute}
-  verifiable_by: weights.build_expert_scale_wiring.verify
+  observe: expert matmul and layer slice numerical error versus torch dequantization reference
   arms: ['on', reference]
   judged_by: comparison
-- id: q2_pack_census
+  verdict:
+    rule: Expert matmul and layer slice outputs match the torch NVFP4 dequantization reference within numeric tolerance.
+    instrument: weights.build_expert_scale_wiring.verify
+- id: O5
   form: provide
-  statement: Every routed expert weight of the Q2 pack is Q2_K; non-experts keep their NVFP4-pack type.
+  statement: Every routed expert weight of the Q2 pack is Q2_K; non-experts keep their NVFP4-pack type (q2_pack_census).
   from: {origin: kind, item: EVIDENCE}
   deliverable: {kind: evidence}
-  verifiable_by: weights.build_weight_pack_compiler.verify_pack
   judged_by: inspection
-- id: O2
+  verdict:
+    rule: Q2 pack census confirms all routed expert tensors are Q2_K while every non-expert tensor preserves its NVFP4-pack type.
+    instrument: weights.build_weight_pack_compiler.verify_pack
+- id: O6
   form: provide
   statement: Combined source change integrating NVFP4 reader, expert scale wiring, pack compiler, and seeded expert weight cache.
   from: {origin: kind, item: SOURCE}
   deliverable: {kind: source_change}
   judged_by: inspection
-- id: O3
+  verdict:
+    rule: Combined patch applies cleanly to llama.cpp 9048bad8, integrates all four features, and keeps default-off gates intact.
+    instrument: git apply + build system
+- id: O7
   form: provide
-  statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O2.
+  statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O6.
   from: {origin: kind, item: BUILD}
   deliverable: {kind: build}
   judged_by: inspection
-- id: gate_unset_parity
+  verdict:
+    rule: Single runnable DGX Spark binary builds cleanly from pinned revision 9048bad8 plus O6 and passes startup probe.
+    instrument: build system + startup probe on DGX Spark
+- id: O8
   form: invariant
-  statement: With the cache gate unset, greedy output equals the uncached Q2 engine byte for byte.
+  statement: With the cache gate unset, greedy output equals the uncached Q2 engine byte for byte (gate_unset_parity).
   from: {origin: kind, item: OPT-OFF}
-  verifiable_by: engine.build_expert_weight_cache.verify
+  observe: greedy output token bytes comparing arm off (cache gate unset) against reference
   arms: ['off', reference]
   judged_by: comparison
-- id: gate_set_activation
+  verdict:
+    rule: With the cache gate unset, greedy output matches the uncached Q2 reference engine byte-for-byte.
+    instrument: engine.build_expert_weight_cache.verify
+- id: O9
   form: bound
-  statement: 'With the cache gate set, the engine prints expert_weight_cache: active.'
+  statement: 'With the cache gate set, the engine prints expert_weight_cache: active (gate_set_activation).'
   from: {origin: kind, item: OPT-ON}
   bound: {relation: holds, basis: absolute}
+  observe: stderr activation marker expert_weight_cache active on arm on vs arm off
   arms: ['on', 'off']
   judged_by: comparison
-- id: cold_smoke
+  verdict:
+    rule: 'Arm on emits expert_weight_cache: active while arm off leaves the cache inactive.'
+    instrument: engine.build_expert_weight_cache.verify
+- id: O10
   form: bound
-  statement: One cold request under the 96 GiB memory cap returns coherent text.
+  statement: One cold request under the 96 GiB memory cap returns coherent text (cold_smoke).
   from: {origin: target_requirement, requirement: c-mem, as: guard}
   bound: {relation: holds, basis: absolute}
+  observe: cold single-request completion coherence under 96 GiB cgroup cap on arm on vs reference
   arms: ['on', reference]
   judged_by: comparison
-- id: single_spark_memory_cap
+  verdict:
+    rule: Cold request completes cleanly under the 96 GiB memory cap and returns coherent text.
+    instrument: lab runtime smoke harness under 96 GiB cgroup cap
+- id: O11
   form: bound
-  statement: Single DGX Spark GB10 node only; model loads under 96 GiB cgroup cap with no swap and -lm mmap; conversion under 32 GiB.
+  statement: Single DGX Spark GB10 node only; model loads under 96 GiB cgroup cap with no swap and -lm mmap; conversion under 32 GiB (single_spark_memory_cap).
   from: {origin: target_requirement, requirement: c-mem, as: guard}
   bound: {relation: holds, basis: absolute}
+  observe: c-mem peak resident memory during model load (<= 96 GiB) and weight conversion (<= 32 GiB)
   arms: ['on', 'off', reference]
   judged_by: comparison
-- id: O4
+  verdict:
+    rule: Single DGX Spark GB10 execution keeps model load resident memory under 96 GiB with no swap and -lm mmap, and conversion under 32 GiB.
+    instrument: cgroup memory monitor on DGX Spark
+- id: O12
   form: provide
   statement: Per-arm ontology evidence verifying c-mem and c-ttft across reference, off, and on arms.
   from: {origin: kind, item: EVIDENCE}
@@ -152,21 +205,41 @@ obligations:
     verifies: [c-mem, c-ttft]
   arms: [reference, 'off', 'on']
   judged_by: inspection
+  verdict:
+    rule: Per-arm ontology evidence files record c-mem and c-ttft for reference, off, and on arms.
+    instrument: ontology evidence validator + lab measurement harness
 measurement:
+  workload:
+    from: Muse Spark Open Q2 TTFT evaluation workload on DGX Spark
+    status: defined
+    definition: Cold and warm prompt requests on Muse Spark Open Q2_K under a 96 GiB cgroup cap with -lm mmap.
   arms:
-  - {id: reference, is: uncached baseline at the pinned revision}
-  - {id: 'off', is: combined Q2 engine with cache gate unset}
-  - {id: 'on', is: combined Q2 engine with cache gate set}
+  - {id: reference, is: uncached baseline at the pinned revision, settings: stock llama.cpp 9048bad8 baseline without cache gate}
+  - {id: 'off', is: combined Q2 engine with cache gate unset, settings: combined candidate binary with cache gate unset}
+  - {id: 'on', is: combined Q2 engine with cache gate set, settings: combined candidate binary with expert weight cache gate enabled}
   held_equal:
   - Single DGX Spark GB10 node with 96 GiB cgroup cap and -lm mmap
   observed:
-    c-mem: {quantity: memory_budget, kind: pass_fail, polarity: lower_is_better, unit: GiB}
-    c-ttft: {quantity: client_ttft_ms, kind: report, polarity: lower_is_better, unit: ms}
+    c-mem:
+      quantity: memory_budget
+      kind: pass_fail
+      polarity: lower_is_better
+      definition: {unit: GiB}
+    c-ttft:
+      quantity: client_ttft_ms
+      kind: report
+      polarity: lower_is_better
+      definition: {unit: ms}
+  reference_evidence: Measured on the reference arm at pinned revision 9048bad8 on DGX Spark GB10 under the 96 GiB cgroup cap.
 execution_constraints:
   allowed_effects: [workspace.read, workspace.write, process.exec]
   budget:
     max_turns: 300
     wall_clock_s: 259200
   operational_notes:
+  - Checkpoint manifest is model.safetensors.index.json under unsloth/Muse-Spark-Open-816B-A42B-NVFP4.
   - Every model load runs under a 96 GiB cgroup cap with no swap and -lm mmap; conversion and requantization under 32 GiB.
   - Work only in the task-owned checkout; no remotes or pushes.
+open:
+  undecided: []
+  needs: []

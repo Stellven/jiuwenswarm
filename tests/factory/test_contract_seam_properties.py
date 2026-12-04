@@ -170,7 +170,6 @@ def test_no_code_change_does_not_change_analysis_binding(catalog):
 MIMO_IMPROVE = Path(__file__).resolve().parent / 'fixtures' / 'mimo-improve-open-means.contract.yaml'
 
 
-@pytest.mark.xfail(strict=True, reason='Planner issue: plan_select adds a synthetic task-objective part for open-means contracts')
 @pytest.mark.parametrize('path', [MIMO_IMPROVE], ids=lambda p: p.stem)
 def test_capsules_are_pre_bound_only_to_parts_the_contract_names(catalog, path):
     doc = load_yaml(path)

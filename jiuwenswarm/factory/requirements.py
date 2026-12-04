@@ -195,16 +195,36 @@ def scope_parts(document):
     scope = (document.get('scope') or {}) if isinstance(document, dict) else {}
     parts = [dict(p) for p in (scope.get('parts') or []) if isinstance(p, dict)]
     changed = [p for p in parts if p.get('role') == 'changed']
-    relied_on = [p for p in parts if p.get('role') != 'changed']
+    relied_on = [p for p in parts if p.get('role') == 'relied_on']
     return changed, relied_on, parts
+
+
+def is_open_means_task(document) -> bool:
+    """True when ``document`` leaves engine implementation means open (``scope.means == 'open'``)."""
+    if not isinstance(document, dict):
+        return False
+    changed_parts, _, _ = scope_parts(document)
+    if changed_parts or objective_terms(document):
+        return False
+    scope = document.get('scope') if isinstance(document.get('scope'), dict) else {}
+    means = str(scope.get('means') or '').strip().lower()
+    if means == 'open':
+        return True
+    obj_kind = str(objective_info(document).get('kind') or '').strip().lower()
+    return obj_kind in {'improve', 'enable'} and means != 'none'
 
 
 def is_pure_build_or_delivery_task(document) -> bool:
     """True when ``document`` specifies a build/delivery/bring-up/characterize run with zero source code changes."""
     if not isinstance(document, dict):
         return False
-    changed_parts, _, all_parts = scope_parts(document)
+    if is_open_means_task(document):
+        return False
+    changed_parts, _, _ = scope_parts(document)
     if changed_parts or objective_terms(document):
+        return False
+    obj_kind = str(objective_info(document).get('kind') or '').strip().lower()
+    if obj_kind in {'change', 'improve', 'enable'}:
         return False
     obs = obligations_list(document)
     if any(isinstance(o.get('deliverable'), dict) and o['deliverable'].get('kind') == 'source_change' for o in obs):
@@ -212,11 +232,10 @@ def is_pure_build_or_delivery_task(document) -> bool:
     scope = document.get('scope')
     if isinstance(scope, dict):
         means = str(scope.get('means') or '').strip().lower()
-        if means == 'none' or ('parts' in scope and len(all_parts) == 0):
+        if means == 'none':
             return True
-        if len(changed_parts) == 0:
+        if means not in {'named', 'open'} and len(changed_parts) == 0:
             return True
-    obj_kind = str(objective_info(document).get('kind') or '').strip().lower()
     return obj_kind in {'deliver', 'characterize'}
 
 
@@ -481,6 +500,16 @@ def workspace_resources_info(document) -> list[dict]:
         for entry in raw:
             if isinstance(entry, dict):
                 items.append((None, None, entry))
+
+    eng_lw = engine_block.get('local_workspace')
+    if isinstance(eng_lw, dict) and (eng_lw.get('resource_id') or eng_lw.get('id')):
+        lw_rid = str(eng_lw.get('resource_id') or eng_lw.get('id'))
+        already_present = any(
+            str(ent.get('id') or ent.get('resource_id') or kh or '') == lw_rid
+            for kh, _, ent in items
+        )
+        if not already_present:
+            items.append((lw_rid, 'code_dir', {**eng_lw, 'id': lw_rid}))
 
     supplied_by_res: dict[str, dict[str, str]] = {}
     for need_item in open_info(document)['needs']:

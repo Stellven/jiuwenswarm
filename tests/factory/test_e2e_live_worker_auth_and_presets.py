@@ -51,8 +51,8 @@ SIMPLE_IR = {
 }
 
 
-def test_presets_strictly_exposes_only_four_official_tasks_with_extra_examples(tmp_path: Path):
-    """Extra demo folders under compiler/examples (such as PR #31's task-input demo) must not add a 5th UI button."""
+def test_presets_strictly_exposes_only_official_tasks_with_extra_examples(tmp_path: Path):
+    """Extra demo folders under compiler/examples must not leak extra non-official UI buttons."""
     src_onto = intent_compiler.ontology_root()
     onto_copy = tmp_path / 'system-ontology'
     shutil.copytree(src_onto / 'compiler' / 'examples', onto_copy / 'compiler' / 'examples')
@@ -71,7 +71,7 @@ def test_presets_strictly_exposes_only_four_official_tasks_with_extra_examples(t
 
     items = intent_compiler.presets(ontology_dir=onto_copy)
     assert [item['id'] for item in items] == list(intent_compiler.OFFICIAL_TASK_ORDER)
-    assert len(items) == 4
+    assert len(items) == len(intent_compiler.OFFICIAL_TASK_ORDER) == 5
 
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root=tmp_path / 'intent', ontology_dir=onto_copy))
