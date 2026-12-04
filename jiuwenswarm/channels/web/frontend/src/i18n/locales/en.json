@@ -5273,6 +5273,9 @@
   },
   "softwareFactory": {
     "taskView": {
+      "reference": "Stock MXFP4 control",
+      "decode": "Decode throughput",
+      "peak": "Peak container memory",
       "tabs": "Task tabs",
       "intent": "Intent",
       "plan": "Plan",

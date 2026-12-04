@@ -1902,6 +1902,33 @@ function SchedulerStage({
                     )}
                   </div>
 
+                  {!finalOutputs.lab_comparison && finalOutputs.lab_reference && (
+                    <div className="sf-deliverable-box" data-testid="sf-lab-reference">
+                      <h4>{t('softwareFactory.taskView.reference')}</h4>
+                      <p className="factory-muted">
+                        <code>{finalOutputs.lab_reference.request_id}</code> · {finalOutputs.lab_reference.verdict}
+                      </p>
+                      <table className="sf-diff-table">
+                        <thead><tr>
+                          <th>{t('softwareFactory.scheduler.finalDeliverables.labWorkload')}</th>
+                          <th>TTFT</th><th>{t('softwareFactory.taskView.decode')}</th>
+                        </tr></thead>
+                        <tbody>{finalOutputs.lab_reference.results.filter((row) => row.metric === 'ttft').map((row) => {
+                          const decode = finalOutputs.lab_reference?.results.find(
+                            (value) => value.metric === 'decode' && value.request === row.request,
+                          );
+                          return <tr key={row.request}>
+                            <td>{row.request}</td><td>{formatLabMeasurement(row.value, row.unit)}</td>
+                            <td>{decode ? formatLabMeasurement(decode.value, decode.unit) : '—'}</td>
+                          </tr>;
+                        })}</tbody>
+                      </table>
+                      {finalOutputs.lab_reference.results.filter((row) => row.metric === 'peak_memory').map((row) =>
+                        <p key={row.metric}>{t('softwareFactory.taskView.peak')} {formatLabMeasurement(row.value, row.unit)}</p>,
+                      )}
+                    </div>
+                  )}
+
                   {finalOutputs.lab_comparison && (
                     <div className="sf-deliverable-box sf-deliverable-lab" data-testid="sf-lab-comparison">
                       <h4>{t('softwareFactory.scheduler.finalDeliverables.comparison.title')}</h4>

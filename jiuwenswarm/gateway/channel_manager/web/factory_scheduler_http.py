@@ -33,6 +33,7 @@ from jiuwenswarm.factory import (
 )
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.redact import sanitize
+from jiuwenswarm.factory.store import NotFound
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import read_json_body
 from jiuwenswarm.gateway.channel_manager.web.factory_run_activity import activity
 
@@ -262,6 +263,27 @@ class FactorySchedulerService:
                 },
             })
         return sanitize({'runs': rows, 'active_controllers': sorted(self.active_controllers)})
+
+    @staticmethod
+    def _reference_lab_report(store, task_id):
+        rows = store._db.execute(
+            'SELECT "values", source_artifacts FROM observations WHERE task_id=? AND kind=? '
+            'ORDER BY rowid DESC', (task_id, 'lab_reference_report'),
+        )
+        for raw, sources in rows:
+            ref = json.loads(raw)
+            for artifact in json.loads(sources):
+                try:
+                    result = json.loads(store.artifact_bytes(task_id, artifact))
+                    report = result.get('report') or {}
+                    if (not result.get('valid') or result.get('state') != 'reported'
+                            or result.get('request_id') != ref.get('request_id')):
+                        continue
+                    return dict(request_id=ref['request_id'], verdict=report.get('verdict'),
+                                results=report.get('results') or [])
+                except (NotFound, ValueError, AttributeError):
+                    continue
+        return None
 
     def _extract_final_outputs(
         self,
@@ -559,7 +581,6 @@ class FactorySchedulerService:
                     lab_delivery['state'] = 'reported'
         lab_comparison = None
         if lab_view and lab_view.get('valid') and lab_view.get('request_id'):
-            from jiuwenswarm.factory.store import NotFound
             try:
                 comparison = json.loads(store.artifact_bytes(tid, 'lab-comparison:' + lab_view['request_id']))
                 if (comparison.get('schema') == 'factory.lab-comparison/1'
@@ -573,6 +594,7 @@ class FactorySchedulerService:
             'lab_delivery': lab_delivery,
             'lab_report': lab_view,
             'lab_comparison': lab_comparison,
+            'lab_reference': self._reference_lab_report(store, tid),
             'terminal_decision': terminal_decision,
             'run_record': run_record_summary,
             'audit_links': audit_links,

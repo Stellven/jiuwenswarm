@@ -5269,6 +5269,9 @@
   },
   "softwareFactory": {
     "taskView": {
+      "reference": "原版 MXFP4 对照",
+      "decode": "解码吞吐量",
+      "peak": "容器峰值内存",
       "tabs": "任务标签",
       "intent": "意图",
       "plan": "计划",

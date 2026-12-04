@@ -107,7 +107,7 @@ def activity(store, task_id, node_ids):
                     if isinstance(change, dict):
                         events.append(dict(row, id=f'{obs_id}:{action}:{index}', label=f'graph_{action}',
                                            node_id=change.get('node_id'), reason=change.get('reason')))
-        if kind in {'lab_request', 'lab_status', 'lab_report'}:
+        if kind in {'lab_request', 'lab_status', 'lab_report', 'lab_reference_report', 'lab_ab_comparison'}:
             row['subject'] = value.get('request_id')
         if kind == END_KIND:
             terminal = created

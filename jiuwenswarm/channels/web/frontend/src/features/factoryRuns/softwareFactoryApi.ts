@@ -333,6 +333,11 @@ export type FinalOutputsView = {
   lab_delivery?: { request_id: string; package_id?: string; state: string } | null;
   lab_report: FinalLabReportView | null;
   lab_comparison?: LabComparisonView | null;
+  lab_reference?: {
+    request_id: string;
+    verdict?: string;
+    results: Array<{ request?: string; metric: string; unit: string; value: number }>;
+  } | null;
   terminal_decision: TerminalDecisionView;
   run_record: {
     available: boolean;
