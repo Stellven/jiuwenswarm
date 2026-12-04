@@ -256,6 +256,15 @@ def test_actor_terminal_decisions_are_superseded_only_by_related_repair(failing,
     assert controller._terminal_ready('rv')
 
 
+@pytest.mark.parametrize(('decision_node', 'superseded'), [('integrate', True), ('build', False)])
+def test_operator_reopen_supersedes_only_a_related_stop(failing, decision_node, superseded):
+    action = dict(type='stop_missing_prerequisite', node_id=decision_node)
+    failing.advance_decision('rv', 1, dict(action=action, evidence_ids=['rv']))
+    controller = Controller(store=failing)
+    controller.operator('rv', 'reopen', 'integrate', 'Recheck source under the repaired host')
+    assert controller._terminal_ready('rv') is (not superseded)
+
+
 def test_a_revision_needs_a_failed_check(failing):
     with pytest.raises(ValueError, match='no failed check'):
         scheduler_actions.revise_final(failing, 'rv', 'integrate', revised_final(), 'r')

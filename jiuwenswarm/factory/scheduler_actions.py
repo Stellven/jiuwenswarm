@@ -552,18 +552,27 @@ def failures(store, task_id, *, include_running=False):
 
 
 def repair_turn_after(host, task_id, decision_id):
-    """A repair turn supersedes an earlier terminal decision about its node or failed check."""
+    """A related scheduler repair or operator reopen supersedes an earlier stop."""
     from .scheduler import TURN_KIND
 
-    return host._db.execute('''SELECT 1 FROM evidence AS turn
-        JOIN evidence AS decision ON decision.task_id=turn.task_id AND decision.cursor < turn.cursor
-        WHERE turn.task_id=? AND decision.id=? AND decision.type='decision' AND turn.kind=?
-          AND json_extract(turn.record, '$.host_run.by')='controller'
-          AND json_extract(turn.record, '$.values.mode')='revise'
-          AND (json_extract(decision.record, '$.action.node_id')=json_extract(turn.record, '$.values.node_id')
-               OR EXISTS (SELECT 1 FROM json_each(decision.record, '$.evidence_ids') AS cited
-                          WHERE cited.value=json_extract(turn.record, '$.values.check_id')))
-        LIMIT 1''', (task_id, decision_id, TURN_KIND)).fetchone() is not None
+    return host._db.execute("""SELECT 1 FROM evidence AS repair
+        JOIN evidence AS decision ON decision.task_id=repair.task_id AND decision.cursor < repair.cursor
+        WHERE repair.task_id=? AND decision.id=? AND decision.type='decision'
+          AND (
+            (repair.kind=?
+             AND json_extract(repair.record, '$.host_run.by')='controller'
+             AND json_extract(repair.record, '$.values.mode')='revise'
+             AND (json_extract(decision.record, '$.action.node_id')=json_extract(repair.record, '$.values.node_id')
+                  OR EXISTS (SELECT 1 FROM json_each(decision.record, '$.evidence_ids') AS cited
+                             WHERE cited.value=json_extract(repair.record, '$.values.check_id'))))
+            OR
+            (repair.kind='taskgraph_patch'
+             AND json_extract(repair.record, '$.values.origin')='operator'
+             AND json_extract(decision.record, '$.action.type') IN ('report_inconclusive','stop_missing_prerequisite')
+             AND EXISTS (SELECT 1 FROM json_each(repair.record, '$.values.patch.reopen') AS reopened
+                         WHERE json_extract(reopened.value, '$.node_id')=json_extract(decision.record, '$.action.node_id')))
+          )
+        LIMIT 1""", (task_id, decision_id, TURN_KIND)).fetchone() is not None
 
 
 def worker_brief_for(host, task_id, node):
