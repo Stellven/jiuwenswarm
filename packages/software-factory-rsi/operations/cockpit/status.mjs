@@ -68,7 +68,7 @@ const redact = [
   /\b(?:api[_ -]?key|password|secret|token)\s*[:=]\s*[^\s,;]+/gi,
 ];
 
-function safeMessage(message, values) {
+export function safeMessage(message, values) {
   if (typeof message !== 'string') return null;
   let excerpt = message.slice(0, 1200);
   for (const value of values) {
@@ -78,11 +78,103 @@ function safeMessage(message, values) {
   return excerpt;
 }
 
+function operatorEvents(view, worker, privateValues) {
+  const events = [];
+  const fields = entries => entries.filter(([,value]) => value !== undefined && value !== null && value !== '')
+    .map(([label,value]) => ({label,value:String(value)}));
+  for (const observer of list(view?.observers)) {
+    for (const run of list(observer?.runs)) {
+      if (!id(run?.id)) continue;
+      const failure = list(view?.failed_runs).find(row => row.run === run.id);
+      const reports = list(worker?.reportHandoff?.items).filter(row => row.run_id === run.id);
+      const advice = view?.local_observer?.advice;
+      const comments = [];
+      if (advice?.run_id === run.id && advice.summary) comments.push({agent:'Local LLM observer',
+        text:safeMessage(advice.summary,privateValues),at:iso(view.local_observer.at)});
+      const refs = [];
+      for (const report of reports) {
+        if (report.reason) comments.push({agent:'RSI orchestrator',text:safeMessage(report.reason,privateValues)});
+        refs.push(...fields([['Lab request',id(report.request_id)],['Observer receipt SHA-256',sha(report.receipt_sha256)],
+          ['Report SHA-256',sha(report.report_sha256)],...references(report.comparison_refs).map(ref => ['Comparison SHA-256',ref.sha256])]));
+      }
+      events.push({id:'seen/'+observer.service+'/'+run.id,level:'SEEN',agent:'observer',stage:'Observe',runId:run.id,
+        at:iso(run.discovered),message:run.id+' · '+(safeMessage(run.task,privateValues) ?? 'Factory run'),
+        comments,details:fields([['Factory run',run.id],['Task',safeMessage(run.task,privateValues)],
+          ['Observer',bounded(observer.service)],['Factory disposition',failure?.state],['Recorded summary',safeMessage(failure?.summary,privateValues)]]),refs});
+    }
+  }
+  const local = view?.local_observer;
+  if (local?.at && local.advice?.summary) {
+    const advice = local.advice;
+    events.push({id:'advice/'+local.at,at:iso(local.at),level:'ADVICE',agent:'Local LLM observer',stage:'Observe',
+      message:safeMessage(advice.summary,privateValues),comments:[{agent:'Local LLM observer',text:safeMessage(advice.summary,privateValues)}],
+      details:fields([['Signal',id(advice.signal)],['Next check',safeMessage(advice.next_check,privateValues)],['Factory run',id(advice.run_id)]]),
+      refs:fields([['Source SHA-256',sha(advice.source_sha)],['Policy SHA-256',sha(local.policy?.pin)]])});
+  }
+  for (const row of list(worker?.logs)) {
+    const summary = logMessages.get(row.type);
+    if (!summary) continue;
+    const agent = ['start','reply','mode'].includes(row.type) ? 'Operator' : 'RSI orchestrator';
+    const message = safeMessage(row.message,privateValues);
+    events.push({id:['log',row.type,row.at,row.key ?? ''].join('/'),at:iso(row.at),level:row.type.toUpperCase(),agent,
+      stage:({dispatch:'Diagnose',result:'Diagnose',proposal:'Diagnose',fix:'Change',fix_decision:'Change'})[row.type] ?? 'Orchestrator',
+      message:message || summary,comments:message ? [{agent,text:message}] : [],
+      details:fields([['Event',row.type],['Mode',row.mode],['Decision',row.decision],['Estimated tokens',count(row.estimated_tokens)]]),
+      refs:fields([['Request key',id(row.key)],['Record SHA-256',sha(row.ref?.sha256)],['Factory map SHA-256',sha(row.map?.sha256)]])});
+  }
+  return events.sort((a,b) => (b.at ?? '').localeCompare(a.at ?? ''));
+}
+
 function orchestrationState(state) {
   if (states.has(state)) return state;
   if (typeof state === 'string' && state.startsWith('Waiting for evidence:')) return 'Waiting for qualifying evidence';
   if (typeof state === 'string' && state.startsWith('Waiting:')) return 'Waiting after an orchestration error';
   return 'Waiting for orchestration status';
+}
+
+const observerChoices = new Map([
+  ['watch', 'Continue monitoring'], ['inspect_observer', 'Inspect observer health'],
+  ['inspect_run', 'Inspect a Factory run'], ['request_diagnosis', 'Recommend diagnosis'],
+]);
+
+function diagnosisDisposition(intake, worker, advice) {
+  if (count(intake?.requested) === null || !Array.isArray(intake.candidates)) return 'Diagnosis intake unavailable.';
+  if (!intake.requested) {
+    if (advice?.signal === 'request_diagnosis') return 'The observer recommended diagnosis. Intake has recorded no request yet.';
+    return intake.candidates.length ? 'Eligible candidates are available. Intake has recorded no request.'
+      : 'No eligible candidates. Intake has recorded no diagnosis request.';
+  }
+  const key = intake.last?.key;
+  if (!key) return 'Intake has recorded a request. Its execution status is unavailable.';
+  const events = list(worker?.logs).filter(event => event.key === key);
+  const action = events.filter(event => ['dispatch','result','invalid','reconcile','reply'].includes(event.type)).at(-1);
+  if (action?.type === 'result') return 'Diagnosis completed. The orchestrator recorded a result.';
+  if (action?.type === 'invalid') return 'Diagnosis ran. The response or token usage needs review.';
+  if (action?.type === 'reconcile') return 'Diagnosis was attempted. Its usage receipt needs reconciliation.';
+  if (action?.type === 'dispatch') {
+    if (action.mode === 'Manual') return 'The operator approved the request and the orchestrator dispatched read-only diagnosis.';
+    if (action.mode === 'Autonomous') return 'The request passed the controller gates and the orchestrator dispatched read-only diagnosis autonomously.';
+    return 'The orchestrator dispatched the read-only diagnosis.';
+  }
+  if (action?.decision === 'reject') return 'The operator declined this diagnosis.';
+  if (action?.decision === 'approve') return 'The operator approved this diagnosis. No dispatch is visible in recent activity.';
+  if (worker?.pending?.key === key && worker.pending.kind === 'diagnosis') return 'Diagnosis is waiting for operator approval.';
+  if (intake.last.state === 'handled') return 'Intake marked the request handled. Its execution details are unavailable.';
+  return 'Intake recorded the request. No matching dispatch is visible in recent activity.';
+}
+
+function observeStatus(local, intake, worker, operator, privateValues) {
+  const completed = ['unchanged','reviewed'].includes(local?.status);
+  const advice = completed ? local.advice : null;
+  const decision = observerChoices.get(advice?.signal) ?? new Map([
+    ['reviewing','Review in progress'], ['deferred','Review deferred'], ['disabled','Observer disabled'],
+  ]).get(local?.status) ?? 'Decision unavailable';
+  return {
+    decision, checked:iso(local?.checked), decided:advice ? iso(local?.at) : null,
+    intakeAt:iso(intake?.published), eligible:Array.isArray(intake?.candidates) ? intake.candidates.length : null,
+    requested:count(intake?.requested), diagnosis:diagnosisDisposition(intake, worker, advice),
+    ...(operator && { detail:safeMessage(advice?.summary ?? local?.error, privateValues) }),
+  };
 }
 
 function projectProposal(proposal, operator, privateValues) {
@@ -134,10 +226,22 @@ function projectReportHandoff(handoff, operator, privateValues) {
   };
 }
 
-function operatorSources(studios, observers, failedRuns, map, privateValues) {
+function studioIdentity(studio, devices) {
+  const identity = devices.find(row => row?.listener === studio?.listener && row?.root === studio?.root);
+  return {
+    hostDevice: bounded(identity?.hostDevice),
+    labState: bounded(identity?.labState) ?? 'No verified Lab device',
+    labDevices: list(identity?.labDevices).map(device => ({
+      id: bounded(device?.id), hostname: bounded(device?.hostname), model: bounded(device?.model),
+    })),
+  };
+}
+
+function operatorSources(studios, observers, failedRuns, map, privateValues, devices) {
   return {
     studios: studios.map(studio => ({
       listener: bounded(studio?.listener), root: bounded(studio?.root),
+      ...studioIdentity(studio, devices),
       active: studio?.active === true || (studio?.active === undefined && Array.isArray(studio?.runs)),
       runs: list(studio?.runs).map(id).filter(Boolean),
       matched: number(studio?.matched),
@@ -163,6 +267,19 @@ function operatorSources(studios, observers, failedRuns, map, privateValues) {
     }),
     map: Array.isArray(map?.files) ? {
       ref: sha(map.ref?.sha256), partial: map.partial === true,
+      scope: map.scope ? {
+        included:list(map.scope.included_paths).map(value => bounded(value)).filter(Boolean),
+        excluded:list(map.scope.excluded_directories).map(value => bounded(value)).filter(Boolean),
+        extensions:list(map.scope.text_extensions).map(value => bounded(value)).filter(Boolean),
+        bytes:count(map.scope.bytes),
+      } : null,
+      gaps:Array.isArray(map.gaps) ? map.gaps.map(gap => ({
+        scope:bounded(gap?.scope), reason:safeMessage(gap?.reason,privateValues),
+      })) : null,
+      readiness:Array.isArray(map.readiness) ? map.readiness.map(row => ({
+        operation:bounded(row?.operation), level:bounded(row?.level), status:bounded(row?.status),
+        reason:safeMessage(row?.reason,privateValues),
+      })) : null,
       files: map.files.flatMap(file => {
         const path = bounded(file?.path, 1024);
         const hash = sha(file?.sha256);
@@ -176,7 +293,7 @@ function operatorSources(studios, observers, failedRuns, map, privateValues) {
   };
 }
 
-export function projectStatus(view, worker, map, operator) {
+export function projectStatus(view, worker, map, operator, deviceSnapshot, intake) {
   const controller = view?.controller;
   const allowance = controller?.allowance;
   const capacity = view?.resources;
@@ -199,6 +316,7 @@ export function projectStatus(view, worker, map, operator) {
   });
   return {
     operator,
+    observe: observeStatus(view?.local_observer, intake, worker, operator, privateValues),
     at: iso(view?.at),
     orchestration: mode ? {
       at: iso(worker.at),
@@ -251,9 +369,14 @@ export function projectStatus(view, worker, map, operator) {
       files: map.files.length,
       findings: number(map.findings),
       gaps: Array.isArray(map.gaps) ? map.gaps.length : number(map.gaps),
+      inspectedBytes: count(map.scope?.bytes),
+      operations: Array.isArray(map.readiness) ? map.readiness.length : null,
+      verified: Array.isArray(map.readiness) ? map.readiness.filter(row => row?.status === 'verified').length : null,
       created: iso(map.created),
     } : null,
     ...projectReportHandoff(worker?.reportHandoff, operator, privateValues),
-    ...(operator && { operatorSources: operatorSources(studios, observers, failedRuns, map, privateValues) }),
+    ...(operator && { operatorSources: operatorSources(studios, observers, failedRuns, map, privateValues,
+      view?.at && deviceSnapshot?.at === view.at ? list(deviceSnapshot.studios) : []),
+      operatorEvents:operatorEvents(view,worker,privateValues) }),
   };
 }

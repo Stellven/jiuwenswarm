@@ -11,32 +11,71 @@
 <body>
   <div class="shell">
     <header class="top">
-      <a class="wordmark" href="./rsi.html">RSI Console</a>
-      <nav aria-label="Sections">
-        <a href="#loop">Overview</a>
-        <a href="#logs">Logs</a>
-        <a href="#output">Output</a>
-        <a href="#report-handoff">Report handoff</a>
-      </nav>
+      <div class="top-left">
+        <a class="wordmark" href="./rsi.html">RSI Console</a>
+        <nav aria-label="Sections"><a href="#loop">Overview</a><a href="#agent">Agent</a><a href="#output">Output</a><a href="#map-panel">Factory map</a></nav>
+        <span class="site-kind">Intel PC / Read-only</span>
+      </div>
       <div class="toolbar">
+        <button type="button" data-testid="rsi-start" id="start" disabled>Start RSI</button>
+        <a href="#evidence" id="recorded-review">Recorded review</a>
         <button type="button" data-testid="rsi-settings" id="settings">Settings</button>
-        <button type="button" data-testid="rsi-start" class="primary" id="start" disabled>Start RSI</button>
       </div>
     </header>
-
     <main>
       <section id="loop" aria-labelledby="loop-title">
         <div class="section-heading">
           <h1 id="loop-title">Recursive Self-Improvement Loop</h1>
           <span class="status-indicator" id="snapshot">Connecting</span>
         </div>
-        <ol id="stages" class="stages" aria-label="Loop stages"></ol>
+        <div class="loop-scroll" tabindex="0" aria-label="Multi-agent loop diagram">
+          <div class="loop-viewport">
+            <div class="stage-plane">
+              <svg class="connectors" viewBox="0 0 760 544" aria-hidden="true" fill="none" stroke="#8a8380" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <defs><marker id="loop-arrow" orient="auto" markerWidth="5" markerHeight="5" refX="2" refY="2" overflow="visible"><path d="M0 0 L4 2 L0 4 Z" fill="#8a8380" stroke="none"/></marker></defs>
+                <g transform="translate(200 160)"><path d="M 0 4 L 75 4" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(480 160)"><path d="M 0 4 L 75 4" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(656 208)"><path d="M 4 0 L 4 75" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(656 376)"><path d="M 4 0 L 4 75" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(481 496)"><path d="M 79 4 L 4 4" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(201 496)"><path d="M 79 4 L 4 4" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(96 377)"><path d="M 4 79 L 4 4" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(96 209)"><path d="M 4 79 L 4 4" marker-end="url(#loop-arrow)"></path></g>
+                <g transform="translate(376 208)" stroke-dasharray="4 6"><path d="M 4 0 L 4 80"></path></g>
+                <g transform="translate(376 376)" stroke-dasharray="4 6"><path d="M 4 0 L 4 80"></path></g>
+                <g transform="translate(200 328)" stroke-dasharray="4 6"><path d="M 0 4 L 80 4"></path></g>
+                <g transform="translate(480 328)" stroke-dasharray="4 6"><path d="M 0 4 L 80 4"></path></g>
+              </svg>
+              <div class="worker-branch" id="diagram-workers"></div>
+              <ol id="stages" class="stages" aria-label="Stages in loop order"></ol>
+            </div>
+          </div>
+        </div>
+        <div class="map-key"><span>Solid arrows: loop order</span><span>Dashed lines: orchestration and workers</span><span class="dot-label">Live agent</span><span>Click an agent to inspect it</span></div>
       </section>
-
-      <div class="live-grid">
-        <section class="panel log-panel" id="logs" aria-labelledby="log-title">
-          <header><h2 id="log-title">Logs</h2><span id="orchestrator-state">Waiting for orchestration status</span></header>
-          <div class="log-list" id="log-list" role="log" aria-labelledby="log-title"></div>
+      <section id="agent" class="panel agent-panel" aria-label="Selected agent">
+        <header><h2 id="agent-title">Agent / 01 / Observe</h2><span id="orchestrator-state"></span></header>
+        <section id="observe-decision" class="panel-body" aria-labelledby="decision-title">
+          <h3 id="decision-title">Observer decision</h3>
+          <p id="decision-summary"></p>
+          <p id="diagnosis-disposition"></p>
+          <small id="intake-counts"></small>
+          <small id="decision-times"></small>
+        </section>
+        <div class="agent-inspector">
+          <section aria-labelledby="agent-facts-title" class="agent-facts">
+            <h3 id="agent-facts-title">Status</h3><dl id="stage-facts"></dl>
+          </section>
+          <section id="logs" class="activity" aria-labelledby="log-title">
+            <div class="activity-heading"><h3 id="log-title">Activity</h3><button type="button" id="filter-reset" hidden>Show all events</button></div>
+            <div class="log-list" id="log-list" role="log" aria-labelledby="log-title"></div>
+            <div class="term-prompt" aria-hidden="true">&gt; <span></span></div>
+          </section>
+          <section id="evidence" class="evidence" aria-labelledby="evidence-title" hidden>
+            <header><h3 id="evidence-title">Acceptance evidence</h3><span id="event-level"></span></header>
+            <div id="event-evidence" aria-live="polite"></div>
+          </section>
+        </div>
           <form id="reply" hidden>
             <p><strong id="proposal-title"></strong></p>
             <p id="proposal-context"></p>
@@ -52,38 +91,37 @@
             </div>
           </form>
           <p id="operator-note" role="status" class="note" hidden></p>
-        </section>
-
-        <section class="panel evidence" id="evidence" aria-labelledby="evidence-title">
-          <header><h2 id="evidence-title">Usage and agents</h2></header>
-          <div id="live-evidence">
-            <dl>
-              <div><dt>Codex tokens used</dt><dd id="usage-tokens">—</dd></div>
-              <div><dt>Model calls</dt><dd id="model-calls">—</dd></div>
-              <div><dt>Active agents</dt><dd id="workers">—</dd></div>
-            </dl>
-            <ul id="worker-roles"></ul>
-            <details id="capacity" hidden>
-              <summary>Resource usage</summary>
-              <dl id="resource-usage"></dl>
-            </details>
-          </div>
-        </section>
-      </div>
-
-      <section class="panel output" id="output" aria-labelledby="output-title">
-        <header><h2 id="output-title">Output / Observe</h2><button id="output-toggle" type="button" aria-expanded="true" aria-controls="output-body">Close</button></header>
-        <div id="output-body"><p id="output-empty">Waiting for published status.</p><pre id="output-content" hidden tabindex="0"></pre></div>
       </section>
-
+      <section class="output" id="output" aria-labelledby="output-title">
+        <header><h2 id="output-title">Output / Observe</h2><button id="output-toggle" type="button" aria-expanded="false" aria-controls="output-body">Open output</button></header>
+        <h3 id="output-headline">Waiting for published status.</h3>
+        <p id="output-summary"></p>
+        <div id="output-body" hidden><p id="output-empty">Waiting for published status.</p><pre id="output-content" hidden tabindex="0"></pre></div>
+      </section>
+      <footer class="authority"><span><b>Human</b> sets budget</span><span><b>Lab</b> returns independent verdicts</span><span><b>Critic</b> can veto</span><span><b>Referee</b> scores child vs parent</span></footer>
+      <section class="panel usage-panel" id="usage" aria-labelledby="usage-title">
+            <header><h2 id="usage-title">Usage and agents</h2></header>
+            <div id="live-evidence">
+              <dl>
+                <div><dt>Codex tokens used</dt><dd id="usage-tokens">â€”</dd></div>
+                <div><dt>Model calls</dt><dd id="model-calls">â€”</dd></div>
+                <div><dt>Active agents</dt><dd id="workers">â€”</dd></div>
+              </dl>
+              <ul id="worker-roles"></ul>
+              <details id="capacity" hidden>
+                <summary>Resource usage</summary>
+                <dl id="resource-usage"></dl>
+              </details>
+            </div>
+          </section>
       <section class="panel sources" id="sources" aria-labelledby="sources-title">
         <header><h2 id="sources-title">Observer and Factory map</h2></header>
         <dl>
-          <div><dt>Polling observers</dt><dd id="observers">—</dd></div>
-          <div><dt>Studio coverage</dt><dd id="studios">—</dd></div>
-          <div><dt>Observed run receipts</dt><dd id="runs">—</dd></div>
-          <div><dt>Runs needing attention</dt><dd id="failed-runs">—</dd></div>
-          <div><dt>Mapped files</dt><dd id="map">—</dd></div>
+          <div><dt>Polling observers</dt><dd id="observers">â€”</dd></div>
+          <div><dt>Studio coverage</dt><dd id="studios">â€”</dd></div>
+          <div><dt>Observed run receipts</dt><dd id="runs">â€”</dd></div>
+          <div><dt>Runs needing attention</dt><dd id="failed-runs">â€”</dd></div>
+          <div><dt>Mapped files</dt><dd id="map">â€”</dd></div>
         </dl>
       </section>
 
@@ -113,19 +151,30 @@
         </div>
       </section>
 
-      <section class="panel private-evidence" id="map-panel" aria-labelledby="map-title" hidden>
+      <section class="panel private-evidence" id="map-panel" aria-labelledby="map-title">
         <header><h2 id="map-title">Factory map</h2><span id="map-ref"></span></header>
         <div class="panel-body">
           <p id="map-description"></p>
-          <details id="map-citations" hidden><summary>Mapped questions</summary><ul id="map-questions"></ul></details>
-          <label for="map-search">Find a source file</label>
-          <input id="map-search" type="search">
-          <div id="map-files"></div>
-          <button id="map-more" type="button" hidden>Show more files</button>
+          <p id="map-access">Open the private operator view for inspection scope, gaps and readiness.</p>
+          <div id="map-private" hidden>
+            <details><summary>Inspection scope</summary><div id="map-scope"></div></details>
+            <details><summary>Recorded gaps</summary><ul id="map-gaps"></ul></details>
+            <details><summary>Readiness by operation</summary><p>Adapter verification at the time of the map.</p><ul id="map-readiness"></ul></details>
+            <details id="map-citations" hidden><summary>Mapped questions</summary><ul id="map-questions"></ul></details>
+            <label for="map-search">Find a source file</label>
+            <input id="map-search" type="search">
+            <div id="map-files"></div>
+            <button id="map-more" type="button" hidden>Show more files</button>
+          </div>
         </div>
       </section>
     </main>
   </div>
+
+  <dialog id="studio-connection" aria-labelledby="connection-title">
+    <header><h2 id="connection-title">Studio connection</h2><button type="button" id="close-connection">Close</button></header>
+    <div id="connection-records"></div>
+  </dialog>
 
   <dialog id="controls" aria-labelledby="control-title">
     <form id="control-form">
