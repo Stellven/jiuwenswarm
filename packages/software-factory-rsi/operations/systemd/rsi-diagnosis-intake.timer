@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh RSI diagnosis eligibility and validate observer votes
+
+[Timer]
+OnStartupSec=10s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

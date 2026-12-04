@@ -1,0 +1,612 @@
+"""Discover M2 Studio schedulers and publish read-only RSI operations status."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from functools import lru_cache
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import socket
+import sqlite3
+import subprocess
+import time
+from urllib.parse import urlsplit
+
+from ops_state import atomic_json, database_file_stamp, database_snapshot, fresh, operations_dir, read_json, stamp
+from telemetry import pc_telemetry
+
+
+SCHEDULER_ENDPOINT = "/api/factory/scheduler/environment"
+SHA256 = re.compile(r"[a-f0-9]{64}")
+RUN_ID = re.compile(r"[a-f0-9]{24}")
+UNAVAILABLE = (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error, subprocess.SubprocessError)
+MAX_RUNS = 500
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, timeout=5, stderr=subprocess.DEVNULL, encoding="utf-8")
+
+
+def environment(entries):
+    return {entry.split("=", 1)[0]: entry.split("=", 1)[1] for entry in entries if "=" in entry}
+
+
+def scheduler_root(env):
+    root = env.get("FACTORY_SCHEDULER_ROOT")
+    if root:
+        return root
+    workspace = env.get("JIUWENSWARM_DATA_DIR")
+    if not workspace:
+        home = env.get("JIUWENSWARM_HOME") or env.get("HOME")
+        workspace = home.rstrip("/") + "/.jiuwenswarm" if home else None
+    return workspace.rstrip("/") + "/factory-scheduler" if workspace else None
+
+
+def native_studios():
+    if os.name != "posix" or not Path("/proc/self").exists():
+        return []
+    studios = []
+    for transport, flags in (("tcp", "-ltpnH"), ("unix", "-lxpnH")):
+        for line in command("ss", flags).splitlines():
+            for pid in set(re.findall(r"pid=(\d+)", line)):
+                proc = Path("/proc") / pid
+                try:
+                    args = (proc / "cmdline").read_bytes().decode(errors="replace")
+                    env = environment((proc / "environ").read_bytes().decode(errors="replace").split("\0"))
+                    if not env.get("FACTORY_SCHEDULER_ROOT") and not re.search(r"uvicorn|gunicorn|jiuwenswarm|studio", args, re.I):
+                        continue
+                    root = scheduler_root(env)
+                    if not root:
+                        continue
+                    if not Path(root).is_absolute():
+                        root = str((proc / "cwd").resolve() / root)
+                    fields = line.split()
+                    if transport == "unix":
+                        address = next((v for v in fields if v.startswith("/")), None)
+                        if address:
+                            studios.append(dict(id=Path(address).name, socket=address, root=root, inferred=True))
+                    else:
+                        for field in fields:
+                            address, _, port = field.rpartition(":")
+                            if address in ("127.0.0.1", "0.0.0.0", "*", "[::]", "[::1]") and port.isdecimal():
+                                host = "[::1]" if address.startswith("[") else "127.0.0.1"
+                                studios.append(dict(id=port, url=f"http://{host}:{port}", root=root, inferred=True))
+                                break
+                except UNAVAILABLE:
+                    continue
+    return studios
+
+
+def inspect_containers(names):
+    try:
+        running = command("docker", "ps", "--filter", "label=org.jiuwenswarm.factory=1", "--quiet").split()
+    except UNAVAILABLE:
+        if not names:
+            return [], []
+        running = []
+    containers = {}
+    unavailable = []
+    for name in dict.fromkeys([*running, *names]):
+        try:
+            container = json.loads(command("docker", "inspect", "--type", "container", "--", name))[0]
+            containers[container["Id"]] = container
+        except (*UNAVAILABLE, IndexError):
+            if name in names:
+                unavailable.append(name)
+    return list(containers.values()), unavailable
+
+
+def mount_for(container, location):
+    if not location:
+        return None
+    target = PurePosixPath(location)
+    candidates = [
+        mount for mount in container["Mounts"]
+        if mount.get("Source") and target.is_relative_to(PurePosixPath(mount["Destination"]))
+    ]
+    return max(candidates, key=lambda m: len(PurePosixPath(m["Destination"]).parts), default=None)
+
+
+def host_path(container, mount, target):
+    host = Path(mount["Source"])
+    if mount["Type"] == "volume":
+        for supplied in container.get("HostConfig", {}).get("Mounts") or []:
+            if supplied["Target"] == mount["Destination"]:
+                subpath = (supplied.get("VolumeOptions") or {}).get("Subpath")
+                # Engines may expose the subpath directly in Source.
+                if subpath and not str(host).replace("\\", "/").endswith("/" + subpath.strip("/")):
+                    host /= subpath
+                break
+    return host / Path(*PurePosixPath(target).relative_to(mount["Destination"]).parts)
+
+
+def docker_studios(containers):
+    for container in containers:
+        config = container["Config"]
+        labels = config.get("Labels") or {}
+        if not container["State"]["Running"] or (
+            labels.get("com.docker.compose.service") != "studio"
+            and labels.get("org.opencontainers.image.title") != "jiuwenswarm-studio"
+        ):
+            continue
+        env = environment(config.get("Env") or ())
+        root = scheduler_root(env)
+        if not root or not (mount := mount_for(container, root)):
+            continue
+        listen = env.get("FRONTEND_PORT") or env.get("JIUWENSWARM_FRONTEND_PORT")
+        ports = container.get("NetworkSettings", {}).get("Ports") or {}
+        bindings = ports.get(f"{listen}/tcp") if listen else next(
+            (values for name, values in ports.items() if name.endswith("/tcp") and values), None)
+        if bindings:
+            published = bindings[0]
+            host = "[::1]" if ":" in published.get("HostIp", "") else "127.0.0.1"
+            yield dict(id=container["Name"].lstrip("/"), url=f"http://{host}:{int(published['HostPort'])}",
+                       root=str(host_path(container, mount, root)), origin_root=root)
+
+
+def docker_observers(containers, configured):
+    for container in containers:
+        name = container["Name"].lstrip("/")
+        alias = next((item["id"] for item in configured if
+                      item["container"].lstrip("/") == name or container["Id"].startswith(item["container"])), None)
+        config = container["Config"]
+        args = container.get("Args") or config.get("Cmd") or []
+        if "observe" not in args or not any(arg.endswith(("rsi/cli/index.js", "/bin/rsi")) for arg in args):
+            if alias:
+                yield dict(id=alias, read_only=False, error="Container is not an RSI observer")
+            continue
+        options = dict(zip(args, args[1:]))
+        target, work = options.get("--home"), options.get("--workspace")
+        source, state = mount_for(container, target), mount_for(container, work)
+        if not source or not state:
+            yield dict(id=alias or name, read_only=False, error="Observer mounts are incomplete")
+            continue
+        root = host_path(container, source, target).resolve()
+        def writable_alias(mount):
+            destination = mount["Destination"]
+            if mount.get("RW") is False:
+                return False
+            if PurePosixPath(destination).is_relative_to(PurePosixPath(target)):
+                return True
+            if mount.get("Source"):
+                alias = host_path(container, mount, destination).resolve()
+                return root.is_relative_to(alias) or alias.is_relative_to(root)
+            return False
+        yield dict(id=alias or name, root=str(root), mount=target,
+                   origin_root=options.get("--origin-home") or target,
+                   journal=str(host_path(container, state, work) / "observer.sqlite"),
+                   read_only=source.get("RW") is False and not any(map(writable_alias, container["Mounts"])),
+                   running=container["State"]["Running"])
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, address):
+        super().__init__("localhost", timeout=3)
+        self.address = address
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.address)
+
+
+def studio_http(item):
+    if "socket" in item:
+        connection = UnixHTTPConnection(item["socket"])
+        route = SCHEDULER_ENDPOINT
+    else:
+        url = urlsplit(item["url"])
+        local = url.hostname == "localhost" or (url.hostname and ipaddress.ip_address(url.hostname).is_loopback)
+        if not local or url.scheme not in ("http", "https") or url.username or url.query or url.fragment:
+            raise ValueError("Studio endpoint must be a loopback HTTP origin")
+        client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        connection = client(url.hostname, url.port, timeout=3)
+        route = url.path.rstrip("/") + SCHEDULER_ENDPOINT
+    try:
+        connection.request("GET", route, headers={"Accept": "application/json"})
+        response = connection.getresponse()
+        body = response.read(131_073)
+        if response.status != 200 or len(body) > 131_072:
+            raise ValueError("Studio scheduler endpoint did not respond")
+        doc = json.loads(body)
+        if not isinstance(doc, dict) or not isinstance(doc.get("ready_for_rehearse"), bool):
+            raise ValueError("Studio scheduler endpoint did not identify itself")
+    finally:
+        connection.close()
+
+
+def original_path(value):
+    return PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+
+
+def run_id(home, task):
+    return hashlib.sha256((str(home) + "\0" + task).encode("utf-8")).hexdigest()[:24]
+
+
+@lru_cache(maxsize=2048)
+def scheduler_task(file, revision, wal_revision):
+    # File and WAL revisions invalidate cached task IDs when a Factory store changes.
+    with database_snapshot(file) as db:
+        found = db.execute("SELECT task_id FROM tasks ORDER BY created DESC LIMIT 1").fetchone()
+    return found[0] if found else None
+
+
+def run_failure(home, run, task):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
+        return None
+    file = home / "sessions" / (task + ".state.json")
+    if not file.is_file() or not file.resolve().is_relative_to(home):
+        return None
+    state = read_json(file)
+    if not isinstance(state, dict):
+        raise ValueError("Factory task state is invalid")
+    outcome = state.get("outcome")
+    evidence = state.get("scheduler_end_record")
+    if outcome == "end_run" and isinstance(evidence, str) and evidence:
+        result, summary = "failed", "The scheduler ended execution after a failed node."
+    elif outcome in ("reject", "abandon"):
+        result, summary = "rejected", "The Factory controller closed the run without accepting its result."
+    elif (outcome == "paused" and state.get("halts_seen") and
+          str(state.get("stop_reason", "")).startswith(("halted for an operator:", "paused: halted for an operator:"))):
+        result, summary = "paused", "The Factory halt policy paused the run after recorded failures."
+    else:
+        return None
+    finished = state.get("finished")
+    at = finished if type(finished) in (float, int) else file.stat().st_mtime
+    return dict(run=run, task=task, state=result, summary=summary, record=evidence if outcome == "end_run" else None,
+                at=datetime.fromtimestamp(at, timezone.utc).isoformat())
+
+
+def scheduler_runs(root, origin):
+    runs, failures = [], []
+    # A clean scheduler may have been initialized without any run homes.
+    for home in root.iterdir():
+        file = home / "factory.sqlite"
+        if home.is_symlink() or not home.is_dir() or not file.is_file() or file.is_symlink():
+            continue
+        metadata_path = home / "planner_handoff" / "metadata.json"
+        if metadata_path.is_file() and metadata_path.resolve().is_relative_to(home):
+            task = read_json(metadata_path).get("task_id")
+        else:
+            task = None
+        if not task:
+            task = scheduler_task(file, database_file_stamp(file),
+                                  database_file_stamp(file.with_name("factory.sqlite-wal")))
+        if isinstance(task, str) and task:
+            run = run_id(origin / home.name, task)
+            runs.append(run)
+            failure = run_failure(home, run, task)
+            if failure:
+                failures.append(failure)
+        if len(runs) > MAX_RUNS:
+            raise ValueError("Studio run inventory exceeded the listing limit")
+    return sorted(runs), failures
+
+
+def studio_status(item):
+    root = Path(item["root"]).expanduser().resolve()
+    origin = original_path(item.get("origin_root") or str(root))
+    row = dict(listener=item["id"], transport="unix" if "socket" in item else "tcp",
+               root=str(root), origin_root=str(origin), active=False, runs=None, matched=None,
+               failed_runs=[], error=None)
+    try:
+        studio_http(item)
+        row["active"] = True
+    except (*UNAVAILABLE, http.client.HTTPException):
+        row["error"] = "Studio scheduler endpoint unavailable"
+        return row
+    try:
+        row["runs"], row["failed_runs"] = scheduler_runs(root, origin)
+    except UNAVAILABLE:
+        row["error"] = "Studio scheduler store unreadable or incomplete"
+    return row
+
+
+def native_observer(item):
+    root = Path(item["root"]).expanduser().resolve()
+    result = {**item, "root": str(root), "read_only": False}
+    target = Path(item.get("mount") or item["root"])
+    proc = Path("/proc") / str(item["pid"])
+    def decode(value):
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+    try:
+        start = proc.stat().st_ino
+        args = (proc / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        options = dict(zip(args, args[1:]))
+        if ("observe" not in args or not any(a.endswith(("/rsi/cli/index.js", "rsi/cli/index.js", "/bin/rsi")) for a in args)
+            or Path(options["--home"]) != target):
+            return result
+        namespace = proc / "root"
+        journal = Path(item["journal"])
+        workspace = Path(options["--workspace"])
+        if not workspace.is_absolute() or not (namespace / workspace.relative_to(workspace.anchor)
+            / "observer.sqlite").samefile(journal):
+            return result
+        mount_rows = [line.split() for line in (proc / "mountinfo").read_text().splitlines()]
+        mounts = [(row[2], Path(decode(row[3])), Path(decode(row[4])), row[5].split(",")) for row in mount_rows]
+        device, source, path, flags = max((row for row in mounts if target.is_relative_to(row[2])),
+                                           key=lambda row: len(row[2].parts))
+        mounted_store = source / target.relative_to(path)
+        writable = any("ro" not in opts and (location.is_relative_to(target) or
+                       (dev == device and (mounted_store.is_relative_to(src) or src.is_relative_to(mounted_store))))
+                       for dev, src, location, opts in mounts)
+        if ("ro" in flags and not writable and start == proc.stat().st_ino
+            and (namespace / target.relative_to(target.anchor)).samefile(root)):
+            result.update(read_only=True, mount=str(target), origin_root=options.get("--origin-home") or str(target))
+    except UNAVAILABLE:
+        pass
+    return result
+
+
+def verified_report(report):
+    report_id, run, request, sha, record_sha, packet = report
+    if not RUN_ID.fullmatch(run) or not SHA256.fullmatch(sha) or not SHA256.fullmatch(record_sha):
+        raise ValueError("Invalid observer report receipt identity")
+    identity = json.dumps(dict(request_id=request, run_id=run, sha256=sha), ensure_ascii=False,
+                          separators=(",", ":"), sort_keys=True)
+    doc = json.loads(packet)
+    if (report_id != "m2-report/" + hashlib.sha256(identity.encode()).hexdigest()
+        or hashlib.sha256(packet.encode()).hexdigest() != record_sha
+        or doc["schema"] != "software-factory-rsi/observed-report/1"
+        or (doc["run_id"], doc["request_id"], doc["artifact"]["sha256"]) != (run, request, sha)):
+        raise ValueError("Observer report receipt hash or identity mismatch")
+    return dict(id=report_id, run=run, request=request, sha256=sha, record_sha256=record_sha)
+
+
+def observation(item):
+    row = dict(service=item["id"], root=item.get("root"), read_only=item["read_only"],
+               origin_root=item.get("origin_root"), running=False, runs=[], reports=None, poll=None,
+               last_report=None, error=item.get("error"))
+    if not row["read_only"]:
+        row["error"] = row["error"] or "Read-only Factory mount unverified"
+        return row
+    try:
+        with database_snapshot(Path(item["journal"]).expanduser().absolute()) as db:
+            source, row["poll"], error = db.execute(
+                "SELECT source,last_poll_at,last_error FROM observer_state WHERE slot=1").fetchone()
+            pinned = json.loads(source)
+            if pinned["factory_home"] != item.get("mount", item["root"]):
+                raise ValueError("Observer source does not match the mounted store")
+            origin = original_path(pinned.get("origin_home") or pinned["factory_home"])
+            if item.get("origin_root") and origin != original_path(item["origin_root"]):
+                raise ValueError("Observer origin does not match its active configuration")
+            row["origin_root"] = str(origin)
+            row["running"] = item.get("running", True) and fresh(row["poll"], 75)
+            previous_error = json.loads(error) if error else None
+            if previous_error:
+                if not isinstance(previous_error, dict):
+                    raise ValueError("Observer poll status is invalid")
+                row["last_error_at"] = previous_error.get("at")
+                if fresh(row["last_error_at"], 75):
+                    row["error"] = "Observer recorded a recent polling error"
+            if not row["running"]:
+                row["error"] = "Observer poll overdue"
+            for run, task, home, discovered in db.execute(
+                "SELECT run_id,task_id,source_home,discovered_at FROM runs ORDER BY seq DESC LIMIT ?", (MAX_RUNS,)):
+                relative = original_path(home).relative_to(origin)
+                if ".." in relative.parts or len(relative.parts) > 1 or run_id(original_path(home), task) != run:
+                    raise ValueError("Observer run receipt identity or scope mismatch")
+                row["runs"].append(dict(id=run, task=task, discovered=discovered))
+            row["reports"] = db.execute("SELECT count(*) FROM reports").fetchone()[0]
+            latest = db.execute(
+                "SELECT id,run_id,request_id,sha256,record_sha256,packet FROM reports ORDER BY seq DESC LIMIT 1").fetchone()
+            if latest:
+                row["last_report"] = verified_report(latest)
+    except UNAVAILABLE:
+        row.update(error="Observer journal or receipt verification failed", running=False, runs=[], reports=None)
+    return row
+
+
+def configuration():
+    file = os.environ.get("RSI_STUDIO_INSTANCES")
+    config = read_json(Path(file).expanduser()) if file else {}
+    if not isinstance(config, dict):
+        raise ValueError("Studio instances must be a JSON object")
+    studios, observers = config.get("studios", []), config.get("observers", [])
+    if not isinstance(studios, list) or not isinstance(observers, list):
+        raise ValueError("Studio and observer instances must be lists")
+    ids = []
+    for item in [*studios, *observers]:
+        ids.append(item["id"])
+        if not isinstance(item["id"], str) or not item["id"]:
+            raise ValueError("Instance id must be a nonempty string")
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate instance id")
+    for item in studios:
+        if not Path(item["root"]).is_absolute() or (("url" in item) == ("socket" in item)):
+            raise ValueError("Studio requires an absolute root and one URL or socket")
+        if "url" in item:
+            url = urlsplit(item["url"])
+            if not url.hostname or url.scheme not in ("http", "https") or url.port == 0:
+                raise ValueError("Studio HTTP endpoint is invalid")
+        elif not Path(item["socket"]).is_absolute():
+            raise ValueError("Studio socket requires an absolute path")
+    for item in observers:
+        if "container" not in item and (
+            type(item["pid"]) is not int or item["pid"] <= 0 or
+            not all(Path(item[key]).is_absolute() for key in ("root", "journal")) or
+            ("mount" in item and not Path(item["mount"]).is_absolute())
+        ):
+            raise ValueError("Native observer requires a PID and absolute root and journal paths")
+    return studios, observers
+
+
+def topology(ops):
+    failures = {}
+    try:
+        studios, observers = configuration()
+    except UNAVAILABLE:
+        failures["configuration"] = "Studio instance configuration unreadable or invalid"
+        studios, observers = [], []
+    configured = [item for item in observers if "container" in item]
+    containers, unavailable = inspect_containers([item["container"] for item in configured])
+    for item in configured:
+        if item["container"] in unavailable:
+            failures["observer/" + item["id"]] = "Configured observer container could not be inspected"
+    try:
+        native = native_studios()
+    except UNAVAILABLE:
+        native = []
+        if not studios and not containers:
+            failures["processes"] = "Native Studio listeners could not be inspected"
+    endpoints = {}
+    for item in [*native, *docker_studios(containers), *studios]:
+        if item.get("url"):
+            url = urlsplit(item["url"])
+            # Normalize equivalent loopback spellings when process, Docker and config identify the same listener.
+            address = ("tcp", url.port or (443 if url.scheme == "https" else 80), url.path.rstrip("/"))
+        else:
+            address = ("unix", str(Path(item["socket"]).resolve()))
+        endpoints[address] = item
+    observers = [*docker_observers(containers, configured),
+                 *(native_observer(item) for item in observers if "container" not in item)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        host_results = list(pool.map(studio_status, endpoints.values()))
+        readers = list(pool.map(observation, observers))
+    hosts = [row for item, row in zip(endpoints.values(), host_results) if row["active"] or not item.get("inferred")]
+    for row in [*hosts, *readers]:
+        if row.get("root") and ops.is_relative_to(Path(row["root"]).resolve()):
+            raise ValueError("RSI_OPERATIONS_DIR must be outside Factory scheduler stores")
+    if not any(studio["active"] for studio in hosts):
+        failures["studios"] = "No active Studio schedulers discovered"
+    for row in hosts:
+        matching = [reader for reader in readers if reader["root"] == row["root"]
+                    and reader["origin_root"] == row["origin_root"] and reader["read_only"]
+                    and reader["running"] and not reader["error"]]
+        if row["runs"] is not None:
+            seen = {run["id"] for reader in matching for run in reader["runs"]}
+            row["matched"] = sum(run in seen for run in row["runs"])
+            for failed in row["failed_runs"]:
+                failed.update(studio=row["listener"], observed=failed["run"] in seen)
+            if not matching:
+                row["error"] = "Healthy read-only observer not found for Studio store"
+            elif row["matched"] != len(row["runs"]):
+                row["error"] = "Studio runs are awaiting verified observer receipts"
+        if row["error"]:
+            failures["studio/" + row["listener"]] = row["error"]
+    for row in readers:
+        if row["error"]:
+            failures["observer/" + row["service"]] = row["error"]
+    return hosts, readers, failures
+
+
+def latest_event(db, event_type):
+    return db.execute("SELECT id,payload FROM events WHERE type=? ORDER BY seq DESC LIMIT 1", (event_type,)).fetchone()
+
+
+def source_map(ops, db):
+    row = latest_event(db, "map_published")
+    if not row:
+        return None
+    ref = json.loads(row[1])["ref"]
+    if not SHA256.fullmatch(ref["sha256"]):
+        raise ValueError("Invalid Factory map reference")
+    bound = db.execute("SELECT sha256 FROM records WHERE id=?", (ref["id"],)).fetchone()
+    content = (ops / "controller/artifacts" / (ref["sha256"] + ".json")).read_bytes()
+    record = json.loads(content)
+    if (bound != (ref["sha256"],) or hashlib.sha256(content).hexdigest() != ref["sha256"]
+        or record["kind"] != "factory_map_snapshot" or record["id"] != ref["id"]):
+        raise ValueError("Factory map verification failed")
+    mapped = record["payload"]
+    hits = Counter(finding["source"]["path"] for finding in mapped["findings"])
+    return dict(ref=ref, created=mapped["created_at"], factory=mapped["factory_path"], scope=mapped["scope"],
+                findings=len(mapped["findings"]), gaps=mapped["gaps"], readiness=mapped["readiness"], partial=mapped["partial"],
+                questions=[dict(question=q["question"], findings=len(q["finding_ids"])) for q in mapped["question_reports"]],
+                files=[dict(path=s["path"], findings=hits[s["path"]], sha256=s["sha256"]) for s in mapped["sources"]])
+
+
+def controller_status(ops, failures):
+    discover = ops / "orchestrator/discover"
+    state = mapped = epoch = None
+    try:
+        with database_snapshot(ops / "controller/journal.sqlite") as db:
+            start = latest_event(db, "orchestration_start")
+            if start and discover.is_file() and discover.stat().st_size <= 256:
+                if discover.read_text(encoding="utf-8") == start[0]:
+                    epoch = start[0]
+            current = latest_event(db, "controller_state")
+            if current:
+                data = json.loads(current[1])
+                budget = data.get("budget")
+                state = dict(level=data["level"], workers=[], phases=[], budgetReady=True, allowance=None)
+                if budget:
+                    state.update(spent=budget["spent"], expires=budget["expires_at"],
+                                 allowance=dict(id=budget["id"], tokens=budget["tokens"],
+                                 active_mode=budget.get("budget_unit") == "codex_tokens", starts=budget.get("starts_at"),
+                                 expires=budget["expires_at"], used=budget["spent"]["tokens"]))
+            mapped = source_map(ops, db)
+    except FileNotFoundError:
+        if (ops / "controller/journal.sqlite").is_file():
+            failures["controller"] = "Controller record or artifact unavailable"
+    except UNAVAILABLE:
+        failures["controller"] = "Controller snapshot or Factory map could not be verified"
+    return epoch, state, mapped
+
+
+def optional_json(file, failures=None, key=None):
+    try:
+        return read_json(file)
+    except FileNotFoundError:
+        return None
+    except UNAVAILABLE:
+        if failures is not None:
+            failures[key] = "Published state could not be read"
+        return None
+
+
+def publish_status(ops):
+    failures = {}
+    epoch, controller, mapped = controller_status(ops, failures)
+    hosts, observers, discovery_failures = topology(ops)
+    failures.update(discovery_failures)
+    at = stamp()
+    public = ops / "view"
+    previous_status = optional_json(public / "status.json")
+    previous = previous_status.get("discovery", {}).get("failures", {}) if isinstance(previous_status, dict) else {}
+    health = {
+        key: dict(message=message, first=previous[key]["first"] if key in previous else at, last=at,
+                  count=previous[key]["count"] + 1 if key in previous else 1)
+        for key, message in failures.items()
+    }
+    status = dict(at=at, host=socket.gethostname(), topology_epoch=epoch,
+                  discovery=dict(healthy=not health, failures=health), studios=hosts, observers=observers,
+                  controller=controller, orchestration=optional_json(ops / "orchestrator/status.json"),
+                  local_observer=optional_json(ops / "observer-state/latest.json"))
+    failed = {}
+    for host in hosts:
+        for run in host.pop("failed_runs"):
+            failed.setdefault(run["run"], run)
+    status["failed_runs"] = sorted(failed.values(), key=lambda run: run["at"], reverse=True)[:8]
+    resources, gpu, workers = pc_telemetry()
+    status.update(resources=resources, gpu=gpu, workers=workers)
+    if controller:
+        controller["workers"] = workers
+    if mapped:
+        atomic_json(public / "map.json", mapped)
+    if epoch:
+        atomic_json(public / "warmup-topology.json", dict(epoch=epoch, discovered=at, studios=hosts,
+                                                        observers=observers, discovery=status["discovery"]))
+    atomic_json(public / "status.json", status)
+    return status
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["discover", "warmup-discover"], nargs="?")
+    parser.add_argument("--once", action="store_true", help="Publish one status snapshot and exit")
+    args = parser.parse_args()
+    ops = operations_dir()
+    while True:
+        publish_status(ops)
+        if args.once or args.command:
+            return
+        time.sleep(8)
+
+
+if __name__ == "__main__":
+    main()

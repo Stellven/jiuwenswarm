@@ -1,0 +1,18 @@
+[Unit]
+Description=Validate observer nominations against current RSI policy and evidence
+
+[Service]
+Type=oneshot
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+Environment=RSI_OPERATIONS_DIR=%h/.local/share/rsidemo/operations
+EnvironmentFile=-%h/.config/rsi-operations/runtime.env
+ExecStart=/usr/bin/env node operations/observer_triage.mjs
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-%h/.config/rsi-operations/cockpit.env
+ReadWritePaths=%h/.local/share/rsidemo/operations/controller %h/.local/share/rsidemo/operations/triage
+PrivateNetwork=yes

@@ -26,6 +26,19 @@ export function retain(controller, kind, payload, refs = [], role = 'controller'
 export const artifact = (controller, type, content, refs, role) =>
   retain(controller, 'artifact', {artifact_type:type, content}, refs, role);
 
+export function retainReviewedAssessment(controller, decision, refs) {
+  const {store,factoryId} = controller;
+  const ref = artifact(controller,'m2_opportunity_assessment',decision,refs);
+  store.transaction(() => {
+    const previous = store.events({type:'observer_assessment_reviewed'}).findLast(({payload}) =>
+      payload.factory_id===factoryId && payload.candidate_id===decision.id);
+    if (previous && identity(previous.payload.ref)===identity(ref)) return;
+    const id = 'reviewed-observer-assessment/' + digest([factoryId,decision.id,ref,previous?.id??null]);
+    store.appendEvent('observer_assessment_reviewed',{factory_id:factoryId,candidate_id:decision.id,ref},{id});
+  });
+  return ref;
+}
+
 export async function prepareAssessmentTarget({controller,config,target}) {
   // The reviewed request can select a declaration in Git. It cannot supply an
   // already trusted author-scope reference or mark a source file writable itself.
@@ -203,7 +216,7 @@ export async function assessOpportunities({controller, config, mapRef, review, f
     if (reproduction.gap) unavailable.push({candidate:candidate.id, reason:reproduction.gap});
     const {decision, ref} = controller.openObservedOpportunity(candidate, reproduction.ref, costs);
     if (ref) opportunities.push(ref);
-    const assessmentRef = artifact(controller, 'm2_opportunity_assessment', decision, [
+    const assessmentRef = retainReviewedAssessment(controller, decision, [
       ...candidate.evidence_refs, candidate.profile_ref, state.budgetRef, ...(candidate.inspection_ref ? [candidate.inspection_ref] : []),
       ...(reproduction.ref ? [reproduction.ref] : []), ...(ref ? [ref] : []),
     ]);

@@ -1,0 +1,219 @@
+const roleNames = new Map([
+  ['iterate', 'Iteration'],
+  ['reproduce', 'Reproduction'],
+  ['assess', 'Assessment'],
+  ['run', 'Research run'],
+  ['init', 'Initialization'],
+  ['refresh', 'Refresh'],
+  ['diagnose', 'Diagnosis'],
+  ['observer', 'Observer'],
+  ['observe', 'Factory observer'],
+  ['orchestrator', 'Orchestrator'],
+  ['diagnosis intake', 'Diagnosis intake'],
+  ['local observer', 'Local LLM observer'],
+  ['Codex', 'Codex'],
+]);
+const states = new Set([
+  'Ready to start', 'Waiting for token allowance', 'Running warmup',
+  'Watching for diagnosis requests', 'Reviewing diagnosis requests', 'Review the proposed fix in Logs',
+  'Waiting for operator approval.', 'Waiting for an active allowance or request.',
+  'Request superseded by newer evidence or policy.',
+  'Waiting for verified finished-run access and A1 diagnosis authority.',
+  'Diagnosis recorded.', 'Diagnosis needs receipt reconciliation.',
+  'Model outcome requires reconciliation.', 'Diagnosis response needs review. Usage recorded.',
+  'Diagnosis context exceeds the authorized size.', 'Waiting for verified warmup and token allowance',
+]);
+const logMessages = new Map([
+  ['start', 'Operator authorized RSI start.'],
+  ['mode', 'Operator changed the orchestration mode.'],
+  ['warm', 'Warmup verified the observed run stores.'],
+  ['proposal', 'A diagnosis proposal was recorded.'],
+  ['reply', 'Operator replied to a diagnosis proposal.'],
+  ['dispatch', 'Read-only diagnosis started.'],
+  ['result', 'Diagnosis result recorded.'],
+  ['fix', 'A fix recommendation was recorded.'],
+  ['fix_decision', 'Fix recommendation decision recorded.'],
+]);
+const knownMetrics = new Map([
+  ['ttft', 'Time to first token'],
+  ['time_to_first_token', 'Time to first token'],
+  ['scheduler_ttft', 'Scheduler time to first token'],
+  ['throughput', 'Throughput'],
+  ['decode_rate', 'Decode rate'],
+  ['decode_tokens_per_second', 'Decode rate'],
+  ['latency', 'Latency'],
+  ['duration', 'Duration'],
+]);
+const knownUnits = new Set(['ms', 's', 'seconds', 'tokens/s', 'tokens_per_second', '%']);
+const acceptedRoles = new Set(['A0', 'A1', 'A2', 'A3', 'A4']);
+const iso = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
+const number = value => Number.isFinite(value) ? value : null;
+const list = value => Array.isArray(value) ? value : [];
+const id = value => typeof value === 'string' && /^[\w.:/-]{1,512}$/.test(value) ? value : null;
+const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
+const bounded = (value, max = 400) => typeof value === 'string' ? value.slice(0, max) : null;
+const redact = [
+  /(?:https?|ssh|file):\/\/[^\s<>"']+/gi,
+  /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g,
+  /(?:^|(?<=\s|[("'=]))(?:[A-Z]:[\\/]|[\\/]{2}|\/(?:home|users|root|tmp|var|mnt|srv|etc)\/)[^\s<>"']*/gi,
+  /\b(?:bearer\s+|sk-(?:proj-)?|gh[pousr]_)[A-Z0-9_.-]+/gi,
+  /\b(?:api[_ -]?key|password|secret|token)\s*[:=]\s*[^\s,;]+/gi,
+];
+
+function safeMessage(message, values) {
+  if (typeof message !== 'string') return null;
+  let excerpt = message.slice(0, 1200);
+  for (const value of values) {
+    if (typeof value === 'string' && value.length > 2) excerpt = excerpt.replaceAll(value, '[redacted]');
+  }
+  for (const pattern of redact) excerpt = excerpt.replace(pattern, '[redacted]');
+  return excerpt;
+}
+
+function orchestrationState(state) {
+  if (states.has(state)) return state;
+  if (typeof state === 'string' && state.startsWith('Waiting for evidence:')) return 'Waiting for qualifying evidence';
+  if (typeof state === 'string' && state.startsWith('Waiting:')) return 'Waiting after an orchestration error';
+  return 'Waiting for orchestration status';
+}
+
+function projectProposal(proposal, operator, privateValues) {
+  if (!proposal || !sha(proposal.approval) || !id(proposal.key)) return null;
+  const kind = proposal.kind === 'fix' ? 'fix' : 'diagnosis';
+  const result = { kind };
+  if (operator) {
+    result.key = proposal.key;
+    result.approval = proposal.approval;
+    result.runId = id(proposal.runId);
+    result.quantity = knownMetrics.get(proposal.quantity) ?? null;
+    result.measured = number(proposal.measured);
+    result.baseline = number(proposal.baseline);
+    result.unit = knownUnits.has(proposal.unit) ? proposal.unit : '';
+    result.message = safeMessage(proposal.message, privateValues);
+    result.evidence = list(proposal.evidence).slice(0, 12).map(ref => sha(ref?.sha256)).filter(Boolean);
+  }
+  return result;
+}
+
+function operatorSources(studios, observers, failedRuns, map, privateValues) {
+  return {
+    studios: studios.map(studio => ({
+      listener: bounded(studio?.listener), root: bounded(studio?.root),
+      active: studio?.active === true || (studio?.active === undefined && Array.isArray(studio?.runs)),
+      runs: list(studio?.runs).map(id).filter(Boolean),
+      matched: number(studio?.matched),
+    })),
+    observers: observers.map(observer => ({
+      service: bounded(observer?.service), root: bounded(observer?.root),
+      running: observer?.running === true, readOnly: observer?.read_only === true,
+      runs: list(observer?.runs).flatMap(run => id(run?.id) ? [{
+        id: run.id, task: bounded(run.task), discovered: iso(run.discovered),
+      }] : []),
+      receipt: observer?.last_report && sha(observer.last_report.sha256) && sha(observer.last_report.record_sha256) ? {
+        id: id(observer.last_report.id), run: id(observer.last_report.run), request: id(observer.last_report.request),
+        sha256: observer.last_report.sha256, recordSha256: observer.last_report.record_sha256,
+      } : null,
+    })),
+    failedRuns: failedRuns.flatMap(row => {
+      if (!id(row?.run) || !['failed', 'rejected', 'paused'].includes(row.state)) return [];
+      return [{
+        run: row.run, task: bounded(row.task), studio: bounded(row.studio), state: row.state,
+        summary: safeMessage(row.summary, privateValues), record: id(row.record) ?? sha(row.record?.sha256),
+        at: iso(row.at), observed: row.observed === true,
+      }];
+    }),
+    map: Array.isArray(map?.files) ? {
+      ref: sha(map.ref?.sha256), partial: map.partial === true,
+      files: map.files.flatMap(file => {
+        const path = bounded(file?.path, 1024);
+        const hash = sha(file?.sha256);
+        return path && hash ? [{ path, findings: number(file.findings), sha256: hash }] : [];
+      }),
+      questions: list(map.questions).flatMap(row => {
+        const question = bounded(row?.question);
+        return question ? [{ question, findings: number(row.findings) }] : [];
+      }),
+    } : null,
+  };
+}
+
+export function projectStatus(view, worker, map, operator) {
+  const controller = view?.controller;
+  const allowance = controller?.allowance;
+  const capacity = view?.resources;
+  const observers = list(view?.observers);
+  const studios = list(view?.studios);
+  const failedRuns = list(view?.failed_runs);
+  const privateValues = [view?.host, ...observers.map(observer => observer?.root),
+    ...studios.flatMap(studio => [studio?.root, studio?.listener])];
+  const workers = list(controller?.workers).reduce((counts, worker) => {
+    const role = roleNames.get(worker?.role) ?? 'Other';
+    counts.set(role, (counts.get(role) ?? 0) + 1);
+    return counts;
+  }, new Map());
+  const mode = ['Manual', 'Autonomous'].includes(worker?.mode) ? worker.mode : null;
+  const logs = list(worker?.logs).flatMap(entry => {
+    const summary = logMessages.get(entry?.type);
+    if (!summary) return [];
+    const message = operator ? safeMessage(entry.message, privateValues) || summary : summary;
+    return [{ at: iso(entry.at), message }];
+  });
+  return {
+    operator,
+    at: iso(view?.at),
+    orchestration: mode ? {
+      at: iso(worker.at),
+      state: operator ? safeMessage(worker.state, privateValues) || orchestrationState(worker.state)
+                      : orchestrationState(worker.state),
+      mode,
+      started: Boolean(worker.start),
+      ...(operator && { modeVersion: id(worker.modeVersion) }),
+      pending: projectProposal(worker.pending, operator, privateValues),
+      logs,
+    } : null,
+    usage: controller ? {
+      level: acceptedRoles.has(controller.level) ? controller.level : null,
+      ready: controller.budgetReady === true || Boolean(allowance),
+      allowance: allowance ? {
+        ...(operator && { id: id(allowance.id) }),
+        active: allowance.active_mode === true,
+        tokens: number(allowance.tokens),
+        used: number(allowance.used),
+        expires: iso(allowance.expires),
+      } : null,
+      tokens: number(controller.spent?.tokens),
+      modelCalls: number(controller.spent?.model_calls),
+      workers: Array.isArray(controller.workers) ? [...workers].map(([role, count]) => ({ role, count })) : null,
+    } : null,
+    resources: capacity ? {
+      cpu: number(capacity.cpu),
+      cpuLimit: number(capacity.cpu_limit),
+      memory: number(capacity.memory),
+      memoryLimit: number(capacity.memory_limit),
+      hostCpu: number(capacity.host_cpu),
+      hostMemory: number(capacity.host_memory),
+      hostMemoryTotal: number(capacity.host_total),
+      gpus: list(view?.gpu?.devices).map(device => ({
+        utilization: number(device?.utilization),
+        memory: number(device?.used_mib),
+        memoryTotal: number(device?.total_mib),
+      })),
+    } : null,
+    sources: view ? {
+      observers: observers.length,
+      polling: observers.filter(observer => observer?.running === true).length,
+      studios: studios.length,
+      monitoredRuns: observers.reduce((count, observer) => count + list(observer?.runs).length, 0),
+      activeStudios: studios.filter(studio => studio?.active !== false && Array.isArray(studio?.runs)).length,
+      matchedRuns: studios.reduce((count, studio) => count + (number(studio?.matched) ?? 0), 0),
+      failedRuns: failedRuns.length,
+    } : null,
+    map: Array.isArray(map?.files) ? {
+      files: map.files.length,
+      findings: number(map.findings),
+      gaps: Array.isArray(map.gaps) ? map.gaps.length : number(map.gaps),
+      created: iso(map.created),
+    } : null,
+    ...(operator && { operatorSources: operatorSources(studios, observers, failedRuns, map, privateValues) }),
+  };
+}

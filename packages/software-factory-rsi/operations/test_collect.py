@@ -1,0 +1,250 @@
+"""Exercise Studio discovery and the read-only observer evidence boundary."""
+from contextlib import closing, contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+import collect
+from local_observer import review
+from ops_state import atomic_json, database_snapshot, stamp
+
+
+@contextmanager
+def studio_endpoint(requests):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200 if self.path == collect.SCHEDULER_ENDPOINT else 405)
+            self.end_headers()
+            self.wfile.write(b'{"ready_for_rehearse":true}')
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def make_reader(base, studio, factory, task):
+    state = base / studio
+    state.mkdir()
+    journal = state / "observer.sqlite"
+    origin = "/studio/" + studio + "/scheduler"
+    home = origin + "/sched-example"
+    run = collect.run_id(home, task)
+    data = dict(schema="software-factory-rsi/observed-report/1", run_id=run, request_id="request",
+                artifact=dict(sha256="9" * 64))
+    receipt = json.dumps(data, separators=(",", ":"))
+    identity = json.dumps(dict(request_id="request", run_id=run, sha256="9" * 64), separators=(",", ":"))
+    report_id = "m2-report/" + hashlib.sha256(identity.encode()).hexdigest()
+    with closing(sqlite3.connect(journal)) as db:
+        db.executescript("""
+            CREATE TABLE observer_state(slot, source, last_poll_at, last_error);
+            CREATE TABLE runs(seq, run_id, task_id, source_home, discovered_at);
+            CREATE TABLE reports(seq, id, run_id, request_id, sha256, record_sha256, packet);
+        """)
+        db.execute("INSERT INTO observer_state VALUES(1,?,?,NULL)",
+                   (json.dumps(dict(factory_home=origin, origin_home=None)), stamp()))
+        db.execute("INSERT INTO runs VALUES(1,?,?,?,?)", (run, task, home, stamp()))
+        db.execute("INSERT INTO reports VALUES(1,?,?,?,?,?,?)",
+                   (report_id, run, "request", "9" * 64, hashlib.sha256(receipt.encode()).hexdigest(), receipt))
+        db.commit()
+    return dict(
+        Id=studio, Name="/" + studio, State=dict(Running=True), Config={},
+        Args=["rsi/cli/index.js", "observe", "--workspace", "/state", "--home", origin],
+        Mounts=[dict(Type="bind", Source=str(factory), Destination=origin, RW=False),
+                dict(Type="bind", Source=str(state), Destination="/state", RW=True)],
+    ), journal, run, origin
+
+
+def make_factory(path, task):
+    home = path / "sched-example"
+    home.mkdir(parents=True)
+    with closing(sqlite3.connect(home / "factory.sqlite")) as db:
+        db.execute("CREATE TABLE tasks(task_id, created)")
+        db.execute("INSERT INTO tasks VALUES(?,1)", (task,))
+        db.commit()
+
+
+def content_hashes(root):
+    return {file.relative_to(root): hashlib.sha256(file.read_bytes()).hexdigest()
+            for file in root.rglob("*") if file.is_file()}
+
+
+class CollectorTests(unittest.TestCase):
+    def test_compose_studio_and_observer_use_the_same_named_volume_subpath(self):
+        with tempfile.TemporaryDirectory() as temp:
+            volumes = Path(temp)
+            studio_data = volumes / "factory_studio-data" / "_data"
+            observer_state = volumes / "factory_rsi-observer-state" / "_data"
+            studio_home = "/home/studio/.jiuwenswarm"
+            scheduler_home = studio_home + "/factory-scheduler"
+            studio = dict(Id="studio", Name="/factory-studio-1", State=dict(Running=True),
+                          Config=dict(Labels={"com.docker.compose.service": "studio"},
+                                      Env=["HOME=/home/studio", "FRONTEND_PORT=5175"]),
+                          NetworkSettings=dict(Ports={"5175/tcp": [dict(HostIp="127.0.0.1", HostPort="5175")]}),
+                          Mounts=[dict(Type="volume", Source=str(studio_data), Destination=studio_home, RW=True)])
+            observer = dict(Id="reader", Name="/factory-rsi-observer-1", State=dict(Running=True), Config={
+                "Cmd": ["node", "rsi/cli/index.js", "observe", "--workspace", "/var/lib/rsi-observer", "--home", scheduler_home],
+            }, HostConfig=dict(Mounts=[dict(Target=scheduler_home, VolumeOptions=dict(Subpath="factory-scheduler"))]),
+                Mounts=[
+                    dict(Type="volume", Source=str(studio_data), Destination=scheduler_home, RW=False),
+                    dict(Type="volume", Source=str(observer_state), Destination="/var/lib/rsi-observer", RW=True),
+                ])
+            [host] = collect.docker_studios([studio, observer])
+            self.assertEqual(host["url"], "http://127.0.0.1:5175")
+            self.assertEqual(host["origin_root"], scheduler_home)
+            for reported_source in (studio_data, studio_data / "factory-scheduler"):
+                observer["Mounts"][0]["Source"] = str(reported_source)
+                [reader] = collect.docker_observers([studio, observer], [])
+                self.assertEqual(Path(host["root"]).resolve(), Path(reader["root"]))
+                self.assertTrue(reader["read_only"])
+                self.assertEqual(reader["origin_root"], scheduler_home)
+                self.assertEqual(Path(reader["journal"]), observer_state / "observer.sqlite")
+            observer["Mounts"].append(dict(Type="bind", Source=str(studio_data / "factory-scheduler" / "run"),
+                                           Destination="/other", RW=True))
+            [reader] = collect.docker_observers([observer], [])
+            self.assertFalse(reader["read_only"])
+
+    def test_multiple_studios_read_real_stores_and_recover_from_bad_receipt(self):
+        with tempfile.TemporaryDirectory() as temp, studio_endpoint(requests := []) as left, studio_endpoint(requests) as right:
+            root = Path(temp)
+            factory = root / "factory"
+            state = root / "observer"
+            state.mkdir()
+            factories = [factory / "one", factory / "two"]
+            make_factory(factories[0], "task-one")
+            make_factory(factories[1], "task-two")
+            failed_run = factories[1] / "sched-example/sessions/task-two.state.json"
+            atomic_json(failed_run, dict(outcome="end_run", scheduler_end_record="failure-receipt"))
+            a, a_db, a_run, a_home = make_reader(state, "reader-one", factories[0], "task-one")
+            b, b_db, b_run, b_home = make_reader(state, "reader-two", factories[1], "task-two")
+            config = root / "instances.json"
+            atomic_json(config, dict(studios=[
+                dict(id="one", url=left, root=str(factories[0]), origin_root=a_home),
+                dict(id="two", url=right, root=str(factories[1]), origin_root=b_home),
+            ]))
+            ops = root / "operations"
+            existing = content_hashes(factory), content_hashes(state)
+            with patch.dict(os.environ, {"RSI_STUDIO_INSTANCES": str(config)}), (
+                patch.object(collect, "inspect_containers", return_value=([a, b], []))
+            ), patch.object(collect, "native_studios", return_value=[]):
+                first = collect.publish_status(ops)
+                self.assertTrue(first["discovery"]["healthy"])
+                self.assertEqual([(r["runs"], r["matched"]) for r in first["studios"]], [([a_run], 1), ([b_run], 1)])
+                self.assertEqual(first["observers"][1]["last_report"]["run"], b_run)
+                [failed] = first["failed_runs"]
+                self.assertEqual((failed["run"], failed["task"], failed["studio"], failed["state"],
+                                  failed["record"], failed["observed"]),
+                                 (b_run, "task-two", "two", "failed", "failure-receipt", True))
+                self.assertEqual(existing, (content_hashes(factory), content_hashes(state)))
+                clean_journal = a_db.read_bytes()
+                with closing(sqlite3.connect(a_db)) as db:
+                    db.execute("UPDATE reports SET packet='{}'")
+                    db.commit()
+                invalid = collect.publish_status(ops)
+                self.assertEqual(invalid["observers"][0]["runs"], [])
+                self.assertIsNone(invalid["observers"][0]["last_report"])
+                again = collect.publish_status(ops)
+                failed = invalid["discovery"]["failures"]["observer/reader-one"]
+                repeated = again["discovery"]["failures"]["observer/reader-one"]
+                self.assertEqual((repeated["count"], repeated["first"]), (2, failed["first"]))
+                a_db.write_bytes(clean_journal)
+                a["Mounts"][0]["RW"] = True
+                writable = collect.publish_status(ops)
+                self.assertFalse(writable["observers"][0]["read_only"])
+                self.assertEqual(writable["studios"][0]["matched"], 0)
+                a["Mounts"][0]["RW"] = False
+                recovered = collect.publish_status(ops)
+                self.assertTrue(recovered["discovery"]["healthy"])
+                self.assertEqual(existing, (content_hashes(factory), content_hashes(state)))
+                self.assertEqual(set(requests), {collect.SCHEDULER_ENDPOINT})
+
+    def test_empty_workspace_and_epoch_validation(self):
+        with tempfile.TemporaryDirectory() as temp, (
+            patch.object(collect, "configuration", return_value=([], []))
+        ), patch.object(collect, "inspect_containers", return_value=([], [])), (
+            patch.object(collect, "native_studios", return_value=[])
+        ):
+            root = Path(temp)
+            self.assertIsNone(collect.publish_status(root)["controller"])
+            (root / "controller").mkdir()
+            (root / "orchestrator").mkdir()
+            with closing(sqlite3.connect(root / "controller/journal.sqlite")) as db:
+                db.execute("CREATE TABLE events(seq,id,type,payload)")
+                db.execute("INSERT INTO events VALUES(1,'start','orchestration_start','{}')")
+                db.execute("INSERT INTO events VALUES(2,'state','controller_state',?)",
+                           (json.dumps(dict(level=0, budget=None)),))
+                db.commit()
+            discover = root / "orchestrator/discover"
+            discover.write_text("untrusted")
+            before = collect.publish_status(root)
+            self.assertIsNone(before["topology_epoch"])
+            self.assertTrue(before["controller"]["budgetReady"])
+            self.assertIsNone(before["controller"]["allowance"])
+            discover.write_text("start")
+            self.assertEqual(collect.publish_status(root)["topology_epoch"], "start")
+            self.assertTrue((root / "view/warmup-topology.json").exists())
+
+    def test_snapshot_reads_committed_wal_without_source_side_effects(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            production = root / "production.sqlite"
+            readonly = root / "readonly.sqlite"
+            with closing(sqlite3.connect(production)) as live:
+                live.execute("CREATE TABLE sample(seq)")
+                live.commit()
+                live.execute("PRAGMA journal_mode=WAL")
+                live.execute("PRAGMA wal_autocheckpoint=0")
+                live.execute("INSERT INTO sample VALUES(42)")
+                live.commit()
+                shutil.copyfile(production, readonly)
+                shutil.copyfile(str(production) + "-wal", str(readonly) + "-wal")
+            before = content_hashes(root)
+            with database_snapshot(readonly) as snapshot:
+                self.assertEqual(snapshot.execute("SELECT seq FROM sample").fetchall(), [(42,)])
+                with self.assertRaises(sqlite3.OperationalError):
+                    snapshot.execute("DELETE FROM sample")
+            self.assertEqual(content_hashes(root), before)
+
+
+class LocalObserverTests(unittest.TestCase):
+    def test_uses_current_policy_and_writes_only_a_validated_vote(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ops = Path(temp)
+            status = dict(at=stamp(), studios=[], observers=[], discovery=dict(failures={}))
+            candidate = dict(key="1" * 64, source_ref=dict(sha256="2" * 64), run_id="run",
+                             quantity="duration", runs=3, tasks=2, symptom="delay", measured=20, baseline=5,
+                             unit="s", conditions={}, checks={})
+            context = dict(published=stamp(), warmup=None, requested=0, last=None, candidates=[candidate],
+                           guidance=dict(pin="3" * 64, skills=[], policies=[], thresholds={}))
+            atomic_json(ops / "view/status.json", status)
+            atomic_json(ops / "triage/context.json", context)
+            model = [sys.executable, "-c", "import json,sys; x=json.load(sys.stdin); print(json.dumps(dict(choice=next(iter(x['choices'])))))"]
+            with patch.dict(os.environ, {"RSI_LOCAL_OBSERVER_COMMAND": json.dumps(model)}):
+                self.assertEqual(review(ops)["status"], "reviewed")
+                vote = ops / "observer-state/requests" / ("1" * 64 + ".json")
+                self.assertEqual(json.loads(vote.read_bytes()), dict(key="1" * 64, source_sha="2" * 64, pin="3" * 64))
+                self.assertEqual(review(ops)["status"], "unchanged")
+                context["published"] = "2026-01-01T00:00:00+00:00"
+                atomic_json(ops / "triage/context.json", context)
+                self.assertEqual(review(ops)["status"], "deferred")
+
+
+if __name__ == "__main__":
+    unittest.main()

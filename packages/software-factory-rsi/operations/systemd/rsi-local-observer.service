@@ -1,0 +1,20 @@
+[Unit]
+Description=Review warmup context and current evidence using the local model
+
+[Service]
+Type=oneshot
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+Environment=RSI_OPERATIONS_DIR=%h/.local/share/rsidemo/operations
+EnvironmentFile=-%h/.config/rsi-operations/runtime.env
+ExecStart=/usr/bin/env python3 -B operations/local_observer.py
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/rsidemo/operations/observer-state
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+InaccessiblePaths=-%t/docker.sock -/run/docker.sock -%h/.docker -%h/.codex -%h/.ssh -%h/.config/rsi-operations/cockpit.env
+InaccessiblePaths=-%h/.local/share/rsidemo/operations/codex-home

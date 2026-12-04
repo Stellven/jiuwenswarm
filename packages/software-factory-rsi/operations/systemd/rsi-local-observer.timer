@@ -1,0 +1,10 @@
+[Unit]
+Description=Review RSI telemetry with the local model every five minutes
+
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

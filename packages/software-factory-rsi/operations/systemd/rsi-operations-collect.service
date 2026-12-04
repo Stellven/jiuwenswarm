@@ -1,0 +1,21 @@
+[Unit]
+Description=Publish RSI cockpit telemetry
+
+[Service]
+Type=simple
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+Environment=RSI_OPERATIONS_DIR=%h/.local/share/rsidemo/operations
+EnvironmentFile=-%h/.config/rsi-operations/runtime.env
+ExecStart=/usr/bin/env python3 -B operations/collect.py
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-%h/.config/rsi-operations/cockpit.env
+ReadWritePaths=%h/.local/share/rsidemo/operations/view
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

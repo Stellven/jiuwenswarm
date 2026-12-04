@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createCockpitServer } from './server.mjs';
+import { main as rsi } from '../../rsi/cli/index.js';
+
+const token = 'a'.repeat(64);
+const approval = 'b'.repeat(64);
+const evidence = 'e'.repeat(64);
+const privateValue = 'PRIVATE-PROBE';
+
+async function fixture(t, operatorToken) {
+  const stateDir = await mkdtemp(join(tmpdir(), 'rsi-cockpit-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const view = join(stateDir, 'view');
+  const worker = join(stateDir, 'orchestrator');
+  await Promise.all([mkdir(view), mkdir(worker)]);
+  const at = new Date().toISOString();
+  const write = (file, object) => writeFile(file, JSON.stringify(object));
+  const controlScript = join(stateDir, 'test-control.mjs');
+  await Promise.all([
+    write(join(view, 'status.json'), {
+      at, host: privateValue,
+      controller: {
+        budgetReady: true, allowance: null, level: 'A0',
+        spent: { tokens: 3, model_calls: 1 }, workers: [{ role: 'run', pid: 85192 }, { role: privateValue }],
+      },
+      observers: [{
+        running: true, root: privateValue, runs: [{ id: 'run-fixture', task: 'Fixture task', discovered: at }],
+        last_report: { run: 'run-fixture', request: 'lab-fixture', sha256: approval, record_sha256: evidence },
+      }],
+      studios: [{ active: true, listener: privateValue, matched: 1, runs: [privateValue] }],
+      failed_runs: [{ run: 'run-fixture', task: 'Fixture task', studio: privateValue, state: 'failed',
+        at, observed: true, summary: 'Fixture warmup failed.', record: evidence }],
+      resources: { cpu: 1.5, cpu_limit: 14, memory: 1024, memory_limit: 2048 },
+      gpu: { devices: [{ index: 2, name: privateValue, utilization: 38, used_mib: 512, total_mib: 2048 }] },
+    }),
+    write(join(view, 'map.json'), { created: at, factory: privateValue, findings: 4, gaps: [],
+      files: [{ path: privateValue, sha256: evidence }] }),
+    write(join(worker, 'status.json'), {
+      at, mode: 'Manual', modeVersion: 'initial', start: 'private-start-id', state: 'Waiting: ' + privateValue,
+      pending: {
+        message: 'Check model latency. ' + privateValue + ' token=fixture-secret at 192.0.2.12.',
+        key: 'request-id', approval, kind: 'diagnosis', runId: 'run-fixture', measured: 90, baseline: 60, unit: 'ms', quantity: 'ttft',
+        evidence: [{ sha256: evidence, payload: privateValue }, { sha256: privateValue }],
+      },
+      logs: [{ at, type: 'start', message: privateValue }, { type: privateValue, message: privateValue },
+        { at, type: 'fix_decision', message: 'Operator rejected the proposed fix.' }],
+    }),
+    writeFile(controlScript, `
+import { appendFileSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+if (process.argv[2] !== 'control' || process.env.RSI_OPERATOR_TOKEN) process.exit(2);
+const input = JSON.parse(readFileSync(0, 'utf8'));
+if (input.expected === 'stale' || input.expected === 'private-error') {
+  console.log(JSON.stringify({error: input.expected === 'stale' ? 'Allowance changed. Refresh and retry.' : '${privateValue}'}));
+  process.exitCode = 1;
+} else {
+  appendFileSync(join(process.env.RSI_OPERATIONS_DIR, 'calls.jsonl'), JSON.stringify(input) + '\\n');
+  console.log(JSON.stringify({ok:true, private:'${privateValue}'}));
+}
+`),
+  ]);
+  const server = createCockpitServer({ stateDir, operatorToken, controlScript });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const request = (path, options) => fetch(url + path, options);
+  const post = (body, headers = {}) => request('/operator/orchestration', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+  return { url, request, post, stateDir };
+}
+
+const start = { action: 'start', expected: null, modeVersion: 'initial', mode: 'Manual', tokens: 4000, days: 7 };
+
+test('public routes expose only published aggregates and cannot invoke controls', async t => {
+  const { url, request, post, stateDir } = await fixture(t, token);
+  const home = await request('/live/');
+  assert.match(home.url, /\/factory-cockpit\/rsi\.html$/);
+  assert.match(await home.text(), /Recursive Self-Improvement Loop/);
+  assert.match(home.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.equal((await request('/factory-cockpit/cockpit.js')).status, 200);
+  assert.equal((await request('/factory-cockpit/fonts/geist-mono-latin.woff2')).status, 200);
+  for (const target of ['/operator/orchestration', '/view/status.json', '/orchestrator/status.json',
+    '/map.json', '/loop/seeded-router-recording.json', '/factory-cockpit/%2e%2e/server.mjs']) {
+    assert.equal((await request(target)).status, 404, target);
+  }
+  const status = await request('/status.json');
+  const raw = await status.text();
+  for (const item of [privateValue, '85192', approval, evidence, 'Check model latency', 'request-id', 'run-fixture', 'private-start-id', 'modeVersion']) {
+    assert.ok(!raw.includes(item), item);
+  }
+  const data = JSON.parse(raw);
+  assert.equal(data.operator, false);
+  assert.equal(data.sources.monitoredRuns, 1);
+  assert.equal(data.sources.failedRuns, 1);
+  assert.equal(data.map.files, 1);
+  assert.equal(data.usage.tokens, 3);
+  assert.equal(data.resources.cpuLimit, 14);
+  assert.deepEqual(data.resources.gpus, [{ utilization: 38, memory: 512, memoryTotal: 2048 }]);
+  assert.deepEqual(data.usage.workers, [{ role: 'Research run', count: 1 }, { role: 'Other', count: 1 }]);
+  assert.deepEqual(data.orchestration.pending, { kind: 'diagnosis' });
+  assert.equal((await post(start, { Origin: url })).status, 403);
+  const hostile = await new Promise((resolve, reject) => {
+    get(url + '/status.json', { headers: { Host: 'other.test' } }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).once('error', reject);
+  });
+  assert.equal(hostile, 403);
+  await assert.rejects(readFile(join(stateDir, 'calls.jsonl')), { code: 'ENOENT' });
+});
+
+test('operator requests require the session key and same origin and preserve stale-state errors', async t => {
+  const { post, request, url, stateDir } = await fixture(t, token);
+  const headers = { Origin: url, 'X-RSI-Operator': token };
+  assert.equal((await request('/status.json', { headers: { 'X-RSI-Operator': 'c'.repeat(64) } })).status, 403);
+  const response = await request('/status.json', { headers });
+  const data = await response.json();
+  assert.equal(data.operator, true);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(data.orchestration.modeVersion, 'initial');
+  assert.equal(data.orchestration.state, 'Waiting: [redacted]');
+  assert.equal(data.orchestration.logs.at(-1).message, 'Operator rejected the proposed fix.');
+  assert.equal(data.orchestration.pending.approval, approval);
+  assert.equal(data.orchestration.pending.quantity, 'Time to first token');
+  assert.match(data.orchestration.pending.message, /Check model latency/);
+  assert.deepEqual(data.orchestration.pending.evidence, [evidence]);
+  assert.doesNotMatch(JSON.stringify(data.orchestration.pending), /PRIVATE-PROBE|fixture-secret|192\.0\.2\.12/);
+  assert.equal(data.operatorSources.observers[0].receipt.run, data.orchestration.pending.runId);
+  assert.equal(data.operatorSources.failedRuns[0].observed, true);
+  assert.equal(data.operatorSources.failedRuns[0].summary, 'Fixture warmup failed.');
+  assert.equal(data.operatorSources.map.files[0].sha256, evidence);
+  assert.equal((await post(start, { 'X-RSI-Operator': token })).status, 403);
+  assert.equal((await post(start, { ...headers, Origin: 'https://other.test' })).status, 403);
+  assert.equal((await post({ ...start, expected: undefined }, headers)).status, 400);
+  assert.equal((await post({ ...start, tokens: 0 }, headers)).status, 400);
+  assert.equal((await post({ ...start, tokens: 4000.1 }, headers)).status, 400);
+  const result = await post(start, headers);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { ok: true });
+  const move = { action: 'mode', expected: 'budget/1', modeVersion: 'initial', mode: 'Autonomous' };
+  assert.equal((await post(move, headers)).status, 200);
+  const reply = { action: 'reply', expected: 'budget/1', key: 'request-id', kind: 'diagnosis', approval, text: 'approve' };
+  assert.equal((await post(reply, headers)).status, 200);
+  const conflict = await post({ ...move, expected: 'stale' }, headers);
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).error, 'Allowance changed. Refresh and retry.');
+  const failure = await post({ ...move, expected: 'private-error' }, headers);
+  assert.equal(failure.status, 503);
+  assert.doesNotMatch(await failure.text(), new RegExp(privateValue));
+  const calls = (await readFile(join(stateDir, 'calls.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls, [start, move, reply]);
+});
+
+test('an instance without an operator key rejects writes even when a key is presented', async t => {
+  const { url, request, post } = await fixture(t);
+  const headers = { Origin: url, 'X-RSI-Operator': token };
+  assert.equal((await request('/status.json')).status, 200);
+  assert.equal((await request('/status.json', { headers })).status, 403);
+  assert.equal((await post(start, headers)).status, 403);
+});
+
+test('first Start reaches the real orchestrator and persists the allowance in an initialized workspace', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'rsi-cockpit-live-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const factory = join(stateDir, 'factory');
+  const workspace = join(stateDir, 'controller');
+  await mkdir(factory);
+  await rsi(['init', '--factory', factory, '--workspace', workspace], { write() {} });
+  const server = createCockpitServer({ stateDir, operatorToken: token });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const response = await fetch(origin + '/operator/orchestration', {
+    method: 'POST', headers: { Origin: origin, 'X-RSI-Operator': token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(start),
+  });
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.equal(response.status, 200);
+  await rsi(['status', '--workspace', workspace], { write: status => {
+    assert.equal(status.budget.tokens, start.tokens);
+    assert.equal(status.budget.budget_unit, 'codex_tokens');
+    assert.equal(status.budget.autonomy_level_ceiling, 'A1');
+  } });
+});
