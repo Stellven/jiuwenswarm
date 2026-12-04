@@ -74,25 +74,27 @@ def _is_cc_receipt(value):
 
 
 def _model_cc_receipt(receipt):
-    """Omit the workspace inventory while retaining its count, digest and Git identity."""
+    """Omit repeated package and workspace inventories from the model context only."""
     if not _is_cc_receipt(receipt):
         return receipt
     provenance = receipt.get('provenance')
     if not isinstance(provenance, dict):
         return receipt
-    snapshots = provenance.get('workspace_before')
-    if not isinstance(snapshots, dict):
-        return receipt
-    projected = {}
-    for handle, snapshot in snapshots.items():
-        files = snapshot.get('files') if isinstance(snapshot, dict) else None
-        if not isinstance(files, list) or not isinstance(snapshot.get('digest'), str):
-            projected[handle] = snapshot
-            continue
-        projected[handle] = {key: value for key, value in snapshot.items() if key != 'files'}
-        projected[handle]['file_count'] = len(files)
-    return {**receipt, 'provenance': {**provenance, 'workspace_before': projected}}
-
+    compact = dict(provenance)
+    if isinstance(packages := compact.pop('packages', None), list):
+        compact['package_count'] = len(packages)
+    snapshots = compact.get('workspace_before')
+    if isinstance(snapshots, dict):
+        projected = {}
+        for handle, snapshot in snapshots.items():
+            files = snapshot.get('files') if isinstance(snapshot, dict) else None
+            if not isinstance(files, list) or not isinstance(snapshot.get('digest'), str):
+                projected[handle] = snapshot
+                continue
+            projected[handle] = {key: value for key, value in snapshot.items() if key != 'files'}
+            projected[handle]['file_count'] = len(files)
+        compact['workspace_before'] = projected
+    return {**receipt, 'provenance': compact}
 
 def _model_tool_payload(name, payload, content):
     if name != 'cc_call':
@@ -281,7 +283,12 @@ async def _run(request, mcp_path, role, events, settings):
         instructions += f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
-    iterations = ACTOR_ITERATIONS if role == 'actor' else 16
+    iterations = 16
+    if role == 'actor':
+        configured = os.environ.get('FACTORY_ACTOR_ITERATIONS', str(ACTOR_ITERATIONS))
+        if not configured.isdecimal() or not 1 <= int(configured) <= 80:
+            raise ValueError('FACTORY_ACTOR_ITERATIONS must be between 1 and 80')
+        iterations = int(configured)
     timeout = server.get('tool_timeout_sec', 120)
     session_timeout = timedelta(seconds=max(server.get('startup_timeout_sec', 60), timeout))
     async with stdio_client(params) as (reader, writer):
