@@ -1219,6 +1219,8 @@ function SchedulerStage({
   const [schedulerMode, setSchedulerMode] = useState<SchedulerMode>('live');
   const [customGraphText, setCustomGraphText] = useState('');
   const [runs, setRuns] = useState<ScheduledRunSummary[]>([]);
+  const [runsLoaded, setRunsLoaded] = useState(false);
+  const [runsError, setRunsError] = useState('');
   const [detail, setDetail] = useState<ScheduledRunDetail | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string>('');
   const [liveBrief, setLiveBrief] = useState<JsonRecord | null>(null);
@@ -1234,21 +1236,28 @@ function SchedulerStage({
   );
 
   const refreshAll = useCallback(async () => {
-    try {
-      const [schedRes, planRes, envRes] = await Promise.all([
-        schedulerApi.runs(),
-        plannerApi.runs(),
-        schedulerApi.environment().catch(() => null),
-      ]);
-      setRuns(schedRes.runs);
-      if (envRes) setSchedEnv(envRes);
-      const succeeded = planRes.runs.filter((r) => r.state === 'succeeded');
-      setVerifiedPlans(succeeded);
-      setChosenPlanId((old) => old || incomingPlanId || succeeded[0]?.id || '');
-    } catch (err) {
-      setError(String(err instanceof Error ? err.message : err));
-    }
+    await Promise.all([
+      schedulerApi.runs().then((res) => {
+        setRuns(res.runs);
+        setRunsLoaded(true);
+        setRunsError('');
+      }).catch((err: unknown) => {
+        setRunsError(err instanceof Error ? err.message : String(err));
+      }),
+      plannerApi.runs().then((res) => {
+        const succeeded = res.runs.filter((r) => r.state === 'succeeded');
+        setVerifiedPlans(succeeded);
+        setChosenPlanId((old) => old || incomingPlanId || succeeded[0]?.id || '');
+      }).catch(() => {}),
+      schedulerApi.environment().then(setSchedEnv).catch(() => {}),
+    ]);
   }, [incomingPlanId]);
+
+  const runsMessage = runsError
+    ? t('softwareFactory.scheduler.runsError', { message: runsError })
+    : runsLoaded
+      ? t('softwareFactory.scheduler.empty')
+      : t('softwareFactory.scheduler.loadingRuns');
 
   useEffect(() => {
     if (incomingPlanId) setChosenPlanId(incomingPlanId);
@@ -1531,7 +1540,7 @@ function SchedulerStage({
         </div>
 
         <h2 style={{ fontSize: 13, margin: '6px 0 0' }}>{t('softwareFactory.scheduler.history')}</h2>
-        {runs.length === 0 && <p className="factory-muted">{t('softwareFactory.scheduler.empty')}</p>}
+        {runs.length === 0 && <p className="factory-muted" role="status">{runsMessage}</p>}
         <ul className="factory-planner-runs" data-testid="sf-scheduler-runs-list">
           {runs.map((r) => (
             <li key={r.run_id}>
@@ -1567,8 +1576,10 @@ function SchedulerStage({
         {!detail ? (
           <div className="sf-card">
             <h2 style={{ margin: '0 0 6px', fontSize: 16 }}>{t('softwareFactory.scheduler.title')}</h2>
-            <p className="factory-muted" style={{ margin: 0 }}>
-              {t('softwareFactory.scheduler.empty')}
+            <p className="factory-muted" role="status" style={{ margin: 0 }}>
+              {activeRunId
+                ? (error ? t('softwareFactory.scheduler.runUnavailable') : t('softwareFactory.scheduler.loadingRun'))
+                : runsMessage}
             </p>
           </div>
         ) : (
