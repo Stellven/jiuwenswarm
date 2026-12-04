@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createCockpitServer } from './server.mjs';
+import { projectStatus } from './status.mjs';
 import { main as rsi } from '../../rsi/cli/index.js';
 
 const token = 'a'.repeat(64);
@@ -19,13 +20,15 @@ async function fixture(t, operatorToken) {
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   const view = join(stateDir, 'view');
   const worker = join(stateDir, 'orchestrator');
-  await Promise.all([mkdir(view), mkdir(worker)]);
+  const triage = join(stateDir, 'triage');
+  await Promise.all([mkdir(view), mkdir(worker), mkdir(triage)]);
   const at = new Date().toISOString();
   const write = (file, object) => writeFile(file, JSON.stringify(object));
   const controlScript = join(stateDir, 'test-control.mjs');
   await Promise.all([
     write(join(view, 'status.json'), {
       at, host: privateValue,
+      local_observer: {at, checked:at, status:'unchanged', advice:{signal:'watch',summary:'Watch ' + privateValue}},
       controller: {
         budgetReady: true, allowance: null, level: 'A0',
         spent: { tokens: 3, model_calls: 1 }, workers: [{ role: 'run', pid: 85192 }, { role: privateValue }],
@@ -40,7 +43,10 @@ async function fixture(t, operatorToken) {
       resources: { cpu: 1.5, cpu_limit: 14, memory: 1024, memory_limit: 2048 },
       gpu: { devices: [{ index: 2, name: privateValue, utilization: 38, used_mib: 512, total_mib: 2048 }] },
     }),
-    write(join(view, 'map.json'), { created: at, factory: privateValue, findings: 4, gaps: [],
+    write(join(triage, 'context.json'), {published:at, candidates:[], requested:0, guidance:privateValue}),
+    write(join(view, 'map.json'), { created: at, factory: privateValue, findings: 4,
+      scope:{included_paths:[privateValue]}, gaps:[{scope:privateValue, reason:'Outside scope'}],
+      readiness:[{operation:'read_runs',level:'A1',status:'unavailable',reason:'No adapter verified'}],
       files: [{ path: privateValue, sha256: evidence }] }),
     write(join(worker, 'status.json'), {
       at, mode: 'Manual', modeVersion: 'initial', start: 'private-start-id', state: 'Waiting: ' + privateValue,
@@ -94,6 +100,21 @@ if (input.expected === 'stale' || input.expected === 'private-error') {
 
 const start = { action: 'start', expected: null, modeVersion: 'initial', mode: 'Manual', tokens: 4000, days: 7 };
 
+test('Observe separates model advice, intake, approval and a recorded dispatch for the same request', () => {
+  const view = {local_observer:{status:'reviewed',advice:{signal:'request_diagnosis'}}};
+  const observe = (intake, worker) => projectStatus(view, worker, null, false, null, intake).observe;
+  const intake = {candidates:[], requested:1, last:{key:'new',state:'queued'}};
+  assert.equal(observe(null).requested,null);
+  assert.match(observe({candidates:[],requested:0}).diagnosis,/recommended diagnosis.*no request/i);
+  assert.match(observe(intake,{logs:[{key:'old',type:'dispatch'}]}).diagnosis,/No matching dispatch/);
+  assert.match(observe(intake,{pending:{kind:'diagnosis',key:'new'}}).diagnosis,/waiting for operator approval/);
+  assert.match(observe(intake,{logs:[{key:'new',type:'dispatch',mode:'Autonomous'}]}).diagnosis,/dispatched.*autonomously/);
+  assert.match(observe(intake,{logs:[{key:'new',type:'result'}]}).diagnosis,/completed/);
+  assert.match(observe(intake,{logs:[{key:'new',type:'reply',decision:'reject'}]}).diagnosis,/declined/);
+  view.local_observer.status = 'deferred';
+  assert.equal(observe(intake).decision,'Review deferred');
+});
+
 test('only the operator gets device identities from the same Studio, store and snapshot', async t => {
   const {request, stateDir} = await fixture(t, token);
   const view = join(stateDir, 'view');
@@ -140,6 +161,10 @@ test('public routes expose only published aggregates and cannot invoke controls'
   assert.equal(data.sources.monitoredRuns, 1);
   assert.equal(data.sources.failedRuns, 1);
   assert.equal(data.map.files, 1);
+  assert.equal(data.map.gaps, 1);
+  assert.equal(data.observe.decision,'Continue monitoring');
+  assert.match(data.observe.diagnosis,/No eligible candidates/);
+  assert.equal(data.observe.detail,undefined);
   assert.equal(data.usage.tokens, 3);
   assert.equal(data.resources.cpuLimit, 14);
   assert.deepEqual(data.resources.gpus, [{ utilization: 38, memory: 512, memoryTotal: 2048 }]);
@@ -166,6 +191,10 @@ test('operator requests require the session key and same origin and preserve sta
   const response = await request('/status.json', { headers });
   const data = await response.json();
   assert.equal(data.operator, true);
+  assert.equal(data.observe.detail,'Watch [redacted]');
+  assert.deepEqual(data.operatorSources.map.scope.included,[privateValue]);
+  assert.equal(data.operatorSources.map.gaps[0].reason,'Outside scope');
+  assert.equal(data.operatorSources.map.readiness[0].status,'unavailable');
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(data.orchestration.modeVersion, 'initial');
   assert.equal(data.orchestration.state, 'Waiting: [redacted]');

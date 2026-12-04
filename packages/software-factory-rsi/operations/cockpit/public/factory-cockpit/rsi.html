@@ -13,7 +13,7 @@
     <header class="top">
       <div class="top-left">
         <a class="wordmark" href="./rsi.html">RSI Console</a>
-        <nav aria-label="Sections"><a href="#loop" aria-current="page">Overview</a><a href="#agent">Agent</a><a href="#output">Output</a></nav>
+        <nav aria-label="Sections"><a href="#loop">Overview</a><a href="#agent">Agent</a><a href="#output">Output</a><a href="#map-panel">Factory map</a></nav>
         <span class="site-kind">Intel PC / Read-only</span>
       </div>
       <div class="toolbar">
@@ -55,6 +55,13 @@
       </section>
       <section id="agent" class="panel agent-panel" aria-label="Selected agent">
         <header><h2 id="agent-title">Agent / 01 / Observe</h2><span id="orchestrator-state"></span></header>
+        <section id="observe-decision" class="panel-body" aria-labelledby="decision-title">
+          <h3 id="decision-title">Observer decision</h3>
+          <p id="decision-summary"></p>
+          <p id="diagnosis-disposition"></p>
+          <small id="intake-counts"></small>
+          <small id="decision-times"></small>
+        </section>
         <div class="agent-inspector">
           <section aria-labelledby="agent-facts-title" class="agent-facts">
             <h3 id="agent-facts-title">Status</h3><dl id="stage-facts"></dl>
@@ -144,15 +151,21 @@
         </div>
       </section>
 
-      <section class="panel private-evidence" id="map-panel" aria-labelledby="map-title" hidden>
+      <section class="panel private-evidence" id="map-panel" aria-labelledby="map-title">
         <header><h2 id="map-title">Factory map</h2><span id="map-ref"></span></header>
         <div class="panel-body">
           <p id="map-description"></p>
-          <details id="map-citations" hidden><summary>Mapped questions</summary><ul id="map-questions"></ul></details>
-          <label for="map-search">Find a source file</label>
-          <input id="map-search" type="search">
-          <div id="map-files"></div>
-          <button id="map-more" type="button" hidden>Show more files</button>
+          <p id="map-access">Open the private operator view for inspection scope, gaps and readiness.</p>
+          <div id="map-private" hidden>
+            <details><summary>Inspection scope</summary><div id="map-scope"></div></details>
+            <details><summary>Recorded gaps</summary><ul id="map-gaps"></ul></details>
+            <details><summary>Readiness by operation</summary><p>Adapter verification at the time of the map.</p><ul id="map-readiness"></ul></details>
+            <details id="map-citations" hidden><summary>Mapped questions</summary><ul id="map-questions"></ul></details>
+            <label for="map-search">Find a source file</label>
+            <input id="map-search" type="search">
+            <div id="map-files"></div>
+            <button id="map-more" type="button" hidden>Show more files</button>
+          </div>
         </div>
       </section>
     </main>

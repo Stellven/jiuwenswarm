@@ -110,6 +110,18 @@ function renderAgent() {
   title.dataset.live = String(state === 'Live');
   const workers = (status?.operatorSources?.observers ?? []).map(worker => worker.service).filter(Boolean);
   const facts = [['State', state]];
+  el('observe-decision').hidden = stage !== 'Observe';
+  const observation = status?.observe;
+  text('decision-summary', [observation?.decision || 'Decision unavailable', observation?.detail].filter(Boolean).join(' · '));
+  const controllerWait = observation?.requested > 0 && status?.orchestration?.state?.startsWith('Waiting')
+    ? ' Controller: ' + status.orchestration.state : '';
+  text('diagnosis-disposition', (observation?.diagnosis || 'Diagnosis intake unavailable.') + controllerWait);
+  text('intake-counts', 'Eligible candidates in snapshot: ' + format(observation?.eligible) +
+    ' · Diagnosis requests recorded: ' + format(observation?.requested));
+  text('decision-times', [
+    ['Decision',observation?.decided], ['Last check',observation?.checked], ['Intake',observation?.intakeAt],
+  ].filter(([,at]) => at).map(([label,at]) => label + ' ' + utc(at)).join(' · ') +
+    (observation?.intakeAt && !recent(observation.intakeAt,180_000) ? ' · Intake snapshot is stale' : ''));
   if (stage === 'Observe') {
     if (workers.length) facts.push(['Workers', workers.join(', ')]);
     if (status?.sources) facts.push(['Polling', format(status.sources.polling) + ' of ' + format(status.sources.observers)],
@@ -538,7 +550,14 @@ function renderMapFiles() {
 }
 
 function renderOperatorSources(sources, summary) {
-  el('runs-panel').hidden = el('map-panel').hidden = !sources;
+  el('runs-panel').hidden = el('map-private').hidden = !sources;
+  el('map-access').hidden = Boolean(sources);
+  text('map-description', summary ? [
+    format(summary.files) + ' files', format(summary.findings) + ' retained findings',
+    format(summary.gaps) + ' recorded gaps', Number.isFinite(summary.inspectedBytes) && format(summary.inspectedBytes) + ' bytes inspected',
+    Number.isFinite(summary.operations) && format(summary.verified) + ' of ' + format(summary.operations) + ' operations verified in this map',
+    stamp(summary.created), sources?.map?.partial && 'partial inspection',
+  ].filter(Boolean).join(' · ') : 'Waiting for a verified Factory map.');
   if (!sources) {
     // Clear the previous session's private content if its authority expires.
     if (sourceSignature) {
@@ -547,7 +566,7 @@ function renderOperatorSources(sources, summary) {
       text('run-linkage', '');
       text('failed-list', '');
       text('map-ref', '');
-      text('map-description', '');
+      for (const field of ['map-scope','map-gaps','map-readiness']) text(field, '');
       text('map-questions', '');
       text('map-files', '');
       el('choose-run').replaceChildren();
@@ -603,9 +622,19 @@ function renderOperatorSources(sources, summary) {
     }));
     const map = sources.map;
     text('map-ref', map?.ref ? 'sha256 ' + map.ref : '');
-    text('map-description', map ? format(summary.files) + ' files · ' + format(summary.findings) +
-      ' retained findings · ' + stamp(summary.created) + (map.partial ? ' · partial inspection' : '')
-      : 'Waiting for a verified Factory map.');
+    const scope = map?.scope;
+    el('map-scope').replaceChildren(...(scope ? [
+      ['Included paths',scope.included.join(', ')], ['Excluded directories',scope.excluded.join(', ')],
+      ['File extensions',scope.extensions.join(', ')], ['Bytes inspected',format(scope.bytes)],
+    ].map(([label,value]) => element('p', label + ': ' + (value || 'None listed'))) :
+      [element('p','Inspection scope unavailable.')]));
+    for (const [target,rows,fields] of [
+      ['map-gaps',map?.gaps,['scope','reason']], ['map-readiness',map?.readiness,['operation','level','status','reason']],
+    ]) {
+      el(target).replaceChildren(...(rows?.length ? rows.map(row =>
+        element('li',fields.map(field => row[field]).filter(Boolean).join(' · '))) :
+        [element('li',Array.isArray(rows) ? 'None recorded.' : 'Unavailable in this map.')]));
+    }
     el('map-search').disabled = !map;
     el('map-citations').hidden = !map?.questions.length;
     el('map-questions').replaceChildren(...(map?.questions ?? []).map(row => {

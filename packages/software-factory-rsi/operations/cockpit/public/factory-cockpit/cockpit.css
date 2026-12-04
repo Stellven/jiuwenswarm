@@ -179,6 +179,9 @@ dialog footer { justify-content: flex-end; }
 }
 
 .status-indicator::before { background:#77716d; }
+#observe-decision { border-bottom:1px solid #2a2725; }
+#observe-decision small { display:block; color:var(--muted); }
+#map-private li, #map-scope { overflow-wrap:anywhere; }
 body[data-fresh=true] .status-indicator::before { background:#ee6018; }
 @keyframes rsi-live-pulse { 50% { opacity:.35; } }
 @media (prefers-reduced-motion:no-preference) {

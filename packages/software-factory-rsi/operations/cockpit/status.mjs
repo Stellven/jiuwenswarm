@@ -132,6 +132,51 @@ function orchestrationState(state) {
   return 'Waiting for orchestration status';
 }
 
+const observerChoices = new Map([
+  ['watch', 'Continue monitoring'], ['inspect_observer', 'Inspect observer health'],
+  ['inspect_run', 'Inspect a Factory run'], ['request_diagnosis', 'Recommend diagnosis'],
+]);
+
+function diagnosisDisposition(intake, worker, advice) {
+  if (count(intake?.requested) === null || !Array.isArray(intake.candidates)) return 'Diagnosis intake unavailable.';
+  if (!intake.requested) {
+    if (advice?.signal === 'request_diagnosis') return 'The observer recommended diagnosis. Intake has recorded no request yet.';
+    return intake.candidates.length ? 'Eligible candidates are available. Intake has recorded no request.'
+      : 'No eligible candidates. Intake has recorded no diagnosis request.';
+  }
+  const key = intake.last?.key;
+  if (!key) return 'Intake has recorded a request. Its execution status is unavailable.';
+  const events = list(worker?.logs).filter(event => event.key === key);
+  const action = events.filter(event => ['dispatch','result','invalid','reconcile','reply'].includes(event.type)).at(-1);
+  if (action?.type === 'result') return 'Diagnosis completed. The orchestrator recorded a result.';
+  if (action?.type === 'invalid') return 'Diagnosis ran. The response or token usage needs review.';
+  if (action?.type === 'reconcile') return 'Diagnosis was attempted. Its usage receipt needs reconciliation.';
+  if (action?.type === 'dispatch') {
+    if (action.mode === 'Manual') return 'The operator approved the request and the orchestrator dispatched read-only diagnosis.';
+    if (action.mode === 'Autonomous') return 'The request passed the controller gates and the orchestrator dispatched read-only diagnosis autonomously.';
+    return 'The orchestrator dispatched the read-only diagnosis.';
+  }
+  if (action?.decision === 'reject') return 'The operator declined this diagnosis.';
+  if (action?.decision === 'approve') return 'The operator approved this diagnosis. No dispatch is visible in recent activity.';
+  if (worker?.pending?.key === key && worker.pending.kind === 'diagnosis') return 'Diagnosis is waiting for operator approval.';
+  if (intake.last.state === 'handled') return 'Intake marked the request handled. Its execution details are unavailable.';
+  return 'Intake recorded the request. No matching dispatch is visible in recent activity.';
+}
+
+function observeStatus(local, intake, worker, operator, privateValues) {
+  const completed = ['unchanged','reviewed'].includes(local?.status);
+  const advice = completed ? local.advice : null;
+  const decision = observerChoices.get(advice?.signal) ?? new Map([
+    ['reviewing','Review in progress'], ['deferred','Review deferred'], ['disabled','Observer disabled'],
+  ]).get(local?.status) ?? 'Decision unavailable';
+  return {
+    decision, checked:iso(local?.checked), decided:advice ? iso(local?.at) : null,
+    intakeAt:iso(intake?.published), eligible:Array.isArray(intake?.candidates) ? intake.candidates.length : null,
+    requested:count(intake?.requested), diagnosis:diagnosisDisposition(intake, worker, advice),
+    ...(operator && { detail:safeMessage(advice?.summary ?? local?.error, privateValues) }),
+  };
+}
+
 function projectProposal(proposal, operator, privateValues) {
   if (!proposal || !sha(proposal.approval) || !id(proposal.key)) return null;
   const kind = proposal.kind === 'fix' ? 'fix' : 'diagnosis';
@@ -222,6 +267,19 @@ function operatorSources(studios, observers, failedRuns, map, privateValues, dev
     }),
     map: Array.isArray(map?.files) ? {
       ref: sha(map.ref?.sha256), partial: map.partial === true,
+      scope: map.scope ? {
+        included:list(map.scope.included_paths).map(value => bounded(value)).filter(Boolean),
+        excluded:list(map.scope.excluded_directories).map(value => bounded(value)).filter(Boolean),
+        extensions:list(map.scope.text_extensions).map(value => bounded(value)).filter(Boolean),
+        bytes:count(map.scope.bytes),
+      } : null,
+      gaps:Array.isArray(map.gaps) ? map.gaps.map(gap => ({
+        scope:bounded(gap?.scope), reason:safeMessage(gap?.reason,privateValues),
+      })) : null,
+      readiness:Array.isArray(map.readiness) ? map.readiness.map(row => ({
+        operation:bounded(row?.operation), level:bounded(row?.level), status:bounded(row?.status),
+        reason:safeMessage(row?.reason,privateValues),
+      })) : null,
       files: map.files.flatMap(file => {
         const path = bounded(file?.path, 1024);
         const hash = sha(file?.sha256);
@@ -235,7 +293,7 @@ function operatorSources(studios, observers, failedRuns, map, privateValues, dev
   };
 }
 
-export function projectStatus(view, worker, map, operator, deviceSnapshot) {
+export function projectStatus(view, worker, map, operator, deviceSnapshot, intake) {
   const controller = view?.controller;
   const allowance = controller?.allowance;
   const capacity = view?.resources;
@@ -258,6 +316,7 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot) {
   });
   return {
     operator,
+    observe: observeStatus(view?.local_observer, intake, worker, operator, privateValues),
     at: iso(view?.at),
     orchestration: mode ? {
       at: iso(worker.at),
@@ -310,6 +369,9 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot) {
       files: map.files.length,
       findings: number(map.findings),
       gaps: Array.isArray(map.gaps) ? map.gaps.length : number(map.gaps),
+      inspectedBytes: count(map.scope?.bytes),
+      operations: Array.isArray(map.readiness) ? map.readiness.length : null,
+      verified: Array.isArray(map.readiness) ? map.readiness.filter(row => row?.status === 'verified').length : null,
       created: iso(map.created),
     } : null,
     ...projectReportHandoff(worker?.reportHandoff, operator, privateValues),

@@ -176,13 +176,14 @@ export function createCockpitServer({ stateDir, operatorToken, controlScript = o
         send(response, 403, { error: 'Operator session is invalid.' });
         return;
       }
-      const [view, worker, map, devices] = await Promise.all([
+      const [view, worker, map, devices, intake] = await Promise.all([
         readState(stateDir, 'view/status.json'),
         readState(stateDir, 'orchestrator/status.json'),
         readState(stateDir, 'view/map.json'),
         authorized ? readState(stateDir, 'view/studio-devices.json') : null,
+        readState(stateDir, 'triage/context.json'),
       ]);
-      send(response, 200, projectStatus(view, worker, map, Boolean(authorized), devices));
+      send(response, 200, projectStatus(view, worker, map, Boolean(authorized), devices, intake));
       return;
     }
     const type = assets.get(pathname);
