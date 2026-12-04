@@ -589,6 +589,34 @@ class FactorySchedulerService:
             ctrl.store.close()
         return sanitize(doc)
 
+    def input_plan(self, run_id: str) -> dict[str, Any]:
+        folder, tid, meta = self._resolve(run_id)
+        ctrl = Controller(folder)
+        try:
+            graph = taskgraph.plan_get(ctrl.store, tid)
+            history = graph.get('history') or []
+            if not history:
+                raise HTTPException(404, 'This run has no recorded input plan')
+            handoff = run_record_mod.planner_handoff_receipt(ctrl.store, tid)
+            task = ctrl.store.get_task(tid)
+            revisions = ctrl.store._db.execute(
+                'SELECT 1 FROM observations WHERE task_id=? AND kind=? LIMIT 1',
+                (tid, 'operator_contract_revision'),
+            ).fetchone()
+            pin = (handoff or {}).get('contract_sha256')
+            if pin is None and revisions is None:
+                pin = (task.get('constraints') or {}).get('contract_sha256')
+            contract = run_record_mod._stored_contract(ctrl.store, tid, pin) if pin else None
+            return sanitize({
+                'task_id': tid,
+                'source_plan_id': meta.get('source_plan_id'),
+                'seed': history[0],
+                'contract_sha256': pin,
+                'contract': contract,
+            })
+        finally:
+            ctrl.store.close()
+
     def run_activity(self, run_id: str) -> dict[str, Any]:
         folder, tid, _ = self._resolve(run_id)
         ctrl = Controller(folder)
@@ -839,6 +867,10 @@ def attach_scheduler_routes(
     @app.get(PREFIX + '/runs/{run_id}')
     async def detail(run_id: str):
         return await call(service.detail, run_id)
+
+    @app.get(PREFIX + '/runs/{run_id}/input-plan')
+    async def input_plan(run_id: str):
+        return await call(service.input_plan, run_id)
 
     @app.get(PREFIX + '/runs/{run_id}/activity')
     async def run_activity(run_id: str):

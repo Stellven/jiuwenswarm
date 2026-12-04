@@ -1661,6 +1661,7 @@ function SchedulerStage({
             </div>
 
             <ScheduledTaskGraph
+              runId={detail.run_id}
               nodes={detail.nodes}
               selectedId={selectedNodeId}
               onSelect={(id) => {

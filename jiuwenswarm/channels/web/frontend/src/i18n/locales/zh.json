@@ -5494,6 +5494,7 @@
         }
       },
       "taskGraph": {
+        "inputPlan": "输入计划",
         "boundCcs": "调度器绑定的 CC",
         "title": "任务图",
         "dependencies": "任务图依赖关系",

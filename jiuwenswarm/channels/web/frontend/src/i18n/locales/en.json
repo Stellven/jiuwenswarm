@@ -5498,6 +5498,7 @@
         }
       },
       "taskGraph": {
+        "inputPlan": "Input plan",
         "boundCcs": "CCs bound by scheduler",
         "title": "Task graph",
         "dependencies": "Task graph dependencies",

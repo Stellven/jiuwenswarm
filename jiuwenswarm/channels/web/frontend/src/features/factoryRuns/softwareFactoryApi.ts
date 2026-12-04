@@ -589,6 +589,8 @@ export const schedulerApi = {
   activity: (runId: string) => fetchJson<ScheduledRunActivity>(
     '/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}/activity`,
   ),
+  inputPlanUrl: (runId: string) =>
+    `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/input-plan`,
   runRecordUrl: (runId: string) =>
     `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/run-record?download=true`,
   initFromPlan: (

@@ -1,6 +1,6 @@
 import { useId, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { ScheduledNodeView } from './softwareFactoryApi';
+import { schedulerApi, type ScheduledNodeView } from './softwareFactoryApi';
 
 const nodeWidth = 204;
 const nodeHeight = 72;
@@ -38,7 +38,8 @@ function arrangeGraph(nodes: ScheduledNodeView[]) {
   return { height, width, positions };
 }
 
-export function ScheduledTaskGraph({ nodes, selectedId, onSelect }: {
+export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
+  runId: string;
   nodes: ScheduledNodeView[];
   selectedId: string;
   onSelect: (id: string) => void;
@@ -53,7 +54,11 @@ export function ScheduledTaskGraph({ nodes, selectedId, onSelect }: {
 
   return (
     <section className="sf-card" data-testid="sf-scheduler-taskgraph">
-      <h3 className="sf-taskgraph-title">{t('softwareFactory.scheduler.taskGraph.title')}</h3>
+      <div className="sf-run-activity-header">
+        <h3 className="sf-taskgraph-title">{t('softwareFactory.scheduler.taskGraph.title')}</h3>
+        <a className="planner-btn" href={schedulerApi.inputPlanUrl(runId)} target="_blank"
+          rel="noreferrer" data-testid="sf-input-plan">{t('softwareFactory.scheduler.taskGraph.inputPlan')}</a>
+      </div>
       <div className="sf-taskgraph-scroll" role="region" tabIndex={0}
         aria-label={t('softwareFactory.scheduler.taskGraph.dependencies')}>
         <div className="sf-taskgraph-canvas" style={{ width, height }}>
