@@ -66,16 +66,67 @@ export type IntentStatus = {
 
 export type IntentSummary = IntentStatus & { id: string };
 
+export const documentRoles = ['reference', 'design_spec', 'paper', 'policy_note', 'benchmark_spec'] as const;
+export const datasetRoles = ['validation_other', 'speed_prompts', 'quality_eval', 'calibration_ranking'] as const;
+export const codeRoles = ['local_project', 'patched_engine', 'reference_impl'] as const;
+
+export type IntentUpload = {
+  filename: string;
+  id?: string;
+  role?: string;
+  satisfies_need?: string;
+  note?: string;
+} & ({ content: string } | { content_base64: string });
+
+type ResourceFile = {
+  id: string;
+  role: string;
+  format?: string;
+  size_bytes?: number;
+  sha256?: string;
+};
+
+export type IntentWorkspaceResources = {
+  documents?: ResourceFile[];
+  datasets?: (ResourceFile & {
+    record_count?: number;
+    usage_scope?: 'smoke_only' | 'partial' | 'production_candidate';
+    is_smoke_fixture?: boolean;
+    scope_note?: string;
+    satisfies_need?: string;
+  })[];
+  code_dir?: {
+    id: string;
+    role: string;
+    dirty?: boolean;
+    tree_or_diff_sha256?: string;
+    manifest_sha256?: string;
+  };
+};
+
+export type IntentToolCall = {
+  round: number;
+  kind: 'inspect_types' | 'read_doc' | 'check_digest';
+  args_summary: string;
+  ok: boolean;
+  output_preview: string;
+};
+
+export type IntentRound = {
+  round: number;
+  finished: boolean;
+  layer?: string | null;
+  passed?: boolean | null;
+  errors?: unknown;
+  tool_calls?: IntentToolCall[];
+};
+
 export type IntentDetail = {
   id: string;
   status: IntentStatus;
-  rounds: Array<{
-    round: number;
-    finished: boolean;
-    layer?: string | null;
-    passed?: boolean;
-    errors?: unknown;
-  }>;
+  rounds: IntentRound[];
+  workspace_resources?: IntentWorkspaceResources;
+  tool_calls?: IntentToolCall[];
   request: JsonRecord | null;
   ground_yaml: string | null;
   decision_yaml: string | null;
@@ -475,7 +526,11 @@ export const intentApi = {
       body: JSON.stringify({ preset_id: presetId }),
     }),
   startRequest: (payload: {
-    text: string;
+    text?: string;
+    docs?: IntentUpload[];
+    datasets?: IntentUpload[];
+    code_dir?: string | { path: string; id?: string; role?: string };
+    task_dir?: string;
     slug?: string;
     target?: string;
     repo?: string;

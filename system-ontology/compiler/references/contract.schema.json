@@ -354,7 +354,7 @@
               "quantity": {"type": "string"},
               "kind": {"type": "string"},
               "status": {"type": "string"},
-              "polarity": {"enum": ["lower_is_better", "higher_is_better"]},
+              "polarity": {"enum": ["lower_is_better", "higher_is_better", "none"]},
               "definition": {
                 "type": "object", "additionalProperties": false,
                 "properties": {

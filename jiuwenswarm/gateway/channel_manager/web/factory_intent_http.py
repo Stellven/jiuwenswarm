@@ -7,8 +7,12 @@ handoff readiness for the Formal TaskGraph Planner.
 from __future__ import annotations
 
 import asyncio
+import base64
+from dataclasses import dataclass
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
 import time
 from typing import Any
 
@@ -17,28 +21,156 @@ from fastapi.responses import Response
 import yaml
 
 from jiuwenswarm.factory import footage, intent_compiler, requirements as req
-from jiuwenswarm.factory.redact import sanitize
+from jiuwenswarm.factory.intent_compiler import public_value
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
 
 PREFIX = '/api/factory/intent'
 
 
+FILE_LIMIT = 10 * 1024 * 1024
+TOTAL_LIMIT = 25 * 1024 * 1024
+UPLOAD_TYPES = {'docs': ('doc', {'.md', '.txt', '.pdf'}), 'datasets': ('dataset', {'.jsonl', '.json', '.csv', '.txt'})}
+
+
+@dataclass
+class Upload:
+    group: str
+    filename: str
+    data: bytes
+    spec: dict[str, str]
+
+
+def _optional(value):
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+def _metadata(item: dict, kind: str, default_id: str) -> dict[str, str]:
+    rid = _optional(item.get('id'))
+    if rid is None:
+        rid = default_id
+    role = _optional(item.get('role'))
+    if role is None:
+        role = intent_compiler.RESOURCE_ROLES[kind][0]
+    if not isinstance(rid, str) or not intent_compiler.RESOURCE_ID.fullmatch(rid):
+        raise HTTPException(400, f'Invalid {kind} ID')
+    if role not in intent_compiler.RESOURCE_ROLES[kind]:
+        raise HTTPException(400, f'Invalid {kind} role')
+    spec = {'id': rid, 'role': role}
+    need = _optional(item.get('satisfies_need'))
+    if need is not None:
+        if kind != 'dataset' or not isinstance(need, str) or not re.fullmatch(r'N-[a-z0-9-]+', need):
+            raise HTTPException(400, 'Invalid dataset need ID (expected N-[a-z0-9-]+)')
+        spec['satisfies_need'] = need
+    if _optional(item.get('note')) is not None:
+        if not isinstance(item['note'], str):
+            raise HTTPException(400, 'Invalid resource note')
+        spec['note'] = item['note']
+    return spec
+
+
+def _uploads(payload: dict) -> list[Upload]:
+    uploads = []
+    ids = set()
+    total = 0
+    for group, (kind, extensions) in UPLOAD_TYPES.items():
+        items = payload.get(group)
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            raise HTTPException(400, f'Expected a list of {group}')
+        names = set()
+        for item in items:
+            name = item.get('filename') if isinstance(item, dict) else None
+            if (not isinstance(name, str) or not name.strip() or name != Path(name).name
+                    or name != PureWindowsPath(name).name or PureWindowsPath(name).is_reserved()
+                    or ':' in name or Path(name).suffix.lower() not in extensions):
+                raise HTTPException(400, f'Invalid {kind} filename or extension')
+            filename = re.sub(r'[^\w.-]', '_', name)
+            prefix = 'ds' if kind == 'dataset' else 'doc'
+            rid = intent_compiler.resource_id(f'{prefix}-{Path(name).stem}', prefix)
+            if _optional(item.get('id')) is None:
+                base_id = rid
+                suffix = 2
+                while rid in ids:
+                    rid = f'{base_id}-{suffix}'
+                    suffix += 1
+            spec = _metadata(item, kind, rid)
+            if spec['id'] in ids:
+                raise HTTPException(400, 'Duplicate resource ID')
+            base = Path(filename)
+            suffix = 2
+            while filename.casefold() in names:
+                filename = f'{base.stem}-{suffix}{base.suffix}'
+                suffix += 1
+            ids.add(spec['id'])
+            names.add(filename.casefold())
+            if ('content' in item) == ('content_base64' in item):
+                raise HTTPException(400, 'Supply exactly one of content or content_base64')
+            encoded = 'content_base64' in item
+            content = item['content_base64' if encoded else 'content']
+            if not isinstance(content, str):
+                raise HTTPException(400, 'Expected string file content')
+            if len(content) > (4 * ((FILE_LIMIT + 2) // 3) if encoded else FILE_LIMIT):
+                raise HTTPException(400, 'File exceeds 10 MiB')
+            try:
+                data = base64.b64decode(content, validate=True) if encoded else content.encode('utf-8')
+            except ValueError:
+                raise HTTPException(400, 'Invalid file encoding') from None
+            total += len(data)
+            if len(data) > FILE_LIMIT or total > TOTAL_LIMIT:
+                raise HTTPException(400, 'Upload exceeds file or total size limit')
+            uploads.append(Upload(group, filename, data, spec))
+    return uploads
+
+
+def _local_directory(value: Any, field: str) -> Path:
+    if isinstance(value, str) and value.strip():
+        try:
+            path = Path(value).expanduser().resolve()
+            if path.is_dir():
+                return path
+        except (ValueError, OSError, RuntimeError):
+            pass
+    raise HTTPException(400, f'{field} must be an existing directory')
+
+
+def _workspace_summary(resources: dict) -> dict:
+    fields = {'id', 'role', 'format', 'size_bytes', 'record_count', 'sha256', 'page_count', 'char_count',
+              'satisfies_need', 'is_smoke_fixture', 'usage_scope', 'scope_note', 'note', 'is_git', 'dirty',
+              'tree_or_diff_sha256', 'manifest_sha256', 'head_commit', 'file_count', 'changed_files_count',
+              'columns', 'top_level_type', 'keys_preview', 'branch', 'origin_url'}
+    def logical(entry):
+        return {k: v for k, v in entry.items() if k in fields}
+
+    summary = {key: [logical(v) for v in resources[key] if isinstance(v, dict)]
+               for key in ('documents', 'datasets') if isinstance(resources.get(key), list)}
+    if isinstance(resources.get('code_dir'), dict):
+        summary['code_dir'] = logical(resources['code_dir'])
+    return summary
+
+
+_read_text = intent_compiler.read_run_text
+
+
 def _read_json(path: Path) -> Any:
-    if not path.is_file():
+    text = _read_text(path)
+    if text is None:
         return None
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        return json.loads(text)
     except ValueError:
         return None
 
 
-def _read_text(path: Path) -> str | None:
-    if not path.is_file():
+def _public_contract(directory: Path, status: dict) -> str | None:
+    if status.get('state') != 'succeeded':
         return None
-    try:
-        return path.read_text(encoding='utf-8')
-    except OSError:
-        return None
+    raw = _read_text(directory / 'contract.yaml')
+    if raw is None or public_value(raw) == raw:
+        return raw
+    # Redact legacy paths and secrets in scalar values so YAML quoting survives.
+    doc = yaml.safe_load(raw)
+    return yaml.safe_dump(public_value(doc), sort_keys=False, allow_unicode=True)
 
 
 class FactoryIntentService:
@@ -60,12 +192,14 @@ class FactoryIntentService:
 
     def _status(self, intent_id: str, status: dict[str, Any]) -> dict[str, Any]:
         if status.get('state') in {'pending', 'running'} and intent_id not in self.active:
-            return dict(status, state='interrupted', error=status.get('error') or 'Server restarted during compilation')
+            status = dict(status, state='interrupted', error=status.get('error') or 'Server restarted during compilation')
+        if status.get('state') != 'succeeded' and status.get('planner_compatible'):
+            return dict(status, planner_compatible=False)
         return status
 
     def environment(self) -> dict[str, Any]:
         doc = intent_compiler.doctor(ontology_dir=self.ontology_dir)
-        return sanitize({
+        return public_value({
             'ready': doc['ready'],
             'ontology_dir': doc['ontology_dir'],
             'target': doc['target'],
@@ -75,10 +209,10 @@ class FactoryIntentService:
         })
 
     def presets(self) -> dict[str, Any]:
-        return sanitize({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
+        return public_value({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
 
     def listing(self) -> dict[str, Any]:
-        return sanitize({
+        return public_value({
             'runs': [self._status(r['id'], r) | {'id': r['id']} for r in intent_compiler.runs(self.root)],
             'busy': sorted(self.active),
         })
@@ -97,49 +231,66 @@ class FactoryIntentService:
             rounds.append({
                 'round': int(folder.name),
                 'finished': bool(res),
-                'layer': res.get('layer'),
+                'tool_calls': res.get('tool_calls', []),
+                'layer': res.get('layer') or res.get('phase'),
                 'passed': res.get('passed'),
                 'errors': res.get('errors') or res.get('error'),
             })
-        contract_yaml = _read_text(directory / 'contract.yaml')
+        contract_yaml = _public_contract(directory, status)
+        resources = {}
         contract_summary = None
         planner_problems: list[str] = []
         if contract_yaml:
             try:
                 doc = yaml.safe_load(contract_yaml) or {}
+                resources = doc.get('workspace_resources') or {}
                 planner_problems = req.problems(doc)
                 if not planner_problems:
                     contract_summary = req.summary_metadata(doc)
             except yaml.YAMLError as exc:
                 planner_problems = [f'Invalid YAML: {exc}']
 
-        return sanitize({
+        record = _read_json(directory / 'intent-record.json') or {}
+        ground_yaml = _read_text(directory / 'ground.yaml')
+        if ground_yaml and not resources:
+            try:
+                packet = yaml.safe_load(ground_yaml) or {}
+                resources = (packet.get('request') or {}).get('workspace_resources') or packet.get('user_resources') or {}
+            except yaml.YAMLError:
+                pass  # Grounding may still be writing its packet.
+        summary = _workspace_summary(resources)
+        notes = record.get('resource_notes', {})
+        for entry in [*summary.get('documents', []), *summary.get('datasets', []), summary.get('code_dir', {})]:
+            if entry.get('id') in notes:
+                entry.setdefault('note', notes[entry['id']])
+        return public_value({
+            'workspace_resources': summary,
+            'tool_calls': record.get('tool_calls', []),
             'id': intent_id,
             'status': status,
             'rounds': rounds,
             'request': _read_json(directory / 'request.json'),
-            'ground_yaml': _read_text(directory / 'ground.yaml'),
+            'ground_yaml': ground_yaml,
             'decision_yaml': _read_text(directory / 'decision.yaml'),
             'check_txt': _read_text(directory / 'check.txt'),
             'sheet_txt': _read_text(directory / 'sheet.txt'),
-            'contract_yaml': contract_yaml,
             'contract_summary': contract_summary,
             'planner_problems': planner_problems,
             'planner_compatible': bool(contract_yaml) and len(planner_problems) == 0,
             'footage_available': (directory / 'footage.jsonl').is_file(),
-            'record': _read_json(directory / 'intent-record.json'),
-        })
+            'record': record or None,
+        }) | {'contract_yaml': contract_yaml}
 
     def footage(self, intent_id: str) -> dict[str, Any]:
         directory = self._directory(intent_id)
-        return footage.load_run_footage(directory, include_upstream=False)
+        return public_value(footage.load_run_footage(directory, include_upstream=False))
 
     def contract_yaml(self, intent_id: str) -> str:
         directory = self._directory(intent_id)
-        con_p = directory / 'contract.yaml'
-        if not con_p.is_file():
+        contract = _public_contract(directory, _read_json(directory / 'status.json') or {})
+        if contract is None:
             raise HTTPException(404, 'Verified contract.yaml not available')
-        return con_p.read_text(encoding='utf-8')
+        return contract
 
     def start(self, payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -150,17 +301,47 @@ class FactoryIntentService:
         preset_id = payload.get('preset_id')
         text = payload.get('text')
         input_json = payload.get('input_json')
-        slug = payload.get('id') or payload.get('slug')
-        target = payload.get('target') or intent_compiler.DEFAULT_TARGET
-        repo = payload.get('repo')
-        revision = payload.get('revision')
+        slug = _optional(payload.get('id')) or _optional(payload.get('slug'))
+        target = _optional(payload.get('target'))
+        repo = _optional(payload.get('repo'))
+        revision = _optional(payload.get('revision'))
 
-        if not preset_id and not (isinstance(text, str) and text.strip()) and not isinstance(input_json, dict):
-            raise HTTPException(400, 'Expected non-empty `text`, `input_json`, or `preset_id`')
+        task_dir_value = _optional(payload.get('task_dir'))
+        task_dir = _local_directory(task_dir_value, 'task_dir') if task_dir_value is not None else None
+        code_dir = None
+        raw = _optional(payload.get('code_dir'))
+        if raw is not None:
+            item = raw if isinstance(raw, dict) else {'path': raw}
+            path = _local_directory(item.get('path'), 'code_dir')
+            rid = intent_compiler.resource_id('code-' + path.name, 'code')
+            code_dir = dict(path=str(path), **_metadata(item, 'code-dir', rid))
+        uploads = _uploads(payload)
+        if code_dir and any(u.spec['id'] == code_dir['id'] for u in uploads):
+            raise HTTPException(400, 'Duplicate resource ID')
+        if preset_id and (uploads or code_dir or task_dir):
+            raise HTTPException(400, 'Workspace resources require custom compilation')
+        if preset_id and (not isinstance(preset_id, str) or not intent_compiler.RESOURCE_ID.fullmatch(preset_id)):
+            raise HTTPException(400, 'Invalid intent preset ID')
+        if not (preset_id or task_dir or isinstance(input_json, dict) or (isinstance(text, str) and text.strip())):
+            raise HTTPException(400, 'Expected non-empty text, input_json, preset_id or task_dir')
 
         intent_id = intent_compiler.new_intent_id()
         directory = self.root / intent_id
         directory.mkdir(parents=True, exist_ok=False)
+        staged = {'docs': [], 'datasets': []}
+        try:
+            for upload in uploads:
+                parent = directory / 'uploads' / upload.group
+                parent.mkdir(parents=True, exist_ok=True)
+                dest = (parent / upload.filename).resolve()
+                if dest.parent != parent or not dest.is_relative_to(directory):
+                    raise HTTPException(400, 'Invalid upload destination')
+                with dest.open('xb') as f:
+                    f.write(upload.data)
+                staged[upload.group].append(dict(upload.spec, path=str(dest)))
+        except Exception:
+            shutil.rmtree(directory)
+            raise
         intent_compiler.IntentRun(directory).update(state='pending', created=time.time())
 
         if preset_id:
@@ -174,7 +355,7 @@ class FactoryIntentService:
                     )
                 except Exception as exc:
                     intent_compiler.IntentRun(directory).update(
-                        state='failed', error=sanitize(str(exc))[:400], finished=time.time(),
+                        state='failed', error=public_value(str(exc))[:400], finished=time.time(),
                     )
                 finally:
                     self.active.pop(intent_id, None)
@@ -182,7 +363,7 @@ class FactoryIntentService:
             self.active[intent_id] = asyncio.get_running_loop().create_task(go_preset())
             return {'id': intent_id}
 
-        source_input = input_json if isinstance(input_json, dict) else str(text)
+        source_input = input_json if isinstance(input_json, dict) else text
 
         async def go_compile():
             try:
@@ -190,15 +371,18 @@ class FactoryIntentService:
                     source_input,
                     directory,
                     slug=str(slug) if slug else None,
-                    target=str(target),
+                    target=str(target) if target else None,
                     repo=str(repo) if repo else None,
                     revision=str(revision) if revision else None,
                     ontology_dir=self.ontology_dir,
                     invoke=self.invoke,
+                    task_dir=task_dir,
+                    code_dir=code_dir,
+                    **staged,
                 )
             except Exception as exc:
                 intent_compiler.IntentRun(directory).update(
-                    state='failed', error=sanitize(str(exc))[:400], finished=time.time(),
+                    state='failed', error=public_value(str(exc))[:400], finished=time.time(),
                 )
             finally:
                 self.active.pop(intent_id, None)
@@ -216,7 +400,7 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(500, sanitize(str(exc) or type(exc).__name__)[:400]) from None
+            raise HTTPException(500, public_value(str(exc) or type(exc).__name__)[:400]) from None
 
     @app.get(PREFIX + '/environment')
     async def environment():
@@ -257,7 +441,12 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
     @app.post(PREFIX + '/runs', status_code=202)
     async def start(request: Request):
         check_origin(request)
-        payload = await read_json_body(request)
+        try:
+            payload = await read_json_body(request, max_bytes=TOTAL_LIMIT * 6 + 1024 * 1024)
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                raise HTTPException(400, 'Upload request exceeds size limit') from None
+            raise
         return service.start(payload)
 
     app.state.factory_intent_service = service

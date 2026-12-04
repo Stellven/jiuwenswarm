@@ -1,0 +1,6 @@
+{
+  "origin": "TEST REQUEST. Written on 2026-11-25 for the design of the contract, in the shape of the planner's example. It is not a request from the team. It is built on a requirement the target already states (c-mem, observed by c-peak).",
+  "description": "Bring the peak memory of llama.cpp running Muse Spark Open on DGX Spark within the target's memory budget.",
+  "target": {"model": "Muse Spark Open", "hardware": "DGX Spark"},
+  "source": {"repository": "https://github.com/ggml-org/llama.cpp", "revision": "9048bad8d6e3a0f9f1726e238e451181c7e02613"}
+}

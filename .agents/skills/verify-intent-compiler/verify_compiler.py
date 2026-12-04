@@ -1953,6 +1953,210 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
     }
 
 
+def feat_generalization_invariants(out: pathlib.Path, log, proof: Proof) -> dict:
+    # 1. Dynamic target discovery: every registered ontology target passes doctor + ground without KeyError
+    discovered_targets: list[tuple[str, pathlib.Path]] = []
+    seen_targets: set[str] = set()
+    for path in sorted(ONTO.rglob("*target*.yaml")):
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError:
+            continue
+        if isinstance(doc, dict) and doc.get("kind") == "engine_spec" and doc.get("spec_level") == "target":
+            tid = str(doc.get("id") or "").strip()
+            if tid and tid not in seen_targets:
+                seen_targets.add(tid)
+                discovered_targets.append((tid, path))
+
+    target_ids = [tid for tid, _ in discovered_targets]
+    proof.expect(
+        "dynamic target discovery finds >= 2 ontology targets",
+        len(target_ids) >= 2,
+        f"targets={target_ids}",
+    )
+
+    target_results: dict[str, dict] = {}
+    for idx, (tid, _) in enumerate(discovered_targets):
+        d_code, d_out, d_err, _ = log(
+            [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "doctor", "--target", tid],
+            REPO,
+        )
+        d_ok = d_code == 0 and last_nonempty(d_out) == "READY"
+        tmp_t = make_scratch(f"gen-target-{idx}")
+        g_code, g_out, g_err, _ = log(
+            [
+                sys.executable, "-B", str(COMPILER / "intent_compile.py"), "ground",
+                "--target", tid,
+                "--text", "Add optional startup preloading of top-frequency MoE experts into the GPU expert cache.",
+                "--id", f"gen-target-{idx}",
+                "--out-dir", str(tmp_t),
+            ],
+            REPO,
+        )
+        combined = g_out + "\n" + g_err
+        g_ok = (
+            g_code == 0
+            and (tmp_t / "ground.yaml").exists()
+            and "KeyError" not in combined
+            and "Traceback (most recent call last):" not in combined
+        )
+        target_results[tid] = {"doctor_ok": d_ok, "ground_ok": g_ok}
+        proof.expect(
+            f"target {tid} passes doctor (READY) and ground without KeyError",
+            d_ok and g_ok,
+            f"doctor_exit={d_code}, ground_exit={g_code}, err={g_err[:200]!r}",
+        )
+
+    # 2. Static anti-overfitting gate across generic compiler scripts
+    forbidden_tokens = ("c-mem", "c-quality", "c-context", "muse", "mimo", "stories260k")
+    static_hits: list[str] = []
+    for script_name in ("ground_core.py", "assemble_core.py", "check_core.py"):
+        script_path = COMPILER / "scripts" / script_name
+        src = script_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(script_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                low = node.value.lower()
+                for tok in forbidden_tokens:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", low):
+                        static_hits.append(f"{script_name}:{getattr(node, 'lineno', 0)} literal {tok!r}")
+        for lineno, line in enumerate(src.splitlines(), 1):
+            low = line.lower()
+            for tok in forbidden_tokens:
+                if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", low):
+                    static_hits.append(f"{script_name}:{lineno} line {tok!r}")
+    static_hits = sorted(set(static_hits))
+    proof.expect(
+        "static anti-overfitting scan finds 0 hardcoded Muse requirement IDs or model names in generic compiler scripts",
+        not static_hits,
+        f"hits={static_hits[:6]}",
+    )
+
+    # 3. Dirty provenance positive (flags + filenames + URL + YAML-hazardous notes) vs authored-field negative
+    tmp_dirty = make_scratch("gen-dirty")
+    dirty_notes = [
+        "Run smoke launch -m /fixture.gguf -ngl 99 --ctx-size 16384 --port 8080 against stories260K.gguf and bench.py.",
+        "wait_for_report false.",
+        "key: value",
+        "ratio 1:4",
+        "Reference framing https://example.org/spec.",
+    ]
+    dirty_goal = (
+        "Add optional startup preloading of top-frequency MoE experts from an offline ranking table "
+        "into the GPU expert cache to reduce cold-start and steady-state TTFT while keeping off-mode parity "
+        "(smoke stories260K.gguf --ctx-size 16384 -ngl 99 moe_cache.cpp)."
+    )
+    dirty_input = {
+        "schema": "intent.task-input/1",
+        "task_id": "gen-dirty-provenance",
+        "intent": {"goal": dirty_goal, "kind_hint": "change"},
+        "anchors": {
+            "target_spec": TARGET,
+            "engine": {
+                "repository": "https://github.com/ggml-org/llama.cpp",
+                "revision": "9048bad8d6e3a0f9f1726e238e451181c7e02613",
+            },
+        },
+        "execution_constraints": {"notes": dirty_notes},
+    }
+    dirty_in_path = tmp_dirty / "task-dirty.json"
+    dirty_in_path.write_text(json.dumps(dirty_input, indent=2), encoding="utf-8")
+    work_dirty = tmp_dirty / "work"
+    dg_code, dg_out, dg_err, _ = log(
+        [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "ground", "--input", str(dirty_in_path), "--out-dir", str(work_dirty)],
+        REPO,
+    )
+    dec_doc = yaml.safe_load((EXAMPLE_DIR / "decision.yaml").read_text(encoding="utf-8"))
+    dec_doc["request_id"] = "gen-dirty-provenance"
+    (work_dirty / "decision.yaml").write_text(
+        yaml.safe_dump(dec_doc, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+        newline="\n",
+    )
+    dv_code, dv_out, dv_err, _ = log(
+        [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "verify", "--work-dir", str(work_dirty)],
+        REPO,
+    )
+    dirty_contract_path = work_dirty / "contract.yaml"
+    dirty_contract = yaml.safe_load(dirty_contract_path.read_text(encoding="utf-8")) if dirty_contract_path.exists() else {}
+    preserved_ok = (
+        (dirty_contract.get("objective") or {}).get("request") == dirty_goal
+        and (dirty_contract.get("execution_constraints") or {}).get("operational_notes") == dirty_notes
+    )
+    proof.expect(
+        "dirty provenance request (CLI flags, filenames, URL, YAML-hazardous notes) grounds and verifies with 0 findings and verbatim preservation",
+        dg_code == 0 and dv_code == 0 and "0 findings" in dv_out and "CONTRACT READY" in dv_out and preserved_ok,
+        f"ground={dg_code}, verify={dv_code}, preserved={preserved_ok}, err={dv_err[:200]!r}",
+    )
+    if dirty_contract_path.exists():
+        shutil.copy2(dirty_contract_path, out / "dirty-contract.yaml")
+    if (work_dirty / "check.txt").exists():
+        shutil.copy2(work_dirty / "check.txt", out / "dirty-check.txt")
+
+    # Negative check: authored fields injecting CLI flag & source filename MUST fail with [FORBIDDEN]
+    tmp_auth = make_scratch("gen-authored-forbidden")
+    tampered = yaml.safe_load(dirty_contract_path.read_text(encoding="utf-8")) if dirty_contract_path.exists() else {}
+    if tampered:
+        tampered["obligations"][0]["statement"] += " with --ctx-size 16384"
+        tampered["scope"]["parts"][0]["why"] += " modifying moe_cache.cpp"
+    tampered_path = tmp_auth / "contract.yaml"
+    tampered_path.write_text(yaml.safe_dump(tampered, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")
+    neg_code, neg_out, neg_err, _ = log(
+        [
+            sys.executable, "-B", str(COMPILER / "scripts" / "check_core.py"),
+            "--request", str(work_dirty / "request.json"),
+            "--contract", str(tampered_path),
+            "--ontology", str(ONTO),
+            "--out-check", str(tmp_auth / "check.txt"),
+        ],
+        REPO,
+    )
+    proof.expect(
+        "compiler-authored fields carrying CLI flag or source filename fail check_core.py with [FORBIDDEN]",
+        neg_code != 0
+        and "[FORBIDDEN] /obligations/0/statement:" in neg_out
+        and "[FORBIDDEN] /scope/parts/0/why:" in neg_out,
+        f"exit={neg_code}, out={neg_out[:300]!r}",
+    )
+
+    # 4. Host-path fail-fast at Round 0 (ground exit != 0, clean [ERROR] naming field, no traceback)
+    tmp_hp = make_scratch("gen-host-path")
+    hp1_code, hp1_out, hp1_err, _ = log(
+        [
+            sys.executable, "-B", str(COMPILER / "intent_compile.py"), "ground",
+            "--text", r"Load weights from /home/alice/model.gguf and C:\Users\dev\a.txt before preload.",
+            "--id", "gen-hp-text",
+            "--out-dir", str(tmp_hp / "text"),
+        ],
+        REPO,
+    )
+    hp_input = dict(dirty_input, task_id="gen-hp-notes", execution_constraints={"notes": ["Read file:///home/alice/secret.md"]})
+    hp_in_path = tmp_hp / "task-hp.json"
+    hp_in_path.write_text(json.dumps(hp_input, indent=2), encoding="utf-8")
+    hp2_code, hp2_out, hp2_err, _ = log(
+        [sys.executable, "-B", str(COMPILER / "intent_compile.py"), "ground", "--input", str(hp_in_path), "--out-dir", str(tmp_hp / "notes")],
+        REPO,
+    )
+    hp_ok = (
+        hp1_code != 0 and "[ERROR]" in hp1_err and "description" in hp1_err and "Traceback" not in (hp1_out + hp1_err)
+        and hp2_code != 0 and "[ERROR]" in hp2_err and "execution_constraints.notes[0]" in hp2_err and "Traceback" not in (hp2_out + hp2_err)
+    )
+    proof.expect(
+        "host-path inputs in description and execution_constraints.notes fail fast in ground (exit != 0, clean [ERROR], no traceback)",
+        hp_ok,
+        f"text_exit={hp1_code} err={hp1_err[:120]!r}; notes_exit={hp2_code} err={hp2_err[:120]!r}",
+    )
+
+    return {
+        "discovered_targets": target_ids,
+        "target_results": target_results,
+        "static_overfit_hits": static_hits,
+        "dirty_provenance_verified": dg_code == 0 and dv_code == 0 and preserved_ok,
+        "authored_forbidden_exit": neg_code,
+        "host_path_fail_fast_exits": {"description": hp1_code, "notes": hp2_code},
+    }
+
+
 FEATURES = {
     "compiler-pipeline": (
         feat_compiler_pipeline,
@@ -1973,6 +2177,10 @@ FEATURES = {
     "task-input-resources": (
         feat_task_input_resources,
         "intent.task-input/1 --task-dir resource preflight, Tier 0 inline / Tier 1 chunked documents, read-doc, check-digest, N-ranking binding, clean/dirty --code-dir, negative preflight & tamper checks, and zero-resource backward compat",
+    ),
+    "generalization-invariants": (
+        feat_generalization_invariants,
+        "I1-I6 generalization invariants: all ontology targets doctor+ground, static anti-overfitting scan, dirty provenance vs authored [FORBIDDEN], and Round-0 host-path fail-fast",
     ),
 }
 
@@ -2076,7 +2284,7 @@ def doctor(quiet: bool = False) -> bool:
     return not problems
 
 
-RUNTIME_FEATURES = ('compiler-pipeline', 'planner-handoff', 'task-input-resources')
+RUNTIME_FEATURES = ('compiler-pipeline', 'planner-handoff', 'task-input-resources', 'generalization-invariants')
 OFFLINE_ONTOLOGY_FEATURES = ('ontology-upgrades', 'pinned-engine-o1')
 OFFLINE_FILES = ('tools/so_docs.py', 'tools/so_selftest.py', 'validation/held-out/llama-cpp.yaml',
                  'tools/spark_kit/measure.py', 'validation/open-findings.yaml')

@@ -464,11 +464,11 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     observed = {}
     for rid in [r['id'] for r in target['contract']['requirements'] if r['id'] in used_reqs]:
         r = REQS[rid]
-        pol = ground.resolve_quantity_polarity(ws, r['quantity'])
+        quantity, _, direction, _ = ground.requirement_measure(ws, r)
         entry = {
-            'quantity': r['quantity'],
+            'quantity': quantity,
             'kind': r['kind'],
-            'polarity': 'lower_is_better' if pol['better'] == 'lower' else 'higher_is_better',
+            'polarity': direction,
         }
         if 'status' in r:
             entry['status'] = r['status']
@@ -504,7 +504,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         if same_em else '0 stored runs on this engine and machine'
     )
 
-    measured_reqs = [rid for rid in observed if ws.quantities[REQS[rid]['quantity']]['role'] == 'measurement']
+    measured_reqs = [rid for rid, entry in observed.items() if ws.quantities.get(entry['quantity'], {}).get('role') == 'measurement']
     auto_needs['N-baseline'] = {
         'id': 'N-baseline', 'need': 'evidence',
         'says': f'Comparable baseline evidence for reference arm on {target["given"]["model"]} at {revision[:8]} with matching settings (including two-run repeatability spread).',
@@ -633,7 +633,12 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
             unresolved.append(f'need {nid}')
 
     if unresolved:
-        return False, [f'[ASSEMBLE-ERROR] referenced {item} is not defined in canonical target/auto items or decision extra_*' for item in unresolved]
+        canonical = f'needs [{", ".join(sorted(auto_needs))}], undecided [{", ".join(sorted(u_map))}]'
+        return False, [
+            f'[ASSEMBLE-ERROR] referenced {item} is not defined. Canonical IDs for this target: {canonical}. '
+            'Use an existing canonical ID or declare the new item under extra_needs or extra_undecided.'
+            for item in unresolved
+        ]
 
     rel_defects = [
         {k: v for k, v in d.items() if k != 'implies_instrument_need'}

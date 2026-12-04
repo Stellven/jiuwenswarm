@@ -1,0 +1,306 @@
+schema: intent.contract/2
+contract:
+  id: mimo-engine-memory-delivery-smoke
+  version: 1
+  state: draft
+basis:
+  request:
+    sha256: c5ac795952650d81688ff18833d9e49c3191c405c29c9598b09b4004d6e849c5
+    origin: direct natural-language request
+  target:
+    spec: spec/mimo-mxfp4-on-dgx-spark/target
+    sha256: bee14d58d6e1934f0ccdd40a825776b7377c56bef06634363b0cdcd1de317342
+    checked: cannot be finalised (blocking 2, non-blocking 1)
+  node_types:
+    draft: '0.9'
+    sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82
+  written_by:
+    agent: intent-compiler skill agent
+    assembler: intent_compile.py (v5.2)
+    instructions: SKILL.md
+    review: none run
+objective:
+  kind: deliver
+  request: 'Build a reproducible linux/arm64 llama.cpp engine candidate from the pinned
+    source for the MiMo-V2.6-Flash-MOPD MXFP4 baseline on DGX Spark. Ship the identified
+    engine and receipts. Use one bounded build with existing defaults and one version
+    probe on the delivered image. The smoke explicitly observes c-mem (memory_budget)
+    for the version-probe container: read cgroup memory.peak, record peak bytes and
+    the 1 GiB cap, and require the observed peak to stay under that cap. Use c-mem
+    as an observed requirement and bind it to an instrumented execution check, not
+    a not-observed exception. Reuse the measured cgroup peak and exit code as a concrete
+    smoke observation. Keep the large checkpoint unloaded and unchanged. Retain commit,
+    actual build command, digest, version and memory receipts. No model benchmark
+    or product source change.'
+  in_target_terms:
+    requirements:
+    - c-mem
+    - c-peak
+    items:
+    - build
+    - container
+    - report
+subject:
+  engine:
+    name: llama.cpp
+    repository: https://github.com/ggml-org/llama.cpp
+    revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+    description_status: described at pinned revision (9048bad8)
+  model:
+    name: MiMo-V2.6-Flash-MOPD MXFP4
+    description: model/mimo-v2.6-flash-mopd-mxfp4
+    checkpoint:
+      value: ggml-org/MiMo-V2.6-Flash-MOPD-GGUF/MXFP4
+      status: reported
+    profile:
+      weights:
+        checkpoint:
+          value: 167.369465248
+          unit: GB
+          unit_basis: decimal
+          status: measured
+  machine:
+    name: NVIDIA DGX Spark
+    hardware: hw/dgx-spark
+    environment: env/dgx-spark-measured-20261119
+    platform:
+      arch: arm64
+      cpu_count: 20
+      gpu: NVIDIA GB10 (Blackwell)
+      cuda: '13.0'
+      gpu_driver: 580.178.04
+      os: Linux-7.0.0-1024-nvidia-aarch64-with-glibc2.39
+      unified_memory: true
+      allocatable_pools:
+      - pool: mem0
+        kind: unified_ram
+        value: 127.25
+        unit: GB
+        unit_basis: decimal
+        status: measured
+      bandwidth:
+        mem0_nominal: 273 GB/s
+        ssd0-to-mem0_read_bandwidth: 4.338 GB/s
+        ssd0-to-mem0_scattered_read_bandwidth: 4.773 GB/s
+      storage:
+        ssd0_reported: 2014.6 GB (decimal)
+  target_boundary:
+    form:
+      value: service
+      status: proposed
+    packaging:
+      value: container
+      resolution: required
+    interface:
+      input: text
+      output: text
+      streaming: UNSET
+scope:
+  means: none
+  parts: []
+obligations:
+- id: O1
+  form: provide
+  statement: Build the linux/arm64 engine once from the pinned source with existing
+    defaults and a finite build timeout. Retain the inputs and actual build command
+    needed to reproduce the build.
+  from:
+    origin: request
+    quote: Use one bounded build with existing defaults and one version probe on the
+      delivered image.
+  deliverable:
+    kind: build
+  arms:
+  - delivered
+  judged_by: inspection
+  verdict:
+    rule: The build receipt identifies one successful bounded build, a clean source
+      tree at the pinned commit, the actual build command, resolved defaults, pinned
+      build inputs, and the digest of the linux/arm64 engine artifact.
+    instrument: Source revision and tree status, build log, artifact architecture
+      inspection, and artifact digest.
+- id: O2
+  form: provide
+  statement: Ship the engine candidate in a reproducible linux/arm64 image with its
+    runtime dependencies and immutable image digest. Leave the baseline checkpoint
+    unchanged and outside the image.
+  from:
+    origin: kind
+    item: ITEM
+  deliverable:
+    kind: container
+  arms:
+  - delivered
+  judged_by: inspection
+  depends_on:
+  - O1
+  verdict:
+    rule: The image manifest identifies the linux/arm64 image by digest, the packaging
+      receipt links it to the built engine and pinned packaging inputs, and the image
+      contains no checkpoint.
+    instrument: Image manifest, packaging receipt, and image content inventory.
+- id: O3
+  form: provide
+  statement: Capture evidence from one version probe on the delivered image. Record
+    the version output, exit code, cgroup memory.peak in bytes, and the 1 GiB cap
+    in bytes in the same run record.
+  from:
+    origin: kind
+    item: EVIDENCE
+  deliverable:
+    kind: evidence
+    per_arm: true
+    verifies:
+    - c-mem
+    - c-peak
+  arms:
+  - delivered
+  judged_by: inspection
+  depends_on:
+  - O2
+  verdict:
+    rule: The evidence validates against the ontology evidence schema and identifies
+      the delivered image digest, build digest, DGX Spark environment, target model
+      identity, and resolved settings. It records the single probe outcome and reads
+      memory.peak from the probe container cgroup before teardown. It records any
+      failed exit or unavailable counter explicitly.
+    instrument: Ontology evidence validator, container runtime exit status and version
+      output, and probe cgroup memory.peak and memory.max readings.
+- id: O4
+  form: bound
+  statement: Check the recorded exit code and memory peak together as the smoke observation
+    for the delivered engine candidate.
+  from:
+    origin: request
+    quote: Reuse the measured cgroup peak and exit code as a concrete smoke observation.
+  observe: Exit code, version output, and peak bytes from the same version probe.
+  bound:
+    relation: holds
+    basis: absolute
+  arms:
+  - delivered
+  judged_by: inspection
+  depends_on:
+  - O3
+  - O5
+  verdict:
+    rule: The same run against the delivered image digest reports exit code zero,
+      returns an engine version, and has a recorded cgroup peak that passes the c-mem
+      bound.
+    instrument: Container runtime exit status, captured version output, and the same
+      run's cgroup memory.peak reading.
+- id: O5
+  form: bound
+  statement: Require the version probe container cgroup to stay under the 1 GiB memory
+    cap.
+  from:
+    origin: target_requirement
+    requirement: c-mem
+    as: guard
+  observe: Peak bytes charged to the version probe container cgroup and its configured
+    memory cap.
+  bound:
+    relation: at_most
+    basis: absolute
+    quantity: memory_budget
+    against: 1073741823 bytes (strictly under 1 GiB)
+  arms:
+  - delivered
+  judged_by: measurement
+  depends_on:
+  - O3
+  verdict:
+    rule: Pass only when the recorded cap is 1073741824 bytes and the measured peak
+      is strictly below it. A missing or invalid reading cannot pass the check.
+    instrument: Linux cgroup v2 memory.peak and memory.max read from the same version
+      probe container cgroup.
+- id: O6
+  form: report
+  statement: Report the observed peak memory in bytes for the single version probe.
+  from:
+    origin: target_requirement
+    requirement: c-peak
+    as: report
+  observe: The same probe container cgroup peak used for c-mem.
+  arms:
+  - delivered
+  judged_by: measurement
+  depends_on:
+  - O3
+  verdict:
+    none: The peak is reported as a measurement. The memory cap verdict belongs to
+      c-mem.
+    who_could: Delivery verifier
+    instrument: Linux cgroup v2 memory.peak from the single delivered-image probe.
+- id: O7
+  form: provide
+  statement: Ship the build, image, version, and memory receipts with the identified
+    engine candidate.
+  from:
+    origin: request
+    quote: Retain commit, actual build command, digest, version and memory receipts.
+  deliverable:
+    kind: report
+  arms:
+  - delivered
+  judged_by: inspection
+  depends_on:
+  - O1
+  - O2
+  - O3
+  - O4
+  - O5
+  - O6
+  verdict:
+    rule: The receipts link the pinned commit, actual build command, artifact and
+      image digests, version output, exit code, measured peak bytes, cap bytes, and
+      smoke verdict. They identify the workload as one version probe with the checkpoint
+      unmounted and unloaded.
+    instrument: Build and packaging receipts, image manifest, and single-run probe
+      evidence.
+measurement:
+  workload:
+    from: spec/mimo-mxfp4-on-dgx-spark/target#contract.workload
+    status: proposed
+    definition: one version probe from the pinned engine image
+  arms:
+  - id: delivered
+    is: the engine packaged as handed over
+    settings: Run one version probe on DGX Spark from the delivered linux/arm64 image
+      built from the pinned source with existing defaults. Use a fresh probe container
+      cgroup with a 1 GiB memory cap and no checkpoint mounted.
+  recorded_settings:
+  - Pinned source revision, actual build command, resolved build settings, target
+    architecture, and build and image digests.
+  - Probe image digest, DGX Spark environment, cgroup identity, memory cap in bytes,
+    and checkpoint mount status.
+  observed:
+    c-mem:
+      quantity: memory_budget
+      kind: pass_fail
+      polarity: lower_is_better
+      status: required
+      definition:
+        pool: mem0
+        unit: GB
+        unit_basis: binary
+        accounting_boundary: The version probe container cgroup. The production checkpoint
+          stays unloaded.
+      state:
+        value: 1
+        unit: GB
+    c-peak:
+      quantity: peak_memory
+      kind: report
+      polarity: lower_is_better
+      status: proposed
+      definition:
+        pool: mem0
+        accounting_boundary: The same version probe cgroup as c-mem.
+        workload: A single engine version probe with no checkpoint mounted.
+  reference_evidence: 'none comparable (4 stored run(s) on llama.cpp/hw/dgx-spark:
+    0 comparable (fail model, requirement, revision, settings; stored models: UNSET
+    (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)))'
+open:
+  undecided: []
+  needs: []

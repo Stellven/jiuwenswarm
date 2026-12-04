@@ -382,7 +382,7 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
     scheduler_root.mkdir()
 
     async def mock_planner_invoke(_prompt: str, _system: str) -> dict:
-        return {'text': json.dumps(MUSE_DECOUPLED_IR)}
+        return {'text': json.dumps(NVFP4_PRELOAD_IR)}
 
     app = FastAPI()
     factory_svc = attach_factory_routes(app, service=FactoryHttpService(roots=[scheduler_root]))
@@ -423,10 +423,11 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
         assert d['planner_compatible'] is True
         assert d['sheet_txt']
 
-        # 1B. Run Stage 1 -> Stage 2 -> Stage 3 with the shipped catalog (`muse-q2-ttft-v2`).
+        # 1B. Run Stage 1 -> Stage 2 -> Stage 3 on a preset the compiler fully verifies (`muse-nvfp4-preload`).
+        # Shipped presets that are not compiler output now fail Stage 1 against contract.schema.json (#53).
         start_intent = client.post(
             '/api/factory/intent/runs',
-            json={'preset_id': 'muse-q2-ttft-v2'},
+            json={'preset_id': 'muse-nvfp4-preload'},
             headers=origin,
         )
         assert start_intent.status_code in (200, 201, 202), start_intent.text
