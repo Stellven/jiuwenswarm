@@ -5594,9 +5594,11 @@
         "labRequest": "请求",
         "labWorkload": "工作负载",
         "labArm": "实验组",
+        "memoryScope": "按 Linux cgroup memory.peak 统计。数值不包括计入其他组的模型页，也不代表 DGX Spark 的统一内存总用量。页缓存归属可导致读数不同。",
+        "placementReport": "这是交付镜像上的 Q2_K_S 放置对照测试。此表中 control 将模型和 KV 缓存放在 CPU，candidate 使用混合放置。原版 MXFP4 对比见上表。",
         "labWholeRun": "整次运行",
         "labReportPending": "工厂验证实验室报告后将显示基准测量和检查结果。",
-        "labMetrics": { "ttft": "首词元延迟", "decode": "解码吞吐量", "peak_memory": "容器内存峰值" },
+        "labMetrics": { "ttft": "首词元延迟", "decode": "解码吞吐量", "peak_memory": "容器 cgroup 内存计费峰值" },
         "comparison": {"title": "原版 MXFP4 与 Q2_K_S 混合部署", "control": "原版 MXFP4", "candidate": "Q2_K_S 混合部署", "prompt": "提示词元数", "ttft": "首词元延迟（原版到混合）", "ttftGain": "首词元延迟提升", "decode": "解码吞吐量（原版到混合）", "decodeGain": "解码吞吐量提升", "greedy": "贪婪解码输出", "match": "一致", "different": "不同"},
         "labStates": {"requested": "已发送至实验室", "accepted": "实验室已接收", "running": "实验室运行中", "reported": "已收到报告", "failed": "实验室运行失败", "rejected": "实验室已拒绝", "cancel_requested": "已请求取消", "cancelled": "实验室已取消"},
         "auditTitle": "审计账本与因果决策录像"

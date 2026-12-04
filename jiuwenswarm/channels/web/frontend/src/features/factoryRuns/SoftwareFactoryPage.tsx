@@ -2000,6 +2000,7 @@ function SchedulerStage({
                         {finalOutputs.lab_comparison.candidate.container_peak_bytes == null ? '—' :
                           formatLabMeasurement(finalOutputs.lab_comparison.candidate.container_peak_bytes, 'bytes')}
                       </small>
+                      <p className="factory-muted">{t('softwareFactory.scheduler.finalDeliverables.memoryScope')}</p>
                     </div>
                   )}
 
@@ -2096,6 +2097,11 @@ function SchedulerStage({
                       <>
                         {finalOutputs.lab_report.summary && (
                           <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
+                        )}
+                        {finalOutputs.lab_comparison?.candidate.lab_request === finalOutputs.lab_report.request_id
+                          && finalOutputs.lab_report.arms.includes('control')
+                          && finalOutputs.lab_report.arms.includes('candidate') && (
+                          <p className="factory-muted">{t('softwareFactory.scheduler.finalDeliverables.placementReport')}</p>
                         )}
                         {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
                           <div style={{ overflowX: 'auto' }}>

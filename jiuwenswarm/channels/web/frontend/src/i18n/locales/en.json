@@ -5598,9 +5598,11 @@
         "labRequest": "Request",
         "labWorkload": "Workload",
         "labArm": "Arm",
+        "memoryScope": "Measured with Linux cgroup memory.peak. The readings exclude model pages charged elsewhere and do not measure total DGX Spark unified-memory use. The two readings can differ with page-cache ownership.",
+        "placementReport": "Q2_K_S placement test on the delivered image. In this table, control uses CPU model and KV placement, and candidate uses hybrid placement. The stock MXFP4 comparison is above.",
         "labWholeRun": "Whole run",
         "labReportPending": "Benchmark measurements and checks appear when Factory validates the Lab report.",
-        "labMetrics": { "ttft": "Time to first token", "decode": "Decode throughput", "peak_memory": "Peak container memory" },
+        "labMetrics": { "ttft": "Time to first token", "decode": "Decode throughput", "peak_memory": "Peak container cgroup charge" },
         "comparison": {"title": "Stock MXFP4 vs Q2_K_S hybrid", "control": "Stock MXFP4", "candidate": "Q2_K_S hybrid", "prompt": "Prompt tokens", "ttft": "TTFT, stock to hybrid", "ttftGain": "TTFT gain", "decode": "Decode, stock to hybrid", "decodeGain": "Decode gain", "greedy": "Greedy outputs", "match": "Match", "different": "Different"},
         "labStates": {"requested": "Sent to Lab", "accepted": "Accepted by Lab", "running": "Lab running", "reported": "Report received", "failed": "Lab failed", "rejected": "Lab rejected", "cancel_requested": "Cancellation requested", "cancelled": "Lab cancelled"},
         "auditTitle": "Audit Ledger & Causal Footage"
