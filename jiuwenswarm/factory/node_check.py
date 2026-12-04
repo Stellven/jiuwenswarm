@@ -1284,6 +1284,13 @@ def _role_prompt(role, packet):
                    'unmet criterion, cite the evidence, distinguish defects from missing proof, and tell the '
                    'scheduler the smallest observation or repair needed. Use null for node-wide issues.')
     subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if any(record.get('kind') == 'pack_inspection'
+           for subject in subjects.values() if isinstance(subject, dict)
+           for record in subject.get('records', ())):
+        instruction += (' A host pack_inspection record binds the admitted locator to the native call. '
+                        'The dispatch translates the approved caller locator to the absolute path of its '
+                        'first shard. These are equivalent descriptions of a successful admitted invocation. '
+                        'Judge pack identity and custody from the bound records.')
     if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
         instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
                         'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '

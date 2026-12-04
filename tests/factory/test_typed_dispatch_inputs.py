@@ -143,3 +143,4 @@ def test_actor_can_call_only_read_only_inspection_on_pinned_pack(store, monkeypa
     evidence = store.read(TASK, facts['candidate_output_ref'])
     assert evidence['host_run']['dispatch_digest'] == binding['digest']
     assert evidence['values']['members'] == custody['members']
+    assert evidence['values']['invocation'] == {'caller_pack': 'pack', 'native_pack': str(first)}

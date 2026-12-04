@@ -233,7 +233,8 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                     return result
                 from .dispatch_inputs import record_pack_inspection
 
-                evidence = record_pack_inspection(store, task_id, node_id, pins, result)
+                evidence = record_pack_inspection(store, task_id, node_id, pins, result,
+                                                  caller_pack=supplied, native_pack=str(first))
             evidence['candidate_output_ref'] = evidence['observation_id']
             evidence['ref_usage'] = ('Use this node-owned observation ID in refs.evidence_ids. The enrolled '
                                      'operator input records are prerequisites linked by this observation.')

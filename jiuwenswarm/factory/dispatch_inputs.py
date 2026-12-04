@@ -150,7 +150,7 @@ def pack_scope(store, task_id, inputs):
                 publisher_revision=revision, members=members)
 
 
-def record_pack_inspection(store, task_id, node_id, binding, receipt):
+def record_pack_inspection(store, task_id, node_id, binding, receipt, *, caller_pack, native_pack):
     """Make the actual CC result and its pre-dispatch custody available to the node's reviewers."""
     scope = binding['pack_inspection']
     manifest = receipt['outputs']['manifest']
@@ -178,6 +178,7 @@ def record_pack_inspection(store, task_id, node_id, binding, receipt):
             values=dict(node_id=node_id, dispatch_digest=binding['digest'], release=receipt['release'],
                         bound_inputs=inputs, publisher_repo=scope['publisher_repo'],
                         publisher_revision=scope['publisher_revision'], members=scope['members'],
+                        invocation=dict(caller_pack=caller_pack, native_pack=native_pack),
                         tensors=manifest['tensors'], total_bytes=manifest['total_bytes'], census=manifest['census']),
             limitations='Fresh GGUF headers and tensor census. Body identity comes from the admitted read-only source and authenticated receiver custody.'))
     if stored['values']['dispatch_digest'] != binding['digest']:
