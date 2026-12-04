@@ -90,7 +90,7 @@ def verify(folder):
     return {'ok': not errors, 'files_checked': len(hashes), 'errors': errors}
 
 
-def pack(runs, out, evidence=None, scope='small-model toolchain rehearsal; not Muse NVFP4 baseline'):
+def pack(runs, out, evidence=None, scope='ifbench evaluation bundle'):
     root = Path(out).resolve()
     root.mkdir(parents=True, exist_ok=False)
     rows, coverage = [], {tid: [] for tid in CATALOG}

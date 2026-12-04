@@ -37,15 +37,15 @@ n_tokens = 64
 top_k = 5
 
 [benchmarks.llama_benchy]
-command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 4096 16384 --runs 3 --no-cache --concurrency 1 --extra-body reasoning_effort=low,temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
+command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 4096 16384 --runs 3 --no-cache --concurrency 1 --extra-body temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
 timeout_min = 600
 
 [benchmarks.llama_benchy_short]
-command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 4096 16384 --runs 1 --no-cache --concurrency 1 --extra-body reasoning_effort=low,temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
+command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 4096 16384 --runs 1 --no-cache --concurrency 1 --extra-body temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
 timeout_min = 360
 
 [benchmarks.llama_benchy_smoke]
-command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 --runs 1 --no-cache --concurrency 1 --extra-body reasoning_effort=low,temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
+command = 'llama-benchy --base-url "{base_url}/v1" --model "{model}" --tokenizer "{tokenizer}" --book-url https://raw.githubusercontent.com/GITenberg/The-Adventures-of-Sherlock-Holmes_1661/7e5dd2703fbf503c004063e96ab7c61262375e5f/1661.txt --pp 2048 --tg 128 --depth 0 --runs 1 --no-cache --concurrency 1 --extra-body temperature=0,seed=1234 --format json --save-result result.json --exit-on-first-fail'
 timeout_min = 180
 
 [benchmarks.gsm8k]

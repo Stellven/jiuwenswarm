@@ -2175,6 +2175,7 @@ def _fake_infer_check_modules(monkeypatch, *, exit_code=None, fail=False):
 def test_infer_check_launcher_applies_timeout_and_compatibility_only_during_call(monkeypatch, source, expected):
     from benchmarks.ifbench import infer_check_launcher
     monkeypatch.delenv('IFBENCH_INFER_CHECK_TIMEOUT', raising=False)
+    monkeypatch.delenv('IFBENCH_INFER_CHECK_REASONING_EFFORT', raising=False)
     backend, observed = _fake_infer_check_modules(monkeypatch)
     original_init, original_post = backend.__init__, backend._post_chat
     original_argv = sys.argv
@@ -2184,13 +2185,22 @@ def test_infer_check_launcher_applies_timeout_and_compatibility_only_during_call
     assert infer_check_launcher.main(['determinism', '--model', 'fixture'], **kwargs) == 0
     assert observed['timeout'] == expected
     assert observed['argv'] == [original_argv[0], 'determinism', '--model', 'fixture']
-    assert observed['payloads'][0]['reasoning_effort'] == 'low'
+    assert observed['payloads'][0]['reasoning_effort'] == 'minimal'
     assert observed['payloads'][1]['reasoning_effort'] == 'high'
     assert observed['payloads'][0]['seed'] == 1234
     assert observed['payloads'][2]['seed'] == 42
     assert observed['caller_payload'] == observed['original_payload']
     assert backend.__init__ is original_init and backend._post_chat is original_post
     assert sys.argv is original_argv
+
+    # Muse compatibility rewrite is opt-in via --reasoning-effort-mode minimal-to-low.
+    _, observed_muse = _fake_infer_check_modules(monkeypatch)
+    assert infer_check_launcher.main(
+        ['--reasoning-effort-mode', 'minimal-to-low', 'determinism', '--model', 'fixture'], **kwargs
+    ) == 0
+    assert observed_muse['argv'] == [original_argv[0], 'determinism', '--model', 'fixture']
+    assert observed_muse['payloads'][0]['reasoning_effort'] == 'low'
+    assert observed_muse['payloads'][1]['reasoning_effort'] == 'high'
 
 
 @pytest.mark.parametrize('fail', [False, True])
@@ -2279,6 +2289,8 @@ def _template_environment(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('filename,sets', [
     ('muse-nvfp4-compact.toml', {'smoke', 'compact', 'profile', 'probe'}),
+    ('mimo-mxfp4-compact.toml', {'smoke', 'compact', 'profile', 'probe'}),
+    ('generic-openai-compact.toml', {'smoke', 'compact', 'profile', 'probe'}),
     ('reference-full.toml', {'smoke', 'baseline', 'baseline_short', 'profile', 'probe'}),
 ])
 def test_shipped_templates_are_portable_parseable_and_define_all_run_sets(tmp_path, monkeypatch, filename, sets):

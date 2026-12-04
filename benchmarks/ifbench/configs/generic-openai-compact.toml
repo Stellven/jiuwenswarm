@@ -1,0 +1,112 @@
+# Generic compact template for dense / non-reasoning / OpenAI-compatible engines.
+# Works with llama.cpp (without --cpu-moe) or external OpenAI-compatible servers
+# (use --no-server with vLLM / SGLang, or customize [server].command).
+portable_paths = true
+sample_interval_s = 1.0
+tokenizer = "${IFBENCH_TOKENIZER}"
+
+[checkpoint]
+path = "${IFBENCH_MODEL}"
+hash = true
+
+[server]
+engine_name = "openai-compat"
+version_command = '"${IFBENCH_SERVER}" --version 2>&1'
+command = ["${IFBENCH_SERVER}", "-m", "${IFBENCH_MODEL}", "--alias", "ifbench-model", "--host", "127.0.0.1", "--port", "8089", "-c", "8192", "-np", "1", "--metrics"]
+base_url = "http://127.0.0.1:8089"
+model = "ifbench-model"
+pid_match = "llama-server"
+ready_timeout_s = 3600
+
+[generation]
+temperature = 0
+seed = 1234
+
+[probe]
+depth_words = [0]
+new_prompt_words = 64
+gen_tokens = 8
+warmup_max = 1
+read_timeout_s = 3600
+filler_text = "{data_dir}/filler.txt"
+
+[token_probs]
+prompts_file = "{data_dir}/token_prob_prompts.txt"
+n_prompts = 2
+n_tokens = 16
+top_k = 5
+
+[assets.determinism_prompts]
+path = "{data_dir}/compact-determinism-prompts.jsonl"
+size = 123
+sha256 = "b2ca88bbf050775bb42dda10e41df9db2b8127f0612bdaa2f1c4d43d65735cc3"
+
+[assets.ruler_inputs]
+path = "{data_dir}/compact-ruler-inputs.jsonl"
+size = 37768
+sha256 = "2d55c252be30ed64c2ff7acb430ad7d66df2d35d7eded401871a7ebffee3ae35"
+
+[benchmarks.pp512_tg32_warmup]
+command = '"{python}" "{package_dir}/compact_workloads.py" performance --base-url "{base_url}" --model "{model}" --filler "{data_dir}/filler.txt" --prompt-tokens 512 --max-tokens 32 --repeats 1 --prompt-mode auto --allow-missing-timings --timeout 3600'
+timeout_min = 60
+prompt_cache = "default"
+
+[benchmarks.pp512_tg32]
+command = '"{python}" "{package_dir}/compact_workloads.py" performance --base-url "{base_url}" --model "{model}" --filler "{data_dir}/filler.txt" --prompt-tokens 512 --max-tokens 32 --repeats 3 --prompt-mode auto --allow-missing-timings --timeout 3600'
+timeout_min = 120
+prompt_cache = "default"
+
+[benchmarks.gsm8k_sample]
+command = 'lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=3600,max_length=8192 --tasks gsm8k --num_fewshot 5 --limit 3 --gen_kwargs temperature=0,max_gen_toks=1024 --seed 1234 --output_path . --log_samples'
+timeout_min = 180
+prompt_cache = "default"
+
+[benchmarks.ruler_sample]
+command = '"{python}" "{package_dir}/compact_workloads.py" ruler --base-url "{base_url}" --model "{model}" --inputs "{data_dir}/compact-ruler-inputs.jsonl" --max-tokens 256 --min-input-tokens 0 --max-input-tokens 0 --tasks any --timeout 1800'
+timeout_min = 120
+prompt_cache = "default"
+
+[benchmarks.infer_check_sample]
+command = '"{python}" "{package_dir}/infer_check_launcher.py" --reasoning-effort-mode strip determinism --model "{model}" --backend openai-compat --base-url "{base_url}" --prompts "{data_dir}/compact-determinism-prompts.jsonl" --temperature 0 --runs 2 --num-prompts 1 --max-tokens 512 --output .'
+timeout_min = 180
+prompt_cache = "default"
+
+[benchmarks.gsm8k_smoke]
+command = 'lm-eval run --model local-completions --model_args model={model},base_url={base_url}/v1/completions,num_concurrent=1,tokenized_requests=False,tokenizer_backend=huggingface,tokenizer="{tokenizer}",timeout=3600,max_length=8192 --tasks gsm8k --num_fewshot 5 --limit 1 --gen_kwargs temperature=0,max_gen_toks=1024 --seed 1234 --output_path . --log_samples'
+timeout_min = 60
+prompt_cache = "default"
+
+[profile]
+trace = "cuda,nvtx"
+cuda_graph_trace = "node"
+kernel_categories = "{data_dir}/kernel_categories.json"
+finalize_timeout_s = 1800
+requests = [{label = "first short", depth_words = 0, gen_tokens = 16}, {label = "repeat short", depth_words = 0, gen_tokens = 16, same_prompt_as_first = true}]
+
+[sets.compact]
+benchmarks = ["pp512_tg32_warmup", "pp512_tg32", "gsm8k_sample", "ruler_sample", "infer_check_sample", "token_probs"]
+time_budget_min = 360
+[sets.compact.budget]
+performance = {input_tokens = 2048, output_tokens = 128}
+gsm8k = {input_tokens = 6000, output_tokens = 3072}
+ruler = {input_tokens = 4608, output_tokens = 512}
+infer_check = {input_tokens = 800, output_tokens = 1024}
+token_probs = {input_tokens = 600, output_tokens = 32}
+
+[sets.smoke]
+benchmarks = ["pp512_tg32_warmup", "gsm8k_smoke", "token_probs"]
+time_budget_min = 120
+[sets.smoke.budget]
+performance = {input_tokens = 512, output_tokens = 32}
+gsm8k = {input_tokens = 2000, output_tokens = 1024}
+token_probs = {input_tokens = 600, output_tokens = 32}
+
+[sets.profile]
+benchmarks = []
+profile = true
+[sets.profile.budget]
+
+[sets.probe]
+benchmarks = []
+probe_only = true
+[sets.probe.budget]
