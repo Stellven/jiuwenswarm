@@ -631,12 +631,18 @@ class FactorySchedulerService:
                 pin = (json.loads(first_revision[0]).get('previous_sha256') if first_revision else
                        (task.get('constraints') or {}).get('contract_sha256'))
             contract = run_record_mod._stored_contract(ctrl.store, tid, pin) if pin else None
+            current_pin = (task.get('constraints') or {}).get('contract_sha256')
+            revised = current_pin and current_pin != pin
             return sanitize({
                 'task_id': tid,
                 'source_plan_id': meta.get('source_plan_id'),
                 'seed': history[0],
                 'contract_sha256': pin,
                 'contract': contract,
+                **({
+                    'current_contract_sha256': current_pin,
+                    'current_contract': run_record_mod._stored_contract(ctrl.store, tid, current_pin),
+                } if revised else {}),
             })
         finally:
             ctrl.store.close()
