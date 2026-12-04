@@ -94,6 +94,29 @@ if (input.expected === 'stale' || input.expected === 'private-error') {
 
 const start = { action: 'start', expected: null, modeVersion: 'initial', mode: 'Manual', tokens: 4000, days: 7 };
 
+test('only the operator gets device identities from the same Studio, store and snapshot', async t => {
+  const {request, stateDir} = await fixture(t, token);
+  const view = join(stateDir, 'view');
+  const snapshot = JSON.parse(await readFile(join(view, 'status.json'), 'utf8'));
+  const studio = {listener:'fixture', root:'/fixture', active:true, runs:[]};
+  snapshot.studios = [studio];
+  await writeFile(join(view, 'status.json'), JSON.stringify(snapshot));
+  const binding = {...studio, hostDevice:'studio-a', labState:'Mailbox peer online',
+    labDevices:[{id:'192.0.2.1:123', hostname:'peer-a', model:null}]};
+  const file = join(view, 'studio-devices.json');
+  const read = async () => (await (await request('/status.json',
+    {headers:{'X-RSI-Operator':token}})).json()).operatorSources.studios[0];
+  await writeFile(file, JSON.stringify({at:snapshot.at, studios:[binding]}));
+  assert.deepEqual((await read()).labDevices, binding.labDevices);
+  assert.ok(!(await (await request('/status.json')).text()).includes('peer-a'));
+  assert.equal((await request('/view/studio-devices.json')).status, 404);
+  for (const [at, item] of [['earlier',binding], [snapshot.at,{...binding, root:'/other'}],
+    [snapshot.at,{...binding, listener:'other'}]]) {
+    await writeFile(file, JSON.stringify({at, studios:[item]}));
+    assert.deepEqual((await read()).labDevices, []);
+  }
+});
+
 test('public routes expose only published aggregates and cannot invoke controls', async t => {
   const { url, request, post, stateDir } = await fixture(t, token);
   const home = await request('/live/');
@@ -102,6 +125,7 @@ test('public routes expose only published aggregates and cannot invoke controls'
   assert.match(home.headers.get('content-security-policy'), /script-src 'self'/);
   assert.equal((await request('/factory-cockpit/cockpit.js')).status, 200);
   assert.equal((await request('/factory-cockpit/fonts/geist-mono-latin.woff2')).status, 200);
+  assert.equal((await request('/operator/run-evidence/'+'a'.repeat(24))).status,403);
   for (const target of ['/operator/orchestration', '/view/status.json', '/orchestrator/status.json',
     '/map.json', '/loop/seeded-router-recording.json', '/factory-cockpit/%2e%2e/server.mjs']) {
     assert.equal((await request(target)).status, 404, target);

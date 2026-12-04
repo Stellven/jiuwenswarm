@@ -87,6 +87,27 @@ def content_hashes(root):
 
 
 class CollectorTests(unittest.TestCase):
+    def test_mailbox_identity_uses_the_studio_endpoint_and_exact_peer(self):
+        def studio(value):
+            return dict(listener="listener", root="/scheduler", active=True, _mailbox=value)
+
+        rows = [studio("https://user:password@192.0.2.21:8756/private?token=test"),
+                studio("http://[2001:db8::2]:8757"), studio("/local/mailbox"),
+                studio("https://unknown.example"), studio(None)]
+        peers = {"one": dict(HostName="device-a", TailscaleIPs=["192.0.2.21"], Online=True),
+                 "two": dict(HostName="device-b", TailscaleIPs=["2001:db8::2"], Online=False)}
+        with patch.object(collect, "command", return_value=json.dumps({"Peer": peers})) as command:
+            identities = collect.studio_devices(rows)
+            command.assert_called_once_with("tailscale", "status", "--json")
+        self.assertEqual([row["labState"] for row in identities],
+                         ["Mailbox peer online", "Mailbox peer offline", "Local directory mailbox",
+                          "Configured mailbox", "No verified Lab device"])
+        self.assertEqual(identities[0]["labDevices"], [dict(id="192.0.2.21:8756", hostname="device-a", model=None)])
+        self.assertEqual(identities[1]["labDevices"][0]["hostname"], "device-b")
+        self.assertEqual(identities[2]["labDevices"], [])
+        self.assertIsNone(identities[3]["labDevices"][0]["hostname"])
+        self.assertNotIn("password", json.dumps([rows, identities]))
+
     @unittest.skipUnless(os.name == "posix", "Linux mount namespace layout")
     def test_runtime_pid_uses_kernel_mounts_without_docker_or_proc_root(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -216,6 +216,7 @@ def studio_http(item):
         doc = json.loads(body)
         if not isinstance(doc, dict) or not isinstance(doc.get("ready_for_rehearse"), bool):
             raise ValueError("Studio scheduler endpoint did not identify itself")
+        return doc
     finally:
         connection.close()
 
@@ -295,7 +296,7 @@ def studio_status(item):
                root=str(root), origin_root=str(origin), active=False, runs=None, matched=None,
                failed_runs=[], error=None)
     try:
-        studio_http(item)
+        row["_mailbox"] = studio_http(item).get("lab_mailbox_dir")
         row["active"] = True
     except (*UNAVAILABLE, http.client.HTTPException):
         row["error"] = "Studio scheduler endpoint unavailable"
@@ -305,6 +306,50 @@ def studio_status(item):
     except UNAVAILABLE:
         row["error"] = "Studio scheduler store unreadable or incomplete"
     return row
+
+
+def mailbox_identity(value):
+    if not isinstance(value, str) or not value:
+        return None, "No verified Lab device"
+    if original_path(value).is_absolute():
+        return None, "Local directory mailbox"
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if url.scheme in ("http", "https") and host and re.fullmatch(r"[a-zA-Z0-9_.:-]+", host):
+            port = url.port or (80 if url.scheme == "http" else 443)
+            address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            return dict(id=address, hostname=None, model=None), "Configured mailbox"
+    except ValueError:
+        pass
+    return None, "No verified Lab device"
+
+
+def studio_devices(studios):
+    peers = {}
+    result = []
+    for studio in studios:
+        device, state = mailbox_identity(studio.pop("_mailbox", None))
+        result.append(dict(listener=studio["listener"], root=studio["root"],
+                           hostDevice=socket.gethostname() if studio["active"] else None,
+                           labDevices=[device] if device else [], labState=state))
+    if any(row["labDevices"] for row in result):
+        try:
+            inventory = json.loads(command("tailscale", "status", "--json"))
+            for peer in (inventory.get("Peer") or {}).values():
+                for name in [*peer.get("TailscaleIPs", []), peer.get("DNSName", "")]:
+                    if name:
+                        peers[name.rstrip(".").lower()] = peer
+        except (AttributeError, *UNAVAILABLE):
+            pass
+    for row in result:
+        for device in row["labDevices"]:
+            peer = peers.get(urlsplit("//" + device["id"]).hostname.rstrip(".").lower())
+            if peer:
+                device["hostname"] = peer.get("HostName")
+                if isinstance(peer.get("Online"), bool):
+                    row["labState"] = "Mailbox peer online" if peer["Online"] else "Mailbox peer offline"
+    return result
 
 
 def mount_rows(table):
@@ -636,6 +681,7 @@ def publish_status(ops):
     failures.update(discovery_failures)
     at = stamp()
     public = ops / "view"
+    devices = studio_devices(hosts)
     verified_stores = {(host["root"], host["origin_root"]) for host in hosts if host["active"]}
     report_sources = {}
     for reader in observers:
@@ -674,6 +720,7 @@ def publish_status(ops):
                          sources=[report_sources[key] for key in sorted(report_sources)]))
         atomic_json(public / "warmup-topology.json", dict(epoch=epoch, discovered=at, studios=hosts,
                                                         observers=observers, discovery=status["discovery"]))
+    atomic_json(public / "studio-devices.json", dict(at=at, studios=devices))
     atomic_json(public / "status.json", status)
     return status
 
