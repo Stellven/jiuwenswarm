@@ -2205,7 +2205,7 @@ class NodeChecks:
             with tempfile.TemporaryDirectory(prefix='factory-review-') as tmp:
                 workspace = Path(tmp)
                 if selector == 'node':
-                    packet = self._node_packet(task, node, context, req, values, subjects)
+                    packet = self._node_packet(task, node, context, binding, req, values, subjects)
                     role = 'node_verifier'
                 else:
                     packet = self._checker_packet(task, node, context, binding, req, values, subjects, workspace)
@@ -2527,7 +2527,7 @@ class NodeChecks:
         return dict(reviewing_release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
                     measurements=measurements)
 
-    def _node_packet(self, task, node, context, req, values, subjects):
+    def _node_packet(self, task, node, context, binding, req, values, subjects):
         task_id = task['task_id']
         signed = signoffs(self.store, task_id, node)
         if (any(not c['passed'] for c in signed.values()) or
@@ -2576,10 +2576,21 @@ class NodeChecks:
         final = context['final']
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {cc: c['step_claim'] for cc, c in signed.items()})
+        enrolled = {}
+        for name, entry in binding.get('inputs', {}).items():
+            pin = entry.get('enrollment')
+            if not pin or pin['kind'] != 'operator' or pin['media_type'] != 'application/json':
+                continue
+            artifact = self.store.read_artifact(task_id, pin['artifact_id'])
+            if artifact['size'] > MAX_REVIEW_BYTES:
+                continue
+            metadata = _trace_fields(artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt'))
+            enrolled[name] = dict(enrollment=pin, artifact=self._review_artifact(task_id, metadata))
         return dict(role='node_verifier', objective=task['objective'],
                     contract={k: final[k] for k in ('node_id', 'objective', 'briefing', 'inputs', 'outputs', 'requirement_ids',
                                                      'node_limits', 'authority_ceiling', 'evidence_obligations') if k in final},
-                    artifacts=subjects, artifact_sources=linked, traces=traces, result=dict(host_checks=results, signoffs={
+                    artifacts=subjects, artifact_sources=linked, enrolled_inputs=enrolled, traces=traces,
+                    result=dict(host_checks=results, signoffs={
                         cc: self._node_review_signoff(c) for cc, c in signed.items()}))
 
     def _stage_inputs(self, task, node, document, port, supplied, with_keys=False):
