@@ -2,12 +2,16 @@
 
 import json
 import re
+from pathlib import Path
 
 from jiuwenswarm.factory.scheduler_actions import END_KIND
 
 
 def _actor_calls(store, task_id, node_ids):
-    journal = store.home / 'sessions' / f'{task_id}.jsonl'
+    filename = f'{task_id}.jsonl'
+    if Path(filename).name != filename:
+        return []
+    journal = store.home / 'sessions' / filename
     if not journal.is_file():
         return []
     calls = {}
@@ -57,7 +61,7 @@ def _actor_calls(store, task_id, node_ids):
                 row.update(
                     state=receipt.get('state') or ('error' if envelope.get('isError') else result.get('status', 'returned')),
                     receipt=receipt.get('call'), reason=receipt.get('reason'),
-                    seconds=max(0, provenance.get('finished', event['t']) - provenance.get('started', row['time'])),
+                    seconds=max(0, (provenance.get('finished') or event['t']) - (provenance.get('started') or row['time'])),
                 )
     return list(calls.values())
 
@@ -69,6 +73,7 @@ def activity(store, task_id, node_ids):
         'SELECT obs_id, kind, "values", created FROM observations WHERE task_id=? ORDER BY rowid', (task_id,),
     )
     turns = {}
+    checks = {}
     terminal = None
     for obs_id, kind, raw, created in rows:
         if kind == 'operator_input':
@@ -79,7 +84,13 @@ def activity(store, task_id, node_ids):
             turns[value.get('turn_id')] = value.get('issued', created)
         if kind == 'scheduler_turn_outcome' and value.get('turn_id') in turns:
             row['seconds'] = max(0, value.get('at', created) - turns[value['turn_id']])
+        if kind == 'node_check_request':
+            checks[(value.get('key'), value.get('seq'))] = created
+            row['subject'] = value.get('output')
         if kind == 'node_check':
+            requested = checks.get((value.get('key'), value.get('request_seq')))
+            if requested is not None:
+                row['seconds'] = max(0, created - requested)
             selector = value.get('output', '')
             row['label'] = 'node_verifier' if selector == 'node' else (
                 'capsule_checker' if selector.startswith('cc:') else 'host_output_check')
