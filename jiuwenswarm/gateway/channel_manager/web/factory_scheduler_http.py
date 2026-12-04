@@ -463,6 +463,11 @@ class FactorySchedulerService:
         else:
             term_status = 'pending'
 
+        if term_status == 'running':
+            # The activity ledger retains earlier stops. The current run is active.
+            terminal_dec = None
+            stop_reason = None
+
         terminal_decision = {
             'status': term_status,
             'controller_outcome': ctrl_outcome,
