@@ -167,7 +167,7 @@
           "id": {"$ref": "#/$defs/N"},
           "need": {"enum": ["evidence", "description", "input", "instrument"]},
           "says": {"type": "string"},
-          "met": {"enum": [false, "unknown"]},
+          "met": {"const": false},
           "owner": {"type": "string"},
           "settled_by": {"type": "string"},
           "for_requirement": {"type": "string"},

@@ -24,12 +24,35 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REFS_DIR = SCRIPT_DIR.parent / 'references'
 
 
+def host_path_pattern(rules):
+    # Extend the pinned host-path rule to additional OS roots and consume the full path.
+    pinned = next(rule['pattern'] for rule in rules if rule['id'] == 'host_path')
+    roots = r'(?:~[/\\]|/(?:home|Users|root|mnt|usr|tmp|var|opt|private/(?:var|tmp))[/\\]|[A-Za-z]:[/\\]|\\\\(?:(?:\?\\UNC\\)?[\w.-]+)\\)'
+    token = r"""[^\s"'\x60<>|]+"""
+    return re.compile(rf'(?<![\w./+-])(?:file:///?)?(?:{roots}{token}|{pinned})')
+
+
 def digest(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 
 
 def squash(text):
     return ' '.join(str(text).split())
+
+
+def strings(node, path='', *, include_keys=False):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            field = str(key).replace('~', '~0').replace('/', '~1')
+            child = f'{path}/{field}'
+            if include_keys and isinstance(key, str):
+                yield child, key
+            yield from strings(value, child, include_keys=include_keys)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from strings(value, f'{path}/{index}', include_keys=include_keys)
+    elif isinstance(node, str):
+        yield path, node
 
 
 def held(v):
@@ -75,10 +98,13 @@ def main():
         if re.fullmatch(r'/open/needs/\d+/met', path):
             bad('SCOPE_HONESTY', path, 'need satisfaction requires a boolean')
     if findings:
-        for ch, p, m in findings:
-            print(f'[{ch}] {p}: {m}')
+        out_lines = [f'[{ch}] {p}: {m}' for ch, p, m in findings]
+        summary = f'{len(findings)} findings (shape only)'
+        for ln in out_lines:
+            print(ln)
+        print(summary)
         if not args.quiet:
-            out_check.write_text('\n'.join(f'[{a}] {b}: {m}' for a, b, m in findings) + f'\n{len(findings)} findings (shape only)\n', encoding='utf-8', newline='\n')
+            out_check.write_text('\n'.join(out_lines + [summary]) + '\n', encoding='utf-8', newline='\n')
         raise SystemExit(1)
 
     ws = so_check.Workspace(onto)
@@ -334,6 +360,12 @@ def main():
         if not r:
             bad('SOURCE', f'/measurement/observed/{rid}', f'unknown target requirement {rid}')
             continue
+        if obs_entry['quantity'] != r.get('quantity', 'behavior') or obs_entry['kind'] != r['kind']:
+            bad('SOURCE', f'/measurement/observed/{rid}', 'quantity or kind differs from target requirement')
+        better = POLARITY.get(r.get('quantity'), {}).get('better')
+        expected_direction = {'lower': 'lower_is_better', 'higher': 'higher_is_better'}.get(better, 'none')
+        if obs_entry['polarity'] != expected_direction:
+            bad('DIRECTION', f'/measurement/observed/{rid}/polarity', f'expected {expected_direction}')
         _exp_def = {}
         for k in ('pool', 'unit', 'unit_basis', 'accounting_boundary', 'timing_start', 'timing_end', 'includes_first_token', 'baseline', 'taskset', 'comparison'):
             if k in r and r[k] is not None:
@@ -532,9 +564,10 @@ def main():
             bad('SCOPE_HONESTY', '/scope/parts', 'open means cannot pre-name changed parts')
         aim_req = REQS.get(terms.get('aims_at', ''))
         if aim_req:
-            for nt in OPEN_CANDIDATES.get(aim_req['quantity'], []):
+            quantity = aim_req.get('quantity')
+            for nt in OPEN_CANDIDATES.get(quantity, []):
                 if nt in relied:
-                    bad('SCOPE_HONESTY', '/scope/parts', f'{nt} is a primary candidate to change for {aim_req["quantity"]}; do not lock it as relied_on under open means')
+                    bad('SCOPE_HONESTY', '/scope/parts', f'{nt} is a primary candidate to change for {quantity}; do not lock it as relied_on under open means')
     if (kind == 'change') != bool(changed):
         bad('KIND', '/scope/parts', 'change contracts name >=1 changed part; other kinds name none')
 
@@ -604,10 +637,10 @@ def main():
         if rid in UNCOMPUTED_REQS:
             LINKED_UNCOMPUTED[rid] = rid
         else:
-            m_q = POLARITY.get(r['quantity'], {}).get('measured_by_quantity')
+            m_q = POLARITY.get(r.get('quantity'), {}).get('measured_by_quantity')
             if m_q:
                 for other_id, other_r in REQS.items():
-                    if other_r['quantity'] == m_q and other_id in UNCOMPUTED_REQS:
+                    if other_r.get('quantity') == m_q and other_id in UNCOMPUTED_REQS:
                         LINKED_UNCOMPUTED[rid] = other_id
 
     used_u, used_n, used_arms, used_reqs, used_parts = set(), set(), set(), set(), set()
@@ -621,7 +654,10 @@ def main():
         p = f'/obligations/{i}'
         f = o['from']
         v = o['verdict']
-        by_item.setdefault(f.get('item'), []).append(o)
+        item = f.get('item')
+        if item is None and f.get('origin') == 'target_requirement' and f.get('as') == 'aim':
+            item = 'AIM'  # `as: aim` on a target requirement is the AIM the kind owes; one fact, one spelling
+        by_item.setdefault(item, []).append(o)
 
         if 'changes only the parts' in (o['statement'] + ' ' + str(v)).lower() or 'changes nothing else of the parts' in o['statement'].lower():
             bad('SCOPE_HONESTY', p, 'do not use unjudgeable "changes only the parts named in scope" rule; use observable build/test/parity criteria')
@@ -706,7 +742,9 @@ def main():
                 bad('DIRECTION', p + '/bound', f'relation {rel} must have basis: absolute')
             if rel in ('no_worse_than_ref', 'below_ref', 'above_ref') and basis_b != 'relative_to_ref':
                 bad('DIRECTION', p + '/bound', f'relation {rel} must have basis: relative_to_ref')
-            qname = b.get('quantity') or (REQS[f['requirement']]['quantity'] if f.get('requirement') in REQS else None)
+            req_meta = REQS.get(f.get('requirement'), {}) if f.get('origin') == 'target_requirement' else {}
+            qname = b.get('quantity') or req_meta.get('quantity')
+            is_behavior_req = bool(req_meta) and not req_meta.get('quantity')
             if qname and qname in POLARITY:
                 pol = POLARITY[qname]
                 if rel == 'holds':
@@ -715,7 +753,9 @@ def main():
                     bad('DIRECTION', p + '/bound/relation', f'{qname} is lower-is-better; relation {rel} is inverted')
                 if pol['better'] == 'higher' and rel in ('at_most', 'below_ref'):
                     bad('DIRECTION', p + '/bound/relation', f'{qname} is higher-is-better; relation {rel} is inverted')
-            if kind == 'change' and f.get('origin') == 'target_requirement' and basis_b != 'relative_to_ref':
+            elif is_behavior_req and rel != 'holds':
+                bad('DIRECTION', p + '/bound/relation', f'behavior requirement {f.get("requirement")} must use boolean relation holds (not {rel})')
+            if kind == 'change' and f.get('origin') == 'target_requirement' and not is_behavior_req and basis_b != 'relative_to_ref':
                 bad('BINDING', p + '/bound/basis', f'target_requirement bound on {f.get("requirement")} in a change contract must be relative_to_ref')
 
         if f['origin'] == 'target_requirement':
@@ -735,22 +775,29 @@ def main():
                         about = {a for w in held(v) if w in undecided for a in undecided[w]['about']}
                         if not about & {b['path'] for b in blocked}:
                             bad('BINDING', p + '/verdict/withheld', f'withheld items do not cover blocking paths of {rid}')
-                if kind == 'improve' and f.get('as') == 'aim' and rid == 'c-mem' and blocking_under('contract.requirements.c-context'):
-                    if 'U-c-context' not in held(v):
-                        bad('BINDING', p + '/verdict/withheld', 'aim on c-mem must also be withheld on U-c-context')
+                if kind == 'improve' and f.get('as') == 'aim' and r.get('quantity') == 'memory_budget':
+                    for ctx_id, ctx in REQS.items():
+                        if ctx.get('quantity') == 'context_length' and blocking_under(f'contract.requirements.{ctx_id}'):
+                            if f'U-{ctx_id}' not in held(v):
+                                bad('BINDING', p + '/verdict/withheld', f'aim on {rid} must also be withheld on U-{ctx_id}')
 
-        if f['origin'] == 'request':
-            if 'quote' in f and squash(f['quote']) not in squash(req['description']):
-                bad('SOURCE', p + '/from/quote', f'quote "{f["quote"]}" not in request description')
-            elif 'field' in f:
-                node = req
-                try:
-                    field = f['field']
-                    steps = field.split('/') if '/' in field or field in req else field.split('.')
-                    for step in steps:
-                        node = node[int(step)] if isinstance(node, list) else node[step]
-                except (KeyError, IndexError, ValueError, TypeError):
-                    bad('SOURCE', p + '/from/field', f'request has no field {f["field"]}')
+        if 'quote' in f and squash(f['quote']) not in squash(req['description']):
+            source = {}
+            if f['origin'] == 'target_requirement':
+                source = REQS.get(f.get('requirement'), {})
+            elif f['origin'] == 'node_type_rule':
+                source = TYPES.get(f.get('part'), {})
+            if not any(squash(f['quote']) in squash(value) for _, value in strings(source)):
+                bad('SOURCE', p + '/from/quote', 'quote not found in its cited source')
+        if f['origin'] == 'request' and 'field' in f:
+            node = req
+            try:
+                field = f['field']
+                steps = field.split('/') if '/' in field or field in req else field.split('.')
+                for step in steps:
+                    node = node[int(step)] if isinstance(node, list) else node[step]
+            except (KeyError, IndexError, ValueError, TypeError):
+                bad('SOURCE', p + '/from/field', f'request has no field {f["field"]}')
 
         if f['origin'] == 'node_type_rule' and f.get('item') != 'MUST-DECLARED':
             part_id = f.get('part')
@@ -840,7 +887,13 @@ def main():
                 and (not entry.get('arms') or set(entry['arms']) <= set(o.get('arms', [])))
             ]
             if not fit:
-                bad('KIND', '/obligations', f'{kind} owes {entry["item"]}{" for " + one if one else ""}: {entry["says"]}')
+                hint = ''
+                if entry.get('per') == 'aimed_requirement' and one:
+                    hint = (f' Add a bound on {one} with from: {{origin: target_requirement, requirement: {one}, as: aim}},'
+                            f' or, if the request only keeps {one} rather than improving it, remove {one} from'
+                            f' objective.in_target_terms.requirements and bind it with as: guard.')
+                says = entry['says'].rstrip('.') + ('.' if hint else '')
+                bad('KIND', '/obligations', f'{kind} owes {entry["item"]}{" for " + one if one else ""}: {says}{hint}')
                 continue
             for o in fit:
                 if o['form'] != entry['form']:
@@ -961,25 +1014,38 @@ def main():
         if n['id'] not in used_n:
             bad('USED', f'/open/needs/{n["id"]}', 'need is not referenced')
 
-    # --- FORBIDDEN ---
-    def strings(node, path=''):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                yield from strings(v, f'{path}/{k}')
-        elif isinstance(node, list):
-            for idx, v in enumerate(node):
-                yield from strings(v, f'{path}/{idx}')
-        elif isinstance(node, str):
-            yield path, node
+    target_values = [value for _, value in strings(target)]
+    for index, defect in enumerate(c['open'].get('target_defects', [])):
+        if not any(defect['quote'] in value for value in target_values):
+            bad('SOURCE', f'/open/target_defects/{index}/quote', 'quote not found in pinned target')
 
-    for path, text in strings(c):
-        cleaned = text.replace(c['subject']['engine']['repository'], '').replace(engine_name, '')
+    # --- FORBIDDEN ---
+    verbatim = re.compile(
+        r'/objective/request|/execution_constraints/operational_notes/\d+|/obligations/\d+/from/quote'
+        r'|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
+    )
+    host_path = host_path_pattern(checks['forbidden_in_a_contract'])
+    repository = re.escape(c['subject']['engine']['repository'])
+    repo_reference = re.compile(r'(?<![\w/.-])' + repository + r'(?![\w/#?-]|\.\w)')
+    engine_reference = re.compile(r'(?<![\w./-])' + re.escape(engine_name) + r'(?![\w-])')
+    for path, text in strings(c, include_keys=True):
+        hit = host_path.search(text)
+        if hit:
+            bad('FORBIDDEN', path, f'holds a host path: "{hit.group()}"')
+        if verbatim.fullmatch(path):
+            continue
+        without_repo = repo_reference.sub('', text)
         if (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
             continue
         for rule in checks['forbidden_in_a_contract']:
-            if rule['id'] == 'link' and path == '/workspace_resources/code_dir/origin_url':
+            if rule['id'] == 'host_path' or (rule['id'] == 'link' and path == '/workspace_resources/code_dir/origin_url'):
                 continue
-            hit = re.search(rule['pattern'], cleaned)
+            value = text
+            if rule['id'] == 'link':
+                value = without_repo
+            elif rule['id'] == 'source_file':
+                value = engine_reference.sub('', without_repo)
+            hit = re.search(rule['pattern'], value)
             if hit:
                 bad('FORBIDDEN', path, f'holds {rule["what"]}: "{hit.group(0).strip()}"')
     for arm in arm_ids:

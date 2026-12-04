@@ -1,0 +1,217 @@
+schema: intent.contract/2
+contract: {id: mimo-mxfp4-spark-improve, version: 1, state: draft}
+basis:
+  request: {sha256: 0fe7620c0927fdc2e3d90d858063afdcc606d17323265891f85ccc00fd3f3b13, origin: Request text taken verbatim from the title of spec/mimo-mxfp4-on-dgx-spark/target (2026-12-03).}
+  target: {spec: spec/mimo-mxfp4-on-dgx-spark/target, sha256: de7e838988dcfb4b1ed4486adb01000f0934fb851ecf8566ac8519ab5421dd45, checked: 'cannot be finalised (blocking 1, non-blocking 1)'}
+  node_types: {draft: '0.9', sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
+  written_by: {agent: intent-compiler, assembler: intent_compile.py (v5.2), instructions: SKILL.md, review: none run}
+objective:
+  kind: improve
+  request: Improve MiMo-V2.6-Flash-MOPD MXFP4 inference on one DGX Spark
+  in_target_terms:
+    requirements: [c-ttft, c-decode]
+    aims_at: Lower time to first token and higher decode rate on the target workload.
+  because: [M1]
+subject:
+  engine: {name: llama.cpp, repository: 'https://github.com/ggml-org/llama.cpp', revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613, description_status: described at pinned revision (9048bad8)}
+  model:
+    name: MiMo-V2.6-Flash-MOPD MXFP4
+    description: model/mimo-v2.6-flash-mopd-mxfp4
+    checkpoint: {value: ggml-org/MiMo-V2.6-Flash-MOPD-GGUF MXFP4 @ fa1fa132b750e66281864dc378d15aac2cf6bf1d, resolution: required}
+    profile:
+      weights:
+        checkpoint: {value: 167.369465248, unit: GB, unit_basis: decimal, status: measured}
+  machine:
+    name: NVIDIA DGX Spark
+    hardware: hw/dgx-spark
+    environment: env/dgx-spark-measured-20261119
+    platform:
+      arch: arm64
+      cpu_count: 20
+      gpu: NVIDIA GB10 (Blackwell)
+      cuda: '13.0'
+      gpu_driver: 580.178.04
+      os: Linux-7.0.0-1024-nvidia-aarch64-with-glibc2.39
+      unified_memory: true
+      allocatable_pools:
+      - {pool: mem0, kind: unified_ram, value: 127.25, unit: GB, unit_basis: decimal, status: measured}
+      bandwidth: {mem0_nominal: 273 GB/s, ssd0-to-mem0_read_bandwidth: 4.338 GB/s, ssd0-to-mem0_scattered_read_bandwidth: 4.773 GB/s}
+      storage: {ssd0_reported: 2014.6 GB (decimal)}
+  target_boundary:
+    form: {value: service, status: proposed}
+    packaging: {value: container, resolution: required}
+    interface: {input: text, output: text, streaming: UNSET}
+  misfit:
+  - id: M1
+    what:
+      data: checkpoint
+      size: {value: 167.369465248, unit: GB, unit_basis: decimal, status: measured}
+    does_not_fit:
+      pool: mem0
+      kind: unified_ram
+      used_directly_by: [cpu0, gpu0]
+      allocatable: {value: 127.25, unit: GB, unit_basis: decimal, status: measured}
+scope:
+  means: open
+  parts: []
+  changed_parts: open
+obligations:
+- id: O1
+  form: provide
+  statement: Describe the selected changes in node-type terms.
+  from: {origin: kind, item: DECLARE}
+  deliverable: {kind: description}
+  judged_by: inspection
+  verdict: {rule: The description identifies the changes and passes ontology validation., instrument: Ontology description validator.}
+- id: O2
+  form: provide
+  statement: Provide the improvement against the pinned revision.
+  from: {origin: kind, item: IMPLEMENT}
+  deliverable: {kind: source_change}
+  judged_by: inspection
+  verdict: {rule: 'The source change applies to the pinned revision, or an empty patch accompanies the declared settings or conversion artifact.', instrument: Patch application and artifact inspection.}
+  depends_on: [O1]
+- id: O3
+  form: provide
+  statement: Build the resulting engine for the target machine.
+  from: {origin: kind, item: BUILD}
+  deliverable: {kind: build}
+  judged_by: inspection
+  verdict: {rule: 'The build starts on the target machine and records its revision, build settings, and immutable digest.', instrument: Build inspection and startup record.}
+  depends_on: [O2]
+- id: O4
+  form: provide
+  statement: Provide comparable evidence for both arms and all observed target requirements.
+  from: {origin: kind, item: EVIDENCE}
+  deliverable:
+    kind: evidence
+    per_arm: true
+    verifies: [c-mem, c-context, c-ttft, c-decode, c-peak]
+  arms: [reference, changed]
+  judged_by: inspection
+  verdict: {rule: 'Each arm has valid evidence recording the workload, resolved settings, build digest, and observed requirements.', instrument: Ontology evidence validator and run records.}
+  depends_on: [O3, N-baseline]
+- id: O5
+  form: bound
+  statement: Reduce time to first token against the reference for the paired workload.
+  from: {origin: target_requirement, requirement: c-ttft, as: aim}
+  bound: {relation: below_ref, basis: relative_to_ref, quantity: ttft, against: reference}
+  observe: Time from request submission after model load and fixture prime to the first non-empty generated token, for each prompt length and reuse case.
+  arms: [reference, changed]
+  judged_by: measurement
+  verdict: {withheld: U-streaming, until_then: report, rule_once_decided: Apply the decided streaming interface and require lower time to first token beyond reference repeatability spread., instrument: Streaming request and first-token timestamps.}
+  depends_on: [O4, N-baseline]
+- id: O6
+  form: bound
+  statement: Increase decode rate against the reference for the paired workload.
+  from: {origin: target_requirement, requirement: c-decode, as: aim}
+  bound: {relation: above_ref, basis: relative_to_ref, quantity: decode_rate, against: reference}
+  observe: Decode rate after the first token for paired requests generating up to 64 tokens.
+  arms: [reference, changed]
+  judged_by: measurement
+  verdict: {rule: Decode rate is higher than the reference beyond reference repeatability spread., instrument: Generated-token counts and decode timing.}
+  depends_on: [O4, N-baseline]
+- id: O7
+  form: bound
+  statement: Keep the changed engine within the target memory budget.
+  from: {origin: target_requirement, requirement: c-mem, as: guard}
+  bound: {relation: at_most, basis: absolute, quantity: memory_budget}
+  observe: Peak engine cgroup memory including charged file cache, with swap disabled.
+  arms: [changed]
+  judged_by: measurement
+  verdict: {rule: Peak charged memory is at most 108 GiB., instrument: Engine cgroup peak memory accounting.}
+  depends_on: [O4]
+- id: O8
+  form: bound
+  statement: Support the target context length.
+  from: {origin: target_requirement, requirement: c-context, as: guard}
+  bound: {relation: at_least, basis: absolute, quantity: context_length}
+  observe: Context length supported while completing the target workload.
+  arms: [changed]
+  judged_by: measurement
+  verdict: {rule: The engine supports at least 4096 tokens of context., instrument: Workload completion and token-count records.}
+  depends_on: [O4]
+- id: O9
+  form: report
+  statement: Report peak memory for the whole run in each arm.
+  from: {origin: target_requirement, requirement: c-peak, as: report}
+  observe: Peak engine cgroup memory and host available memory through startup, prime, cold diagnostic, and warm pairs.
+  arms: [reference, changed]
+  judged_by: measurement
+  verdict: {none: Report the measured values without an additional pass or fail threshold., who_could: Target owner., instrument: Engine cgroup accounting and host available-memory telemetry.}
+  depends_on: [O4]
+- id: O10
+  form: invariant
+  statement: Preserve the target output equivalence floor.
+  from: {origin: output_level}
+  observe: Generated tokens for matched inputs and settings.
+  arms: [reference, changed]
+  level: bit_exact
+  judged_by: comparison
+  verdict: {rule: The changed arm produces the same tokens bit for bit as the reference arm., instrument: Paired generated-token comparison.}
+  depends_on: [O4, N-baseline]
+  levels: {status: open until change description names touched node types}
+- id: O11
+  form: report
+  statement: Every `must` rule of every node type named by the change description holds in the changed engine.
+  from: {origin: node_type_rule, item: MUST-DECLARED}
+  observe: code review of the implemented change against the `must` rules of every node type named in the change description
+  judged_by: review
+  verdict: {opinion: Recorded as a reviewed opinion once the implementation and change description exist; not an automated pass/fail verdict., reviewer: engine code reviewer, who_could_automate: adding automated tests per declared invariant}
+  depends_on: [O2]
+measurement:
+  workload: {from: spec/mimo-mxfp4-on-dgx-spark/target#contract.workload, status: reported, definition: 'One Spark, identical MXFP4 bytes and prompt tokens, t=tb=12, np=1, ctx=4096, seed 1234, greedy, no fit or repack. A/B arms use matched lengths and order with at least 3 warm repetitions per measured arm.'}
+  arms:
+  - {id: reference, is: 'the engine at the pinned revision, unchanged', settings: The pinned engine with its unchanged settings for the target workload.}
+  - {id: changed, is: the engine with the change in effect, settings: 'The improved engine using placement, caching, or scheduling changes.'}
+  held_equal: [Model checkpoint bytes and prompt tokens., 'One DGX Spark, the target environment, workload order, prompt lengths, and controlled prime.', 'Twelve generation threads and twelve batch threads, one parallel sequence, and a 4096-token context.', 'Seed 1234, greedy decoding, and no fitting or repacking.']
+  recorded_settings: ['Resolved settings, build digest, model identity, and machine environment for each run.', Fresh prompt and exact-prefix reuse cases recorded separately., At least three warm repetitions per measured arm.]
+  observed:
+    c-mem:
+      quantity: memory_budget
+      kind: pass_fail
+      polarity: lower_is_better
+      status: reported
+      definition: {pool: mem0, unit: GB, unit_basis: binary, accounting_boundary: 'The Spark engine cgroup, including charged file cache, with swap disabled.'}
+      state: {value: 108, unit: GB}
+    c-context:
+      quantity: context_length
+      kind: pass_fail
+      polarity: higher_is_better
+      status: reported
+      definition: {unit: tokens}
+      state: {value: 4096, unit: tokens}
+    c-ttft:
+      quantity: ttft
+      kind: report
+      polarity: lower_is_better
+      status: reported
+      definition: {timing_start: 'Spark streaming request submission, after model load and fixture prime.', timing_end: The first non-empty generated token arrives., workload: 'Paired identical 128, 512, and 2048-token prompts after a controlled prime. Compare fresh prompt and exact-prefix reuse separately.'}
+    c-decode:
+      quantity: decode_rate
+      kind: report
+      polarity: higher_is_better
+      status: reported
+      definition: {includes_first_token: false, workload: 'Same paired Spark requests, up to 64 generated tokens.'}
+    c-peak:
+      quantity: peak_memory
+      kind: report
+      polarity: lower_is_better
+      status: reported
+      definition: {pool: mem0, accounting_boundary: 'The same engine cgroup as c-mem, with host available-memory telemetry.', workload: 'Whole run including startup, prime, cold diagnostic, and warm pairs.'}
+  reference_evidence: 'none comparable (4 stored run(s) on llama.cpp/hw/dgx-spark: 0 comparable (fail model, requirement, revision, settings; stored models: UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)))'
+open:
+  undecided:
+  - id: U-streaming
+    in: the target
+    about: [interface.streaming]
+    says: [not given]
+    owner: the project
+  needs:
+  - id: N-baseline
+    need: evidence
+    says: Comparable baseline evidence for reference arm on model/mimo-v2.6-flash-mopd-mxfp4 at 9048bad8 with matching settings (including two-run repeatability spread).
+    met: false
+    comparable_evidence_for: [c-ttft, c-decode, c-peak]
+    screened_summary: '4 stored run(s) on llama.cpp/hw/dgx-spark: 0 comparable (fail model, requirement, revision, settings; stored models: UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS))'
+    settled_by: a characterize contract on this subject with matching reference settings

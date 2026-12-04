@@ -26,12 +26,16 @@ import sys
 import jsonschema
 import yaml
 
+from check_core import host_path_pattern
+
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 REFS_DIR = SKILL_ROOT / 'references'
 CHECKS = yaml.safe_load((REFS_DIR / 'checks.yaml').read_text(encoding='utf-8'))
+
+HOST_PATH = host_path_pattern(CHECKS['forbidden_in_a_contract'])
 
 DOC_EXTS = {'.txt', '.md', '.pdf'}
 DOC_ROLES = {'design_spec', 'paper', 'policy_note', 'benchmark_spec', 'reference'}
@@ -606,20 +610,19 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None, ws=None):
     scope_note = None
     partial_eval = role == 'quality_eval' and record_count is not None and record_count < 20
     if partial_eval:
-        c_qual_taskset = ''
-        if isinstance(target_obj, dict):
-            for r in (target_obj.get('contract') or {}).get('requirements') or []:
-                if r.get('id') == 'c-quality' and r.get('taskset'):
-                    c_qual_taskset = str(r['taskset'])
-                    break
-        if c_qual_taskset:
+        requirements = ((target_obj or {}).get('contract') or {}).get('requirements', [])
+        quality = next((r for r in requirements if r.get('quantity') == 'quality_score' or r.get('taskset')), None)
+        if quality:
+            quality_ref = quality['id']
+            if quality.get('taskset'):
+                quality_ref += f'.taskset ({str(quality["taskset"])[:140]}...)'
             scope_note = (
                 f'Partial/smoke subset ({record_count} records); does not substitute for full target '
-                f'c-quality taskset delivery verification.'
+                f'{quality["id"]} taskset delivery verification.'
             )
             warnings.append(
                 f'QUALITY DATASET SUBSET ({ds_id}): only {record_count} record(s) supplied vs full target '
-                f'c-quality.taskset ({c_qual_taskset[:140]}...); treat as smoke/partial subset only.'
+                f'{quality_ref}; treat as smoke/partial subset only.'
             )
         else:
             scope_note = f'Partial/smoke subset ({record_count} records); does not substitute for full delivery verification.'
@@ -684,6 +687,19 @@ def _run_git(repo_dir, *git_args):
     )
 
 
+def _filesystem_path(path):
+    """Use a Windows extended path for I/O, including short roots with long descendants."""
+    raw = str(path)
+    if os.name != 'nt' or raw.startswith('\\\\?\\'):
+        return path
+    resolved = str(pathlib.Path(path).resolve())
+    if resolved.startswith('\\\\?\\'):
+        return pathlib.Path(resolved)
+    if resolved.startswith('\\\\'):
+        return pathlib.Path('\\\\?\\UNC\\' + resolved[2:])
+    return pathlib.Path('\\\\?\\' + resolved)
+
+
 def _inspect_code_dir(cd_spec, base_dir):
     cd_id = cd_spec['id']
     role = cd_spec['role']
@@ -695,14 +711,15 @@ def _inspect_code_dir(cd_spec, base_dir):
         raise PreflightError(f'code_dir "{cd_id}": unsupported role "{role}"')
 
     p = _resolve_resource_path(cd_spec['path'], base_dir)
-    if not p.exists() or not p.is_dir():
+    io_root = _filesystem_path(p)
+    if not io_root.is_dir():
         raise PreflightError(f'code_dir "{cd_id}": directory not found ({cd_spec["path"]})')
     try:
-        os.listdir(p)
+        os.listdir(io_root)
     except OSError as exc:
-        raise PreflightError(f'code_dir "{cd_id}": directory is not readable ({exc})') from exc
+        raise PreflightError(f'code_dir "{cd_id}": directory is not readable ({exc.strerror})') from exc
 
-    is_git = (p / '.git').exists()
+    is_git = (io_root / '.git').exists()
     changed_files = []
     if is_git:
         head_proc = _run_git(p, 'rev-parse', 'HEAD')
@@ -754,15 +771,18 @@ def _inspect_code_dir(cd_spec, base_dir):
     else:
         h = hashlib.sha256()
         file_count = 0
-        for root, dirs, files in os.walk(p):
+        def walk_error(exc):
+            raise PreflightError(f'code_dir "{cd_id}": cannot enumerate snapshot ({exc.strerror})') from exc
+
+        for root, dirs, files in os.walk(io_root, onerror=walk_error):
             dirs[:] = sorted(d for d in dirs if d not in ('.git', '__pycache__'))
             for fname in sorted(files):
                 fpath = pathlib.Path(root) / fname
-                rel = fpath.relative_to(p).as_posix()
+                rel = fpath.relative_to(io_root).as_posix()
                 try:
                     fhash = hashlib.sha256(fpath.read_bytes()).hexdigest()
                 except OSError as exc:
-                    raise PreflightError(f'code_dir "{cd_id}": unreadable file {rel} ({exc})') from exc
+                    raise PreflightError(f'code_dir "{cd_id}": unreadable file {rel} ({exc.strerror})') from exc
                 h.update(f'{rel}\0{fhash}\n'.encode('utf-8'))
                 file_count += 1
         logical = {
@@ -1009,6 +1029,16 @@ def resolve_quantity_polarity(ws, qname):
     return pol
 
 
+def requirement_measure(ws, requirement):
+    """A behavioral predicate holds or fails and has no numeric direction."""
+    quantity = requirement.get('quantity')
+    if quantity is None:
+        return 'behavior', 'behavior', 'none', 'holds'
+    polarity = resolve_quantity_polarity(ws, quantity)
+    direction = {'lower': 'lower_is_better', 'higher': 'higher_is_better'}[polarity['better']]
+    return quantity, ws.quantities[quantity]['role'], direction, polarity['absolute_relation']
+
+
 def parse_so_check(text):
     head = text.split('Left to the factory')[0].split('Mechanism matching')[0].split('Conclusion:')[0]
     if 'Non-blocking issues' in head:
@@ -1040,6 +1070,37 @@ def _strip_git_suffix(url):
 
 def code_dir_unverified(code_dir):
     return bool(code_dir and (not code_dir.get('is_git') or code_dir.get('dirty')))
+
+
+def check_request_prose(raw):
+    """Reject local paths in prose before reading resources. Resource path bindings are allowed."""
+    def check(field, value):
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                check(f'{field}[{index}]', item)
+        elif isinstance(value, str):
+            hit = HOST_PATH.search(value)
+            if hit:
+                raise PreflightError(
+                    f'{field} contains host path "{hit.group()}". Use a logical resource ID in prose '
+                    'and supply the local path through a resource binding.'
+                )
+
+    if isinstance(raw, str):
+        check('description', raw)
+        return
+    for key in ('description', 'objective', 'notes', 'desired_outcomes'):
+        check(key, raw.get(key))
+    intent = raw.get('intent') or {}
+    check('intent.goal', intent.get('goal'))
+    check('intent.desired_outcomes', intent.get('desired_outcomes'))
+    check('execution_constraints.notes', (raw.get('execution_constraints') or {}).get('notes'))
+    for key in ('resources', 'workspace_resources'):
+        resources = raw.get(key) or {}
+        for group in ('documents', 'datasets'):
+            for index, item in enumerate(resources.get(group) or []):
+                check(f'{key}.{group}[{index}].note', item.get('note'))
+        check(f'{key}.code_dir.note', (resources.get('code_dir') or {}).get('note'))
 
 
 def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engine_rev=None, origin=None, workspace_resources=None):
@@ -1256,18 +1317,21 @@ def detect_target_defects(ws, target):
         if 'has not been computed' in note.lower():
             defects.append({
                 'about': f'contract.requirements.{rid}.note',
-                'quote': 'The figure this requirement defines has not been computed.',
+                'quote': ('The figure this requirement defines has not been computed.'
+                          if 'The figure this requirement defines has not been computed.' in note else note),
                 'says': f'{rid} lacks a working measurement instrument today ({note[:140]}). Any obligation observing {rid} must wait on N-inst-{rid}.',
                 'owner': 'the bench owner',
                 'implies_instrument_need': f'N-inst-{rid}',
             })
-        if 'gib' in note.lower() and r.get('accounting_boundary') and 'c-mem' in str(r.get('accounting_boundary')):
-            mem_unit = (reqs_by_id.get('c-mem') or {}).get('unit')
-            if mem_unit == 'GB':
+        if re.search(r'\bGiB\b', note, re.I):
+            references = re.findall(r'[\w-]+', str(r.get('accounting_boundary', '')))
+            for ref in dict.fromkeys(references):
+                if reqs_by_id.get(ref, {}).get('unit') != 'GB':
+                    continue
                 defects.append({
                     'about': f'contract.requirements.{rid}.note',
-                    'quote': 'Its unit is GiB.',
-                    'says': f'{rid} is recorded in GiB while c-mem is stated in decimal GB (~7.4% difference); normalize units before comparing.',
+                    'quote': 'Its unit is GiB.' if 'Its unit is GiB.' in note else note,
+                    'says': f'{rid} is recorded in GiB while {ref} is stated in decimal GB (~7.4% difference); normalize units before comparing.',
                     'owner': 'the bench owner',
                 })
         if 'was not checked in the runtime' in note.lower():
@@ -1343,6 +1407,14 @@ def build_packet(onto_dir, target_id, request_file, out_file=None, *, ws=None, u
     nt_doc = load_node_types(onto)
     so_text = run_so_check(onto, target_id, ws=ws)
     concl, findings, mechs = parse_so_check(so_text)
+    schema_findings = [f for f in findings if f['kind'] == 'schema']
+    if schema_findings:
+        # A description that breaks the ontology schema is not a target with open decisions;
+        # it is invalid input and goes back to its author. Never turn it into undecided items.
+        raise PreflightError(
+            f'target {target_id} does not pass the ontology schema ({len(schema_findings)} findings): '
+            + '; '.join(f"{f['path']}: {f['says']}" for f in schema_findings)
+        )
 
     engine_name = req['source']['repository'].rstrip('/').split('/')[-1]
     revision = req['source']['revision']
@@ -1365,12 +1437,11 @@ def build_packet(onto_dir, target_id, request_file, out_file=None, *, ws=None, u
     req_rows, all_req_ids = [], []
     for r in target['contract']['requirements']:
         all_req_ids.append(r['id'])
-        q = ws.quantities[r['quantity']]
-        pol = resolve_quantity_polarity(ws, r['quantity'])
-        row = dict(r)
-        row['_quantity_role'] = q['role']
-        row['_polarity'] = 'lower_is_better' if pol['better'] == 'lower' else 'higher_is_better'
-        row['_absolute_relation'] = pol['absolute_relation']
+        quantity, role, direction, absolute_relation = requirement_measure(ws, r)
+        row = dict(r, quantity=quantity)
+        row['_quantity_role'] = role
+        row['_polarity'] = direction
+        row['_absolute_relation'] = absolute_relation
         row['_canonical_undecided_id'] = f'U-{r["id"]}' if f'U-{r["id"]}' in u_map else None
         req_rows.append(row)
 

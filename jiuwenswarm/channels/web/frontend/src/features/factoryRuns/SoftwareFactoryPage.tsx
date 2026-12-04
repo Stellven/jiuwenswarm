@@ -36,6 +36,11 @@ import {
   type IntentDetail,
   type IntentEnvironment,
   type IntentPreset,
+  type IntentUpload,
+  type IntentWorkspaceResources,
+  documentRoles,
+  datasetRoles,
+  codeRoles,
   type IntentSummary,
   type ScheduledNodeView,
   type ScheduledRunDetail,
@@ -60,7 +65,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry, with byte-identical fallback when all switches are off.',
     objective:
       'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry, with byte-identical fallback when all switches are off.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -72,7 +77,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
     objective:
       'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -84,7 +89,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Reduce Muse Spark Open TTFT on DGX Spark by integrating the NVFP4 safetensors reader, expert scale wiring, weight pack compiler, and bounded residency cache in llama.cpp at the pinned revision, preserving parity when disabled.',
     objective:
       'Reduce Muse Spark Open TTFT on DGX Spark by integrating the NVFP4 safetensors reader, expert scale wiring, weight pack compiler, and bounded residency cache in llama.cpp at the pinned revision, preserving parity when disabled.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -96,7 +101,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Compose residency-policy, expert-fetch, telemetry, placement, and batch-layout optimizations for DeepSeek-V2 on DGX Spark in llama.cpp at the pinned commit with independent feature flags and strict parity fallback.',
     objective:
       'Compose residency-policy, expert-fetch, telemetry, placement, and batch-layout optimizations for DeepSeek-V2 on DGX Spark in llama.cpp at the pinned commit with independent feature flags and strict parity fallback.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -398,6 +403,181 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   );
 }
 
+type Attachment = { file: File; role: string; need: string };
+const resourceKey = 'softwareFactory.intent.resources.';
+
+async function uploadFile({ file, role, need }: Attachment): Promise<IntentUpload> {
+  const meta = { filename: file.name, role, ...(need.trim() ? { satisfies_need: need.trim() } : {}) };
+  if (!file.name.toLowerCase().endsWith('.pdf')) return { ...meta, content: await file.text() };
+  const content_base64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',', 2)[1] ?? '');
+    reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+  return { ...meta, content_base64 };
+}
+
+function ResourcePicker({
+  group,
+  files,
+  onChange,
+}: {
+  group: 'docs' | 'datasets';
+  files: Attachment[];
+  onChange: (files: Attachment[]) => void;
+}) {
+  const { i18n } = useTranslation();
+  const t = i18n.getFixedT('en');
+  const docs = group === 'docs';
+  const roles = docs ? documentRoles : datasetRoles;
+  const testId = 'factory-runs-intent-' + group;
+  function update(index: number, change: Partial<Attachment>) {
+    onChange(files.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
+  }
+  return (
+    <fieldset className="sf-resource-group" data-testid={testId}>
+      <legend>{t(resourceKey + group)}</legend>
+      <input
+        type="file"
+        multiple
+        accept={docs ? '.md,.txt,.pdf' : '.jsonl,.json,.csv,.txt'}
+        aria-label={t(resourceKey + group)}
+        data-testid={testId + '-input'}
+        onChange={(e) => {
+          const names = new Set(files.map(({ file }) => file.name.toLowerCase()));
+          const added = Array.from(e.target.files ?? []).filter((file) => !names.has(file.name.toLowerCase()));
+          onChange([...files, ...added.map((file) => ({ file, role: roles[0], need: '' }))]);
+          e.target.value = '';
+        }}
+      />
+      {files.map(({ file, role, need }, index) => (
+        <div className="sf-resource-attachment" key={file.name} data-testid={testId + '-item'}>
+          <strong>{file.name}</strong> <small>{t(resourceKey + 'bytes', { count: file.size })}</small>
+          <label className="factory-planner-field">
+            <span>{t(resourceKey + 'role')}</span>
+            <select
+              value={role}
+              onChange={(e) => update(index, { role: e.target.value })}
+              data-testid={testId + '-role'}
+            >
+              {roles.map((r) => (
+                <option key={r}>{r}</option>
+              ))}
+            </select>
+          </label>
+          {!docs && (
+            <label className="factory-planner-field">
+              <span>{t(resourceKey + 'need')}</span>
+              <input
+                value={need}
+                placeholder="N-ranking"
+                data-testid={testId + '-need'}
+                onChange={(e) => update(index, { need: e.target.value })}
+              />
+            </label>
+          )}
+          <button
+            type="button"
+            className="planner-btn"
+            data-testid={testId + '-remove'}
+            aria-label={t(resourceKey + 'removeFile', { name: file.name })}
+            onClick={() => onChange(files.filter((_, i) => i !== index))}
+          >
+            {t(resourceKey + 'remove')}
+          </button>
+        </div>
+      ))}
+    </fieldset>
+  );
+}
+
+function formatRoundErrors(errors: unknown): string {
+  if (typeof errors === 'string') return errors.trim();
+  if (errors && typeof errors === 'object' && Object.keys(errors).length > 0) {
+    return JSON.stringify(errors, null, 2);
+  }
+  return '';
+}
+
+function IntentResourceDetails({ detail }: { detail: IntentDetail }) {
+  const { i18n } = useTranslation();
+  const t = i18n.getFixedT('en');
+  const { documents = [], datasets = [], code_dir: code } = detail.workspace_resources ?? {};
+  const codeDigest = code?.tree_or_diff_sha256 || code?.manifest_sha256;
+  const files: NonNullable<IntentWorkspaceResources['datasets']> = [...documents, ...datasets];
+  const calls = detail.tool_calls ?? [];
+  const rounds = new Map(detail.rounds.map((round) => [round.round, round]));
+  const numbers = [...new Set([...rounds.keys(), ...calls.map((call) => call.round)])].sort((a, b) => a - b);
+  return (
+    <>
+      {Boolean(files.length || code) && (
+        <section className="sf-card sf-resources" data-testid="factory-runs-intent-resource-summary">
+          <h3>{t(resourceKey + 'title')}</h3>
+          {files.map((file) => (
+            <div key={file.id} className="sf-resource-row">
+              <strong>{file.id}</strong>{' '}
+              <span>
+                {file.role} · {file.format}
+              </span>
+              {file.size_bytes != null && <small>{t(resourceKey + 'bytes', { count: file.size_bytes })}</small>}
+              {file.record_count != null && <small>{t(resourceKey + 'records', { count: file.record_count })}</small>}
+              {file.sha256 && <code title={file.sha256}>{file.sha256.slice(0, 12)}</code>}
+              {file.satisfies_need && <code>{file.satisfies_need}</code>}
+              {(file.usage_scope === 'smoke_only' || file.usage_scope === 'partial' || file.is_smoke_fixture) && (
+                <strong className="sf-resource-warning" data-testid="factory-runs-intent-scope-warning">
+                  {t(resourceKey + (file.usage_scope === 'partial' ? 'partial' : 'smoke'))}
+                </strong>
+              )}
+              {file.scope_note && <p>{file.scope_note}</p>}
+            </div>
+          ))}
+          {code && (
+            <div className="sf-resource-row">
+              <strong>{code.id}</strong> {code.role}
+              {codeDigest && <code>{codeDigest.slice(0, 12)}</code>}
+              {code.dirty && <span className="sf-resource-warning">{t(resourceKey + 'dirty')}</span>}
+            </div>
+          )}
+        </section>
+      )}
+      {numbers.length > 0 && (
+        <section className="sf-card sf-resources" data-testid="factory-runs-intent-tool-trace">
+          <h3>{t(resourceKey + 'trace')}</h3>
+          {numbers.map((number) => {
+            const round = rounds.get(number);
+            const errors = round?.passed === false ? formatRoundErrors(round.errors) : '';
+            const roundCalls = round?.tool_calls?.length ? round.tool_calls : calls.filter((c) => c.round === number);
+            return (
+              <div key={number} className="sf-resource-round">
+                <strong>{t(resourceKey + 'round', { number })}</strong> · {round?.layer ?? t(resourceKey + 'running')}
+                {round?.passed != null && <span> · {t(resourceKey + (round.passed ? 'passed' : 'failed'))}</span>}
+                {errors && (
+                  <details className="sf-resource-tool" data-testid="factory-runs-intent-round-errors">
+                    <summary>{t('common.error')}</summary>
+                    <pre className="sf-code-block">{errors}</pre>
+                  </details>
+                )}
+                {roundCalls.map((call, index) => (
+                  <details key={index} className="sf-resource-tool" data-testid="factory-runs-intent-tool">
+                    <summary>
+                      <span className={'planner-badge ' + (call.ok ? 'is-good' : 'is-bad')}>
+                        {t(resourceKey + (call.ok ? 'passed' : 'failed'))}
+                      </span>{' '}
+                      <code>{call.kind}</code> {call.args_summary}
+                    </summary>
+                    <pre className="sf-code-block">{call.output_preview}</pre>
+                  </details>
+                ))}
+              </div>
+            );
+          })}
+        </section>
+      )}
+    </>
+  );
+}
+
 function IntentCompilerStage({
   selectedId,
   autoChain,
@@ -417,13 +597,31 @@ function IntentCompilerStage({
   const [chosenPreset, setChosenPreset] = useState(DEFAULT_OFFICIAL_PRESETS[0].id);
   const [requestText, setRequestText] = useState(DEFAULT_OFFICIAL_PRESETS[0].text ?? '');
   const [requestSlug, setRequestSlug] = useState(DEFAULT_OFFICIAL_PRESETS[0].slug ?? DEFAULT_OFFICIAL_PRESETS[0].id);
-  const [requestTarget, setRequestTarget] = useState(DEFAULT_OFFICIAL_PRESETS[0].target ?? 'targets/dgx-spark.yaml');
+  const [requestTarget, setRequestTarget] = useState(DEFAULT_OFFICIAL_PRESETS[0].target ?? 'spec/muse-spark-open-on-dgx-spark/target');
   const [requestRepo, setRequestRepo] = useState(
     DEFAULT_OFFICIAL_PRESETS[0].repo ?? 'https://github.com/ggml-org/llama.cpp',
   );
   const [requestRevision, setRequestRevision] = useState(
     DEFAULT_OFFICIAL_PRESETS[0].revision ?? '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   );
+  const [docs, setDocs] = useState<Attachment[]>([]);
+  const [datasets, setDatasets] = useState<Attachment[]>([]);
+  const [codeDir, setCodeDir] = useState('');
+  const [codeRole, setCodeRole] = useState<string>(codeRoles[0]);
+  const [taskDir, setTaskDir] = useState('');
+  const taskBundleDir = taskDir.trim();
+  const [bundleOverrides, setBundleOverrides] = useState({ slug: '', target: '', repo: '', revision: '' });
+  const requestFields = taskBundleDir
+    ? bundleOverrides
+    : { slug: requestSlug, target: requestTarget, repo: requestRepo, revision: requestRevision };
+  function editField(key: keyof typeof requestFields, value: string) {
+    if (taskBundleDir) {
+      setBundleOverrides((previous) => ({ ...previous, [key]: value }));
+    } else {
+      const setters = { slug: setRequestSlug, target: setRequestTarget, repo: setRequestRepo, revision: setRequestRevision };
+      setters[key](value);
+    }
+  }
   const [runs, setRuns] = useState<IntentSummary[]>([]);
   const [busy, setBusy] = useState<string[]>([]);
   const [detail, setDetail] = useState<IntentDetail | null>(null);
@@ -463,10 +661,11 @@ function IntentCompilerStage({
   }, [refreshRuns]);
 
   const handleAutoFillPreset = useCallback((preset: IntentPreset, switchToCustom = false) => {
+    setTaskDir('');
     setChosenPreset(preset.id);
     setRequestText(preset.text || preset.objective || '');
     setRequestSlug(preset.slug || preset.id);
-    setRequestTarget(preset.target || 'targets/dgx-spark.yaml');
+    setRequestTarget(preset.target || 'spec/muse-spark-open-on-dgx-spark/target');
     setRequestRepo(preset.repo || 'https://github.com/ggml-org/llama.cpp');
     setRequestRevision(preset.revision || '9048bad8d6e3a0f9f1726e238e451181c7e02613');
     if (switchToCustom) {
@@ -520,15 +719,25 @@ function IntentCompilerStage({
     setStarting(true);
     setError('');
     try {
+      if (mode === 'custom') {
+        const files = [...docs, ...datasets];
+        if (files.some(({ file }) => file.size > 10 * 1024 ** 2) ||
+            files.reduce((total, { file }) => total + file.size, 0) > 25 * 1024 ** 2) {
+          throw new Error(t(resourceKey + 'sizeLimit'));
+        }
+      }
       const res =
         mode === 'preset'
           ? await intentApi.startPreset(chosenPreset)
           : await intentApi.startRequest({
-              text: requestText,
-              ...(requestSlug.trim() ? { slug: requestSlug.trim() } : {}),
-              ...(requestTarget.trim() ? { target: requestTarget.trim() } : {}),
-              ...(requestRepo.trim() ? { repo: requestRepo.trim() } : {}),
-              ...(requestRevision.trim() ? { revision: requestRevision.trim() } : {}),
+              ...(taskBundleDir ? { task_dir: taskBundleDir } : { text: requestText }),
+              ...(docs.length ? { docs: await Promise.all(docs.map(uploadFile)) } : {}),
+              ...(datasets.length ? { datasets: await Promise.all(datasets.map(uploadFile)) } : {}),
+              ...(codeDir.trim() ? { code_dir: { path: codeDir.trim(), role: codeRole } } : {}),
+              ...(requestFields.slug.trim() ? { slug: requestFields.slug.trim() } : {}),
+              ...(requestFields.target.trim() ? { target: requestFields.target.trim() } : {}),
+              ...(requestFields.repo.trim() ? { repo: requestFields.repo.trim() } : {}),
+              ...(requestFields.revision.trim() ? { revision: requestFields.revision.trim() } : {}),
             });
       sawFreshRunIdsRef.current.add(res.id);
       await refreshRuns();
@@ -558,7 +767,7 @@ function IntentCompilerStage({
     Boolean(env?.ready) &&
     !busy.length &&
     !starting &&
-    (mode === 'preset' ? Boolean(chosenPreset) : Boolean(requestText.trim()));
+    (mode === 'preset' ? Boolean(chosenPreset) : Boolean(requestText.trim() || taskBundleDir));
 
   return (
     <div className="sf-stage-layout" data-testid="sf-intent-stage">
@@ -693,9 +902,10 @@ function IntentCompilerStage({
               <textarea
                 className="planner-json-textarea"
                 style={{ minHeight: 118 }}
-                value={requestText}
+                disabled={Boolean(taskBundleDir)}
+                value={taskBundleDir ? '' : requestText}
                 onChange={(e) => setRequestText(e.target.value)}
-                placeholder={t('softwareFactory.intent.requestPlaceholder')}
+                placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : t('softwareFactory.intent.requestPlaceholder')}
                 data-testid="sf-intent-request-textarea"
               />
             </label>
@@ -705,8 +915,9 @@ function IntentCompilerStage({
                 <input
                   type="text"
                   className="sf-meta-input"
-                  value={requestSlug}
-                  onChange={(e) => setRequestSlug(e.target.value)}
+                  value={requestFields.slug}
+                  placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
+                  onChange={(e) => editField('slug', e.target.value)}
                   data-testid="sf-intent-slug-input"
                 />
               </label>
@@ -715,8 +926,9 @@ function IntentCompilerStage({
                 <input
                   type="text"
                   className="sf-meta-input"
-                  value={requestTarget}
-                  onChange={(e) => setRequestTarget(e.target.value)}
+                  value={requestFields.target}
+                  placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
+                  onChange={(e) => editField('target', e.target.value)}
                   data-testid="sf-intent-target-input"
                 />
               </label>
@@ -726,8 +938,9 @@ function IntentCompilerStage({
               <input
                 type="text"
                 className="sf-meta-input"
-                value={requestRepo}
-                onChange={(e) => setRequestRepo(e.target.value)}
+                value={requestFields.repo}
+                placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
+                onChange={(e) => editField('repo', e.target.value)}
                 data-testid="sf-intent-repo-input"
               />
             </label>
@@ -736,11 +949,33 @@ function IntentCompilerStage({
               <input
                 type="text"
                 className="sf-meta-input"
-                value={requestRevision}
-                onChange={(e) => setRequestRevision(e.target.value)}
+                value={requestFields.revision}
+                placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
+                onChange={(e) => editField('revision', e.target.value)}
                 data-testid="sf-intent-revision-input"
               />
             </label>
+            <details className="sf-resource-panel" data-testid="factory-runs-intent-resource-panel">
+              <summary data-testid="factory-runs-intent-resources-toggle">{t(resourceKey + 'optional')}</summary>
+              <ResourcePicker group="docs" files={docs} onChange={setDocs} />
+              <ResourcePicker group="datasets" files={datasets} onChange={setDatasets} />
+              <label className="factory-planner-field">
+                <span>{t(resourceKey + 'codeDir')}</span>
+                <input value={codeDir} onChange={(e) => setCodeDir(e.target.value)} data-testid="factory-runs-intent-code-dir" />
+              </label>
+              {codeDir.trim() && (
+                <label className="factory-planner-field">
+                  <span>{t(resourceKey + 'role')}</span>
+                  <select value={codeRole} onChange={(e) => setCodeRole(e.target.value)} data-testid="factory-runs-intent-code-role">
+                    {codeRoles.map((role) => <option key={role}>{role}</option>)}
+                  </select>
+                </label>
+              )}
+              <label className="factory-planner-field">
+                <span>{t(resourceKey + 'taskDir')}</span>
+                <input value={taskDir} onChange={(e) => setTaskDir(e.target.value)} data-testid="factory-runs-intent-task-dir" />
+              </label>
+            </details>
           </div>
         )}
 
@@ -838,6 +1073,8 @@ function IntentCompilerStage({
                 </div>
               )}
             </div>
+
+            <IntentResourceDetails detail={detail} />
 
             {detail.status.state === 'succeeded' && detail.planner_compatible && (
               <div className="sf-banner-good" data-testid="sf-intent-handoff-banner">

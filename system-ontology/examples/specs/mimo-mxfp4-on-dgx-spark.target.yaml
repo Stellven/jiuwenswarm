@@ -1,0 +1,71 @@
+kind: engine_spec
+id: spec/mimo-mxfp4-on-dgx-spark/target
+title: Improve MiMo-V2.6-Flash-MOPD MXFP4 inference on one DGX Spark
+spec_level: target
+ontology_version: 0.6.1
+given:
+  model: model/mimo-v2.6-flash-mopd-mxfp4
+  hardware: hw/dgx-spark
+  environment: env/dgx-spark-measured-20261119
+boundary:
+  form: {value: service, status: proposed}
+  packaging: {value: container, resolution: required}
+interface:
+  input: {modality: text, resolution: required}
+  output: {modality: text, resolution: required}
+  streaming: UNSET
+execution: open
+state: open
+composition: open
+policy: open
+binding: open
+contract:
+  requirements:
+    - id: c-mem
+      quantity: memory_budget
+      kind: pass_fail
+      value: 108
+      unit: GB
+      unit_basis: binary
+      pool: mem0
+      accounting_boundary: The Spark engine cgroup, including charged file cache, with swap disabled.
+      status: proposed
+      source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"
+    - id: c-context
+      quantity: context_length
+      kind: pass_fail
+      value: 4096
+      unit: tokens
+      status: proposed
+      source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"
+    - id: c-ttft
+      quantity: ttft
+      kind: report
+      status: proposed
+      source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"
+      timing_start: Spark streaming request submission, after model load and fixture prime.
+      timing_end: The first non-empty generated token arrives.
+      workload: Paired identical 128, 512, and 2048-token prompts after a controlled prime. Compare fresh prompt and exact-prefix reuse separately.
+    - id: c-decode
+      quantity: decode_rate
+      kind: report
+      status: proposed
+      source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"
+      includes_first_token: false
+      workload: Same paired Spark requests, up to 64 generated tokens.
+    - id: c-peak
+      quantity: peak_memory
+      kind: report
+      status: proposed
+      source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"
+      pool: mem0
+      accounting_boundary: The same engine cgroup as c-mem, with host available-memory telemetry.
+      workload: Whole run including startup, prime, cold diagnostic, and warm pairs.
+  allowed_transformations: {value: [placement, caching, scheduling], status: proposed, resolution: required, source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"}
+  workload: {value: "One Spark, identical MXFP4 bytes and prompt tokens, t=tb=12, np=1, ctx=4096, seed 1234, greedy, no fit or repack. A/B arms use matched lengths and order with at least 3 warm repetitions per measured arm.", status: proposed, resolution: required, source: "MiMo task target written for the dual-GPU Studio run mimo-m2-studio.81OcxjOL on 2026-12-03, where these values were marked status: required"}
+delivery:
+  model_checkpoint: {value: "ggml-org/MiMo-V2.6-Flash-MOPD-GGUF MXFP4 @ fa1fa132b750e66281864dc378d15aac2cf6bf1d", resolution: required}
+  deliverables:
+    - {item: reproducible_container, resolution: required}
+    - {item: benchmark_report, resolution: required}
+    - {item: replayable_run_artifacts, resolution: required}
