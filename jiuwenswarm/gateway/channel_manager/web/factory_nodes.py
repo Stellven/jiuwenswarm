@@ -146,7 +146,7 @@ def verdict(checks):
     return 'failed' if False in relevant else 'passed' if relevant else 'pending'
 
 
-def overview(data, plan, checks, catalog):
+def overview(data, plan, checks, catalog, activity=None):
     records = final_rows(data)
     declared = {n['node_id']: n for n in (from_contract(data.get('_contract') or {}) or {}).get('nodes', [])}
     result = {}
@@ -154,11 +154,14 @@ def overview(data, plan, checks, catalog):
         key = node['node_id']
         record = records.get((key, node.get('final_contract')))
         authored = declared.get(node.get('node_contract') or key, {})
-        bound = bindings(record, authored if authored.get('stage') == 'final' else None)
+        bound = dict(bindings(record, authored if authored.get('stage') == 'final' else None))
+        for capsule in (activity or {}).get(key, {}).get('capsules', []):
+            if capsule['uses']:
+                bound.setdefault(capsule['id'], capsule['version'])
         outputs = checks.get(key, {}).get('outputs', [])
         result[key] = [cc_row(catalog, cc, version) | dict(verdict=verdict(capsule_checks(
             cc, outputs, native_output_names(cc, record, authored if authored.get('stage') == 'final' else None))))
-                       for cc, version in bound]
+                       for cc, version in bound.items()]
     return result
 
 
@@ -391,18 +394,21 @@ def _recorded_fact(cc, record, checks, calls):
     return None
 
 
-def node_detail(data, node, check_view, catalog, briefs, all_calls, releases, read_artifact):
+def node_detail(data, node, check_view, catalog, briefs, all_calls, releases, read_artifact, activity=None):
     key = node['node_id']
     record = final_rows(data).get((key, node.get('final_contract')))
     contract = contract_view(data, node, record, briefs)
     checks = check_view.get('outputs', [])
     outputs = outputs_view(data, node, checks, read_artifact)
     runs = _node_runs(data, node)
-    bound = bindings(record, contract['final'])
-    capsule_ids = {cc for cc, _ in bound}
+    bound = dict(bindings(record, contract['final']))
+    for capsule in (activity or {}).get('capsules', []):
+        if capsule['uses']:
+            bound.setdefault(capsule['id'], capsule['version'])
+    capsule_ids = set(bound)
     pack_owners = {output['name']: str(output.get('verifier') or '').rpartition('.')[0] for output in checks}
     capsules = []
-    for cc, version in bound:
+    for cc, version in bound.items():
         calls = [c for c in all_calls if c['node_id'] == key and c['cc'] == cc]
         attempt_ids = {c['attempt_id'] for c in calls if c.get('attempt_id')}
         owned_checks = capsule_checks(cc, checks, native_output_names(cc, record, contract['final']))

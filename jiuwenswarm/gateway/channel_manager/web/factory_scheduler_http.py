@@ -599,13 +599,14 @@ class FactorySchedulerService:
                 raise HTTPException(404, 'This run has no recorded input plan')
             handoff = run_record_mod.planner_handoff_receipt(ctrl.store, tid)
             task = ctrl.store.get_task(tid)
-            revisions = ctrl.store._db.execute(
-                'SELECT 1 FROM observations WHERE task_id=? AND kind=? LIMIT 1',
+            first_revision = ctrl.store._db.execute(
+                'SELECT "values" FROM observations WHERE task_id=? AND kind=? ORDER BY rowid LIMIT 1',
                 (tid, 'operator_contract_revision'),
             ).fetchone()
             pin = (handoff or {}).get('contract_sha256')
-            if pin is None and revisions is None:
-                pin = (task.get('constraints') or {}).get('contract_sha256')
+            if pin is None:
+                pin = (json.loads(first_revision[0]).get('previous_sha256') if first_revision else
+                       (task.get('constraints') or {}).get('contract_sha256'))
             contract = run_record_mod._stored_contract(ctrl.store, tid, pin) if pin else None
             return sanitize({
                 'task_id': tid,

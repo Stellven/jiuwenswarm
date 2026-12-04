@@ -287,7 +287,8 @@ def _invocations(data, node_ids, calls, paths, call_run_id, attempts, attempt_no
         if not cc or node not in node_ids or (attempt_node and node != attempt_node):
             continue
         source = _record(row.get('obs_id'), row.get('created'), 'receipt', paths.get('observations'),
-                         capability=values.get('capability') or values.get('recipe'), receipt_kind=kind)
+                         capability=values.get('capability') or values.get('recipe'), receipt_kind=kind,
+                         source_kind=values.get('invocation_mode'))
         if source:
             uses[node, cc].append(source)
             if aid in attempts and attempt_node == node:
@@ -541,6 +542,10 @@ def project(data, graph, calls=(), releases=None, paths=None, call_run_id=None, 
         receipt_run_id or call_run_id,
         allow_untagged, source_availability or dict(worker_transcript=bool(calls), ccstore=bool(receipts)),
     )
+    used_by_node = defaultdict(set)
+    for (node_id, cc), records in [*uses.items(), *additions.items()]:
+        if records:
+            used_by_node[node_id].add(cc)
     result = {}
     for node, details in nodes.items():
         binding_rows = defaultdict(list)
@@ -560,8 +565,9 @@ def project(data, graph, calls=(), releases=None, paths=None, call_run_id=None, 
             for cc, version in bindings(None, current_contract):
                 binding_rows[cc].append(dict(version=version, source=None, final_digest=None))
         capsule_rows = []
-        for cc, bound in binding_rows.items():
-            version = bound[-1]['version']
+        for cc in dict.fromkeys([*binding_rows, *sorted(used_by_node[node])]):
+            bound = binding_rows.get(cc, [])
+            version = bound[-1]['version'] if bound else None
             relevant_calls = [c for c in scoped_calls if c.get('node_id') == node and _name(c.get('cc')) == cc]
             preferred = {r.get('release') for r in relevant_calls} | {r.get('release') for r in cc_checks[node, cc]}
             declaration, declaration_source, verify_names = _release_verifiers(releases, cc, version, preferred, explicit)
@@ -575,13 +581,13 @@ def project(data, graph, calls=(), releases=None, paths=None, call_run_id=None, 
                                      status='pass' if call['verifier_passed'] else 'fail')
                     if source:
                         verifier_records.append(source)
-            bound_source = bound[0]['source']
+            bound_source = bound[0]['source'] if bound else None
             capsule_uses = [*uses[node, cc], *additions[node, cc]]
             reached[node].extend(capsule_uses)
             capsule_rows.append(dict(
                 id=cc, version=version, bound_at=bound_source['created'] if bound_source else None,
-                bound_source=bound_source, bindings=bound, unbound_at=bound[-1].get('unbound_at'),
-                active=any(row['final_digest'] == details.get('final_contract') for row in bound),
+                bound_source=bound_source, bindings=bound, unbound_at=bound[-1].get('unbound_at') if bound else None,
+                active=not bound or any(row['final_digest'] == details.get('final_contract') for row in bound),
                 verifier_declaration=declaration, verifier_declaration_source=declaration_source,
                 uses=sorted(capsule_uses, key=lambda row: row['created']),
                 verifier_records=sorted(verifier_records, key=lambda row: row['created']),

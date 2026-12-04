@@ -452,7 +452,12 @@ export function NodeEvidence({
                     {card.purpose && card.purpose !== card.title && <p>{presentation ? replayEvidenceText(card.purpose) : card.purpose}</p>}
                   </header>
                   <CapsuleMaterials capsule={card} runId={runId} nodeId={nodeId} />
-                  {card.calls && (
+                  {!!activity?.capsules.find((item) => item.id === card.id)?.uses.length && (
+                    <ExpandableFields label="Recorded invocations" value={
+                      activity.capsules.find((item) => item.id === card.id)?.uses
+                    } />
+                  )}
+                  {!!card.calls?.count && (
                     <section className="factory-node-evidence-fields" data-testid="factory-runs-node-capsule-calls">
                       <h5>Worker calls</h5>
                       <p>

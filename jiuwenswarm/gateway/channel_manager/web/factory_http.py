@@ -877,7 +877,7 @@ class FactoryHttpService:
                              graph=curated_graph(bundled, item['task_id'])
                              if bundled and bundled.get('graph_mode') != 'recorded' else plan,
                              recorded_plan=plan if bundled else None, node_checks=checks, planner_plan=planner_plan,
-                             cc_overview=factory_nodes.overview(data, plan, checks, self.capsule_catalog),
+                             cc_overview=factory_nodes.overview(data, plan, checks, self.capsule_catalog, cc_activity),
                              cc_activity=cc_activity,
                              scheduler_models=self._scheduler_models(path, item['task_id']),
                              correction_overview={n['node_id']: trails.get(n['node_id'], {}).get('counts',
@@ -1062,7 +1062,7 @@ class FactoryHttpService:
         calls = [dict(call, node_id=node_id) for call in calls if call['id'] in call_ids]
         trail = corrections.project(data).get(node_id, dict(counts=dict(findings=0, notes=0, repairs=0), events=[]))
         return sanitize(factory_nodes.node_detail(data, node, checks, self.capsule_catalog, briefs, calls, releases,
-                                                 lambda artifact: self.node_artifact(item, path, artifact))
+                                                 lambda artifact: self.node_artifact(item, path, artifact), node_activity)
                         | dict(corrections=trail, cc_activity=node_activity))
 
     def node_artifact(self, item, path, artifact):
