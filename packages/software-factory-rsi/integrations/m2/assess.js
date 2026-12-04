@@ -107,7 +107,7 @@ function parentPassed(source, required) {
   return missing ? null : true;
 }
 
-export async function reproductionRef(controller, adapter, candidate, target, {inputsRef, guards = []} = {}) {
+export async function reproductionRef(controller, adapter, candidate, target, {inputsRef, guards = [], receiptRef} = {}) {
   const pair = target.reproduction;
   if (!pair) return {ref:null, gap:'No independent reproduction selected in the review'};
   let comparison;
@@ -118,6 +118,9 @@ export async function reproductionRef(controller, adapter, candidate, target, {i
   }
   catch (error) { return {ref:null, gap:error.message}; }
   const {run, measurement, baseline} = comparison;
+  if (receiptRef && identity(measurement.receipt_ref) !== identity(receiptRef)) {
+    return {ref:null, gap:'The comparison does not use the incoming observer receipt'};
+  }
   const signal = localSignal(controller, run, comparison.signal, target);
   const key = comparisonKey(signal, {...run, environment_ref:signal.environment_ref});
   if (key !== candidate.key || candidate.runs.includes(run.id) || run.id === baseline.run_id) {
@@ -157,8 +160,9 @@ export async function reproductionRef(controller, adapter, candidate, target, {i
 }
 
 /** Operator-owned entry point. Writes only the separate RSI controller store. */
-export async function assessOpportunities({controller, config, mapRef, review, factoryHome, originHome, observerWorkspace, python}) {
-  const state = controller.status();
+export async function assessOpportunities({controller, config, mapRef, review, factoryHome, originHome, observerWorkspace, python,
+  receiptRef}) {
+  const state = controller.refresh();
   const empty = reason => ({status:'needs_review', reason, inspections:[], assessments:[], opportunities:[], unavailable:[]});
   if (!state.budget || Date.parse(state.budget.expires_at) <= controller.now() ||
       state.budget.autonomy_level_ceiling === 'A0') return empty('An active human budget permitting A1 is required');
@@ -175,26 +179,35 @@ export async function assessOpportunities({controller, config, mapRef, review, f
     if (!targets.has(identity(pair.target_ref))) throw new Error('Mapped measurement selects a target outside the review');
     return pair.measurement.run_id;
   }));
-  const scoped = await adapter.readRuns({finished_only:true, visibility:'development'});
+  const scoped = await adapter.readRuns({finished_only:true, visibility:'development', includeReceiptIdentity:!!receiptRef});
   const runs = [], unavailable = [], targetByLocal = new Map();
+  const incomingEvidence = new Set();
   for (const run of scoped.filter(row => mapped.has(row.id))) {
     for (const reason of run.unavailable) unavailable.push({run:run.id, reason});
-    for (const signal of run.signals) {
+    for (const {observer_receipt_ref:observerReceipt, ...signal} of run.signals) {
       const target = targets.get(identity(signal.target_ref));
       const local = localSignal(controller, run, signal, target);
+      if (receiptRef && observerReceipt && identity(observerReceipt) === identity(receiptRef)) {
+        for (const ref of local.evidence_refs) incomingEvidence.add(identity(ref));
+      }
       targetByLocal.set(identity(local.target_ref), {target, ref:local.target_ref});
       runs.push({...run, inputs_approved:true, environment_ref:local.environment_ref, signals:[local], unavailable:[]});
     }
   }
-  if (runs.length && state.readiness.read_runs?.status !== 'verified') {
-    controller.setReadiness('read_runs', 'verified', {map_ref:mapRef, measurement_ref:runs[0].signals[0].evidence_refs[0]});
+  const signalForReadiness = runs.flatMap(run => run.signals).find(signal => !receiptRef ||
+    signal.evidence_refs.some(ref => incomingEvidence.has(identity(ref))));
+  if (signalForReadiness && state.readiness.read_runs?.status !== 'verified') {
+    controller.setReadiness('read_runs', 'verified', {map_ref:mapRef, measurement_ref:signalForReadiness.evidence_refs[0]});
   }
-  if (runs.length && state.level === 'A0' && !state.evidenceEpoch) controller.advanceAutonomy('A1', {mapRef});
+  if (signalForReadiness && state.level === 'A0' && !state.evidenceEpoch) controller.advanceAutonomy('A1', {mapRef});
   const observed = observe(runs, config.profile);
+  const candidates = receiptRef ? observed.candidates.filter(candidate =>
+    candidate.evidence_refs?.some(ref => incomingEvidence.has(identity(ref)))) : observed.candidates;
   unavailable.push(...observed.unavailable);
   const assessments = [], opportunities = [], inspections = [];
   const costs = {diagnosisCost:review.diagnosis_cost, sessionCost:review.session_cost};
   for (const entry of targetByLocal.values()) {
+    if (receiptRef && !candidates.some(candidate => identity(candidate.target_ref) === identity(entry.ref))) continue;
     if (checkOpportunityBudget({...costs, state:controller.status(), now:controller.now()}).status !== 'passed') break;
     const {target} = entry;
     let inspected;
@@ -209,7 +222,7 @@ export async function assessOpportunities({controller, config, mapRef, review, f
     inspections.push({target:target.id, revision:inspected.revision, ref:entry.inspectionRef,
       source_status:inspected.source_evidence.status, run_decision:inspected.run_decision.status});
   }
-  for (const candidate of observed.candidates) {
+  for (const candidate of candidates) {
     const {target, inspectionRef} = targetByLocal.get(identity(candidate.target_ref));
     if (inspectionRef) candidate.inspection_ref = inspectionRef;
     const reproduction = await reproductionRef(controller, adapter, candidate, target);
@@ -223,5 +236,6 @@ export async function assessOpportunities({controller, config, mapRef, review, f
     assessments.push({id:candidate.id, status:decision.status, decision:decision.decision, reason:decision.reason,
       opening:decision.opening, ref, assessment_ref:assessmentRef, inspection_ref:candidate.inspection_ref ?? null});
   }
-  return {status:'assessed', assessments, opportunities, inspections, unavailable, reason:observed.reason};
+  return {status:'assessed', assessments, opportunities, inspections, unavailable, reason:observed.reason ??
+    (receiptRef && !candidates.length ? 'No recurring adverse comparison includes the incoming observer receipt' : null)};
 }

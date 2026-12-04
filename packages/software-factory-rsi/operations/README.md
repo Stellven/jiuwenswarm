@@ -51,7 +51,28 @@ The cockpit binds to loopback. Forward the port over SSH from the operator works
 
 Choose **Start RSI**, set the Codex token allowance and period, and confirm in the dialog. The allowance and mode are also available in **Settings**. In **Manual** mode, open **Logs** to review the evidence for a proposal and type `approve` or `reject` for that proposal. **Autonomous** mode dispatches an eligible diagnosis under the active grant. A proposed fix is recorded for iteration planning. Building or promoting a release still uses the existing authority gates.
 
-The source of diagnosis candidates is an [existing reviewed Factory assessment](../README.md#assess-m2-development-runs). A failed run appears in observation even when it has insufficient evidence for diagnosis. Automatic assessment from an arriving Lab report and inbound Lab investigation requests are separate integrations.
+## Receive a Lab report
+
+For a standalone producer, mount its exact Factory home (the directory containing `factory.sqlite`) read-only in a dedicated observer and give that observer a persistent journal. Add an entry such as `{"id":"crossbuild","container":"rsi-crossbuild","standalone_root":"/srv/crossbuild/factory"}` to the `observers` list in `RSI_STUDIO_INSTANCES`. The collector matches the configured path, actual mount, journal binding and Factory task receipt. Standalone reports can be ingested without a Studio listener.
+
+After warmup, the orchestrator reads the observer journal for each active Studio run store discovered by the collector. It cross-checks each receipt against the Factory task, Lab request, package, sealed release and report artifact. The Lab Manager owns its mailbox and Studio owns report ingestion. The observer and the orchestrator read those records through snapshots. RSI writes each verified receipt and its decision to the controller journal, with a separate restart checkpoint in `orchestrator/report-handoff.sqlite`.
+
+The public **Lab report handoff** panel shows counts. In the private cockpit, open a report to see its run, request, release digest, report and receipt hashes, decision and any linked reproduction or assessment. A pending request, a Factory rejection and a verified smoke result each have a distinct status. Recent request discovery covers up to eight requests in each of the last eight observed runs. Verified receipts are paged through the full observer journal. The cockpit displays the 40 most recently updated items.
+
+If a receipt matches an existing RSI reproduction, the orchestrator reconciles it against the original request and reservation. Restarting the orchestrator or replaying the receipt does not submit another Lab job. A smoke report is recorded as an observation. A governed metric such as decode needs an approved comparison before it can open an opportunity.
+
+To approve a development comparison, prepare the [M2 opportunity review](../README.md#assess-m2-development-runs) with the measured cell, comparable baseline, development runs, frozen environment and target revision. Obtain the receipt ID and **receipt SHA-256** from the private cockpit. The report artifact has a separate digest used in the measured cell. Save the following wrapper as `report-reviews/<receipt-sha256>.json` under the operations directory. The example uses `jq` to wrap an existing review:
+
+```sh
+umask 077
+reviews="$RSI_OPERATIONS_DIR/report-reviews"
+tmp=$(mktemp "$reviews/.review.XXXXXX")
+jq --arg id "$RECEIPT_ID" --arg sha "$RECEIPT_SHA256" \
+  '{schema:"software-factory-rsi/m2-report-review/1",receipt_ref:{id:$id,sha256:$sha},review:.}' \
+  "$REVIEW_JSON" > "$tmp" && mv "$tmp" "$reviews/$RECEIPT_SHA256.json"
+```
+
+The orchestrator rechecks receipts for new evidence and applies the existing five opening conditions. An eligible assessment can then enter the policy-guided diagnosis flow. Manual mode still requires operator approval for the proposed diagnosis. A Lab-initiated request for a new investigation is a separate integration.
 
 The orchestrator uses a private Codex home so the CLI can refresh its subscription login under the service sandbox. Check the installed session with `env CODEX_HOME="$HOME/.local/share/rsidemo/operations/codex-home" codex login status`. If it needs sign-in, run the same command ending in `codex login`. The controller records reported token usage and pauses on an uncertain invocation after interruption. The allowance is an application spending gate. A subscription returns exact usage after a call, so the final receipt can put the period over its allowance.
 
@@ -61,5 +82,6 @@ The orchestrator uses a private Codex home so the CLI can refresh its subscripti
 2. Start RSI. Match each discovered Studio listener to its effective scheduler root and a healthy observer with a read-only mount. Use a known failed run from one Studio and verify its run ID and observer receipt under the same root.
 3. With a reviewed development candidate, check the evidence, the current policy and the selected mode. Restart the orchestrator while waiting for manual approval. The pending action should retain its identity. A restart after dispatch must never silently issue the same model call again.
 4. Inspect `systemctl --user show rsidemo.slice -p ControlGroup -p CPUQuotaPerSecUSec -p MemoryMax` and the corresponding `cpu.max` and `memory.max` in cgroup v2. Confirm the demo build and dedicated daemon are descendants before interpreting aggregate CPU and RAM in the cockpit.
+5. With the updated Studio and bound Spark worker, start RSI before sending a fresh Stories request. Match the Factory's ingested report digest to the private cockpit receipt. Restart `rsi-orchestrator.service` with the same operations directory and confirm the receipt count is stable. Send a later comparable decode request and confirm its distinct receipt and review disposition. For an RSI-requested reproduction, also check that the Lab mailbox still contains only the original submission for that key.
 
 Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s operations -p 'test_*.py'` from the package to exercise the local implementation.

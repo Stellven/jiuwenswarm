@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import collect
 from local_observer import review
-from ops_state import atomic_json, database_snapshot, stamp
+from ops_state import atomic_json, database_snapshot, read_json, stamp
 
 
 @contextmanager
@@ -87,6 +87,42 @@ def content_hashes(root):
 
 
 class CollectorTests(unittest.TestCase):
+    def test_standalone_requires_named_read_only_observer_matching_root_and_task(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            task = "operator-crossbuild"
+            make_factory(base / "producer", task)
+            factory = (base / "producer/sched-example").rename(base / "producer/factory")
+            reader, journal, _, origin = make_reader(base, "reader", factory, task)
+            with closing(sqlite3.connect(journal)) as db:
+                db.execute("UPDATE runs SET run_id=?,source_home=?", (collect.run_id(origin, task), origin))
+                db.execute("DELETE FROM reports")
+                db.commit()
+            config = base / "instances.json"
+            entry = dict(id="selected", container="reader", standalone_root=str(factory))
+            with patch.dict(os.environ, {"RSI_STUDIO_INSTANCES": str(config)}), (
+                patch.object(collect, "inspect_containers", return_value=([reader], []))
+            ), patch.object(collect, "native_studios", return_value=[]):
+                def discover():
+                    atomic_json(config, {"observers": [entry]})
+                    studios, [observer], failures = collect.topology(base / "operations")
+                    self.assertEqual(studios, [])
+                    return observer, failures
+                observer, failures = discover()
+                self.assertFalse(failures)
+                self.assertEqual(observer["_report_source"]["standalone_observer"], "selected")
+                self.assertEqual(observer["standalone_run"], collect.run_id(origin, task))
+                entry["standalone_root"] = str(factory.parent)
+                self.assertNotIn("standalone_run", discover()[0])
+                entry["standalone_root"] = str(factory)
+                reader["Mounts"][0]["RW"] = True
+                self.assertNotIn("standalone_run", discover()[0])
+                reader["Mounts"][0]["RW"] = False
+                with closing(sqlite3.connect(journal)) as db:
+                    db.execute("DELETE FROM runs")
+                    db.commit()
+                self.assertNotIn("standalone_run", discover()[0])
+
     def test_compose_studio_and_observer_use_the_same_named_volume_subpath(self):
         with tempfile.TemporaryDirectory() as temp:
             volumes = Path(temp)
@@ -140,12 +176,26 @@ class CollectorTests(unittest.TestCase):
                 dict(id="two", url=right, root=str(factories[1]), origin_root=b_home),
             ]))
             ops = root / "operations"
+            (ops / "controller").mkdir(parents=True)
+            (ops / "orchestrator").mkdir()
+            with closing(sqlite3.connect(ops / "controller/journal.sqlite")) as db:
+                db.executescript("""
+                    CREATE TABLE events(seq,id,type,payload);
+                    INSERT INTO events VALUES(1,'start','orchestration_start','{}');
+                """)
+            (ops / "orchestrator/discover").write_text("start", encoding="utf-8")
             existing = content_hashes(factory), content_hashes(state)
             with patch.dict(os.environ, {"RSI_STUDIO_INSTANCES": str(config)}), (
                 patch.object(collect, "inspect_containers", return_value=([a, b], []))
             ), patch.object(collect, "native_studios", return_value=[]):
                 first = collect.publish_status(ops)
                 self.assertTrue(first["discovery"]["healthy"])
+                manifest = read_json(ops / "view/report-sources.json")
+                self.assertEqual((manifest["epoch"], manifest["discovered"]), ("start", first["at"]))
+                self.assertEqual(manifest["sources"], [dict(root=str(factory.resolve()), origin_root=origin, mount=origin,
+                    journal=str(journal.resolve()), observerWorkspace=str(journal.parent.resolve()))
+                    for factory, origin, journal in zip(factories, (a_home, b_home), (a_db, b_db))])
+                self.assertNotIn("journal", first["observers"][0])
                 self.assertEqual([(r["runs"], r["matched"]) for r in first["studios"]], [([a_run], 1), ([b_run], 1)])
                 self.assertEqual(first["observers"][1]["last_report"]["run"], b_run)
                 [failed] = first["failed_runs"]
@@ -169,6 +219,8 @@ class CollectorTests(unittest.TestCase):
                 writable = collect.publish_status(ops)
                 self.assertFalse(writable["observers"][0]["read_only"])
                 self.assertEqual(writable["studios"][0]["matched"], 0)
+                self.assertEqual([row["journal"] for row in read_json(ops / "view/report-sources.json")["sources"]],
+                                 [str(b_db.resolve())])
                 a["Mounts"][0]["RW"] = False
                 recovered = collect.publish_status(ops)
                 self.assertTrue(recovered["discovery"]["healthy"])

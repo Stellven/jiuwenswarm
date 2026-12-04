@@ -5,8 +5,8 @@ import { canonicalJSON, digest } from '../../rsi/records/index.js';
 import { loadSkills } from '../../rsi/skills/index.js';
 import { comparisonKey } from '../../rsi/workflow/evidence.js';
 import { assessOpportunities, artifact, localSignal, prepareAssessmentTarget, reproductionRef } from './assess.js';
-import { createM2ObservationAdapter } from './index.js';
-import { nativeProducer, producerBridge } from './lab-producer.js';
+import { createM2ObservationAdapter, isRetryableReportEvidenceGap } from './index.js';
+import { labRequestId, nativeProducer, producerBridge } from './lab-producer.js';
 import { listReproductions, pollReproduction, submitReproduction } from './reproduction.js';
 
 const same = (a,b) => canonicalJSON(a) === canonicalJSON(b);
@@ -33,12 +33,12 @@ function normalizeGuards(guards = []) {
   });
 }
 
-function reportReader(controller, python) {
+function reportReader(controller, python, {locations, receiptRef, trace:receivedTrace} = {}) {
   return async ({plan, candidate, receipt}) => {
     const {producer, selector} = plan;
-    const adapter = createM2ObservationAdapter({...plan.locations, python, developmentRunIds:plan.approved_run_ids});
+    const adapter = createM2ObservationAdapter({...plan.locations, ...locations, python, developmentRunIds:plan.approved_run_ids});
     // The producer ingests the report. The read-only observer may need another poll.
-    const trace = await adapter.readTrace(producer.run_id);
+    const trace = receivedTrace ?? await adapter.readTrace(producer.run_id);
     const request = trace.requests.find(row => row.request_id === receipt.job_id);
     if (!trace.finished || !request?.report?.artifact) return {status:'awaiting_report', reason:'Waiting for the finished Factory run and ingested report'};
     if (request.report_status !== 'valid' || request.report.artifact.sha256 !== receipt.report_sha256 ||
@@ -52,10 +52,50 @@ function reportReader(controller, python) {
     const pair = {target_ref:plan.target.target_ref, baseline:plan.baseline, measurement:{...selector,
       run_id:producer.run_id, request_id:receipt.job_id, report_sha256:receipt.report_sha256, report_pointer:rows[0].report_pointer}};
     const proof = await reproductionRef(controller, adapter, candidate, {...plan.target, reproduction:pair},
-      {inputsRef:plan.inputs_ref, guards:producer.guards});
-    if (!proof.ref) return {status:/observer receipt/i.test(proof.gap) ? 'awaiting_report' : 'invalid_report', reason:proof.gap};
+      {inputsRef:plan.inputs_ref, guards:producer.guards, receiptRef});
+    if (!proof.ref) {
+      const retryable = receiptRef ? isRetryableReportEvidenceGap(proof.gap) : /observer receipt/i.test(proof.gap);
+      return {status:retryable ? 'awaiting_report' : 'invalid_report', reason:proof.gap};
+    }
     return {reproductionRef:proof.ref};
   };
+}
+
+/** Resolve only an already reserved key against the received Factory trace. */
+export async function resumeReproductionReport({controller, key, locations, python, report, trace}) {
+  const selected = report.packet;
+  const request = trace.requests.find(row => row.request_id === selected.request_id);
+  const operation = controller.refresh().operations[key];
+  const result = (status, reason) => ({key, status, reason});
+  if (!operation || operation.operation !== 'submit_lab_experiment' || !operation.request.args?.plan_ref) {
+    return result('rejected', 'No reserved Factory reproduction owns this report');
+  }
+  const {producer} = controller.store.resolve(operation.request.args.plan_ref).payload.content;
+  if (selected.source_home !== producer.origin_home || selected.run_id !== producer.run_id ||
+      selected.task_id !== producer.task_id || trace.task_id !== producer.task_id ||
+      selected.request_id !== labRequestId(producer.task_id, producer.package_id, key) ||
+      (operation.receipt?.job_id && operation.receipt.job_id !== selected.request_id) ||
+      (operation.request.args.expected_job_id && operation.request.args.expected_job_id !== selected.request_id) ||
+      (operation.receipt?.report_sha256 && operation.receipt.report_sha256 !== selected.artifact.sha256) ||
+      request?.rsi_reproduction !== true || request?.package_id !== producer.package_id ||
+      request?.package?.sha256 !== producer.package_sha256 || request?.contract_sha256 !== producer.contract_sha256 ||
+      request?.admitted_release_digest !== producer.release_digest || request?.report_status !== 'valid' ||
+      request?.report?.artifact?.sha256 !== selected.artifact.sha256 ||
+      request?.report?.observation_id !== selected.observation_id) {
+    return result('rejected', 'Factory report differs from the reserved reproduction, package, release or native receipt');
+  }
+  if (!trace.finished) return result('awaiting_report', 'Waiting for the Factory reproduction run to finish');
+  return pollReproduction({controller, key, reportReader:reportReader(controller, python,
+    {locations:{...locations, originHome:locations.originHome ?? null}, receiptRef:report.ref, trace}), bridge:{
+    async lookup(intent) {
+      // The independently read native Factory trace is the outcome authority.
+      // This lookup has no path to submission or to the native producer.
+      return {idempotency_key:intent.key, state:'found', receipt:{
+        ...intent.request, adapter_version:intent.adapter_version, arguments_used:intent.request,
+        status:'completed', job_id:request.request_id, lab_state:'reported', report_sha256:request.report.artifact.sha256,
+      }};
+    },
+  }});
 }
 
 async function sessionPins(controller, config, mapRef, candidate, producer) {

@@ -64,12 +64,13 @@ def source_receipt(value):
 
 
 class Trace:
-    def __init__(self, db, home, task, verify_files, *, include_results=True):
+    def __init__(self, db, home, task, verify_files, *, include_results=True, max_document_bytes=None):
         self.db = db
         self.home = home
         self.task = task
         self.verify_files = verify_files
         self.include_results = include_results
+        self.max_document_bytes = max_document_bytes
 
     def artifact(self, artifact_id, *, document=False):
         row = self.db.execute(
@@ -89,7 +90,9 @@ class Trace:
         if document or self.verify_files:
             with path.open('rb') as source:
                 if document:
-                    data = source.read()
+                    limit = self.max_document_bytes
+                    data = source.read() if limit is None else source.read(limit + 1)
+                    require(limit is None or len(data) <= limit, f'Artifact document exceeds the read limit: {artifact_id}')
                     computed = digest(data)
                 else:
                     hasher = hashlib.sha256()

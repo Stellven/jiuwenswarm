@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
@@ -130,6 +130,14 @@ export async function createTTFTFixture(t, {
     pair('sched-three', 'task-one'),
   ];
   const reproduction = pair('sched-reproduction', 'reproduction-task', reproductionKey);
+  const observe = () => observeFactory({factoryHome, originHome, workspace:observerWorkspace, python, once:true});
+  const receiveReproduction = async idemKey => {
+    // Retain the old inode while publishing the replacement database.
+    renameSync(join(factoryHome, 'sched-reproduction'), join(directory, 'previous-reproduction'));
+    const received = pair('sched-reproduction', 'reproduction-task', idemKey);
+    await observe();
+    return received.measurement;
+  };
   const measurementMapping = { schema: metric ? 'software-factory-rsi/m2-metric-mapping/1' : ttftMappingSchema, measurements };
   const developmentRunIds = [baseline.run_id, ...measurements.map(pair => pair.measurement.run_id),
     reproduction.measurement.run_id];
@@ -137,11 +145,10 @@ export async function createTTFTFixture(t, {
   const reproductionPath = join(directory, 'reproduction.json');
   writeFileSync(mappingPath, JSON.stringify(measurementMapping));
   writeFileSync(reproductionPath, JSON.stringify(reproduction));
-  const status = await observeFactory({ factoryHome, originHome, workspace: observerWorkspace,
-    python, once: true });
+  const status = await observe();
   if (status.processed_reports !== developmentRunIds.length) {
     throw new Error(`Fixture reports were not observed: ${JSON.stringify(status.last_error)}`);
   }
   return { directory, factoryHome, originHome, observerWorkspace, developmentRunIds, measurementMapping,
-    reproduction, baseline, mandatoryTests: ['output-match'], mappingPath, reproductionPath, python };
+    reproduction, baseline, mandatoryTests: ['output-match'], mappingPath, reproductionPath, python, receiveReproduction };
 }

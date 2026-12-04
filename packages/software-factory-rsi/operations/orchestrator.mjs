@@ -8,6 +8,7 @@ import {affectedSessions,inspectSources} from '../rsi/inspect/index.js';
 import {createRecord,digest} from '../rsi/records/index.js';
 import {diagnosisRequestKey,guidance,reviewedCandidates} from './observer_triage.mjs';
 import {grantAllowance} from './set_allowance.mjs';
+import {ReportHandoff} from './report-handoff.mjs';
 import {openWorkspace,operationsDirectory,publishFile} from './workspace.mjs';
 
 const modes = ['Manual','Autonomous'];
@@ -126,12 +127,12 @@ function verifiedStores(c,state,directory) {
   const at = Date.parse(status?.at);
   if (status?.topology_epoch!==state.start || status?.discovery?.healthy===false ||
       !(at>=Date.parse(state.startedAt)) || Math.abs(now-at)>75_000 ||
-      !Array.isArray(status.studios) || !status.studios.length || !Array.isArray(status.observers) || !status.observers.length ||
+      !Array.isArray(status.studios) || !Array.isArray(status.observers) || !status.observers.length ||
       !status.observers.every(observer=>observer?.read_only===true && observer.running===true && !observer.error &&
         Array.isArray(observer.runs) && (observer.poll===undefined || Math.abs(now-Date.parse(observer.poll))<=75_000))) {
     throw Error(waitForTopology);
   }
-  const stores = new Set();
+  const stores = new Set(status.observers.filter(o=>o.root && o.standalone_run && o.runs.some(r=>r.id===o.standalone_run)).map(o=>o.root));
   for (const studio of status.studios) {
     if (!studio?.root || studio.active===false || studio.error || !Array.isArray(studio.runs)) throw Error(waitForTopology);
     const candidates = status.observers.filter(observer=>observer.root===studio.root && observer.origin_root===studio.origin_root);
@@ -142,6 +143,7 @@ function verifiedStores(c,state,directory) {
     }
     stores.add(studio.root);
   }
+  if (!stores.size) throw Error(waitForTopology);
   return {count:stores.size,at:status.at};
 }
 
@@ -312,13 +314,13 @@ async function review(c,request,guide,{model,authenticate,directory}) {
   }
 }
 
-export async function tick(c,release,{directory,refresh,model=ask,authenticate=model===ask?checkAccount:null}={}) {
+export async function tick(c,release,{directory,refresh,handoff,config,model=ask,authenticate=model===ask?checkAccount:null}={}) {
   try {
     c.refresh();
     const start = settings(c);
     if (!start.start) return {state:'Ready to start'};
-    if (!available(c)) return {state:'Waiting for token allowance'};
     if (!warmed(c,start.start)) {
+      if (!available(c)) return {state:'Waiting for token allowance'};
       const result = refresh ? await refresh(c,start.start) : await prepareWarmup(c,start,directory);
       c.store.transaction(()=>{
         c.refresh();
@@ -328,7 +330,10 @@ export async function tick(c,release,{directory,refresh,model=ask,authenticate=m
       });
     }
     const state = settings(c);
-    if (!available(c) || !warmed(c,state.start)) return {state:'Waiting for verified warmup and token allowance'};
+    if (!warmed(c,state.start)) return {state:'Waiting for verified warmup and token allowance'};
+    // Receipt intake is deterministic and can catch up while Codex is out of allowance.
+    if (handoff) await handoff.poll(c,config,state.start);
+    if (!available(c)) return {state:'Waiting for token allowance'};
     if (!refresh) verifiedStores(c,state,directory);
     const guide = await guidance(c,release);
     const fix = c.store.transaction(()=>{
@@ -355,15 +360,17 @@ export async function tick(c,release,{directory,refresh,model=ask,authenticate=m
   }
 }
 
-function publish(c,directory,state) {
+function publish(c,directory,state,handoff) {
   const logs = c.store.db.prepare("SELECT type,payload FROM events WHERE type GLOB 'orchestration_*' AND json_extract(payload,'$.factory_id')=? ORDER BY seq DESC LIMIT 35")
     .all(c.factoryId).reverse().map(event=>({...JSON.parse(event.payload),type:event.type.slice('orchestration_'.length)}));
-  publishFile(path.join(directory,'orchestrator','status.json'),JSON.stringify({...settings(c),...state,logs,at:new Date(c.now()).toISOString()}));
+  publishFile(path.join(directory,'orchestrator','status.json'),JSON.stringify({...settings(c),...state,logs,
+    reportHandoff:handoff.status(),at:new Date(c.now()).toISOString()}));
 }
 
 async function main() {
   const directory = operationsDirectory();
   const {controller:c,config} = openWorkspace(directory);
+  let handoff;
   try {
     const mode = process.argv[2]??'daemon';
     const release = config.skillRelease??'1';
@@ -374,23 +381,25 @@ async function main() {
       return;
     }
     if (mode!=='daemon') throw Error('Choose daemon or control.');
+    handoff = new ReportHandoff(directory);
     for (;;) {
       const heartbeat = setInterval(()=>{
         const {start} = settings(c);
-        publish(c,directory,{state:warmed(c,start)?'Reviewing diagnosis requests':'Running warmup'});
+        publish(c,directory,{state:warmed(c,start)?'Reviewing diagnosis requests':'Running warmup'},handoff);
       },4000);
       let state;
       try {
-        state = await tick(c,release,{directory});
+        state = await tick(c,release,{directory,handoff,config});
       } catch (error) {
         state = {state:'Waiting: '+error.message.slice(0,260)};
       } finally {
         clearInterval(heartbeat);
       }
-      publish(c,directory,state);
+      publish(c,directory,state,handoff);
       await delay(6000);
     }
   } finally {
+    handoff?.close();
     c.store.close();
   }
 }
