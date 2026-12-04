@@ -208,7 +208,7 @@ def test_node_packet_uses_full_candidate_and_refuses_missing_cited_evidence(stor
     values = dict(measurements=[], issues=[])
     _, candidate = node_check._subject(store, 't', 'evidence', {'refs': {
         'artifact_ids': ['candidate'], 'evidence_ids': [observation['obs_id']]}})
-    packet = checks._node_packet(task, node, context, req, values, {'result': candidate})
+    packet = checks._node_packet(task, node, context, {}, req, values, {'result': candidate})
     assert packet['artifacts']['result']['records'][1]['content'] == content
     assert packet['artifact_sources']['source']['content'] == 'original linked content'
     assert packet['artifact_sources']['source']['sha256'] == source['sha256']
@@ -217,7 +217,7 @@ def test_node_packet_uses_full_candidate_and_refuses_missing_cited_evidence(stor
     assert packet['contract']['briefing'] == context['final']['briefing']
     _, missing = node_check._subject(store, 't', 'evidence', {'refs': {'artifact_ids': ['missing']}})
     with pytest.raises(node_check.ExecutionError, match='missing cited record missing'):
-        checks._node_packet(task, node, context, req, values, {'result': missing})
+        checks._node_packet(task, node, context, {}, req, values, {'result': missing})
 
 
 def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
@@ -257,7 +257,7 @@ def test_node_packet_projects_selected_signoff_measurements(store, monkeypatch):
     req = dict(signoffs={'example.inspector': 'signed'}, subjects={'result': dict(inputs={})},
                candidates=candidates, **binding)
     context = dict(check={'outputs': [output]}, final=dict(outputs=[output], ccs=[]))
-    packet = checks._node_packet(store.get_task('t'), {'node_id': 'build'}, context, req,
+    packet = checks._node_packet(store.get_task('t'), {'node_id': 'build'}, context, {}, req,
                                  dict(measurements=[], issues=[]), {'result': subject})
 
     assert packet['result']['signoffs'] == {'example.inspector': dict(
@@ -359,3 +359,40 @@ def test_operator_source_creation_requires_absent_preimage_and_exact_new_blob(st
     assert chain[0]['preimage_sha256'] == chain[1]['result_sha256']
     versions['feature.h']['base_sha256'] = '0' * 64
     assert len(match_operator_source_edits(store, 't', 'mapper', '/owned', versions)) == 1
+
+
+def test_source_commit_trace_matches_only_the_exact_git_patch(tmp_path):
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(tmp_path), *args])
+
+    git('init')
+    path = tmp_path / 'file.cpp'
+    path.write_text('base\n')
+    git('add', path.name)
+    commit_args = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-m']
+    git(*commit_args, 'base')
+    parent = git('rev-parse', 'HEAD').decode().strip()
+    path.write_text('changed\n')
+    git('add', path.name)
+    git(*commit_args, 'changed')
+    commit = git('rev-parse', 'HEAD').decode().strip()
+    tree = git('rev-parse', 'HEAD^{tree}').decode().strip()
+    status = ''
+    outputs = dict(result=dict(commit=commit, parent=parent, tree=tree, paths=[path.name],
+                               status=status, unneeded='private'))
+    trace = node_check._tool_trace('native-commit-result', dict(cc='2', capability='localcommit',
+                                  call='native-commit', state='succeeded', outputs=outputs),
+                                  source_workbench=True)
+    inspection = node_check._tool_trace('native-inspect-result', dict(
+        cc='2', capability='inspect', state='succeeded',
+        outputs=dict(result=dict(root=str(tmp_path), head=parent, status=' M file.cpp\n',
+                                 files=['private listing']))), source_workbench=True)
+    assert inspection['checkout'] == dict(root=str(tmp_path), head=parent, status=' M file.cpp\n')
+    diff = git('diff', '--binary', '--full-index', '--no-renames', parent, commit)
+    subject = dict(head=parent, diff_sha256=hashlib.sha256(diff).hexdigest())
+    matches = node_check._matching_source_commits(tmp_path, subject, {'tool_results': [trace]})
+    assert matches == [dict(commit=commit, parent=parent, tree=tree, paths=[path.name], status=status,
+                            diff_sha256=subject['diff_sha256'], receipt='native-commit-result',
+                            call='native-commit')]
+    assert node_check._matching_source_commits(
+        tmp_path, dict(subject, diff_sha256='wrong'), {'tool_results': [trace]}) == []

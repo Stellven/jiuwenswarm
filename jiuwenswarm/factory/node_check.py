@@ -1263,7 +1263,9 @@ def _role_prompt(role, packet):
                    'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
                    'For Source Workbench, file_versions contains base and candidate SHA256 and Git-measured '
                    'line counts after applying the exact patch in a private checkout. Use those counts for '
-                   'mechanical line totals. '
+                   'mechanical line totals. A matching_source_commits row confirms that the native localcommit '
+                   'receipt identifies the checked base, tree and exact parent-relative patch bytes. '
+                   'Use this host Git measurement for commit linkage without an actor-exported patch. '
                    'Read and edit receipts describe the file at the time of that call. Account for later writes '
                    'when comparing a receipt with the final candidate. A carried_source observation proves how '
                    'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
@@ -1278,6 +1280,7 @@ def _role_prompt(role, packet):
                    'Judge the combined outputs against every substantive node criterion. Interpret scope from '
                    'the brief and inputs. Use capsule sign-offs, artifacts, and host measurements to verify claims. '
                    'Trace receipts identify calls and jobs; historical findings apply to their original candidate. '
+                   'A matching_source_commits row binds a native localcommit receipt to this exact reviewed patch. '
                    'Issue the blocking verdict for this candidate map. This verdict fulfills the review lifecycle '
                    'requirement; the host records it and requires a current pass before closure. '
                    'Accept evidence in any form the contract allows. Fail on missing required evidence. For each '
@@ -1614,6 +1617,12 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 inputs = (result.get('provenance') or {}).get('inputs')
                 if isinstance(inputs, dict):
                     receipt['requested_file'] = _trace_fields(inputs, ('path', 'expected_sha256', 'result_sha256'))
+            if source_workbench and result.get('state') == 'succeeded':
+                output = (result.get('outputs') or {}).get('result')
+                if isinstance(output, dict) and result.get('capability') == 'inspect':
+                    receipt['checkout'] = _trace_fields(output, ('root', 'head', 'tree', 'status'))
+                elif isinstance(output, dict) and result.get('capability') == 'localcommit':
+                    receipt['commit'] = _trace_fields(output, ('commit', 'parent', 'tree', 'paths', 'status'))
             break
         if 'isError' in result:
             receipt['tool_error'] = result['isError']
@@ -1626,6 +1635,31 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 break
             result = content[0].get('text')
     return receipt
+
+
+def _matching_source_commits(checkout, subject, traces):
+    """Bind native commit receipts to the checked patch using the Git objects."""
+    matches = []
+    for receipt in traces['tool_results']:
+        recorded = receipt.get('commit')
+        if not recorded or recorded.get('parent') != subject['head']:
+            continue
+        commit = recorded.get('commit', '')
+        if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit):
+            continue
+        try:
+            if _git(checkout, 'rev-list', '--parents', '-n', '1', commit).split() != [commit, subject['head']]:
+                continue
+            if _git(checkout, 'rev-parse', commit + '^{tree}') != recorded.get('tree'):
+                continue
+            patch = _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff',
+                         '--no-textconv', subject['head'], commit, binary=True)
+        except CheckError:
+            continue  # A previously retained commit may be absent from this checkout.
+        if _sha(patch) == subject['diff_sha256']:
+            matches.append(dict(**recorded, diff_sha256=subject['diff_sha256'], receipt=receipt['call_id'],
+                                call=receipt.get('call')))
+    return matches
 
 
 def _checker_trace_view(traces, cc_id, pin):
@@ -2403,6 +2437,8 @@ class NodeChecks:
                                capture_output=True)
                 versions = _source_file_versions(target)
                 outputs[name]['file_versions'] = versions
+                if commits := _matching_source_commits(inputs['checkout'], subjects[name], traces):
+                    outputs[name]['matching_source_commits'] = commits
                 carry = _carried_source_trace(self.store, task['task_id'], node, target, versions)
                 if carry:
                     outputs[name]['carried_source'] = carry
@@ -2576,6 +2612,11 @@ class NodeChecks:
         final = context['final']
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {cc: c['step_claim'] for cc, c in signed.items()})
+        for name, subject in subjects.items():
+            if subject['kind'] == 'diff':
+                checkout = req['subjects'][name]['inputs']['checkout']
+                if commits := _matching_source_commits(checkout, subject, traces):
+                    subject['matching_source_commits'] = commits
         enrolled = {}
         for name, entry in binding.get('inputs', {}).items():
             pin = entry.get('enrollment')
