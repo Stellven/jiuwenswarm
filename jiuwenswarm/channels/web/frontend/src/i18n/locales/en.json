@@ -5470,6 +5470,50 @@
       "pause": "Pause",
       "resume": "Resume",
       "openInspector": "Open Evidence Inspector →",
+      "activity": {
+        "title": "Run activity",
+        "record": "Download run record",
+        "elapsed": "Run elapsed",
+        "all": "All events",
+        "node": "Node",
+        "called": "Actual CC calls",
+        "empty": "No activity recorded for this node yet.",
+        "time": "Time",
+        "event": "Event",
+        "state": "Outcome",
+        "duration": "Duration",
+        "receipt": "Receipt",
+        "unavailable": "Activity could not be loaded.",
+        "events": {
+          "scheduler_turn": "Scheduler opened a turn",
+          "scheduler_turn_outcome": "Scheduler turn ended",
+          "node_contract_final": "Final contract admitted",
+          "node_final_revision": "Final contract revised",
+          "node_dispatch_binding": "Dispatch bound",
+          "taskgraph_patch": "Task graph updated",
+          "capsule_checker": "Capsule checker",
+          "host_output_check": "Host output check",
+          "node_verifier": "Independent node verifier",
+          "node_check_request": "Check requested"
+        }
+      },
+      "taskGraph": {
+        "boundCcs": "CCs bound by scheduler",
+        "title": "Task graph",
+        "dependencies": "Task graph dependencies",
+        "dependsOn": "Depends on {{nodes}}",
+        "none": "no preceding nodes",
+        "states": {
+          "pending": "Waiting",
+          "ready": "Ready",
+          "running": "Running",
+          "done": "Complete",
+          "failed": "Failed",
+          "blocked": "Blocked",
+          "held": "Held",
+          "skipped": "Skipped"
+        }
+      },
       "frontier": {
         "title": "Scheduler Frontier (next_work)",
         "toFinalize": "Ready to Finalize",

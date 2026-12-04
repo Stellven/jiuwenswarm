@@ -564,10 +564,31 @@ export const intentApi = {
     }),
 };
 
+export type ScheduledRunActivity = {
+  started: number;
+  ended: number | null;
+  events: {
+    id: string;
+    time: number;
+    seconds?: number | null;
+    node_id?: string | null;
+    kind: string;
+    label: string;
+    state?: string | null;
+    subject?: string | null;
+    reason?: string | string[] | null;
+    receipt?: string | null;
+    change?: { path?: string; replacements?: { old: string; new: string }[] };
+  }[];
+};
+
 export const schedulerApi = {
   environment: () => fetchJson<SchedulerEnvironment>('/api/factory/scheduler', '/environment'),
   runs: () => fetchJson<{ runs: ScheduledRunSummary[]; active_controllers: string[] }>('/api/factory/scheduler', '/runs'),
   detail: (runId: string) => fetchJson<ScheduledRunDetail>('/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}`),
+  activity: (runId: string) => fetchJson<ScheduledRunActivity>(
+    '/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}/activity`,
+  ),
   runRecordUrl: (runId: string) =>
     `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/run-record?download=true`,
   initFromPlan: (

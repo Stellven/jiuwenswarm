@@ -34,6 +34,7 @@ from jiuwenswarm.factory import (
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.redact import sanitize
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import read_json_body
+from jiuwenswarm.gateway.channel_manager.web.factory_run_activity import activity
 
 DEV_PROXY_PORT = '5175'  # the local web port: the dev proxy forwards from it to a loopback backend
 
@@ -583,6 +584,15 @@ class FactorySchedulerService:
             ctrl.store.close()
         return sanitize(doc)
 
+    def run_activity(self, run_id: str) -> dict[str, Any]:
+        folder, tid, _ = self._resolve(run_id)
+        ctrl = Controller(folder)
+        try:
+            node_ids = {node['node_id'] for node in taskgraph.plan_get(ctrl.store, tid).get('nodes', [])}
+            return sanitize(activity(ctrl.store, tid, node_ids))
+        finally:
+            ctrl.store.close()
+
     def detail(self, run_id: str) -> dict[str, Any]:
         folder, tid, meta = self._resolve(run_id)
         handoff_graph = _read_json(folder / 'planner_handoff' / 'graph.json') or {}
@@ -824,6 +834,10 @@ def attach_scheduler_routes(
     @app.get(PREFIX + '/runs/{run_id}')
     async def detail(run_id: str):
         return await call(service.detail, run_id)
+
+    @app.get(PREFIX + '/runs/{run_id}/activity')
+    async def run_activity(run_id: str):
+        return await call(service.run_activity, run_id)
 
     @app.get(PREFIX + '/runs/{run_id}/run-record')
     async def run_record_route(run_id: str, download: bool = False):

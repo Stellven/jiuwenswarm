@@ -5466,6 +5466,50 @@
       "pause": "暂停",
       "resume": "恢复",
       "openInspector": "打开完整证据检视器 →",
+      "activity": {
+        "title": "运行活动",
+        "record": "下载运行记录",
+        "elapsed": "运行耗时",
+        "all": "全部事件",
+        "node": "节点",
+        "called": "实际 CC 调用",
+        "empty": "此节点暂无活动记录。",
+        "time": "时间",
+        "event": "事件",
+        "state": "结果",
+        "duration": "耗时",
+        "receipt": "凭证",
+        "unavailable": "无法加载活动。",
+        "events": {
+          "scheduler_turn": "调度器开启轮次",
+          "scheduler_turn_outcome": "调度轮次结束",
+          "node_contract_final": "最终合约已准入",
+          "node_final_revision": "最终合约已修订",
+          "node_dispatch_binding": "已绑定调度",
+          "taskgraph_patch": "任务图已更新",
+          "capsule_checker": "胶囊检查器",
+          "host_output_check": "主机输出检查",
+          "node_verifier": "独立节点验证器",
+          "node_check_request": "已请求检查"
+        }
+      },
+      "taskGraph": {
+        "boundCcs": "调度器绑定的 CC",
+        "title": "任务图",
+        "dependencies": "任务图依赖关系",
+        "dependsOn": "依赖 {{nodes}}",
+        "none": "无前置节点",
+        "states": {
+          "pending": "等待中",
+          "ready": "已就绪",
+          "running": "运行中",
+          "done": "已完成",
+          "failed": "失败",
+          "blocked": "受阻",
+          "held": "已暂停",
+          "skipped": "已跳过"
+        }
+      },
       "frontier": {
         "title": "调度前沿队列 (next_work)",
         "toFinalize": "待终态收敛",

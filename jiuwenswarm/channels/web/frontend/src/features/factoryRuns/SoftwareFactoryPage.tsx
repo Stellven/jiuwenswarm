@@ -47,8 +47,8 @@ import {
   type SchedulerEnvironment,
   type SchedulerMode,
 } from './softwareFactoryApi';
-import { GraphViewer } from './views/GraphViewer';
-import { detectGraph } from './views/graphModel';
+import { SchedulerActivity } from './SchedulerActivity';
+import { ScheduledTaskGraph } from './ScheduledTaskGraph';
 import './factoryRuns.css';
 import './planner/planner.css';
 import './softwareFactory.css';
@@ -1382,7 +1382,6 @@ function SchedulerStage({
     }
   };
 
-  const graphModel = useMemo(() => (detail?.graph ? detectGraph(detail.graph) : null), [detail?.graph]);
   const selectedNode: ScheduledNodeView | undefined = useMemo(
     () => detail?.nodes.find((n) => n.node_id === selectedNodeId),
     [detail?.nodes, selectedNodeId],
@@ -1660,6 +1659,129 @@ function SchedulerStage({
                 </div>
               </div>
             </div>
+
+            <ScheduledTaskGraph
+              nodes={detail.nodes}
+              selectedId={selectedNodeId}
+              onSelect={(id) => {
+                setSelectedNodeId(id);
+                setLiveBrief(null);
+              }}
+            />
+
+            <SchedulerActivity
+              runId={detail.run_id}
+              nodes={detail.nodes}
+              selectedId={selectedNodeId}
+              running={detail.controller_running}
+            />
+
+            {selectedNode && (
+              <div className="sf-card" data-testid="sf-scheduler-node-inspector">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>
+                      {t('softwareFactory.scheduler.diffTitle')} · <code>{selectedNode.node_id}</code>
+                    </h3>
+                    {selectedNode.rationale && (
+                      <p className="factory-muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
+                        {selectedNode.rationale}
+                      </p>
+                    )}
+                  </div>
+                  <span className={`planner-badge ${selectedNode.finalized ? 'is-good' : 'is-info'}`}>
+                    {selectedNode.finalized ? 'stage: final (admitted)' : 'stage: preliminary'}
+                  </span>
+                </div>
+
+                {selectedNode.bound_ccs.length > 0 && (
+                  <div style={{ marginBottom: 14 }}>
+                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      {t('softwareFactory.scheduler.taskGraph.boundCcs')}
+                    </strong>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {selectedNode.bound_ccs.map((ccId) => {
+                        const cname = capsuleNameById.get(ccId);
+                        const ver = selectedNode.cc_versions[ccId];
+                        return cname ? (
+                          <a key={ccId} href={capsuleHref(cname)} className="planner-badge is-good">
+                            {ccId}
+                            {ver ? `@${ver}` : ''} <ExternalLink size={11} aria-hidden />
+                          </a>
+                        ) : (
+                          <span key={ccId} className="planner-badge is-good">
+                            {ccId}
+                            {ver ? `@${ver}` : ''}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {selectedNode.diff && selectedNode.diff.length > 0 && (
+                  <div style={{ marginBottom: 14 }}>
+                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      {t('softwareFactory.scheduler.fieldDiff')}
+                    </strong>
+                    <table className="sf-diff-table" data-testid="sf-scheduler-diff-table">
+                      <thead>
+                        <tr>
+                          <th>Path</th>
+                          <th>Preliminary (Before)</th>
+                          <th>Admitted Final (After)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selectedNode.diff.map((entry, idx) => (
+                          <tr key={`${entry.path}-${idx}`}>
+                            <td><code>{entry.path}</code></td>
+                            <td><code>{JSON.stringify(entry.before)}</code></td>
+                            <td><code>{JSON.stringify(entry.after)}</code></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {lastFinalizeResult && lastFinalizeResult.node_id === selectedNode.node_id && lastFinalizeResult.preview_only && (
+                  <div style={{ marginBottom: 14 }}>
+                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      Preview Proposal (Uncommitted)
+                    </strong>
+                    <div className={lastFinalizeResult.validated ? 'factory-muted' : 'factory-error'} style={{ fontSize: 12, marginBottom: 6 }}>
+                      {lastFinalizeResult.validated
+                        ? 'Host draft (the planner contract with its eligible capsules bound) passes admission; nothing is admitted: the scheduler agent writes the final'
+                        : `Host draft would be refused: ${(lastFinalizeResult.problems ?? []).join('; ')}`}
+                    </div>
+                    <pre className="sf-code-block">{JSON.stringify(lastFinalizeResult.proposal, null, 2)}</pre>
+                  </div>
+                )}
+
+                {selectedNode.refusals.length > 0 && (
+                  <div className="factory-error" style={{ marginBottom: 12 }}>
+                    <strong>Refusals ({selectedNode.refusals.length}):</strong>
+                    <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                      {selectedNode.refusals.map((ref) => (
+                        <li key={ref.id}>
+                          {ref.problems.join('; ')}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {liveBrief && (
+                  <details open>
+                    <summary style={{ fontSize: 12.5, fontWeight: 600, cursor: 'pointer', marginBottom: 6 }}>
+                      {t('softwareFactory.scheduler.briefTitle')}
+                    </summary>
+                    <pre className="sf-code-block">{JSON.stringify(liveBrief, null, 2)}</pre>
+                  </details>
+                )}
+              </div>
+            )}
 
             {finalOutputs && (
               <div className="sf-card" data-testid="sf-scheduler-final-outputs">
@@ -2165,121 +2287,6 @@ function SchedulerStage({
               </div>
             </div>
 
-            {selectedNode && (
-              <div className="sf-card" data-testid="sf-scheduler-node-inspector">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>
-                      {t('softwareFactory.scheduler.diffTitle')} · <code>{selectedNode.node_id}</code>
-                    </h3>
-                    {selectedNode.rationale && (
-                      <p className="factory-muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
-                        {selectedNode.rationale}
-                      </p>
-                    )}
-                  </div>
-                  <span className={`planner-badge ${selectedNode.finalized ? 'is-good' : 'is-info'}`}>
-                    {selectedNode.finalized ? 'stage: final (admitted)' : 'stage: preliminary'}
-                  </span>
-                </div>
-
-                {selectedNode.bound_ccs.length > 0 && (
-                  <div style={{ marginBottom: 14 }}>
-                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                      {t('softwareFactory.scheduler.boundCcs')}
-                    </strong>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      {selectedNode.bound_ccs.map((ccId) => {
-                        const cname = capsuleNameById.get(ccId);
-                        const ver = selectedNode.cc_versions[ccId];
-                        return cname ? (
-                          <a key={ccId} href={capsuleHref(cname)} className="planner-badge is-good">
-                            {ccId}
-                            {ver ? `@${ver}` : ''} <ExternalLink size={11} aria-hidden />
-                          </a>
-                        ) : (
-                          <span key={ccId} className="planner-badge is-good">
-                            {ccId}
-                            {ver ? `@${ver}` : ''}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {selectedNode.diff && selectedNode.diff.length > 0 && (
-                  <div style={{ marginBottom: 14 }}>
-                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                      {t('softwareFactory.scheduler.fieldDiff')}
-                    </strong>
-                    <table className="sf-diff-table" data-testid="sf-scheduler-diff-table">
-                      <thead>
-                        <tr>
-                          <th>Path</th>
-                          <th>Preliminary (Before)</th>
-                          <th>Admitted Final (After)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedNode.diff.map((entry, idx) => (
-                          <tr key={`${entry.path}-${idx}`}>
-                            <td><code>{entry.path}</code></td>
-                            <td><code>{JSON.stringify(entry.before)}</code></td>
-                            <td><code>{JSON.stringify(entry.after)}</code></td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {lastFinalizeResult && lastFinalizeResult.node_id === selectedNode.node_id && lastFinalizeResult.preview_only && (
-                  <div style={{ marginBottom: 14 }}>
-                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                      Preview Proposal (Uncommitted)
-                    </strong>
-                    <div className={lastFinalizeResult.validated ? 'factory-muted' : 'factory-error'} style={{ fontSize: 12, marginBottom: 6 }}>
-                      {lastFinalizeResult.validated
-                        ? 'Host draft (the planner contract with its eligible capsules bound) passes admission; nothing is admitted: the scheduler agent writes the final'
-                        : `Host draft would be refused: ${(lastFinalizeResult.problems ?? []).join('; ')}`}
-                    </div>
-                    <pre className="sf-code-block">{JSON.stringify(lastFinalizeResult.proposal, null, 2)}</pre>
-                  </div>
-                )}
-
-                {selectedNode.refusals.length > 0 && (
-                  <div className="factory-error" style={{ marginBottom: 12 }}>
-                    <strong>Refusals ({selectedNode.refusals.length}):</strong>
-                    <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                      {selectedNode.refusals.map((ref) => (
-                        <li key={ref.id}>
-                          {ref.problems.join('; ')}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {liveBrief && (
-                  <details open>
-                    <summary style={{ fontSize: 12.5, fontWeight: 600, cursor: 'pointer', marginBottom: 6 }}>
-                      {t('softwareFactory.scheduler.briefTitle')}
-                    </summary>
-                    <pre className="sf-code-block">{JSON.stringify(liveBrief, null, 2)}</pre>
-                  </details>
-                )}
-              </div>
-            )}
-
-            {graphModel && (
-              <div className="sf-card">
-                <h3 style={{ margin: '0 0 10px', fontSize: 14 }}>Scheduled TaskGraph DAG</h3>
-                <div className="factory-planner-graph">
-                  <GraphViewer graph={graphModel} />
-                </div>
-              </div>
-            )}
           </>
         )}
       </section>
