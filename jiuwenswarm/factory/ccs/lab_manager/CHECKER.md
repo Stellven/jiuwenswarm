@@ -15,3 +15,5 @@
 **Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
 
 The native `check` tool takes `operation`, the original actor inputs (`source`), and the complete output ports (`product`). Check the returned lab report against its retained evidence, including each cited file digest. Supported capsule checks are `report` (`report_file_digests`).
+
+For a retained reference report, use the passing reference_report check to bind the reference request and its original report files. Record the reference and candidate request IDs separately.

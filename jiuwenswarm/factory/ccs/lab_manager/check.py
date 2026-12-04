@@ -6,10 +6,32 @@ from pathlib import Path
 from jiuwenswarm.factory.store import Store, FactoryError, NotFound
 
 
-RULES = {'report': 'report_file_digests'}
+RULES = {'report': 'report_file_digests', 'reference_report': 'reference_report_file_digests'}
+
+
+def reconstruct_reference(source, store, task):
+    record = store.read(task, source['reference_id'])
+    if record['kind'] != 'lab_reference_report':
+        raise ValueError('reference must be a retained Lab reference report')
+    envelope = json.loads(store.artifact_bytes(task, record['source_artifacts'][0]))
+    report = envelope['report']
+    request_id = record['values']['request_id']
+    if not (envelope['request_id'] == report['request_id'] == request_id and
+            envelope['state'] == 'reported' and envelope['valid'] and report['valid']):
+        raise ValueError('reference request identity or validity differs from the retained report')
+    files = []
+    for entry in report['files']:
+        artifact = store.read(task, entry['artifact_id'])
+        if (entry['artifact_id'] not in record['source_artifacts'] or
+                (artifact['sha256'], artifact['size']) != (entry['sha256'], entry['size'])):
+            raise ValueError('reference report file differs from the retained digest or size')
+        files.append({key: entry[key] for key in ('name', 'size', 'sha256')})
+    return dict(result=dict(request_id=request_id, verdict=report['verdict'], files=files))
 
 
 def reconstruct(operation, source, product, store, task):
+    if operation == 'reference_report':
+        return reconstruct_reference(source, store, task)
     request = source['request_id']
     ref = request + ':report'
     record = store.read(task, ref)

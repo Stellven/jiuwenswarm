@@ -22,7 +22,7 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   check:
-    does: Check the returned lab report against its retained evidence, including each cited file digest.
+    does: Check a returned Lab report or retained reference report against its cited file digests.
     using: check
     takes:
       operation:
@@ -30,6 +30,7 @@ capabilities:
         schema:
           enum:
           - report
+          - reference_report
       source:
         kind: json
         description: Original actor input ports.
