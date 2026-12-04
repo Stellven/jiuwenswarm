@@ -277,12 +277,13 @@ const decodeLatency = {
   quantity: 'decode_ms_per_token', unit: 'ms/token', boundary: 'server_eval_decode',
   aggregation: 'single', direction: 'lower',
 };
+const clientDecode = { ...decodeThroughput, quantity: 'decode', boundary: 'client_first_to_last_streamed_token_id' };
 const sampledPeakMemory = {
   quantity: 'sampled_peak_memory_bytes', unit: 'bytes', boundary: 'engine_process_group_during_measurement',
   aggregation: 'single', direction: 'lower',
 };
 
-for (const metric of [decodeThroughput, decodeLatency, sampledPeakMemory]) {
+for (const metric of [decodeThroughput, clientDecode, decodeLatency, sampledPeakMemory]) {
   test(`reviewed ${metric.quantity} uses the frozen reported statistic and measurement boundary`, async t => {
     const options = await createTTFTFixture(t, { metric });
     const adapter = createM2ObservationAdapter(options);
@@ -313,6 +314,13 @@ for (const metric of [decodeThroughput, decodeLatency, sampledPeakMemory]) {
     await assert.rejects(adapter.readComparison(pair), /conditions differ/i);
   });
 }
+
+test('client decode rejects an unlabelled aggregate that differs from its raw median', async t => {
+  const options = await createTTFTFixture(t, { metric: clientDecode, editReport: body => {
+    body.results[0].value = 999;
+  } });
+  await assert.rejects(createM2ObservationAdapter(options).readComparison(options.reproduction), /differs from the recorded samples/);
+});
 
 test('decode requires an actual matching source statistic and usable samples', async t => {
   const options = await createTTFTFixture(t, { metric: decodeLatency, editReport: body => {

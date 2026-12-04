@@ -17,14 +17,21 @@ const approvedMetrics = deepFreeze([
     quantity: 'decode_tokens_per_second', unit: 'tokens/s', boundary: 'server_decode_after_first_token',
     aggregation: 'median', direction: 'higher',
   } },
+  { label: 'Client streamed decode throughput', semantics: {
+    quantity: 'decode', unit: 'tokens/s', boundary: 'client_first_to_last_streamed_token_id',
+    aggregation: 'median', direction: 'higher',
+  } },
   { label: 'Sampled engine process group peak memory', semantics: {
     quantity: 'sampled_peak_memory_bytes', unit: 'bytes', boundary: 'engine_process_group_during_measurement',
     aggregation: 'single', direction: 'lower',
   } },
 ]);
+export const opportunityMetricPolicyPin = digest(approvedMetrics);
 export function isOpportunityMetric({ metric, unit }) {
-  return approvedMetrics.some(({semantics}) => semantics.quantity === metric && semantics.unit === unit);
+  return Boolean(opportunityMetric(metric, unit));
 }
+export const opportunityMetric = (quantity, unit) =>
+  approvedMetrics.find(({semantics}) => semantics.quantity === quantity && semantics.unit === unit)?.semantics;
 const semanticFields = Object.keys(ttft);
 const referenceFields = ['hardware_ref', 'environment_ref', 'workload_ref', 'protocol_ref', 'model_ref'];
 const sha256 = /^[a-f0-9]{64}$/;
@@ -210,7 +217,10 @@ export function measuredMetric(result, semantics, conditions, name) {
     `${name} contains invalid measured samples`);
   require(result.statistic === aggregation || (aggregation === 'median' && !Object.hasOwn(result, 'statistic')),
     `${name} source statistic differs from the reviewed ${aggregation}`);
-  require(!Object.hasOwn(result, 'value') || (result.statistic === aggregation && valid(result.value)),
+  // The MiMo runner emits its median alongside raw samples without a statistic label.
+  // Verify that redundant value against the samples below.
+  const sampledDecode = semantics.quantity === 'decode' && samples.length > 0 && !Object.hasOwn(result, 'statistic');
+  require(!Object.hasOwn(result, 'value') || ((result.statistic === aggregation || sampledDecode) && valid(result.value)),
     `${name} aggregate has no valid, explicitly reported ${aggregation} value`);
   require(samples.length || Object.hasOwn(result, 'value'), `${name} has no measured ${aggregation} value or raw samples`);
   require(aggregation !== 'single' || samples.length <= 1, `${name} contains multiple samples for a single observation`);

@@ -13,6 +13,7 @@ import { Controller } from '../rsi/core/index.js';
 import { createRecord, digest } from '../rsi/records/index.js';
 import { Store } from '../rsi/store/index.js';
 import { decideReport, reportDecisionSignature } from './report-decision.mjs';
+import { compareSealedArms } from './report-comparison.mjs';
 
 const decode = {quantity:'decode_ms_per_token', unit:'ms/token', boundary:'server_eval_decode',
   aggregation:'single', direction:'lower'};
@@ -21,10 +22,10 @@ const throughput = {quantity:'decode_tokens_per_second', unit:'tokens/s', bounda
 const cost = {tokens:10, model_calls:0, spark_time_h:0.1, hidden_loop_queries:0};
 const deadline = '2098-01-01T00:00:00Z';
 
-async function setup(t, metric, {relocated = false, editReport} = {}) {
+async function setup(t, metric, {relocated = false, ...fixtureOptions} = {}) {
   let store;
   t.after(() => store?.close());
-  const f = await createTTFTFixture(t, {metric, editReport});
+  const f = await createTTFTFixture(t, {metric, ...fixtureOptions});
   const directory = join(f.directory,'ops');
   const factoryPath = join(f.directory,'checkout');
   const hostRoot = relocated ? join(f.directory,'relocated') : f.factoryHome;
@@ -101,6 +102,91 @@ test('verified decode report is reconsidered after an exact review arrives acros
   assert.equal(result.opportunity_refs.length,1);
   assert.deepEqual(await decideReport(args),result);
   assert.equal(options.controller.store.events({type:'observer_assessment_reviewed'}).length,1);
+});
+
+test('client-streamed decode opens an opportunity with reviewed recurrence and an independent reproduction', async t => {
+  const metric = {...throughput,quantity:'decode',boundary:'client_first_to_last_streamed_token_id'};
+  const {options,review,receipt,writeReview} = await setup(t,metric,{editReport: body => {
+    const cell = body.results[0];
+    cell.value = cell.samples[1];
+  }});
+  const report = await receipt(review.mapping.measurements[0].measurement);
+  assert.equal((await decideReport({...options,report})).status,'needs_evidence');
+  writeReview(report,review);
+  const decision = await decideReport({...options,report});
+  assert.equal(decision.status,'assessed',decision.reason);
+  assert.equal(decision.opportunity_refs.length,1);
+});
+
+test('orchestrator records paired decode from a sealed contract once across restart without a review file', async t => {
+  const metric = {...throughput,quantity:'decode',boundary:'client_first_to_last_streamed_token_id'};
+  const {options,review,reopen,receipt} = await setup(t,metric,{
+    editPackage(pkg) {
+      pkg.contract.document = {arms:[{id:'A',role:'baseline'},{id:'C3',role:'candidate'}],
+        measurement:{metrics:{decode:{better:'higher',unit:'tokens/s'}}}};
+      pkg.lab_task.tests = [{...pkg.lab_task.tests[0], arms:['A','C3']}];
+    },
+    editReport(body) {
+      body.results.push({...body.results[0],arm:'A',samples:[6,7,8],value:7});
+    },
+  });
+  const report = await receipt(review.mapping.measurements[0].measurement);
+  const result = await decideReport({...options,report});
+  assert.equal(result.status,'observed',result.reason);
+  const controller = reopen();
+  const {comparisons, receipt_ref} = controller.store.resolve(result.comparison_refs[0]).payload.content;
+  assert.deepEqual(receipt_ref, report.ref);
+  assert.deepEqual(comparisons[0].baseline,{arm:'A',pointer:'/body/results/1',value:7});
+  assert.deepEqual(comparisons[0].candidate,{arm:'C3',pointer:'/body/results/0',value:10});
+  assert.deepEqual(await decideReport({...options,controller,report}),result);
+  assert.equal(controller.store.events({type:'observer_assessment_reviewed'}).length,0);
+  const adapter = createM2ObservationAdapter({factoryHome:options.source.root, originHome:options.source.origin_root,
+    observerWorkspace:options.source.observerWorkspace, python:options.source.python, developmentRunIds:[report.packet.run_id]});
+  const request = (await adapter.readTrace(report.packet.run_id)).requests[0];
+  const ambiguous = structuredClone(request);
+  ambiguous.report.results.push({...ambiguous.report.results[0]});
+  assert.match(compareSealedArms(ambiguous).reason,/ambiguous/);
+  const wrongWorkload = structuredClone(request);
+  wrongWorkload.report.results[1].request = 'different-input';
+  assert.equal(compareSealedArms(wrongWorkload).comparisons.length,0);
+  request.comparison_plan.tests[0].compare = {base:'C3',candidate:'A'};
+  assert.match(compareSealedArms(request).reason,/unambiguous baseline/);
+});
+
+test('one standing scope resolves fresh report identities and evaluates the opening gates for multiple receipts', async t => {
+  const {options,review,receipt,reopen} = await setup(t,throughput);
+  const reports = await Promise.all(review.mapping.measurements.slice(0,2).map(pair => receipt(pair.measurement)));
+  const scoped = structuredClone(review);
+  for (const pair of [...scoped.mapping.measurements,scoped.targets[0].reproduction]) {
+    for (const cell of [pair.measurement,pair.baseline]) {
+      delete cell.report_pointer;
+      delete cell.report_sha256;
+      delete cell.request_id;
+    }
+  }
+  const template = scoped.mapping.measurements[0];
+  scoped.mapping.measurements = [template];
+  scoped.development_run_ids = [template.baseline.run_id, scoped.targets[0].reproduction.measurement.run_id];
+  delete template.measurement.run_id;
+  template.measurement.task_ids = ['task-one','task-two'];
+  const dir = join(options.directory,'comparison-scopes');
+  mkdirSync(dir,{recursive:true});
+  const contract = reports[0].packet.contract_sha256;
+  const file = join(dir,contract+'.json');
+  const publish = () => writeFileSync(file,JSON.stringify({schema:'software-factory-rsi/m2-comparison-scope/1',
+    contract_sha256:contract,development_source_root:options.source.origin_root,review:scoped}));
+  publish();
+  const first = await decideReport({...options,report:reports[0]});
+  assert.equal(first.status,'assessed',first.reason);
+  assert.equal(first.opportunity_refs.length,1);
+  const controller = reopen();
+  const second = await decideReport({...options,controller,report:reports[1]});
+  assert.deepEqual(second.opportunity_refs,first.opportunity_refs);
+  const pin = await reportDecisionSignature({...options,controller,report:reports[0]});
+  scoped.mapping.measurements[0].measurement.lab.name = 'another-spark';
+  publish();
+  assert.notEqual(await reportDecisionSignature({...options,controller,report:reports[0]}),pin);
+  assert.match((await decideReport({...options,controller,report:reports[0]})).reason,/exact incoming/);
 });
 
 test('a smoke report remains an observation without a governed measurement', async t => {

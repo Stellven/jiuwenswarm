@@ -1,17 +1,18 @@
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { assessOpportunities } from '../integrations/m2/assess.js';
+import { artifact, assessOpportunities } from '../integrations/m2/assess.js';
 import { createM2ObservationAdapter, isRetryableReportEvidenceGap } from '../integrations/m2/index.js';
 import { labRequestId } from '../integrations/m2/lab-producer.js';
 import { observerDatabase } from '../integrations/m2/observer.js';
 import { withObserverSnapshot } from '../integrations/m2/observer-store.js';
 import { resumeReproductionReport } from '../integrations/m2/reproduction-host.js';
 import { listReproductions } from '../integrations/m2/reproduction.js';
-import { isOpportunityMetric } from '../integrations/m2/ttft.js';
+import { isOpportunityMetric, opportunityMetricPolicyPin } from '../integrations/m2/ttft.js';
 import { sameRef } from '../rsi/adapters/index.js';
 import { digest } from '../rsi/records/index.js';
 import { checkOpportunityBudget } from '../rsi/workflow/evidence.js';
+import { compareSealedArms, resolveScope } from './report-comparison.mjs';
 
 const observedSchema = 'software-factory-rsi/observed-report/1';
 const reportReviewSchema = 'software-factory-rsi/m2-report-review/1';
@@ -40,8 +41,7 @@ function matchingJobs(controller, packet) {
   });
 }
 
-async function readReview(directory, report) {
-  const file = join(directory, 'report-reviews', `${report.ref.sha256}.json`);
+async function readDefinition(file) {
   let handle;
   try {
     const candidate = await lstat(file);
@@ -61,21 +61,7 @@ async function readReview(directory, report) {
     let definition;
     try { definition = JSON.parse(body); }
     catch { return {signature, error:'Report review contains invalid JSON'}; }
-    const {packet, ref} = report;
-    const {review} = definition ?? {};
-    if (definition?.schema !== reportReviewSchema || !sameRef(ref, definition.receipt_ref) ||
-        review?.schema !== 'software-factory-rsi/m2-opportunity-review/1' ||
-        !Array.isArray(review.mapping?.measurements) || !Array.isArray(review.targets) ||
-        !Array.isArray(review.development_run_ids)) {
-      return {signature, error:'Operator review must pin the exact incoming observer receipt and reviewed development scope'};
-    }
-    const matching = review.mapping.measurements.filter(pair => exactCell(pair?.measurement, packet));
-    const targets = review.targets.filter(row => matching.some(pair => sameRef(row?.target_ref, pair.target_ref)));
-    if (!matching.length || matching.some(pair => !targets.some(row => sameRef(row.target_ref, pair.target_ref)))) {
-      return {signature, error:'Operator review must select a measurement from the exact incoming run, request and report digest'};
-    }
-    return {signature, review:{...review, targets, mapping:{...review.mapping,
-      measurements:review.mapping.measurements.filter(pair => targets.some(row => sameRef(row.target_ref, pair?.target_ref)))}}};
+    return {signature, definition};
   } catch (error) {
     if (error.code === 'ENOENT') return {signature:'missing'};
     if (['ELOOP','EACCES','EPERM'].includes(error.code)) return {signature:'unreadable', error:'Operator report review is unreadable'};
@@ -83,6 +69,63 @@ async function readReview(directory, report) {
   } finally {
     await handle?.close();
   }
+}
+
+function selectReceipt(review, packet) {
+  const matching = review.mapping.measurements.filter(pair => exactCell(pair?.measurement, packet));
+  const targets = review.targets.filter(row => matching.some(pair => sameRef(row?.target_ref, pair.target_ref)));
+  if (!matching.length || matching.some(pair => !targets.some(row => sameRef(row.target_ref, pair.target_ref)))) {
+    throw Error('Comparison must select a measurement from the exact incoming run, request and report digest');
+  }
+  return {...review, targets, mapping:{...review.mapping,
+    measurements:review.mapping.measurements.filter(pair => targets.some(row => sameRef(row.target_ref, pair?.target_ref)))}};
+}
+
+async function readReview(directory, {ref, packet}, source) {
+  let input = await readDefinition(join(directory,'report-reviews',ref.sha256 + '.json'));
+  const standing = input.signature === 'missing';
+  if (standing && sha256.test(packet.contract_sha256)) {
+    input = await readDefinition(join(directory,'comparison-scopes',packet.contract_sha256 + '.json'));
+  }
+  const {signature, definition} = input;
+  if (signature === 'missing' || input.error) return input;
+  let review = definition?.review;
+  if (review?.schema !== 'software-factory-rsi/m2-opportunity-review/1' || !Array.isArray(review.mapping?.measurements) ||
+      !Array.isArray(review.targets) || !Array.isArray(review.development_run_ids)) {
+    return {signature,error:'Invalid development comparison scope'};
+  }
+  if (standing) {
+    if (definition.schema !== 'software-factory-rsi/m2-comparison-scope/1' ||
+        definition.contract_sha256 !== packet.contract_sha256) return {signature,error:'Comparison scope contract mismatch'};
+    if (review.mapping.measurements.some(pair => pair.measurement?.task_ids !== undefined)) {
+      if (definition.development_source_root !== (source.origin_root ?? source.root)) {
+        return {signature,error:'The comparison scope is bound to a different development source'};
+      }
+      const journal = join(locationsFor(source).observerWorkspace, observerDatabase);
+      const reserved = new Set([...review.targets.flatMap(t => t.reproduction ? [t.reproduction.measurement.run_id,
+        t.reproduction.baseline.run_id] : []), ...review.mapping.measurements.map(pair => pair.baseline.run_id)]);
+      const measurements = await withObserverSnapshot(journal, observer => review.mapping.measurements.flatMap(pair => {
+        const {task_ids, ...selector} = pair.measurement;
+        if (task_ids === undefined) return [pair];
+        if (!Array.isArray(task_ids) || !task_ids.length || !task_ids.every(id => typeof id === 'string' && id.length) ||
+            selector.run_id !== undefined || selector.contract_sha256 !== packet.contract_sha256 || !selector.lab?.name) {
+          throw Error('Automatic enrollment requires declared development tasks, contract and Lab identity');
+        }
+        const ids = new Set(task_ids.flatMap(id => observer.measuredRuns(id, packet.contract_sha256)));
+        return [...ids].filter(id => !reserved.has(id)).map(run_id => ({...pair,discovered:true,
+          measurement:{...selector,run_id}}));
+      }));
+      review = {...review, mapping:{...review.mapping,measurements},development_run_ids:[...new Set([
+        ...review.development_run_ids,...measurements.filter(pair => pair.discovered).map(pair => pair.measurement.run_id)])]};
+    }
+    if (!review.mapping.measurements.some(pair => pair.measurement?.run_id === packet.run_id)) return {signature};
+    return {signature, review, standing};
+  }
+  if (definition.schema !== reportReviewSchema || !sameRef(ref, definition.receipt_ref)) {
+    return {signature,error:'Operator review must pin the exact incoming observer receipt'};
+  }
+  try { return {signature,review:selectReceipt(review,packet)}; }
+  catch (error) { return {signature,error:error.message}; }
 }
 
 function reviewCells(review) {
@@ -96,20 +139,21 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   if (!validReceipt(report)) return 'invalid';
   const jobs = matchingJobs(controller, report.packet);
   if (jobs.length) return digest(jobs.map(({key, plan_ref}) => ({key, plan_ref})));
-  const {signature, review} = await readReview(directory, report);
-  if (!review) return signature;
+  const {signature, review, standing} = await readReview(directory, report, source);
+  if (!review) return digest(['sealed-comparison/1', opportunityMetricPolicyPin, signature]);
   const locations = locationsFor(source);
   let evidence = null;
   try {
     evidence = await withObserverSnapshot(join(locations.observerWorkspace, observerDatabase), observer =>
-      reviewCells(review).map(cell => observer.report(cell.run_id, cell.request_id, cell.report_sha256)?.ref ?? null));
+      standing ? review.development_run_ids.map(id => observer.reportIdentities(id)) :
+        reviewCells(review).map(cell => observer.report(cell.run_id, cell.request_id, cell.report_sha256)?.ref ?? null));
   } catch (error) {
     if (!isRetryableReportEvidenceGap(error.message)) throw error;
   }
   const state = controller.status();
   const budget = checkOpportunityBudget({state, now:controller.now(), diagnosisCost:review.diagnosis_cost,
     sessionCost:review.session_cost});
-  return digest([signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
+  return digest([opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
     state.budgetRef ?? null, budget.status, budget.reason, evidence]);
 }
 
@@ -150,17 +194,35 @@ export async function decideReport({controller, config, mapRef, directory, sourc
     return reply('observed', 'Report has no governed opportunity measurement');
   }
   if (!trace.finished) return reply('waiting_report', 'Waiting for the Factory run to finish');
-  const {review, error} = await readReview(directory, report);
+  const input = await readReview(directory, report, source);
+  const {error, standing} = input;
   if (error) return reply('needs_evidence', error);
-  if (!review) return reply('needs_evidence', 'No operator-reviewed metric, baseline and frozen environment map selects this receipt');
+  let review = input.review;
+  const comparison = compareSealedArms(request);
+  const comparisonRefs = comparison.comparisons.length ? [artifact(controller,'m2_sealed_arm_comparison',{
+    receipt_ref:report.ref, run_id:packet.run_id, request_id:packet.request_id, report_sha256:packet.artifact.sha256,
+    package_id:packet.package_id, contract_sha256:request.contract_sha256, admitted_release_digest:request.admitted_release_digest,
+    lab:request.report.lab, model_pack_sha256:request.report.admitted_pack_sha256 ?? null,
+    workload_sha256:request.report.admitted_workload_sha256 ?? null, comparisons:comparison.comparisons,
+  })] : [];
+  const details = {comparison_refs:comparisonRefs};
+  if (!review) {
+    if (!comparisonRefs.length) return reply('needs_evidence',comparison.reason,details);
+    return reply('observed',`Compared ${comparison.comparisons.length} paired measurements within this report. Cross-run recurrence and independent reproduction still require comparable evidence.`,details);
+  }
   let result;
   try {
+    if (standing) {
+      const scoped = createM2ObservationAdapter({...locations, developmentRunIds:review.development_run_ids});
+      review = selectReceipt(await resolveScope(review,scoped.readTrace),packet);
+    }
     result = await assessOpportunities({controller, config, mapRef, review, ...locations, receiptRef:report.ref});
   } catch (error) {
     if (error.code) throw error;
-    return reply(isRetryableReportEvidenceGap(error.message) ? 'waiting_report' : 'needs_evidence', error.message);
+    return reply(isRetryableReportEvidenceGap(error.message) ? 'waiting_report' : 'needs_evidence', error.message,details);
   }
-  const details = {assessment_refs:result.assessments.map(row => row.assessment_ref), opportunity_refs:result.opportunities};
+  details.assessment_refs = result.assessments.map(row => row.assessment_ref);
+  details.opportunity_refs = result.opportunities;
   const gap = result.unavailable.find(row => isRetryableReportEvidenceGap(row.reason));
   if (gap && !result.opportunities.length) return reply('waiting_report', gap.reason, details);
   if (!result.assessments.length) return reply('needs_evidence', result.unavailable[0]?.reason ?? result.reason, details);

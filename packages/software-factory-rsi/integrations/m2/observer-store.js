@@ -101,6 +101,18 @@ export class ObserverStore {
     return this.db.prepare('SELECT * FROM feeds WHERE home=?').get(home);
   }
 
+  reportIdentities(runId) {
+    return this.db.prepare('SELECT record_sha256 FROM reports WHERE run_id=? ORDER BY seq').all(runId)
+      .map(row => row.record_sha256);
+  }
+
+  measuredRuns(taskId, contract) {
+    return this.db.prepare(`SELECT DISTINCT r.run_id FROM runs r JOIN reports p ON p.run_id=r.run_id
+      WHERE r.task_id=? AND json_extract(p.packet,'$.contract_sha256')=?
+      AND json_extract(p.packet,'$.report_status')='valid' ORDER BY r.run_id`).all(taskId, contract)
+      .map(row => row.run_id);
+  }
+
   retries(home, now, once) {
     const cutoff = once ? Number.MAX_SAFE_INTEGER : now;
     return this.db.prepare(`SELECT task_id, observation_id FROM retries WHERE home=? AND retry_at<=?

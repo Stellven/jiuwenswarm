@@ -165,6 +165,7 @@ test('operator requests require the session key and same origin and preserve sta
     status: 'resumed', runId: 'run-fixture', requestId: 'handoff-resumed', taskId: 'task-private',
     packageId: 'package-private', receiptId: 'receipt-private', releaseDigest: approval, reportSha256: evidence,
     receiptSha256: evidence, reason: null, reproductionKey: 'reproduction-fixture', sourceId: 'source-fixture',
+    comparisonRefs: [],
     assessmentRefs: [{ id: 'assessment-fixture', sha256: evidence }, { id: 'assessment-secondary', sha256: null }],
     opportunityRefs: [{ id: 'opportunity-fixture', sha256: approval }],
   });
