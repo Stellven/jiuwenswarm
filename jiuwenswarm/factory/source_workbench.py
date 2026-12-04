@@ -47,14 +47,20 @@ def replacement_text(text, replacements):
 
 
 class Workbench:
-    def __init__(self, store, task_id, *, checkout=None):
+    def __init__(self, store, task_id, *, checkout=None, read_only=False):
         if hasattr(store, '_check'):
             store._check(task_id, write=True)
         self.store = getattr(store, '_store', store)
         self.task_id = task_id
         task = store.get_task(task_id)
-        if task.get('constraints', {}).get('local_commits') is not True or 'workspace.write' not in task.get('allowed_effects', []):
+        effects = task.get('allowed_effects', [])
+        can_construct = task.get('constraints', {}).get('local_commits') is True and 'workspace.write' in effects
+        if read_only:
+            if 'workspace.read' not in effects and not can_construct:
+                raise ScopeDenied('Source inspection requires workspace.read authority')
+        elif not can_construct:
             raise ScopeDenied('Source construction requires local_commits and workspace.write authority')
+        self.read_only = read_only
         parts = _parts(task.get('source', {}).get('subpath'))
         base = self.store.home / 'agent-workspace'
         self.root = base.joinpath(*parts)
@@ -114,6 +120,8 @@ class Workbench:
                    GIT_TERMINAL_PROMPT='0', GIT_PAGER='cat',
                    GIT_AUTHOR_NAME='Factory source workbench', GIT_AUTHOR_EMAIL='factory@localhost',
                    GIT_COMMITTER_NAME='Factory source workbench', GIT_COMMITTER_EMAIL='factory@localhost')
+        if self.read_only:
+            env['GIT_OPTIONAL_LOCKS'] = '0'
         if index:
             env['GIT_INDEX_FILE'] = str(index)
         command = ['git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
@@ -196,6 +204,8 @@ class Workbench:
                     next_offset=offset + limit if offset + limit < len(data) else None)
 
     def write(self, inputs):
+        if self.read_only:
+            raise ScopeDenied('The source workbench is read-only')
         _fields(inputs, ('path', 'text', 'expected_sha256'))
         if not isinstance(inputs['text'], str):
             raise ValueError('Source text must be a string')
@@ -240,6 +250,8 @@ class Workbench:
                                expected_sha256=inputs['expected_sha256']))
 
     def localcommit(self, inputs):
+        if self.read_only:
+            raise ScopeDenied('The source workbench is read-only')
         _fields(inputs, ('paths', 'message', 'expected_head'))
         paths, message = inputs['paths'], inputs['message']
         if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_PATHS or len(set(paths)) != len(paths):
@@ -280,11 +292,12 @@ class Workbench:
 def dispatch(store, task_id, operation, inputs):
     if operation not in {'inspect', 'read', 'write', 'edit', 'localcommit'}:
         raise ValueError('Unknown source workbench capability')
-    workbench = Workbench(store, task_id)
+    read_only = operation in {'inspect', 'read'}
+    workbench = Workbench(store, task_id, read_only=read_only)
     locks = workbench.store.home / 'source-workbench-locks'
     locks.mkdir(exist_ok=True)
     with (locks / (hashlib.sha256(str(workbench.root).encode()).hexdigest() + '.lock')).open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         from .extensions import task_hooks
         task = workbench.store.get_task(task_id)
         for hook, config in task_hooks('source_guard', task):

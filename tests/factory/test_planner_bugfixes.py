@@ -1600,3 +1600,33 @@ def test_issue50_formal_measure_smoke_exclusion_analysis_cc_and_compiler_6_compo
 
 
 
+
+
+def test_typed_pack_admission_does_not_inherit_engine_or_benchmark_criteria():
+    from jiuwenswarm.factory.dispatch_inputs import PACK_CAPABILITY, PACK_INPUTS
+
+    task = _pure_build_contract(
+        contract_id='publisher-pack-and-build', model_name='MiMo',
+        request_text='Admit the publisher pack, build the engine, and deliver to Lab.',
+    )
+    task['workspace_resources'] = {'documents': [
+        dict(id=binding, role='reference', format='json', sha256='a' * 64,
+             size_bytes=50, media_type='application/json', binding=binding, satisfies_need='pack_custody')
+        for binding in sorted(PACK_INPUTS)
+    ]}
+    cat = plan_catalog.load()
+    selection = plan_select.context(task, cat)
+    ir = {'format': 'factory.plan-ir/1', 'preflight': [], 'steps': [
+        dict(id='admit_pack', kind='inspect', objective='Admit the published pack.',
+             depends_on=[], needs=['pack_custody']),
+        dict(id='build_candidate', kind='build', objective='Build the declared engine.',depends_on=[]),
+        dict(id='deliver', kind='deliver', objective='Deliver the engine and pack to Lab.',
+             depends_on=['build_candidate', 'admit_pack']),
+    ]}
+    compiled, _, _ = plan_compile.compile_plan(ir, selection, task, catalog=cat)
+    pack = next(node for node in compiled['nodes'] if node['node_id'] == 'admit_pack')
+    assert pack['work']['capability'] == PACK_CAPABILITY
+    assert {item['from'] for item in pack['inputs']} == {f'contract:{item}' for item in PACK_INPUTS}
+    assert [out['name'] for out in pack['outputs']] == ['pack_admission']
+    assert not pack.get('requirement_ids')
+    assert pack['evidence_obligations'] == ['captured_input_and_output']

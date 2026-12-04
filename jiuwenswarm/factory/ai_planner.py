@@ -60,6 +60,8 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
    - kind must be one of inspect, investigate, integrate, merge, build, measure, decide, tune, accept, report, deliver.
    - Typical structure (6-13 steps): inspect_engine -> consolidated preflight_portability (when risks exist) -> one integrate_<part> step per changed/chosen part (plus tool build step if a converter tool CC is resolved) -> combine (kind="merge") when >=2 diff units -> single packaging build_candidate (do NOT add separate build_reference or build_instruments steps; factory.lab_manager owns stock reference arms and lab runtime execution) -> at most 1-2 post-build measure/accept steps (or direct handoff when lab runs all measurements) -> terminal leaf deliver (kind="deliver", exactly one).
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
+   - Assign each criterion to the earliest step that can actually produce its evidence. A pack-admission step checks pack identity and custody. Performance and target execution belong to measurement or to Lab when delegated.
+   - Fold checkout identity into the first source or build step when it has the same inputs and authority. Add an inspection step for a distinct uncertainty that changes downstream execution. Refer to native result receipts by ID; avoid requesting duplicate proofs, source excerpts or exact line numbers for already verified facts.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults."""
 
 

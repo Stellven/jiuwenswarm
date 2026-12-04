@@ -1269,6 +1269,9 @@ def _role_prompt(role, packet):
                    'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
                    'accounts for the current bytes without a new actor write. Verified operator_source_edits '
                    'are operator-assisted Workbench edits of those exact final file bytes. Check behavior in all cases. '
+                   'A trace sealed_receipt points to the native result ID in traces.tool_results. '
+                   'That native release is the sealed capsule identity. A backend_bundle_sha256 identifies telemetry '
+                   'or implementation material, so do not compare it to the sealed capsule release. '
                    'Give the actor concrete findings for failures, '
                    'including what to fix and the '
                    'exact candidate or tool evidence.' if role == 'checker' else
@@ -1616,6 +1619,24 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 break
             result = content[0].get('text')
     return receipt
+
+
+def _checker_trace_view(traces, cc_id, pin):
+    """Use the sealed native receipt for identity and retain backend provenance by hash."""
+    sealed = {result['call']: result['call_id'] for result in traces['tool_results']
+              if result.get('call') and result.get('release') == pin
+              and result.get('state') == 'succeeded'}
+    calls = []
+    for call in traces['calls']:
+        call = dict(call)
+        if 'release_sha256' in call:
+            backend = call.pop('release_sha256')
+            if call.get('capsule') == cc_id and call.get('call_id') in sealed:
+                call['sealed_receipt'] = sealed[call['call_id']]
+            else:
+                call['backend_bundle_sha256'] = backend
+        calls.append(call)
+    return dict(traces, calls=calls)
 
 
 def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
@@ -2401,7 +2422,7 @@ class NodeChecks:
         return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
-                    traces=traces)
+                    traces=_checker_trace_view(traces, cc_id, pin))
 
     def _measurement(self, task_id, result):
         row = self.store._get('observations', task_id, result['obs_id'])

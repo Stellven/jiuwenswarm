@@ -136,6 +136,54 @@ def prune_intermediates(out):
     return pruned
 
 
+def retain_cross_oci(out, record, timeout):
+    """Retain the platform image without starting it or rebuilding its layers."""
+    import tarfile
+    import tempfile
+    from .ccs.engine_inspector.measure import measure
+    from .lab_payload import _docker
+    from .release import DIGEST, engine_section
+
+    image_id = record['image']['Id']
+    if not DIGEST.fullmatch(image_id):
+        raise ValueError('Invalid Builder image ID')
+    platform = 'linux/arm64'
+
+    def docker(args):
+        done = _docker(['docker', *args], timeout)
+        if done.returncode:
+            raise ValueError(f'OCI retention failed: {done.stderr.strip()[-500:]}')
+        return done.stdout
+
+    parent, = json.loads(docker(['image', 'inspect', image_id]))
+    selected, = json.loads(docker(['image', 'inspect', '--platform', platform, image_id]))
+    parent_descriptor = parent.get('Descriptor') or {}
+    selected_descriptor = selected.get('Descriptor') or {}
+    if (parent['Id'] != image_id or (parent_descriptor.get('digest') or image_id) != image_id
+            or selected.get('Os') != 'linux' or selected.get('Architecture') != 'arm64'):
+        raise ValueError('Docker cannot resolve the retained ARM64 Builder image')
+    layout = out / 'retained-oci'
+    layout.mkdir()
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        archive = Path(temp) / 'image.tar'
+        docker(['image', 'save', '--platform', platform, '--output', str(archive), image_id])
+        with tarfile.open(archive) as saved:
+            saved.extractall(layout, filter='data')
+
+    executable = dict(path='/opt/llamacpp/llama-server', sha256=record['executable_sha256'])
+    engine, _ = engine_section(layout, platform, executable=executable)
+    manifest = engine['manifest']['digest']
+    config = engine['config']['digest']
+    if (selected_descriptor.get('digest') or selected['Id']) not in (manifest, config):
+        raise ValueError('Retained OCI image differs from the selected Docker platform image')
+    index = parent_descriptor.get('mediaType', '').endswith(('image.index.v1+json', 'manifest.list.v2+json'))
+    if image_id not in (manifest, config) and not (index and selected_descriptor.get('digest') == manifest):
+        raise ValueError('Builder image does not identify the retained config, manifest or parent index')
+    measure(layout, engine, executable)
+    return dict(layout=str(layout), platform=platform, manifest_digest=manifest, config_digest=config,
+                executable_path=executable['path'],
+                **({'index_digest': image_id, 'index_manifest_digest': manifest} if index else {}))
+
 def run(store, task_id, attempt_id, request):
     attempt = store.read(task_id, attempt_id)
     if attempt['request'] != request:
@@ -233,6 +281,17 @@ def run(store, task_id, attempt_id, request):
                     or not check.get('executable_sha256') or check['executable_sha256'] != record.get('executable_sha256')):
                 rc = 1
                 error = dict(code='IMAGE_CHECK_RECORD_INVALID')
+        if (rc == 0 and request.get('target') == 'spark-gb10'
+                and request.get('build_target') == 'llama-server' and request.get('delivery', 'image') == 'image'
+                and record.get('builder', {}).get('route') == 'cross'):
+            rc = 1
+            record['failure_stage'] = 'retain_oci'
+            retention_started = time.monotonic()
+            record['oci'] = retain_cross_oci(out, record, request['deadline_s'])
+            record.setdefault('phase_seconds', {})['retain_oci'] = time.monotonic() - retention_started
+            record.pop('failure_stage')
+            (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
+            rc = 0
     except PreparationError as exc:
         error = exc.error
         prep.update(status='failed', error=error)
@@ -271,6 +330,8 @@ def run(store, task_id, attempt_id, request):
             receipt['source_delta'] = source_delta
         if request.get('delivery') == 'native':
             receipt.update(delivery='native', executable=record.get('executable'))
+        if rc == 0 and record.get('oci'):
+            receipt.update(oci=record['oci'], executable_sha256=record['executable_sha256'])
         if check_ref is not None:
             receipt.update(image_check=check_ref, executable_sha256=record['executable_sha256'])
         artifact('receipt', json.dumps(receipt, sort_keys=True).encode())

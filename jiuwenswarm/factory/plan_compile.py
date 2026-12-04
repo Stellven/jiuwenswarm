@@ -429,7 +429,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     withheld = req.withheld_verdicts(task_input)
     withheld_by_id = {w['id']: w for w in withheld}
     misfit = req.misfit_info(task_input)
+    from .dispatch_inputs import PACK_CAPABILITY, PACK_CC, PACK_INPUTS
+
     ws_resources = req.workspace_resources_info(task_input)
+    resource_bindings = {f"contract:{r['id']}": r.get('binding') for r in ws_resources}
     engine_meta = req.engine_info(task_input)
     engine_desc_status = engine_meta.get('description_status', '')
     engine_desc_stale = req.is_stale_description_status(engine_desc_status)
@@ -617,6 +620,11 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             for secondary in outputs[1:]:
                 secondary['criteria'] = _pack_criteria([], secondary.get('criteria', []))
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
+        pack_inspection = kind == 'inspect' and PACK_INPUTS <= {resource_bindings.get(i['from']) for i in inputs}
+        if pack_inspection:
+            if PACK_CC not in capsules:
+                problems.append(f'{key}: checked read-only pack inspection is missing from the capsule catalog')
+            helpful = [PACK_CC, *helpful]
         helpful = list(dict.fromkeys(c for c in helpful if c in capsules))
         eligible = [c for c in helpful if capsules[c]['checker'] is not None][:24]
         if not eligible and (capsules.get('factory.source_workbench') or {}).get('checker') is not None:
@@ -654,6 +662,9 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         **{'from': 'Choose from work.eligible_ccs using the catalog and prior node evidence.'})],
             briefing=dict(summary=_clip(objective)[:300]),
         )
+        if pack_inspection:
+            entry['work']['capability'] = PACK_CAPABILITY
+            derive(key, 'read_only_pack_operation', 'Bind inspect_pack only to the declared publisher, receiver and locator inputs.')
         if not entry['predecessors']:
             entry.pop('predecessors')
         if not entry['requirement_ids']:
@@ -1136,12 +1147,26 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 step,
                 _pull_inputs('inspect', preds) if preds else [dict(name='source', **{'from': 'task:source'})],
             )
+            pack_inspection = PACK_INPUTS <= {resource_bindings.get(item['from']) for item in inputs}
+            if pack_inspection:
+                # The pack receipt already binds the publisher, shards and receiver custody.
+                inputs = [item for item in inputs if item['from'] != 'task:source']
+                criteria = ['Admits the declared pack from its verified publisher manifest and receiver inventory.']
+                outputs = [dict(name='pack_admission', kind='evidence', criteria=criteria)]
+                if raw_outs:
+                    outputs = [dict(name=_slug_id(o.get('name') or o.get('port')),
+                                    kind=o['kind'], criteria=criteria) for o in raw_outs]
+                node_by_id[sid] = node(
+                    sid, 'inspect', 'inspect', step['objective'], preds, inputs, outputs,
+                    [], [], [PACK_CC], step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
+                )
+                continue
             is_root_inspect = (not preds) or sid == 'inspect_engine'
             if is_root_inspect:
                 desc_ids = [str(o['id']) for o in desc_obs]
                 inspect_priority = [f"[{sid}] {step['objective']}"]
                 inspect_detail = [f"[{o['id']}] {o['statement']}" for o in desc_obs] or [
-                    f'Names engine revision {revision}, target {target_profile}, and source anchors for {", ".join(sorted(units)) or "scoped parts"}.'
+                    f'Confirms the pinned engine revision {revision} and target {target_profile}.'
                 ]
                 if engine_desc_stale:
                     inspect_detail.append(

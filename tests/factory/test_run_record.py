@@ -398,6 +398,25 @@ def test_revision_requires_the_actual_failed_check(checked):
         run_record(store, 'run')
 
 
+@pytest.mark.parametrize('semantic_reply', [True, False])
+def test_export_retains_a_semantic_inconclusive_revision_cause(checked, semantic_reply):
+    from jiuwenswarm.factory.run_record import run_record
+
+    store = checked[0]
+    failed, _ = integrate_record(store)['node_verdicts']
+    reply = dict(failed['reply'], verdict='cant_tell') if semantic_reply else None
+    replace_check(store, failed['obs_id'], outcome='error', agent_reply=reply)
+    if not semantic_reply:
+        with pytest.raises(ValueError, match='without a failed check'):
+            run_record(store, 'run')
+        return
+    node = integrate_record(store)
+    assert node['revisions'][0]['failed_check'] == failed['obs_id']
+    assert node['node_verdicts'][0]['verdict'] == 'error'
+    assert node['node_verdicts'][0]['reply']['verdict'] == 'cant_tell'
+    assert not node['node_verdicts'][0]['passed']
+
+
 def test_cli_does_not_initialize_a_missing_store(tmp_path):
     home = tmp_path / 'absent'
     with pytest.raises(SystemExit) as exc:

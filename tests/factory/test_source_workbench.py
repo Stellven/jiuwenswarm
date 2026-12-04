@@ -120,6 +120,34 @@ def test_authority_and_foreign_task_scope_are_required(owned):
             dispatch(store.scoped(task_id), task_id, 'source_workbench.inspect', {'inputs':{}})
 
 
+def test_native_read_only_workbench_needs_no_commit_or_write_authority(owned, tmp_path, monkeypatch):
+    from jiuwenswarm.ccv2.ccv2 import Host
+
+    store, root = owned
+    store.create_task(dict(task_id='inspect-only', objective='Read source', source={'subpath': 'engine'},
+                           allowed_effects=['process.exec', 'workspace.read']))
+    monkeypatch.setenv('FACTORY_HOME', str(store.home))
+    monkeypatch.setenv('FACTORY_TASK_ID', 'inspect-only')
+    monkeypatch.setenv('FACTORY_PYTHON', sys.executable)
+    monkeypatch.setenv('PYTHONPATH', str(ROOT))
+    host = Host(tmp_path / 'read-ccstore', python=sys.executable,
+                session_grants=['process.exec', 'workspace.read'])
+    release = host.prepare(ROOT / 'jiuwenswarm/factory/ccs/source_workbench')
+    index = root / '.git' / 'index'
+    index_mtime = index.stat().st_mtime_ns
+    inspected = host.call(release, 'inspect', {})
+    read = host.call(release, 'read', {'path': 'CMakeLists.txt'})
+    assert inspected['state'] == 'succeeded'
+    assert read['outputs']['result']['text'] == 'project(original)\n'
+    assert index.stat().st_mtime_ns == index_mtime
+    with pytest.raises(ScopeDenied, match='requires local_commits and workspace.write'):
+        dispatch(store.scoped('inspect-only'), 'inspect-only', 'source_workbench.write',
+                 {'inputs': {'path': 'CMakeLists.txt', 'text': 'denied', 'expected_sha256': None}})
+    with pytest.raises((ScopeDenied, OSError)):
+        dispatch(store.scoped('inspect-only'), 'inspect-only', 'source_workbench.read',
+                 {'inputs': {'path': '../outside'}})
+
+
 def test_existing_staged_changes_are_not_hidden_in_commit(owned):
     store, root = owned
     (root / 'staged').write_text('retain')

@@ -538,6 +538,15 @@ class LabManager:
         return dict(lab_task=draft, problems=task_problems(draft, contract, digest))
 
     # ---- releases ---------------------------------------------------------------------
+    @staticmethod
+    def _retained_index(retained, manifest):
+        # The worker preserves the Docker parent-to-platform selection in the successful receipt.
+        if (retained.get('index_digest') == retained['image_id']
+                and retained.get('index_manifest_digest') == manifest
+                and retained.get('manifest_digest') == manifest):
+            return retained['image_id']
+        return None
+
     def _retained_engine(self, task_id, attempt_id, actor_node):
         from .release import DIGEST
         from .targets import PROFILES
@@ -675,8 +684,13 @@ class LabManager:
                         actual = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
                     if (expected is not None and sha != expected) or actual != sha:
                         raise ValueError(f'Retained OCI {name} differs from the successful build')
-                if retained['image_id'] not in (sealed['config']['digest'], sealed['manifest']['digest']):
-                    raise ValueError('The build receipt image ID differs from the retained OCI config and manifest')
+                platform_manifest = sealed['manifest']['digest']
+                matches_platform = retained['image_id'] in (sealed['config']['digest'], platform_manifest)
+                index = self._retained_index(retained, platform_manifest)
+                if not (matches_platform or index):
+                    raise ValueError('The build receipt image ID differs from the retained OCI config and manifest or their verified parent index')
+                if index and not matches_platform:
+                    sealed['index_digest'] = index
                 sealed['build_attempt_id'] = build_attempt_id
             remember(found, layout)
         if launch:
@@ -882,8 +896,11 @@ class LabManager:
         if engine:
             current, retained = self._retained_engine(task_id, engine['build_attempt_id'], node_id)
             manifest, config = engine['manifest']['digest'], engine['config']['digest']
+            matches_platform = retained['image_id'] in (manifest, config)
+            index = self._retained_index(retained, manifest)
             if (manifest != retained['manifest_digest'] or retained.get('config_digest') not in (None, config)
-                    or retained['image_id'] not in (manifest, config) or current['executable'] != engine['executable']):
+                    or not (matches_platform or index and engine.get('index_digest') == index)
+                    or current['executable'] != engine['executable']):
                 raise ScopeDenied('The sealed engine differs from the build accepted for delivery')
         return dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
 

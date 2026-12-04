@@ -57,6 +57,8 @@
           "sha256": {"$ref": "#/$defs/sha256"},
           "size": {"type": "integer", "minimum": 0},
           "description": {"$ref": "#/$defs/text"},
+          "binding": {"enum": ["operator", "publisher_manifest", "receiver_inventory", "readonly_pack_locator"],
+                      "description": "Require a host-enrolled artifact of this type before dispatch."},
           "repo_path": {"type": "string", "pattern": "^[A-Za-z0-9._-][A-Za-z0-9._/-]*$", "description": "Path in this repository, when the file is kept here."}
         }
       }

@@ -101,6 +101,8 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
     from jiuwenswarm.ccv2.agent_mcp import Catalog
     from jiuwenswarm.ccv2.ccv2 import CCError, Host, port
     from .cc_roles import release_kit
+    from .dispatch_inputs import PACK_CC, PACK_OPERATION
+
     from .final_binding import frozen_binding, require_binding_current
     from .scheduler_actions import require_running, selected_capsules
     from .store import Store
@@ -133,6 +135,8 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
             if cc not in releases and (scheduler or cc in control or not graph['nodes']):
                 release = host.prepare(path.parent)
                 releases[cc] = release
+    pack_inspection = (pins or {}).get('pack_inspection')
+    pack_release = bound.get(PACK_CC) if pack_inspection else None
     kits, artifact_ports = {}, {}
     for cc, release in releases.items():
         declaration, bundle = host.release(release)
@@ -140,6 +144,9 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         pin = selected.get(cc)
         if pin and pin['release'] == release:
             kit['capabilities'] = [cap for cap in kit['capabilities'] if cap in pin['capabilities']]
+        if release == pack_release:
+            kit['capabilities'] = [cap for cap in kit['capabilities'] if cap == PACK_OPERATION]
+            kit['materials'] = []
         kits[release] = kit
         artifact_ports[release] = {
             name: [key for key, spec in declaration['capabilities'][name]['takes'].items()
@@ -210,7 +217,27 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
 
         def call(self, release, capability, inputs, **options):
             self._admit(release, capability, inputs)
-            return super().call(release, capability, inputs, **options)
+            if release != pack_release:
+                return super().call(release, capability, inputs, **options)
+            directory = home / 'agent-workspace' / pack_inspection['workspace_path']
+            first = directory / pack_inspection['members'][0]['name']
+            supplied = inputs.get('pack') if isinstance(inputs, dict) else None
+            if not isinstance(supplied, str) or Path(supplied) not in (directory, first,
+                    Path(pack_inspection['workspace_path']),
+                    Path(pack_inspection['workspace_path']) / first.name):
+                raise CCError('SCOPE_DENIED', 'Inspect only the approved pack locator in this dispatch')
+            result = super().call(release, capability, {'pack': str(first)}, **options)
+            with Store(home) as store:
+                require_binding_current(store, task_id, node_id, pins)
+                if result.get('state') != 'succeeded' or (result.get('outputs') or {}).get('done') is not True:
+                    return result
+                from .dispatch_inputs import record_pack_inspection
+
+                evidence = record_pack_inspection(store, task_id, node_id, pins, result)
+            evidence['candidate_output_ref'] = evidence['observation_id']
+            evidence['ref_usage'] = ('Use this node-owned observation ID in refs.evidence_ids. The enrolled '
+                                     'operator input records are prerequisites linked by this observation.')
+            return {**result, 'factory_evidence': evidence}
 
         def start(self, release, capability, inputs=None, **options):
             self._admit(release, capability, inputs)
