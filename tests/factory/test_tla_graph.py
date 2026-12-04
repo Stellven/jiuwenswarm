@@ -321,8 +321,8 @@ def test_compose_contract_em_dash_and_unicode_render_pure_ascii_for_tla174(tmp_p
     from jiuwenswarm.factory import plan_catalog
 
     compose = req.load(SHIPPED / '6-compose-ttft-features.contract.yaml')
-    o2 = next(o for o in req.obligations_list(compose) if o['id'] == 'O2')
-    assert '—' in o2['statement']
+    o1 = next(o for o in req.obligations_list(compose) if o['id'] == 'O1')
+    assert '—' in o1['statement']
 
     # Register temporary residency_preloader CC so 6-compose-ttft-features compiles end-to-end
     cc_root = tmp_path / 'cc_compose'

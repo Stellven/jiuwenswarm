@@ -705,28 +705,53 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             if len(t) > 3 and t not in _STEP_STOP_WORDS
         }
 
+    def _has_smoke_step_id(raw_sid: str) -> bool:
+        s = str(raw_sid or '').strip().lower()
+        if any(bad in s for bad in ('after_smoke', 'post_smoke', 'non_smoke', 'no_smoke', 'beyond_smoke')):
+            return False
+        return (
+            s == 'smoke'
+            or s.startswith(('smoke_', 'verify_smoke', 'run_smoke', 'check_smoke', 'test_smoke'))
+            or s.endswith('_smoke')
+        )
+
+    non_smoke_eval_steps = [
+        s['id']
+        for s in ordered_steps
+        if s.get('kind') in {'measure', 'accept'} and not _has_smoke_step_id(s.get('id', ''))
+    ]
+
     def _is_explicit_smoke_step(step: dict) -> bool:
+        """True ONLY for a dedicated pre-evaluation smoke-fixture check step, never a formal arm/metric node."""
         skind = str(step.get('kind') or '')
         if skind not in {'measure', 'inspect', 'investigate'}:
             return False
         sid_low = str(step.get('id') or '').lower()
-        obj_low = str(step.get('objective') or '').lower()
-        blob = f'{sid_low} {obj_low}'
-        if any(p in blob for p in ('full target workload', 'production acceptance', 'final delivery acceptance')):
+        if not _has_smoke_step_id(sid_low):
             return False
-        if re.search(r'\bsmoke\b', sid_low) and not re.search(r'\bnon[_-]?smoke\b', sid_low):
-            return True
-        positive_obj = re.sub(
-            r'\b(?:do\s+not|don\'t|never|without|exclud(?:e|es|ed|ing)|except|not|no|non-?)\b[^.;,\n]{0,80}?\bsmoke\b',
-            ' ',
-            obj_low,
-        )
-        positive_obj = re.sub(
-            r'\bsmoke\b[^.;,\n]{0,80}?\b(?:must\s+not|cannot|not\s+substitute|is\s+only)\b',
-            ' ',
-            positive_obj,
-        )
-        return bool(re.search(r'\bsmoke\b', positive_obj))
+        if skind == 'measure' and (len(task_arm_ids) >= 2 or bool(meas['observed'])) and not non_smoke_eval_steps:
+            return False
+        obj_low = str(step.get('objective') or '').lower()
+        blob = f'{sid_low.replace("_", " ")} {obj_low}'
+        if any(
+            p in blob
+            for p in (
+                'full target workload', 'production acceptance', 'final delivery acceptance',
+                'across all arms', 'all arms', 'across arms', 'across reference',
+                'after smoke', 'once smoke', 'once the smoke', 'when smoke', 'following smoke',
+            )
+        ):
+            return False
+        mentioned_arms = {aid for aid in task_arm_ids if re.search(rf'\b{re.escape(aid.lower())}\b', blob)}
+        if len(mentioned_arms) >= 2:
+            return False
+        blob_toks = _step_tokens(blob)
+        for mid in meas['observed']:
+            m_low = mid.lower()
+            m_bare = m_low.removeprefix('c-')
+            if m_low in blob or (len(m_bare) >= 3 and m_bare in blob_toks):
+                return False
+        return True
 
     def _is_qualification_step(step: dict) -> bool:
         skind = str(step.get('kind') or '')
@@ -793,7 +818,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
             if not prod_ok:
                 if qstat in {'smoke_only', 'partial'}:
-                    if smoke_step:
+                    if qstat == 'smoke_only' and smoke_step and rid.lower() in raw_blob:
                         in_name = _unique_in_name(rid, seen_names, 'contract')
                         out.append(dict(name=in_name, **{'from': ref}))
                         seen_from.add(ref)
@@ -1060,10 +1085,16 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         ancestors[sid] = set(preds) | {a for p in preds for a in ancestors.get(p, ())}
         scaps = list(step.get('capsules') or [])
         if pure_build:
-            blocked_scaps = [c for c in scaps if c not in plan_ir.PURE_BUILD_ALLOWED_CCS]
+            blocked_scaps = [
+                c for c in scaps
+                if not plan_ir.is_allowed_no_code_change_cc(c, capsules.get(c), step_kind=skind)
+            ]
             if blocked_scaps:
-                derive(sid, 'pure_build_cc_gate', f'filtered unrelated capsules {blocked_scaps} on no-code-change task')
-            scaps = [c for c in scaps if c in plan_ir.PURE_BUILD_ALLOWED_CCS]
+                derive(sid, 'pure_build_cc_gate', f'filtered source-changing/disallowed capsules {blocked_scaps} on no-code-change task')
+            scaps = [
+                c for c in scaps
+                if plan_ir.is_allowed_no_code_change_cc(c, capsules.get(c), step_kind=skind)
+            ]
         ws_ovr = step.get('workspace')
         s_lim = step.get('limits')
         s_crit = step.get('criteria')
