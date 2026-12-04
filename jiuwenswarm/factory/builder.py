@@ -198,8 +198,9 @@ class Builder:
     def inspect_checkout(self, attempt_id):
         """Measure the owned working tree after a successful build, without rerunning it."""
         from .build_provenance import CHECKOUT_NAMESPACE, _result_artifact
-        from .execution_binding import digest, inventory
-        from .release import payload_path
+        from .execution_binding import digest
+        from .release import open_payload, payload_path
+        import tarfile
         import time
 
         attempt = self.jobs._get(attempt_id)
@@ -228,7 +229,23 @@ class Builder:
 
         observed_at = time.time()
         head = git('rev-parse', 'HEAD')
-        files = inventory(checkout)
+        # Builder freezes a Git archive. Use its member set to measure the corresponding
+        # working-tree bytes without reading ignored weight caches or workbench state.
+        files = {}
+        command = ['git', '-c', 'core.fsmonitor=false', '-C', str(checkout), 'archive', head]
+        with tempfile.TemporaryFile() as spool:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=spool, check=True, timeout=45)
+            spool.seek(0)
+            with tarfile.open(fileobj=spool, mode='r:') as archive:
+                for member in archive:
+                    path = Path(member.name)
+                    if not member.isfile() or '.git' in path.parts or '__pycache__' in path.parts or path.suffix == '.pyc':
+                        continue
+                    candidate = checkout / path
+                    if not candidate.exists() and not candidate.is_symlink():
+                        continue
+                    with open_payload(payload_path(candidate, checkout)) as content:
+                        files[member.name] = hashlib.file_digest(content, 'sha256').hexdigest()
         actual = digest(files)
         status = git('status', '--porcelain', '--untracked-files=all')
         clean = not status

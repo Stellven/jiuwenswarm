@@ -1295,7 +1295,11 @@ def _role_prompt(role, packet):
                         'first shard. These are equivalent descriptions of a successful admitted invocation. '
                         'Judge pack identity and custody from the bound records.')
     if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
-        instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
+        instruction += (' A Lab source bundle is a replay package, while a Builder frozen archive is a compile snapshot. '
+                        'If both are supplied, match the Lab bundle head_tree with the compilation source tree. '
+                        'Their archive digests can differ. Compilation builder and oci fields identify the route, '
+                        'platform and image digests. '
+                        'When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
                         'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '
                         'in the same manifest entry. This pin is from the original build dispatch. The '
                         'reviewing_release identifies the capsule conducting this review or its cited signoff '

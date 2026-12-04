@@ -264,6 +264,13 @@ def image_evidence(store, task_id, attempt, receipt):
     compilation = dict(attempt_id=attempt_id, image_id=receipt['image_id'], receipt=receipt_ref,
                        request=request_ref, build_record=record_ref, inputs=pins, settings=settings,
                        **_fields(record, ('executable_sha256', 'flags', 'phase_seconds')))
+    if builder := record.get('builder'):
+        compilation['builder'] = _fields(builder, ('route', 'host_architecture', 'target_platform'))
+    if oci := receipt.get('oci'):
+        if record.get('oci') is not None and oci != record['oci']:
+            raise ValueError('Retained OCI identity differs from the compiled image record')
+        compilation['oci'] = _fields(oci, ('platform', 'manifest_digest', 'config_digest', 'index_digest',
+                                           'executable_path'))
     returned = []
     if delta := receipt.get('source_delta'):
         if delta['commit'] != pins['source']['commit']:
