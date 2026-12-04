@@ -5539,6 +5539,10 @@
         }
       },
       "taskGraph": {
+        "deliverImage": "Deliver Image to Lab",
+        "nodeCounts": "{{done}} of {{total}} nodes complete",
+        "labRequestCount_one": "{{count}} Lab request recorded",
+        "labRequestCount_other": "{{count}} Lab requests recorded",
         "inputPlan": "Input plan",
         "boundCcs": "CCs bound by scheduler",
         "title": "Task graph",

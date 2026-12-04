@@ -772,3 +772,16 @@
     text-align: left;
   }
 }
+
+.sf-taskgraph-counts {
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+
+.sf-taskgraph-used {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-secondary, #52647b);
+}

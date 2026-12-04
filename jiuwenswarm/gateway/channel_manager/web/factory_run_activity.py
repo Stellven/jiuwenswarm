@@ -81,6 +81,8 @@ def activity(store, task_id, node_ids):
             continue
         value = json.loads(raw)
         row = dict(id=obs_id, time=created, kind=kind, label=kind, node_id=value.get('node_id'))
+        if kind == 'cc_call' and value.get('cc') and value.get('capability'):
+            row['label'] = f"{value['cc']}.{value['capability']}"
         if kind == 'scheduler_turn':
             turns[value.get('turn_id')] = value.get('issued', created)
         if kind == 'scheduler_turn_outcome' and value.get('turn_id') in turns:

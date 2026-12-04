@@ -47,7 +47,7 @@ import {
   type SchedulerEnvironment,
   type SchedulerMode,
 } from './softwareFactoryApi';
-import { SchedulerActivity } from './SchedulerActivity';
+import { SchedulerActivity, useSchedulerActivity } from './SchedulerActivity';
 import { SoftwareFactoryTaskList } from './SoftwareFactoryTaskList';
 import { SoftwareFactoryTaskView } from './SoftwareFactoryTaskView';
 import { InlineJsonEvidence } from './views/InlineJsonEvidence';
@@ -1286,6 +1286,7 @@ function SchedulerStage({
   }, []);
 
   const isControllerActive = Boolean(detail?.controller_running);
+  const activity = useSchedulerActivity(taskView === 'results' ? undefined : detail?.run_id, isControllerActive);
   useEffect(() => {
     if (!activeRunId) {
       setDetail(null);
@@ -1680,6 +1681,8 @@ function SchedulerStage({
               runId={detail.run_id}
               nodes={detail.nodes}
               selectedId={selectedNodeId}
+              activity={activity.data}
+              output={finalOutputs}
               onSelect={(id) => {
                 setSelectedNodeId(id);
                 setLiveBrief(null);
@@ -1691,6 +1694,8 @@ function SchedulerStage({
               nodes={detail.nodes}
               selectedId={selectedNodeId}
               running={detail.controller_running}
+              data={activity.data}
+              loadError={activity.loadError}
             />
 
             {selectedNode && (

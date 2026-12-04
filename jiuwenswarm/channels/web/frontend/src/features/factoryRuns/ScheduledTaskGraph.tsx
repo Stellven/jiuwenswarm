@@ -1,13 +1,21 @@
 import { useId, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { schedulerApi, type ScheduledNodeView } from './softwareFactoryApi';
+import { schedulerApi, type FinalOutputsView, type ScheduledNodeView, type ScheduledRunActivity } from './softwareFactoryApi';
 import { InlineJsonEvidence } from './views/InlineJsonEvidence';
 
 const nodeWidth = 204;
-const nodeHeight = 72;
+const nodeHeight = 92;
 const columnGap = 56;
 const rowGap = 24;
 const padding = 20;
+
+const capsuleNames: Record<string, string> = {
+  'factory.source_workbench': 'Source Workbench',
+  'factory.engine_inspector': 'Engine Inspector',
+  'weights.build_weight_pack_compiler': 'Weight Pack Compiler',
+  'factory.builder': 'Builder',
+  'factory.lab_manager': 'Lab Manager',
+};
 
 function arrangeGraph(nodes: ScheduledNodeView[]) {
   const byId = new Map(nodes.map((node) => [node.node_id, node]));
@@ -39,10 +47,12 @@ function arrangeGraph(nodes: ScheduledNodeView[]) {
   return { height, width, positions };
 }
 
-export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
+export function ScheduledTaskGraph({ runId, nodes, selectedId, activity, output, onSelect }: {
   runId: string;
   nodes: ScheduledNodeView[];
   selectedId: string;
+  activity?: ScheduledRunActivity;
+  output?: FinalOutputsView | null;
   onSelect: (id: string) => void;
 }) {
   const { t } = useTranslation();
@@ -50,6 +60,25 @@ export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
   const { height, width, positions } = useMemo(() => arrangeGraph(nodes), [nodes]);
 
   const completed = new Set(nodes.filter((node) => node.state === 'done').map((node) => node.node_id));
+
+  const k = 'softwareFactory.scheduler.taskGraph';
+  const builtImage = output?.release?.image || nodes.some((node) => {
+    const outputs = (node.final ?? node.preliminary)?.outputs;
+    return node.kind === 'build' && Array.isArray(outputs) &&
+      outputs.some((item) => typeof item === 'object' && item?.kind === 'image');
+  });
+  const requests = new Set([output?.lab_reference?.request_id, output?.lab_delivery?.request_id].filter(Boolean));
+  const actual = new Map<string, Set<string>>();
+  for (const event of activity?.events ?? []) {
+    if (!event.node_id) continue;
+    if (['lab_request', 'lab_reference_report'].includes(event.kind) && event.subject) requests.add(event.subject);
+    if (event.kind !== 'cc_call' || !['succeeded', 'recorded', 'success'].includes(event.state ?? '')) continue;
+    const capsule = event.label.slice(0, event.label.lastIndexOf('.'));
+    if (!capsule || ['factory.evidence', 'factory.node_check', 'factory.scheduler'].includes(capsule)) continue;
+    const names = actual.get(event.node_id) ?? new Set<string>();
+    names.add(capsuleNames[capsule] ?? capsule);
+    actual.set(event.node_id, names);
+  }
 
   if (!nodes.length) return null;
 
@@ -59,6 +88,10 @@ export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
         <h3 className="sf-taskgraph-title">{t('softwareFactory.scheduler.taskGraph.title')}</h3>
 
       </div>
+      <p className="sf-taskgraph-counts" data-testid="sf-taskgraph-counts">
+        {t(`${k}.nodeCounts`, { done: completed.size, total: nodes.length })} ·
+        {' '}{t(`${k}.labRequestCount`, { count: requests.size })}
+      </p>
       <div className="sf-taskgraph-scroll" role="region" tabIndex={0}
         aria-label={t('softwareFactory.scheduler.taskGraph.dependencies')}>
         <div className="sf-taskgraph-canvas" style={{ width, height }}>
@@ -92,9 +125,10 @@ export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
             const planned = node.depends_on.some((id) => !completed.has(id)) ? 'dependencies'
               : node.finalized ? 'finalized' : 'pending';
             const state = node.hold ? 'held' : !node.state || node.state === 'proposed' ? planned : node.state;
-            const label = node.title && node.title.length <= 34
-              ? node.title
-              : node.node_id.replace(/[_-]/g, ' ');
+            const terminal = node.kind === 'deliver' && !nodes.some((other) => other.depends_on.includes(node.node_id));
+            const label = builtImage && terminal ? t(`${k}.deliverImage`)
+              : node.title && node.title.length <= 34 ? node.title : node.node_id.replace(/[_-]/g, ' ');
+            const used = [...(actual.get(node.node_id) ?? [])].join(', ');
             const statusClass = state === 'done' ? 'is-good' : state === 'failed' || state === 'blocked'
               ? 'is-bad' : state === 'held' ? 'is-warn' : state === 'running' || state === 'ready' ? 'is-info' : '';
             return (
@@ -110,8 +144,13 @@ export function ScheduledTaskGraph({ runId, nodes, selectedId, onSelect }: {
                   {label}
                 </span>
                 <span className={`planner-badge ${statusClass}`}>
-                  {t(`softwareFactory.scheduler.taskGraph.states.${state}`, { defaultValue: state })}
+                  {terminal && output?.lab_delivery
+                    ? t(`softwareFactory.scheduler.finalDeliverables.labStates.${output.lab_delivery.state}`, {
+                      defaultValue: output.lab_delivery.state,
+                    })
+                    : t(`${k}.states.${state}`, { defaultValue: state })}
                 </span>
+                {used && <small className="sf-taskgraph-used" title={used} data-testid="sf-taskgraph-used-ccs">{used}</small>}
               </button>
             );
           })}

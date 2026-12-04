@@ -14,21 +14,15 @@ function duration(seconds?: number | null) {
   return `${seconds.toFixed(seconds < 10 ? 2 : 1)}s`;
 }
 
-export function SchedulerActivity({ runId, nodes, selectedId, running }: {
-  runId: string;
-  nodes: ScheduledNodeView[];
-  selectedId: string;
-  running: boolean;
-}) {
-  const { t } = useTranslation();
+export function useSchedulerActivity(runId: string | undefined, running: boolean) {
   const [data, setData] = useState<ScheduledRunActivity>();
   const [loadError, setLoadError] = useState(false);
-  const [allScope, setAllScope] = useState<string>();
-  const all = allScope === selectedId;
 
   useEffect(() => {
-    let cancelled = false;
     setData(undefined);
+    setLoadError(false);
+    if (!runId) return undefined;
+    let cancelled = false;
     const refresh = async () => {
       try {
         const record = await schedulerApi.activity(runId);
@@ -47,6 +41,21 @@ export function SchedulerActivity({ runId, nodes, selectedId, running }: {
       window.clearInterval(timer);
     };
   }, [runId, running]);
+
+  return { data, loadError };
+}
+
+export function SchedulerActivity({ runId, nodes, selectedId, running, data, loadError }: {
+  runId: string;
+  nodes: ScheduledNodeView[];
+  selectedId: string;
+  running: boolean;
+  data?: ScheduledRunActivity;
+  loadError: boolean;
+}) {
+  const { t } = useTranslation();
+  const [allScope, setAllScope] = useState<string>();
+  const all = allScope === selectedId;
 
   const selected = nodes.find((node) => node.node_id === selectedId);
   const names = new Map(nodes.map((node) => [node.node_id, node.title || node.node_id]));

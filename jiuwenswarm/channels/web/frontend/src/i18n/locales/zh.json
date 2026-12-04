@@ -5535,6 +5535,10 @@
         }
       },
       "taskGraph": {
+        "deliverImage": "交付镜像至实验室",
+        "nodeCounts": "已完成 {{done}} / {{total}} 个节点",
+        "labRequestCount_one": "已记录 {{count}} 个实验室请求",
+        "labRequestCount_other": "已记录 {{count}} 个实验室请求",
         "inputPlan": "输入计划",
         "boundCcs": "调度器绑定的 CC",
         "title": "任务图",
