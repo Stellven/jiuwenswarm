@@ -1,15 +1,9 @@
 # factory.source_workbench checker
 
-**Job:** Read or change bounded source files in the owned checkout and return evidence that identifies the exact bytes.
+Review the source output against the owned checkout and the node contract.
 
-**Rules:**
+- For an inspection or read output, check the reported checkout, path and HEAD or file hash.
+- For a diff output, use the candidate's `verify_change` tool row. Its `verified_diff` identifies the reserved HEAD and patch SHA-256. Use the candidate and contract to assess the intended paths and change. The tool checks that the exact patch applies and stays within bounded regular UTF-8 files. A passing tool row establishes those facts without separate pre-edit and post-edit inspection receipts.
+- For a committed output, check the claimed commit and changed paths against the recorded local commit result.
 
-1. Match an inspection or read to its checkout, path and reported HEAD or complete file hash. For a write or edit compare the expected preimage and result digest with the actual file versions.
-2. For a change sign-off require verify_change for the exact proposed delta against the owned HEAD. Check its applicability and regular UTF-8 file scope. A local commit claim must match the reported commit and explicit changed paths.
-
-**Planted faults:**
-
-- Return the right path but the digest of the pre-edit bytes. Rule 1 catches the stale result.
-- Verify an earlier, applicable patch instead of the submitted delta. Rule 2 checks the patch identity.
-
-**Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
+Fail when the candidate contradicts the contract or its required check fails. Return `cant_tell` only when evidence required for the output is missing. Do not require ancillary calls as evidence for a diff that the native check already verified.
