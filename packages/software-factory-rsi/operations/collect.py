@@ -307,14 +307,42 @@ def studio_status(item):
     return row
 
 
-def native_observer(item):
+def mount_rows(table):
+    def mount_path(value):
+        return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value))
+    return [(r[2], mount_path(r[3]), mount_path(r[4]), r[5].split(","))
+            for r in (line.split() for line in table.splitlines())]
+
+
+def backing_location(mounts, path):
+    containing = [m for m in mounts if path.is_relative_to(m[2])]
+    depth = max(len(m[2].parts) for m in containing)
+    top = [m for m in containing if len(m[2].parts) == depth]
+    if len(top) != 1:
+        raise ValueError("Ambiguous mount identity")
+    device, source, destination, _ = top[0]
+    return device, source / path.relative_to(destination)
+
+
+def observer_pid(item):
+    if "pid_file" not in item:
+        return item["pid"]
+    file = Path(item["pid_file"])
+    if file.resolve(strict=True) != file or not file.is_file() or file.stat().st_size > 32:
+        raise ValueError("Invalid observer PID file")
+    value = file.read_text().strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+        raise ValueError("Invalid observer PID")
+    return int(value)
+
+
+def native_observer(item, proc_root=Path("/proc")):
     root = Path(item["root"]).expanduser().resolve()
     result = {**item, "root": str(root), "read_only": False}
     target = Path(item.get("mount") or item["root"])
-    proc = Path("/proc") / str(item["pid"])
-    def decode(value):
-        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
     try:
+        pid = observer_pid(item)
+        proc = proc_root / str(pid)
         start = proc.stat().st_ino
         args = (proc / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
         options = dict(zip(args, args[1:]))
@@ -324,19 +352,31 @@ def native_observer(item):
         namespace = proc / "root"
         journal = Path(item["journal"])
         workspace = Path(options["--workspace"])
-        if not workspace.is_absolute() or not (namespace / workspace.relative_to(workspace.anchor)
-            / "observer.sqlite").samefile(journal):
+        if not workspace.is_absolute() or journal.name != "observer.sqlite":
             return result
-        mount_rows = [line.split() for line in (proc / "mountinfo").read_text().splitlines()]
-        mounts = [(row[2], Path(decode(row[3])), Path(decode(row[4])), row[5].split(",")) for row in mount_rows]
+        table = (proc / "mountinfo").read_text()
+        mounts = mount_rows(table)
         device, source, path, flags = max((row for row in mounts if target.is_relative_to(row[2])),
                                            key=lambda row: len(row[2].parts))
         mounted_store = source / target.relative_to(path)
         writable = any("ro" not in opts and (location.is_relative_to(target) or
                        (dev == device and (mounted_store.is_relative_to(src) or src.is_relative_to(mounted_store))))
                        for dev, src, location, opts in mounts)
-        if ("ro" in flags and not writable and start == proc.stat().st_ino
-            and (namespace / target.relative_to(target.anchor)).samefile(root)):
+        if "ro" not in flags or writable:
+            return result
+        if "pid_file" in item:
+            # The hardened collector can read mountinfo even on hosts that deny
+            # /proc/PID/root and Docker socket access in user service namespaces.
+            host = mount_rows((proc_root / "self/mountinfo").read_text())
+            if not all(any(m[2] == p for m in mounts) for p in (workspace, target)):
+                return result
+            if (backing_location(mounts, target) != backing_location(host, root) or
+                backing_location(mounts, workspace / journal.name) != backing_location(host, journal.resolve(strict=True))):
+                return result
+        elif (not (namespace / workspace.relative_to(workspace.anchor) / journal.name).samefile(journal)
+              or not (namespace / target.relative_to(target.anchor)).samefile(root)):
+            return result
+        if start == proc.stat().st_ino and observer_pid(item) == pid and (proc / "mountinfo").read_text() == table:
             result.update(read_only=True, mount=str(target), origin_root=options.get("--origin-home") or str(target))
     except UNAVAILABLE:
         pass
@@ -438,7 +478,9 @@ def configuration():
         if "standalone_root" in item and not Path(item["standalone_root"]).is_absolute():
             raise ValueError("Standalone Factory home must be an absolute path")
         if "container" not in item and (
-            type(item["pid"]) is not int or item["pid"] <= 0 or
+            (("pid" in item) == ("pid_file" in item)) or
+            ("pid" in item and (type(item["pid"]) is not int or item["pid"] <= 0)) or
+            ("pid_file" in item and not Path(item["pid_file"]).is_absolute()) or
             not all(Path(item[key]).is_absolute() for key in ("root", "journal")) or
             ("mount" in item and not Path(item["mount"]).is_absolute())
         ):
