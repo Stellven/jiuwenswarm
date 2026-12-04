@@ -1,0 +1,267 @@
+{
+  "task_id": "scheduler-smoke-s8qeeven",
+  "run_id": "8d78fe4bba9deca0a91d0790",
+  "plan_id": "plan-20261202T211650Z-036e70",
+  "contract_sha256": "c289a8a6fe32e7ccf8f81cbe46b7f8dae57e048b3e2e23b5b03fe8338ae26ed3",
+  "run_record_artifact": "run-record:f789c78401d950e24a5d7c39d7ab78a96c76455c3fc1e91a920e8aa76dcb5149",
+  "image": {
+    "manifest_digest": "sha256:b25723805b717fc3b25a1d1c673516ab6f4d739d16619ac452c8d95d1eaf8dd1",
+    "index_digest": null,
+    "config_digest": "sha256:b6bee29fd994bdfba748d61e768eadd064435de1f088b115e21c471ffda28e93",
+    "executable_sha256": "9f43aff8c88f7a9ff21d23fae106355c4cbde234a229743313427d9f9e72fa70",
+    "build_attempt_id": "4ba97f698e7f4b16a09b40d99a71bb95",
+    "builder_image_id": "sha256:b25723805b717fc3b25a1d1c673516ab6f4d739d16619ac452c8d95d1eaf8dd1",
+    "source_commit": "9048bad8d6e3a0f9f1726e238e451181c7e02613",
+    "build_node": "build_candidate"
+  },
+  "pack": [
+    {
+      "name": "stories260K.gguf",
+      "bytes": 1185376,
+      "sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d"
+    }
+  ],
+  "release_digest": "d636d88f99e09d8afbe62688c8c081c6cec19e5368edc46eb6463de37b1374eb",
+  "package_id": "labpkg-f13f2f269a75a9b179a946c9f23e8909",
+  "request_id": "labreq-5134615745f4a7699245799e",
+  "request_observation": "labreq-5134615745f4a7699245799e:request",
+  "mailbox_post": "factory-000001",
+  "mailbox_state": "requested",
+  "schema": "factory.retained-handoff-smoke/1",
+  "date": "2026-12-03",
+  "base": "e860b604dff8913ef256c3673cd6a99219e96159",
+  "trial": "connected-handoff.IykjdICf",
+  "boundary": "factory-delivery-verified",
+  "fixture": "Original task ledger with delivery-node read permission for the task-authorized weights. Original build directory read-only. Build queue submission disabled. Dedicated Spark mailbox with no Lab consumer.",
+  "retained_build_count": 1,
+  "operator_hints": 0,
+  "manual_handoff_steps": 0,
+  "new_builds": 0,
+  "inference_calls": 0,
+  "elapsed_seconds": 823.6,
+  "events": [
+    {
+      "elapsed_s": 83.2,
+      "kind": "node_contract_final",
+      "observation": "scheduler-smoke-s8qeeven:final:build_candidate:2:ea4202a57335",
+      "node_id": "build_candidate",
+      "digest": "ea4202a573356468c3078d9494f93e516ed79e9ebe1bd2db67930d933cc93d1f"
+    },
+    {
+      "elapsed_s": 95.0,
+      "kind": "scheduler_turn_outcome",
+      "observation": "8dc935d51d7f479eb0ef807878be2203",
+      "node_id": "build_candidate",
+      "outcome": "revised"
+    },
+    {
+      "elapsed_s": 95.2,
+      "kind": "node_dispatch_binding",
+      "observation": "scheduler-smoke-s8qeeven:binding:build_candidate:ff14e82807d9d156",
+      "node_id": "build_candidate",
+      "digest": "ff14e82807d9d1561f0209f8d8147b5b74ef9b936f9fd536f36c26ec6db2fca3"
+    },
+    {
+      "elapsed_s": 175.4,
+      "kind": "node_check",
+      "observation": "node-check:build_candidate:image:4:8009f0f9",
+      "node_id": "build_candidate",
+      "output": "image",
+      "outcome": "pass",
+      "passed": true,
+      "reason": "passed"
+    },
+    {
+      "elapsed_s": 198.6,
+      "kind": "node_check",
+      "observation": "node-check:build_candidate:cc:factory.builder:5:67a7773b",
+      "node_id": "build_candidate",
+      "output": "cc:factory.builder",
+      "outcome": "pass",
+      "passed": true,
+      "session_id": "69a42d00d4e74b40be99cb7f334ac273",
+      "cc": "factory.builder",
+      "release": "1c84817584196706f9fda3d3fbf6ba461ae6d10609b738c8ff34b851f560a546",
+      "reason": "passed"
+    },
+    {
+      "elapsed_s": 248.2,
+      "kind": "node_check",
+      "observation": "node-check:build_candidate:node:6:86f4fcf7",
+      "node_id": "build_candidate",
+      "output": "node",
+      "outcome": "pass",
+      "passed": true,
+      "session_id": "8150985bfd3547519e528d1680d89355",
+      "reason": "passed",
+      "signoffs": {
+        "factory.builder": "node-check:build_candidate:cc:factory.builder:5:67a7773b"
+      }
+    },
+    {
+      "elapsed_s": 439.3,
+      "kind": "node_contract_final",
+      "observation": "scheduler-smoke-s8qeeven:final:deliver:1:2f38440957d1",
+      "node_id": "deliver",
+      "digest": "2f38440957d12d236ae1bb065b025d1ff410323336edfe0b7828143ef41047f8"
+    },
+    {
+      "elapsed_s": 446.1,
+      "kind": "scheduler_turn_outcome",
+      "observation": "674e5c36d8cb4f65ab894c98416fae3e",
+      "node_id": "deliver",
+      "outcome": "admitted"
+    },
+    {
+      "elapsed_s": 446.5,
+      "kind": "node_dispatch_binding",
+      "observation": "scheduler-smoke-s8qeeven:binding:deliver:5f13e619dc57b02c",
+      "node_id": "deliver",
+      "digest": "5f13e619dc57b02cb2ef1a182c3b2d2b4a78c63297551ed2c9449a7e4dc7978a"
+    },
+    {
+      "elapsed_s": 823.6,
+      "kind": "lab_request",
+      "observation": "labreq-5134615745f4a7699245799e:request",
+      "request_id": "labreq-5134615745f4a7699245799e",
+      "package_id": "labpkg-f13f2f269a75a9b179a946c9f23e8909"
+    }
+  ],
+  "receiver": {
+    "request_directories": 1,
+    "published_factory_messages": 1,
+    "lab_messages": 0,
+    "verified_bytes": 2598892371,
+    "sha256_verified_blobs": [
+      {
+        "role": "pack",
+        "sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+        "bytes": 1185376
+      },
+      {
+        "role": "oci-manifest",
+        "sha256": "b25723805b717fc3b25a1d1c673516ab6f4d739d16619ac452c8d95d1eaf8dd1",
+        "bytes": 4110
+      },
+      {
+        "role": "oci-config",
+        "sha256": "b6bee29fd994bdfba748d61e768eadd064435de1f088b115e21c471ffda28e93",
+        "bytes": 22425
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "9332cde1e07015fd0f14e769fc74ea901a957e3f62a76de66638f99854867dd2",
+        "bytes": 28940015
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "41539e8f3ab4d59d1cfbaf7d1a7b8980174025fddbb4d4d024bde423fcf2d8bd",
+        "bytes": 10380927
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "2b65f41e87808cf0182588cd6c34f19e0b6a26ffe72c37f66c5ebc9b5d12f886",
+        "bytes": 407683
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "e9565537a4394232947398643dee33cfa46093d9c4d449c6d4ecc6d89efcfcc3",
+        "bytes": 160443201
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "cf2558de4d5cf175a4e3006dd6ca332bd29780d432770bb5fc2a0fd09b83b5c2",
+        "bytes": 160349983
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "d7bed4e05d98a671f84a9e0df60967420a7764e777680a6446a07dd8e107d33e",
+        "bytes": 187
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "541a3eb87cd3c57a7b35621cc132a2096274503bffe4806c14db97943b681042",
+        "bytes": 6885
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "85eb39e5062f4c8a710d21d512e64814adbc3fbb2f111a07916e8412b76db5aa",
+        "bytes": 1782978924
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "d78062fdcaac1deb44e98bc4257ecd327f9c412bbc1d13a843fdbaaaffb5b25b",
+        "bytes": 60523
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "9c6af9057ef18771ba8a748ace3d875e696b4acb7bf08dba56aec48f51759363",
+        "bytes": 1683
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "7307e318c047dcb1217ae35330f7489d2c5f4ba6b69f7d4235dd5c3f35155b9a",
+        "bytes": 1523
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "af44110cb1991e751eccf55591165abef632f0463a2cb6a16a6a2ba2f0af7dd6",
+        "bytes": 251050942
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "94162a27626179e7cb144448b5d58de2f706149c6b45cead703aace64b88e08d",
+        "bytes": 147882217
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "25945a2cebd549b7321def8a4a21a2340f2ada82773a82129de690a86da606d1",
+        "bytes": 27434
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1",
+        "bytes": 32
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "2b70ff7b68850430378a1ba726221f3ae65c56accdaace56b855f9371856ee5a",
+        "bytes": 119
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "6c8de2477204483254bf8db5cde15c2048b4443e64b4bbd139d5de366acecc21",
+        "bytes": 48262452
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "b9d724ae4bbfd1862a93a58ec22c43a45a65a204ba5e9b6f28cc8d64c2382533",
+        "bytes": 6762279
+      },
+      {
+        "role": "oci-layer",
+        "sha256": "a2c42c638d4ab9ed768d6d7f6f60b96de72227927f28248c26e52db50f0198fb",
+        "bytes": 10726
+      },
+      {
+        "role": "run-record",
+        "sha256": "f789c78401d950e24a5d7c39d7ab78a96c76455c3fc1e91a920e8aa76dcb5149",
+        "bytes": 112725
+      }
+    ]
+  },
+  "recovery": {
+    "malformed_scheduler_proposals": 3,
+    "send_calls": 4,
+    "bounded_send_timeouts": 3,
+    "distinct_send_keys": 1
+  },
+  "end_state": "Build node done. Delivery requested a Lab report. Test controller stopped after verifying publication.",
+  "final_tests": {
+    "passed": 180,
+    "warnings": 7,
+    "seconds": 206.64,
+    "environment": "Dual-GPU Factory server, Linux, focused Factory regression tests"
+  },
+  "source_note": "The final test suite also covered counting a current publication as scheduler progress and suppressing obsolete capsule-repair instructions during node verification. Those refinements were verified separately from the live replay."
+}

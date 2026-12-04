@@ -228,3 +228,17 @@ def test_store_and_mailbox_failures_before_staging_are_recoverable(delivery, mon
     intent = json.loads(manager.store.artifact_bytes(task_id, rid + ':send-intent'))
     assert intent['package_id'] == package and intent['idem_key'] == 'before-open'
     assert result['published'] and len(result['messages']) == 1
+
+
+def test_report_poll_respects_remaining_capsule_budget(delivery, monkeypatch):
+    from types import SimpleNamespace
+    from jiuwenswarm.factory import lab_manager
+
+    manager, task_id, package = delivery
+    monkeypatch.setenv('FACTORY_LAB_REPORT_WAIT_S', '1000')
+    clock = iter([10, 50])
+    monkeypatch.setattr(lab_manager, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+    observed = []
+    monkeypatch.setattr(manager, '_wait_for_report', lambda *args: observed.append(args[-1]))
+    assert manager.send(task_id, package, 'long-transfer', wait_for_report=True)['published']
+    assert observed == [5]

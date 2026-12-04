@@ -122,14 +122,13 @@ def _details(report, package, run):
     return rows
 
 
-def _completion(lines, package, raw):
-    specs = package.get('contract', {}).get('document', {}).get('workload', {}).get('requests', [])
-    params = specs[0].get('params', {}) if len(specs) == 1 else {}
+def _completion(lines, params, raw, source):
     req, response = _fields(raw.get('request')), _fields(raw.get('response'))
     settings = _fields(response.get('generation_settings'))
     lines += [
         f"- Prompt — {_comparison(params.get('prompt'), req.get('prompt'))}",
-        '- ' + ' '.join(f'{label} {_comparison(params.get(key), settings.get(key))}'
+        '- ' + ' '.join(f'{label} {_comparison(params[key], settings.get(key))}' if key in params
+                        else f'{label} transmitted {literal(req.get(key))}, effective {literal(settings.get(key))}.'
                         for label, key in [('Seed', 'seed'), ('Temperature', 'temperature'), ('Generation limit', 'n_predict')]),
         f"- Generated text, JSON-quoted to preserve whitespace: {literal(response.get('content'))}.",
         f"- Reported generated-token count {literal(response.get('tokens_predicted'))}. "
@@ -142,14 +141,18 @@ def _completion(lines, package, raw):
     if 'http_status' in raw:
         lines.append(f"- Completion HTTP status {literal(raw['http_status'])}.")
     if 'response_body_base64' in raw:
-        lines.append('- The exact HTTP response body is retained as Base64 in `execution-response.json` under `response_body_base64`.')
-    if raw.get('error'):
-        lines.append(f"- Runner error {literal(raw['error'])}.")
-    if response.get('error'):
-        lines.append(f"- Engine response error {literal(response['error'])}.")
+        lines.append(f'- The exact HTTP response body is retained as Base64 in {source} under `response_body_base64`.')
+    for label, error in [('Runner', raw.get('error')), ('Engine response', response.get('error'))]:
+        if error:
+            # Exceptions can embed a local pathname (including inside quoted messages).
+            # Preserve the immutable response attachment; avoid replicating such text in Markdown.
+            if re.search(r'(?:^|[\s=(\x22\x27:])(?:/[^/\s]|[A-Za-z]:[\\/])', str(error)):
+                lines.append(f"- {label} error contains a local path. See {source} for the original diagnostic.")
+            else:
+                lines.append(f"- {label} error {literal(error)}.")
 
 
-def _coverage(lines, report, package, native, observed):
+def _coverage(lines, report, package, native, observed, native_response):
     task = package.get('lab_task', {})
     spec = package.get('contract', {}).get('document', {})
     modes = {'llama-benchy': 'llama-benchy', 'gsm8k': 'GSM8K', 'ruler': 'RULER', 'infer-check': 'infer-check',
@@ -157,8 +160,8 @@ def _coverage(lines, report, package, native, observed):
     cases = task.get('extensions', {}).get('spark.agent-v1', {}).get('cases', [])
     known = {c['adapter'].lower() for c in cases}
     contract_id = package.get('contract', {}).get('id')
-    from .lab_observed_report import STORY, VERSION
-    closed_catalog = bool(cases) or contract_id in (STORY, VERSION)
+    from .lab_observed_report import observed_checks, required_token_count
+    closed_catalog = bool(cases) or bool(observed_checks(package) and observed)
     if contract_id == 'muse-nvfp4-spark-v2':
         # The IFBench task uses workload request IDs, not tool names as test IDs.
         bindings = {'pp512_tg32': 'llama-benchy', 'gsm8k_sample': 'gsm8k',
@@ -198,11 +201,14 @@ def _coverage(lines, report, package, native, observed):
                              f"Evidence {code(source or 'official report result row')}.")
         for check in (r for r in report['checks'] if r['test_id'] == tid):
             name = check['check']
-            if name == 'tokens_present' and observed:
+            if name == 'tokens_present' and (observed or case):
                 reqs = spec.get('workload', {}).get('requests', [])
-                n = reqs[0].get('params', {}).get('n_predict') if len(reqs) == 1 else None
-                criterion = (f"Exactly {n if n is not None else UNKNOWN} generated tokens with matching native IDs and "
-                             "nonempty emitted bytes that reproduce the returned text, under the pinned configuration.")
+                req = next((r for r in reqs if r['id'] == tid), {}) if case else (reqs[0] if len(reqs) == 1 else {})
+                n = case['config']['max_tokens'] if case else req.get('params', {}).get('n_predict')
+                exact = required_token_count(package, req)
+                count = f"Exactly {exact}" if exact is not None else f"At least one and at most {n if n is not None else UNKNOWN}"
+                criterion = (f"{count} generated tokens with matching native IDs and nonempty emitted bytes "
+                             "that reproduce the returned text, under the pinned configuration.")
             elif case and name == 'exact_text':
                 criterion = f"The returned text must equal {literal(case['config'].get('expected'))}, including whitespace."
             elif case and name == 'accuracy_threshold':
@@ -210,15 +216,28 @@ def _coverage(lines, report, package, native, observed):
             elif case and name == 'identical_outputs':
                 criterion = f"All {literal(case['config'].get('runs'))} responses to the same prompt must match."
             elif name == 'version_memory_bound' and observed:
-                criterion = 'Successful version command with checkpoint unmounted and unloaded, and same-run memory.peak below memory.max of 1,073,741,824 bytes.'
+                launches = package.get('release', {}).get('document', {}).get('launch', {}).get('arms', {})
+                cap = launches.get(check.get('arm'), {}).get('limits', {}).get('memory_bytes')
+                criterion = (f"Successful version command with checkpoint unmounted and unloaded, and same-run "
+                             f"memory.peak below the sealed memory.max of {literal(cap)} bytes.")
             else:
                 criterion = next((c.get('does') for c in spec.get('correctness', {}).get('checks', [])
                                   if c['id'] == name), None) or 'See the sealed test specification.'
             lines.append(f"- {code(tid)} / {code(name)} — **{check['verdict']}**. Criterion: {criterion}")
-            if check['verdict'] == 'pass' and name == 'tokens_present' and observed:
+            if check['verdict'] == 'pass' and name == 'tokens_present' and (observed or case):
                 lines.append('  The verifier matched each ID to its recorded bytes and reconstructed the exact response, including whitespace.')
             elif check.get('detail'):
                 lines.append(f"  {check['detail']}")
+        if test.get('check') == 'tokens_present' and case and native_response:
+            location = f"{case['arm']}/{tid}/response.json"
+            source, raw = native_response(location)
+            if source:
+                lines.append(f"- Original completion for {code(tid)}: {source}.")
+            if raw is not None:
+                params = dict(prompt=case['config']['prompt'], n_predict=case['config']['max_tokens'])
+                _completion(lines, params, raw, source)
+            else:
+                lines.append('- No interpretable native completion is available for this case.')
         if case:
             reasons = native.get('case_errors', {}).get(case['arm'], {}).get(tid)
             windows = [o.get('sampling_window') for o in native_obs if o.get('case') == tid and o.get('sampling_window')]
@@ -237,9 +256,9 @@ def _coverage(lines, report, package, native, observed):
             lines.append('- Tools outside this request: ' + ', '.join(unrequested) + '.')
 
 
-def render(report, package, files, receipt=None):
+def render(report, package, files, receipt=None, native_response=None):
     """Render facts from parsed, correlated Store or producer evidence; no model call."""
-    from .lab_observed_report import RAW, RUNTIME, STORY, VERSION
+    from .lab_observed_report import RAW, RUNTIME, STORY, observed_checks
     run, raw = _observation(files, RUNTIME), _observation(files, RAW)
     native = _observation(files, 'spark-report.json')
     backend = native.get('runtime', {}).get('backend')
@@ -247,7 +266,11 @@ def render(report, package, files, receipt=None):
     title = ('Synthetic execution' if mode == 'synthetic' else 'Runner-reported hardware execution'
              if mode == 'real' else 'Execution provenance unavailable')
     kind = report['contract']['id']
-    scope = 'Stories inference smoke' if kind == STORY else 'Version and memory smoke' if kind == VERSION else 'Lab experiment'
+    checks = observed_checks(package)
+    version = 'version_memory_bound' in checks and ('tokens_present' not in checks or '--version' in raw.get('argv', []))
+    completion = 'tokens_present' in checks and not version
+    scope = ('Stories inference smoke' if completion and kind == STORY else 'Completion smoke' if completion and not native
+             else 'Version and memory smoke' if version else 'Lab experiment')
     lines = [f'# {scope} — {title}', '', '## 1. Summary and scope', '',
              package.get('lab_task', {}).get('purpose') or 'The Lab request defines the workload.',
              f"Recorded outcome **{report['outcome']}**. Experiment verdict **{verdict_of(report)}**."]
@@ -255,7 +278,7 @@ def render(report, package, files, receipt=None):
         lines.append('The fixture supplied the runtime observations. The lifecycle flags describe a simulation. No hardware performance was measured.')
     elif mode != 'real':
         lines.append('The supplied evidence does not identify this as a hardware or synthetic execution.')
-    if kind in (STORY, VERSION) and package:
+    if checks and package:
         count = len(package.get('contract', {}).get('document', {}).get('workload', {}).get('requests', []))
         lines.append(f"The contract specifies {count} workload request{'s' if count != 1 else ''}. "
                      f"Runner state {code(run.get('state', UNKNOWN))}.")
@@ -279,14 +302,15 @@ def render(report, package, files, receipt=None):
         lines.append(f"- Verified input identities {literal(sorted(native.get('verified_inputs', {})))}.")
         lines.append(f"- Native finalization timestamp {literal(native.get('finalizing_utc'))}.")
     lines += ['', '## 3. Results and tool coverage', '']
-    if kind == STORY:
-        _completion(lines, package, raw)
-    elif kind == VERSION:
+    if completion and (raw or not native):
+        reqs = package.get('contract', {}).get('document', {}).get('workload', {}).get('requests', [])
+        _completion(lines, reqs[0].get('params', {}) if len(reqs) == 1 else {}, raw, code(RAW))
+    elif version:
         lines += [f"- Version command {literal(raw.get('argv'))}. Command exit {literal(raw.get('exit_code'))}.",
                   f"- stdout {literal(raw.get('stdout'))}. stderr {literal(raw.get('stderr'))}.",
                   f"- Checkpoint mounted {literal(raw.get('checkpoint_mounted'))}, loaded {literal(raw.get('checkpoint_loaded'))}. "
                   f"Cgroup observation {literal(raw.get('cgroup'))}."]
-    _coverage(lines, report, package, native, raw if kind in (STORY, VERSION) else {})
+    _coverage(lines, report, package, native, raw if checks else {}, native_response)
     lines += ['', '## 4. Raw evidence, deviations and errors', '']
     for ref in sorted(report['files'], key=lambda r: r['name']):
         if ref['name'] == 'report.md' and receipt is None:
@@ -303,7 +327,7 @@ def render(report, package, files, receipt=None):
         lines.extend(f'- {problem}' for problem in deviations)
     elif report.get('sections', {}).get('deviations'):
         lines.append(report['sections']['deviations'])
-    if kind in (STORY, VERSION):
+    if checks and raw:
         if all(ref['name'] in (RAW, RUNTIME, 'report.md') for ref in report['files']):
             lines.append('No separate process log, resource sample file or profiler trace was attached.')
         lines.append('Configured limits are shown in Setup. The smoke result contains no CPU/GPU utilization or throughput metric.'

@@ -226,7 +226,8 @@ def test_engine_non_json_error_retains_bytes():
     assert '503' in observed.render_report(report, pkg, files)
 
 
-@pytest.mark.parametrize('case', ['accepted', 'independent-rejection', 'count-only', 'startup-failed', 'large-diagnostic'])
+@pytest.mark.parametrize('case', ['accepted', 'independent-rejection', 'count-only', 'startup-failed',
+                                  'large-diagnostic', 'renamed-forged-pass', 'renamed-accepted'])
 def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, case):
     """Real compose, transfer, admission, producer CLI, mailbox and Store; synthetic engine/response."""
     from jiuwenswarm.factory.lab_agent import LabAgent
@@ -236,11 +237,13 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
 
     pkg, _, run, raw = fixture()
     name = 'synthetic-stories'
+    contract_id = 'different-model-completion' if case.startswith('renamed-') else STORY
     weights = tmp_path / 'stories260K.gguf'
     weights.write_bytes(b'Synthetic fixture for testing evidence transfer only.\n')
     model = dict(name=weights.name, size=weights.stat().st_size, sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
     contract = pkg['contract']['document']
     contract['subject']['model']['files'] = [model]
+    contract['contract_id'] = contract_id
     contract_file = tmp_path / 'contract.json'
     contract_file.write_bytes(wire(contract))
     store.create_task(dict(task_id=name, objective='Test smoke report transport', contract_id=str(contract_file)))
@@ -250,7 +253,7 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
     exe = hashlib.sha256(EXECUTABLE).hexdigest()
     task = pkg['lab_task']
     task.update(schema='factory.lab-task/1', purpose='Request one Stories completion and verify all 12 generated tokens against their native IDs and emitted bytes.',
-                contract=dict(id=STORY), subjects=dict(engine=dict(kind='native_build', identity=dict(executable_sha256=exe),
+                contract=dict(id=contract_id), subjects=dict(engine=dict(kind='native_build', identity=dict(executable_sha256=exe),
                     build_attempt_id=successful_test_build(store, name, exe))))
     layout = oci_layout(tmp_path / 'image')
     sealed = manager.release(name, pack_files=[weights], engine=dict(oci_layout=str(layout), platform='linux/arm64',
@@ -266,7 +269,7 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
                contract_sha256=admission['contract_sha256'], manifest_digest=admission['image']['manifest_digest'],
                config_digest=admission['image']['config_digest'], executable_sha256=exe,
                model=dict(model, target='/fixture.gguf'))
-    if case == 'count-only':
+    if case in ('count-only', 'renamed-forged-pass'):
         raw['response'].pop('completion_probabilities')
         raw['response']['tokens'] = []
     elif case in ('startup-failed', 'large-diagnostic'):
@@ -276,7 +279,7 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
         if case == 'large-diagnostic':
             # Deliberately cross the Store preview boundary with error evidence, holding n_predict at 12.
             raw['error'] = '\n'.join(f'Fixture diagnostic record {i:04d}' for i in range(3000)) + '\nEND-OF-ERROR'
-    if case in ('accepted', 'count-only', 'independent-rejection'):
+    if case in ('accepted', 'count-only', 'independent-rejection', 'renamed-forged-pass', 'renamed-accepted'):
         raw = capture_fixture_response(package, run['invocation_id'], wire(raw['response']))
     agent.progress(rid, 'Synthetic runner observations captured')
     out = tmp_path / 'synthetic-example'
@@ -293,15 +296,21 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
     report = json.loads((out / 'report.json').read_bytes())
     paths = {p.name: p for p in files.iterdir()}
     assert agent.check_report(rid, report, paths) == []
-    if case == 'independent-rejection':
-        report['results'][0]['samples'] = [1200]
-        assert any('results:' in p for p in agent.check_report(rid, report, paths))
+    if case in ('independent-rejection', 'renamed-forged-pass'):
+        if case == 'renamed-forged-pass':
+            report['outcome'] = 'completed'
+            report['checks'][0]['verdict'] = 'pass'
+            problem = 'checks: differs from linked execution evidence'
+        else:
+            report['results'][0]['samples'] = [1200]
+            problem = 'results: differs from linked execution evidence'
+        assert problem in agent.check_report(rid, report, paths)
         # A separate external publisher can post directly. The receiving Manager must catch this too.
         refs = [manager.mailbox.attach(rid, paths[row['name']], row['name'], row['media_type']) for row in report['files']]
         message = manager.mailbox.post(rid, 'lab', 'report', report, refs)
         receipt = manager.report(name, rid)
         assert receipt['report_message_id'] == message['id'] and not receipt['valid']
-        assert 'results: differs from linked execution evidence' in receipt['problems']
+        assert problem in receipt['problems']
         assert store.artifact_bytes(name, receipt['report_artifact_id'])
         from jiuwenswarm.factory.lab_report_custody import export_received_report
         target = tmp_path / 'manager-rejection'
@@ -313,7 +322,7 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
         return
     message = agent.report(rid, report, paths)
     receipt = manager.report(name, rid)
-    expected_verdict = {'accepted': 'pass', 'count-only': 'incomplete', 'startup-failed': 'fail', 'large-diagnostic': 'fail'}[case]
+    expected_verdict = {'accepted': 'pass', 'renamed-accepted': 'pass', 'count-only': 'incomplete', 'startup-failed': 'fail', 'large-diagnostic': 'fail'}[case]
     assert receipt['report_message_id'] == message['id'] and receipt['valid']
     assert receipt['report']['verdict'] == expected_verdict
     for row in receipt['report']['files']:
@@ -347,7 +356,7 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
     for heading in ['Summary and scope', 'Setup and execution', 'Results and tool coverage', 'Raw evidence, deviations and errors', 'Verdict and report return']:
         assert heading in view and heading in sender
     assert 'Synthetic execution' in view and expected_verdict in view
-    if case == 'accepted':
+    if case in ('accepted', 'renamed-accepted'):
         for fact in [raw['request']['prompt'], json.dumps(raw['response']['content'], ensure_ascii=False), str(list(range(12))),
                      run['model']['sha256'], run['config_digest'], '1073741824', '0.0', 'GSM8K', 'Nsight Compute']:
             assert fact in view
@@ -417,3 +426,62 @@ def test_rendering_does_not_make_an_independent_authors_wording_mandatory():
     doc['sections']['results'] = 'The original response and the observed count are attached.'
     doc['checks'][0]['detail'] = 'See the two verified attachments.'
     assert observed.validate_observed_report(doc, pkg, lambda name, limit: files[name]) == []
+
+def test_runner_cannot_disable_verified_incomplete_explanation():
+    def count_only(pkg, run, raw):
+        run.pop('report_rendering')
+        raw['response']['tokens'] = []
+    pkg, doc, files = build(change=count_only)
+    assert doc['checks'][0]['verdict'] == 'not_run'
+    doc['summary'] = doc['sections']['results'] = 'All 12 native token IDs verified.'
+    problems = observed.validate_observed_report(doc, pkg, lambda name, limit: files[name])
+    assert any(p.startswith('summary:') for p in problems)
+    assert any(p.startswith('sections:') for p in problems)
+
+
+@pytest.mark.parametrize('contract_id,exact_count,expected', [
+    ('different-model', None, 'pass'), ('different-model', 12, 'fail'), ('different-model', 8, 'pass'),
+    (STORY, None, 'fail'),
+])
+def test_eos_uses_contracted_expectation_separately_from_generation_cap(contract_id, exact_count, expected):
+    def stop_after_eight(package, run, raw):
+        package['contract']['id'] = contract_id
+        contract = package['contract']['document']
+        contract['contract_id'] = contract_id
+        if exact_count is not None:
+            contract['workload']['requests'][0]['expect'] = {'generated_tokens': exact_count}
+        run['contract_sha256'] = package['contract']['sha256'] = hashlib.sha256(wire(contract)).hexdigest()
+        answer = raw['response']
+        answer['tokens'] = answer['tokens'][:8]
+        answer['completion_probabilities'] = answer['completion_probabilities'][:8]
+        answer.update(content=''.join(x['token'] for x in answer['completion_probabilities']),
+                      tokens_predicted=8, stop_type='eos')
+    pkg, doc, files = build(change=stop_after_eight)
+    assert doc['checks'][0]['verdict'] == expected and doc['results'][0]['samples'] == [8]
+    assert not observed.validate_observed_report(doc, pkg, lambda n, size: files[n])
+    markdown = observed.render_report(doc, pkg, files)
+    assert 'Stop reason' in markdown and 'eos' in markdown
+    assert ('At least one and at most 12' in markdown) == (expected == 'pass' and exact_count is None)
+
+
+def test_missing_native_evidence_requires_explicit_unproven_status():
+    pkg, report, _ = build()
+    pkg['contract']['id'] = 'another-model'
+    report['files'] = []
+    report['contract']['id'] = 'another-model'
+    def unread(name, size):
+        pytest.fail('no verified file is available')
+    assert 'missing interpretable execution evidence' in observed.validate_observed_report(report, pkg, unread)[0]
+    report['outcome'], report['checks'][0]['verdict'] = 'partial', 'not_run'
+    assert any('missing bound execution evidence' in p for p in observed.validate_observed_report(report, pkg, unread))
+    report['results'] = []
+    report['not_run'] = [{'test_id': 'smoke', 'reason': 'No native response evidence.'}]
+    assert not observed.validate_observed_report(report, pkg, unread)
+
+
+def test_readable_report_omits_local_paths_in_errors_and_retains_raw_evidence():
+    message = "FileNotFoundError: '/tmp/private mailbox/weights.gguf'"
+    pkg, doc, files = build(change=lambda p, r, x: x.update(error=message))
+    assert message == json.loads(files[observed.RAW])['error']
+    markdown = observed.render_report(doc, pkg, files)
+    assert '/tmp/private mailbox' not in markdown and 'original diagnostic' in markdown

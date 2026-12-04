@@ -388,13 +388,18 @@ def frozen_binding(store, task_id, node_id):
     return None
 
 
-def freeze_binding(store, task_id, node_id, *, ccs_roots=None, by='host'):
+def freeze_binding(store, task_id, node_id, *, ccs_roots=None, by='host', expected_releases=None):
     """Record the dispatch binding once per final generation; afterwards require it current and return it."""
     frozen = frozen_binding(store, task_id, node_id)
     if frozen is not None:
         require_binding_current(store, task_id, node_id, frozen)
+    binding = frozen if frozen is not None else dispatch_binding(store, task_id, node_id, ccs_roots=ccs_roots)
+    if expected_releases is not None and expected_releases != {
+        cc: pin['release'] for cc, pin in binding['releases'].items()
+    }:
+        raise ValueError(f'Node {node_id}: capsule release changed after finalization')
+    if frozen is not None:
         return frozen
-    binding = dispatch_binding(store, task_id, node_id, ccs_roots=ccs_roots)
     host = _host(store)
     now = time.time()
     record = dict(obs_id=f'{task_id}:binding:{node_id}:{binding["digest"][:16]}', task_id=task_id, source_artifacts=[],

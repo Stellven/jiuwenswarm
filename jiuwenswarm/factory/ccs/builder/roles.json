@@ -4,6 +4,10 @@
       "for": "actor",
       "kind": "tool"
     },
+    "inspect_checkout": {
+      "for": "actor",
+      "kind": "tool"
+    },
     "result": {
       "for": "actor",
       "kind": "tool"

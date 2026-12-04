@@ -215,14 +215,22 @@ def publish_patch(store, task_id, patch, expected_graph_rev, decision_rev):
 
 
 def node_signature(host, task_id, node_id):
-    """What a turn on a node can change: the graph node, its attempts and the records naming it."""
+    """Progress on the node, including a Lab request published for its frozen delivery dispatch."""
     from .taskgraph import plan_get
     node = next((n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == node_id), None)
     attempts = [r[0] for r in host._db.execute('SELECT request FROM attempts WHERE task_id=?', (task_id,))
                 if (json.loads(r[0] or '{}') or {}).get('node_id') == node_id]
     records = host._db.execute("""SELECT COUNT(*) FROM observations WHERE task_id=? AND json_extract("values", '$.node_id')=?""",
                                (task_id, node_id)).fetchone()[0]
-    return json.dumps([node, len(attempts), records], sort_keys=True, default=str)
+    report_request = None
+    if node and node['kind'] == 'deliver' and node.get('final_contract'):
+        from .final_binding import frozen_binding
+        from .lab_manager import latest_report_requests
+
+        binding = frozen_binding(host, task_id, node_id)
+        if binding:
+            report_request = latest_report_requests(host, task_id, {node_id: binding}).get(node_id)
+    return json.dumps([node, len(attempts), records, report_request], sort_keys=True, default=str)
 
 
 def node_attempts_active(host, task_id, node_id, active_states):

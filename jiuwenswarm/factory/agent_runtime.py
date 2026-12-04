@@ -114,8 +114,13 @@ async def _run(request, mcp_path, role, events, settings):
     config.configure_prompt_template([{'role': 'system', 'content':
         f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
         'Use cc_list to discover capabilities and cc_call to invoke them. Use the source workbench to '
-        'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.'}])
+        'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.'
+        + (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
+           if role == 'actor' else '')}])
     config.configure_parallel_tool_calls(False)
+    # A repair turn needs room for discovery, evidence reads, and an admitted action.
+    # The controller still bounds each turn by the task's remaining wall-clock budget.
+    config.configure_max_iterations(20 if role == 'actor' else 16)
     agent = ReActAgent(AgentCard(id=f'factory-{role}-{uuid.uuid4().hex}', name=role))
     agent.configure(config)
     timeout = server.get('tool_timeout_sec', 120)

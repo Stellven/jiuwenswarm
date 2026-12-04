@@ -70,6 +70,23 @@ def write_contract(tmp_path, nodes):
     return str(path)
 
 
+def test_worker_loads_task_local_revision_by_digest(tmp_path, monkeypatch):
+    import hashlib
+    from jiuwenswarm.factory.contract import load_for_task
+
+    folder = tmp_path / 'planner_handoff' / 'revisions'
+    folder.mkdir(parents=True)
+    revision = folder / 'checked-revision.json'
+    revision.write_bytes(STAR.read_bytes())
+    task = dict(task_id='fresh-worker', contract_id='star-deepseek-v2', constraints=dict(
+        contract_revision=revision.stem, contract_sha256=hashlib.sha256(revision.read_bytes()).hexdigest()))
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path))
+    assert load_for_task(task, task['contract_id']).path == revision
+    revision.write_bytes(revision.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match='pinned contract revision changed'):
+        load_for_task(task, task['contract_id'])
+
+
 def test_the_spark_contract_carries_valid_node_contracts():
     document = json.loads(STAR.read_text())
     assert contract_problems(document) == []
@@ -499,6 +516,62 @@ def test_blocked_verifier_reason_carries_the_diagnostics():
     passed, _, reason = assess(receipt, 'native CC execution')
     assert not passed and reason == "verifier call blocked: INVALID_INPUT (Missing input ports: ['pack', 'source_pack'])"
     assert assess(dict(state='failed', reason='X'), 'fixture')[2] == 'verifier call failed: X'
+
+
+@pytest.mark.parametrize('publish', [True, False])
+def test_serial_delivery_counts_only_the_current_dispatch_publication_as_progress(
+        store, contract_capsules, tmp_path, monkeypatch, publish):
+    import asyncio
+    from jiuwenswarm.factory.controller import Controller, STALL_TURNS
+    from jiuwenswarm.factory.final_binding import freeze_binding
+    from jiuwenswarm.factory.lab_manager import pending_reports
+    from test_lab_manager import build
+
+    task_id = 'report-progress'
+    declaration = tiny_nodes()['nodes'][-1]
+    declaration.pop('predecessors')
+    declaration.pop('inputs')
+    declaration['outputs'][0]['require_report'] = True
+    path = write_contract(tmp_path, dict(format=node_contract.FORMAT, nodes=[declaration]))
+    store.create_task(dict(task_id=task_id, objective='receive report', contract_id=path,
+                           budget=dict(max_turns=STALL_TURNS + 2, wall_clock_s=120)))
+    task = store.get_task(task_id)
+    monkeypatch.setenv('FACTORY_NODE_ID', 'deliver')
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
+    manager = LabManager(store, route='mailbox')
+    subjects = {name: dict(kind='native_build', identity=dict(executable_sha256=digest),
+                          build_attempt_id=build(store, task_id, digest))
+                for name, digest in [('cache', 'e' * 64), ('stock', 'a' * 64)]}
+    package = manager.compose(task_id, lab_task(subjects), contract_id=path, node_id='deliver')['package_id']
+    seed_plan(store, task)
+    store.advance_decision(task_id, 0, {'hypothesis': 'receive the report'})
+    finalize_planned_node(store, task_id, 'deliver')
+    binding = freeze_binding(store, task_id, 'deliver', ccs_roots=[contract_capsules])
+    turns, sent, waits = [], [], []
+
+    async def actor(_):
+        turns.append(len(turns) + 1)
+        store.append_observation(task_id, dict(kind='lab_request', values=dict(
+            request_id='stale-' + str(turns[-1]), delivery=dict(
+                node_id='deliver', dispatch='previous-dispatch', final_digest=binding['final_digest']))))
+        if publish and turns[-1] == STALL_TURNS:
+            sent.append(manager.send(task_id, package, 'current')['request_id'])
+        yield {'event': 'chat.final'}
+
+    async def wait(seconds):
+        assert turns[-1] == STALL_TURNS and len(sent) == 1
+        assert pending_reports(store, task_id, plan_get(store, task_id)['nodes']) == {'deliver'}
+        assert manager.mailbox.thread(sent[0])['state'] == 'requested'
+        waits.append(seconds)
+        controller.pause(task_id, 'test observed the controller waiting for the report')
+
+    controller = Controller(store=store, facade=actor, sleep=wait)
+    result = asyncio.run(controller.run(task_id))
+    assert len(turns) == STALL_TURNS
+    if publish:
+        assert waits and result['outcome'] == 'paused' and controller._load(task_id)['idle_turns'] == 0
+    else:
+        assert not waits and result['outcome'] == 'partial' and 'without node progress' in result['stop_reason']
 
 
 def test_report_required_delivery_closes_on_current_request(store, contract_capsules, tmp_path, monkeypatch):

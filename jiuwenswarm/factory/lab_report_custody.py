@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from .lab_mailbox import FILE_NAME, canonical
-from .lab_observed_report import RAW, RUNTIME, STORY, VERSION, MAX_OBSERVATION, render_report
+from .lab_observed_report import RAW, RUNTIME, MAX_OBSERVATION, observed_checks, render_report
 from .store import NotFound, Store
 
 
@@ -95,7 +95,7 @@ def _write_view(manager, task, rid, directory):
             raise ValueError(f'files/{name}: integrity metadata differs')
         path = _copy_artifact(store, task, ref['artifact_id'], row, dest)
         if name in (RUNTIME, RAW, 'spark-manifest.json', 'spark-report.json'):
-            if name in (RUNTIME, RAW) and report['contract']['id'] not in (STORY, VERSION):
+            if name in (RUNTIME, RAW) and not observed_checks(package):
                 continue
             if name.startswith('spark-') and not package['lab_task'].get('extensions', {}).get('spark.agent-v1'):
                 continue
@@ -108,7 +108,27 @@ def _write_view(manager, task, rid, directory):
     # Only the receipt-bearing view uses the installed renderer; old signed bytes stay intact.
     (directory / 'report.json').write_text(canonical(report), encoding='utf-8')
     (directory / 'package.json').write_text(canonical(package), encoding='utf-8')
-    markdown = render_report(report, package, observations, receipt)
+    manifest = json.loads(observations.get('spark-manifest.json', b'{}'))
+    attachments = {ref['name']: (f'artifact-{i:04d}', ref)
+                   for i, ref in enumerate(manifest.get('artifacts', []))}
+
+    def native_response(location):
+        if location not in attachments:
+            return None, None
+        name, ref = attachments[location]
+        received = refs.get(name, {})
+        if received.get('sha256') != ref['sha256'] or received.get('size') != ref['size']:
+            return None, None
+        link = f'[{name}](files/{name})'
+        if ref['size'] > 1 << 20:
+            return link, None  # Keep the complete attachment on disk.
+        try:
+            response = json.loads((dest / name).read_bytes())
+        except (UnicodeError, ValueError, RecursionError):
+            response = None
+        return link, response if isinstance(response, dict) else None
+
+    markdown = render_report(report, package, observations, receipt, native_response=native_response)
     (directory / 'report.md').write_text(markdown, encoding='utf-8')
     return receipt
 

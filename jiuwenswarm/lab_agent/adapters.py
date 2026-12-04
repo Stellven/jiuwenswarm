@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
 from pathlib import Path
 from statistics import fmean
 from . import gsm8k
+from .token_evidence import token_evidence_errors
 
 VERSIONS = {
     "smoke": "1",
@@ -43,6 +45,7 @@ def catalog():
             if speed
             else {"max_tokens": [1, 256], "prompt_utf8_bytes": [1, 4096]},
         }
+    entries["smoke"]["checks"].append("tokens_present")
     entries["infer-check"].update(
         metrics=["determinism_score"],
         checks=["identical_outputs"],
@@ -91,9 +94,12 @@ def validate_case(case):
         ):
             raise ValueError("infer-check requires one bounded prompt, runs and max_tokens")
     else:
-        if set(cfg) != {"prompt", "expected", "max_tokens"}:
+        fields = {"prompt", "expected", "max_tokens"}
+        if case["checks"] == ["tokens_present"] and "expected" not in cfg:
+            fields.remove("expected")
+        if set(cfg) != fields:
             raise ValueError("smoke and diagnostic tests require prompt, expected and max_tokens")
-        for key in ("prompt", "expected"):
+        for key in fields - {"max_tokens"}:
             if not isinstance(cfg[key], str) or not 1 <= len(cfg[key].encode()) <= 4096:
                 raise ValueError(f"invalid {key}")
     for field, (low, high) in schema["ranges"].items():
@@ -209,6 +215,30 @@ def _speed(directory, cfg, metrics=BENCHY_METRICS):
     return scores
 
 
+def native_token_errors(raw, config, *, exact_count=None):
+    """Recheck the captured completion against the request sent by the native smoke client."""
+    expected = dict(prompt=config["prompt"], n_predict=config["max_tokens"], seed=1234, temperature=0,
+                    stream=False, cache_prompt=False, return_tokens=True, n_probs=1)
+    if not isinstance(raw, dict) or json.dumps(raw.get("request"), sort_keys=True) != json.dumps(expected, sort_keys=True):
+        return ["native token request differs from the approved prompt or generation settings"]
+    answer = raw.get("response")
+    try:
+        wire = json.loads(base64.b64decode(raw["response_body_base64"], validate=True))
+        if json.dumps(wire, sort_keys=True, allow_nan=False) != json.dumps(answer, sort_keys=True, allow_nan=False):
+            raise ValueError("different parsed body")
+    except (KeyError, ValueError, TypeError, RecursionError):
+        return ["captured HTTP body does not establish the native token response"]
+    if not isinstance(answer, dict):
+        return ["missing native completion object"]
+    settings = answer.get("generation_settings")
+    if (not isinstance(settings, dict) or type(settings.get("seed")) is not int
+            or type(settings.get("n_predict")) is not int or type(settings.get("temperature")) not in (int, float)
+            or any(settings.get(key) != expected[key] for key in ("seed", "n_predict", "temperature"))
+            or answer.get("error") or answer.get("truncated") is not False):
+        return ["native completion failed or its effective settings do not match the approved request"]
+    return token_evidence_errors(answer, config["max_tokens"], exact_count=exact_count)
+
+
 def score_case(request, case, evidence_dir, started_utc, finished_utc):
     """Reparse one case; all metrics/checks link back to native or client evidence."""
     validate_case(case)
@@ -303,10 +333,16 @@ def score_case(request, case, evidence_dir, started_utc, finished_utc):
             input_tokens=(inp, "tokens"),
             output_tokens=(out, "tokens"),
         )
-        checks = [
-            {**base, "check": k, "status": "pass" if response["content"] == cfg["expected"] else "fail"}
-            for k in case["checks"]
-        ]
+        for name in case["checks"]:
+            check = {**base, "check": name}
+            if name == "tokens_present":
+                errors = native_token_errors(raw, cfg)
+                check["status"] = "unavailable" if errors else "pass"
+                if errors:
+                    check.update(reason="; ".join(errors), value=None)
+            else:
+                check["status"] = "pass" if response["content"] == cfg["expected"] else "fail"
+            checks.append(check)
         if adapter == "nsys":
             capture = _bounded_json(directory / "capture.json")
             with (directory / "trace.nsys-rep").open("rb") as stream:

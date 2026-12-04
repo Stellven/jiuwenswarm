@@ -53,6 +53,43 @@ def engine_command(model_file):
     ]
 
 
+# Executed by the pinned diagnostic image. /proc/self is read by the shell builtins,
+# so the start time and PID belong to the process that exec replaces with llama-server.
+_PROFILE_TARGET = """\
+read -r stat < /proc/self/stat
+stat=${stat##*) }
+start=$(printf '%s\\n' "$stat" | cut -d' ' -f20)
+printf '%s %s\\n' "$$" "$start" > "$1"
+shift
+exec "$@"
+"""
+
+_READ_PROFILE_TARGET = """\
+import hashlib, json, os, sys
+from pathlib import Path
+pid_text, start_text = Path(sys.argv[1]).read_text().split()
+pid = int(pid_text)
+if pid <= 1 or not start_text.isdecimal():
+    raise SystemExit("invalid profiled target PID")
+proc = Path("/proc", str(pid))
+expected = [os.fsencode(arg) for arg in sys.argv[2:]]
+def check_target():
+    start = (proc / "stat").read_text().rsplit(") ", 1)[1].split()[19]
+    args = (proc / "cmdline").read_bytes().rstrip(b"\\0").split(b"\\0")
+    if start != start_text or args != expected:
+        raise SystemExit("profile target no longer matches the launched engine")
+check_target()
+with (proc / "exe").open("rb") as stream:
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(block)
+    check_target()
+    if not os.path.samestat(os.fstat(stream.fileno()), (proc / "exe").stat()):
+        raise SystemExit("profiled process changed its executable")
+print(json.dumps(dict(profiled_engine_pid=pid, engine_executable_sha256=digest.hexdigest())))
+"""
+
+
 class CommandError(RuntimeError):
     def __init__(self, message, *, returncode=None):
         super().__init__(message)
@@ -927,6 +964,8 @@ class DockerBackend:
                             raise CaseClientError(f"Missing client evidence: {filename}") from exc
                         raise
             else:
+                if "tokens_present" in case["checks"]:
+                    config = {**config, "native_tokens": True}
                 invoke_client("client.py", ["smoke", hostname], config, output / "response.json", MIB)
 
         prefix = (
@@ -1021,13 +1060,13 @@ class DockerBackend:
                     if diag:
                         captured_identity = {}
                         if c.get("profile_engine_sha256"):
-                            measured = ctl("exec", engine, "sh", "-ec",
-                                           'sha256sum "$(command -v llama-server)"').decode().split()[0]
                             version = ctl("exec", engine, "nsys", "--version").decode().strip()
-                            if measured != c["profile_engine_sha256"] or not re.search(r"(?<![\w.])" + re.escape(c["nsight_version"]) + r"(?![\w.])", version):
-                                raise ValueError("Installed diagnostic engine or profiler differs from its pin")
-                            captured_identity = dict(engine_image=image, engine_executable_sha256=measured,
-                                                     version_output=version)
+                            if not re.search(r"(?<![\w.])" + re.escape(c["nsight_version"]) + r"(?![\w.])", version):
+                                raise ValueError("Installed profiler differs from its pin")
+                            # The shell records its PID and replaces itself with the engine in
+                            # the same traced process. The external nsys launcher has a different PID.
+                            cmd = ["/bin/sh", "-ec", _PROFILE_TARGET, "lab-profile-target", "/work/profile-target.pid", *cmd]
+                            captured_identity.update(engine_image=image, version_output=version)
                         cmd = [
                             "nsys",
                             "profile",
@@ -1065,6 +1104,12 @@ class DockerBackend:
                                 raise ValueError("engine exited before readiness")
                             guard()
                             time.sleep(0.25)
+                    if diag and c.get("profile_engine_sha256"):
+                        target = json.loads(ctl("exec", engine, "python3", "-c", _READ_PROFILE_TARGET,
+                                                "/work/profile-target.pid", *engine_command(c["model_file"])))
+                        if target["engine_executable_sha256"] != c["profile_engine_sha256"]:
+                            raise ValueError("Running profiled engine executable differs from its pin")
+                        captured_identity.update(target)
                     label_phase = "warmup"
                     phase("warmup")  # No injected warmup workload. llama-server uses its pinned defaults.
                 label_phase = ("diagnostic" if diag else "case") + ":" + arm["id"] + ":" + case["id"]

@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 from http.client import HTTPException
 from pathlib import Path
 import shutil
@@ -56,21 +57,28 @@ async def infer_check(cfg, base, evidence):
         await backend._client.aclose()
 
 
-def stories_response(cfg, base, http):
-    """Capture one native completion inside the supervisor's already admitted private runtime."""
-    package = cfg["package"]
-    contract = package["contract"]
-    workload = contract["document"]["workload"]
+def completion_params(package):
+    """Return the native parameters for one sealed llama-server completion."""
+    contract = package["contract"]["document"]
+    workload = contract["workload"]
     requests = workload.get("requests", [])
-    if (contract["id"] != "studio-pinned-build-spark-acceptance" or workload.get("tool") != "llama-server"
-            or len(requests) != 1 or len(package["lab_task"]["arms"]) != 1):
-        raise ValueError("capture requires one contracted Stories request and arm")
+    task = package["lab_task"]
+    if (workload.get("tool") != "llama-server" or len(requests) != 1 or len(task["arms"]) != 1
+            or not any(test.get("check") == "tokens_present" for test in task.get("tests", []))):
+        raise ValueError("capture requires one contracted llama-server request and arm with a token check")
     params = requests[0].get("params", {})
     if (set(params) != {"prompt", "seed", "temperature", "n_predict"}
             or not isinstance(params["prompt"], str) or not params["prompt"]
             or type(params["seed"]) is not int or type(params["n_predict"]) is not int or params["n_predict"] < 1
-            or type(params["temperature"]) not in (int, float)):
+            or type(params["temperature"]) not in (int, float) or not math.isfinite(params["temperature"])
+            or params["temperature"] < 0):
         raise ValueError("capture requires explicit supported prompt, seed, temperature and generation limit")
+    return params
+
+
+def stories_response(cfg, base, http):
+    """Capture one native completion inside the supervisor's already admitted private runtime."""
+    params = completion_params(cfg["package"])
     if not isinstance(cfg["invocation_id"], str) or not cfg["invocation_id"] or not 0 < cfg["timeout"] < float("inf"):
         raise ValueError("capture requires the supervisor invocation ID and remaining timeout")
     payload = dict(params, return_tokens=True, n_probs=1)
@@ -86,16 +94,18 @@ def stories_response(cfg, base, http):
             result["http_status"] = response.getcode()
             body = response.read(524289)
         if len(body) > 524288:
-            raise ValueError("engine response exceeds the 524288-byte capture limit")
+            result["error"] = "engine response exceeds the 524288-byte capture limit"
+            return result
         result["response_body_base64"] = base64.b64encode(body).decode("ascii")
         try:
             result["response"] = json.loads(body)
         except (UnicodeError, ValueError):
-            raise ValueError("engine returned non-JSON bytes")
+            result["error"] = "engine returned non-JSON bytes"
+            return result
         if result["http_status"] != 200:
             result["error"] = f"completion HTTP status {result['http_status']}"
     except (HTTPException, OSError, ValueError) as exc:
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["error"] = f"Completion transport or decoding failed ({type(exc).__name__})"
     return result
 
 
@@ -113,7 +123,14 @@ def main():
         return
     cfg = json.load(sys.stdin)
     if args.mode == "stories":
-        print(json.dumps(stories_response(cfg, base, http), ensure_ascii=True))
+        package = cfg["package"]
+        completion_params(package)
+        arm, = package["lab_task"]["arms"]
+        argv = package["release"]["document"]["launch"]["arms"][arm]["argv"]
+        port = int(argv[argv.index("--port") + 1])
+        if not 1 <= port <= 65535:
+            raise ValueError("invalid contracted completion port")
+        print(json.dumps(stories_response(cfg, f"http://{args.hostname}:{port}", http), ensure_ascii=True))
         return
     if args.mode == "infer-check":
         raw = Path("/work") / cfg["case"]
@@ -129,6 +146,8 @@ def main():
             stream=False,
             cache_prompt=False,
         )
+        if cfg.get("native_tokens"):
+            payload.update(return_tokens=True, n_probs=1)
         req = Request(
             base + "/completion", json.dumps(payload).encode(), {"Content-Type": "application/json"}
         )
@@ -138,7 +157,10 @@ def main():
         elapsed = time.monotonic() - start
         if len(raw) > 524288:
             raise ValueError("response exceeds limit")
-        print(json.dumps(dict(request=payload, response=json.loads(raw), latency_s=elapsed)))
+        record = dict(request=payload, response=json.loads(raw), latency_s=elapsed)
+        if cfg.get("native_tokens"):
+            record["response_body_base64"] = base64.b64encode(raw).decode("ascii")
+        print(json.dumps(record))
         return
 
     benchy(cfg, base, Path("/work"))

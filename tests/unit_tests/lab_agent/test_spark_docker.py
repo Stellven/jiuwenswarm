@@ -58,6 +58,9 @@ class DockerBoundaryTests(TestCase):
             request["cases"][-1]["artifacts"] = ["response.json", "trace.nsys-rep"]
             cfg["adapters"]["nsys"] = "1"
             cfg["docker"]["profile_image"] = cfg["docker"]["engine_image"]
+        if failure in ("bound trace", "different traced executable"):
+            cfg["docker"]["profile_engine_sha256"] = "a" * 64
+            cfg["docker"]["nsight_version"] = "2025.3.2"
         request["policy_sha256"] = agent.policy.security_digest()
         request["contract_sha256"] = digest(
             {k: request[k] for k in ("schema", "policy_sha256", "cases", "arms", "budgets")}
@@ -120,6 +123,13 @@ class DockerBoundaryTests(TestCase):
                     kwargs["out"].write(b"{")
                 else:
                     kwargs["out"].write(raw)
+            elif args[2:4] == ("nsys", "--version"):
+                return b"NVIDIA Nsight Systems version 2025.3.2"
+            elif docker._READ_PROFILE_TARGET in args:
+                self.assertEqual(args[-len(docker.engine_command(cfg["docker"]["model_file"])):],
+                                 tuple(docker.engine_command(cfg["docker"]["model_file"])))
+                sha = ("a" if failure == "bound trace" else "b") * 64
+                return json.dumps(dict(profiled_engine_pid=77, engine_executable_sha256=sha)).encode()
             elif args[2:4] == ("nsys", "stop"):
                 profile_events.append("stop")
             elif args[0] == "exec" and args[-1] == "/work/trace.nsys-rep" and "cat" in args:
@@ -170,6 +180,22 @@ class DockerBoundaryTests(TestCase):
         )
         self.assertEqual(ack["attempt_id"], attempt)
         return report, calls, {f["name"]: f for f in manifest["artifacts"]}
+
+    def test_bound_diagnostic_checks_actual_target_before_running_case(self):
+        with TemporaryDirectory() as temp:
+            report, calls, files = self._run_case_sequence(Path(temp), "bound trace", diagnostic=True)
+            self.assertEqual((report["execution_outcome"], calls[-1]), ("completed", "after"))
+            capture_name = files["single/after/capture.json"]["sha256"]
+            stored = Path(temp) / "receiver" / "objects" / capture_name
+            capture = json.loads(stored.read_bytes())
+            self.assertEqual(capture["profiled_engine_pid"], 77)
+            self.assertEqual(capture["engine_executable_sha256"], "a" * 64)
+            self.assertIn(docker._PROFILE_TARGET, capture["command"])
+        with TemporaryDirectory() as temp:
+            report, calls, files = self._run_case_sequence(Path(temp), "different traced executable", diagnostic=True)
+            self.assertEqual(report["execution_outcome"], "failed")
+            self.assertNotIn("after", calls)
+            self.assertNotIn("single/after/trace.nsys-rep", files)
 
     def test_malformed_case_retains_raw_bytes_and_independent_results(self):
         from hashlib import sha256

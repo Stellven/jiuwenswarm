@@ -173,6 +173,17 @@ async def codex_invoke(prompt, system):
     return dict(text=result['text'], identity=result.get('identity'), usage=result.get('usage'))
 
 
+def default_model_invoke():
+    """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
+    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``codex_invoke``."""
+    from . import agent_runtime
+    base_url = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
+    model_name = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
+    if base_url and model_name and agent_runtime.valid_model_endpoint(base_url):
+        return _jiuwen_replan_invoke
+    return codex_invoke
+
+
 def new_plan_id():
     return time.strftime('plan-%Y%m%dT%H%M%SZ-', time.gmtime()) + uuid.uuid4().hex[:6]
 
@@ -728,7 +739,7 @@ async def synthesize(
     initial_feedback: dict | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
-    invoke = invoke or codex_invoke
+    invoke = invoke or default_model_invoke()
     run = PlanningRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
     plan_id = run.directory.name
@@ -862,7 +873,7 @@ async def synthesize(
 
 async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS):
     """Resume an ``awaiting_cc`` planning run after the CC Library builds the missing CC."""
-    invoke = invoke or codex_invoke
+    invoke = invoke or default_model_invoke()
     run = PlanningRun.load(directory)
     if run.status.get('state') in {'succeeded', 'rejected'}:
         raise ValueError(f'Cannot resume planning run in terminal state {run.status.get("state")!r}')
@@ -1394,40 +1405,139 @@ def _resolve_task_home(task: dict, contract: dict | None) -> Path:
 def _fallback_task_input_from_runtime(task: dict, contract: dict, node_contracts: dict | None) -> dict:
     src = task.get('source') or {}
     labels = task.get('operator_labels') or {}
-    obs = []
-    for idx, n in enumerate((node_contracts or {}).get('nodes') or [], start=1):
-        obs.append({
-            'id': f'O{idx}',
+    c_subject = (contract.get('subject') or {}) if isinstance(contract, dict) else {}
+    c_engine = c_subject.get('engine') if isinstance(c_subject.get('engine'), dict) else {}
+    c_model = c_subject.get('model') if isinstance(c_subject.get('model'), dict) else {}
+    c_target = (contract.get('target') or {}) if isinstance(contract, dict) else {}
+    c_correctness = (contract.get('correctness') or {}) if isinstance(contract, dict) else {}
+    c_meas = (contract.get('measurement') or {}) if isinstance(contract, dict) else {}
+
+    raw_cid = str(contract.get('contract_id') or task.get('task_id') or 'replanned-task').strip()
+    clean_cid = re.sub(r'[^A-Za-z0-9._-]+', '-', raw_cid).strip('._-') or 'replanned-task'
+    if not clean_cid[0].isalnum():
+        clean_cid = f't-{clean_cid}'
+    clean_cid = clean_cid[:128]
+
+    nodes_list = (node_contracts or {}).get('nodes') or []
+    has_code_change_nodes = any(n.get('kind') in {'integrate', 'merge', 'tune'} for n in nodes_list if isinstance(n, dict))
+    allowed_eff = list(task.get('allowed_effects') or ['workspace.read', 'workspace.write', 'process.exec'])
+
+    obs: list[dict] = []
+    checks_in = c_correctness.get('checks') if isinstance(c_correctness.get('checks'), list) else []
+    for idx, chk in enumerate(checks_in, start=1):
+        if not isinstance(chk, dict) or not chk.get('id'):
+            continue
+        cid_val = str(chk['id'])
+        stmt_val = str(chk.get('does') or cid_val).strip() or cid_val
+        deliv_kind = 'source_change' if (idx == 1 and has_code_change_nodes and 'workspace.write' in allowed_eff) else (
+            'build' if (idx == 1 and not has_code_change_nodes) else 'evidence'
+        )
+        entry_ob: dict = {
+            'id': cid_val,
             'form': 'provide',
-            'statement': str((n.get('work') or {}).get('objective') or n.get('title') or n['node_id']),
-            'deliverable': {'kind': 'description' if n.get('kind') in {'inspect', 'investigate', 'report'} else 'source_change'},
-        })
+            'statement': stmt_val,
+            'deliverable': {'kind': deliv_kind},
+        }
+        if isinstance(chk.get('applies_to'), list) and chk['applies_to']:
+            entry_ob['arms'] = [str(a) for a in chk['applies_to'] if str(a).strip()]
+        obs.append(entry_ob)
+
+    if not obs:
+        for idx, n in enumerate(nodes_list, start=1):
+            if not isinstance(n, dict):
+                continue
+            nk = str(n.get('kind') or '')
+            dk = (
+                'description' if nk in {'inspect', 'investigate', 'report'}
+                else ('build' if nk == 'build' and not has_code_change_nodes else 'source_change')
+            )
+            obs.append({
+                'id': f'O{idx}',
+                'form': 'provide',
+                'statement': str(n.get('objective') or (n.get('work') or {}).get('objective') or n.get('title') or n.get('node_id') or f'Step {idx}'),
+                'deliverable': {'kind': dk},
+            })
     if not obs:
         obs.append({
             'id': 'O1',
             'form': 'provide',
             'statement': str(task.get('objective') or 'Complete factory objective'),
-            'deliverable': {'kind': 'source_change'},
+            'deliverable': {'kind': 'source_change' if 'workspace.write' in allowed_eff else 'build'},
         })
+
+    arms_raw = contract.get('arms') if isinstance(contract, dict) and isinstance(contract.get('arms'), list) else []
+    arms_out = [
+        {
+            'id': str(a['id']),
+            'role': str(a.get('role') or 'candidate'),
+            'is': str(a.get('summary') or a['id']),
+        }
+        for a in arms_raw
+        if isinstance(a, dict) and str(a.get('id') or '').strip()
+    ] or [{'id': 'candidate', 'role': 'candidate', 'is': 'planned candidate build'}]
+
+    better_to_polarity = {'lower': 'lower_is_better', 'higher': 'higher_is_better', 'none': 'none'}
+    observed_out: dict = {}
+    metrics_raw = c_meas.get('metrics') if isinstance(c_meas.get('metrics'), dict) else {}
+    for mid, mspec in metrics_raw.items():
+        if mid == 'primary_metric' and len(metrics_raw) == 1:
+            continue
+        if isinstance(mspec, dict):
+            observed_out[str(mid)] = {
+                'quantity': str(mspec.get('how') or mid),
+                'kind': 'report',
+                'polarity': better_to_polarity.get(str(mspec.get('better') or 'none'), 'none'),
+                'unit': str(mspec.get('unit') or 'value'),
+            }
+
+    target_prof = str(task.get('target') or c_target.get('profile') or 'spark-gb10').lower()
+    if 'jetson' in target_prof or 'orin' in target_prof:
+        machine_block = {
+            'name': 'Jetson AGX Orin',
+            'hardware': 'hw/jetson-orin',
+            'platform': {'arch': 'arm64', 'gpu': 'NVIDIA Orin', 'cuda': '12.2', 'sm': '87'},
+        }
+    else:
+        machine_block = {
+            'name': 'DGX Spark',
+            'hardware': 'hw/dgx-spark',
+            'platform': {'arch': 'arm64', 'gpu': 'NVIDIA GB10 (Blackwell)', 'cuda': '13.0'},
+        }
+
+    raw_rev = str(src.get('pre_integration_commit') or c_engine.get('revision') or '9048bad8d6e3a0f9f1726e238e451181c7e02613').strip()
+    if len(raw_rev) < 4:
+        raw_rev = '9048bad8d6e3a0f9f1726e238e451181c7e02613'
+
+    pure_no_change = bool(nodes_list and not has_code_change_nodes) or ('workspace.write' not in allowed_eff)
     return {
         'schema': 'intent.contract/2',
-        'contract': {'id': str(contract.get('contract_id') or task.get('task_id') or 'replanned-task'), 'version': 1, 'state': 'draft'},
-        'objective': {'kind': 'change', 'request': str(task.get('objective') or 'Revise factory plan')},
+        'contract': {'id': clean_cid, 'version': max(1, int(contract.get('version') or 1)), 'state': 'draft'},
+        'objective': {
+            'kind': 'deliver' if pure_no_change else 'change',
+            'request': str(task.get('objective') or contract.get('purpose') or contract.get('title') or 'Revise factory plan'),
+        },
         'subject': {
             'engine': {
-                'name': str(src.get('subpath') or 'llama.cpp'),
-                'repository': str(labels.get('source_repository') or 'https://github.com/ggml-org/llama.cpp'),
-                'revision': str(src.get('pre_integration_commit') or '9048bad8d6e3a0f9f1726e238e451181c7e02613'),
+                'name': str(src.get('subpath') or c_engine.get('name') or 'llama.cpp'),
+                'repository': str(labels.get('source_repository') or c_engine.get('source') or 'https://github.com/ggml-org/llama.cpp'),
+                'revision': raw_rev,
             },
-            'machine': {
-                'name': 'DGX Spark',
-                'hardware': 'hw/dgx-spark',
-                'platform': {'arch': 'arm64', 'gpu': 'NVIDIA GB10 (Blackwell)', 'cuda': '13.0'},
+            'model': {
+                'name': str(c_model.get('name') or 'target-model'),
             },
+            'machine': machine_block,
+        },
+        'scope': {
+            'means': 'none' if pure_no_change else 'open',
+            'parts': [],
         },
         'obligations': obs,
+        'measurement': {
+            'arms': arms_out,
+            'observed': observed_out,
+        },
         'execution_constraints': {
-            'allowed_effects': list(task.get('allowed_effects') or ['workspace.read', 'workspace.write', 'process.exec']),
+            'allowed_effects': allowed_eff,
             'budget': dict(task.get('budget') or {'max_turns': 300, 'wall_clock_s': 21600}),
         },
     }

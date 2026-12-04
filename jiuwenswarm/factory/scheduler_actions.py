@@ -325,39 +325,67 @@ def _retry_decision(host, task_id, node, check):
     seq = checks._request(task_id, node['node_id'], output, request)
     if seq is None:
         return False
-    request['request_seq'] = seq
     work = checks._root() / f'{request["key"]}-{seq}'
     try:
-        work.mkdir(parents=True)
-        (work / 'request.json').write_text(json.dumps(request), encoding='utf-8')
         with (work / 'worker.log').open('ab') as log:
             _spawn([sys.executable, '-m', NodeChecks.__module__, 'decision', str(work)],
                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
                    env=dict(os.environ, FACTORY_HOME=str(host.home), FACTORY_TASK_ID=task_id))
     except OSError as exc:
-        checks._record(task_id, node['node_id'], dict(request, state='finished', outcome='error', passed=False,
+        checks._record(task_id, node['node_id'], dict(request, request_seq=seq, state='finished', outcome='error', passed=False,
                        reason=f'Could not launch retry: {exc}', issues=[], findings=[], measurements=[]), [])
     return True
 
 
-def _lost_retry(host, task_id, request, previous):
-    """Record an abandoned retry after its bounded worker deadline."""
-    from .node_check import NodeChecks, decisive, requests_for
-    from .scheduler import _graph
+def _lost_review(host, task_id, request, previous):
+    """Record a review transport error after the deadline if no worker holds its lock."""
+    import fcntl
+    from .node_check import FORMAT, NodeChecks, _packet_digest, decisive, node_request_superseded, requests_for
+    from .scheduler import _graph, attempt_generation
     deadline = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600)) * 2 + 900
     if time.time() - host._get('observations', task_id, request['obs_id'])['created'] < deadline:
         return None
-    node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == request['node_id'])
-    history = requests_for(host, task_id, node, request['output'])
-    if not history or history[-1]['obs_id'] != request['obs_id']:
-        return None
-    finished, _ = decisive(host, task_id, node, request['output'])
-    if finished:
-        return finished
-    packet = {field: previous[field] for field in DECISION_PACKET_FIELDS if field != 'request_seq'}
-    return NodeChecks(host)._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
-                                   state='finished', outcome='error', passed=False, issues=[], findings=[],
-                                   measurements=[], reason='Retried decision worker did not report before its deadline'), [])
+    if not re.fullmatch(r'[0-9a-f]{64}', request['key'] or ''):
+        raise ValueError(f'Invalid decision key in {request["obs_id"]}')
+    checks = NodeChecks(host)
+    name = f'{request["key"]}-{request["seq"]}'
+    checks._root().mkdir(exist_ok=True)
+    with (checks._root() / (name + '.decision.lock')).open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        with host._transaction():
+            graph = _graph(host, task_id)
+            node = next(n for n in graph['nodes'] if n['node_id'] == request['node_id'])
+            history = requests_for(host, task_id, node, request['output'])
+            if (not history or history[-1]['obs_id'] != request['obs_id']
+                    or request['generation'] != attempt_generation(host, task_id, node, graph)
+                    or node['state'] in {'done', 'cancelled', 'superseded'} or node.get('hold')
+                    or node_request_superseded(host, task_id, node, request)):
+                return None
+            finished, _ = decisive(host, task_id, node, request['output'])
+            if finished:
+                return finished
+            try:
+                packet = json.loads((checks._root() / name / 'request.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                packet = None
+            if packet is None and previous is not None:
+                packet = {field: previous[field] for field in DECISION_PACKET_FIELDS}
+            recoverable = (isinstance(packet, dict) and all(field in packet for field in DECISION_PACKET_FIELDS)
+                           and _packet_digest(packet) == request['packet_sha256'])
+            if not recoverable:
+                packet = dict(format=FORMAT, task_id=task_id, node_id=node['node_id'], output=request['output'],
+                              key=request['key'], generation=request['generation'], binding=request['binding'],
+                              subjects=request.get('subjects', {}), candidates=request['candidates'],
+                              signoffs=request.get('signoffs', {}))
+            details = {'retry_packet_missing': True} if not recoverable else {}
+            return checks._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
+                                  state='finished', outcome='error', passed=False, issues=[], findings=[],
+                                  measurements=[], **details,
+                                  reason=('Review worker did not report before its deadline' if recoverable else
+                                          'Review worker did not report and its reserved packet is unavailable')), [])
 
 
 def _error_retries(host, task_id, node, graph, *, recover=True):
@@ -366,11 +394,15 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
     from .scheduler import attempt_generation
     checks = [row for row in current_checks(host, task_id, node, None) if 'subjects' in row]
     errors = [c for c in checks if c.get('outcome') == 'error']
-    if not errors:
+    if not errors and not recover:
         return
     generation = attempt_generation(host, task_id, node, graph)
     stale = {v['check_id'] for _, v, _ in _records(host, task_id, 'scheduler_check_stale')}
-    for output in sorted({c['output'] for c in errors}):
+    outputs = {c['output'] for c in errors}
+    if recover:
+        outputs.update('cc:' + c['cc'] for c in (node.get('check') or {}).get('ccs', ()))
+        outputs.add('node')
+    for output in sorted(outputs):
         # Late workers can record results after a reopen. Their requests precede the
         # reopen marker, so consult the node's entire request history to identify them.
         history = requests_for(host, task_id, {'node_id': node['node_id']}, output)
@@ -390,8 +422,8 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
                 host_record(host, task_id, 'scheduler_check_stale', dict(node_id=node['node_id'], check_id=c['obs_id'],
                             generation=request['generation'], request_seq=request['seq']), by='scheduler', module=MODULE,
                             limitations='Late error from a superseded final generation.')
-        requests = [r for r in history if r['generation'] == generation]
-        if not requests or not finished:
+        requests = [r for r in history if r['generation'] == generation and 'candidates' in r]
+        if not requests:
             continue
         latest = requests[-1]
         result = finished.get(latest['seq'])
@@ -403,8 +435,8 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             if req['key'] != latest['key'] or not previous or previous.get('outcome') != 'error':
                 break
             prior_errors.append(previous)
-        if recover and prior_errors and not result:
-            result = _lost_retry(host, task_id, latest, prior_errors[0])
+        if recover and not result:
+            result = _lost_review(host, task_id, latest, prior_errors[0] if prior_errors else None)
         if (prior_errors or (result and result.get('outcome') == 'error')) and not (
                 result and (result['passed'] or result.get('outcome') == 'superseded')):
             yield latest, result, len(prior_errors)
@@ -431,7 +463,7 @@ def retry_check_errors(host, task_id, busy=()):
             if not result or key in busy or _active(host, task_id, key):
                 waiting.add(key)
                 continue
-            if prior_errors >= ERROR_RETRIES:
+            if result.get('retry_packet_missing') or prior_errors >= ERROR_RETRIES:
                 if review_inconclusive(result):
                     failed.add(result['obs_id'])
                     continue
@@ -464,8 +496,9 @@ def _pause_check_error(host, task_id, node_id, request, result):
                 and not _active(host, task_id, node_id)
                 and not node_request_superseded(host, task_id, node, request))
 
-    return pause(host, task_id, f'Check {node_id}.{request["output"]} still errored after {ERROR_RETRIES} retries: '
-                 + result['reason'], by='scheduler', condition=still_current)
+    reason = ('could not recover' if result.get('retry_packet_missing') else f'still errored after {ERROR_RETRIES} retries')
+    return pause(host, task_id, f'Check {node_id}.{request["output"]} {reason}: ' + result['reason'],
+                 by='scheduler', condition=still_current)
 
 
 def _active(host, task_id, node_id):
@@ -478,9 +511,12 @@ def merge_reopens(host, task_id, node_id):
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, MERGE_REOPEN_KIND) if v.get('node_id') == node_id]
 
 
-def failures(store, task_id):
+def failures(store, task_id, *, include_running=False):
     """Revise candidates: finalized live nodes whose latest current check failed, with no job running for them, and
-    nodes whose predecessor diffs conflict at the merge (kind merge; check_id is the node_merge record)."""
+    nodes whose predecessor diffs conflict at the merge (kind merge; check_id is the node_merge record).
+
+    Actor arbitration includes a failed node still in running state before it is ready for a revise turn.
+    """
     from .parallel import open_conflict
     from .scheduler import _contracts, _graph, is_finalized
     host = _host(store)
@@ -496,8 +532,8 @@ def failures(store, task_id):
                             attempts=attempts_used(host, task_id, node['node_id'], revising=True),
                             max_attempts=max_attempts(task)))
             continue
-        if node['state'] in {'done', 'cancelled', 'superseded', 'running'} or node.get('hold') \
-                or not is_finalized(contracts, node):
+        if (node['state'] in {'done', 'cancelled', 'superseded'} or node.get('hold')
+                or (node['state'] == 'running' and not include_running) or not is_finalized(contracts, node)):
             continue
         failed = latest_failure(host, task_id, node)
         if failed is None or _active(host, task_id, node['node_id']):
@@ -505,6 +541,21 @@ def failures(store, task_id):
         out.append(dict(node_id=node['node_id'], check_id=failed['obs_id'], output=failed.get('output', 'change'),
                         attempts=attempts_used(host, task_id, node['node_id']), max_attempts=max_attempts(task)))
     return out
+
+
+def repair_turn_after(host, task_id, decision_id):
+    """A repair turn supersedes an earlier terminal decision about its node or failed check."""
+    from .scheduler import TURN_KIND
+
+    return host._db.execute('''SELECT 1 FROM evidence AS turn
+        JOIN evidence AS decision ON decision.task_id=turn.task_id AND decision.cursor < turn.cursor
+        WHERE turn.task_id=? AND decision.id=? AND decision.type='decision' AND turn.kind=?
+          AND json_extract(turn.record, '$.host_run.by')='controller'
+          AND json_extract(turn.record, '$.values.mode')='revise'
+          AND (json_extract(decision.record, '$.action.node_id')=json_extract(turn.record, '$.values.node_id')
+               OR EXISTS (SELECT 1 FROM json_each(decision.record, '$.evidence_ids') AS cited
+                          WHERE cited.value=json_extract(turn.record, '$.values.check_id')))
+        LIMIT 1''', (task_id, decision_id, TURN_KIND)).fetchone() is not None
 
 
 def worker_brief_for(host, task_id, node):

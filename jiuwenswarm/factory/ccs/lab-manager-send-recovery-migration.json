@@ -1,0 +1,16 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.3",
+      "from_release": "3d13ef33dd4d4372e14e25bc3fe868eb14dceadc8c4864f1ad41592830e3db36",
+      "from_commit": "ae66c07ad265ba5c73f719ffa192937919dc1c9b",
+      "to_version": "1.1.4",
+      "to_release": "6034e555842d05e92cabe1ed60bc2e8f4a11c4834e8640d341684fe8e4d23bbe",
+      "changed_files": ["LAB-MANAGER.md", "cc.yaml", "run.py"],
+      "unrecorded_versions": [],
+      "reason": "Identify staged packages and guide exact send recovery after a bounded timeout."
+    }
+  ]
+}

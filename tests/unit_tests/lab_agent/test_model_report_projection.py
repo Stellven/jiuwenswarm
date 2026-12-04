@@ -3,15 +3,16 @@
 import hashlib
 import io
 import json
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from deploy.lab_agent import mailbox_fixture
+from deploy.lab_agent import mailbox_fixture, workload_client
 from deploy.lab_agent.offline_demo import FixtureBackend, setup
-from jiuwenswarm.lab_agent import gsm8k
-from jiuwenswarm.lab_agent.factory_bridge import _model_samples, factory_report
+from jiuwenswarm.lab_agent import adapters, gsm8k
+from jiuwenswarm.lab_agent.factory_bridge import _model_samples, factory_report, native_token_problems
 from jiuwenswarm.lab_agent.journal import canonical
 from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
 
@@ -21,12 +22,14 @@ def sha(data):
 
 
 class ModelReportProjectionTests(unittest.TestCase):
-    def model_request(self, *, diagnostic=False, media="application/json"):
+    def model_request(self, *, diagnostic=False, media="application/json", token_check=False):
         root = Path(self.enterContext(TemporaryDirectory()))
         backend = FixtureBackend()
         native, config, agent = setup(root / "spark", backend)
         if diagnostic:
             native["cases"][0].update(adapter="nsys", artifacts=["response.json", "trace.nsys-rep"])
+        if token_check:
+            native["cases"][0]["checks"] = ["tokens_present"]
         agent.reconcile()
         manager, lab = self.enterContext(mailbox_fixture.mailbox_peers(root))
         original = mailbox_fixture.task_for
@@ -35,10 +38,14 @@ class ModelReportProjectionTests(unittest.TestCase):
         def requested_contract(native):
             contract = smoke_contract(native)
             contract["workload"]["tool"] = native["cases"][0]["adapter"]
+            if token_check:
+                contract["correctness"]["checks"][0]["id"] = "tokens_present"
             return contract
 
         def with_deliverables(native, contract):
             task = original(native, contract)
+            if token_check:
+                task["tests"][0]["check"] = "tokens_present"
             task["deliverables"] = dict(raw_samples=True, sections=["setup", "results", "deviations"],
                                         files=[{"name": "spark-manifest.json", "media_type": media}])
             return task
@@ -60,6 +67,8 @@ class ModelReportProjectionTests(unittest.TestCase):
         self.assertEqual(result["report"]["verdict"], "pass")
         envelope = json.loads(manager.store.artifact_bytes("project", rid + ":report.json"))
         body = envelope["body"]
+        self.assertNotIn("view", body["admission"]["pack"])
+        self.assertTrue(Path(worker.lab.admission(rid)["pack"]["view"]).is_dir())
         self.assertEqual(set(body["sections"]), {"setup", "results", "deviations"})
         self.assertIn(request["target"], body["sections"]["setup"])
         self.assertIn("offline-fixture", body["sections"]["setup"])
@@ -88,6 +97,62 @@ class ModelReportProjectionTests(unittest.TestCase):
             self.assertIn(expected, rendered)
         self.assertEqual(json.loads((dest / 'report.json').read_bytes()), body)
         self.assertEqual((dest / 'files' / f"artifact-{index:04d}").read_bytes(), raw)
+
+    def test_native_token_check_round_trip_and_missing_evidence(self):
+        for ids, verdict in (([0], "pass"), ([], "incomplete")):
+            with self.subTest(ids=ids):
+                manager, agent, _, request, worker = self.model_request(token_check=True)
+                rid = request["request_id"]
+
+                def capture(native, case, directory, start, finish):
+                    answer = dict(content="OK", tokens_evaluated=2, tokens_predicted=1, tokens=ids,
+                                  completion_probabilities=[dict(id=0, bytes=[79, 75])],
+                                  truncated=False, stop=True, stop_type="eos",
+                                  generation_settings=dict(seed=1234, temperature=0, n_predict=4))
+                    raw_bytes = json.dumps(answer).encode()
+                    config = dict(case["config"], native_tokens=True, timeout=1)
+                    with patch("sys.argv", ["client", "smoke", "engine"]), \
+                            patch("sys.stdin", io.StringIO(json.dumps(config))), \
+                            patch.object(workload_client, "build_opener") as http, redirect_stdout(io.StringIO()) as output:
+                        http.return_value.open.return_value = io.BytesIO(raw_bytes)
+                        workload_client.main()
+                    (directory / case["arm"] / case["id"] / "response.json").write_text(output.getvalue())
+                    return adapters.score_case(native, case, directory, start, finish)
+
+                with patch("deploy.lab_agent.offline_demo.score_case", capture):
+                    worker.step(rid)
+                    self.assertTrue(agent.once())
+                    worker.step(rid)
+                result = manager.report("project", rid)
+                self.assertTrue(result["valid"], result["problems"])
+                self.assertEqual(result["report"]["verdict"], verdict)
+                body = json.loads(manager.store.artifact_bytes("project", rid + ":report.json"))["body"]
+                count, = [r for r in body["results"] if r["metric"] == "output_tokens"]
+                self.assertEqual(count["samples"], [1])
+                if not ids:
+                    self.assertIn("native generation IDs", body["not_run"][0]["reason"])
+                else:
+                    package = manager.mailbox.package(rid)
+                    saved = {f["name"]: manager.store.artifact_bytes("project", f["artifact_id"])
+                             for f in result["report"]["files"]}
+                    native_report = json.loads(saved["spark-report.json"])
+                    native_report["request_id"] = "other-request"
+                    saved["spark-report.json"] = canonical(native_report)
+                    manifest = json.loads(saved["spark-manifest.json"])
+                    metadata = next(item for item in manifest["artifacts"] if item["name"] == "report.json")
+                    metadata.update(sha256=sha(saved["spark-report.json"]), size=len(saved["spark-report.json"]))
+                    saved["spark-manifest.json"] = canonical(manifest)
+                    errors = native_token_problems(body, package, lambda name, limit: saved[name])
+                    self.assertTrue(any("differs from the sealed request" in error for error in errors), errors)
+                ack = receive_spark_report(manager, "project", rid, request)
+                self.assertEqual(ack["attempt_id"], request["attempt_id"])
+                from jiuwenswarm.factory.lab_report_custody import export_received_report
+                dest = Path(self.enterContext(TemporaryDirectory())) / "received"
+                export_received_report(manager, "project", rid, dest)
+                markdown = (dest / "report.md").read_text()
+                for text in ("Generated text", "Original completion for", "Native IDs in generation order",
+                             "eos", "valid=true"):
+                    self.assertIn(text, markdown)
 
     def test_required_diagnostic_survives_publication_and_is_explicitly_rejected(self):
         manager, agent, backend, request, worker = self.model_request(diagnostic=True)

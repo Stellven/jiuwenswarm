@@ -238,7 +238,11 @@ def test_remaining_compact_manager_draft_accepts_mixed_request_metrics(tmp_path)
 def _remaining_process_alive(pid):
     # A terminated orphan may briefly remain a zombie until container init reaps it.
     path = Path(f'/proc/{pid}/stat')
-    return path.exists() and path.read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    try:
+        stat = path.read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] != 'Z'
 
 
 def _remaining_child_command(tmp_path):

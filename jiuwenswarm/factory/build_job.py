@@ -81,6 +81,40 @@ def tail(path):
         return stream.read().decode('utf-8', errors='replace')
 
 
+def retain_source_delta(store, task_id, attempt_id, request, root):
+    """Keep the committed tree delta independently of the lifetime of the build checkout."""
+    source = store.get_task(task_id).get('source') or {}
+    base = source.get('pre_integration_commit')
+    commit = request['source']['commit']
+    if not base or base == commit:
+        return None
+    from .parallel import worktree_root
+    checkout = Path(request['source']['path']).resolve()
+    owned = store.home / 'agent-workspace' / source['subpath']
+    if checkout != owned.resolve() and checkout.parent != (worktree_root(store.home) / task_id).resolve():
+        return None  # This build uses a different repository from the task's engine.
+    if not re.fullmatch(r'[0-9a-f]{7,40}', base) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('Build source delta needs the pinned task base and candidate commits')
+    git = ['git', '-C', request['source']['path']]
+    resolved = command([*git, 'rev-parse', '--verify', base + '^{commit}'], required=False)
+    if not resolved['available']:
+        raise ValueError(f'Cannot resolve task source base {base} in the build checkout')
+    base = resolved['stdout'].strip()
+    if base == commit:
+        return None
+    patch = root / 'source.diff'
+    with patch.open('wb') as output:
+        result = subprocess.run([*git, 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
+                                 '--no-color', base, commit, '--'], stdout=output, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, timeout=TOOL_TIMEOUT)
+    if result.returncode:
+        raise ValueError(f'Cannot retain the source diff from {base} to {commit}')
+    if not patch.stat().st_size:
+        return None
+    artifact = store.put_artifact(task_id, attempt_id + ':source.diff', patch, 'text/x-diff', attempt_id)
+    return dict(base_commit=base, commit=commit, artifact_id=artifact['artifact_id'], sha256=artifact['sha256'])
+
+
 def prune_intermediates(out):
     """After a successful build the image lives in Docker; drop the staged tree and the
     image archive (~1.9 GiB together) so a multi-build task cannot exhaust the disk.
@@ -114,6 +148,7 @@ def run(store, task_id, attempt_id, request):
     prep = dict(status='failed', request_fingerprint=attempt['fingerprint'], cache_hit=None)
     record = {}
     error = {}
+    source_delta = None
     rc = 1
     started = time.monotonic()
     def stop(signum, frame):
@@ -171,6 +206,8 @@ def run(store, task_id, attempt_id, request):
                         argv += ['--native-ui-archive-sha256', archive_sha256]
             if request.get('patch'):
                 argv += ['--patch', request['patch']]
+            if request.get('delivery', 'image') == 'image':
+                source_delta = retain_source_delta(store, task_id, attempt_id, request, root)
             with stdout.open('wb') as output, stderr.open('wb') as errors:
                 rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=errors).returncode
             if (out / 'build-record.json').exists():
@@ -186,6 +223,9 @@ def run(store, task_id, attempt_id, request):
         elif rc == 0 and (record.get('status') != 'success' or not (record.get('image') or {}).get('Id')):
             rc = 1
             error = dict(code='BUILD_RECORD_INVALID')
+        if rc == 0 and source_delta and (record.get('source') or {}).get('commit') != source_delta['commit']:
+            rc = 1
+            error = dict(code='BUILD_SOURCE_REVISION_MISMATCH')
         if rc == 0 and request.get('verify_image'):
             check = record.get('image_check', {})
             if (check.get('status') != 'passed' or check.get('source_commit') != (request.get('source') or record.get('source') or {}).get('commit')
@@ -226,6 +266,9 @@ def run(store, task_id, attempt_id, request):
         image_id = (record.get('image') or {}).get('Id')
         receipt = dict(request_fingerprint=attempt['fingerprint'], request=request_ref,
                        prep=prep_ref, build_record=record_ref, image_id=image_id, target=request.get('target'))
+        if source_delta:
+            refs.append(source_delta['artifact_id'])
+            receipt['source_delta'] = source_delta
         if request.get('delivery') == 'native':
             receipt.update(delivery='native', executable=record.get('executable'))
         if check_ref is not None:

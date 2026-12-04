@@ -46,7 +46,8 @@ import time
 
 import yaml
 
-from .lab_mailbox import MailboxError, TERMINAL, canonical, fold, manager_url, open_mailbox, request_published, sha256_file
+from .lab_mailbox import (MailboxError, TERMINAL, canonical, fold, manager_url, open_mailbox, request_id_for,
+                          request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
@@ -537,14 +538,73 @@ class LabManager:
         return dict(lab_task=draft, problems=task_problems(draft, contract, digest))
 
     # ---- releases ---------------------------------------------------------------------
+    def _retained_engine(self, task_id, attempt_id, actor_node):
+        from .release import DIGEST
+        from .targets import PROFILES
+
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError('engine.build_attempt_id must name a successful build in this task')
+        receipt_id = attempt_id + ':receipt'
+        try:
+            attempt = self.store._get('attempts', task_id, attempt_id)
+            receipt_artifact = self.store.read_artifact(task_id, receipt_id)
+        except NotFound:
+            raise ValueError('engine.build_attempt_id has no retained build receipt in this task') from None
+        if (attempt['kind'] != 'build' or attempt['state'] != 'succeeded'
+                or receipt_id not in attempt['result_refs'] or receipt_artifact['producer_attempt'] != attempt_id):
+            raise ValueError('engine.build_attempt_id requires a successful build and its retained receipt')
+        request = attempt['request']
+        receipt = json.loads(self.store.artifact_bytes(task_id, receipt_id))
+        image_id = receipt.get('image_id')
+        if actor_node is not None:
+            from .node_check import CheckError, accepted_groups
+            from .parallel import ancestors
+            from .taskgraph import dispatch_precondition, plan_get
+
+            dispatch_precondition(self.store, task_id, actor_node)
+            nodes = plan_get(self.store, task_id)['nodes']
+            node = next(item for item in nodes if item['node_id'] == actor_node)
+            if node['kind'] != 'deliver' or request.get('node_id') not in ancestors(nodes, actor_node):
+                raise ScopeDenied('The engine build must belong to a completed predecessor of the active delivery node')
+            producer = next(item for item in nodes if item['node_id'] == request['node_id'])
+
+            def matches(check):
+                found = check.get('found') or {}
+                return (found.get('build_attempt_id') == attempt_id and found.get('image_id') == image_id
+                        and receipt_id in found.get('artifacts', ()) and receipt_id in check.get('source_artifacts', ()))
+
+            try:
+                groups = accepted_groups(self.store, task_id, producer, kind='image')
+                accepted = any(all(matches(check) for check in checks) for _, checks in groups)
+            except CheckError as exc:
+                raise ScopeDenied(f'The build predecessor has no current accepted image output: {exc}') from exc
+            if not accepted:
+                raise ScopeDenied('The engine must match the build attempt, image ID and receipt of an accepted image output')
+        oci = receipt.get('oci') or {}
+        if not oci.get('layout'):
+            raise ValueError('The successful build receipt does not name a retained OCI layout')
+        profile = request.get('target')
+        executable = oci.get('executable_path')
+        if not executable and (profile, request.get('build_target')) == ('spark-gb10', 'llama-server'):
+            executable = '/opt/llamacpp/llama-server'
+        if (receipt.get('request_fingerprint') != attempt['fingerprint'] or receipt.get('target') != profile
+                or profile not in PROFILES or not DIGEST.fullmatch(image_id or '')
+                or not DIGEST.fullmatch(oci.get('manifest_digest') or '')
+                or not executable or not DIGEST.fullmatch('sha256:' + (receipt.get('executable_sha256') or ''))):
+            raise ValueError('The successful build has no complete retained OCI image and executable identity')
+        engine = dict(oci_layout=oci['layout'], platform=oci.get('platform') or 'linux/' + PROFILES[profile]['architecture'],
+                      profile=profile, executable=dict(path=executable, sha256=receipt['executable_sha256']))
+        return engine, dict(oci, image_id=image_id)
+
     def release(self, task_id, source_artifact=None, pack_manifest=None, pack_files=(), pack_root=None,
                 engine=None, launch=None, workload=(), regenerate=None, contract_id=None, shard_parts=True, *,
-                scope_root=None):
+                scope_root=None, actor_node=None):
         """Seal a ``factory.release/1`` from factory results; return its digest and size.
 
         ``source_artifact`` is a stored source bundle (``source_bundle``). The pack comes from a
-        ``factory.pack-manifest/1`` file or from ``pack_files`` in order. ``engine`` holds either
-        ``oci_layout`` (an OCI image layout directory: its blobs travel) or the image digests
+        ``factory.pack-manifest/1`` file or from ``pack_files`` in order. ``engine`` can name
+        only ``build_attempt_id`` to seal the retained OCI image of that succeeded build. It
+        can also describe an ``oci_layout`` (its blobs travel) or the image digests
         (``manifest_digest``/``config_digest``) of an image the lab pulls or builds, plus
         ``platform``, ``profile``, ``executable`` {path, sha256} and ``repository``.
         ``launch`` maps arms to {argv, env, mounts, limits}. Local paths stay in the factory:
@@ -580,18 +640,44 @@ class LabManager:
                                                        scope_root=scope_root)
             remember(found, pack_scope)
         if engine:
-            engine = dict(engine)
             from .targets import PROFILES
+
+            build_attempt_id = engine.get('build_attempt_id')
+            engine_scope = scope_root
+            retained = None
+            if 'build_attempt_id' in engine:
+                if set(engine) != {'build_attempt_id'}:
+                    raise ValueError('engine.build_attempt_id supplies the complete engine identity')
+                engine, retained = self._retained_engine(task_id, build_attempt_id, actor_node)
             profile = engine.get('profile') or contract_view(contract)['target']
             requires = None
             if isinstance(profile, str) and profile in PROFILES:
                 requires = dict(profile=profile, cuda=PROFILES[profile]['cuda'], sm=PROFILES[profile]['sm'])
             layout = engine.get('oci_layout')
-            layout = rel.payload_path(layout, scope_root, directory=True) if layout else None
+            try:
+                if retained is not None:
+                    engine_scope = rel.payload_path(self.store.home / 'builds', directory=True)
+                layout = rel.payload_path(layout, engine_scope, directory=True) if layout else None
+            except ValueError as exc:
+                if retained is None:
+                    raise
+                raise ValueError(f'The retained OCI layout is unavailable for build {build_attempt_id}: {exc}') from exc
             sections['engine'], found = rel.engine_section(
                 layout, engine.get('platform', 'linux/arm64'), requires, engine.get('executable'),
                 engine.get('entrypoint'), engine.get('repository'), engine.get('manifest_digest'),
-                engine.get('config_digest'), engine.get('index_digest'), scope_root=scope_root)
+                engine.get('config_digest'), engine.get('index_digest'), scope_root=engine_scope)
+            if retained is not None:
+                sealed = sections['engine']
+                for name in ('manifest', 'config'):
+                    sha = sealed[name]['digest']
+                    expected = retained.get(name + '_digest')
+                    with rel.open_payload(found[sha[7:]]) as stream:
+                        actual = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+                    if (expected is not None and sha != expected) or actual != sha:
+                        raise ValueError(f'Retained OCI {name} differs from the successful build')
+                if retained['image_id'] not in (sealed['config']['digest'], sealed['manifest']['digest']):
+                    raise ValueError('The build receipt image ID differs from the retained OCI config and manifest')
+                sealed['build_attempt_id'] = build_attempt_id
             remember(found, layout)
         if launch:
             sections['launch'] = rel.launch_section(launch)
@@ -723,6 +809,16 @@ class LabManager:
         lab_task['contract'] = dict(id=contract['contract_id'], sha256=digest)
         subjects = {name: dict(subject, verification=self._verify_subject(task_id, name, subject))
                     for name, subject in lab_task['subjects'].items()}
+        document = self._release(task_id, release) if release else None
+        if document:
+            pinned = (document.get('contract') or {}).get('sha256')
+            if pinned and pinned != digest:
+                raise ValueError('The release was sealed under another contract digest than the lab task')
+            if source_build := (document.get('engine') or {}).get('build_attempt_id'):
+                for arm in lab_task['arms'].values():
+                    subject = subjects[arm['subject']]
+                    if subject['kind'] != 'container_image' or subject.get('build_attempt_id') != source_build:
+                        raise ValueError('The lab arm must cite the successful build that produced the sealed engine')
         with tempfile.TemporaryDirectory(dir=self.store.home) as scratch:
             for name, subject in subjects.items():
                 if subject.get('transfer') == 'attach':
@@ -731,11 +827,7 @@ class LabManager:
                        lab_task=lab_task, subjects=subjects,
                        contract=dict(id=contract['contract_id'], sha256=digest,
                                      format=contract_view(contract)['format'], document=dict(contract)))
-        if release:
-            document = self._release(task_id, release)
-            pinned = (document.get('contract') or {}).get('sha256')
-            if pinned and pinned != digest:
-                raise ValueError('The release was sealed under another contract digest than the lab task')
+        if document:
             package['release'] = dict(digest=release, document=document, fetch=dict(blobs='lab-manager'))
         from .muse_q2_pack import REPORT_SECTION, accepted_pack, require_release
         if expected := accepted_pack(self.store, task, contract, node_id):
@@ -773,7 +865,28 @@ class LabManager:
                     or image['identity'].get('id') != stage.get('image_id')):
                 raise ValueError('The staged lab arms must use the checked container image and name its build attempt')
 
+    def _delivery_dispatch(self, task_id, node_id, engine):
+        from .final_binding import frozen_binding, require_binding_current
+
+        if not node_id or node_id != os.environ.get('FACTORY_NODE_ID'):
+            if engine:
+                raise ScopeDenied('Only the delivery node that composed the package can publish it')
+            raise ValueError('Only the delivery node that composed the package can await its report')
+        binding = frozen_binding(self.store, task_id, node_id)
+        if binding is None:
+            raise ValueError('Publishing a retained engine requires a frozen delivery dispatch' if engine
+                             else 'Waiting for a report requires a frozen delivery dispatch')
+        require_binding_current(self.store, task_id, node_id, binding)
+        if engine:
+            current, retained = self._retained_engine(task_id, engine['build_attempt_id'], node_id)
+            manifest, config = engine['manifest']['digest'], engine['config']['digest']
+            if (manifest != retained['manifest_digest'] or retained.get('config_digest') not in (None, config)
+                    or retained['image_id'] not in (manifest, config) or current['executable'] != engine['executable']):
+                raise ScopeDenied('The sealed engine differs from the build accepted for delivery')
+        return dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
+
     def send(self, task_id, package_id, idem_key, *, wait_for_report=False):
+        poll_deadline = time.monotonic() + 45  # The capsule API subprocess has a 49-second deadline.
         if not isinstance(idem_key, str) or not idem_key:
             raise ValueError('idem_key is required')
         if not isinstance(wait_for_report, bool):
@@ -782,37 +895,12 @@ class LabManager:
             package = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + package_id))
         except NotFound:
             raise ValueError('Unknown lab package; compose it first') from None
-        task = self.store.get_task(task_id)
-        contract, current_digest = self._contract(task, package['contract']['id'])
-        if package['contract']['sha256'] != current_digest:
-            raise ValueError('The lab package was sealed under a stale contract. Compose it again.')
-        delivery = {}
-        node_id = package['origin'].get('node_id')
-        from .muse_q2_pack import accepted_pack, check_package
-        if expected := accepted_pack(self.store, task, contract, node_id):
-            from .taskgraph import dispatch_precondition
-            dispatch_precondition(self.store, task_id, node_id)
-            check_package(expected, package, contract)
         wait_s = 0
         if wait_for_report:
             wait_s = float(os.environ.get('FACTORY_LAB_REPORT_WAIT_S', '5'))
             if not math.isfinite(wait_s) or wait_s < 0:
                 raise ValueError('FACTORY_LAB_REPORT_WAIT_S must be a finite nonnegative duration')
-        report_required = wait_for_report
-        if node_id:
-            from .taskgraph import plan_get
-            graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), {})
-            report_required = report_required or requires_lab_report(graph_node)
-        if report_required:
-            from .final_binding import frozen_binding, require_binding_current
-            if not node_id or node_id != os.environ.get('FACTORY_NODE_ID'):
-                raise ValueError('Only the delivery node that composed the package can await its report')
-            binding = frozen_binding(self.store, task_id, node_id)
-            if binding is None:
-                raise ValueError('Waiting for a report requires a frozen delivery dispatch')
-            require_binding_current(self.store, task_id, node_id, binding)
-            delivery = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
-        request_id = 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+        request_id = request_id_for(task_id, package_id, idem_key)
         # The remote message log and Factory store cannot commit in one transaction.
         # Serialize callers sharing this Factory home; the durable intent also survives a crash.
         lock_dir = self.store.home / 'lab-send-locks'
@@ -825,22 +913,74 @@ class LabManager:
             else:
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            status = self._publish(task_id, request_id, package, idem_key, delivery)
+            status = self._publish(task_id, request_id, package, idem_key, wait_for_report)
         if wait_for_report:
-            self._wait_for_report(task_id, package, status, wait_s)
+            self._wait_for_report(task_id, package, status, min(wait_s, max(0, poll_deadline - time.monotonic())))
         return status
 
-    def _publish(self, task_id, request_id, package, idem_key, delivery):
+    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing):
+        node_id = package['origin'].get('node_id')
+        if retained:
+            if node_id and node_id != os.environ.get('FACTORY_NODE_ID'):
+                raise ScopeDenied('Only the delivery node that composed the package can publish it')
+            if request_published(self.mailbox.thread(request_id)):
+                # A completed transfer may outlive the original dispatch. Reconcile the posted
+                # bytes with the sealed package and durable authorization without issuing a new POST.
+                if existing is None:
+                    try:
+                        authorization = json.loads(self.store.artifact_bytes(task_id, 'lab-publication:' + request_id))
+                    except NotFound:
+                        raise ScopeDenied('Posted retained-engine request has no Manager publication authorization') from None
+                    delivery = authorization['delivery']
+                else:
+                    delivery = existing.get('delivery', {})
+                if wait_for_report and not delivery:
+                    raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
+                return None, delivery  # Recovery can only read the already published request.
+
+        task = self.store.get_task(task_id)
+        contract, current_digest = self._contract(task, package['contract']['id'])
+        if package['contract']['sha256'] != current_digest:
+            raise ValueError('The lab package was sealed under a stale contract. Compose it again.')
+        from .muse_q2_pack import accepted_pack, check_package
+        if expected := accepted_pack(self.store, task, contract, node_id):
+            from .taskgraph import dispatch_precondition
+            dispatch_precondition(self.store, task_id, node_id)
+            check_package(expected, package, contract)
+        report_required = wait_for_report
+        if node_id:
+            from .taskgraph import plan_get
+            graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), {})
+            report_required = report_required or requires_lab_report(graph_node)
+        dispatch = self._delivery_dispatch(task_id, node_id, retained) if retained or report_required else {}
+        return dispatch, dispatch if report_required else {}
+
+    def _publish(self, task_id, request_id, package, idem_key, wait_for_report):
         package_id = package['package_id']
         try:
             existing = self.store.read(task_id, request_id + ':request')['values']
         except NotFound:
             existing = None
+        engine = ((package.get('release') or {}).get('document') or {}).get('engine') or {}
+        retained = engine if engine.get('build_attempt_id') else None
+        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing)
         if existing is not None and existing.get('delivery', {}) != delivery:
             raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
-        may_publish = existing is None
+        may_publish = existing is None and dispatch is not None
         if may_publish:
             intent_id = request_id + ':send-intent'
+            if retained:
+                try:
+                    self.store.read_artifact(task_id, 'lab-publication:' + request_id)
+                except NotFound:
+                    pass
+                else:
+                    # Older authorization records have no destination. They may already have
+                    # produced a POST on another server. Recover them only from a posted thread.
+                    try:
+                        self.store.read_artifact(task_id, intent_id)
+                    except NotFound:
+                        raise MailboxError('Original mailbox required to reconcile retained publication') from None
             # A route can change between calls. Only the original destination may
             # resume an uncertain POST; other views may confirm an existing publication.
             mailbox_id = hashlib.sha256(str(self.mailbox.root).encode()).hexdigest()
@@ -883,12 +1023,12 @@ class LabManager:
                                                payload['name'], payload['media_type'], sha256=payload['sha256'])
                 if attached != expected:
                     raise ValueError(f'Payload {payload["name"]} changed after the package was sealed')
-            if delivery:
-                from .final_binding import frozen_binding, require_binding_current
-                current = frozen_binding(self.store, task_id, delivery['node_id'])
-                if current is None or current['digest'] != delivery['dispatch']:
-                    raise ValueError('Delivery dispatch changed before publication')
-                require_binding_current(self.store, task_id, delivery['node_id'], current)
+            if dispatch:
+                if self._delivery_dispatch(task_id, package['origin']['node_id'], retained) != dispatch:
+                    raise ScopeDenied('The delivery dispatch changed during transfer')
+                if retained:
+                    authorization = dict(dispatch=dispatch, delivery=delivery)
+                    self._record(task_id, 'lab-publication:' + request_id, canonical(authorization).encode())
             try:
                 message = self.mailbox.post(request_id, 'factory', 'request', body, files)
             except (MailboxError, OSError):
@@ -1194,6 +1334,13 @@ def dispatch(store, task_id, operation, inputs):
     if operation == 'release':
         fields(inputs, {'source_artifact', 'pack_manifest', 'pack_files', 'pack_root', 'engine', 'launch', 'workload',
                         'regenerate', 'contract_id', 'shard_parts'}, set())
+        if inputs.get('engine') is not None and not isinstance(inputs['engine'], dict):
+            raise ValueError('engine must be an object')
+        for name in ('pack_files', 'workload'):
+            if name in inputs and (not isinstance(inputs[name], list)
+                                   or any(not isinstance(path, str) or not path for path in inputs[name])):
+                raise ValueError(f'{name} must be a list of file path strings. Supply agent-workspace paths; '
+                                 'put container mount settings under launch.')
         scope_root = None
         if host is not store:  # an agent: every file it names must be in its workspace
             from .release import payload_path
@@ -1214,7 +1361,8 @@ def dispatch(store, task_id, operation, inputs):
                     raise ScopeDenied('A release input must be inside the agent workspace') from exc
         if 'shard_parts' in inputs and not isinstance(inputs['shard_parts'], bool):
             raise ValueError('shard_parts must be true or false')
-        result = manager.release(task_id, **inputs, scope_root=scope_root)
+        actor_node = os.environ.get('FACTORY_NODE_ID', '') if host is not store else None
+        result = manager.release(task_id, **inputs, scope_root=scope_root, actor_node=actor_node)
         result.pop('document', None)
         return result
     if operation == 'send':

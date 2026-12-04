@@ -1,4 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowUpRight,
+  Braces,
+  ChartNoAxesCombined,
+  ChevronDown,
+  LibraryBig,
+  Search,
+  Workflow,
+  Wrench,
+} from 'lucide-react';
 import type { EvidenceFile } from '../api';
 import { CapsuleHeadlineResults, useFinalHeadlines, type HeadlineRow } from '../FinalHeadlines';
 import { capsuleApi, type CapsuleCard, type CapsuleCatalog, type CapsuleDetail } from './capsuleApi';
@@ -31,10 +41,19 @@ const kindLabels: Record<CcKind, CopyKey> = {
   factory: 'factoryKind',
 };
 
+const kindIcons = {
+  builder: Braces,
+  tool: Wrench,
+  analysis: ChartNoAxesCombined,
+  factory: Workflow,
+};
+
 function CapsuleKind({ kind }: { kind: CcKind }) {
   const copy = useCapsuleCopy();
+  const Icon = kindIcons[kind];
   return (
     <span className="cc-kind" data-kind={kind} data-testid="factory-runs-capsule-kind-badge">
+      <Icon size={14} aria-hidden="true" />
       {copy(kindLabels[kind])}
     </span>
   );
@@ -74,14 +93,20 @@ function KindsLegend({ capsules }: { capsules: CapsuleCard[] }) {
   const copy = useCapsuleCopy();
   const zh = useZh();
   return (
-    <section className="cc-kinds-legend" data-testid="factory-runs-capsule-kinds-legend" aria-label={copy('kindsLegend')}>
-      <h2>{copy('kindsLegend')}</h2>
+    <section
+      className="cc-kinds-legend"
+      data-testid="factory-runs-capsule-kinds-legend"
+      aria-label={copy('kindsLegend')}
+    >
+      <h2 data-testid="factory-runs-capsule-kinds-title">{copy('kindsLegend')}</h2>
       <dl>
         {ccKinds.map((kind) => (
-          <div key={kind} data-variant={kind}>
+          <div key={kind} data-testid="factory-runs-capsule-kind-entry" data-variant={kind}>
             <dt>
               <CapsuleKind kind={kind} />
-              <span className="cc-kinds-count">{capsules.filter((capsule) => ccKind(capsule) === kind).length}</span>
+              <span className="cc-kinds-count" data-testid="factory-runs-capsule-kind-count">
+                {capsules.filter((capsule) => ccKind(capsule) === kind).length}
+              </span>
             </dt>
             <dd>
               {zh ? kindLegendZh[kind] : kindLegend[kind].plain} <em>{kindLegend[kind].naming}</em>
@@ -99,41 +124,56 @@ function Card({ capsule, results }: { capsule: CapsuleCard; results?: HeadlineRo
   const { t } = useTranslation();
   const arm = headlineArmForCapsule(capsule.name) || capsule.arm;
   const method = inferenceCapsules[capsule.id];
+  const kind = ccKind(capsule);
+  const release = capsule.version ? `v${capsule.version}` : arm && capsule.binding;
   return (
     <a
       className="cc-card"
       href={capsuleHref(capsule.name)}
       data-testid="factory-runs-capsule-card"
       data-variant={capsule.name}
+      data-kind={kind}
     >
       <div className="cc-card-meta">
         <span className="cc-card-badges">
           {capsule.starred && (
-            <span className="cc-star">
+            <span className="cc-star" data-testid="factory-runs-capsule-star-badge">
               <span aria-hidden>★</span> {copy('starred')}
             </span>
           )}
-          <CapsuleKind kind={ccKind(capsule)} />
+          <CapsuleKind kind={kind} />
         </span>
-        <Integrity state={capsule.integrity} />
+        <ArrowUpRight className="cc-card-arrow" size={17} aria-hidden="true" />
       </div>
-      <h3>{capsuleDisplayTitle(capsule)}</h3>
-      <BuilderSubtitle capsule={capsule} />
-      <p>{method?.method ?? plainDescription(capsule.cc_summary || capsule.description || capsule.component || capsule.id)}</p>
-      {method && <p><strong>{t('factoryRuns.ccActivity.publishedExample')}</strong> {method.evidence}</p>}
-      <RawId capsule={capsule} />
+      <div className="cc-card-text">
+        <h3 data-testid="factory-runs-capsule-card-title">{capsuleDisplayTitle(capsule)}</h3>
+        <BuilderSubtitle capsule={capsule} />
+        <p>
+          {method?.method ??
+            plainDescription(capsule.cc_summary || capsule.description || capsule.component || capsule.id)}
+        </p>
+        {method && (
+          <p className="cc-card-example">
+            <strong>{t('factoryRuns.ccActivity.publishedExample')}</strong> {method.evidence}
+          </p>
+        )}
+      </div>
       {!!results?.length && <CapsuleHeadlineResults rows={results} compact />}
-      {!!capsule.used_in_runs && (
-        <small className="cc-run-count" data-testid="factory-runs-capsule-used">
-          {copy('usedInRuns')} · {capsule.used_in_runs}
-        </small>
-      )}
       <div className="cc-card-footer">
-        <code>{capsule.version ? `v${capsule.version}` : capsule.binding}</code>
-        <span>{arm ? `${copy('arm')} ${arm}` : capsule.binding}</span>
-        <span className="cc-card-arrow" aria-hidden>
-          ↗
-        </span>
+        <RawId capsule={capsule} />
+        <div className="cc-card-release" data-testid="factory-runs-capsule-card-release">
+          <span className="cc-card-release-label">{copy('releaseIntegrity')}</span>
+          <Integrity state={capsule.integrity} />
+          {release && <code className="cc-card-version">{release}</code>}
+        </div>
+        <div className="cc-card-use">
+          <span>{arm ? `${copy('arm')} ${arm}` : capsule.binding}</span>
+          {!!capsule.used_in_runs && (
+            <small className="cc-run-count" data-testid="factory-runs-capsule-used">
+              {copy('usedInRuns')} · {capsule.used_in_runs}
+            </small>
+          )}
+        </div>
       </div>
     </a>
   );
@@ -141,6 +181,7 @@ function Card({ capsule, results }: { capsule: CapsuleCard; results?: HeadlineRo
 
 function CatalogView({ capsules, headlines }: { capsules: CapsuleCard[]; headlines: HeadlineRow[] }) {
   const copy = useCapsuleCopy();
+  const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<'all' | CcKind>('all');
   const needle = query.trim().toLowerCase();
@@ -187,35 +228,57 @@ function CatalogView({ capsules, headlines }: { capsules: CapsuleCard[]; headlin
   return (
     <>
       <header className="cc-catalog-header">
-        <h1 data-testid="factory-runs-capsule-catalog-title">{copy('title')}</h1>
-        <p>{copy('intro')}</p>
+        <div className="cc-catalog-masthead">
+          <div className="cc-catalog-mark" aria-hidden="true">
+            <LibraryBig size={29} strokeWidth={1.5} />
+          </div>
+          <div className="cc-catalog-intro">
+            <h1 data-testid="factory-runs-capsule-catalog-title">
+              {t('softwareFactory.views.capsules', { defaultValue: copy('libraryTitle') })}
+            </h1>
+            <p>{copy('intro')}</p>
+          </div>
+          <div className="cc-catalog-total" data-testid="factory-runs-capsule-catalog-total">
+            <strong>{capsules.length}</strong>
+            <span>{copy('title')}</span>
+          </div>
+        </div>
         <div className="cc-catalog-controls">
-          <input
-            type="search"
-            placeholder={copy('search')}
-            aria-label={copy('search')}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            data-testid="factory-runs-capsule-search"
-          />
-          <select
-            value={kind}
-            onChange={(event) => setKind(event.target.value as typeof kind)}
-            aria-label={copy('kind')}
-            data-testid="factory-runs-capsule-kind"
-          >
-            <option value="all">{copy('allKinds')}</option>
-            {ccKinds.map((value) => (
-              <option key={value} value={value}>
-                {copy(kindLabels[value])}
-              </option>
-            ))}
-          </select>
+          <div className="cc-catalog-search">
+            <Search size={19} aria-hidden="true" />
+            <input
+              type="search"
+              placeholder={copy('search')}
+              aria-label={copy('search')}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              data-testid="factory-runs-capsule-search"
+            />
+          </div>
+          <div className="cc-catalog-kind-select">
+            <select
+              value={kind}
+              onChange={(event) => setKind(event.target.value as typeof kind)}
+              aria-label={copy('kind')}
+              data-testid="factory-runs-capsule-kind"
+            >
+              <option value="all">{copy('allKinds')}</option>
+              {ccKinds.map((value) => (
+                <option key={value} value={value}>
+                  {copy(kindLabels[value])}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={17} aria-hidden="true" />
+          </div>
         </div>
       </header>
       {featured.length > 0 && (
-        <section className="cc-catalog-group" data-testid="factory-runs-capsule-demo-methods">
-          <h2>{copy('demoMethods')}</h2>
+        <section className="cc-catalog-group cc-catalog-featured" data-testid="factory-runs-capsule-demo-methods">
+          <div className="cc-catalog-group-title">
+            <h2>{copy('demoMethods')}</h2>
+            <span>{featured.length}</span>
+          </div>
           <div className="cc-grid">
             {featured.map((capsule) => <Card key={capsule.name} capsule={capsule} />)}
           </div>
@@ -275,7 +338,7 @@ function CatalogView({ capsules, headlines }: { capsules: CapsuleCard[]; headlin
         </section>
       )}
       {!shown.length && (
-        <p className="cc-muted" role="status">
+        <p className="cc-catalog-empty" role="status" data-testid="factory-runs-capsule-catalog-empty">
           {copy('noMatches')}
         </p>
       )}
@@ -293,7 +356,7 @@ function CapsuleHeader({ capsule }: { capsule: CapsuleDetail }) {
       <div className="cc-hero-text">
         <div className="cc-hero-labels">
           {capsule.starred && (
-            <span className="cc-star">
+            <span className="cc-star" data-testid="factory-runs-capsule-star-badge">
               <span aria-hidden>★</span> {copy('starred')}
             </span>
           )}
@@ -346,10 +409,13 @@ function CapsuleHeader({ capsule }: { capsule: CapsuleDetail }) {
           <strong>{capsule.version || '—'}</strong>
         </div>
         <div className="cc-split-row">
-          <span>{copy('release')}</span>
+          <span>{copy('releaseIntegrity')}</span>
           <Integrity state={capsule.integrity} />
         </div>
-        <code className="cc-release-value">{capsule.digest || '—'}</code>
+        <div className="cc-release-digest">
+          <span>{copy('release')}</span>
+          <code className="cc-release-value">{capsule.digest || '—'}</code>
+        </div>
         {capsule.expected_digest && capsule.expected_digest !== capsule.digest && (
           <div className="cc-mismatch-digest">
             <span>{copy('expected')}</span>

@@ -81,9 +81,16 @@ def test_dispatch_freezes_one_binding_and_rechecks_it(planned, ccs, monkeypatch)
     lookup = node_check.capsule_folder
     monkeypatch.setattr(node_check, 'capsule_folder', lambda cc, roots: lookup(cc, [ccs, ccs_root()]))
     scheduler.finalize(planned, 'pf', 'integrate', good_final(), 'tolerance from the noise')
-    for key in ('a', 'b'):
-        with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'integrate', 'idem_key': key}):
+    with pytest.raises(ValueError, match='capsule release changed after finalization'):
+        final_binding.freeze_binding(planned, 'pf', 'integrate', expected_releases={})
+    assert final_binding.frozen_binding(planned, 'pf', 'integrate') is None
+    from unittest.mock import patch
+    with patch.object(final_binding, 'dispatch_binding', wraps=final_binding.dispatch_binding) as resolve:
+        with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'integrate', 'idem_key': 'a'}):
             pass
+        assert resolve.call_count == 1
+    with scheduler.admitted(planned, 'pf', 'builder.submit', {'node_id': 'integrate', 'idem_key': 'b'}):
+        pass
     rows = planned._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=?',
                                ('pf', 'node_dispatch_binding')).fetchall()
     assert len(rows) == 1

@@ -236,7 +236,10 @@ class LabAgent:
         if package.get('release') and 'admission' not in filled:
             receipt = self.admission(request_id)
             if receipt:
-                filled['admission'] = {k: v for k, v in receipt.items() if k != 'transfer'}
+                filled['admission'] = receipt
+        if isinstance(filled.get('admission'), dict):
+            from .release import report_admission
+            filled['admission'] = report_admission(filled['admission'])
         for key in ('results', 'checks', 'not_run', 'limits'):
             filled.setdefault(key, [])
         # A draft can omit file metadata. Explicit claims must survive to validation.

@@ -11,11 +11,11 @@ import json
 import math
 from statistics import fmean
 
-from .adapters import BENCHY_METRICS, HTTP_METRICS
+from .adapters import BENCHY_METRICS, HTTP_METRICS, native_token_errors
 from .assets import exact, require, sha, valid_id
 from .control_plan import CONTROL, REPORT_FILE, REPORT_SECTIONS, validate_probe_control
 from .docker_backend import engine_command
-from .evidence import manifest_digest, validate_manifest
+from .evidence import MAX_METADATA, manifest_digest, validate_manifest
 from .journal import canonical
 from .policy import asset_digests, pinned_image
 from . import gsm8k, probe_contract
@@ -492,6 +492,52 @@ def to_agent_request(package, message, contract_bytes, *, idempotency_key, admis
     return request
 
 
+def native_token_problems(report, package, read_file):
+    """Verify native per-token claims on receipt, even when raw metric samples weren't requested."""
+    task = package["lab_task"]
+    problems = []
+    claimed = [row for row in report["checks"] if row["check"] == "tokens_present" and row["verdict"] != "not_run"]
+    if not claimed:
+        return problems  # Ordinary contract validation checks explicit incomplete/failed coverage.
+    try:
+        cases = {case["id"]: case for case in task["extensions"][EXTENSION]["cases"]}
+        specs = {item["id"]: item for item in package["contract"]["document"]["workload"]["requests"]}
+        attempt_id = task["extensions"][EXTENSION]["attempt_id"]
+        manifest = json.loads(read_file("spark-manifest.json", MAX_METADATA))
+        inventory = validate_manifest(manifest, attempt_id)
+        data = read_file("spark-report.json", MAX_METADATA)
+        native = json.loads(data)
+        require(_digest(data) == inventory["report.json"]["sha256"] and len(data) == inventory["report.json"]["size"]
+                and native.get("schema") == "spark-agent.report/1" and native.get("report_validity") == "valid"
+                and native.get("request_id") == report["request_id"] and native.get("attempt_id") == attempt_id
+                and native.get("package_sha256") == _digest(canonical(package))
+                and native.get("contract_sha256") == package["contract"]["sha256"],
+                "tokens_present: native report differs from the sealed request or manifest")
+        positions = {row["name"]: (i, row) for i, row in enumerate(manifest["artifacts"])}
+        for claim in claimed:
+            case = cases[claim["test_id"]]
+            arm, config = case["arm"], case["config"]
+            spec = specs[case["id"]]
+            require(case["adapter"] == "smoke" and "tokens_present" in case["checks"]
+                    and arm == claim.get("arm") and spec["params"] == config,
+                    "tokens_present: case, request or arm differs from the sealed smoke")
+            index, ref = positions[f"{arm}/{case['id']}/response.json"]
+            data = read_file(f"artifact-{index:04d}", 1 << 20)
+            require(len(data) == ref["size"] and _digest(data) == ref["sha256"],
+                    "tokens_present: response differs from its native manifest entry")
+            errors = native_token_errors(json.loads(data), config,
+                                         exact_count=spec.get("expect", {}).get("generated_tokens"))
+            if errors:
+                problems.extend(f"checks/{case['id']}/tokens_present: {error}" for error in errors)
+            elif claim["verdict"] != "pass":
+                problems.append(f"checks/{case['id']}/tokens_present: native evidence supports pass")
+    except ValueError as exc:
+        problems.append(f"checks/tokens_present: {exc}")
+    except (KeyError, AttributeError, OSError, TypeError, IndexError, RecursionError) as exc:
+        problems.append(f"checks/tokens_present: native response evidence unavailable ({type(exc).__name__})")
+    return problems
+
+
 def _model_samples(case, inventory, open_artifact):
     """Recover ordered observations from the sealed files the native scorers used."""
     adapter = case["adapter"]
@@ -661,6 +707,9 @@ def factory_report(package, native_request, report, manifest, *, control_evidenc
         if row["status"] in ("pass", "fail")
     ]
     not_run = {r["case"]: "See native missing inventory." for r in report["missing"]}
+    for row in report["missing"]:
+        if row.get("kind") == "check" and row["name"] == "tokens_present" and row.get("reason"):
+            not_run[row["case"]] = row["reason"]
     if not controlled and wanted.get("sections"):
         for row in report["missing"]:
             if row.get("reason"):

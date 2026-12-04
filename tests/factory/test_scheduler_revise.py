@@ -1,6 +1,8 @@
 """After a failed check the scheduler reruns the node with its own judgement: a revised final with a brief for the
 worker, a capsule request, or a replan. Control code bounds every action. Fake runners only; no model calls."""
+import asyncio
 import json
+from pathlib import Path
 import sys
 from tempfile import mkdtemp
 
@@ -11,7 +13,7 @@ from jiuwenswarm.factory import halt_policy, run_pause, scheduler, scheduler_act
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.final_binding import release_digest
-from jiuwenswarm.factory.store import ScopeDenied
+from jiuwenswarm.factory.store import ScopeDenied, Store
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 
 from test_node_contracts import write_contract
@@ -71,6 +73,12 @@ def revised_final(lower=20):
 
 def test_a_failed_check_gets_a_revised_final_and_a_worker_brief(failing):
     check = fail(failing)
+    for name in ('integrate', 'unrelated'):
+        job = failing.create_attempt('rv', dict(kind='inspect', idem_key=name, fingerprint=name,
+                                                request=dict(node_id=name)))
+        failing.put_artifact('rv', name + '-measurement', b'observed', 'text/plain', job['attempt_id'])
+        failing.transition_attempt('rv', job['attempt_id'], 'running')
+        failing.transition_attempt('rv', job['attempt_id'], 'succeeded', result_refs=[])
     first = node(failing)['final_contract']
     calls = []
 
@@ -79,6 +87,8 @@ def test_a_failed_check_gets_a_revised_final_and_a_worker_brief(failing):
         brief = scheduler.finalize_brief(failing, task_id, node_id)
         assert brief['failure']['failed_check'] == check and brief['current_final']['stage'] == 'final'
         assert brief['failure']['attempts_used'] == 1 and brief['failure']['max_attempts'] == 2
+        assert [ref for job in brief['failure']['attempts'] for ref in job.get('evidence_since_check', [])] == [
+            'integrate-measurement']
         result = scheduler_actions.revise_final(failing, task_id, node_id, revised_final(), 'tighten the range; gate first',
                                                 dict(what_failed='gate_off failed: stock output changed',
                                                      what_to_change='keep the unset path byte for byte',
@@ -103,6 +113,66 @@ def test_a_failed_check_gets_a_revised_final_and_a_worker_brief(failing):
                 if h['node_id'] == 'integrate']
 
 
+def test_repair_hands_the_current_signed_candidate_to_the_node_verifier(failing, tmp_path):
+    from jiuwenswarm.factory.node_check import NodeChecks
+    from jiuwenswarm.factory.parallel_run import node_message
+    from test_node_check import git
+
+    task_id, node_id = 'rv', 'integrate'
+    failed = fail(failing)
+    brief = dict(what_failed='The gate changed stock output', what_to_change='Fix and resubmit the capsule check',
+                 evidence_ids=[failed])
+    revised = scheduler_actions.revise_final(failing, task_id, node_id, revised_final(), 'Fix the gate', brief)
+    assert revised['admitted'], revised
+    task = dict(failing.get_task(task_id), budget=dict(max_turns=10, wall_clock_s=600))
+    controller = Controller(store=failing)
+    state = controller._load(task_id)
+    checkout = tmp_path / 'repaired'
+    checkout.mkdir()
+    git(checkout, 'init', '-q')
+    git(checkout, 'commit', '--allow-empty', '-qm', 'fixture base')
+    source = checkout / 'change.c'
+    source.write_text('int gate_off(void) { return 0; }\n')
+    candidates = {'change': {'checkout': str(checkout)}}
+    checks = NodeChecks(failing, reviewer=RoleReviewer())
+
+    def actor_message():
+        work = scheduler.next_work(failing, task_id)
+        item = next(i for i in work['runnable'] if i['node_id'] == node_id)
+        return json.loads(node_message(controller, task, state, item, checkout, False))
+
+    assert actor_message()['node']['worker_brief']['what_to_change'] == brief['what_to_change']
+    first = checks.start(task_id, node_id, output=f'cc:{CC}', candidates=candidates,
+                         step_claim='Signed the repaired candidate', background=False)
+    assert first['passed'], first
+    message = actor_message()
+    progress = message['node']['node_verification']
+    assert 'worker_brief' not in message['node']
+    assert 'node.node_verification.call' in message['closure']
+    assert progress == checks.status(task_id, node_id)['node_verification'] == dict(
+        state='ready', signoff_ids={CC: first['obs_id']}, missing_candidates=[],
+        call=dict(cc='factory.node_check', capability='start',
+                  inputs=dict(node_id=node_id, output='node', candidates=candidates)))
+
+    source.write_text('int gate_off(void) { return 2; }\n')
+    changed = actor_message()['node']
+    assert 'node_verification' not in changed
+    assert changed['worker_brief']['what_to_change'] == brief['what_to_change']
+    with pytest.raises(ValueError, match='needs a passing sign-off for this candidate'):
+        checks.start(task_id, **progress['call']['inputs'], background=False)
+    second = checks.start(task_id, node_id, output=f'cc:{CC}', candidates=candidates,
+                          step_claim='Signed the changed candidate', background=False)
+    assert second['passed'] and second['obs_id'] != first['obs_id']
+    new_progress = actor_message()['node']['node_verification']
+    assert new_progress['signoff_ids'] == {CC: second['obs_id']}
+    verdict = checks.start(task_id, **new_progress['call']['inputs'], background=False)
+    assert verdict['passed'], verdict
+    complete = actor_message()['node']
+    assert 'worker_brief' not in complete
+    assert complete['node_verification'] == dict(state='passed', signoff_ids={CC: second['obs_id']},
+                                                 node_verdict_id=verdict['obs_id'])
+
+
 def test_a_revision_is_never_weaker_never_a_repeat_and_never_a_pass(failing):
     check = fail(failing)
     checks_before = failing._db.execute("SELECT COUNT(*) FROM observations WHERE kind='node_check'").fetchone()[0]
@@ -120,6 +190,70 @@ def test_a_revision_is_never_weaker_never_a_repeat_and_never_a_pass(failing):
     assert not scheduler_actions.revise_final(failing, 'rv', 'integrate', unpinned, 'r')['admitted']
     assert failing._db.execute("SELECT COUNT(*) FROM observations WHERE kind='node_check'").fetchone()[0] == checks_before
     assert node(failing)['state'] != 'done' and scheduler_actions.latest_failure(failing, 'rv', node(failing))['obs_id'] == check
+
+
+@pytest.mark.parametrize('parallel', [1, 2])
+def test_late_node_verdict_routes_to_scheduler_before_actor(failing, monkeypatch, parallel):
+    task_id = 'rv'
+    failing._db.execute('UPDATE tasks SET budget=?, constraints=? WHERE task_id=?',
+                        (json.dumps(dict(max_turns=4, wall_clock_s=600)),
+                         json.dumps(dict(parallel=dict(max_nodes=parallel))), task_id))
+    decisive_check = []
+    scheduler_calls = []
+    original_failures = scheduler_actions.failures
+
+    def commit_after_first_scan(host, task, **kwargs):
+        result = original_failures(host, task, **kwargs)
+        if not decisive_check:
+            assert result == []
+            decisive_check.append(fail(failing))
+        return result
+
+    def runner(home, task, node_id, mode='finalize', check_id=None, turn=None):
+        scheduler_calls.append((mode, check_id))
+        assert mode == 'revise' and decisive_check == [check_id]
+        with Store(Path(home)) as connection:
+            result = scheduler_actions.revise_final(connection, task, node_id, revised_final(), 'retry with bounded repair',
+                                                    turn=turn)
+        assert result['admitted'], result
+        return 0
+
+    async def actor(request):
+        assert scheduler_calls == [('revise', decisive_check[0])]
+        controller.pause(task_id, 'actor received the repaired node')
+        yield {'event': 'chat.final'}
+
+    monkeypatch.setattr(scheduler_actions, 'failures', commit_after_first_scan)
+    monkeypatch.setattr('jiuwenswarm.factory.controller.configure_agent', lambda *args: None)
+    controller = Controller(store=failing, facade=actor, scheduler=runner)
+    status = asyncio.run(controller.run(task_id))
+    assert status['outcome'] == 'paused' and 'actor received the repaired node' in status['stop_reason']
+    assert scheduler_calls == [('revise', decisive_check[0])]
+
+
+@pytest.mark.parametrize(('decision_target', 'superseded'), [
+    ('node', True), ('failed_check', True), ('other_node', False), ('task', False),
+])
+def test_actor_terminal_decisions_are_superseded_only_by_related_repair(failing, decision_target, superseded):
+    check = fail(failing)
+    action = dict(type='stop_missing_prerequisite')
+    if decision_target == 'node':
+        action['node_id'] = 'integrate'
+    elif decision_target == 'other_node':
+        action['node_id'] = 'build'
+    evidence = [check] if decision_target == 'failed_check' else ['rv']
+    failing.advance_decision('rv', 1, dict(action=action, evidence_ids=evidence))
+    controller = Controller(store=failing)
+    assert not controller._terminal_ready('rv')
+
+    turn = scheduler.issue_turn(failing, 'rv', 'integrate', 1, deadline_s=600, mode='revise', check_id=check)
+    assert scheduler_actions.revise_final(failing, 'rv', 'integrate', revised_final(), 'repair under new final',
+                                         turn=turn['token'])['admitted']
+    scheduler.close_turn(failing, 'rv', turn['turn_id'], 0)
+    assert controller._terminal_ready('rv') is (not superseded)
+
+    failing.advance_decision('rv', 2, dict(action=action, evidence_ids=['rv']))
+    assert controller._terminal_ready('rv')
 
 
 def test_a_revision_needs_a_failed_check(failing):

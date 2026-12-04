@@ -1,4 +1,4 @@
-"""Build and check reports from two single-invocation smoke workloads.
+"""Build and check evidence-backed completion and version smoke reports.
 
 Inputs are captured runner evidence, never commands. See LAB-MANAGER.md.
 """
@@ -97,6 +97,24 @@ def _runtime(package, rid, run, raw, arm, spec):
     return problems, launch or {}
 
 
+def observed_checks(package):
+    """The sealed task determines which evidence obligations the Manager must verify."""
+    return {test.get('check') for test in package.get('lab_task', {}).get('tests', [])} & {
+        'tokens_present', 'version_memory_bound'}
+
+
+def required_token_count(package, spec):
+    """A generation cap is distinct from a contractual exact output count."""
+    expected = spec.get('expect', {})
+    if 'generated_tokens' in expected:
+        return expected['generated_tokens']
+    # The original Stories plan explicitly requires all 12 tokens, but its v1
+    # request expressed the number only in n_predict. Preserve that obligation.
+    if package.get('contract', {}).get('id') == STORY:
+        return spec.get('params', {}).get('n_predict')
+    return None
+
+
 def _story(package, launch, spec, run, raw):
     doc = package['contract']['document']
     release = package.get('release', {}).get('document', {})
@@ -163,29 +181,8 @@ def _story(package, launch, spec, run, raw):
     count = answer.get('tokens_predicted')
     if usable_response and _integer(count):
         samples['generated_tokens'] = count
-    if not _integer(expected) or expected == 0 or not _integer(count) or count != expected:
-        errors.append(f'response/tokens_predicted: observed {count!r}, required {expected!r}')
-    ids = answer.get('tokens')
-    pieces = answer.get('completion_probabilities')
-    if not isinstance(ids, list) or not ids or len(ids) != count or not all(_integer(i) for i in ids):
-        errors.append('response/tokens: missing or inconsistent native generation IDs')
-    elif not isinstance(pieces, list) or len(pieces) != len(ids):
-        errors.append('response/completion_probabilities: no per-token bytes to establish nonempty output pieces')
-    else:
-        rendered = bytearray()
-        for i, row in zip(ids, pieces):
-            token = _object(row)
-            octets = token.get('bytes')
-            if not _same(token.get('id'), i) or not isinstance(octets, list) or not octets or not all(
-                    _integer(b) and b < 256 for b in octets):
-                errors.append('response/completion_probabilities: empty bytes, malformed bytes or token ID mismatch')
-                break
-            rendered.extend(octets)
-        else:
-            if not isinstance(answer.get('content'), str) or bytes(rendered) != answer['content'].encode():
-                errors.append('response/content: generated text differs from concatenated native token bytes')
-    if answer.get('stop') is not True or answer.get('stop_type') not in ('limit', 'word', 'eos'):
-        errors.append('response/stop_type: missing final completion or recognized stop reason')
+    from ..lab_agent.token_evidence import token_evidence_errors
+    errors.extend(token_evidence_errors(answer, expected, exact_count=required_token_count(package, spec)))
     return samples, errors, 'tokens_present'
 
 
@@ -213,8 +210,8 @@ def _version(package, launch, spec, run, raw):
             else:
                 errors.append(f'response/cgroup/{key}: unavailable in bytes')
         cap = _object(launch.get('limits')).get('memory_bytes')
-        if cap != 1 << 30 or not _same(cg.get('memory.max'), cap):
-            errors.append('response/cgroup/memory.max: must match the sealed 1073741824-byte cap')
+        if not _integer(cap) or not cap or not _same(cg.get('memory.max'), cap):
+            errors.append(f'response/cgroup/memory.max: must match the sealed {cap!r}-byte cap')
         if _integer(cg.get('memory.peak')) and _integer(cg.get('memory.max')) and cg['memory.peak'] >= cg['memory.max']:
             errors.append('response/cgroup/memory.peak: must be strictly below memory.max')
     return samples, errors, 'version_memory_bound'
@@ -223,8 +220,9 @@ def _version(package, launch, spec, run, raw):
 def build_observed_report(package, request_id, lab, admission, files):
     """Translate captured bytes for a scoped smoke; return the ordinary factory.lab-report/1 payload."""
     contract, task = package['contract'], package['lab_task']
-    if contract['id'] not in (STORY, VERSION):
-        raise ValueError('unsupported observed smoke contract')
+    required = observed_checks(package)
+    if not required:
+        raise ValueError('no supported check in the sealed Lab task')
     run, raw = (_load(files[name], name) for name in (RUNTIME, RAW))
     specs = contract['document'].get('workload', {}).get('requests', [])
     spec = specs[0] if len(specs) == 1 else {}
@@ -234,7 +232,9 @@ def build_observed_report(package, request_id, lab, admission, files):
     bound_invocation = not errors
     if len(arms) != 1 or len(specs) != 1:
         errors.append('lab_task: this evidence describes one arm and one request')
-    projector = _story if contract['id'] == STORY else _version
+    version_probe = 'version_memory_bound' in required and (
+        'tokens_present' not in required or '--version' in launch.get('argv', []))
+    projector = _version if version_probe else _story
     samples, issues, check_id = projector(package, launch, spec, run, raw)
     # Only a bound, completed invocation may supply measurements for this request.
     for key, expected in spec.get('expect', {}).items():
@@ -252,9 +252,12 @@ def build_observed_report(package, request_id, lab, admission, files):
     results, checks, skipped = [], [], []
     units = contract['document']['measurement']['metrics']
     response = _object(raw.get('response'))
-    if contract['id'] == STORY:
-        observed_count, required_count = response.get('tokens_predicted'), spec.get('params', {}).get('n_predict')
-        violated = _integer(observed_count) and _integer(required_count) and observed_count != required_count
+    if check_id == 'tokens_present':
+        observed_count = samples.get('generated_tokens')
+        limit = spec.get('params', {}).get('n_predict')
+        exact = required_token_count(package, spec)
+        violated = _integer(observed_count) and _integer(limit) and (
+            not 0 < observed_count <= limit or _integer(exact) and observed_count != exact)
     else:
         cgroup = _object(raw.get('cgroup'))
         bound_cgroup = (cgroup.get('before_teardown') is True and
@@ -262,7 +265,8 @@ def build_observed_report(package, request_id, lab, admission, files):
         peak, cap = cgroup.get('memory.peak'), cgroup.get('memory.max')
         violated = (type(raw.get('exit_code')) is int and raw['exit_code'] != 0 or
                     raw.get('checkpoint_mounted') is True or raw.get('checkpoint_loaded') is True or
-                    bound_cgroup and _integer(cap) and (cap != 1 << 30 or _integer(peak) and peak >= cap))
+                    bound_cgroup and _integer(cap) and (cap != _object(launch.get('limits')).get('memory_bytes')
+                                                       or _integer(peak) and peak >= cap))
     check_verdict = 'pass' if not errors else 'fail' if violated and bound_invocation else 'not_run'
     for test in task['tests']:
         reason = []
@@ -302,7 +306,7 @@ def build_observed_report(package, request_id, lab, admission, files):
                   f"Sealed manifest {_object(engine.get('manifest')).get('digest', 'unavailable')}. "
                   f"Runner-reported manifest {run.get('manifest_digest', 'unavailable')}. "
                   f"Effective argv, mounts, resources and timestamps are recorded in {RUNTIME}.")
-    if contract['id'] == STORY:
+    if check_id == 'tokens_present':
         model = _object(run.get('model'))
         setup_text += f" Runner-reported model {model.get('name', 'unavailable')}, SHA-256 {model.get('sha256', 'unavailable')}."
         result_text = (f"Reported generated-token count {response.get('tokens_predicted', 'unavailable')}. "
@@ -321,18 +325,41 @@ def build_observed_report(package, request_id, lab, admission, files):
                   outcome=outcome, summary=summary, setup=setup, results=results, checks=checks, not_run=skipped,
                   sections=sections, files=refs, limits=['Execution observations are statements of the reporting runner.'])
     if admission is not None:
-        result['admission'] = admission
+        from .release import report_admission
+        result['admission'] = report_admission(admission)
     return result
 
 
 def validate_observed_report(report, package, read_file):
     """Re-check observed values and verdicts on both ends, using locally verified bytes."""
-    if package['contract']['id'] not in (STORY, VERSION):
+    required = observed_checks(package)
+    if not required:
         return []
-    if (report['outcome'] == 'failed' and not report['results'] and
-            not any(row['verdict'] == 'pass' for row in report['checks']) and
-            not any(ref['name'] in (RAW, RUNTIME) for ref in report['files'])):
-        return []  # An explicit failure without claimed measurements needs no success evidence.
+    present = {ref['name'] for ref in report['files']}
+    observed = bool(present & {RAW, RUNTIME})
+    if 'tokens_present' in required and 'spark.agent-v1' in package['lab_task'].get('extensions', {}):
+        from ..lab_agent.factory_bridge import native_token_problems
+        diagnostics = native_token_problems(report, package, read_file)
+        if diagnostics:
+            return diagnostics
+        if not observed:
+            required = required - {'tokens_present'}
+    if not observed:
+        # A failed or partial report can say which checks could not be run.
+        # A bare count or a successful transport is never per-token evidence.
+        tests = {t['id']: t['check'] for t in package['lab_task']['tests'] if t.get('check') in required}
+        skipped = {r['test_id'] for r in report['not_run']}
+        problems = []
+        for tid, check in tests.items():
+            rows = [r for r in report['checks'] if r['test_id'] == tid]
+            if (report['outcome'] == 'completed' or any(r['verdict'] != 'not_run' for r in rows)
+                    or not rows and tid not in skipped):
+                problems.append(f'checks/{tid}/{check}: missing interpretable execution evidence; report not_run')
+        for row in report['results']:
+            if row['test_id'] in tests and row['metric'] in (
+                    'generated_tokens', 'cgroup_memory_peak_bytes', 'cgroup_memory_max_bytes'):
+                problems.append(f"results/{row['test_id']}/{row['metric']}: missing bound execution evidence")
+        return problems
     try:
         files = {name: read_file(name, MAX_OBSERVATION) for name in (RUNTIME, RAW)}
         expected = build_observed_report(package, report['request_id'], report['lab'], report.get('admission'), files)
@@ -342,19 +369,20 @@ def validate_observed_report(report, package, read_file):
     # Generic Lab authors can describe their evidence in their own words. The
     # versioned deterministic rendering can additionally be verified verbatim.
     rendered = _load(files[RUNTIME], RUNTIME).get('report_rendering') == 'observed-smoke/1'
-    if rendered:
+    # Incomplete observations must retain the evidence-derived explanation even
+    # if the runner omits the optional renderer marker. A producer cannot turn
+    # off this check to describe an unproven outcome as a success.
+    verify_explanation = rendered or expected['outcome'] != 'completed'
+    if verify_explanation:
         for key in ('summary', 'sections', 'limits'):
             if report.get(key) != expected[key]:
                 found.append(f'{key}: differs from the rendered evidence summary')
     for k, value in expected['setup'].items():
-        if k != 'deviations' or rendered:
-            if not _same(report.get('setup', {}).get(k), value):
-                found.append(f'setup/{k}: differs from linked execution evidence')
-        elif value and not report.get('setup', {}).get(k):
-            found.append('setup/deviations: missing explanation of observed limitations')
+        if (k != 'deviations' or verify_explanation) and not _same(report.get('setup', {}).get(k), value):
+            found.append(f'setup/{k}: differs from linked execution evidence')
 
     def claims(rows, field):
-        if rendered:
+        if verify_explanation:
             return rows
         # Descriptions may vary, while numeric values, units, arm and verdict must agree.
         ignored = {'checks': {'detail'}, 'not_run': {'reason'}}.get(field, set())
@@ -371,16 +399,14 @@ def validate_observed_report(report, package, read_file):
     return found
 
 
-def render_report(report, package=None, files=None, receipt=None):
+def render_report(report, package=None, files=None, receipt=None, native_response=None):
     """Deterministically render official report fields, retaining file identities and limitations."""
     from .lab_report_markdown import render
-    return render(report, package or {}, files or {}, receipt)
+    return render(report, package or {}, files or {}, receipt, native_response)
 
 
-def main(argv=None):
+def finalize_report(package_path, admission_path, output):
     """Finalize already captured smoke evidence inside an existing command output directory."""
-    import argparse
-
     import os
     import tempfile
 
@@ -389,25 +415,21 @@ def main(argv=None):
     from .lab_manager import admission_problems, report_problems
     from .release import open_payload
 
-    parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument('--package', type=Path, required=True)
-    parser.add_argument('--admission', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True, help='existing command output containing files/')
-    args = parser.parse_args(argv)
-    package = json.loads(args.package.read_bytes())
-    admission = json.loads(args.admission.read_bytes())
+    package = json.loads(Path(package_path).read_bytes())
+    admission = json.loads(Path(admission_path).read_bytes())
+    output = Path(output)
     attachments = {}
     for name in (RUNTIME, RAW):
-        with open_payload((args.output / 'files' / name).absolute()) as stream:
+        with open_payload((output / 'files' / name).absolute()) as stream:
             attachments[name] = stream.read(MAX_OBSERVATION + 1)
     report = build_observed_report(package, admission['request_id'], admission['lab'], admission, attachments)
-    directory = args.output / 'files'
+    directory = output / 'files'
     wanted_types = {row['name']: row.get('media_type') for row in package['lab_task'].get('deliverables', {}).get('files', [])}
     for path in sorted(directory.iterdir()):
         if path.name in (RAW, RUNTIME, 'report.md'):
             continue
         if not FILE_NAME.fullmatch(path.name):
-            parser.exit(1, 'Invalid report attachment name\n')
+            raise ValueError('Invalid report attachment name')
         with open_payload(path.absolute()) as stream:
             size = os.fstat(stream.fileno()).st_size
             sha = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -420,15 +442,30 @@ def main(argv=None):
                                 media_type=wanted_types.get('report.md') or 'text/markdown'))
     problems = report_problems(report, package) + admission_problems(report, package, admission['request_id'])
     if problems:
-        parser.exit(1, 'Cannot publish report: ' + '; '.join(problems) + '\n')
-    with tempfile.TemporaryDirectory(dir=args.output) as staging:
+        raise ValueError('Cannot publish report: ' + '; '.join(problems))
+    with tempfile.TemporaryDirectory(dir=output) as staging:
         tmp = Path(staging) / 'report.md'
         with tmp.open('xb') as stream:
             stream.write(markdown)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, directory / 'report.md')
-    atomic_json(args.output / 'report.json', report)
+    atomic_json(output / 'report.json', report)
+
+
+def main(argv=None):
+    """Finalize captured smoke evidence inside an existing command output directory."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument('--package', type=Path, required=True)
+    parser.add_argument('--admission', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True, help='existing command output containing files/')
+    args = parser.parse_args(argv)
+    try:
+        finalize_report(args.package, args.admission, args.output)
+    except ValueError as exc:
+        parser.exit(1, str(exc) + '\n')
 
 
 if __name__ == '__main__':

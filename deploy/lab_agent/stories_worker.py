@@ -1,12 +1,12 @@
-"""One operator-bound Stories invocation through the Factory mailbox on DGX Spark."""
+"""Run one operator-approved, sealed llama-server token smoke through the Factory mailbox."""
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import socket
@@ -15,19 +15,70 @@ import subprocess
 import time
 import uuid
 
-from deploy.lab_agent.workload_client import stories_response
+from deploy.lab_agent.workload_client import completion_params, stories_response
 from jiuwenswarm.factory import lab_observed_report as observed
 from jiuwenswarm.factory import release
 from jiuwenswarm.factory.contract import atomic_json
 from jiuwenswarm.factory.lab_agent import LabAgent, owned
-from jiuwenswarm.factory.lab_mailbox import REQUEST_ID, canonical, request_published
-from jiuwenswarm.lab_agent.assets import require, sha
+from jiuwenswarm.factory.targets import PROFILES
+from jiuwenswarm.factory.lab_mailbox import MailboxError, REQUEST_ID, canonical, request_published
+from jiuwenswarm.lab_agent.assets import sha
 from jiuwenswarm.lab_agent.docker_backend import DOCKER, _command, _docker, utc
 from jiuwenswarm.lab_agent.muk_worker import mailbox_at
 from jiuwenswarm.lab_agent.service import host_lock
 
 LABEL = 'org.jiuwenswarm.lab.stories-attempt'
-PARAMS = dict(prompt='Once upon a time', seed=42, temperature=0, n_predict=12)
+# When an older operator grant omits explicit profile/GPU pins, retain its Spark target.
+LEGACY_PROFILE = 'spark-gb10'
+
+
+class WorkerError(ValueError):
+    """A worker-authored diagnostic safe to include in a published result."""
+
+
+def require(condition, message):
+    if not condition:
+        raise WorkerError(message)
+
+
+def failure_detail(stage, exc):
+    # OS errors, daemon output and third-party exceptions may contain private host paths.
+    return f'{stage}: {exc}' if isinstance(exc, WorkerError) else f'{stage} ({type(exc).__name__})'
+
+
+def expected_gpu(package, binding):
+    target = package['contract']['document']['target']
+    required = target.get('requires', {})
+    require(set(required) <= {'gpu', 'sm'}, 'Unsupported hardware requirements for the token smoke')
+    gpu = required.get('gpu', binding.get('gpu_name'))
+    sm = PROFILES.get(target['profile'], {}).get('sm')
+    require('sm' not in required or str(required['sm']) == sm,
+            'GPU capability differs from the approved target profile')
+    if gpu is not None:
+        require(isinstance(gpu, str) and gpu.strip() and binding.get('gpu_name', gpu) == gpu,
+                'No matching approved GPU identity for the sealed target')
+    require(gpu is not None or sm is not None, 'The approved target does not identify the GPU')
+    return gpu, sm
+
+
+def launch_endpoint(spec):
+    """Only allow explicitly supported local model, compute, and loopback server options."""
+    argv = spec['argv']
+    require(isinstance(argv, list) and len(argv) % 2 == 0, 'Unsupported llama-server arguments')
+    aliases = {'-m': '--model', '-ngl': '--gpu-layers', '--n-gpu-layers': '--gpu-layers',
+               '-c': '--ctx-size', '-t': '--threads', '-np': '--parallel'}
+    options = {}
+    for flag, value in zip(argv[::2], argv[1::2]):
+        key = aliases.get(flag, flag)
+        require(key in ('--model', '--host', '--port', '--gpu-layers', '--ctx-size', '--threads', '--parallel')
+                and key not in options and isinstance(value, str), 'Unsupported or repeated llama-server argument')
+        if key not in ('--model', '--host'):
+            require(re.fullmatch(r'[0-9]{1,10}', value), 'Invalid numeric llama-server argument')
+        options[key] = value
+    target = spec['mounts'][0]['target']
+    require(options.get('--model') == target and options.get('--host') == '127.0.0.1'
+            and 1 <= int(options.get('--port', 0)) <= 65535, 'Expected a mounted model and loopback endpoint')
+    return f"http://127.0.0.1:{options['--port']}"
 
 
 def approved_plan(package, binding):
@@ -38,26 +89,54 @@ def approved_plan(package, binding):
     doc = package['release']['document']
     contract = package['contract']['document']
     task = package['lab_task']
-    require(package['contract']['id'] == observed.STORY and contract['target']['profile'] == 'spark-gb10'
-            and list(task['arms']) == ['candidate'] and set(doc['launch']['arms']) == {'candidate'}
-            and len(contract['workload']['requests']) == 1 and contract['workload']['requests'][0]['params'] == PARAMS,
-            'Expected the original single-arm Stories smoke')
-    spec = doc['launch']['arms']['candidate']
-    mount = dict(role='pack', target='/fixture.gguf', readonly=True)
-    argv = ['-m', mount['target'], '-ngl', '99', '-c', '128', '-t', '2', '--host', '127.0.0.1', '--port', '8080']
-    require(spec['argv'] == argv and not spec.get('env') and spec['mounts'] == [mount]
-            and spec['limits'] == dict(memory_bytes=1 << 30, swap_bytes=0, cpus=2)
-            and contract['workload']['tool'] == 'llama-server'
-            and [mount['target'] if x == '{model}' else x for x in contract['workload']['argv']] == argv
+    profile = contract['target']['profile']
+    constraints = task.get('constraints', {})
+    require(profile == binding.get('profile', LEGACY_PROFILE) == constraints.get('lab_profile', profile)
+            and profile == contract.get('execution', {}).get('lab_profile', profile), 'Target differs from the operator grant')
+    expected_gpu(package, binding)
+    completion_params(package)
+    arm, = task['arms']
+    require(set(doc['launch']['arms']) == {arm}
+            and [item['id'] for item in contract['arms']] == [arm], 'Expected one sealed arm')
+    spec = doc['launch']['arms'][arm]
+    members = doc['pack']['members']
+    require(len(members) == 1 and len(spec['mounts']) == 1, 'Expected one model and one pack mount')
+    model, mount = members[0], spec['mounts'][0]
+    model_files = contract.get('subject', {}).get('model', {}).get('files', [])
+    require(len(model_files) == 1 and all(model_files[0].get(k) == model[k] for k in ('name', 'size', 'sha256'))
+            and sha(model['sha256']) and type(model['size']) is int and model['size'] > 0
+            and re.fullmatch(r'[A-Za-z0-9_.-]+[.]gguf', model['name'], re.I),
+            'Sealed model is missing a matching GGUF file identity')
+    target = mount['target']
+    require(mount.get('role') == 'pack' and mount.get('readonly') is True
+            and isinstance(target, str) and re.fullmatch(r'/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+[.]gguf', target, re.I)
+            and '..' not in PurePosixPath(target).parts and str(PurePosixPath(target)) == target,
+            'Expected one read-only model file mount')
+    limits = spec['limits']
+    require(set(limits) == {'memory_bytes', 'swap_bytes', 'cpus'}
+            and all(type(limits[k]) is int and limits[k] > 0 for k in ('memory_bytes', 'cpus'))
+            and type(limits['swap_bytes']) is int and limits['swap_bytes'] == 0,
+            'Expected positive sealed CPU and memory limits and zero swap')
+    contract_limits = contract.get('limits', {})
+    require(all(contract_limits.get(k, v) == v for k, v in limits.items())
+            and constraints.get('max_gpu_launches', 1) >= 1 and contract_limits.get('gpu_launches', 1) >= 1,
+            'Sealed resources differ from the measurement contract or launch budget')
+    # Only this family of launch flags, not arbitrary server features, has an execution adapter.
+    launch_endpoint(spec)
+    workload = contract['workload']
+    protocol = contract['measurement']['protocol']
+    request = workload['requests'][0]
+    require(not spec.get('env') and not workload.get('env') and not task['arms'][arm].get('env')
+            and [target if x == '{model}' else x for x in workload['argv']] == spec['argv']
             and set(doc) <= {'schema', 'pack', 'engine', 'launch', 'contract', 'run_record', 'workload'}
             and not doc.get('workload', {}).get('assets') and not task.get('steps')
-            and len(task['tests']) == 1 and task['tests'][0].get('check') == 'tokens_present'
-            and task['tests'][0].get('measure') == ['generated_tokens'],
-            'Unsupported Stories launch, limits or test plan')
-    model, = doc['pack']['members']
-    require((model['name'], model['size'], model['sha256']) == (
-        'stories260K.gguf', 1185376, '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d'),
-        'The real Stories260K model is required')
+            and protocol.get('repeats', 1) == 1 and protocol.get('order', 'sequential') == 'sequential'
+            and not any(protocol.get(k) for k in ('discard_first_request', 'confidence', 'quiet'))
+            and protocol.get('cold_load') != 'separate'
+            and all(t.get('check') == 'tokens_present' and set(t.get('measure', [])) <= {'generated_tokens'}
+                    and t.get('arms') == [arm] and t.get('requests') == [request['id']]
+                    and t.get('repeats', 1) == 1 and not t.get('compare') for t in task['tests']),
+            'Unsupported token smoke launch or test plan')
     engine = doc['engine']
     require(engine.get('entrypoint') == [engine['executable']['path']] and engine['executable']['path'].startswith('/')
             and engine['platform']['os'] == 'linux' and engine['platform']['architecture'] == 'arm64'
@@ -88,7 +167,11 @@ def actual_launch(obj, spec, source, image_id, executable, device):
     require(obj['Image'] == image_id and obj['Path'] == executable and obj['State']['Running']
             and mount['Type'] == 'bind' and Path(mount['Source']).resolve(strict=True) == source
             and not mount['RW'] and host['NetworkMode'] == 'none' and not host['Privileged']
-            and host['ReadonlyRootfs'] and host['NanoCpus'] % 1000000000 == 0 and host['MemorySwap'] == host['Memory']
+            and host['ReadonlyRootfs'] and host['PidsLimit'] == 256 and 'ALL' in (host.get('CapDrop') or [])
+            and not host.get('CapAdd')
+            and any(opt in ('no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true')
+                    for opt in host.get('SecurityOpt') or [])
+            and host['NanoCpus'] % 1000000000 == 0 and host['MemorySwap'] == host['Memory']
             and len(host['DeviceRequests']) == 1 and host['DeviceRequests'][0]['DeviceIDs'] == [str(device)]
             and 'gpu' in sum(host['DeviceRequests'][0]['Capabilities'], []), 'Unexpected runtime identity or isolation')
     effective = dict(argv=obj['Args'], mounts=[dict(role='pack', target=mount['Destination'], readonly=not mount['RW'])],
@@ -143,7 +226,14 @@ def execute(agent, package, admission, spec, member, engine, binding, work, run,
     device = binding['device']
     inventory = _command(['nvidia-smi', '-i', str(device), '--query-gpu=name,driver_version', '--format=csv,noheader'],
                          timeout=remaining()).decode().strip()
-    require(inventory.split(',')[0].strip() == 'NVIDIA GB10', 'Wrong Spark GPU')
+    gpu, sm = expected_gpu(package, binding)
+    require(inventory.strip() and (gpu is None or inventory.split(',')[0].strip() == gpu),
+            'Observed GPU differs from the approved target')
+    if sm is not None:
+        cap = _command(['nvidia-smi', '-i', str(device), '--query-gpu=compute_cap', '--format=csv,noheader,nounits'],
+                       timeout=remaining()).decode().strip()
+        require(cap.replace('.', '') == sm, 'Observed GPU capability differs from the approved target')
+        run['gpu_compute_capability'] = cap
     for query, expected in [('--query-compute-apps=pid', ''), ('--query-gpu=utilization.gpu', '0')]:
         value = _command(['nvidia-smi', '-i', str(device), query, '--format=csv,noheader,nounits'],
                          timeout=remaining()).decode().strip()
@@ -152,12 +242,14 @@ def execute(agent, package, admission, spec, member, engine, binding, work, run,
     executable = engine['executable']['path']
     # The unique name and ownership label are durable before Docker receives create.
     limits = spec['limits']
+    target = spec['mounts'][0]['target']
+    base = launch_endpoint(spec)
     cid = call('create', '--name', name, '--label', LABEL + '=' + run['invocation_id'], '--pull=never',
                '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL',
                '--gpus', 'device=' + str(device), '--memory', str(limits['memory_bytes']),
                '--memory-swap', str(limits['memory_bytes']), '--cpus', str(limits['cpus']), '--pids-limit', '256',
                '--log-driver', 'json-file', '--log-opt', 'max-size=1m', '--log-opt', 'max-file=1',
-               '--mount', f"type=bind,src={source},dst=/fixture.gguf,readonly",
+               '--mount', f"type=bind,src={source},dst={target},readonly",
                image_id, *spec['argv']).decode().strip()
     require(sha(cid), 'Invalid created container ID')
     run['container_id'] = cid
@@ -166,32 +258,36 @@ def execute(agent, package, admission, spec, member, engine, binding, work, run,
     run['launch'] = actual_launch(obj, spec, source, image_id, executable, device)
     run['engine_started'] = True
     run['engine_pid'] = obj['State']['Pid']
-    run['executable_sha256'] = call('exec', cid, 'sha256sum', '/proc/1/exe').decode().split()[0]
+    executable_hash = call('exec', cid, 'sha256sum', '/proc/1/exe').decode().split()
+    require(executable_hash and sha(executable_hash[0]), 'Missing running executable hash')
+    run['executable_sha256'] = executable_hash[0]
     require(run['executable_sha256'] == engine['executable']['sha256'], 'Running executable digest mismatch')
-    while not _ready(call, cid):
+    while not _ready(call, cid, base):
         require(json.loads(call('inspect', cid))[0]['State']['Running'], 'Engine exited before readiness')
         time.sleep(min(0.2, remaining()))
     run['ready'] = True
     maps = call('exec', cid, 'cat', '/proc/1/maps').decode().splitlines()
-    mapped = [line for line in maps if line.split()[-1] == '/fixture.gguf']
+    mapped = [line for line in maps if line.split()[-1:] == [target]]
     require(mapped, 'Engine model mapping was not observed')
     (files / 'model-mapping.log').write_text('\n'.join(mapped) + '\n')
-    mounted_hash = call('exec', cid, 'sha256sum', '/fixture.gguf').decode().split()[0]
+    fields = call('exec', cid, 'sha256sum', target).decode().split()
+    require(fields and sha(fields[0]), 'Missing mounted model hash')
+    mounted_hash = fields[0]
     require(mounted_hash == model_digest, 'Mounted bytes differ from admitted model')
     run.update(model_loaded=True, model=dict(name=member['name'], size=source.stat().st_size,
-                                            sha256=mounted_hash, target='/fixture.gguf'))
+                                            sha256=mounted_hash, target=target))
     raw.update(stories_response(dict(package=package, invocation_id=run['invocation_id'], timeout=remaining()),
-                                'http://127.0.0.1:8080', ContainerHTTP(call, cid)))
+                                base, ContainerHTTP(call, cid)))
     run['inference_ran'] = raw.get('http_status') == 200 and isinstance(raw.get('response'), dict) and type(raw['response'].get('tokens_predicted')) is int
     run['state'] = 'completed' if run['inference_ran'] else 'failed'
 
 
-def _ready(call, cid):
+def _ready(call, cid, base):
     # Connection refusal is expected only during startup. No generation request is retried.
     from jiuwenswarm.lab_agent.docker_backend import CommandError
     try:
         wire = call('exec', cid, 'curl', '--silent', '--noproxy', '*', '--max-time', '2', '--max-filesize', '4096',
-                    '--write-out', '\\n%{http_code}', 'http://127.0.0.1:8080/health')
+                    '--write-out', '\\n%{http_code}', base + '/health')
         body, status = wire.rsplit(b'\n', 1)
         return status == b'200' and json.loads(body).get('status') == 'ok'
     except CommandError as exc:
@@ -232,6 +328,30 @@ def attempt_deadline(seconds):
             signal.signal(s, handler)
 
 
+def execution_deadline(binding, task_constraints, contract_limits, thread, work):
+    """Keep the first attempt's absolute deadline across preflight retries and process restarts."""
+    now = datetime.now(timezone.utc)
+    expires = datetime.fromisoformat(binding['expires_at'])
+    require(expires.tzinfo is not None, 'Approval expiry requires a timezone')
+    seconds = min(binding['total_s'], task_constraints.get('wall_clock_s', binding['total_s']),
+                  task_constraints.get('deadline_s', binding['total_s']), contract_limits.get('wall_clock_s', binding['total_s']))
+    started_at = now
+    if thread['state'] == 'accepted':
+        accepted = next(row for row in thread['messages'] if row['sender'] == 'lab' and row['type'] == 'accepted')
+        stamp = datetime.fromisoformat(accepted['at'])
+        require(stamp.tzinfo is not None, 'Missing acceptance timestamp timezone')
+        started_at = min(now, stamp)
+    deadline = min(expires, started_at + timedelta(seconds=seconds))
+    path = work / 'execution-budget.json'
+    if path.exists():
+        original = json.loads(path.read_bytes())
+        require(original['package_sha256'] == binding['package_sha256'], 'Spool budget identity mismatch')
+        deadline = min(deadline, datetime.fromisoformat(original['deadline']))
+    else:
+        atomic_json(path, dict(package_sha256=binding['package_sha256'], deadline=deadline.isoformat()))
+    return time.monotonic() + (deadline - datetime.now(timezone.utc)).total_seconds()
+
+
 def consume(agent, binding, state):
     rid = binding['request_id']
     require(REQUEST_ID.fullmatch(rid), 'Invalid bound request ID')
@@ -239,14 +359,26 @@ def consume(agent, binding, state):
     thread = agent.mailbox.thread(rid)
     require(request_published(thread) and owned(agent, thread), 'Unpublished request or another consumer owns it')
     spec, member, engine = approved_plan(package, binding)
+    profile = package['contract']['document']['target']['profile']
+    arm, = package['lab_task']['arms']
     work = state / rid
     files = work / 'files'
     files.mkdir(parents=True, exist_ok=True, mode=0o700)
     marker = work / 'attempt.json'
     report_path = work / 'report.json'
     def publish():
-        return agent.report(rid, json.loads(report_path.read_bytes()),
-                            {p.name: p for p in files.iterdir() if p.is_file()})
+        try:
+            report = json.loads(report_path.read_bytes())
+            paths = {p.name: p for p in files.iterdir() if p.is_file()}
+        except (ValueError, OSError) as exc:
+            return agent.fail(rid, failure_detail('Saved report could not be read', exc))
+        try:
+            return agent.report(rid, report, paths)
+        except MailboxError:
+            if agent.check_report(rid, report, paths):
+                return agent.fail(rid, 'Saved report or its evidence failed validation in the worker spool')
+            # Ambiguous delivery may have committed. Keep the same envelope for reconciliation.
+            raise
     old = json.loads(marker.read_bytes()) if marker.exists() else None
     if old:
         require(old['package_sha256'] == binding['package_sha256'] and
@@ -262,24 +394,25 @@ def consume(agent, binding, state):
         return publish()
     if old or thread['state'] == 'running':
         return agent.fail(rid, 'Previous attempt interrupted. Saved evidence retained; inference cannot be replayed.')
-    expires = datetime.fromisoformat(binding['expires_at'])
-    require(expires.tzinfo is not None, 'Approval expiry requires a timezone')
-    limit = min(binding['total_s'], package['lab_task'].get('constraints', {}).get('wall_clock_s', binding['total_s']),
-                package['contract']['document'].get('limits', {}).get('wall_clock_s', binding['total_s']),
-                (expires - datetime.now(timezone.utc)).total_seconds())
-    require(limit > 0, 'Approval expired')
-    require(not _docker('ps', '-aq', '--filter', 'label=' + LABEL).strip(),
-            'An earlier Stories container requires reconciliation')
-    if thread['state'] == 'requested':
-        agent.accept(rid, 'Bound Stories worker on ' + socket.gethostname())
-    require(agent.mailbox.thread(rid)['state'] == 'accepted', 'Cannot start from current mailbox state')
-    deadline = time.monotonic() + limit
+    constraints = package['lab_task'].get('constraints', {})
+    contract_limits = package['contract']['document'].get('limits', {})
+    deadline = execution_deadline(binding, constraints, contract_limits, thread, work)
     def remaining():
         seconds = deadline - time.monotonic()
         if seconds <= 0:
-            raise TimeoutError('Stories execution deadline exceeded')
+            raise TimeoutError('Approved execution deadline exceeded')
         return seconds
+    try:
+        require(not _docker('ps', '-aq', '--filter', 'label=' + LABEL, timeout=min(8, remaining())).strip(),
+                'An earlier worker container requires reconciliation')
+        remaining()
+        if thread['state'] == 'requested':
+            agent.accept(rid, 'Bound token smoke worker on ' + socket.gethostname())
+        require(agent.mailbox.thread(rid)['state'] == 'accepted', 'Cannot start from current mailbox state')
+    except TimeoutError:
+        return agent.fail(rid, 'Token smoke preflight reached its original execution deadline')
     last_check = 0.0
+    floor = max(binding['mem_available_floor_bytes'], contract_limits.get('watchdog_available_bytes', 0))
     def guard():
         nonlocal last_check
         remaining()
@@ -287,37 +420,42 @@ def consume(agent, binding, state):
             return
         require(agent.mailbox.thread(rid)['state'] in ('accepted', 'running'), 'Request cancelled or closed')
         with open('/proc/meminfo') as stream:
-            available = next(int(line.split()[1]) * 1024 for line in stream if line.startswith('MemAvailable:'))
-        require(available >= binding['mem_available_floor_bytes'], 'Host memory below operator floor')
+            available = next((int(line.split()[1]) * 1024 for line in stream if line.startswith('MemAvailable:')), None)
+        require(available is not None, 'Available host memory could not be measured')
+        require(available >= floor and (started or available >= contract_limits.get('start_available_bytes', 0)),
+                'Available host memory below the approved floor')
         last_check = time.monotonic()
     invocation = uuid.uuid4().hex
     run = dict(request_id=rid, package_id=package['package_id'], contract_sha256=package['contract']['sha256'],
-               release_digest=package['release']['digest'], arm='candidate',
+               release_digest=package['release']['digest'], arm=arm,
                request=package['contract']['document']['workload']['requests'][0]['id'],
                invocation_id=invocation, runner='spark-stories/' + hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-               profile='spark-gb10', host=socket.gethostname(), tool='llama-server', evidence_mode='real',
+               profile=profile, host=socket.gethostname(), tool='llama-server', evidence_mode='real',
                report_rendering='observed-smoke/1', started_at=utc(), state='failed')
+    if attempt := package['lab_task'].get('extensions', {}).get('spark.agent-v1', {}).get('attempt_id'):
+        run['attempt_id'] = attempt
     raw = dict(invocation_id=invocation)
     admission = None
     started = False
+    evidence_error = None
     try:
-        with attempt_deadline(limit):
+        with attempt_deadline(remaining()):
             guard()
             admission = agent.admit(rid, verify=True)
-            if admission['decision'] != 'admitted':
-                return agent.fail(rid, 'Stories release admission failed', admission['problems'])
-            atomic_json(work / 'package.json', package)
             atomic_json(work / 'admission.json', admission)
+            if admission['decision'] != 'admitted':
+                return agent.fail(rid, 'Release admission refused; diagnostics retained in the private worker spool')
+            atomic_json(work / 'package.json', package)
             guard()
             atomic_json(marker, dict(invocation_id=invocation, package_sha256=binding['package_sha256']))
             started = True
-            agent.progress(rid, 'Verified release. Starting the exact approved Stories invocation.',
+            agent.progress(rid, 'Verified release. Starting the approved token smoke.',
                            dict(invocation_id=invocation, runner=run['runner'], host=run['host']))
             execute(agent, package, admission, spec, member, engine, binding, work, run, raw, remaining, guard)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         if not started:
-            return agent.fail(rid, 'Stories admission or preflight failed', [str(exc)[:1000]])
-        raw['error'] = f'{type(exc).__name__}: {str(exc)[:1000]}'
+            return agent.fail(rid, failure_detail('Release admission or preflight failed', exc))
+        raw['error'] = failure_detail('Token smoke execution failed', exc)
         run['state'] = 'timeout' if isinstance(exc, TimeoutError) else 'failed'
     finally:
         if started:
@@ -325,13 +463,20 @@ def consume(agent, binding, state):
                 cleanup(invocation, files)
                 atomic_json(marker, dict(invocation_id=invocation, package_sha256=binding['package_sha256'], clean=True))
             except (OSError, RuntimeError, ValueError) as exc:
-                raw['error'] = (raw.get('error', '') + ' Cleanup requires operator reconciliation: ' + str(exc))[:1600]
+                raw['error'] = ' '.join(filter(None, (raw.get('error'), failure_detail('Cleanup requires operator reconciliation', exc))))
                 run['state'] = 'failed'
             run['ended_at'] = utc()
-            atomic_json(files / observed.RAW, raw)
-            atomic_json(files / observed.RUNTIME, run)
-    observed.main(['--package', str(work / 'package.json'), '--admission', str(work / 'admission.json'),
-                   '--output', str(work)])
+            try:
+                atomic_json(files / observed.RAW, raw)
+                atomic_json(files / observed.RUNTIME, run)
+            except (OSError, ValueError) as exc:
+                evidence_error = failure_detail('Attempt evidence could not be written to the worker spool', exc)
+    if evidence_error:
+        return agent.fail(rid, evidence_error)
+    try:
+        observed.finalize_report(work / 'package.json', work / 'admission.json', work)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        return agent.fail(rid, failure_detail('Report finalization failed; attempt evidence retained', exc))
     return publish()
 
 
@@ -351,9 +496,11 @@ def main(argv=None):
     lock = Path(binding['host_lock'])
     require(lock.is_absolute() and lock.is_file(), 'Configure the shared physical Spark supervisor lock')
     state = Path(binding['state']).resolve(strict=True)
-    require(state.is_dir() and not state.stat().st_mode & 0o022, 'Expected a private Agent state directory')
+    state_info = state.stat()
+    require(stat.S_ISDIR(state_info.st_mode) and state_info.st_uid in (0, os.geteuid())
+            and not state_info.st_mode & 0o022, 'Expected a host-controlled Agent state directory')
     with host_lock(str(lock)):
-        agent = LabAgent(mailbox_at(binding['mailbox'], binding['token_file']), binding['lab'], 'command', 'spark-gb10',
+        agent = LabAgent(mailbox_at(binding['mailbox'], binding['token_file']), binding['lab'], 'command', binding.get('profile', LEGACY_PROFILE),
                          cache=state / 'blobs', state=state / 'agent')
         print(json.dumps(consume(agent, binding, state), indent=2))
 
