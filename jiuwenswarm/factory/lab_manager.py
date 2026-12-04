@@ -1100,6 +1100,7 @@ class LabManager:
             kind='lab_status',
             values=dict(request_id=request_id, package_id=package_id, state=state),
             source_artifacts=['lab-package:' + package_id],
+            host_run=dict(by='lab_manager', module=__name__),
         ))
 
     def _thread_status(self, thread, route):
