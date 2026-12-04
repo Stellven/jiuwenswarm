@@ -58,12 +58,12 @@ import time
 import urllib.parse
 
 from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxError, _stamp, canonical,
-                          check_reference, fold, sha256_file)
+                          check_reference, diagnosis_inbox, fold, sha256_file)
 
 CHUNK = 64 << 20            # upload chunk: one broken connection loses at most this much
 MAX_JSON = 32 << 20         # package or message body
 MAX_FILE = 256 << 30        # one attachment; an engine image is a few GiB
-ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs)(?:/(?P<sha>[^/]+))?)?$')
+ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs|diagnoses)(?:/(?P<sha>[^/]+))?)?$')
 
 
 def read_token(value=None, path=None, env='FACTORY_LAB_TOKEN'):
@@ -146,6 +146,15 @@ class _Handler(BaseHTTPRequestHandler):
         mailbox = self.server.mailbox
         try:
             path, request_id, what, sha, query = self._route()
+            if method == 'GET' and what == 'diagnoses':
+                after = query.get('after', '0')
+                if not re.fullmatch('[0-9]{1,6}', after):
+                    raise MailboxError('Invalid diagnosis message cursor')
+                return self._send(200, diagnosis_inbox(mailbox.thread(request_id), int(after)))
+            if role == 'rsi':
+                if method in {'POST', 'PUT'}:
+                    self._drain()
+                return self._error(403, 'RSI may only read diagnosis requests')
             if path == '/v1/health' and method == 'GET':
                 return self._send(200, dict(format=FORMAT, role=role))
             if path == '/v1/requests' and method == 'GET':
@@ -311,6 +320,9 @@ class MailboxServer(ThreadingHTTPServer):
     def __init__(self, address, mailbox, tokens, max_file=MAX_FILE, log=None):
         if not any(tokens.values()):
             raise ValueError('The lab mailbox server needs at least one token')
+        configured = [token for token in tokens.values() if token]
+        if len(configured) != len(set(configured)):
+            raise ValueError('Mailbox role tokens must be distinct')
         self.mailbox, self.tokens, self.max_file, self.log = mailbox, tokens, max_file, log
         mailbox.background = True  # shard assembly never runs inside a request (Mailbox.assemble_shards)
         self.post_lock = threading.Lock()
@@ -337,8 +349,8 @@ class Busy(Exception):
     pass
 
 
-def serve(root, host='127.0.0.1', port=8790, factory_token=None, lab_token=None, log=print):
-    server = MailboxServer((host, port), Mailbox(root), dict(factory=factory_token, lab=lab_token), log=log)
+def serve(root, host='127.0.0.1', port=8790, factory_token=None, lab_token=None, log=print, *, rsi_token=None):
+    server = MailboxServer((host, port), Mailbox(root), dict(factory=factory_token, lab=lab_token, rsi=rsi_token), log=log)
     if log:
         log(f'lab mailbox {Path(root).expanduser()} on http://{host}:{server.server_port}/v1')
     return server
@@ -624,6 +636,7 @@ def main(argv=None):
     parser.add_argument('--port', type=int, default=int(os.environ.get('FACTORY_LAB_PORT', '8790')))
     parser.add_argument('--factory-token-file', help='token that may open requests and post factory messages')
     parser.add_argument('--lab-token-file', help='token that may post lab messages')
+    parser.add_argument('--rsi-token-file', help='read-only token for report-linked diagnosis requests')
     parser.add_argument('--max-file-gib', type=float, default=MAX_FILE / (1 << 30))
     args = parser.parse_args(argv)
     from .lab_mailbox import default_root
@@ -631,7 +644,8 @@ def main(argv=None):
     if str(root).startswith(('http://', 'https://')):
         raise SystemExit('lab-server serves a directory; --mailbox is a path here')
     tokens = dict(factory=read_token(path=args.factory_token_file, env='FACTORY_LAB_FACTORY_TOKEN'),
-                  lab=read_token(path=args.lab_token_file, env='FACTORY_LAB_LAB_TOKEN'))
+                  lab=read_token(path=args.lab_token_file, env='FACTORY_LAB_LAB_TOKEN'),
+                  rsi=read_token(path=args.rsi_token_file, env='FACTORY_LAB_RSI_TOKEN'))
     if not any(tokens.values()):
         raise SystemExit('Give --factory-token-file and --lab-token-file (or $FACTORY_LAB_FACTORY_TOKEN/$FACTORY_LAB_LAB_TOKEN)')
     if tokens['factory'] and tokens['factory'] == tokens['lab']:

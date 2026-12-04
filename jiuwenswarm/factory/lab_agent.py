@@ -206,6 +206,10 @@ class LabAgent:
     def progress(self, request_id, note, data=None):
         return self.mailbox.post(request_id, 'lab', 'progress', dict(note=note, **({'data': data} if data else {})))
 
+    def request_diagnosis(self, request_id, run_id, report_sha256, question):
+        return self.mailbox.post(request_id, 'lab', 'request_diagnosis',
+                                 dict(run_id=run_id, report_sha256=report_sha256, question=question.strip()))
+
     def fail(self, request_id, reason, problems=None):
         return self.mailbox.post(request_id, 'lab', 'failed', dict(reason=reason, **({'problems': problems} if problems else {})))
 
@@ -749,6 +753,11 @@ def main(argv=None):
         if name != 'show':
             command.add_argument('--note' if name in {'accept', 'progress', 'cancelled'} else '--reason',
                                  required=name in {'reject', 'fail', 'progress'})
+    diagnosis = sub.add_parser('request-diagnosis', help='ask RSI to investigate a posted Lab report')
+    diagnosis.add_argument('request_id')
+    diagnosis.add_argument('--run-id', required=True)
+    diagnosis.add_argument('--report-sha256', required=True)
+    diagnosis.add_argument('--question', required=True)
     answer = sub.add_parser('answer', help='answer a question')
     answer.add_argument('request_id')
     answer.add_argument('question')
@@ -796,6 +805,8 @@ def main(argv=None):
             result = agent.fail(args.request_id, args.reason)
         elif args.command == 'cancelled':
             result = agent.cancelled(args.request_id, args.note or 'cancelled as the factory asked')
+        elif args.command == 'request-diagnosis':
+            result = agent.request_diagnosis(args.request_id, args.run_id, args.report_sha256, args.question)
         elif args.command == 'answer':
             result = agent.answer(args.request_id, args.question, args.text,
                                   json.loads(args.data) if args.data else None, _files(args.file))
