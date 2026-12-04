@@ -117,7 +117,8 @@ function renderAgent() {
     ? ' Controller: ' + status.orchestration.state : '';
   text('diagnosis-disposition', (observation?.diagnosis || 'Diagnosis intake unavailable.') + controllerWait);
   text('intake-counts', 'Eligible candidates in snapshot: ' + format(observation?.eligible) +
-    ' · Diagnosis requests recorded: ' + format(observation?.requested));
+    ' · Observer requests: ' + format(observation?.requested) + (status?.labDiagnosis
+      ? ' · Lab Manager requests: ' + format(status.labDiagnosis.requested) + ' · Lab diagnoses completed: ' + format(status.labDiagnosis.completed) : ''));
   text('decision-times', [
     ['Decision',observation?.decided], ['Last check',observation?.checked], ['Intake',observation?.intakeAt],
   ].filter(([,at]) => at).map(([label,at]) => label + ' ' + utc(at)).join(' · ') +

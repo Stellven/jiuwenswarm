@@ -86,6 +86,10 @@ export class ReportHandoff {
 
   status() { return this.snapshot; }
 
+  diagnosisReports(after,limit) {
+    return this.db.prepare("SELECT id,details FROM items WHERE id GLOB 'report/*' AND id>? AND state IN ('observed','assessed','needs_evidence') ORDER BY id LIMIT ?").all(after,limit);
+  }
+
   readStatus() {
     const counts = Object.fromEntries(this.db.prepare('SELECT state,count(*) AS n FROM items GROUP BY state')
       .all().map(({state,n})=>[state,n]));

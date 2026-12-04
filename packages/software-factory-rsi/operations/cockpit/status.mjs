@@ -24,6 +24,7 @@ const states = new Set([
   'Diagnosis context exceeds the authorized size.', 'Waiting for verified warmup and token allowance',
 ]);
 const logMessages = new Map([
+  ['lab_request', 'Lab Manager requested a read-only diagnosis.'],
   ['start', 'Operator authorized RSI start.'],
   ['mode', 'Operator changed the orchestration mode.'],
   ['warm', 'Warmup verified the observed run stores.'],
@@ -119,7 +120,8 @@ function operatorEvents(view, worker, privateValues) {
     events.push({id:['log',row.type,row.at,row.key ?? ''].join('/'),at:iso(row.at),level:row.type.toUpperCase(),agent,
       stage:({dispatch:'Diagnose',result:'Diagnose',proposal:'Diagnose',fix:'Change',fix_decision:'Change'})[row.type] ?? 'Orchestrator',
       message:message || summary,comments:message ? [{agent,text:message}] : [],
-      details:fields([['Event',row.type],['Mode',row.mode],['Decision',row.decision],['Estimated tokens',count(row.estimated_tokens)]]),
+      details:fields([['Event',row.type],['Mode',row.mode],['Decision',row.decision],['Estimated tokens',count(row.estimated_tokens)],
+        ['Factory run',id(row.run_id)],['Lab request',id(row.request_id)],['Lab report SHA-256',sha(row.report_sha256)]]),
       refs:fields([['Request key',id(row.key)],['Record SHA-256',sha(row.ref?.sha256)],['Factory map SHA-256',sha(row.map?.sha256)]])});
   }
   return events.sort((a,b) => (b.at ?? '').localeCompare(a.at ?? ''));
@@ -138,6 +140,9 @@ const observerChoices = new Map([
 ]);
 
 function diagnosisDisposition(intake, worker, advice) {
+  if (worker?.pending?.trigger==='lab_requested') return 'The Lab Manager requested diagnosis. The orchestrator is waiting for Manual approval.';
+  if (worker?.labDiagnosis?.completed>0 && !intake?.requested && worker.labDiagnosis.completed===worker.labDiagnosis.requested)
+    return 'The orchestrator recorded a finding for each Lab Manager request. The observer has no separate request.';
   if (count(intake?.requested) === null || !Array.isArray(intake.candidates)) return 'Diagnosis intake unavailable.';
   if (!intake.requested) {
     if (advice?.signal === 'request_diagnosis') return 'The observer recommended diagnosis. Intake has recorded no request yet.';
@@ -316,6 +321,7 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot, intak
   });
   return {
     operator,
+    labDiagnosis:worker?.labDiagnosis ? {requested:count(worker.labDiagnosis.requested),completed:count(worker.labDiagnosis.completed)} : null,
     observe: observeStatus(view?.local_observer, intake, worker, operator, privateValues),
     at: iso(view?.at),
     orchestration: mode ? {

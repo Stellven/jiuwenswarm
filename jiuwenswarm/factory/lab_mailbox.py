@@ -16,7 +16,7 @@ fails if the name is taken.
 Message types by sender:
 
     factory  request, question, cancel
-    lab      accepted, rejected, progress, answer, report, failed, cancelled
+    lab      accepted, rejected, progress, answer, report, request_diagnosis, failed, cancelled
 
 The state of a request is folded from the lab's messages in order, plus whether the
 factory asked to cancel. Questions and answers never change the state, and can be sent
@@ -49,7 +49,7 @@ from .blobstore import BlobError, BlobStore
 FORMAT = 'factory.lab-mailbox/1'
 MESSAGE = 'factory.lab-message/1'
 SENDERS = {'factory': {'request', 'question', 'cancel'},
-           'lab': {'accepted', 'rejected', 'progress', 'answer', 'report', 'failed', 'cancelled'}}
+           'lab': {'accepted', 'rejected', 'progress', 'answer', 'report', 'request_diagnosis', 'failed', 'cancelled'}}
 TERMINAL = {'rejected', 'reported', 'failed', 'cancelled'}
 # lab message type -> (states it may follow, resulting state)
 LAB_TRANSITIONS = {
@@ -142,6 +142,8 @@ def fold(request_id, messages, invalid=()):
             if question and question not in answered:
                 answered[question] = message['id']
             continue
+        if kind == 'request_diagnosis':
+            continue  # A question for RSI never changes the Lab's independent verdict.
         allowed, result = LAB_TRANSITIONS[kind]
         current = 'cancel_requested' if cancel and state in {'requested', 'accepted', 'running'} else state
         if current in allowed:
@@ -176,6 +178,13 @@ def check_message(sender, kind, body, thread):
             raise MailboxError(f'Request is already {state}')
     elif not request_published(thread):
         raise MailboxError('Wait for the factory request message before acting on the package')
+    elif kind == 'request_diagnosis':
+        report = diagnosis_report(thread)
+        if (not report or not isinstance(body, dict) or set(body) != {'run_id', 'report_sha256', 'question'}
+                or not isinstance(body['run_id'], str) or not re.fullmatch('[a-f0-9]{24}', body['run_id'])
+                or body['report_sha256'] != hashlib.sha256((canonical(report) + '\n').encode()).hexdigest()
+                or not isinstance(body['question'], str) or not 1 <= len(body['question'].strip()) <= 600):
+            raise MailboxError('Diagnosis needs a posted report, its exact digest, a Factory run and a question')
     elif kind == 'answer':
         question = (body or {}).get('question')
         if question not in {m['id'] for m in thread['messages'] if m['type'] == 'question'}:
@@ -186,6 +195,23 @@ def check_message(sender, kind, body, thread):
         allowed, _ = LAB_TRANSITIONS[kind]
         if state not in allowed:
             raise MailboxError(f'A lab cannot send {kind} while the request is {state}')
+
+
+def diagnosis_report(thread):
+    if thread['state'] == 'reported':
+        ignored = {entry['id'] for entry in thread['ignored']}
+        return next((m for m in thread['messages'] if m['sender'] == 'lab'
+                     and m['type'] == 'report' and m['id'] not in ignored), None)
+
+
+def diagnosis_inbox(thread, after=0):
+    report = diagnosis_report(thread)
+    if not report:
+        return dict(requests=[])
+    requests = [dict(message_id=m['id'], **{k: m['body'].get(k) for k in ('run_id', 'report_sha256', 'question')})
+                for m in thread['messages'] if m['sender'] == 'lab' and m['type'] == 'request_diagnosis'
+                and m['seq'] > max(after, report['seq'])]
+    return dict(requests=requests, report=canonical(report) + '\n') if requests else dict(requests=[])
 
 
 def check_reference(reference):
@@ -487,6 +513,13 @@ class Mailbox:
         for _ in range(1000):
             seq = 1 + max((int(m.group(2)) for m in map(NAME.match, os.listdir(directory))
                            if m and m.group(1) == sender), default=0) if directory.is_dir() else 1
+            if kind == 'request_diagnosis':
+                if files:
+                    raise MailboxError('A diagnosis request cites the posted report and takes no attachments')
+                existing = next((m for m in self.messages(request_id)[0] if m['sender'] == 'lab'
+                                 and m['type'] == kind and m['body'] == body), None)
+                if existing:
+                    return existing
             message = dict(schema=MESSAGE, request_id=request_id, id=f'{sender}-{seq:06d}', seq=seq,
                            sender=sender, type=kind, at=now(), body=body or {}, files=list(files))
             try:
