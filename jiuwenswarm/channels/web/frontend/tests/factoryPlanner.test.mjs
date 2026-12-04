@@ -231,6 +231,7 @@ test('One-Click E2E auto-run, 4 official Auto-Fill task chips, live scheduler mo
     'muse-nvfp4-preload',
     'muse-q2-ttft-v2',
     'star-deepseek-v2',
+    'mimo-mxfp4-spark-improve',
   ]) {
     assert.match(sfPage, new RegExp(taskId));
   }

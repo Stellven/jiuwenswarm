@@ -969,6 +969,7 @@ def test_planner_http_boundaries(tmp_path, monkeypatch):
     listing = api.get('/api/factory/planner/requirements').json()
     assert [r['id'] for r in listing['requirements']] == [
         '6-compose-ttft-features',
+        'mimo-mxfp4-spark-improve',
         'muse-nvfp4-preload',
         'muse-q2-ttft-v2',
         'star-deepseek-v2',

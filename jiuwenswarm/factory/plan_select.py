@@ -102,15 +102,28 @@ def _capsule_profile(capsule: dict, spec: dict) -> dict:
     ontology_text = _read_snippet(cdir / 'ONTOLOGY.yaml', 4000)
     comp_json_text = _read_snippet(cdir / 'COMPONENT.json', 1200)
 
+    leaf_id = capsule['id'].rsplit('.', 1)[-1].removeprefix('build_')
+    comp_name = str(comp.get('name') or '')
+    slices_list = [str(s) for s in (capsule.get('slices') or [])]
+    identity_text = ' '.join([
+        capsule['id'].replace('.', ' '),
+        leaf_id,
+        leaf_id.replace('_', ' '),
+        comp_name,
+        comp_name.replace('_', ' '),
+        *slices_list,
+        *(s.replace('_', ' ') for s in slices_list),
+    ])
     id_and_summary = ' '.join([
         capsule['id'].replace('.', ' ').replace('_', ' '),
-        comp.get('name', '').replace('_', ' '),
+        comp_name.replace('_', ' '),
         capsule.get('summary') or '',
-        ' '.join(capsule.get('slices') or []),
+        ' '.join(slices_list),
         ' '.join(cap_texts),
     ])
     full_text = '\n'.join([id_and_summary, *spec_texts, guide_text, method_text, ontology_text, comp_json_text])
     low = full_text.lower()
+    identity_tokens = _tokens(identity_text)
     head_tokens = _tokens(id_and_summary)
     all_tokens = _tokens(full_text)
 
@@ -130,6 +143,7 @@ def _capsule_profile(capsule: dict, spec: dict) -> dict:
     placement_override = ('placement' in capsule['id'].lower() and ('placement-plan' in low or 'tensor_buft_overrides' in low or 'overrides' in low))
 
     return {
+        'identity_tokens': identity_tokens,
         'head_tokens': head_tokens,
         'all_tokens': all_tokens,
         'full_low': low,
@@ -405,9 +419,128 @@ def _nearest_insufficiency(
     return f"Domain/capability does not cover requested {part_name} behavior."
 
 
+def _rank_open_means_candidates(
+    task_input: dict,
+    candidates: list[dict],
+    profiles: dict[str, dict],
+) -> list[dict]:
+    """Rank eligible implementation means for an ``open-means`` (``improve`` / ``enable``) contract."""
+    obj_info = req.objective_info(task_input)
+    obj_kind = str(obj_info.get('kind') or '').strip().lower()
+    obj_text = req.objective_text(task_input).lower()
+    model = req.model_info(task_input)
+    meas = req.measurement_info(task_input)
+    _, relied_on_parts, _ = req.scope_parts(task_input)
+    relied_locked = {str(p.get('node_type') or '').lower() for p in relied_on_parts if p.get('node_type')}
+    misfits = req.misfit_info(task_input)
+    has_mem_misfit = bool(misfits)
+    has_moe_misfit = any('expert' in str(m.get('summary') or '').lower() for m in misfits) or 'moe' in obj_text or 'mimo' in obj_text
+
+    model_blob = ' '.join([
+        model['name'], model['description'], model['checkpoint'], model['format'], obj_text,
+    ]).lower()
+    workload_def = str((meas.get('workload') or {}).get('definition') or '').lower()
+    prompt_cache_off = 'prompt cache off' in workload_def and 'prefix' not in obj_text
+    req_toks = _tokens(obj_text)
+
+    ranked: list[tuple[float, dict]] = []
+    for cand in candidates:
+        cid = cand['capsule']
+        if cid.startswith('factory.') or cid.startswith('analysis.'):
+            continue
+        acc = cand['features'].get('acceptance')
+        prof = profiles.get(cid) or {}
+        head_toks = prof.get('head_tokens') or set()
+
+        # Observability-only capsules cannot satisfy an improve objective on their own.
+        if obj_kind == 'improve' and (acc == 'observability' or cid.startswith('observability.')):
+            continue
+        # Format-enablement converters/readers/scale-wiring belong to enable/change unless conversion/reader is explicitly requested.
+        if obj_kind == 'improve' and cid in {'weights.build_muse_nvfp4_reader', 'weights.build_expert_scale_wiring'} and not any(
+            k in obj_text for k in ('safetensors', 'convert', 'reader', 'ingest', 'scale wiring')
+        ):
+            continue
+        if cid == 'weights.build_muse_nvfp4_reader' and not ('muse' in model_blob and 'nvfp4' in model_blob):
+            continue
+        if cid == 'weights.build_expert_scale_wiring' and not any(
+            k in model_blob for k in ('nvfp4', '.scale', 'scale wiring', 'expert scale')
+        ):
+            continue
+        if cid == 'backend.build_cpu_weight_repack' and not any(k in model_blob for k in ('iq2_xxs', 'mxfp4', 'repack')):
+            continue
+        if cid == 'decode.build_speculative_decoder' and not any(
+            k in model_blob for k in ('speculative', 'drafter', 'draft')
+        ):
+            continue
+        if cid == 'weights.build_expert_precision_bank' and not any(
+            k in model_blob for k in ('precision_bank', 'expert_precision', 'hot bank', 'mixed precision')
+        ):
+            continue
+        if obj_kind == 'improve' and cid == 'weights.build_weight_pack_compiler' and not any(
+            k in obj_text for k in ('quantiz', 'requantiz', 'q2_k', 'weight pack', 'pack compiler')
+        ):
+            continue
+        if cid == 'backend.build_cpu_weight_repack' and not any(
+            k in model_blob for k in ('iq2_xxs', 'iq2')
+        ):
+            continue
+        if prompt_cache_off and cid == 'memory.build_prefix_state_cache':
+            continue
+
+        id_toks = prof.get('identity_tokens') or head_toks
+        matching_node_types = sorted(
+            nt for nt, syns in _PART_DOMAIN_SYNONYMS.items()
+            if syns & id_toks
+        )
+        non_locked_nts = [nt for nt in matching_node_types if nt not in relied_locked]
+        if matching_node_types and not non_locked_nts:
+            continue
+
+        comp_toks = _tokens(cid.rsplit('.', 1)[-1].removeprefix('build_').replace('_', ' '))
+        score = float(cand['features'].get('name_match') or 0.0) * 3.0
+        score += 3.0 * len(req_toks & comp_toks) + 1.0 * len(req_toks & head_toks)
+        if 'placement' in obj_text and 'placement' in comp_toks:
+            score += 5.0
+        if any(w in obj_text for w in ('cach', 'residen')) and ('cache' in comp_toks or 'residency' in comp_toks):
+            score += 5.0
+        if any(w in obj_text for w in ('schedul', 'batch', 'prefill', 'ttft', 'infer')) and (
+            {'batch', 'layout', 'mapper', 'predictor', 'placement', 'cache', 'workspace'} & comp_toks
+        ):
+            score += 3.5
+        if (has_moe_misfit or has_mem_misfit) and ({'expert', 'placement', 'workspace', 'cache', 'host'} & comp_toks):
+            score += 2.5
+        if acc == 'performance':
+            score += 1.5
+        elif acc == 'prerequisite':
+            score += 1.0
+        if cand['features']['hardware']['match'] is True:
+            score += 0.5
+
+        ranked.append((
+            score,
+            {
+                'capsule': cid,
+                'unit': cand['unit'],
+                'kind': cand['kind'],
+                'acceptance': acc,
+                'node_types': non_locked_nts or matching_node_types,
+                'score': round(score, 2),
+                'hardware_risk': (
+                    None if cand['features']['hardware']['match'] is not False
+                    else cand['features']['hardware']['detail']
+                ),
+            },
+        ))
+
+    ranked.sort(key=lambda pair: (-pair[0], pair[1]['capsule']))
+    return [row for _, row in ranked]
+
+
 def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], rejected_by_cap: dict[str, dict]) -> dict:
     """Resolve required task capabilities purely from ``intent.contract/2`` against the live catalog."""
     pure_build = req.is_pure_build_or_delivery_task(task_input)
+    open_means = req.is_open_means_task(task_input)
+    obj_kind = str(req.objective_info(task_input).get('kind') or '').strip().lower()
     changed_parts, _, _ = req.scope_parts(task_input)
     terms = req.objective_terms(task_input)
     term_by_part = {str(t.get('part') or ''): t for t in terms}
@@ -424,13 +557,22 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         if pname and pname not in seen_p:
             seen_p.add(pname)
             req_parts.append({'node_type': pname, 'role': 'changed', 'change': {'form_added': t.get('form_added', '')}})
-    if not req_parts and not pure_build:
-        req_parts.append({'node_type': 'task-objective', 'role': 'changed', 'why': req.objective_text(task_input)})
 
     resolved: list[dict] = []
     gaps: list[dict] = []
     part_to_capsule: dict[str, str] = {}
     used_caps: set[str] = set()
+    open_means_candidates = _rank_open_means_candidates(task_input, candidates, profiles) if open_means else []
+    if open_means and not open_means_candidates:
+        gaps.append({
+            'part': 'open-means',
+            'requested_feature': obj_kind or 'open-means',
+            'change': {},
+            'required_behavior': req.objective_text(task_input),
+            'obligations': [str(o.get('id') or '') for o in obligations if o.get('id')],
+            'obligation_details': [],
+            'nearest_existing_ccs': [],
+        })
 
     for pspec in req_parts:
         pname = str(pspec.get('node_type') or 'task')
@@ -577,13 +719,15 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         'format': 'factory.cc-resolution/1',
         'task_id': req.input_id(task_input),
         'catalog_sha256': catalog['sha256'],
-        'selection_mode': 'task_driven',
+        'selection_mode': 'open_means' if open_means else 'task_driven',
         'no_code_change': pure_build,
+        'open_means': open_means,
         'hints_ignored': True,
         'resolved': resolved,
         'resolved_capsules': list(dict.fromkeys(r['capsule'] for r in resolved)),
         'part_to_capsule': part_to_capsule,
         'part_to_unit': {r['part']: r['unit'] for r in resolved},
+        'open_means_candidates': open_means_candidates,
         'gaps': gaps,
         'helper_ccs_by_kind': helper_ccs,
     }
@@ -735,7 +879,9 @@ def context(task_input, catalog=None):
     return dict(
         format='factory.plan-selection/1',
         task_id=req.input_id(task_input),
+        objective_kind=str(req.objective_info(task_input).get('kind') or '').strip().lower(),
         no_code_change=pure_build,
+        open_means=req.is_open_means_task(task_input),
         engine_revision=rev,
         engine_description_status=engine['description_status'],
         engine_description_stale=req.is_stale_description_status(engine['description_status']),

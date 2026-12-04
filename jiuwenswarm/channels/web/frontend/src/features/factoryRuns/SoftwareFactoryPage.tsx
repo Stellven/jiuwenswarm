@@ -104,6 +104,17 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
+  {
+    id: 'mimo-mxfp4-spark-improve',
+    slug: 'mimo-mxfp4-spark-improve',
+    title: 'MiMo-V2.6-Flash MXFP4 Improve (Open Means)',
+    source: 'shipped_contract',
+    text: 'Improve MiMo-V2.6-Flash-MOPD MXFP4 inference on one DGX Spark',
+    objective: 'Improve MiMo-V2.6-Flash-MOPD MXFP4 inference on one DGX Spark',
+    target: 'spec/mimo-mxfp4-on-dgx-spark/target',
+    repo: 'https://github.com/ggml-org/llama.cpp',
+    revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+  },
 ];
 
 function shortDigest(raw?: string | null, chars = 16): string {

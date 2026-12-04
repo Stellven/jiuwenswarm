@@ -133,10 +133,95 @@ def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) 
     return bound
 
 
+def _match_open_means_part(
+    part: str,
+    step: dict,
+    open_means_cands: list[dict],
+    by_cap: dict[str, dict],
+) -> str | None:
+    """Resolve one open-means step part/node_type/unit/capsule to a ranked open-means candidate."""
+    from .plan_select import _PART_DOMAIN_SYNONYMS
+
+    skind = str(step.get('kind') or '')
+    part_clean = part.strip()
+    part_low = part_clean.lower()
+
+    def _eligible(oc: dict) -> bool:
+        cid = oc.get('capsule')
+        if not cid or cid not in by_cap:
+            return False
+        ckind = by_cap[cid].get('kind')
+        if skind == 'integrate' and ckind != 'builder':
+            return False
+        if skind == 'build' and ckind == 'builder':
+            return False
+        return True
+
+    pool = [oc for oc in open_means_cands if isinstance(oc, dict) and _eligible(oc)]
+    if not pool:
+        return None
+
+    # 1. Exact capsule or unit match
+    for oc in pool:
+        if part_clean == oc.get('capsule') or part_low == str(oc.get('unit') or '').lower():
+            return oc['capsule']
+
+    raw_needs = step.get('needs') if isinstance(step.get('needs'), list) else []
+    step_toks = _match_tokens(' '.join([
+        str(step.get('id') or '').replace('_', ' '),
+        str(step.get('objective') or ''),
+        str(step.get('feature') or ''),
+        *[str(x) for x in raw_needs if isinstance(x, str)],
+    ]))
+
+    def _cand_tokens(oc: dict) -> set[str]:
+        cand = by_cap[oc['capsule']]
+        return _match_tokens(' '.join([
+            oc['capsule'].replace('.', ' ').replace('_', ' '),
+            str(oc.get('unit') or '').replace('_', ' '),
+            str(cand.get('component') or '').replace('_', ' '),
+            ' '.join(str(s) for s in (cand.get('features') or {}).get('slices') or []),
+            ' '.join(str(nt).replace('-', ' ') for nt in (oc.get('node_types') or [])),
+        ]))
+
+    # 2. Exact node_type match among ranked open-means candidates
+    nt_matches = [
+        oc for oc in pool
+        if part_low in {str(nt).lower() for nt in (oc.get('node_types') or [])}
+    ]
+    if nt_matches:
+        if len(nt_matches) == 1:
+            return nt_matches[0]['capsule']
+        best_oc = max(
+            nt_matches,
+            key=lambda oc: (len(step_toks & _cand_tokens(oc)), float(oc.get('score') or 0.0)),
+        )
+        return best_oc['capsule']
+
+    # 3. Domain-synonym / token match against ranked open-means candidates
+    part_toks = _match_tokens(part_low.replace('-', ' ').replace('_', ' '))
+    syn_toks = set(_PART_DOMAIN_SYNONYMS.get(part_low, set()))
+    query_toks = part_toks | syn_toks
+    best_cid, best_key = None, (0, -1.0)
+    for oc in pool:
+        ctoks = _cand_tokens(oc)
+        part_hits = len(query_toks & ctoks)
+        if part_hits == 0:
+            continue
+        step_hits = len(step_toks & ctoks)
+        key = (part_hits * 3 + step_hits, float(oc.get('score') or 0.0))
+        if key > best_key:
+            best_key = key
+            best_cid = oc['capsule']
+    return best_cid
+
+
 def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], list[str]]:
     """Resolve primary builder/tool CC(s) for a decoupled step using ``parts``/``needs``/``feature``."""
     cc_res = selection.get('cc_resolution') or {}
     part_to_cap = cc_res.get('part_to_capsule') or {}
+    open_means = bool(selection.get('open_means') or cc_res.get('open_means'))
+    open_means_cands = [c for c in (cc_res.get('open_means_candidates') or []) if isinstance(c, dict)]
     unchanged_parts = {
         *(str(p) for p in (selection.get('relied_on_parts') or []) if isinstance(p, str) and p),
         *(str(p) for p in (selection.get('acted_through_parts') or []) if isinstance(p, str) and p),
@@ -154,6 +239,11 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
     gaps = {g['part']: g for g in (cc_res.get('gaps') or [])}
     candidates = selection.get('candidates') or []
     by_cap = {c['capsule']: c for c in candidates}
+    open_means_pool = [
+        by_cap[oc['capsule']]
+        for oc in open_means_cands
+        if oc.get('capsule') in by_cap
+    ]
 
     matched: list[str] = []
     errors: list[str] = []
@@ -183,6 +273,20 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
                     f"steps/{sid}/parts: {part!r} is an unchanged boundary part ('stays'); "
                     f'only changed parts {sorted(part_to_cap)} take code integration'
                 )
+        elif open_means:
+            cid = _match_open_means_part(part, step, open_means_cands, by_cap)
+            if cid:
+                if cid not in matched:
+                    matched.append(cid)
+            elif skind in {'integrate', 'build'}:
+                valid_hints = sorted({
+                    *(str(nt) for oc in open_means_cands for nt in (oc.get('node_types') or [])),
+                    *(str(oc.get('unit') or '') for oc in open_means_cands if oc.get('unit')),
+                })
+                errors.append(
+                    f'steps/{sid}/parts: open-means part {part!r} did not match any eligible optimization candidate; '
+                    f'choose from selection.cc_resolution.open_means_candidates ({valid_hints})'
+                )
         else:
             errors.append(
                 f'steps/{sid}/parts: unknown or unresolved task scope part {part!r}; '
@@ -191,8 +295,9 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
 
     if not matched and (raw_needs or raw_feature):
         qtoks = _match_tokens(' '.join([*raw_needs, raw_feature]))
+        search_pool = open_means_pool if (open_means and open_means_pool) else candidates
         best_cid, best_hits = None, 0
-        for cand in candidates:
+        for cand in search_pool:
             if skind == 'integrate' and cand.get('kind') != 'builder':
                 continue
             if skind == 'build' and cand.get('kind') == 'builder':
@@ -209,19 +314,34 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
             matched.append(best_cid)
 
     if not matched and skind == 'integrate':
-        # Try matching step objective or step id cleanly against resolved task parts/units
+        # Try matching step objective or step id cleanly against resolved task parts/units (or open-means candidates)
         obj_toks = _match_tokens(f"{sid.replace('_', ' ')} {step.get('objective') or ''}")
         best_cid, best_hits = None, 0
-        for r in cc_res.get('resolved', []):
-            cid = r['capsule']
-            if cid not in by_cap or by_cap[cid].get('kind') != 'builder':
-                continue
-            ctoks = _match_tokens(
-                f"{r['part']} {r['unit']} {cid.replace('.', ' ').replace('_', ' ')}"
-            )
-            hits = len(obj_toks & ctoks)
-            if hits > best_hits:
-                best_hits, best_cid = hits, cid
+        if open_means and open_means_pool:
+            for cand in open_means_pool:
+                if cand.get('kind') != 'builder':
+                    continue
+                cid = cand['capsule']
+                ctoks = _match_tokens(' '.join([
+                    str(cand.get('unit') or '').replace('_', ' '),
+                    cid.replace('.', ' ').replace('_', ' '),
+                    str(cand.get('component') or '').replace('_', ' '),
+                    ' '.join(cand['features'].get('slices') or []),
+                ]))
+                hits = len(obj_toks & ctoks)
+                if hits > best_hits:
+                    best_hits, best_cid = hits, cid
+        else:
+            for r in cc_res.get('resolved', []):
+                cid = r['capsule']
+                if cid not in by_cap or by_cap[cid].get('kind') != 'builder':
+                    continue
+                ctoks = _match_tokens(
+                    f"{r['part']} {r['unit']} {cid.replace('.', ' ').replace('_', ' ')}"
+                )
+                hits = len(obj_toks & ctoks)
+                if hits > best_hits:
+                    best_hits, best_cid = hits, cid
         if best_cid and best_hits > 0:
             matched.append(best_cid)
 
@@ -240,6 +360,8 @@ def resolve_ir(ir, selection, catalog=None):
 
     norm = copy.deepcopy(ir)
     cc_res = selection.get('cc_resolution') or {}
+    open_means = bool(selection.get('open_means') or cc_res.get('open_means'))
+    open_means_cands = [c for c in (cc_res.get('open_means_candidates') or []) if isinstance(c, dict)]
     part_to_unit = cc_res.get('part_to_unit') or {}
     part_to_cap = cc_res.get('part_to_capsule') or {}
     offered = {c['capsule']: c for c in selection.get('candidates', [])}
@@ -319,6 +441,29 @@ def resolve_ir(ir, selection, catalog=None):
                     f'steps: missing step(s) for resolved task scope part(s) {missing_parts}'
                 )
 
+    # Build effective part/capsule -> unit lookup (including open-means step bindings)
+    eff_part_to_unit = dict(part_to_unit)
+    selected_cap_ids = {
+        item['capsule']
+        for item in (norm.get('selected_capsules') or [])
+        if isinstance(item, dict) and isinstance(item.get('capsule'), str)
+    }
+    for cid in selected_cap_ids:
+        if cid in offered and offered[cid].get('unit'):
+            eff_part_to_unit.setdefault(cid, offered[cid]['unit'])
+    if open_means:
+        for binding in step_bindings:
+            req_parts = binding.get('requested_parts') or []
+            prim_ccs = binding.get('resolved_primary_ccs') or []
+            if len(req_parts) == 1 and len(prim_ccs) == 1 and prim_ccs[0] in offered:
+                eff_part_to_unit.setdefault(req_parts[0], offered[prim_ccs[0]]['unit'])
+        for oc in open_means_cands:
+            cid = oc.get('capsule')
+            if cid in selected_cap_ids and oc.get('unit'):
+                for nt in (oc.get('node_types') or []):
+                    if isinstance(nt, str) and nt:
+                        eff_part_to_unit.setdefault(nt, oc['unit'])
+
     # Normalize preflight items: allow either {"part": ..., "add": ..., "why": ...} or {"unit": ..., ...}
     if isinstance(norm.get('preflight'), list):
         fixed_pf = []
@@ -326,7 +471,11 @@ def resolve_ir(ir, selection, catalog=None):
             if isinstance(item, dict) and 'part' in item and 'unit' not in item:
                 copy_item = dict(item)
                 part_val = copy_item.pop('part')
-                copy_item['unit'] = part_to_unit.get(part_val, part_val) if isinstance(part_val, str) else part_val
+                copy_item['unit'] = eff_part_to_unit.get(part_val, part_val) if isinstance(part_val, str) else part_val
+                fixed_pf.append(copy_item)
+            elif isinstance(item, dict) and isinstance(item.get('unit'), str) and item['unit'] in eff_part_to_unit:
+                copy_item = dict(item)
+                copy_item['unit'] = eff_part_to_unit[item['unit']]
                 fixed_pf.append(copy_item)
             else:
                 fixed_pf.append(item)
@@ -337,7 +486,7 @@ def resolve_ir(ir, selection, catalog=None):
         fixed_prio = []
         for pair in norm['priority']:
             if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str) and isinstance(pair[1], str):
-                fixed_prio.append([part_to_unit.get(pair[0], pair[0]), part_to_unit.get(pair[1], pair[1])])
+                fixed_prio.append([eff_part_to_unit.get(pair[0], pair[0]), eff_part_to_unit.get(pair[1], pair[1])])
             else:
                 fixed_prio.append(pair)
         norm['priority'] = fixed_prio
@@ -346,10 +495,16 @@ def resolve_ir(ir, selection, catalog=None):
         'format': 'factory.cc-resolution/1',
         'task_id': selection.get('task_id'),
         'catalog_sha256': catalog['sha256'],
-        'selection_mode': 'explicit_ir_verified' if explicit_selected else 'decoupled_task_driven',
+        'selection_mode': (
+            'explicit_ir_verified'
+            if explicit_selected
+            else ('open_means_task_driven' if open_means else 'decoupled_task_driven')
+        ),
+        'open_means': open_means,
         'hints_ignored': True,
         'part_resolutions': list(cc_res.get('resolved') or []),
         'part_to_capsule': dict(cc_res.get('part_to_capsule') or {}),
+        'open_means_candidates': list(open_means_cands),
         'missing_capabilities': list(cc_res.get('gaps') or []),
         'selected_capsules': list(norm.get('selected_capsules') or []),
         'step_bindings': step_bindings,
@@ -575,6 +730,11 @@ def problems(ir, selection, catalog=None):
         if not isinstance(selected_list, list):
             return found + ['selected_capsules must be a list ([] for no-code-change build/delivery tasks)']
     elif not isinstance(selected_list, list) or not selected_list:
+        if selection.get('open_means'):
+            return found + [
+                'open-means task must bind at least one concrete optimization candidate from '
+                'selection.cc_resolution.open_means_candidates in an integrate step (via parts, needs, or feature)'
+            ]
         return found + ['selected_capsules must list at least one {"capsule", "why"} from selection.candidates']
 
     selected = []
@@ -592,6 +752,13 @@ def problems(ir, selection, catalog=None):
             continue
         seen.add(cap)
         selected.append(cap)
+
+    if selected and selection.get('objective_kind') == 'improve' and all(c.startswith('observability.') for c in selected):
+        found.append(
+            'selected_capsules: an improve objective cannot be satisfied solely by observability/telemetry '
+            'instrumentation; select at least one genuine optimization candidate from '
+            'selection.cc_resolution.open_means_candidates'
+        )
 
     if found:
         return found

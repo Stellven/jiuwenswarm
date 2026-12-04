@@ -5,7 +5,20 @@ contract:
   state: draft
 basis:
   request:
+    sha256: 8d5f94c6018eb74957e3193e3c207cf82c812399622709c44fd0d3411a0841b7
     origin: DeepSeek V4.1 Flash TTFT composition task on DGX Spark over stock llama.cpp 9048bad8.
+  target:
+    spec: spec/muse-spark-open-on-dgx-spark/target
+    sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c
+    checked: 'cannot be finalised (blocking 7, non-blocking 8)'
+  node_types:
+    draft: '0.9'
+    sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82
+  written_by:
+    agent: shipped-contract-maintainer
+    assembler: schema-aligned shipped intent.contract/2
+    instructions: SKILL.md
+    review: validated against compiler/references/contract.schema.json
 objective:
   kind: change
   request: >-
@@ -33,8 +46,10 @@ subject:
     name: llama.cpp
     repository: https://github.com/ggml-org/llama.cpp
     revision: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+    description_status: described at pinned revision (9048bad8)
   model:
     name: DeepSeek V4.1 Flash, IQ2_XXS six-shard GGUF conversion
+    description: model/deepseek-v4-1-flash
     checkpoint:
       value: DeepSeek-V4.1-Flash-IQ2_XXS
       resolution: required
@@ -43,34 +58,40 @@ subject:
   machine:
     name: DGX Spark
     hardware: hw/dgx-spark
+    environment: env/dgx-spark-measured-20261119
     platform:
       arch: arm64
       gpu: NVIDIA GB10 (Blackwell)
       cuda: '13.0'
-      sm: '121'
       unified_memory: true
       allocatable_pools:
       - pool: mem0
         kind: unified_ram
         value: 128
         unit: GB
+        status: measured
 scope:
   means: named
   parts:
   - node_type: telemetry
     role: changed
+    meaning: Record runtime cache, placement, and fetch timing events on request without altering default engine behavior.
     why: Adds runtime event recorder behind an off-by-default switch.
   - node_type: placement
     role: changed
+    meaning: Plan and assign model weight buffers across memory pools and devices to reduce TTFT on DGX Spark.
     why: Adds weight placement planner behind an off-by-default switch.
   - node_type: residency-policy
     role: changed
+    meaning: Decide which selectively used expert weights remain resident in fast memory via an off-by-default expert weight cache.
     why: Adds expert weight cache behind an off-by-default switch.
   - node_type: expert-fetch
     role: changed
+    meaning: Predict and fetch upcoming absent routed experts ahead of computation while keeping blocking demand fetches intact.
     why: Adds expert demand predictor behind an off-by-default switch.
   - node_type: batch-layout
     role: changed
+    meaning: Optimize prompt and micro-batch layout scheduling for lower prefill TTFT behind an off-by-default switch.
     why: Adds batch layout mapper behind an off-by-default switch.
 obligations:
 - id: O1
@@ -79,18 +100,27 @@ obligations:
   from: {origin: agent}
   deliverable: {kind: description}
   judged_by: inspection
+  verdict:
+    rule: Source anchor description identifies exact llama.cpp files and hooks at revision 9048bad8 for all five target parts.
+    instrument: engine source inspection
 - id: O2
   form: provide
   statement: Combined source change against the pinned revision integrating all compatible performance and observability capsules behind independent off-by-default gates.
   from: {origin: kind, item: SOURCE}
   deliverable: {kind: source_change}
   judged_by: inspection
+  verdict:
+    rule: Combined patch applies cleanly to llama.cpp 9048bad8 and integrates all five components behind independent off-by-default switches.
+    instrument: git apply + build system
 - id: O3
   form: provide
   statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O2.
   from: {origin: kind, item: BUILD}
   deliverable: {kind: build}
   judged_by: inspection
+  verdict:
+    rule: Single runnable DGX Spark binary builds cleanly from pinned revision 9048bad8 plus O2 and starts cleanly.
+    instrument: build system + startup probe on DGX Spark
 - id: O4
   form: provide
   statement: Per-arm ontology evidence verifying token count and performance metrics across reference, off, and on arms.
@@ -101,66 +131,118 @@ obligations:
     verifies: [c-ttft, c-decode, c-peak, c-load]
   arms: [reference, 'off', 'on']
   judged_by: inspection
-- id: gate_unset_parity
+  verdict:
+    rule: Per-arm ontology evidence files record c-ttft, c-decode, c-peak, and c-load across reference, off, and on arms.
+    instrument: ontology evidence validator + lab measurement harness
+- id: O5
   form: invariant
-  statement: With every capsule gate unset, greedy output matches stock llama.cpp byte for byte.
+  statement: With every capsule gate unset, greedy output matches stock llama.cpp byte for byte (gate_unset_parity).
   from: {origin: kind, item: OPT-OFF}
+  observe: greedy output token bytes comparing arm off against stock reference
   arms: ['off', reference]
   judged_by: comparison
-- id: gate_set_activation
+  verdict:
+    rule: Greedy output on arm off with all switches unset matches stock llama.cpp byte-for-byte.
+    instrument: token parity diff harness
+- id: O6
   form: bound
-  statement: With each gate set, the engine prints its capsule activation marker.
+  statement: With each gate set, the engine prints its capsule activation marker (gate_set_activation).
   from: {origin: kind, item: OPT-ON}
   bound: {relation: holds, basis: absolute}
+  observe: stderr capsule activation markers on arm on versus arm off
   arms: ['on', 'off']
   judged_by: comparison
-- id: server_token_count
+  verdict:
+    rule: Enabling each capsule switch emits its activation marker on arm on while arm off stays silent.
+    instrument: activation marker log parser
+- id: O7
   form: bound
-  statement: Server prompt token count equals the rendered prompt token count (512 / 2048).
+  statement: Server prompt token count equals the rendered prompt token count (512 / 2048) (server_token_count).
   from: {origin: request}
   bound: {relation: holds, basis: absolute}
+  observe: server reported prompt token count versus rendered prompt token count at 512 and 2048 tokens
   arms: ['on', reference]
   judged_by: comparison
-- id: O-ttft
+  verdict:
+    rule: Server reported prompt token count exactly equals the rendered prompt token count at 512 and 2048 tokens.
+    instrument: lab HTTP request/response audit harness
+- id: O8
   form: report
-  statement: Client time to first token (ms, lower is better) at 512 and 2048 prompt tokens.
+  statement: Client time to first token (ms, lower is better) at 512 and 2048 prompt tokens (c-ttft).
   from: {origin: target_requirement, requirement: c-ttft, as: report}
   observe: c-ttft
   arms: [reference, 'off', 'on']
   judged_by: measurement
-- id: O-decode
+  verdict:
+    none: Reported across all arms without a hard pass/fail threshold.
+    who_could: target owner if a fixed TTFT threshold is established
+    instrument: lab TTFT measurement harness
+- id: O9
   form: report
-  statement: Decode rate (tokens/s, higher is better).
+  statement: Decode rate (tokens/s, higher is better) (c-decode).
   from: {origin: target_requirement, requirement: c-decode, as: report}
   observe: c-decode
   arms: [reference, 'off', 'on']
   judged_by: measurement
-- id: O-peak
+  verdict:
+    none: Reported across all arms without a hard pass/fail threshold.
+    who_could: target owner if a fixed decode rate threshold is established
+    instrument: lab decode throughput harness
+- id: O10
   form: report
-  statement: Highest sampled resident memory under the cap (bytes, lower is better).
+  statement: Highest sampled resident memory under the cap (bytes, lower is better) (c-peak).
   from: {origin: target_requirement, requirement: c-peak, as: report}
   observe: c-peak
   arms: [reference, 'off', 'on']
   judged_by: measurement
-- id: O-load
+  verdict:
+    none: Reported across all arms alongside memory-cap observation.
+    who_could: target owner if a hard peak byte bound is enforced
+    instrument: cgroup peak memory sampler
+- id: O11
   form: report
-  statement: Cold load time from start to ready (s, lower is better).
+  statement: Cold load time from start to ready (s, lower is better) (c-load).
   from: {origin: target_requirement, requirement: c-load, as: report}
   observe: c-load
   arms: [reference, 'off', 'on']
   judged_by: measurement
+  verdict:
+    none: Reported across all arms without a hard pass/fail threshold.
+    who_could: target owner if a fixed load-time bound is established
+    instrument: lab startup timing probe
 measurement:
+  workload:
+    from: DeepSeek V4.1 Flash TTFT benchmark workload on DGX Spark
+    status: defined
+    definition: Prompt lengths 512 and 2048 tokens on DeepSeek-V4.1-Flash-IQ2_XXS GGUF on DGX Spark GB10.
   arms:
-  - {id: reference, is: the engine at the pinned revision unchanged}
-  - {id: 'off', is: combined build with every capsule switch off by default}
-  - {id: 'on', is: combined build with capsule switches enabled}
+  - {id: reference, is: the engine at the pinned revision unchanged, settings: stock llama.cpp 9048bad8 unchanged}
+  - {id: 'off', is: combined build with every capsule switch off by default, settings: combined candidate binary with all five switches unset}
+  - {id: 'on', is: combined build with capsule switches enabled, settings: combined candidate binary with all five switches enabled}
   held_equal:
   - DeepSeek V4.1 Flash IQ2_XXS GGUF checkpoint on DGX Spark GB10
   observed:
-    c-ttft: {quantity: client_ttft_ms, kind: report, polarity: lower_is_better, unit: ms}
-    c-decode: {quantity: decode_tokens_per_second, kind: report, polarity: higher_is_better, unit: tok/s}
-    c-peak: {quantity: sampled_peak_memory_bytes, kind: pass_fail, polarity: lower_is_better, unit: bytes}
-    c-load: {quantity: load_seconds, kind: report, polarity: lower_is_better, unit: s}
+    c-ttft:
+      quantity: client_ttft_ms
+      kind: report
+      polarity: lower_is_better
+      definition: {unit: ms}
+    c-decode:
+      quantity: decode_tokens_per_second
+      kind: report
+      polarity: higher_is_better
+      definition: {unit: tok/s}
+    c-peak:
+      quantity: sampled_peak_memory_bytes
+      kind: pass_fail
+      polarity: lower_is_better
+      definition: {unit: bytes}
+    c-load:
+      quantity: load_seconds
+      kind: report
+      polarity: lower_is_better
+      definition: {unit: s}
+  reference_evidence: Measured on the reference arm at pinned revision 9048bad8 on DGX Spark GB10.
 execution_constraints:
   allowed_effects: [workspace.read, workspace.write, process.exec]
   budget:
@@ -170,3 +252,6 @@ execution_constraints:
   - Each component stays off by default behind its own switch; any one can be enabled alone.
   - 'The factory never starts a model: the lab agent runs every engine and every measurement.'
   - Work only in the task-owned checkout; no remotes or pushes.
+open:
+  undecided: []
+  needs: []
