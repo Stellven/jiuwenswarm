@@ -2437,7 +2437,8 @@ class NodeChecks:
                                capture_output=True)
                 versions = _source_file_versions(target)
                 outputs[name]['file_versions'] = versions
-                if commits := _matching_source_commits(inputs['checkout'], subjects[name], traces):
+                if commits := self._source_commit_evidence(task['task_id'], node, inputs['checkout'],
+                                                           subjects[name], traces):
                     outputs[name]['matching_source_commits'] = commits
                 carry = _carried_source_trace(self.store, task['task_id'], node, target, versions)
                 if carry:
@@ -2505,6 +2506,15 @@ class NodeChecks:
                         linked[aid] = self._review_artifact(task_id, _trace_fields(
                             artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt')))
         return linked
+
+    def _source_commit_evidence(self, task_id, node, checkout, subject, traces):
+        current = _matching_source_commits(checkout, subject, traces)
+        if current or not node.get('checks_after'):
+            return current
+        # A replan may preserve the candidate commit while requiring fresh reviewer verdicts.
+        # Carry only the old native receipts whose exact patch and parent Git independently matches.
+        prior = _attempt_traces(self.store, task_id, node, 0, {}, cc_id='factory.source_workbench')
+        return _matching_source_commits(checkout, subject, prior)
 
     def _review_since(self, task, node, context):
         task_id = task['task_id']
@@ -2615,7 +2625,7 @@ class NodeChecks:
         for name, subject in subjects.items():
             if subject['kind'] == 'diff':
                 checkout = req['subjects'][name]['inputs']['checkout']
-                if commits := _matching_source_commits(checkout, subject, traces):
+                if commits := self._source_commit_evidence(task_id, node, checkout, subject, traces):
                     subject['matching_source_commits'] = commits
         enrolled = {}
         for name, entry in binding.get('inputs', {}).items():
