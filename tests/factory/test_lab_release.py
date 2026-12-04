@@ -124,7 +124,8 @@ report = dict(outcome="completed", summary="admitted and ran",
     return script
 
 
-def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, monkeypatch):
+@pytest.mark.parametrize('indexed_image', [False, True], ids=['platform', 'parent-index'])
+def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, monkeypatch, indexed_image):
     from jiuwenswarm.factory.final_binding import freeze_binding
 
     store, _, _ = factory
@@ -145,6 +146,10 @@ def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, m
                    oci=dict(layout=str(layout), manifest_digest=manifest_digest, config_digest=config_digest,
                             platform='linux/arm64', executable_path='/opt/llamacpp/llama-server'),
                    executable_sha256=hashlib.sha256(EXECUTABLE).hexdigest())
+
+    if indexed_image:
+        receipt['image_id'] = 'sha256:' + '1' * 64
+        receipt['oci'].update(index_digest=receipt['image_id'], index_manifest_digest=manifest_digest)
 
     def successful_build(build_id, image_id):
         request = dict(node_id='build', target='spark-gb10', build_target='llama-server')
@@ -191,6 +196,8 @@ def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, m
     assert sealed_engine['manifest']['digest'] == manifest_digest
     assert sealed_engine['config']['digest'] == config_digest
     assert sealed_engine['executable']['sha256'] == receipt['executable_sha256']
+    if indexed_image:
+        assert sealed_engine['index_digest'] == receipt['image_id']
 
     image = dict(kind='container_image', identity=dict(id=receipt['image_id']), build_attempt_id=attempt_id)
     wrong = dict(kind='container_image', identity=dict(id=receipt['image_id']))

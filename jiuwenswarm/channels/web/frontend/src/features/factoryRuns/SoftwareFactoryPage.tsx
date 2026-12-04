@@ -47,8 +47,8 @@ import {
   type SchedulerEnvironment,
   type SchedulerMode,
 } from './softwareFactoryApi';
-import { GraphViewer } from './views/GraphViewer';
-import { detectGraph } from './views/graphModel';
+import { SchedulerActivity } from './SchedulerActivity';
+import { ScheduledTaskGraph } from './ScheduledTaskGraph';
 import './factoryRuns.css';
 import './planner/planner.css';
 import './softwareFactory.css';
@@ -1177,6 +1177,15 @@ function IntentCompilerStage({
   );
 }
 
+const labNumberFormat = new Intl.NumberFormat('en', { maximumFractionDigits: 3 });
+
+function formatLabMeasurement(value: number, unit = '') {
+  if (unit === 'bytes') {
+    return `${labNumberFormat.format(value / 2 ** 30)} GiB`;
+  }
+  return `${labNumberFormat.format(value)}${unit ? ` ${unit}` : ''}`;
+}
+
 function SchedulerStage({
   selectedRunId,
   incomingPlanId,
@@ -1373,12 +1382,19 @@ function SchedulerStage({
     }
   };
 
-  const graphModel = useMemo(() => (detail?.graph ? detectGraph(detail.graph) : null), [detail?.graph]);
   const selectedNode: ScheduledNodeView | undefined = useMemo(
     () => detail?.nodes.find((n) => n.node_id === selectedNodeId),
     [detail?.nodes, selectedNodeId],
   );
   const finalOutputs = detail?.final_outputs;
+  const labReport = finalOutputs?.lab_report;
+  const labDelivery = finalOutputs?.lab_delivery;
+  const labMetricGroups = labReport?.request_metrics?.length
+    ? labReport.request_metrics
+    : labReport
+      ? [{ request: null, per_arm_metrics: labReport.per_arm_metrics }]
+      : [];
+  const showMetricRequest = labMetricGroups.some((group) => group.request);
 
   return (
     <div className="sf-stage-layout" data-testid="sf-scheduler-stage">
@@ -1644,6 +1660,129 @@ function SchedulerStage({
               </div>
             </div>
 
+            <ScheduledTaskGraph
+              nodes={detail.nodes}
+              selectedId={selectedNodeId}
+              onSelect={(id) => {
+                setSelectedNodeId(id);
+                setLiveBrief(null);
+              }}
+            />
+
+            <SchedulerActivity
+              runId={detail.run_id}
+              nodes={detail.nodes}
+              selectedId={selectedNodeId}
+              running={detail.controller_running}
+            />
+
+            {selectedNode && (
+              <div className="sf-card" data-testid="sf-scheduler-node-inspector">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>
+                      {t('softwareFactory.scheduler.diffTitle')} · <code>{selectedNode.node_id}</code>
+                    </h3>
+                    {selectedNode.rationale && (
+                      <p className="factory-muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
+                        {selectedNode.rationale}
+                      </p>
+                    )}
+                  </div>
+                  <span className={`planner-badge ${selectedNode.finalized ? 'is-good' : 'is-info'}`}>
+                    {selectedNode.finalized ? 'stage: final (admitted)' : 'stage: preliminary'}
+                  </span>
+                </div>
+
+                {selectedNode.bound_ccs.length > 0 && (
+                  <div style={{ marginBottom: 14 }}>
+                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      {t('softwareFactory.scheduler.taskGraph.boundCcs')}
+                    </strong>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {selectedNode.bound_ccs.map((ccId) => {
+                        const cname = capsuleNameById.get(ccId);
+                        const ver = selectedNode.cc_versions[ccId];
+                        return cname ? (
+                          <a key={ccId} href={capsuleHref(cname)} className="planner-badge is-good">
+                            {ccId}
+                            {ver ? `@${ver}` : ''} <ExternalLink size={11} aria-hidden />
+                          </a>
+                        ) : (
+                          <span key={ccId} className="planner-badge is-good">
+                            {ccId}
+                            {ver ? `@${ver}` : ''}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {selectedNode.diff && selectedNode.diff.length > 0 && (
+                  <div style={{ marginBottom: 14 }}>
+                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      {t('softwareFactory.scheduler.fieldDiff')}
+                    </strong>
+                    <table className="sf-diff-table" data-testid="sf-scheduler-diff-table">
+                      <thead>
+                        <tr>
+                          <th>Path</th>
+                          <th>Preliminary (Before)</th>
+                          <th>Admitted Final (After)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selectedNode.diff.map((entry, idx) => (
+                          <tr key={`${entry.path}-${idx}`}>
+                            <td><code>{entry.path}</code></td>
+                            <td><code>{JSON.stringify(entry.before)}</code></td>
+                            <td><code>{JSON.stringify(entry.after)}</code></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {lastFinalizeResult && lastFinalizeResult.node_id === selectedNode.node_id && lastFinalizeResult.preview_only && (
+                  <div style={{ marginBottom: 14 }}>
+                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      Preview Proposal (Uncommitted)
+                    </strong>
+                    <div className={lastFinalizeResult.validated ? 'factory-muted' : 'factory-error'} style={{ fontSize: 12, marginBottom: 6 }}>
+                      {lastFinalizeResult.validated
+                        ? 'Host draft (the planner contract with its eligible capsules bound) passes admission; nothing is admitted: the scheduler agent writes the final'
+                        : `Host draft would be refused: ${(lastFinalizeResult.problems ?? []).join('; ')}`}
+                    </div>
+                    <pre className="sf-code-block">{JSON.stringify(lastFinalizeResult.proposal, null, 2)}</pre>
+                  </div>
+                )}
+
+                {selectedNode.refusals.length > 0 && (
+                  <div className="factory-error" style={{ marginBottom: 12 }}>
+                    <strong>Refusals ({selectedNode.refusals.length}):</strong>
+                    <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                      {selectedNode.refusals.map((ref) => (
+                        <li key={ref.id}>
+                          {ref.problems.join('; ')}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {liveBrief && (
+                  <details open>
+                    <summary style={{ fontSize: 12.5, fontWeight: 600, cursor: 'pointer', marginBottom: 6 }}>
+                      {t('softwareFactory.scheduler.briefTitle')}
+                    </summary>
+                    <pre className="sf-code-block">{JSON.stringify(liveBrief, null, 2)}</pre>
+                  </details>
+                )}
+              </div>
+            )}
+
             {finalOutputs && (
               <div className="sf-card" data-testid="sf-scheduler-final-outputs">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
@@ -1749,84 +1888,58 @@ function SchedulerStage({
                     )}
                   </div>
 
-                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1`) */}
-                  <div className="sf-deliverable-box" data-testid="sf-final-lab-report">
-                    <h4>
-                      <span>{t('softwareFactory.scheduler.finalDeliverables.labTitle')}</span>
-                      {finalOutputs.lab_report ? (
-                        <span
-                          className={`planner-badge ${
-                            finalOutputs.lab_report.verdict === 'pass'
-                              ? 'is-good'
-                              : finalOutputs.lab_report.verdict === 'fail'
-                                ? 'is-bad'
-                                : 'is-warn'
-                          }`}
-                        >
-                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
-                        </span>
-                      ) : (
-                        <span className="planner-badge">awaiting lab</span>
-                      )}
-                    </h4>
-                    {finalOutputs.lab_report ? (
-                      <>
-                        {finalOutputs.lab_report.summary && (
-                          <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
-                        )}
-                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
-                          <div style={{ overflowX: 'auto' }}>
-                            <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
-                              <thead>
-                                <tr>
-                                  <th>Arm</th>
-                                  {finalOutputs.lab_report.metrics.map((m) => (
-                                    <th key={m}><code>{m}</code></th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {finalOutputs.lab_report.arms.map((arm) => (
-                                  <tr key={arm}>
-                                    <td><code>{arm}</code></td>
-                                    {finalOutputs.lab_report!.metrics.map((m) => {
-                                      const cell = finalOutputs.lab_report!.per_arm_metrics[arm]?.[m];
-                                      return (
-                                        <td key={`${arm}-${m}`}>
-                                          {cell && cell.value !== null && cell.value !== undefined
-                                            ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
-                                            : '—'}
-                                        </td>
-                                      );
-                                    })}
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                        {finalOutputs.lab_report.checks.length > 0 && (
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                            {finalOutputs.lab_report.checks.map((chk, idx) => (
-                              <span
-                                key={`${chk.test_id}-${chk.check}-${idx}`}
-                                className={`planner-badge ${
-                                  chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
-                                }`}
-                              >
-                                {chk.check ?? chk.test_id}
-                                {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    ) : (
+                  {finalOutputs.lab_comparison && (
+                    <div className="sf-deliverable-box sf-deliverable-lab" data-testid="sf-lab-comparison">
+                      <h4>{t('softwareFactory.scheduler.finalDeliverables.comparison.title')}</h4>
                       <small className="factory-muted">
-                        Per-arm benchmark metrics (c-ttft, c-decode, c-peak, c-mem, c-quality) and parity/activation checks populate upon lab report ingestion.
+                        {t('softwareFactory.scheduler.finalDeliverables.comparison.control')}{' '}
+                        <code>{finalOutputs.lab_comparison.control.lab_request}</code>
+                        {' · '}
+                        {t('softwareFactory.scheduler.finalDeliverables.comparison.candidate')}{' '}
+                        <code>{finalOutputs.lab_comparison.candidate.lab_request}</code>
                       </small>
-                    )}
-                  </div>
+                      <div style={{ overflowX: 'auto' }}>
+                        <table className="sf-diff-table">
+                          <thead>
+                            <tr>
+                              {(['prompt', 'ttft', 'ttftGain', 'decode', 'decodeGain', 'greedy'] as const).map((column) => (
+                                <th key={column}>{t(`softwareFactory.scheduler.finalDeliverables.comparison.${column}`)}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {finalOutputs.lab_comparison.metrics.map((row) => {
+                              const stock = row.stock_mxfp4_cpu;
+                              const hybrid = row.q2_k_s_hybrid;
+                              return (
+                                <tr key={row.workload}>
+                                  <td>{labNumberFormat.format(row.prompt_tokens)}</td>
+                                  <td className="sf-lab-metric-value">
+                                    {stock ? formatLabMeasurement(stock.ttft_s, 's') : '—'} → {formatLabMeasurement(hybrid.ttft_s, 's')}
+                                  </td>
+                                  <td>{row.ttft_speedup == null ? '—' : `${row.ttft_speedup.toFixed(2)}×`}</td>
+                                  <td className="sf-lab-metric-value">
+                                    {stock ? formatLabMeasurement(stock.native_decode_tokens_s) : '—'} →{' '}
+                                    {formatLabMeasurement(hybrid.native_decode_tokens_s, 'tokens/s')}
+                                  </td>
+                                  <td>{row.decode_speedup == null ? '—' : `${row.decode_speedup.toFixed(2)}×`}</td>
+                                  <td>{row.exact_greedy_match == null ? '—' : t(`softwareFactory.scheduler.finalDeliverables.comparison.${row.exact_greedy_match ? 'match' : 'different'}`)}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      <small className="factory-muted">
+                        {t('softwareFactory.scheduler.finalDeliverables.labMetrics.peak_memory')}{' '}
+                        {finalOutputs.lab_comparison.control.container_peak_bytes == null ? '—' :
+                          formatLabMeasurement(finalOutputs.lab_comparison.control.container_peak_bytes, 'bytes')}
+                        {' → '}
+                        {finalOutputs.lab_comparison.candidate.container_peak_bytes == null ? '—' :
+                          formatLabMeasurement(finalOutputs.lab_comparison.candidate.container_peak_bytes, 'bytes')}
+                      </small>
+                    </div>
+                  )}
 
                   {/* 3. Audit Ledger & Causal Footage Links */}
                   <div className="sf-deliverable-box" data-testid="sf-final-audit-links">
@@ -1890,6 +2003,108 @@ function SchedulerStage({
                         factory.run-record/2
                       </a>
                     </div>
+                  </div>
+
+                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1`) */}
+                  <div className="sf-deliverable-box sf-deliverable-lab" data-testid="sf-final-lab-report">
+                    <h4>
+                      <span>{t('softwareFactory.scheduler.finalDeliverables.labTitle')}</span>
+                      {finalOutputs.lab_report ? (
+                        <span
+                          className={`planner-badge ${
+                            finalOutputs.lab_report.verdict === 'pass'
+                              ? 'is-good'
+                              : finalOutputs.lab_report.verdict === 'fail'
+                                ? 'is-bad'
+                                : 'is-warn'
+                          }`}
+                        >
+                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
+                        </span>
+                      ) : (
+                        <span className="planner-badge">
+                          {labDelivery
+                            ? t(`softwareFactory.scheduler.finalDeliverables.labStates.${labDelivery.state}`, {
+                                defaultValue: labDelivery.state
+                              })
+                            : t('softwareFactory.scheduler.finalDeliverables.labAwaiting')}
+                        </span>
+                      )}
+                    </h4>
+                    {labDelivery && (
+                      <small className="factory-muted" data-testid="sf-lab-request-id">
+                        {t('softwareFactory.scheduler.finalDeliverables.labRequest')} <code>{labDelivery.request_id}</code>
+                      </small>
+                    )}
+                    {finalOutputs.lab_report ? (
+                      <>
+                        {finalOutputs.lab_report.summary && (
+                          <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
+                        )}
+                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
+                          <div style={{ overflowX: 'auto' }}>
+                            <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
+                              <thead>
+                                <tr>
+                                  {showMetricRequest && (
+                                    <th>{t('softwareFactory.scheduler.finalDeliverables.labWorkload')}</th>
+                                  )}
+                                  <th>{t('softwareFactory.scheduler.finalDeliverables.labArm')}</th>
+                                  {finalOutputs.lab_report.metrics.map((m) => (
+                                    <th key={m}>
+                                      {t(`softwareFactory.scheduler.finalDeliverables.labMetrics.${m}`, {
+                                        defaultValue: m,
+                                      })}
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {labMetricGroups.flatMap(({ request, per_arm_metrics: perArm }) =>
+                                  Object.entries(perArm).map(([arm, metrics]) => (
+                                    <tr key={JSON.stringify([request, arm])}>
+                                      {showMetricRequest && (
+                                        <td>
+                                          {request ?? t('softwareFactory.scheduler.finalDeliverables.labWholeRun')}
+                                        </td>
+                                      )}
+                                      <td><code>{arm}</code></td>
+                                      {labReport?.metrics.map((metric) => {
+                                        const cell = metrics[metric];
+                                        return (
+                                          <td key={metric} className="sf-lab-metric-value">
+                                            {cell?.value == null ? '—' : formatLabMeasurement(cell.value, cell.unit)}
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  ))
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                        {finalOutputs.lab_report.checks.length > 0 && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                            {finalOutputs.lab_report.checks.map((chk, idx) => (
+                              <span
+                                key={`${chk.test_id}-${chk.check}-${idx}`}
+                                className={`planner-badge ${
+                                  chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
+                                }`}
+                              >
+                                {chk.check ?? chk.test_id}
+                                {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <small className="factory-muted">
+                        {t('softwareFactory.scheduler.finalDeliverables.labReportPending')}
+                      </small>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2072,121 +2287,6 @@ function SchedulerStage({
               </div>
             </div>
 
-            {selectedNode && (
-              <div className="sf-card" data-testid="sf-scheduler-node-inspector">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>
-                      {t('softwareFactory.scheduler.diffTitle')} · <code>{selectedNode.node_id}</code>
-                    </h3>
-                    {selectedNode.rationale && (
-                      <p className="factory-muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
-                        {selectedNode.rationale}
-                      </p>
-                    )}
-                  </div>
-                  <span className={`planner-badge ${selectedNode.finalized ? 'is-good' : 'is-info'}`}>
-                    {selectedNode.finalized ? 'stage: final (admitted)' : 'stage: preliminary'}
-                  </span>
-                </div>
-
-                {selectedNode.bound_ccs.length > 0 && (
-                  <div style={{ marginBottom: 14 }}>
-                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                      {t('softwareFactory.scheduler.boundCcs')}
-                    </strong>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      {selectedNode.bound_ccs.map((ccId) => {
-                        const cname = capsuleNameById.get(ccId);
-                        const ver = selectedNode.cc_versions[ccId];
-                        return cname ? (
-                          <a key={ccId} href={capsuleHref(cname)} className="planner-badge is-good">
-                            {ccId}
-                            {ver ? `@${ver}` : ''} <ExternalLink size={11} aria-hidden />
-                          </a>
-                        ) : (
-                          <span key={ccId} className="planner-badge is-good">
-                            {ccId}
-                            {ver ? `@${ver}` : ''}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {selectedNode.diff && selectedNode.diff.length > 0 && (
-                  <div style={{ marginBottom: 14 }}>
-                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                      {t('softwareFactory.scheduler.fieldDiff')}
-                    </strong>
-                    <table className="sf-diff-table" data-testid="sf-scheduler-diff-table">
-                      <thead>
-                        <tr>
-                          <th>Path</th>
-                          <th>Preliminary (Before)</th>
-                          <th>Admitted Final (After)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedNode.diff.map((entry, idx) => (
-                          <tr key={`${entry.path}-${idx}`}>
-                            <td><code>{entry.path}</code></td>
-                            <td><code>{JSON.stringify(entry.before)}</code></td>
-                            <td><code>{JSON.stringify(entry.after)}</code></td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {lastFinalizeResult && lastFinalizeResult.node_id === selectedNode.node_id && lastFinalizeResult.preview_only && (
-                  <div style={{ marginBottom: 14 }}>
-                    <strong style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-                      Preview Proposal (Uncommitted)
-                    </strong>
-                    <div className={lastFinalizeResult.validated ? 'factory-muted' : 'factory-error'} style={{ fontSize: 12, marginBottom: 6 }}>
-                      {lastFinalizeResult.validated
-                        ? 'Host draft (the planner contract with its eligible capsules bound) passes admission; nothing is admitted: the scheduler agent writes the final'
-                        : `Host draft would be refused: ${(lastFinalizeResult.problems ?? []).join('; ')}`}
-                    </div>
-                    <pre className="sf-code-block">{JSON.stringify(lastFinalizeResult.proposal, null, 2)}</pre>
-                  </div>
-                )}
-
-                {selectedNode.refusals.length > 0 && (
-                  <div className="factory-error" style={{ marginBottom: 12 }}>
-                    <strong>Refusals ({selectedNode.refusals.length}):</strong>
-                    <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                      {selectedNode.refusals.map((ref) => (
-                        <li key={ref.id}>
-                          {ref.problems.join('; ')}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {liveBrief && (
-                  <details open>
-                    <summary style={{ fontSize: 12.5, fontWeight: 600, cursor: 'pointer', marginBottom: 6 }}>
-                      {t('softwareFactory.scheduler.briefTitle')}
-                    </summary>
-                    <pre className="sf-code-block">{JSON.stringify(liveBrief, null, 2)}</pre>
-                  </details>
-                )}
-              </div>
-            )}
-
-            {graphModel && (
-              <div className="sf-card">
-                <h3 style={{ margin: '0 0 10px', fontSize: 14 }}>Scheduled TaskGraph DAG</h3>
-                <div className="factory-planner-graph">
-                  <GraphViewer graph={graphModel} />
-                </div>
-              </div>
-            )}
           </>
         )}
       </section>

@@ -67,6 +67,57 @@ def model_api_settings(role, model=None):
             (model or os.environ[MODEL[role]]).strip())
 
 
+def _is_cc_receipt(value):
+    return (isinstance(value, dict) and value.get('cc') == '2'
+            and isinstance(value.get('call'), str) and isinstance(value.get('capability'), str)
+            and 'state' in value and 'outputs' in value)
+
+
+def _model_cc_receipt(receipt):
+    """Omit the workspace inventory while retaining its count, digest and Git identity."""
+    if not _is_cc_receipt(receipt):
+        return receipt
+    provenance = receipt.get('provenance')
+    if not isinstance(provenance, dict):
+        return receipt
+    snapshots = provenance.get('workspace_before')
+    if not isinstance(snapshots, dict):
+        return receipt
+    projected = {}
+    for handle, snapshot in snapshots.items():
+        files = snapshot.get('files') if isinstance(snapshot, dict) else None
+        if not isinstance(files, list) or not isinstance(snapshot.get('digest'), str):
+            projected[handle] = snapshot
+            continue
+        projected[handle] = {key: value for key, value in snapshot.items() if key != 'files'}
+        projected[handle]['file_count'] = len(files)
+    return {**receipt, 'provenance': {**provenance, 'workspace_before': projected}}
+
+
+def _model_tool_payload(name, payload, content):
+    if name != 'cc_call':
+        return content if payload is None else payload
+    if payload is not None:
+        return _model_cc_receipt(payload)
+    # Factory cc_call may return the same receipt as a single pretty-printed MCP text block.
+    # Only unwrap a known receipt. Other text and mixed content are opaque to this adapter.
+    if len(content) == 1 and content[0].get('type') == 'text':
+        try:
+            value = json.loads(content[0]['text'])
+        except (KeyError, TypeError, ValueError):
+            pass
+        else:
+            if _is_cc_receipt(value):
+                return _model_cc_receipt(value)
+    return content
+
+
+def _render_model_tool_payload(payload):
+    if _is_cc_receipt(payload):
+        return json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    return str(payload)
+
+
 def _tool(client, definition, events, timeout, agent_id, authorize=None):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
@@ -90,9 +141,7 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
                 payload = {'error': 'Factory tool failed', 'content': [item.text for item in result.content
                                                                        if item.type == 'text']}
             else:
-                payload = result.structuredContent
-                if payload is None:
-                    payload = content
+                payload = _model_tool_payload(name, result.structuredContent, content)
             receipt = {'status': 'error' if result.isError else 'success',
                        'result': {'content': content, 'isError': result.isError}}
         except (OSError, TimeoutError) as exc:
@@ -102,8 +151,11 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
                                tool_name=f'cc.{name}', result=receipt))
         return payload
 
-    return LocalFunction(ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
-                                 input_params=definition.inputSchema), call)
+    card = ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
+                    input_params=definition.inputSchema)
+    if name == 'cc_call':
+        return LocalFunction(card, call, render=_render_model_tool_payload)
+    return LocalFunction(card, call)
 
 
 def _handoff_packet(query, env):

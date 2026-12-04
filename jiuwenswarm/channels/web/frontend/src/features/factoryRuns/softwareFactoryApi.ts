@@ -292,6 +292,10 @@ export type FinalLabReportView = {
     string,
     Record<string, { value?: number | null; unit?: string; test_id?: string; samples_count?: number | null }>
   >;
+  request_metrics?: Array<{
+    request: string | null;
+    per_arm_metrics: FinalLabReportView['per_arm_metrics'];
+  }>;
   results: JsonRecord[];
   checks: Array<{ test_id?: string; check?: string; arm?: string; verdict?: string; summary?: string; detail?: string }>;
   not_run: Array<{ test_id?: string; reason?: string }>;
@@ -309,9 +313,25 @@ export type TerminalDecisionView = {
   decided_at?: number | null;
 };
 
+export type LabComparisonView = {
+  control: { quantization: string; lab_request: string; container_peak_bytes: number | null };
+  candidate: { quantization: string; lab_request: string; container_peak_bytes: number | null };
+  metrics: Array<{
+    workload: string;
+    prompt_tokens: number;
+    stock_mxfp4_cpu: { ttft_s: number; native_decode_tokens_s: number } | null;
+    q2_k_s_hybrid: { ttft_s: number; native_decode_tokens_s: number };
+    ttft_speedup?: number;
+    decode_speedup?: number;
+    exact_greedy_match?: boolean;
+  }>;
+};
+
 export type FinalOutputsView = {
   release: FinalReleaseView | null;
+  lab_delivery?: { request_id: string; package_id?: string; state: string } | null;
   lab_report: FinalLabReportView | null;
+  lab_comparison?: LabComparisonView | null;
   terminal_decision: TerminalDecisionView;
   run_record: {
     available: boolean;
@@ -544,10 +564,31 @@ export const intentApi = {
     }),
 };
 
+export type ScheduledRunActivity = {
+  started: number;
+  ended: number | null;
+  events: {
+    id: string;
+    time: number;
+    seconds?: number | null;
+    node_id?: string | null;
+    kind: string;
+    label: string;
+    state?: string | null;
+    subject?: string | null;
+    reason?: string | string[] | null;
+    receipt?: string | null;
+    change?: { path?: string; replacements?: { old: string; new: string }[] };
+  }[];
+};
+
 export const schedulerApi = {
   environment: () => fetchJson<SchedulerEnvironment>('/api/factory/scheduler', '/environment'),
   runs: () => fetchJson<{ runs: ScheduledRunSummary[]; active_controllers: string[] }>('/api/factory/scheduler', '/runs'),
   detail: (runId: string) => fetchJson<ScheduledRunDetail>('/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}`),
+  activity: (runId: string) => fetchJson<ScheduledRunActivity>(
+    '/api/factory/scheduler', `/runs/${encodeURIComponent(runId)}/activity`,
+  ),
   runRecordUrl: (runId: string) =>
     `${getApiBase()}/api/factory/scheduler/runs/${encodeURIComponent(runId)}/run-record?download=true`,
   initFromPlan: (

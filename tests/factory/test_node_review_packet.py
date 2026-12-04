@@ -83,6 +83,29 @@ def test_source_edit_receipt_reaches_the_bound_checker_without_source_payloads(s
     assert 'private source' not in json.dumps(specialist)
 
 
+def test_checker_trace_uses_the_sealed_receipt_for_the_same_native_call():
+    calls = [
+        dict(call_id='current', capsule='factory.engine_inspector',
+             release_sha256='backend', telemetry_sha256='raw-receipt'),
+        dict(call_id='previous', capsule='factory.engine_inspector', release_sha256='previous-backend'),
+        dict(call_id='foreign', capsule='factory.other', release_sha256='foreign-backend'),
+    ]
+    results = [
+        dict(call_id='mcp-current', call='current', release='pin', state='succeeded'),
+        dict(call_id='mcp-previous', call='previous', release='old-pin', state='succeeded'),
+        dict(call_id='mcp-foreign', call='foreign', release='pin', state='succeeded'),
+    ]
+    traces = {'calls': calls, 'tool_results': results}
+    view = node_check._checker_trace_view(traces, 'factory.engine_inspector', 'pin')
+    assert view['calls'] == [
+        dict(call_id='current', capsule='factory.engine_inspector',
+             sealed_receipt='mcp-current', telemetry_sha256='raw-receipt'),
+        dict(call_id='previous', capsule='factory.engine_inspector', backend_bundle_sha256='previous-backend'),
+        dict(call_id='foreign', capsule='factory.other', backend_bundle_sha256='foreign-backend'),
+    ]
+    assert view['tool_results'] == results and calls[0]['release_sha256'] == 'backend'
+
+
 def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(store):
     def transcript_event(kind, t, **fields):
         return dict(event=kind, t=t, **fields)

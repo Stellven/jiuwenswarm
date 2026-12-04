@@ -428,3 +428,42 @@ def test_cross_site_guard_trusts_named_proxies_and_origins(monkeypatch):
     http.check_origin(request(client='10.0.0.7'))
     monkeypatch.setenv('FACTORY_TRUSTED_ORIGINS', 'https://ops.example/')
     http.check_origin(request(origin='https://ops.example', client='10.0.0.9'))
+
+
+def test_scheduler_detail_keeps_lab_delivery_and_each_workload_measurement(tmp_path):
+    home = tmp_path / 'runs' / 'demo'
+    ctrl = Controller(home)
+    task = 'paired-placement'
+    ctrl.store.create_task(dict(task_id=task, objective='Compare two placement profiles'))
+    service = http.FactorySchedulerService(root=home.parent)
+    run_id = scheduler_handoff.compute_run_id(home, task)
+    request_id = 'labreq-fixture'
+    ctrl.store.append_observation(task, dict(kind='lab_request', values=dict(
+        request_id=request_id, package_id='labpkg-fixture')))
+    ctrl.store.append_observation(task, dict(obs_id=f'{request_id}:state:running', kind='lab_status',
+                                           values=dict(request_id=request_id, state='running')))
+    with ctrl._lock():
+        detail = service.detail(run_id)
+        assert detail['controller_running']
+        assert detail['final_outputs']['lab_delivery']['state'] == 'running'
+        assert detail['final_outputs']['lab_report'] is None
+    ctrl.store.append_observation(task, dict(kind='lab_report', values=dict(
+        request_id=request_id, valid=True, verdict='pass', results=[
+            dict(request='short', arm='control', metric='ttft', unit='s', value=1.5),
+            dict(request='long', arm='control', metric='ttft', unit='s', value=8.5),
+            dict(arm='control', metric='peak_memory', unit='bytes', value=2000),
+        ])))
+    detail = service.detail(run_id)
+    outputs = detail['final_outputs']
+    assert not detail['controller_running']
+    assert outputs['lab_delivery']['state'] == 'reported'
+    groups = outputs['lab_report']['request_metrics']
+    assert [row['request'] for row in groups] == ['short', 'long', None]
+    assert [row['per_arm_metrics']['control']['ttft']['value'] for row in groups[:2]] == [1.5, 8.5]
+    assert outputs['lab_comparison'] is None
+    comparison = dict(schema='factory.lab-comparison/1',
+                      candidate=dict(lab_request=request_id), metrics=[dict(prompt_tokens=128, ttft_speedup=2)])
+    ctrl.store.put_artifact(task, 'lab-comparison:' + request_id, json.dumps(comparison).encode(),
+                            'application/vnd.factory.lab-comparison+json', None)
+    assert service.detail(run_id)['final_outputs']['lab_comparison'] == comparison
+    ctrl.store.close()

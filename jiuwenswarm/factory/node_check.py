@@ -1269,6 +1269,9 @@ def _role_prompt(role, packet):
                    'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
                    'accounts for the current bytes without a new actor write. Verified operator_source_edits '
                    'are operator-assisted Workbench edits of those exact final file bytes. Check behavior in all cases. '
+                   'A trace sealed_receipt points to the native result ID in traces.tool_results. '
+                   'That native release is the sealed capsule identity. A backend_bundle_sha256 identifies telemetry '
+                   'or implementation material, so do not compare it to the sealed capsule release. '
                    'Give the actor concrete findings for failures, '
                    'including what to fix and the '
                    'exact candidate or tool evidence.' if role == 'checker' else
@@ -1281,6 +1284,13 @@ def _role_prompt(role, packet):
                    'unmet criterion, cite the evidence, distinguish defects from missing proof, and tell the '
                    'scheduler the smallest observation or repair needed. Use null for node-wide issues.')
     subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if any(record.get('kind') == 'pack_inspection'
+           for subject in subjects.values() if isinstance(subject, dict)
+           for record in subject.get('records', ())):
+        instruction += (' A host pack_inspection record binds the admitted locator to the native call. '
+                        'The dispatch translates the approved caller locator to the absolute path of its '
+                        'first shard. These are equivalent descriptions of a successful admitted invocation. '
+                        'Judge pack identity and custody from the bound records.')
     if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
         instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
                         'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '
@@ -1616,6 +1626,24 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 break
             result = content[0].get('text')
     return receipt
+
+
+def _checker_trace_view(traces, cc_id, pin):
+    """Use the sealed native receipt for identity and retain backend provenance by hash."""
+    sealed = {result['call']: result['call_id'] for result in traces['tool_results']
+              if result.get('call') and result.get('release') == pin
+              and result.get('state') == 'succeeded'}
+    calls = []
+    for call in traces['calls']:
+        call = dict(call)
+        if 'release_sha256' in call:
+            backend = call.pop('release_sha256')
+            if call.get('capsule') == cc_id and call.get('call_id') in sealed:
+                call['sealed_receipt'] = sealed[call['call_id']]
+            else:
+                call['backend_bundle_sha256'] = backend
+        calls.append(call)
+    return dict(traces, calls=calls)
 
 
 def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
@@ -2177,7 +2205,7 @@ class NodeChecks:
             with tempfile.TemporaryDirectory(prefix='factory-review-') as tmp:
                 workspace = Path(tmp)
                 if selector == 'node':
-                    packet = self._node_packet(task, node, context, req, values, subjects)
+                    packet = self._node_packet(task, node, context, binding, req, values, subjects)
                     role = 'node_verifier'
                 else:
                     packet = self._checker_packet(task, node, context, binding, req, values, subjects, workspace)
@@ -2401,7 +2429,7 @@ class NodeChecks:
         return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
-                    traces=traces)
+                    traces=_checker_trace_view(traces, cc_id, pin))
 
     def _measurement(self, task_id, result):
         row = self.store._get('observations', task_id, result['obs_id'])
@@ -2499,7 +2527,7 @@ class NodeChecks:
         return dict(reviewing_release=part['release'], signoff=part['obs_id'], candidates=part['candidates'],
                     measurements=measurements)
 
-    def _node_packet(self, task, node, context, req, values, subjects):
+    def _node_packet(self, task, node, context, binding, req, values, subjects):
         task_id = task['task_id']
         signed = signoffs(self.store, task_id, node)
         if (any(not c['passed'] for c in signed.values()) or
@@ -2548,10 +2576,21 @@ class NodeChecks:
         final = context['final']
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {cc: c['step_claim'] for cc, c in signed.items()})
+        enrolled = {}
+        for name, entry in binding.get('inputs', {}).items():
+            pin = entry.get('enrollment')
+            if not pin or pin['kind'] != 'operator' or pin['media_type'] != 'application/json':
+                continue
+            artifact = self.store.read_artifact(task_id, pin['artifact_id'])
+            if artifact['size'] > MAX_REVIEW_BYTES:
+                continue
+            metadata = _trace_fields(artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt'))
+            enrolled[name] = dict(enrollment=pin, artifact=self._review_artifact(task_id, metadata))
         return dict(role='node_verifier', objective=task['objective'],
                     contract={k: final[k] for k in ('node_id', 'objective', 'briefing', 'inputs', 'outputs', 'requirement_ids',
                                                      'node_limits', 'authority_ceiling', 'evidence_obligations') if k in final},
-                    artifacts=subjects, artifact_sources=linked, traces=traces, result=dict(host_checks=results, signoffs={
+                    artifacts=subjects, artifact_sources=linked, enrolled_inputs=enrolled, traces=traces,
+                    result=dict(host_checks=results, signoffs={
                         cc: self._node_review_signoff(c) for cc, c in signed.items()}))
 
     def _stage_inputs(self, task, node, document, port, supplied, with_keys=False):

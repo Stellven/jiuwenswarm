@@ -286,6 +286,8 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
         dependencies.append(dict(node_id=dep, node_contract=other.get('node_contract'), outputs=outputs))
     contract_node = found.get('final') or {}
     inputs = {}
+    from .dispatch_inputs import PACK_CAPABILITY, PACK_CC, PACK_OPERATION, pack_scope, resolve
+
     declared = None
     for item in contract_node.get('inputs', []):
         source = item['from']
@@ -299,7 +301,11 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
                     raise ValueError(f'Node {node_id}: contract inputs cannot be read: {exc}') from None
             if source[9:] not in declared:
                 raise ValueError(f'Unresolved contract input {source}')
-            inputs[item['name']] = dict(source=source, digest=_sha(declared[source[9:]]))
+            declaration = declared[source[9:]]
+            value = dict(source=source, digest=_sha(declaration))
+            if declaration.get('binding'):
+                value['enrollment'] = resolve(host, task_id, source[9:], declaration)
+            inputs[item['name']] = value
         else:
             producer, _, port = source.partition('.')
             matches = [d for d in dependencies if d['node_contract'] == producer]
@@ -317,6 +323,19 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
                    inputs=inputs, source=dict(digest=_sha(task.get('source'))) if task.get('source') is not None else None,
                    contract_sha256=constraints.get('contract_sha256'),
                    releases=releases)
+    if (contract_node.get('work') or {}).get('capability') == PACK_CAPABILITY:
+        pin = releases.get(PACK_CC)
+        if not pin:
+            raise ValueError('The final did not bind the required read-only pack inspection capsule')
+        from jiuwenswarm.ccv2.ccv2 import Host
+
+        capsule, _ = Host(host.home / 'ccstore').release(pin['release'])
+        operation = capsule['capabilities'].get(PACK_OPERATION) or {}
+        if set(operation.get('changes', ())) != {'workspace.read'} or operation.get('serves'):
+            raise ValueError('The pinned pack inspection capability must be a read-only tool')
+        if operation['changes'][0] not in (contract_node.get('authority_ceiling') or {}).get('effects', ()):
+            raise ValueError('The final contract does not authorize read-only pack inspection')
+        binding['pack_inspection'] = pack_scope(host, task_id, inputs)
     if found.get('legacy') and 'ccs' in (found.get('final') or {}):
         binding['as_written'] = found['final']
     binding['digest'] = _sha(binding)
@@ -356,6 +375,8 @@ def require_binding_current(store, task_id, node_id, binding):
         was, is_ = (binding.get('releases') or {}).get(cc) or {}, now['releases'].get(cc) or {}
         if was.get('release') != is_.get('release'):
             changed.append(f'capsule {cc} content: pinned {was.get("release")}, found {is_.get("release")}')
+    if now.get('pack_inspection') != binding.get('pack_inspection'):
+        changed.append('approved read-only pack')
     if changed:
         raise ValueError(f'Node {node_id}: the dispatch binding is no longer current; changed: ' + ', '.join(changed))
 
@@ -402,7 +423,10 @@ def freeze_binding(store, task_id, node_id, *, ccs_roots=None, by='host', expect
         return frozen
     host = _host(store)
     now = time.time()
-    record = dict(obs_id=f'{task_id}:binding:{node_id}:{binding["digest"][:16]}', task_id=task_id, source_artifacts=[],
+    source_artifacts = list(dict.fromkeys(pin['enrollment']['artifact_id']
+                                          for pin in binding['inputs'].values() if 'enrollment' in pin))
+    record = dict(obs_id=f'{task_id}:binding:{node_id}:{binding["digest"][:16]}', task_id=task_id,
+                  source_artifacts=source_artifacts,
                   kind=BINDING_KIND, values=binding, error={}, host_run=dict(by=by), confidence=None,
                   limitations='Identities a node was dispatched against; it starts no work and accepts no output.',
                   created=now)

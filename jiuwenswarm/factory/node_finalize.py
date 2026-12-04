@@ -438,6 +438,11 @@ def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
             and not same(after_work.get('capability'), before_work['capability']):
         found.append(f'work.capability must stay {before_work["capability"]}')
     bound = [entry['cc'] for entry in final['ccs']]
+    from .dispatch_inputs import PACK_CAPABILITY, PACK_CC
+
+    if before_work.get('capability') == PACK_CAPABILITY and (
+            after_work.get('capability') != PACK_CAPABILITY or PACK_CC not in bound):
+        found.append(f'The typed pack inspection must keep {PACK_CAPABILITY} and bind its capsule')
     if not bound:
         found.append('ccs: the final contract binds at least one capsule')
     else:

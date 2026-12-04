@@ -199,14 +199,21 @@ def _accepted(host, task_id, producer, output):
                 **{k: check[k] for k in ('found', 'diff_sha256', 'head', 'node_verdict', 'cc_signoffs') if check.get(k)}), None
 
 
-def _contract_input(task, name):
+def _contract_input(host, task, name):
     from .contract import load_for_task
     try:
         declared = (load_for_task(task, task['contract_id']).get('inputs') or {}).get(name)
     except (OSError, ValueError):
         declared = None
     label = f'input {name} of contract {task["contract_id"]}'
-    return dict(declared, input=label) if isinstance(declared, dict) else label
+    if not isinstance(declared, dict):
+        return label
+    value = dict(declared, input=label)
+    if declared.get('binding'):
+        from .dispatch_inputs import resolve
+
+        value['enrollment'] = resolve(host, task['task_id'], name, declared)
+    return value
 
 
 def _resolve(host, task, contract_node, graph_nodes, graph_node=None):
@@ -225,7 +232,10 @@ def _resolve(host, task, contract_node, graph_nodes, graph_node=None):
             resolved[item['name']] = {'from': source, 'value': task.get(source[5:])}
         elif source.startswith('contract:'):
             # The pinned declaration itself (digest, size, path), not just its name.
-            resolved[item['name']] = {'from': source, 'value': _contract_input(task, source[9:])}
+            try:
+                resolved[item['name']] = {'from': source, 'value': _contract_input(host, task, source[9:])}
+            except ValueError as exc:
+                resolved[item['name']] = {'from': source, 'value': None, 'pending': str(exc)}
         else:
             producer, _, output = source.partition('.')
             matches = [n for n in live if n['node_id'] in depends and n.get('node_contract') == producer]
@@ -545,6 +555,12 @@ def next_work(host, task_id):
         except ContractUnavailable as exc:
             waiting[key] = str(exc)
             continue
+        resolved_inputs = _resolve(host, task, contract_node, graph['nodes'], node) if contract_node else {}
+        unavailable_inputs = [value['pending'] for value in resolved_inputs.values()
+                              if value['from'].startswith('contract:') and value.get('pending')]
+        if unavailable_inputs:
+            waiting[key] = '; '.join(unavailable_inputs)
+            continue
         if needs_final and node['state'] in {'proposed', 'ready'} and (not unfinished or finalize_ahead):
             waiting[key] = 'waiting for the scheduler to finalize its node contract'
             to_finalize.append(dict(node_id=key, node_contract=contract_node['node_id'], objective=contract_node['objective'],
@@ -595,11 +611,14 @@ def next_work(host, task_id):
                         verifier=contract_node['verifier'],
                         final_contract=node['final_contract'],
                         generation=attempt_generation(host, task_id, node, graph),
-                        inputs=_resolve(host, task, contract_node, graph['nodes'], node),
+                        inputs=resolved_inputs,
                         limits_left=remaining_limits(host, task_id, key, contract_node.get('node_limits', {})),
                         authority_ceiling=contract_node.get('authority_ceiling', {}),
                         hands_to=contract_node['hands_to'],
                         **({'briefing': contract_node['briefing']} if contract_node.get('briefing') else {}))
+            if frozen and (pack_inspection := frozen.get('pack_inspection')):
+                item['pack_inspection'] = dict(
+                    pack_inspection, call_inputs={'pack': pack_inspection['workspace_path']})
             if finalized:
                 if failure := latest_failure(host, task_id, node):
                     waiting[key] = 'awaiting scheduler repair: ' + failure['reason']
@@ -638,7 +657,7 @@ def brief(work):
                 runnable=[{k: item[k] for k in ('node_id', 'kind', 'objective', 'outputs', 'done_blocked_by', 'bound_ccs',
                                                  'helpful_ccs', 'inputs', 'limits_left', 'hands_to', 'briefing',
                                                  'worker_brief', 'final_contract', 'capsule_checks', 'verifier',
-                                                 'capsule_repairs', 'node_verification', 'actor_kits') if k in item}
+                                                 'capsule_repairs', 'node_verification', 'actor_kits', 'pack_inspection') if k in item}
                           for item in work['runnable']],
                 **({'to_finalize': [i['node_id'] for i in work['to_finalize']]} if work.get('to_finalize') else {}))
 
@@ -675,7 +694,7 @@ def actor_kits(host, binding):
     """Return only actor-visible materials and capabilities from the dispatch releases."""
     from jiuwenswarm.ccv2.ccv2 import Host
     from .cc_roles import release_kit
-
+    from .dispatch_inputs import PACK_CC, PACK_OPERATION
     from .scheduler_actions import selected_capsules
     bound = {cc: pin['release'] for cc, pin in binding['releases'].items()}
     selected = selected_capsules(host, binding['task_id'], binding['node_id'], bound_releases=bound)
@@ -689,7 +708,11 @@ def actor_kits(host, binding):
         caps = kit['capabilities']
         if qualification:
             caps = [cap for cap in caps if cap in qualification['capabilities']]
-        kits[cc] = dict(release=release, materials=list(kit['materials']), capabilities=caps)
+        materials = kit['materials']
+        if cc == PACK_CC and binding.get('pack_inspection'):
+            caps = [cap for cap in caps if cap == PACK_OPERATION]
+            materials = []
+        kits[cc] = dict(release=release, materials=list(materials), capabilities=caps)
     return kits
 
 

@@ -558,6 +558,11 @@ def workspace_resources_info(document) -> list[dict]:
             'media_type': _safe_contract_text(str(entry.get('media_type') or default_media), default_media),
             'mutable': is_mutable,
         }
+        from .dispatch_inputs import INPUT_BINDINGS
+
+        binding = entry.get('binding')
+        if isinstance(binding, str) and binding in INPUT_BINDINGS:
+            rec['binding'] = binding
         if entry.get('role'):
             rec['role'] = _safe_contract_text(str(entry['role']), '')
         if fmt_raw:
@@ -1001,6 +1006,8 @@ def to_contract(document):
                     'size': r['size'],
                     'description': r['description'],
                 }
+                if r.get('binding'):
+                    entry_in['binding'] = r['binding']
                 if r.get('repo_path'):
                     entry_in['repo_path'] = r['repo_path']
                 pinned_inputs[r['id']] = entry_in

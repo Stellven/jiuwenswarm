@@ -1,6 +1,6 @@
 # Construct source inside the task-owned checkout
 
-Use inspect and read to examine source without a shell. The API requires the current task's constraints.local_commits=true and allowed_effects containing workspace.write, including for inspection. The task owns an isolated Git clone at FACTORY_HOME/agent-workspace/source.subpath. When the controller assigns parallel node worktrees, the actor uses its registered worktree within that clone. The controller binds the checkout before the tool call.
+Use inspect and read to examine source without a shell. Source inspection accepts the current task's workspace.read authority. Write, edit and localcommit require constraints.local_commits=true and allowed_effects containing workspace.write. The task owns an isolated Git clone at FACTORY_HOME/agent-workspace/source.subpath. When the controller assigns parallel node worktrees, the actor uses its registered worktree within that clone. The controller binds the checkout before the tool call.
 
 Inspect returns HEAD, tree, status and at most 500 file names per page. An optional prefix filters the file list. Read accepts a relative path, byte offset and page limit up to 262144 bytes. Its SHA256 covers the complete file, which must be regular, singly linked and at most 1 MiB. Read page boundaries may replace split UTF-8 characters; use ASCII byte boundaries when reconstructing a file.
 

@@ -276,7 +276,10 @@ def _check_links(store, task_id, nodes, actions):
             raise ValueError(f'Final and revision records disagree for node {node["node_id"]}')
         signoffs = {c['obs_id']: c for c in node['cc_signoffs']}
         decisions = [*signoffs.values(), *node['node_verdicts']]
-        failures = {c['obs_id'] for c in decisions if c['verdict'] == 'fail'}
+        # Exhausted semantic reviews can justify a revision while remaining
+        # inconclusive. Runtime errors without an agent judgment cannot.
+        failures = {c['obs_id'] for c in decisions if c['verdict'] == 'fail'
+                    or node_check.review_inconclusive(dict(outcome=c['verdict'], agent_reply=c['reply']))}
         for verdict in node['node_verdicts']:
             for cc, obs_id in verdict['signoffs'].items():
                 signed = signoffs.get(obs_id)

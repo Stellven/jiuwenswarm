@@ -442,8 +442,24 @@
 
 .sf-deliverables-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+.sf-deliverable-lab {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.sf-lab-metric-value {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 720px) {
+  .sf-deliverables-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .sf-deliverable-box {
@@ -550,4 +566,114 @@
 }
 .sf-resource-tool {
   margin: 6px 0 0 12px;
+}
+
+.sf-taskgraph-title {
+  margin: 0 0 10px;
+  font-size: 14px;
+}
+
+.sf-taskgraph-scroll {
+  overflow: auto;
+  max-height: 480px;
+  border: 1px solid var(--color-border-default);
+  border-radius: 8px;
+}
+
+.sf-taskgraph-canvas {
+  position: relative;
+  background-image: radial-gradient(var(--color-border-default) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.sf-taskgraph-edges {
+  position: absolute;
+  color: var(--color-text-secondary, #52647b);
+  pointer-events: none;
+}
+
+.sf-taskgraph-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 7px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-default);
+  border-radius: 8px;
+  background: var(--color-bg-primary, #fff);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sf-taskgraph-node:hover,
+.sf-taskgraph-node[aria-pressed='true'] {
+  border-color: var(--color-primary, #2563eb);
+}
+
+.sf-taskgraph-node[aria-pressed='true'] {
+  box-shadow: 0 0 0 1px var(--color-primary, #2563eb);
+}
+
+.sf-taskgraph-node-label {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-transform: capitalize;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sf-run-activity-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.sf-activity-calls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0;
+  font-size: 12px;
+}
+
+.sf-activity-table {
+  margin-top: 12px;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.sf-activity-table th {
+  position: sticky;
+  top: 0;
+  background: var(--color-bg-primary, #fff);
+}
+
+.sf-activity-diff {
+  max-width: 100%;
+  overflow: auto;
+  margin: 6px 0 0;
+}
+
+.sf-activity-diff .sf-removed,
+.sf-activity-diff .sf-added {
+  display: block;
+  padding: 0 6px;
+  white-space: pre;
+}
+
+.sf-activity-diff .sf-removed {
+  background: #fee2e2;
+  color: #7f1d1d;
+}
+
+.sf-activity-diff .sf-added {
+  background: #dcfce7;
+  color: #14532d;
 }
