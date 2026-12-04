@@ -7,7 +7,7 @@ import { ensure, RSIError } from '../core/errors.js';
 export class Store {
   constructor(directory) {
     this.directory = directory; this.artifacts = join(directory,'artifacts'); mkdirSync(this.artifacts,{recursive:true});
-    this.db = new DatabaseSync(join(directory,'journal.sqlite'));
+    this.db = new DatabaseSync(join(directory,'journal.sqlite'),{timeout:5000});
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,type TEXT NOT NULL,payload TEXT NOT NULL,previous_hash TEXT,event_hash TEXT NOT NULL);
@@ -17,7 +17,19 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS immutable_records_delete BEFORE DELETE ON records BEGIN SELECT RAISE(ABORT,'immutable'); END;`);
     this.verifyJournal();
   }
-  transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result=fn(); ensure(!result?.then,'INVALID_TRANSACTION','Transactions must be synchronous'); this.db.exec('COMMIT'); return result; } catch(e) { this.db.exec('ROLLBACK'); throw e; } }
+  transaction(fn) {
+    const nested = this.db.isTransaction;
+    this.db.exec(nested ? 'SAVEPOINT rsi_nested' : 'BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      ensure(!result?.then,'INVALID_TRANSACTION','Transactions must be synchronous');
+      this.db.exec(nested ? 'RELEASE rsi_nested' : 'COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec(nested ? 'ROLLBACK TO rsi_nested; RELEASE rsi_nested' : 'ROLLBACK');
+      throw error;
+    }
+  }
   put(record) {
     validateRecord(record); const bytes=canonicalJSON(record), sha256=digest(bytes), ref={id:record.id,sha256};
     for(const dependency of [...record.refs,...(record.supersedes?[record.supersedes]:[])]) this.resolve(dependency);
@@ -43,6 +55,8 @@ export class Store {
     const record=validateRecord(JSON.parse(bytes)); ensure(record.id===ref.id,'FORGED_REFERENCE','Artifact id mismatch'); return deepFreeze(record);
   }
   appendEvent(type,payload,{id=randomUUID()}={}) {
+    // Bind standalone appends to the current chain head under the same writer lock.
+    if (!this.db.isTransaction) return this.transaction(()=>this.appendEvent(type,payload,{id}));
     ensure(typeof type==='string'&&type.length&&typeof id==='string'&&id.length,'INVALID_EVENT','Event type and identity required');
     const json=canonicalJSON(payload), old=this.db.prepare('SELECT * FROM events WHERE id=?').get(id);
     ensure(!old,'REPEATED_EVENT','Event id already exists',{id});

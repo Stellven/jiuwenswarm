@@ -1,0 +1,65 @@
+# Run RSI on the Factory PC
+
+The PC hosts the deterministic Factory observer, the optional local LLM observer, a diagnosis orchestrator and the RSI cockpit. The operator starts an observation period in the cockpit. The orchestrator records that start in its SQLite journal, requests a fresh host discovery, and publishes a source map. The observer reads current evidence and the map. The controller checks a nomination against the current policy and reviewed evidence before a diagnosis can run.
+
+## Install the user services
+
+Use a Linux user account with systemd, delegated cgroup v2 CPU and memory controllers, Node 24+, Python 3.12+, Git, and access to the Studio instances and the existing [read-only observer journals](../../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc). Run the installer from this package on the PC. Supply the Factory checkout whose source should be inspected.
+
+```sh
+bash operations/install.sh /path/to/factory-checkout
+```
+
+The installer registers a fresh controller at A0, links this package into the service user's home, installs the units and reloads the user service manager. An existing controller keeps its factory binding, grants, pinned profile, history and approvals. Keep the checkout at its installed path and use a persistent home. For always-on operation, the account needs a user manager that survives logout (for example, administrator-enabled lingering).
+
+When upgrading from the staged PC rehearsal, stop the old collector, worker and intake timer before replacing their units. Disable its separate `rsi-warmup-discovery.path` if installed. The packaged host collector handles discovery and status publication in one process. Stop the earlier cockpit listener or choose a free loopback port for the new one. Retain the existing RSI state directories.
+
+State lives in `~/.local/share/rsidemo/operations`. The controller writes `controller/` and `orchestrator/`. The discovery and collection services publish `view/`. The local observer reads the published context and writes its own snapshots and votes under `observer-state/`. A separate intake service revalidates the vote and journals an eligible request. The deterministic observer continues to use the dedicated journal and read-only run-store mount for each Studio.
+
+The units use `rsidemo.slice`. Its drop-in applies one aggregate quota of 14 logical CPUs and 32,000,000,000 bytes to the slice. Place the dedicated demo daemon, build workers and observer workloads under the same capped ancestor as described in [the private iteration setup](../integrations/m2/iteration.md). Installing these units does not migrate already-running containers. Verify their kernel cgroup memberships during PC deployment.
+
+## Configure and start
+
+Set site-specific runtime options in `~/.config/rsi-operations/runtime.env` (systemd EnvironmentFile syntax). If Node 24 or the signed-in subscription CLI uses a user-specific bin directory, set an absolute `PATH` here. Keep the operator token in the separate `cockpit.env` file which only the cockpit loads.
+
+The host collector discovers same-user Studio processes using `ss` and `/proc`, and labeled containers using Docker inspect. It needs read access to the corresponding host-side volume paths. To select a dedicated rootless Docker daemon, set `DOCKER_HOST` for the collector. The collector contacts the loopback Studio environment endpoint and reads snapshots of the scheduler databases and observer journals. The local LLM receives a bounded excerpt of the resulting evidence.
+
+For a Studio or observer that needs an explicit mapping, set `RSI_STUDIO_INSTANCES` to the absolute path of a local JSON file. The Studio's `root` is the host-visible run store. Set `origin_root` to its original in-Studio path when those paths differ. The collector still verifies the active listener, run identities, journal and observer mount. For example:
+
+```json
+{
+  "studios": [
+    {"id": "acceptance", "url": "http://127.0.0.1:5175", "root": "/srv/demo/scheduler", "origin_root": "/home/studio/.jiuwenswarm/factory-scheduler"}
+  ],
+  "observers": [
+    {"id": "acceptance-reader", "container": "example-rsi-observer-1"}
+  ]
+}
+```
+
+To enable the five-minute LLM observer, set `RSI_LOCAL_OBSERVER_LLAMA_BIN` to the installed llama.cpp completion executable, `RSI_LOCAL_OBSERVER_MODEL` to the GGUF file, and `RSI_LOCAL_OBSERVER_LLAMA_DEVICE` to the device name exposed by that executable. Set device visibility for the selected GPU in the local observer's service environment. The collector and deterministic observer work independently of GPU availability. Activate inference with `systemctl --user enable --now rsi-local-observer.timer`.
+
+```sh
+umask 077
+# For a new operator credential. Keep the file private across service restarts.
+(set -C; node -e 'console.log("RSI_OPERATOR_TOKEN=" + require("node:crypto").randomBytes(32).toString("hex"))' > "$HOME/.config/rsi-operations/cockpit.env")
+systemctl --user enable --now rsi-diagnosis-intake.timer
+systemctl --user enable --now rsi-operations-collect.service rsi-orchestrator.service rsi-cockpit.service
+```
+
+The cockpit binds to loopback. Forward the port over SSH from the operator workstation, for example `ssh -N -L 19207:127.0.0.1:19207 <pc-ssh-alias>`. Use the same port locally and on the PC. Set `RSI_COCKPIT_PORT` in the runtime environment if that port is already occupied. Open `http://127.0.0.1:19207/factory-cockpit/rsi.html` for the read-only view. The private link adds `#operator=<token>` in the browser fragment. Retrieve that token from the private config on the PC. Anyone with the operator token and access to the listener can authorize work.
+
+Choose **Start RSI**, set the Codex token allowance and period, and confirm in the dialog. The allowance and mode are also available in **Settings**. In **Manual** mode, open **Logs** to review the evidence for a proposal and type `approve` or `reject` for that proposal. **Autonomous** mode dispatches an eligible diagnosis under the active grant. A proposed fix is recorded for iteration planning. Building or promoting a release still uses the existing authority gates.
+
+The source of diagnosis candidates is an [existing reviewed Factory assessment](../README.md#assess-m2-development-runs). A failed run appears in observation even when it has insufficient evidence for diagnosis. Automatic assessment from an arriving Lab report and inbound Lab investigation requests are separate integrations.
+
+The orchestrator uses a private Codex home so the CLI can refresh its subscription login under the service sandbox. Check the installed session with `env CODEX_HOME="$HOME/.local/share/rsidemo/operations/codex-home" codex login status`. If it needs sign-in, run the same command ending in `codex login`. The controller records reported token usage and pauses on an uncertain invocation after interruption. The allowance is an application spending gate. A subscription returns exact usage after a call, so the final receipt can put the period over its allowance.
+
+## Check a deployment
+
+1. Start with a fresh or stopped controller. Confirm the public view can read status and only the private operator tab can start a period or approve a proposal.
+2. Start RSI. Match each discovered Studio listener to its effective scheduler root and a healthy observer with a read-only mount. Use a known failed run from one Studio and verify its run ID and observer receipt under the same root.
+3. With a reviewed development candidate, check the evidence, the current policy and the selected mode. Restart the orchestrator while waiting for manual approval. The pending action should retain its identity. A restart after dispatch must never silently issue the same model call again.
+4. Inspect `systemctl --user show rsidemo.slice -p ControlGroup -p CPUQuotaPerSecUSec -p MemoryMax` and the corresponding `cpu.max` and `memory.max` in cgroup v2. Confirm the demo build and dedicated daemon are descendants before interpreting aggregate CPU and RAM in the cockpit.
+
+Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s operations -p 'test_*.py'` from the package to exercise the local implementation.

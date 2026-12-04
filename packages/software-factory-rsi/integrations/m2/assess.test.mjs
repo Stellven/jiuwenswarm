@@ -4,7 +4,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { main } from '../../rsi/cli/index.js';
+import { Controller } from '../../rsi/core/index.js';
 import { Store } from '../../rsi/store/index.js';
+import { reviewedCandidates } from '../../operations/observer_triage.mjs';
 import { createTTFTFixture } from './test-support/ttft-fixture.mjs';
 
 const decodeThroughput = {
@@ -77,6 +79,15 @@ async function testAssessment(t, metric) {
   const missing = await assess();
   assert.deepEqual(missing.opportunities,[]);
   assert.equal(missing.assessments[0].opening.reproduction.status,'unavailable');
+  assert.equal(missing.assessments[0].id,first.id);
+  const reopened = new Store(workspace);
+  try {
+    const {profile,factoryId} = reopened.events({type:'workspace_config'}).at(-1).payload;
+    const current = reviewedCandidates(new Controller({store:reopened,profile,factoryId}));
+    assert.equal(current.length,1);
+    assert.deepEqual(current[0].source_ref,missing.assessments[0].assessment_ref);
+    assert.equal(current[0].checks.reproduction,'unavailable');
+  } finally { reopened.close(); }
   target.reproduction = reproduction;
   review.session_cost = {...costs,tokens:1000};
   const insufficient = await assess();

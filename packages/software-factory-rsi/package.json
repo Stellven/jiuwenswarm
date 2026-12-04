@@ -8,7 +8,7 @@
   "engines": {"node": ">=24.0.0"},
   "bin": {"rsi": "./rsi/cli/index.js"},
   "scripts": {
-    "test": "node --test rsi/tests/*.test.js",
+    "test": "node --test rsi/tests/*.test.js operations/*.test.mjs operations/cockpit/*.test.mjs",
     "verify:policy": "node scripts/verify-policy.mjs",
     "diagnose:measurement": "node integrations/m2/diagnose.mjs",
     "rsi": "node rsi/cli/index.js"

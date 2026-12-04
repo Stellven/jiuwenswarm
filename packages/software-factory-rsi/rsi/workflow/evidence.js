@@ -134,6 +134,8 @@ export function checkOpportunityBudget({state, now, diagnosisCost, sessionCost, 
     const total = key === 'hidden_loop_queries' ? grant.hidden_loop_queries?.lifetime : grant[key];
     const spent = grant.spent?.[key], factory = grant.partitions?.factory?.[key];
     const required = diagnosisCost[key] + sessionCost[key];
+    // Codex calls are counted by the receipt path. An ordinary plan cannot spend this counter.
+    if (grant.budget_unit === 'codex_tokens' && key === 'model_calls' && required === 0) continue;
     if (![total,spent,factory,required].every(amount => costBound(key,amount))) {
       return unavailable(`The ${key} budget balance is unavailable`);
     }

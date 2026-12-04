@@ -178,13 +178,32 @@ export class Controller {
       for(const key of ['max_invocation_seconds','max_context_bytes','max_output_bytes'])ensure(Number.isSafeInteger(payload.post_call?.[key])&&payload.post_call[key]>0,'INVALID_BUDGET',`Positive post_call.${key} required`);
       ensure(Number.isSafeInteger(payload.tokens)&&Number.isSafeInteger(payload.model_calls),'INVALID_BUDGET','Post-call token and invocation allowances must be safe integers');
     }
-    ensure(!this.state.budget || payload.id!==this.state.budget.id,'IMMUTABLE_BUDGET','Replacement budget needs a new identity');
+    const prior=this.state.budget;
+    const activeTokenPeriod=prior?.budget_unit==='codex_tokens' && Date.parse(prior.expires_at)>this.now();
+    if(payload.budget_unit==='codex_tokens') {
+      ensure(payload.model_budget_mode==='post_call_usage' && payload.model_calls===0 && payload.spark_time_h===0,
+        'INVALID_BUDGET','A Codex token allowance requires measured usage and grants only Codex tokens');
+    }
+    if(activeTokenPeriod) {
+      ensure(payload.budget_unit==='codex_tokens' && payload.expires_at===prior.expires_at &&
+        payload.starts_at===prior.starts_at && payload.tokens>=prior.spent.tokens,
+      'INVALID_BUDGET','An active Codex period keeps its unit, deadline and previously consumed tokens');
+    }
+    ensure(!prior || payload.id!==prior.id,'IMMUTABLE_BUDGET','Replacement budget needs a new identity');
     ensure(!this._pendingModelInvocation(),'BUDGET_REPLACEMENT_BLOCKED','Resolve model invocation outcomes before replacing budget');
     ensure(!Object.values(this.state.operations).some(op=>['intent','outcome_unknown','submitted','running','pending'].includes(op.status))&&!Object.values(this.state.sessions).some(s=>!CLOSED.has(s.status)),'BUDGET_REPLACEMENT_BLOCKED','Resolve operations and close sessions before replacing budget');
-    return this._commit(()=>{this.state.budgetHistory??={};if(this.state.budget)this.state.budgetHistory[this.state.budget.id]=clone(this.state.budget);const ref=this.store.put(createRecord({id:payload.id,kind:'budget',factory_id:this.factoryId,producer:{role:'human',skills:[],models:[]},payload:clone(payload)}));this.state.budgetRef=ref;this.state.budget={...clone(payload),spent:Object.fromEntries(RESOURCES.map(k=>[k,0])),partitions:{factory:Object.fromEntries(RESOURCES.map(k=>[k,0])),improver:Object.fromEntries(RESOURCES.map(k=>[k,0]))}}; });
+    return this._commit(()=>{
+      this.state.budgetHistory??={};
+      if(prior)this.state.budgetHistory[prior.id]=clone(prior);
+      this.state.budgetRef=this.store.put(createRecord({id:payload.id,kind:'budget',factory_id:this.factoryId,
+        producer:{role:'human',skills:[],models:[]},payload:clone(payload)}));
+      const empty=()=>Object.fromEntries(RESOURCES.map(key=>[key,0]));
+      this.state.budget={...clone(payload),spent:activeTokenPeriod?clone(prior.spent):empty(),
+        partitions:activeTokenPeriod?clone(prior.partitions):{factory:empty(),improver:empty()}};
+    });
   }
   _pendingModelInvocation() { return Object.values(this.state.modelInvocations??{}).some(call=>['intent','outcome_unknown'].includes(call.status)); }
-  beginModelInvocation({key,model,contextRefs,skillRef=null,scope='factory',sessionId=null,role='orchestrator',actorIdentity=null,deadline,limits}) {
+  beginModelInvocation({key,model,contextRefs,skillRef=null,scope='factory',sessionId=null,role='orchestrator',actorIdentity=null,deadline,limits,tokenEstimate}) {
     ensure(typeof key==='string'&&key.length&&!['__proto__','prototype','constructor'].includes(key),'INVALID_INPUT','Model invocation key required');
     ensure(!Object.hasOwn(this.state.modelInvocations??{},key),'MODEL_REPLAY_REQUIRED','Invocation already committed; reconcile its recorded outcome, never relaunch');
     const b=this._budget();
@@ -206,10 +225,16 @@ export class Controller {
     if(session){ensure(!session.iteration,'AUTONOMY_REQUIRED','Private screening uses its own bounded prepaid attempt path');ensure(!CLOSED.has(session.status)&&!session.paused&&session.scope===scope,'SESSION_CLOSED','Model invocation requires an active matching session');if(role!=='orchestrator')ensure(session.diagnostic!==true,'AUTONOMY_REQUIRED','Diagnostic sessions cannot authorize proposer or critic roles');this._pins(session);if(skillRef)ensure(session.improverRefs.some(ref=>same(ref,skillRef)),'UNFROZEN_SESSION','Model skill must match pinned session');if(role!=='orchestrator')ensure(typeof actorIdentity==='string'&&actorIdentity===session.profile.actor_identities[role],'MODEL_ACTOR_MISMATCH','Model actor must match frozen session role');}
     const share=scope==='improver'?b.improver_share:1-b.improver_share;
     ensure(b.spent.tokens<b.tokens&&b.partitions[scope].tokens<b.tokens*share,'BUDGET_EXHAUSTED','Post-call token stop threshold reached');
+    if(b.budget_unit==='codex_tokens') {
+      ensure(Number.isSafeInteger(tokenEstimate)&&tokenEstimate>0,'UNKNOWN_COST','A positive Codex token estimate is required');
+      ensure(tokenEstimate<=Math.min(b.tokens-b.spent.tokens,b.tokens*share-b.partitions[scope].tokens),
+        'BUDGET_EXHAUSTED','The remaining token allowance cannot cover the estimated invocation');
+    }
     this._commit(()=>{
       const charged=sessionId?this._session(sessionId):{scope,spent:Object.fromEntries(RESOURCES.map(k=>[k,0]))};
-      this._reserve(charged,{spark_time_h:0,tokens:0,model_calls:1,hidden_loop_queries:0});
+      this._reserve(charged,{spark_time_h:0,tokens:0,model_calls:1,hidden_loop_queries:0},[],true);
       const intent={key,model,contextRefs:clone(contextRefs),skillRef:clone(skillRef),scope,sessionId,role,actorIdentity,deadline,limits:clone(limits),budgetRef:clone(this.state.budgetRef),budgetId:b.id,context_bytes:contextBytes,context_sha256:digest(contextJSON),status:'intent',started_at:new Date(started).toISOString()};
+      if(b.budget_unit==='codex_tokens')intent.token_estimate=tokenEstimate;
       this.state.modelInvocations??={};this.state.modelInvocations[key]=intent;
       this.store.appendEvent('model_invocation_intent',intent);
     });
@@ -455,12 +480,18 @@ export class Controller {
       this.store.appendEvent('cost_committed',entry,reservationId?{id:reservationId}:undefined);
     });
   }
-  _reserve(s,cost,splitHandles=[]) {
+  _reserve(s,cost,splitHandles=[],meteredModel=false) {
     ensure(!this._pendingModelInvocation(),'MODEL_OUTCOME_UNKNOWN','Resolve outstanding model invocation before new spending');
     const b=this._budget(),share=s.scope==='improver'?b.improver_share:1-b.improver_share;
     for(const k of RESOURCES) ensure(Number.isFinite(cost[k])&&cost[k]>=0,'UNKNOWN_COST',`Upper bound required for ${k}`);
     for(const k of ['tokens','model_calls','hidden_loop_queries'])ensure(Number.isInteger(cost[k]),'INVALID_COST',`${k} must be integral`);
-    for(const k of RESOURCES) {const total=k==='hidden_loop_queries'?b.hidden_loop_queries.lifetime:b[k];ensure(b.spent[k]+cost[k]<=total&&b.partitions[s.scope][k]+cost[k]<=total*share,'BUDGET_EXHAUSTED',`${k} budget partition exhausted`);}
+    if(b.budget_unit==='codex_tokens')ensure(cost.tokens===0&&(cost.model_calls===0||meteredModel),
+      'MODEL_RECEIPT_REQUIRED','Use the metered Codex path for model spending');
+    for(const k of RESOURCES) {
+      if(b.budget_unit==='codex_tokens' && k==='model_calls')continue;
+      const total=k==='hidden_loop_queries'?b.hidden_loop_queries.lifetime:b[k];
+      ensure(b.spent[k]+cost[k]<=total&&b.partitions[s.scope][k]+cost[k]<=total*share,'BUDGET_EXHAUSTED',`${k} budget partition exhausted`);
+    }
     ensure(s.spent.hidden_loop_queries+cost.hidden_loop_queries<=b.hidden_loop_queries.per_session && this.state.lifetimeQueries+cost.hidden_loop_queries<=b.hidden_loop_queries.lifetime,'HIDDEN_QUERY_LIMIT','Session or lifetime hidden queries exhausted');
     for(const handle of splitHandles) {const final=s.profile?.splits?.hidden_final??s.profile?.splits?.final;const isFinal=final!==undefined&&(same(final,handle.id)||same(final,handle));ensure((handle.kind!=='hidden_final'&&!isFinal)||!this.state.splitUses[handle.id],'FINAL_SPLIT_REUSED','Hidden final split can be used once');}
     for(const k of RESOURCES) {b.spent[k]+=cost[k];b.partitions[s.scope][k]+=cost[k];s.spent[k]+=cost[k];} this.state.lifetimeQueries+=cost.hidden_loop_queries;

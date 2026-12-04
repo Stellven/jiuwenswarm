@@ -1,0 +1,403 @@
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {pathToFileURL} from 'node:url';
+import {checkSubscription,readOnlyCodex} from '../integrations/m2/subscription.js';
+import {affectedSessions,inspectSources} from '../rsi/inspect/index.js';
+import {createRecord,digest} from '../rsi/records/index.js';
+import {diagnosisRequestKey,guidance,reviewedCandidates} from './observer_triage.mjs';
+import {grantAllowance} from './set_allowance.mjs';
+import {openWorkspace,operationsDirectory,publishFile} from './workspace.mjs';
+
+const modes = ['Manual','Autonomous'];
+const modelName = 'codex-cli-default';
+const events = (c,type)=>c.store.events({type}).filter(event=>event.payload.factory_id===c.factoryId);
+const eventExists = (c,id)=>!!c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(id);
+
+function log(c,type,message,data={},id) {
+  c.store.appendEvent('orchestration_'+type,{factory_id:c.factoryId,at:new Date(c.now()).toISOString(),message,...data},id?{id}:{});
+}
+
+function settings(c) {
+  const mode = events(c,'orchestration_mode').at(-1);
+  const start = events(c,'orchestration_start').at(-1);
+  return {mode:mode?.payload.mode??'Manual',modeVersion:mode?.id??'initial',start:start?.id??null,startedAt:start?.payload.at??null};
+}
+
+function available(c) {
+  const grant = c.status().budget;
+  return grant?.budget_unit==='codex_tokens' && Date.parse(grant.expires_at)>c.now() && grant.tokens>grant.spent.tokens;
+}
+
+const warmed = (c,start)=>!!start && eventExists(c,'orchestration-warm/'+start);
+const skillsPin = c=>digest(c.status().activeSkillRefs??{});
+
+function pendingRequests(c) {
+  const requests = events(c,'observer_diagnosis_requested').map(event=>event.payload);
+  const handled = new Set(events(c,'observer_diagnosis_handled').map(event=>event.payload.key));
+  const handledEvidence = new Set(requests.filter(request=>handled.has(request.key))
+    .map(request=>request.evidence_key??request.key));
+  return requests.filter(request=>!handledEvidence.has(request.evidence_key??request.key) &&
+    !eventExists(c,'orchestration-skip/'+request.key));
+}
+
+function currentRequest(c,request,guide) {
+  if (guide && (guide.pin!==request.policy_pin || skillsPin(c)!==digest(guide.active_skill_pins))) return null;
+  const candidate = reviewedCandidates(c).find(candidate=>candidate.key===(request.evidence_key??request.key));
+  if (!candidate || digest(candidate.source_ref)!==digest(request.source_ref)) return null;
+  if (request.evidence_key!==undefined && request.key!==diagnosisRequestKey(candidate.key,candidate.source_ref,request.policy_pin)) return null;
+  return candidate;
+}
+
+function approvalId(c,request,state) {
+  return digest([request.key,request.source_ref,request.policy_pin,skillsPin(c),latestMap(c),
+    state.start,state.modeVersion,c.status().budgetRef]);
+}
+
+function proposedFix(c,state,guide) {
+  for (const {payload:fix} of events(c,'orchestration_fix')) {
+    if (eventExists(c,'orchestration-fix-decision/'+fix.key) || fix.skillsPin!==skillsPin(c)) continue;
+    const request = events(c,'observer_diagnosis_requested').find(event=>event.payload.key===fix.key)?.payload;
+    if (!request || !currentRequest(c,request,guide)) continue;
+    const approval = digest(['fix',fix.ref,approvalId(c,request,state)]);
+    return {key:fix.key,kind:'fix',message:fix.message,approval,runId:request.run_id,evidence:[request.source_ref,fix.ref]};
+  }
+  return null;
+}
+
+export function control(c,input,guide) {
+  try {
+    return c.store.transaction(()=>{
+      const budget = c.refresh().budget;
+      const state = settings(c);
+      if (input?.expected!==(budget?.id??null)) throw Error('Allowance changed. Refresh and retry.');
+      if (input.action==='start' || input.action==='mode') {
+        if (!modes.includes(input.mode) || input.modeVersion!==state.modeVersion) throw Error('Mode changed. Refresh and retry.');
+        if (input.action==='start') {
+          if (state.start && available(c)) throw Error('RSI is already started.');
+          if (!Number.isSafeInteger(input.tokens) || input.tokens<=0) throw Error('Enter a positive token allowance.');
+          grantAllowance(c,input,{startDiagnosis:true});
+          log(c,'start','Start authorized. RSI will refresh the Factory map and verify observer connections.');
+        } else if (input.tokens!==undefined) grantAllowance(c,input);
+        if (input.mode!==state.mode) log(c,'mode','Operator selected '+input.mode+' mode.',{mode:input.mode});
+      } else if (input.action==='reply') {
+        if (!warmed(c,state.start) || state.mode!=='Manual' || !available(c)) {
+          throw Error('Manual mode, verified warmup and an active allowance are required.');
+        }
+        const decision = typeof input.text==='string' ? input.text.trim().toLowerCase() : '';
+        if (!['approve','reject'].includes(decision)) throw Error('Type approve or reject for the displayed proposal.');
+        if (input.kind==='fix') {
+          const fix = proposedFix(c,state,guide);
+          if (!fix || fix.approval!==input.approval || fix.key!==input.key) throw Error('This fix proposal has changed.');
+          const result = decision==='approve' ? 'Operator approved the proposed fix for iteration planning.' : 'Operator rejected the proposed fix.';
+          log(c,'fix_decision',result,{key:fix.key,decision,proposal:fix.approval},'orchestration-fix-decision/'+fix.key);
+        } else {
+          if (input.kind!==undefined && input.kind!=='diagnosis') throw Error('Unknown proposal kind.');
+          const request = pendingRequests(c).find(candidate=>candidate.key===input.key);
+          if (!request || !currentRequest(c,request,guide) || input.approval!==approvalId(c,request,state) ||
+              !eventExists(c,'orchestration-proposal/'+input.approval) || c.status().modelInvocations?.['diagnosis/'+input.key]) {
+            throw Error('This proposal has changed. Review the current log entry.');
+          }
+          if (eventExists(c,'orchestration-approve/'+input.approval)) throw Error('This proposal already has approval.');
+          const id = decision==='approve' ? 'orchestration-approve/'+input.approval : 'orchestration-skip/'+request.key;
+          log(c,'reply','Operator decision for diagnosis: '+decision+'.',{key:request.key,decision,proposal:input.approval},id);
+        }
+      } else throw Error('Unknown operator action.');
+      return {ok:true,...settings(c)};
+    });
+  } catch (error) {
+    c.refresh();
+    throw error;
+  }
+}
+
+const waitForTopology = 'Warmup is waiting for fresh Studio and read-only observer connections.';
+
+function verifiedStores(c,state,directory) {
+  let status;
+  try {
+    status = JSON.parse(readFileSync(path.join(directory,'view','status.json'),'utf8'));
+  } catch (error) {
+    if (error.code!=='ENOENT' && !(error instanceof SyntaxError)) throw error;
+    throw Error(waitForTopology);
+  }
+  const now = c.now();
+  const at = Date.parse(status?.at);
+  if (status?.topology_epoch!==state.start || status?.discovery?.healthy===false ||
+      !(at>=Date.parse(state.startedAt)) || Math.abs(now-at)>75_000 ||
+      !Array.isArray(status.studios) || !status.studios.length || !Array.isArray(status.observers) || !status.observers.length ||
+      !status.observers.every(observer=>observer?.read_only===true && observer.running===true && !observer.error &&
+        Array.isArray(observer.runs) && (observer.poll===undefined || Math.abs(now-Date.parse(observer.poll))<=75_000))) {
+    throw Error(waitForTopology);
+  }
+  const stores = new Set();
+  for (const studio of status.studios) {
+    if (!studio?.root || studio.active===false || studio.error || !Array.isArray(studio.runs)) throw Error(waitForTopology);
+    const candidates = status.observers.filter(observer=>observer.root===studio.root && observer.origin_root===studio.origin_root);
+    if (!candidates.length) throw Error(waitForTopology);
+    if (studio.runs.length) {
+      const seen = new Set(candidates.flatMap(observer=>observer.runs.map(run=>run?.id)));
+      if (!studio.runs.some(id=>typeof id==='string' && seen.has(id))) throw Error(waitForTopology);
+    }
+    stores.add(studio.root);
+  }
+  return {count:stores.size,at:status.at};
+}
+
+const latestMap = c=>c.store.events({type:'map_published'}).at(-1)?.payload.ref??null;
+
+async function prepareWarmup(c,state,directory) {
+  publishFile(path.join(directory,'orchestrator','discover'),state.start);
+  verifiedStores(c,state,directory);
+  const config = c.store.events({type:'workspace_config'}).at(-1)?.payload;
+  if (config?.factoryId!==c.factoryId) throw Error('Factory workspace configuration changed.');
+  const old = latestMap(c);
+  const previous = old ? c.store.resolve(old).payload : null;
+  const snapshot = await inspectSources({factoryPath:config.factoryPath,profile:config.profile,previous,now:c.now});
+  if (snapshot.partial || !snapshot.sources.length) throw Error('Warmup did not produce a complete scoped Factory map.');
+  return {snapshot,old,previous};
+}
+
+function applyWarmup(c,result,state,directory) {
+  const {snapshot,old,previous} = result;
+  const topology = verifiedStores(c,state,directory);
+  if (digest(latestMap(c))!==digest(old)) throw Error('Factory map changed during warmup. Retrying.');
+  let ref = old;
+  if (!previous || digest(previous.sources)!==digest(snapshot.sources)) {
+    ref = c.store.put(createRecord({kind:'factory_map_snapshot',factory_id:c.factoryId,
+      producer:{role:'orchestrator',skills:[],models:[]},payload:snapshot,refs:old?[old]:[]}));
+    c.store.appendEvent('map_published',{ref});
+    for (const operation of snapshot.readiness) {
+      if (operation.operation!=='read_runs') c.setReadiness(operation.operation,operation.status,{map_ref:ref,reason:operation.reason});
+    }
+    if (previous) {
+      const sessions = Object.values(c.status().sessions).filter(session=>!session.paused)
+        .map(session=>({...session,map_dependencies:session.map_dependencies??previous.sources}));
+      for (const action of affectedSessions(previous,snapshot,sessions)) c.pauseForStaleMap(action.session_id,action);
+    }
+  }
+  const topologyRef = c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,
+    producer:{role:'orchestrator',skills:[],models:[]},refs:[ref],payload:{artifact_type:'rsi_verified_read_connections',
+      content:{start:state.start,at:topology.at,stores:topology.count}}}));
+  c.setReadiness('read_runs','verified',{map_ref:ref,topology_ref:topologyRef});
+  const {level,budget} = c.status();
+  if (level==='A0' && budget.autonomy_level_ceiling!=='A0') c.advanceAutonomy('A1',{mapRef:ref});
+  return {map:ref,stores:topology.count};
+}
+
+async function inEmptyDirectory(run) {
+  const cwd = mkdtempSync(path.join(tmpdir(),'rsi-diagnosis-'));
+  try {
+    return await run(cwd);
+  } finally {
+    rmSync(cwd,{recursive:true,force:true});
+  }
+}
+
+const checkAccount = ()=>inEmptyDirectory(cwd=>checkSubscription({cwd,timeout:5000,maxBuffer:8192}));
+const ask = args=>inEmptyDirectory(cwd=>readOnlyCodex({...args,cwd,verifiedLogin:true}));
+
+const budgetCost = tokens=>({tokens,model_calls:0,spark_time_h:0,hidden_loop_queries:0});
+
+function finish(c,request,call,activeSkills) {
+  const ref = call.completion?.resultRef;
+  if (!ref) return 'Diagnosis response needs review. Usage recorded.';
+  const id = 'observer-diagnosis-handled/'+request.key;
+  if (eventExists(c,id)) return 'Diagnosis recorded.';
+  const finding = c.store.resolve(ref).payload.content;
+  c.store.appendEvent('observer_diagnosis_handled',{factory_id:c.factoryId,key:request.key,decision_ref:ref},{id});
+  log(c,'result',finding.summary,{key:request.key,ref});
+  if (finding.proposed_fix) {
+    log(c,'fix',finding.proposed_fix,{key:request.key,ref,skillsPin:activeSkills},'orchestration-fix/'+request.key);
+  }
+  return 'Diagnosis recorded.';
+}
+
+async function review(c,request,guide,{model,authenticate,directory}) {
+  const callKey = 'diagnosis/'+request.key;
+  const decide = accountVerified=>c.store.transaction(()=>{
+    const current = c.refresh();
+    const state = settings(c);
+    const prior = current.modelInvocations?.[callKey];
+    if (prior) {
+      if (prior.status==='completed') return {state:finish(c,request,prior,digest(guide.active_skill_pins))};
+      if (prior.status==='invalid') return {state:'Diagnosis response needs review. Usage recorded.'};
+      if (prior.status==='intent' && Date.parse(prior.deadline)<=c.now()) {
+        c.markModelInvocationUnknown(callKey,{reason:'The diagnosis deadline passed without a receipt.'});
+      }
+      return {state:'Model outcome requires reconciliation.'};
+    }
+    if (!available(c) || !warmed(c,state.start) || !pendingRequests(c).some(candidate=>candidate.key===request.key)) {
+      return {state:'Waiting for an active allowance or request.'};
+    }
+    if (directory) verifiedStores(c,state,directory);
+    const candidate = currentRequest(c,request,guide);
+    if (!candidate) return {state:'Request superseded by newer evidence or policy.'};
+    const budget = current.budget;
+    if (current.level==='A0'||budget.autonomy_level_ceiling==='A0'||current.readiness.read_runs?.status!=='verified') {
+      return {state:'Waiting for verified finished-run access and A1 diagnosis authority.'};
+    }
+    const source = c.store.resolve(candidate.source_ref);
+    const evidence = source.kind==='opportunity' ? source.payload : source.payload.content;
+    const skill = guide.skills.find(item=>item.name==='diagnose');
+    const contextRefs = [candidate.source_ref,...evidence.evidence_refs];
+    const context = c.buildContext('orchestrator',contextRefs);
+    const input = JSON.stringify({skill:skill.text,
+      task:'Return one short JSON object with finding, next_check, and proposed_fix. Cite the supplied evidence. Use null for proposed_fix when evidence is insufficient. Limit a fix to this reviewed target. Use no tools and make no changes.',
+      evidence:context});
+    const bytes = Buffer.byteLength(input);
+    if (bytes>budget.post_call.max_context_bytes) return {state:'Diagnosis context exceeds the authorized size.'};
+    // The byte count covers the prompt. Reserve additional headroom for CLI instructions and the reply.
+    const tokenEstimate = bytes+16_384;
+    const gate = c.openObservedOpportunity(evidence,evidence.opening?.reproduction?.evidence_ref,
+      {diagnosisCost:budgetCost(tokenEstimate),sessionCost:budgetCost(0)});
+    if (!gate.ref) return {state:'Waiting for evidence: '+gate.decision.reason};
+    const approval = approvalId(c,request,state);
+    const proposalId = 'orchestration-proposal/'+approval;
+    const {quantity,measured,baseline,unit} = request;
+    const message = `Investigate ${candidate.symptom} on ${request.run_id} (${quantity} ${measured} vs baseline ${baseline} ${unit}).`;
+    if (!eventExists(c,proposalId)) log(c,'proposal',message,{key:request.key,approval},proposalId);
+    if (state.mode==='Manual' && !eventExists(c,'orchestration-approve/'+approval)) {
+      return {state:'Waiting for operator approval.',pending:{key:request.key,kind:'diagnosis',approval,message,
+        runId:request.run_id,quantity,measured,baseline,unit,evidence:contextRefs}};
+    }
+    if (!accountVerified) return {preflight:true};
+    const now = c.now();
+    const limits = {timeout_ms:Math.min(120000,budget.post_call.max_invocation_seconds*1000,Date.parse(budget.expires_at)-now),
+      max_output_bytes:Math.min(1048576,budget.post_call.max_output_bytes)};
+    if (limits.timeout_ms<=0) return {state:'Waiting for an active allowance or request.'};
+    const skillRef = c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',payload:{artifact_type:'rsi_skill',content:skill}}));
+    c.beginModelInvocation({key:callKey,model:modelName,contextRefs,skillRef,limits,tokenEstimate,deadline:new Date(now+limits.timeout_ms).toISOString()});
+    log(c,'dispatch','Started read-only diagnosis.',{key:request.key,approval,mode:state.mode,start:state.start,estimated_tokens:tokenEstimate});
+    return {input,timeout:limits.timeout_ms,maxBuffer:limits.max_output_bytes,tokenEstimate};
+  });
+  let action = decide(!authenticate);
+  if (action.preflight) {
+    await authenticate();
+    action = decide(true);
+  }
+  if (action.state) return action;
+  try {
+    const {usage,text} = await model(action);
+    let finding;
+    try {
+      const output = JSON.parse(text);
+      if (typeof output?.finding==='string' && output.finding.trim() && typeof output.next_check==='string' && output.next_check.trim()) {
+        finding = {summary:(output.finding+' Next check: '+output.next_check).slice(0,2000),
+          proposed_fix:typeof output.proposed_fix==='string'?output.proposed_fix.trim().slice(0,900):null};
+      }
+    } catch { /* The measured receipt is still retained when model output is invalid. */ }
+    return c.store.transaction(()=>{
+      c.refresh();
+      const overEstimate = usage?.input_tokens+usage?.output_tokens>action.tokenEstimate;
+      const ref = finding && !overEstimate ? c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,
+        producer:{role:'orchestrator',skills:[],models:[modelName]},refs:[request.source_ref],
+        payload:{artifact_type:'rsi_diagnosis_advisory',content:finding}})) : null;
+      const call = c.completeModelInvocation(callKey,{usage,resultRef:ref,outcome:ref?'completed':'invalid'});
+      if (ref) return {state:finish(c,request,call,digest(guide.active_skill_pins))};
+      const message = overEstimate ? 'Codex exceeded the estimated diagnosis cost. Usage recorded and diagnosis stopped.' :
+        'Diagnosis response needs review. Usage recorded.';
+      log(c,'invalid',message,{key:request.key,token_overrun:call.token_overrun,partition_token_overrun:call.partition_token_overrun});
+      return {state:message};
+    });
+  } catch (error) {
+    c.store.transaction(()=>{
+      if (c.refresh().modelInvocations?.[callKey]?.status==='intent') {
+        c.markModelInvocationUnknown(callKey,{reason:'Missing or unconfirmed usage receipt.'});
+        log(c,'reconcile','Diagnosis stopped pending usage receipt reconciliation.',{key:request.key});
+      }
+    });
+    throw error;
+  }
+}
+
+export async function tick(c,release,{directory,refresh,model=ask,authenticate=model===ask?checkAccount:null}={}) {
+  try {
+    c.refresh();
+    const start = settings(c);
+    if (!start.start) return {state:'Ready to start'};
+    if (!available(c)) return {state:'Waiting for token allowance'};
+    if (!warmed(c,start.start)) {
+      const result = refresh ? await refresh(c,start.start) : await prepareWarmup(c,start,directory);
+      c.store.transaction(()=>{
+        c.refresh();
+        if (settings(c).start!==start.start || !available(c) || warmed(c,start.start)) return;
+        const verification = refresh ? result : applyWarmup(c,result,start,directory);
+        log(c,'warm','Warmup complete. Verified '+verification.stores+' run stores.',verification,'orchestration-warm/'+start.start);
+      });
+    }
+    const state = settings(c);
+    if (!available(c) || !warmed(c,state.start)) return {state:'Waiting for verified warmup and token allowance'};
+    if (!refresh) verifiedStores(c,state,directory);
+    const guide = await guidance(c,release);
+    const fix = c.store.transaction(()=>{
+      c.refresh();
+      const current = settings(c);
+      if (!available(c) || !warmed(c,current.start)) return null;
+      const proposal = proposedFix(c,current,guide);
+      if (!proposal || current.mode==='Manual') return proposal;
+      log(c,'fix_decision','Fix recommendation recorded for iteration planning.',
+        {key:proposal.key,decision:'recommend',proposal:proposal.approval},'orchestration-fix-decision/'+proposal.key);
+      return null;
+    });
+    if (fix) return {state:'Review the proposed fix in Logs',pending:fix};
+    let first;
+    for (const request of pendingRequests(c)) {
+      const result = await review(c,request,guide,{model,authenticate,directory:refresh?null:directory});
+      first??=result;
+      if (result.pending || result.state==='Diagnosis recorded.') return result;
+    }
+    return first??{state:'Watching for diagnosis requests'};
+  } catch (error) {
+    c.refresh();
+    throw error;
+  }
+}
+
+function publish(c,directory,state) {
+  const logs = c.store.db.prepare("SELECT type,payload FROM events WHERE type GLOB 'orchestration_*' AND json_extract(payload,'$.factory_id')=? ORDER BY seq DESC LIMIT 35")
+    .all(c.factoryId).reverse().map(event=>({...JSON.parse(event.payload),type:event.type.slice('orchestration_'.length)}));
+  publishFile(path.join(directory,'orchestrator','status.json'),JSON.stringify({...settings(c),...state,logs,at:new Date(c.now()).toISOString()}));
+}
+
+async function main() {
+  const directory = operationsDirectory();
+  const {controller:c,config} = openWorkspace(directory);
+  try {
+    const mode = process.argv[2]??'daemon';
+    const release = config.skillRelease??'1';
+    if (mode==='control') {
+      const input = JSON.parse(readFileSync(0,'utf8'));
+      const guide = input?.action==='reply' ? await guidance(c,release) : undefined;
+      console.log(JSON.stringify(control(c,input,guide)));
+      return;
+    }
+    if (mode!=='daemon') throw Error('Choose daemon or control.');
+    for (;;) {
+      const heartbeat = setInterval(()=>{
+        const {start} = settings(c);
+        publish(c,directory,{state:warmed(c,start)?'Reviewing diagnosis requests':'Running warmup'});
+      },4000);
+      let state;
+      try {
+        state = await tick(c,release,{directory});
+      } catch (error) {
+        state = {state:'Waiting: '+error.message.slice(0,260)};
+      } finally {
+        clearInterval(heartbeat);
+      }
+      publish(c,directory,state);
+      await delay(6000);
+    }
+  } finally {
+    c.store.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href) {
+  await main().catch(error=>{
+    console.log(JSON.stringify({error:error.message}));
+    process.exitCode=1;
+  });
+}

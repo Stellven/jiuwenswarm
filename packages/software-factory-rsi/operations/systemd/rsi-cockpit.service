@@ -1,0 +1,22 @@
+[Unit]
+Description=Serve the RSI cockpit on loopback
+
+[Service]
+Type=simple
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+Environment=RSI_OPERATIONS_DIR=%h/.local/share/rsidemo/operations
+EnvironmentFile=-%h/.config/rsi-operations/runtime.env
+ExecStart=/usr/bin/env node operations/cockpit/server.mjs
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/rsidemo/operations/controller
+EnvironmentFile=-%h/.config/rsi-operations/cockpit.env
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
