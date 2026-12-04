@@ -88,7 +88,7 @@ def test_worker_rejects_incompatible_or_unapproved_package(dispatched, case):
         worker.approved_plan(pkg, binding)
 
 
-@pytest.mark.parametrize('case', ['complete', 'wrong-executable', 'finalization-refused'])
+@pytest.mark.parametrize('case', ['complete', 'wrong-executable', 'finalization-refused', 'null-health'])
 def test_worker_consumes_and_finishes_once(dispatched, monkeypatch, case):
     d = dispatched
     image = d.package['release']['document']['engine']
@@ -141,6 +141,8 @@ def test_worker_consumes_and_finishes_once(dispatched, monkeypatch, case):
         if args[-2:] == ('sha256sum', '/proc/1/exe'):
             return (image['executable']['sha256'] if case != 'wrong-executable' else '0' * 64).encode()
         if args[-1] == 'http://127.0.0.1:9090/health':
+            if case == 'null-health':
+                return b'null\n200'
             return b'{"status":"ok"}\n200'
         if args[-1] == '/proc/1/maps':
             return b'012345-6789ab r--p 0 01:02 3 /models/alternate.gguf'
@@ -180,10 +182,18 @@ def test_worker_consumes_and_finishes_once(dispatched, monkeypatch, case):
         assert thread['state'] == 'reported', thread['messages'][-1]
         receipt = d.manager.report(d.task_id, d.rid)
         assert receipt['valid'] and receipt['report']['verdict'] == ('pass' if case == 'complete' else 'fail'), receipt
+        if case == 'null-health':
+            from jiuwenswarm.factory.lab_report_custody import export_received_report
+            exported = d.state / 'manager-export'
+            export_received_report(d.manager, d.task_id, d.rid, exported)
+            raw = json.loads((exported / 'files' / worker.observed.RAW).read_bytes())
+            assert 'health response must contain a status string' in raw['error']
+            assert json.loads((exported / 'report.json').read_bytes())['outcome'] == 'failed'
+            assert raw['error'] in (exported / 'report.md').read_text()
         if case == 'wrong-executable':
             assert not completion_calls and 'digest mismatch' in (d.state / d.rid / 'files' / worker.observed.RAW).read_text()
     assert worker.consume(d.agent, d.binding, d.state)['state'] == thread['state']
-    assert len(invocations) == 1 and len(completion_calls) == int(case != 'wrong-executable')
+    assert len(invocations) == 1 and len(completion_calls) == int(case in ('complete', 'finalization-refused'))
 
 
 @pytest.mark.parametrize('previous', ['accepted', 'budget'])

@@ -22,7 +22,7 @@ def sha(data):
 
 
 class ModelReportProjectionTests(unittest.TestCase):
-    def model_request(self, *, diagnostic=False, media="application/json", token_check=False):
+    def model_request(self, *, diagnostic=False, media="application/json", token_check=False, readable_media=None):
         root = Path(self.enterContext(TemporaryDirectory()))
         backend = FixtureBackend()
         native, config, agent = setup(root / "spark", backend)
@@ -48,6 +48,8 @@ class ModelReportProjectionTests(unittest.TestCase):
                 task["tests"][0]["check"] = "tokens_present"
             task["deliverables"] = dict(raw_samples=True, sections=["setup", "results", "deviations"],
                                         files=[{"name": "spark-manifest.json", "media_type": media}])
+            if readable_media:
+                task["deliverables"]["files"].append({"name": "report.md", "media_type": readable_media})
             return task
 
         with patch.object(mailbox_fixture, "task_for", with_deliverables), \
@@ -57,7 +59,7 @@ class ModelReportProjectionTests(unittest.TestCase):
         return manager, agent, backend, request, worker
 
     def test_requested_sections_and_raw_samples_survive_http_and_manager_custody(self):
-        manager, agent, backend, request, worker = self.model_request()
+        manager, agent, backend, request, worker = self.model_request(readable_media="text/markdown")
         rid = request["request_id"]
         worker.step(rid)
         self.assertTrue(agent.once(), manager.mailbox.thread(rid)["state"])
@@ -76,27 +78,88 @@ class ModelReportProjectionTests(unittest.TestCase):
                          {"input_tokens": [2], "output_tokens": [1], "latency_s": [0.125]})
         stored = {r["name"]: manager.store.artifact_bytes("project", r["artifact_id"])
                   for r in result["report"]["files"]}
+        sender = stored["report.md"]
+        sender_ref, = (ref for ref in envelope["files"] if ref["name"] == "report.md")
+        self.assertEqual(sender_ref["media_type"], "text/markdown")
+        self.assertEqual((sender_ref["size"], sender_ref["sha256"]), (len(sender), sha(sender)))
+        for expected in ('Synthetic execution', 'Experiment verdict **pass**', '0.125', 'Receiving-side validation'):
+            self.assertIn(expected, sender.decode())
         manifest = json.loads(stored["spark-manifest.json"])
         index, ref = next((i, r) for i, r in enumerate(manifest["artifacts"])
                           if r["name"].endswith("/response.json"))
         raw = stored[f"artifact-{index:04d}"]
         self.assertEqual((len(raw), sha(raw)), (ref["size"], ref["sha256"]))
         self.assertEqual(json.loads(raw)["response"]["content"], "OK")
+        from jiuwenswarm.factory.lab_report_custody import export_received_report
+        output = Path(self.enterContext(TemporaryDirectory()))
+        early = output / 'before-custody'
+        export_received_report(manager, 'project', rid, early)
+        self.assertIn('no stored custody receipt', (early / 'report.md').read_text())
+        self.assertFalse((early / 'spark-custody.json').exists())
         ack = receive_spark_report(manager, "project", rid, request)
         worker.step(rid)
         self.assertEqual(agent.journal.get(request["attempt_id"])["receipt_sha256"], ack["receipt_sha256"])
         self.assertEqual(backend.launches, 1)
-        # The native receipt verifier requires the immutable, original attachment list.
-        # Derive the readable copy from those same Factory-owned bytes after custody.
-        from jiuwenswarm.factory.lab_report_custody import export_received_report
-        dest = Path(self.enterContext(TemporaryDirectory())) / 'received'
+        dest = output / 'received'
         export_received_report(manager, 'project', rid, dest)
         rendered = (dest / 'report.md').read_text()
+        custody = manager.store.artifact_bytes('project', rid + ':spark-custody.json')
+        self.assertEqual((dest / 'spark-custody.json').read_bytes(), custody)
+        self.assertEqual((dest / 'files' / 'report.md').read_bytes(), sender)
+        self.assertEqual(json.loads(custody)['receipt']['readable_sha256'], sha(sender))
+        self.assertEqual(json.loads(custody)['ack'], ack)
+        self.assertIn('[Spark custody receipt](spark-custody.json)', rendered)
         for expected in ('Synthetic execution', 'offline-fixture', 'latency_s', '0.125',
                          'output_tokens', 'response.json', 'valid=true', 'pass'):
             self.assertIn(expected, rendered)
         self.assertEqual(json.loads((dest / 'report.json').read_bytes()), body)
         self.assertEqual((dest / 'files' / f"artifact-{index:04d}").read_bytes(), raw)
+        with patch("jiuwenswarm.factory.lab_report_markdown.render", return_value="Updated receipt view\n"):
+            self.assertEqual(receive_spark_report(manager, 'project', rid, request), ack)
+            later = output / 'after-upgrade'
+            export_received_report(manager, 'project', rid, later)
+            self.assertEqual((later / 'files' / 'report.md').read_bytes(), sender)
+            self.assertIn("Updated receipt view", (later / 'report.md').read_text())
+        self.assertEqual(backend.launches, 1)
+
+    def test_native_markdown_must_match_execution_before_custody(self):
+        from jiuwenswarm.factory.store import NotFound
+
+        manager, agent, backend, request, worker = self.model_request()
+        rid = request["request_id"]
+        worker.step(rid)
+        self.assertTrue(agent.once())
+        with patch("jiuwenswarm.lab_agent.muk_worker.native_markdown", return_value=b"Wrong measurement\n"):
+            worker.step(rid)
+        with self.assertRaisesRegex(ValueError, "Markdown differs"):
+            receive_spark_report(manager, "project", rid, request)
+        with self.assertRaises(NotFound):
+            manager.store.read_artifact("project", rid + ":spark-custody.json")
+        self.assertEqual(backend.launches, 1)
+
+    def test_older_envelope_without_optional_markdown_is_still_retrievable(self):
+        from jiuwenswarm.factory.lab_report_custody import export_received_report
+
+        manager, agent, _, request, worker = self.model_request()
+        rid = request["request_id"]
+        worker.step(rid)
+        self.assertTrue(agent.once())
+        original_post = worker.lab.mailbox.post
+
+        def older_sender(request_id, sender, kind, body, files=()):
+            if kind == "report":
+                files = [ref for ref in files if ref["name"] != "report.md"]
+                body = dict(body, files=[ref for ref in body["files"] if ref["name"] != "report.md"])
+            return original_post(request_id, sender, kind, body, files)
+
+        with patch.object(worker.lab.mailbox, "post", side_effect=older_sender):
+            worker.step(rid)
+        receive_spark_report(manager, 'project', rid, request)
+        dest = Path(self.enterContext(TemporaryDirectory())) / 'original'
+        receipt = export_received_report(manager, 'project', rid, dest)
+        self.assertTrue(receipt['valid'])
+        self.assertIn('valid=true', (dest / 'report.md').read_text())
+        self.assertFalse((dest / 'files' / 'report.md').exists())
 
     def test_native_token_check_round_trip_and_missing_evidence(self):
         for ids, verdict in (([0], "pass"), ([], "incomplete")):

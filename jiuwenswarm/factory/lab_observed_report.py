@@ -14,6 +14,7 @@ VERSION = 'mimo-engine-memory-delivery-smoke'
 RUNTIME = 'runtime-observation.json'
 RAW = 'execution-response.json'
 MAX_OBSERVATION = 4 << 20
+MODE_EXTENSION = 'factory.observed-evidence-v1'
 
 
 def _object(value):
@@ -103,6 +104,16 @@ def observed_checks(package):
         'tokens_present', 'version_memory_bound'}
 
 
+def seal_evidence_mode(package):
+    """Bind the requested evidence mode before the Manager hashes a new smoke package."""
+    task = package['lab_task']
+    if not package.get('release') or not observed_checks(package) or 'spark.agent-v1' in task.get('extensions', {}):
+        return
+    mode = task.setdefault('extensions', {}).setdefault(MODE_EXTENSION, 'real')
+    if mode not in ('real', 'synthetic'):
+        raise ValueError(f'lab_task/extensions/{MODE_EXTENSION}: expected real or synthetic')
+
+
 def required_token_count(package, spec):
     """A generation cap is distinct from a contractual exact output count."""
     expected = spec.get('expect', {})
@@ -134,9 +145,11 @@ def _story(package, launch, spec, run, raw):
             isinstance(t, str) and (t == target or str(PurePosixPath(t) / str(model.get('name'))) == target) for t in targets
     ) or not any(arg in ('-m', '--model') and path == target for arg, path in zip(argv, argv[1:])):
         errors.append('runtime/model/target: loaded path is not bound to sealed model argument and read-only mount')
+    real = (package['lab_task'].get('extensions', {}).get(MODE_EXTENSION) == 'real'
+            or run.get('evidence_mode') == 'real')
     if run.get('state') == 'completed':
         for field in ('engine_started', 'model_loaded', 'inference_ran'):
-            if field in run and run[field] is not True:
+            if (field in run or real) and run.get(field) is not True:
                 errors.append(f'runtime/{field}: recorded lifecycle does not support a completed inference')
     if run.get('ready') is not True:
         errors.append('runtime/ready: model readiness not observed')
@@ -158,12 +171,14 @@ def _story(package, launch, spec, run, raw):
     answer = _object(raw.get('response'))
     if raw.get('error'):
         errors.append('response/error: runner reported an error')
-    if 'http_status' in raw and not _same(raw['http_status'], 200):
-        errors.append('response/http_status: native completion HTTP request failed')
-    usable_response = not raw.get('error') and ('http_status' not in raw or _same(raw['http_status'], 200))
-    if 'response_body_base64' in raw:
+    status_required = real or 'http_status' in raw
+    usable_response = not raw.get('error')
+    if status_required and not _same(raw.get('http_status'), 200):
+        usable_response = False
+        errors.append('response/http_status: missing or unsuccessful native completion HTTP status')
+    if real or 'response_body_base64' in raw:
         try:
-            body = base64.b64decode(raw['response_body_base64'], validate=True)
+            body = base64.b64decode(raw.get('response_body_base64'), validate=True)
             if not _same(_load(body, 'native completion body'), answer):
                 raise ValueError('different parsed content')
         except (ValueError, TypeError, RecursionError):
@@ -229,9 +244,12 @@ def build_observed_report(package, request_id, lab, admission, files):
     arms = list(task['arms'])
     arm = arms[0] if len(arms) == 1 else ''
     errors, launch = _runtime(package, request_id, run, raw, arm, spec)
-    bound_invocation = not errors
     if len(arms) != 1 or len(specs) != 1:
         errors.append('lab_task: this evidence describes one arm and one request')
+    mode = task.get('extensions', {}).get(MODE_EXTENSION)
+    if mode is not None and run.get('evidence_mode') != mode:
+        errors.append(f'runtime/evidence_mode: required {mode} evidence for this request')
+    bound_invocation = not errors
     version_probe = 'version_memory_bound' in required and (
         'tokens_present' not in required or '--version' in launch.get('argv', []))
     projector = _version if version_probe else _story
@@ -246,7 +264,7 @@ def build_observed_report(package, request_id, lab, admission, files):
         issues.append('contract/measurement/protocol: this capture cannot establish the additional measurement protocol')
     if protocol.get('repeats', 1) != 1:
         issues.append('contract/measurement/protocol/repeats: this record covers only one invocation')
-    if errors:
+    if not bound_invocation:
         samples = {}
     errors.extend(issues)
     results, checks, skipped = [], [], []
@@ -306,6 +324,8 @@ def build_observed_report(package, request_id, lab, admission, files):
                   f"Sealed manifest {_object(engine.get('manifest')).get('digest', 'unavailable')}. "
                   f"Runner-reported manifest {run.get('manifest_digest', 'unavailable')}. "
                   f"Effective argv, mounts, resources and timestamps are recorded in {RUNTIME}.")
+    if mode:
+        setup_text += f" The sealed request requires {mode} execution evidence."
     if check_id == 'tokens_present':
         model = _object(run.get('model'))
         setup_text += f" Runner-reported model {model.get('name', 'unavailable')}, SHA-256 {model.get('sha256', 'unavailable')}."

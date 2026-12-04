@@ -288,12 +288,20 @@ def _ready(call, cid, base):
     try:
         wire = call('exec', cid, 'curl', '--silent', '--noproxy', '*', '--max-time', '2', '--max-filesize', '4096',
                     '--write-out', '\\n%{http_code}', base + '/health')
-        body, status = wire.rsplit(b'\n', 1)
-        return status == b'200' and json.loads(body).get('status') == 'ok'
     except CommandError as exc:
         if exc.returncode in (7, 28):
             return False
         raise
+    try:
+        body, status = wire.rsplit(b'\n', 1)
+        if status != b'200':
+            return False
+        health = json.loads(body)
+    except (ValueError, RecursionError):
+        raise WorkerError('Engine health endpoint returned an invalid response') from None
+    require(isinstance(health, dict) and isinstance(health.get('status'), str),
+            'Engine health response must contain a status string')
+    return health['status'] == 'ok'
 
 
 def cleanup(invocation, files):

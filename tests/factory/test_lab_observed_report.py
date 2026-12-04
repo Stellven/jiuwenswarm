@@ -1,4 +1,5 @@
 """Synthetic reporting fixtures. These bytes and receipts were never produced by Spark."""
+import base64
 import hashlib
 import json
 
@@ -7,6 +8,7 @@ import pytest
 from jiuwenswarm.factory import lab_observed_report as observed
 from jiuwenswarm.factory.lab_manager import admission_problems, report_problems, verdict_of
 from jiuwenswarm.factory.release import digest_of, launch_section, pack_identity
+from test_lab_http import server  # noqa: F401 -- authenticated mailbox for report round trips
 
 STORY = 'studio-pinned-build-spark-acceptance'
 VERSION = 'mimo-engine-memory-delivery-smoke'
@@ -50,6 +52,7 @@ def fixture(kind=STORY):
     package = dict(package_id='labpkg-synthetic', origin={'task_id': 'synthetic-task'},
                    lab_task=dict(lab_task_id='synthetic-lab', tests=[dict(id='smoke', check=check, measure=list(metrics),
                                  arms=['candidate'], requests=['smoke'])], arms=dict(candidate=dict(subject='engine')),
+                                 extensions={observed.MODE_EXTENSION: 'synthetic'},
                                  deliverables=dict(raw_samples=True, sections=['setup', 'results', 'deviations'])),
                    contract=dict(id=kind, sha256=hashlib.sha256(wire(contract)).hexdigest(), document=contract),
                    release=dict(digest=digest_of(release), document=release))
@@ -170,6 +173,26 @@ def test_version_probe_passes_without_checkpoint():
     assert doc['results'][0]['samples'] == [17 << 20]
 
 
+@pytest.mark.parametrize('missing', [None, 'engine_started', 'model_loaded', 'inference_ran',
+                                     'http_status', 'response_body_base64'])
+def test_manager_requires_native_response_and_lifecycle_for_real_execution(missing):
+    def capture(pkg, run, raw):
+        pkg['lab_task']['extensions'][observed.MODE_EXTENSION] = 'real'
+        run['evidence_mode'] = 'real'  # Simulate what the deployed sender claims.
+        raw.update(http_status=200, response_body_base64=base64.b64encode(wire(raw['response'])).decode())
+        if missing in run:
+            del run[missing]
+        elif missing is not None:
+            del raw[missing]
+
+    pkg, report, files = build(change=capture)
+    assert (verdict_of(report) == 'pass') == (missing is None)
+    assert not observed.validate_observed_report(report, pkg, lambda name, limit: files[name])
+    if missing:
+        report['checks'][0]['verdict'] = 'pass'
+        assert observed.validate_observed_report(report, pkg, lambda name, limit: files[name])
+
+
 def test_extra_profiling_request_is_preserved_and_not_claimed():
     def request_nsys(pkg, run, raw):
         pkg['lab_task']['tests'].append(dict(id='nsys', arms=['candidate'], measure=['trace_count']))
@@ -226,40 +249,51 @@ def test_engine_non_json_error_retains_bytes():
     assert '503' in observed.render_report(report, pkg, files)
 
 
-@pytest.mark.parametrize('case', ['accepted', 'independent-rejection', 'count-only', 'startup-failed',
-                                  'large-diagnostic', 'renamed-forged-pass', 'renamed-accepted'])
-def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, case):
-    """Real compose, transfer, admission, producer CLI, mailbox and Store; synthetic engine/response."""
+def dispatch_observed_smoke(store, tmp_path, monkeypatch, *, kind=STORY, contract_id=STORY,
+                            hardware=False, mailbox_url=None, send_key='synthetic-smoke'):
     from jiuwenswarm.factory.lab_agent import LabAgent
     from jiuwenswarm.factory.lab_manager import LabManager
     from test_lab_manager import build as successful_test_build
     from test_lab_release import EXECUTABLE, oci_layout
 
-    pkg, _, run, raw = fixture()
-    name = 'synthetic-stories'
-    contract_id = 'different-model-completion' if case.startswith('renamed-') else STORY
-    weights = tmp_path / 'stories260K.gguf'
-    weights.write_bytes(b'Synthetic fixture for testing evidence transfer only.\n')
-    model = dict(name=weights.name, size=weights.stat().st_size, sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
+    pkg, _, run, raw = fixture(kind)
+    name = 'synthetic-stories' if kind == STORY else 'synthetic-version'
+    pack = []
     contract = pkg['contract']['document']
-    contract['subject']['model']['files'] = [model]
+    if kind == STORY:
+        weights = tmp_path / 'stories260K.gguf'
+        weights.write_bytes(b'Synthetic fixture for testing evidence transfer only.\n')
+        model = dict(name=weights.name, size=weights.stat().st_size, sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
+        contract['subject']['model']['files'] = [model]
+        run['model'] = dict(model, target='/fixture.gguf')
+        pack.append(weights)
     contract['contract_id'] = contract_id
     contract_file = tmp_path / 'contract.json'
     contract_file.write_bytes(wire(contract))
     store.create_task(dict(task_id=name, objective='Test smoke report transport', contract_id=str(contract_file)))
-    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', mailbox_url or str(tmp_path / 'mailbox'))
+    if mailbox_url:
+        from test_lab_http import FACTORY, LAB as agent_credential, remote
+        monkeypatch.setenv('FACTORY_LAB_TOKEN', FACTORY)
+        monkeypatch.setenv('FACTORY_LAB_CACHE', str(tmp_path / 'factory-cache'))
+        lab_mailbox = remote(mailbox_url, agent_credential, tmp_path, 'agent')
     manager = LabManager(store, route='mailbox')
-    agent = LabAgent(manager.mailbox, LAB['name'], LAB['kind'], 'spark-gb10', state=tmp_path / 'lab-state')
+    agent = LabAgent(lab_mailbox if mailbox_url else manager.mailbox, LAB['name'], LAB['kind'], 'spark-gb10',
+                     state=tmp_path / 'lab-state')
     exe = hashlib.sha256(EXECUTABLE).hexdigest()
     task = pkg['lab_task']
-    task.update(schema='factory.lab-task/1', purpose='Request one Stories completion and verify all 12 generated tokens against their native IDs and emitted bytes.',
+    if hardware:
+        del task['extensions']  # Normal production composition defaults to hardware evidence.
+    purpose = ('Request one Stories completion and verify all 12 generated tokens against their native IDs and emitted bytes.'
+               if kind == STORY else 'Run the checkpoint-free version and memory probe.')
+    task.update(schema='factory.lab-task/1', purpose=purpose,
                 contract=dict(id=contract_id), subjects=dict(engine=dict(kind='native_build', identity=dict(executable_sha256=exe),
                     build_attempt_id=successful_test_build(store, name, exe))))
     layout = oci_layout(tmp_path / 'image')
-    sealed = manager.release(name, pack_files=[weights], engine=dict(oci_layout=str(layout), platform='linux/arm64',
+    sealed = manager.release(name, pack_files=pack, engine=dict(oci_layout=str(layout), platform='linux/arm64',
         executable=dict(path='/opt/llamacpp/llama-server', sha256=exe)), launch={'candidate': run['launch']})
     package_id = manager.compose(name, task, release=sealed['release_digest'])['package_id']
-    rid = manager.send(name, package_id, 'synthetic-smoke')['request_id']
+    rid = manager.send(name, package_id, send_key)['request_id']
     assert [entry['request_id'] for entry in agent.inbox()] == [rid]
     agent.accept(rid)
     admission = agent.admit(rid, verify=True)
@@ -267,8 +301,18 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
     package = agent.mailbox.package(rid)
     run.update(request_id=rid, package_id=package_id, release_digest=admission['release_digest'],
                contract_sha256=admission['contract_sha256'], manifest_digest=admission['image']['manifest_digest'],
-               config_digest=admission['image']['config_digest'], executable_sha256=exe,
-               model=dict(model, target='/fixture.gguf'))
+               config_digest=admission['image']['config_digest'], executable_sha256=exe)
+    return manager, agent, package, admission, run, raw
+
+
+@pytest.mark.parametrize('case', ['accepted', 'independent-rejection', 'count-only', 'startup-failed',
+                                  'large-diagnostic', 'renamed-forged-pass', 'renamed-accepted'])
+def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, case, server):
+    """Real compose, transfer, admission, producer CLI, mailbox and Store; synthetic engine/response."""
+    contract_id = 'different-model-completion' if case.startswith('renamed-') else STORY
+    manager, agent, package, admission, run, raw = dispatch_observed_smoke(
+        store, tmp_path, monkeypatch, contract_id=contract_id, mailbox_url=server[0], send_key=case)
+    name, rid = package['origin']['task_id'], run['request_id']
     if case in ('count-only', 'renamed-forged-pass'):
         raw['response'].pop('completion_probabilities')
         raw['response']['tokens'] = []
@@ -306,8 +350,8 @@ def test_smoke_report_command_to_manager_receipt(store, tmp_path, monkeypatch, c
             problem = 'results: differs from linked execution evidence'
         assert problem in agent.check_report(rid, report, paths)
         # A separate external publisher can post directly. The receiving Manager must catch this too.
-        refs = [manager.mailbox.attach(rid, paths[row['name']], row['name'], row['media_type']) for row in report['files']]
-        message = manager.mailbox.post(rid, 'lab', 'report', report, refs)
+        refs = [agent.mailbox.attach(rid, paths[row['name']], row['name'], row['media_type']) for row in report['files']]
+        message = agent.mailbox.post(rid, 'lab', 'report', report, refs)
         receipt = manager.report(name, rid)
         assert receipt['report_message_id'] == message['id'] and not receipt['valid']
         assert problem in receipt['problems']
@@ -386,6 +430,42 @@ def test_missing_token_evidence_is_reported_as_unproven():
     assert doc['outcome'] == 'partial' and doc['checks'][0]['verdict'] == 'not_run'
     assert doc['results'][0]['samples'] == [12]
     assert 'Returned native IDs: 0' in doc['sections']['results']
+
+
+@pytest.mark.parametrize('supplied_mode', [None, 'unknown', 'synthetic'])
+def test_receiving_manager_enforces_sealed_hardware_mode(store, tmp_path, monkeypatch, supplied_mode):
+    """Use synthetic inputs to exercise the real receiver with missing hardware observations."""
+    manager, agent, pkg, adm, run, raw = dispatch_observed_smoke(store, tmp_path, monkeypatch, hardware=True)
+    assert pkg['lab_task']['extensions'][observed.MODE_EXTENSION] == 'real'
+    rid = run['request_id']
+    for name in ('engine_started', 'model_loaded', 'inference_ran', 'evidence_mode'):
+        del run[name]
+    if supplied_mode is not None:
+        run['evidence_mode'] = supplied_mode
+    files = {observed.RUNTIME: wire(run), observed.RAW: wire(raw)}
+    report = observed.build_observed_report(pkg, rid, LAB, adm, files)
+    assert not report['results'] and verdict_of(report) == 'incomplete'
+    details = report['checks'][0]['detail']
+    for key in ('evidence_mode', 'engine_started', 'model_loaded', 'inference_ran', 'http_status', 'response_body_base64'):
+        assert key in details
+    refs = []
+    for ref in report['files']:
+        path = tmp_path / ref['name']
+        path.write_bytes(files[ref['name']])
+        refs.append(manager.mailbox.attach(rid, path, ref['name'], ref['media_type']))
+    if supplied_mode is None:
+        # An old sender could produce a schema-complete pass from this limited evidence.
+        # The receiver uses its own sealed package, including the hardware requirement.
+        legacy = dict(pkg, lab_task=dict(pkg['lab_task'], extensions={}))
+        report = observed.build_observed_report(legacy, rid, LAB, adm, files)
+        assert verdict_of(report) == 'pass' and not report_problems(report, pkg)
+    manager.mailbox.post(rid, 'lab', 'report', report, refs)
+    receipt = manager.report(pkg['origin']['task_id'], rid)
+    assert receipt['valid'] == (supplied_mode is not None)
+    if supplied_mode is None:
+        assert any('evidence_mode' in p for p in receipt['problems'])
+    else:
+        assert receipt['report']['verdict'] == 'incomplete'
 
 
 def test_version_exit_failure_independent_of_missing_memory_sample():

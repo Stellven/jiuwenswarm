@@ -7,6 +7,7 @@ selection and acceptance. These pure functions neither authorize work nor post m
 from __future__ import annotations
 
 import hashlib
+from importlib.util import find_spec
 import json
 import math
 from statistics import fmean
@@ -27,6 +28,16 @@ FACTORY_STATISTICS = {"fraction_correct": "ratio", "fraction_identical_to_first"
 
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _has_readable_reports():
+    """The pinned, pre-M2 Factory has neither receiving-side validation nor a Markdown renderer."""
+    if find_spec("jiuwenswarm.factory.lab_report_markdown") is not None:
+        return True
+    from jiuwenswarm.factory import lab_manager
+
+    require(not hasattr(lab_manager, "return_problems"), "Current Factory installation is missing its report renderer")
+    return False
 
 
 def dispatch_ids(package, idempotency_key):
@@ -147,11 +158,14 @@ def _native_plan(package, message, contract_bytes, idempotency_key):
         unknown_sections = set(wanted.get("sections", [])) - REPORT_SECTIONS
         require(not unknown_sections, f"lab_task/deliverables/sections: unsupported {sorted(unknown_sections)}")
         for row in wanted.get("files", []):
-            require(row["name"] in ("spark-report.json", "spark-manifest.json"),
+            require(row["name"] in ("spark-report.json", "spark-manifest.json", "report.md"),
                     f"lab_task/deliverables/files: unsupported file {row['name']!r}")
-            media = row.get("media_type", "application/json")
-            require(isinstance(media, str) and media.lower() == "application/json",
-                    f"lab_task/deliverables/files/{row['name']}/media_type: this attachment is application/json")
+            allowed = ("text/markdown", "text/plain") if row["name"] == "report.md" else ("application/json",)
+            media = row.get("media_type", allowed[0])
+            require(isinstance(media, str) and media.lower() in allowed,
+                    f"lab_task/deliverables/files/{row['name']}/media_type: expected {' or '.join(allowed)}")
+            if row["name"] == "report.md":
+                require(_has_readable_reports(), "The approved Markdown deliverable requires the M2 reporting modules")
     cases = ext["cases"]
     if len(task["tests"]) != len(cases):
         raise ValueError("incomplete test plan")
@@ -640,6 +654,28 @@ def _match_samples(row, case, source, series):
         valid = False
     require(valid, f"{where}: saved samples differ from the native observation")
     return samples
+
+
+def native_markdown_media(package, request):
+    """Use a readable document for sealed model runs and explicitly requested deliverables."""
+    task = package["lab_task"]
+    if CONTROL in task.get("extensions", {}):
+        return None
+    for ref in task.get("deliverables", {}).get("files", []):
+        if ref["name"] == "report.md":
+            return ref.get("media_type", "text/markdown")
+    if package.get("release") and request["cases"][0]["adapter"] != probe_contract.ADAPTER and _has_readable_reports():
+        return "text/markdown"
+    return None
+
+
+def native_markdown(body, package, native, manifest, open_artifact):
+    """Render the sender's view from the completed Factory envelope and native evidence."""
+    from jiuwenswarm.factory.lab_report_markdown import native_response_reader, render
+
+    files = {"spark-manifest.json": canonical(manifest), "spark-report.json": canonical(native)}
+    reader = native_response_reader(manifest, body["files"], lambda _, ref: open_artifact(ref), received=False)
+    return render(body, package, files, native_response=reader).encode("utf-8")
 
 
 def factory_report(package, native_request, report, manifest, *, control_evidence=None, open_artifact=None):

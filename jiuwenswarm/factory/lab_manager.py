@@ -829,6 +829,8 @@ class LabManager:
                                      format=contract_view(contract)['format'], document=dict(contract)))
         if document:
             package['release'] = dict(digest=release, document=document, fetch=dict(blobs='lab-manager'))
+            from .lab_observed_report import seal_evidence_mode
+            seal_evidence_mode(package)
         from .muse_q2_pack import REPORT_SECTION, accepted_pack, require_release
         if expected := accepted_pack(self.store, task, contract, node_id):
             package['compiled_q2_pack'] = require_release(expected, (package.get('release') or {}).get('document'),

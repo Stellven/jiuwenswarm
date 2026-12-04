@@ -133,7 +133,11 @@ class RealMailboxTests(unittest.TestCase):
             self.muk.admission(self.request_id)["release_digest"], body["report"]["release_digest"]
         )
         manifest = self.agent.evidence.manifest(self.attempt)
-        self.assertEqual(len(body["report"]["files"]), len(manifest["artifacts"]) + 1)
+        names = {ref["name"] for ref in body["report"]["files"]}
+        readable = importlib.util.find_spec("jiuwenswarm.factory.lab_report_markdown") is not None
+        self.assertIn("spark-manifest.json", names)
+        self.assertEqual("report.md" in names, readable)
+        self.assertEqual(len(names), len(manifest["artifacts"]) + 1 + int(readable))
         for row in body["report"]["files"]:
             data = self.manager.store.artifact_bytes(self.task_id, row["artifact_id"])
             self.assertEqual(len(data), row["size"])
@@ -151,6 +155,30 @@ class RealMailboxTests(unittest.TestCase):
         self.assertEqual(self.agent.journal.get(self.attempt)["transfer_state"], "retired")
         self.assertFalse(self.agent.once())
         self.assertEqual(self.backend.launches, 1)
+
+    def test_required_markdown_is_admitted_only_by_a_factory_with_readable_reports(self):
+        from deploy.lab_agent import mailbox_fixture
+
+        original = mailbox_fixture.task_for
+
+        def require_markdown(native, contract):
+            task = original(native, contract)
+            task.setdefault("deliverables", {})["files"] = [{"name": "report.md", "media_type": "text/markdown"}]
+            return task
+
+        with patch.object(mailbox_fixture, "task_for", side_effect=require_markdown):
+            self.send()
+        self.step()
+        thread = self.thread()
+        if importlib.util.find_spec("jiuwenswarm.factory.lab_report_markdown") is None:
+            self.assertEqual(thread["state"], "rejected")
+            self.assertIn("requires the M2 reporting modules", thread["messages"][-1]["body"]["reason"])
+            self.assertEqual(self.backend.launches, 0)
+        else:
+            self.assertIn(thread["state"], {"accepted", "running"})
+            self.assertTrue(self.agent.once())
+            self.step()
+            self.assertIn("report.md", [ref["name"] for ref in self.thread()["messages"][-1]["files"]])
 
     def test_report_response_lost_after_publication(self):
         self.send()

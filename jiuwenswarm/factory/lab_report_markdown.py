@@ -1,4 +1,5 @@
 """Technical report views of the existing Factory report and its captured evidence."""
+import hashlib
 import json
 import re
 from datetime import datetime
@@ -43,6 +44,33 @@ def _file(name, received):
 def _observation(files, name):
     data = files.get(name)
     return json.loads(data) if data is not None else {}
+
+
+def native_response_reader(manifest, report_files, open_attachment, *, received):
+    """Resolve a native response to its authenticated Factory attachment and relative link."""
+    artifacts = {row['name']: (f'artifact-{i:04d}', row) for i, row in enumerate(manifest.get('artifacts', []))}
+    files = {row['name']: row for row in report_files}
+
+    def read(location):
+        if location not in artifacts:
+            return None, None
+        name, ref = artifacts[location]
+        if any(files.get(name, {}).get(key) != ref[key] for key in ('sha256', 'size')):
+            return None, None
+        link = _file(name, received)
+        if ref['size'] > 1 << 20:
+            return link, None
+        with open_attachment(name, ref) as stream:
+            data = stream.read(ref['size'] + 1)
+        if len(data) != ref['size'] or hashlib.sha256(data).hexdigest() != ref['sha256']:
+            raise ValueError('Native response differs from its authenticated attachment')
+        try:
+            response = json.loads(data)
+        except (UnicodeError, ValueError, RecursionError):
+            response = None
+        return link, response if isinstance(response, dict) else None
+
+    return read
 
 
 def _duration(start, end):
@@ -258,7 +286,7 @@ def _coverage(lines, report, package, native, observed, native_response):
 
 def render(report, package, files, receipt=None, native_response=None):
     """Render facts from parsed, correlated Store or producer evidence; no model call."""
-    from .lab_observed_report import RAW, RUNTIME, STORY, observed_checks
+    from .lab_observed_report import MODE_EXTENSION, RAW, RUNTIME, STORY, observed_checks
     run, raw = _observation(files, RUNTIME), _observation(files, RAW)
     native = _observation(files, 'spark-report.json')
     backend = native.get('runtime', {}).get('backend')
@@ -274,6 +302,9 @@ def render(report, package, files, receipt=None, native_response=None):
     lines = [f'# {scope} — {title}', '', '## 1. Summary and scope', '',
              package.get('lab_task', {}).get('purpose') or 'The Lab request defines the workload.',
              f"Recorded outcome **{report['outcome']}**. Experiment verdict **{verdict_of(report)}**."]
+    required_mode = package.get('lab_task', {}).get('extensions', {}).get(MODE_EXTENSION)
+    if required_mode:
+        lines.append(f'The Manager required {code(required_mode)} execution evidence in the sealed request.')
     if mode == 'synthetic':
         lines.append('The fixture supplied the runtime observations. The lifecycle flags describe a simulation. No hardware performance was measured.')
     elif mode != 'real':

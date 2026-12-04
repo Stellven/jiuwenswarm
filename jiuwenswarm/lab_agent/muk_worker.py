@@ -22,7 +22,8 @@ from . import control_evidence
 from .assets import digest, valid_id
 from .docker_backend import _inspect
 from .evidence import MANIFEST, manifest_digest
-from .factory_bridge import EXTENSION, dispatch_ids, factory_report, prepare_agent_request, to_agent_request
+from .factory_bridge import (EXTENSION, dispatch_ids, factory_report, native_markdown, native_markdown_media,
+                             prepare_agent_request, to_agent_request)
 from .journal import _sync_dir, check_name
 from .policy import pinned_image
 from .probe_contract import MODE as PROBE_MODE, local_image_id, probe_architecture
@@ -345,22 +346,33 @@ class SparkMailboxWorker:
             package, request, native, manifest, control_evidence=sidecar,
             open_artifact=lambda ref: evidence.open_artifact(attempt, ref["name"]),
         )
-        if sidecar is not None:
+        filled = self.lab.complete_report(rid, body, body["files"])
+        readable_media = native_markdown_media(package, request)
+        markdown = None
+        if readable_media is not None:
+            markdown = native_markdown(filled, package, native, manifest,
+                                       lambda ref: evidence.open_artifact(attempt, ref["name"]))
+            ref = dict(name="report.md", size=len(markdown), sha256=hashlib.sha256(markdown).hexdigest(),
+                       media_type=readable_media)
+            body["files"].append(ref)
+            filled["files"].append(ref)
+        if sidecar is not None or markdown is not None:
             from .muk_receiver import _check_budget
 
             _check_budget(body["files"], request["budgets"]["evidence_bytes"])
         # Validate the projected report and admission before sending any large attachment.
-        filled = self.lab.complete_report(rid, body, body["files"])
         problems = report_problems(filled, package) or admission_problems(filled, package, rid)
         if problems:
             raise ValueError("Factory report validation: " + "; ".join(problems[:4]))
+        requested_types = {ref["name"]: ref["media_type"] for ref in
+                           package["lab_task"].get("deliverables", {}).get("files", []) if "media_type" in ref}
         refs = []
         for i, expected in enumerate(body["files"]):
-            if expected["name"] == control_evidence.FILENAME:
+            if expected["name"] in (control_evidence.FILENAME, "report.md"):
                 stream = tempfile.TemporaryFile()
-                stream.write(sidecar)
+                stream.write(sidecar if expected["name"] == control_evidence.FILENAME else markdown)
                 stream.seek(0)
-                media = "application/json"
+                media = expected.get("media_type", "application/json")
             elif expected["name"] == "spark-manifest.json":
                 stream = os.fdopen(
                     os.open(evidence.directory(attempt) / MANIFEST, os.O_RDONLY | os.O_NOFOLLOW), "rb"
@@ -377,7 +389,7 @@ class SparkMailboxWorker:
                         rid,
                         Path(f"/proc/self/fd/{stream.fileno()}"),
                         expected["name"],
-                        media,
+                        requested_types.get(expected["name"], media),
                         sha256=expected["sha256"],
                     )
                 except RemoteError:

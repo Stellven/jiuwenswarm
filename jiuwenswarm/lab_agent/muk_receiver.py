@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import control_evidence, profile_binding
 from .evidence import MAX_ENTRIES, MAX_METADATA
-from .factory_bridge import factory_report
+from .factory_bridge import factory_report, native_markdown, native_markdown_media
 from .journal import canonical, check_digest, check_name
 from .service import verify_received_report
 
@@ -63,7 +63,7 @@ def _check_budget(refs, limit):
     if any(name not in files or files[name][1] > MAX_METADATA for name in metadata):
         raise ValueError("missing or oversized Spark report or manifest")
     evidence_bytes = sum(size for name, (_, size) in files.items() if name != "spark-manifest.json")
-    if len(files) > MAX_ENTRIES + 1 or evidence_bytes > limit:
+    if len(files) > MAX_ENTRIES + 1 + int("report.md" in files) or evidence_bytes > limit:
         raise ValueError("Spark evidence exceeds the approved inventory or byte budget")
 
 
@@ -171,6 +171,8 @@ def _post_custody(manager, task_id, request_id, record, ack):
 
 def verified_spark_receipt(manager, task_id, native_request, result, message):
     """Check the accepted factory projection against the approved request and stored raw evidence."""
+    from jiuwenswarm.factory.store import NotFound
+
     request_id = native_request["request_id"]
     if result.get("valid") is not True or result.get("state") != "reported":
         raise ValueError(f"factory did not accept the report: {result.get('problems', [])}")
@@ -219,6 +221,16 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
             open_artifact=lambda ref: (objects / ref["sha256"]).open("rb"),
         )
         body = dict(envelope["body"])
+        requested_files = package["lab_task"].get("deliverables", {}).get("files", [])
+        if "report.md" not in files and any(ref["name"] == "report.md" for ref in requested_files):
+            raise ValueError("Required Agent Markdown is missing from the returned evidence")
+        if "report.md" in files:
+            media = native_markdown_media(package, native_request)
+            if media is None or not any(ref["name"] == "report.md" and ref.get("media_type") == media
+                                        for ref in message["files"]):
+                raise ValueError("Unexpected Agent Markdown attachment or media type")
+            readable_sha, size = files["report.md"]
+            projected["files"].append(dict(name="report.md", sha256=readable_sha, size=size))
         if _inventory(projected.pop("files")) != files or _inventory(body.pop("files")) != files:
             raise ValueError("native manifest and factory attachment inventories differ")
         if package.get("release"):
@@ -227,6 +239,19 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
         if body != projected:
             raise ValueError("factory report differs from the native Spark projection")
         verify_received_report(native_request, report, manifest, objects)
+        if "report.md" in files:
+            # Reconstruct once on the receiving host. A durable receipt pins the original sender
+            # bytes across renderer upgrades and lost ACKs.
+            try:
+                previous = json.loads(store.artifact_bytes(task_id, request_id + ":spark-custody.json"))
+            except NotFound:
+                markdown = native_markdown(envelope["body"], package, report, manifest,
+                                           lambda ref: (objects / ref["sha256"]).open("rb"))
+                if (hashlib.sha256(markdown).hexdigest(), len(markdown)) != files["report.md"]:
+                    raise ValueError("Stored Agent Markdown differs from the native execution evidence") from None
+            else:
+                if previous["receipt"].get("readable_sha256") != files["report.md"][0]:
+                    raise ValueError("Stored Agent Markdown differs from its original custody receipt")
         capture = None
         binding = package["lab_task"].get("extensions", {}).get(profile_binding.EXTENSION)
         if binding and report["execution_outcome"] == "completed":
@@ -242,6 +267,8 @@ def verified_spark_receipt(manager, task_id, native_request, result, message):
     )
     if capture is not None:
         receipt["verified_capture"] = capture
+    if "report.md" in files:
+        receipt["readable_sha256"] = files["report.md"][0]
     if sidecar is not None:
         receipt["control_evidence_sha256"] = hashlib.sha256(sidecar).hexdigest()
     return receipt

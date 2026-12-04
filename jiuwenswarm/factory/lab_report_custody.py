@@ -50,6 +50,31 @@ def _copy_artifact(store, task, artifact_id, ref, directory):
     return path
 
 
+def _export_spark_custody(store, task, rid, package, evidence_id, refs, directory):
+    """Export the Manager's native verification record separately from its schema receipt."""
+    from ..lab_agent.journal import canonical as spark_bytes
+    try:
+        data = store.artifact_bytes(task, rid + ':spark-custody.json')
+    except NotFound:
+        return 'Native Spark evidence verification has no stored custody receipt for this request.'
+    record = json.loads(data)
+    verified, ack = record['receipt'], record['ack']
+    expected = dict(request_id=rid, evidence_id=evidence_id,
+                    attempt_id=package['lab_task']['extensions']['spark.agent-v1']['attempt_id'],
+                    package_sha256=hashlib.sha256(spark_bytes(package)).hexdigest(),
+                    manifest_sha256=refs['spark-manifest.json']['sha256'],
+                    report_sha256=refs['spark-report.json']['sha256'], schema='spark-agent.muk-receipt/1')
+    if 'report.md' in refs:
+        expected['readable_sha256'] = refs['report.md']['sha256']
+    if (any(verified.get(key) != value for key, value in expected.items()) or
+            ack != dict(schema='spark-agent.ack/1', attempt_id=verified['attempt_id'],
+                        manifest_sha256=verified['manifest_sha256'],
+                        receipt_sha256=hashlib.sha256(spark_bytes(verified)).hexdigest())):
+        raise ValueError('Stored Spark custody receipt differs from this request or its attachments')
+    (directory / 'spark-custody.json').write_bytes(data)
+    return 'The Manager independently verified the stored native evidence. [Spark custody receipt](spark-custody.json).'
+
+
 def _write_view(manager, task, rid, directory):
     store = manager.store
     receipt, envelope = _stored_receipt(manager, task, rid)
@@ -109,26 +134,13 @@ def _write_view(manager, task, rid, directory):
     (directory / 'report.json').write_text(canonical(report), encoding='utf-8')
     (directory / 'package.json').write_text(canonical(package), encoding='utf-8')
     manifest = json.loads(observations.get('spark-manifest.json', b'{}'))
-    attachments = {ref['name']: (f'artifact-{i:04d}', ref)
-                   for i, ref in enumerate(manifest.get('artifacts', []))}
-
-    def native_response(location):
-        if location not in attachments:
-            return None, None
-        name, ref = attachments[location]
-        received = refs.get(name, {})
-        if received.get('sha256') != ref['sha256'] or received.get('size') != ref['size']:
-            return None, None
-        link = f'[{name}](files/{name})'
-        if ref['size'] > 1 << 20:
-            return link, None  # Keep the complete attachment on disk.
-        try:
-            response = json.loads((dest / name).read_bytes())
-        except (UnicodeError, ValueError, RecursionError):
-            response = None
-        return link, response if isinstance(response, dict) else None
-
+    from .lab_report_markdown import native_response_reader
+    native_response = native_response_reader(manifest, report['files'], lambda name, _: (dest / name).open('rb'),
+                                             received=True)
     markdown = render_report(report, package, observations, receipt, native_response=native_response)
+    if 'spark-manifest.json' in observations and 'spark-report.json' in observations:
+        custody = _export_spark_custody(store, task, rid, package, receipt['evidence_id'], refs, directory)
+        markdown += '\n' + custody + '\n'
     (directory / 'report.md').write_text(markdown, encoding='utf-8')
     return receipt
 
