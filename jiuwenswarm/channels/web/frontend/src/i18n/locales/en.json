@@ -5504,6 +5504,8 @@
         "dependsOn": "Depends on {{nodes}}",
         "none": "no preceding nodes",
         "states": {
+          "dependencies": "Waiting for dependencies",
+          "finalized": "Final admitted",
           "pending": "Waiting",
           "ready": "Ready",
           "running": "Running",

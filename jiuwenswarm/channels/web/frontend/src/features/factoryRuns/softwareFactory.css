@@ -622,6 +622,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-transform: capitalize;
   font-size: 13px;
   font-weight: 600;
 }

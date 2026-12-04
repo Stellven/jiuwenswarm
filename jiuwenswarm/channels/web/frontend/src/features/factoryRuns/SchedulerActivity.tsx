@@ -22,7 +22,8 @@ export function SchedulerActivity({ runId, nodes, selectedId, running }: {
   const { t } = useTranslation();
   const [data, setData] = useState<ScheduledRunActivity>();
   const [loadError, setLoadError] = useState(false);
-  const [all, setAll] = useState(false);
+  const [allScope, setAllScope] = useState<string>();
+  const all = allScope === selectedId;
 
   useEffect(() => {
     let cancelled = false;
@@ -68,11 +69,11 @@ export function SchedulerActivity({ runId, nodes, selectedId, running }: {
           </p>
           <div className="planner-btn-row">
             <button className="planner-btn" type="button" aria-pressed={!all} disabled={!selected}
-              onClick={() => setAll(false)} data-testid="sf-activity-node">
-              {selected?.title || selectedId || t(`${k}.node`)}
+              onClick={() => setAllScope(undefined)} data-testid="sf-activity-node">
+              {selected?.node_id.replace(/[_-]/g, ' ') || t(`${k}.node`)}
             </button>
             <button className="planner-btn" type="button" aria-pressed={all}
-              onClick={() => setAll(true)} data-testid="sf-activity-all">{t(`${k}.all`)}</button>
+              onClick={() => setAllScope(selectedId)} data-testid="sf-activity-all">{t(`${k}.all`)}</button>
           </div>
           {actual.length > 0 && (
             <div className="sf-activity-calls" data-testid="sf-actual-ccs">

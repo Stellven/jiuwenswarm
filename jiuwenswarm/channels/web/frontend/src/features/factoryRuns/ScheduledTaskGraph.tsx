@@ -47,6 +47,8 @@ export function ScheduledTaskGraph({ nodes, selectedId, onSelect }: {
   const arrowId = useId();
   const { height, width, positions } = useMemo(() => arrangeGraph(nodes), [nodes]);
 
+  const completed = new Set(nodes.filter((node) => node.state === 'done').map((node) => node.node_id));
+
   if (!nodes.length) return null;
 
   return (
@@ -62,13 +64,14 @@ export function ScheduledTaskGraph({ nodes, selectedId, onSelect }: {
                 <path d="M 0 0 L 9 5 L 0 10 z" fill="currentColor" />
               </marker>
             </defs>
-            {nodes.flatMap((node) => node.depends_on.map((dependency) => {
+            {nodes.flatMap((node) => node.depends_on.map((dependency, index) => {
               const from = positions.get(dependency);
               const to = positions.get(node.node_id);
               if (!from || !to) return null;
               const x1 = from.x + nodeWidth;
               const y1 = from.y + nodeHeight / 2;
-              const y2 = to.y + nodeHeight / 2;
+              const incomingOffset = (index + 1) * (nodeHeight - 20) / (node.depends_on.length + 1);
+              const y2 = to.y + 10 + incomingOffset;
               const x2 = to.x - 3;
               const lead = columnGap / 2;
               const d = to.x - x1 > columnGap
@@ -81,7 +84,12 @@ export function ScheduledTaskGraph({ nodes, selectedId, onSelect }: {
           </svg>
           {nodes.map((node) => {
             const { x, y } = positions.get(node.node_id)!;
-            const state = node.hold ? 'held' : node.state ?? 'pending';
+            const planned = node.depends_on.some((id) => !completed.has(id)) ? 'dependencies'
+              : node.finalized ? 'finalized' : 'pending';
+            const state = node.hold ? 'held' : !node.state || node.state === 'proposed' ? planned : node.state;
+            const label = node.title && node.title.length <= 34
+              ? node.title
+              : node.node_id.replace(/[_-]/g, ' ');
             const statusClass = state === 'done' ? 'is-good' : state === 'failed' || state === 'blocked'
               ? 'is-bad' : state === 'held' ? 'is-warn' : state === 'running' || state === 'ready' ? 'is-info' : '';
             return (
@@ -94,7 +102,7 @@ export function ScheduledTaskGraph({ nodes, selectedId, onSelect }: {
                 })}
                 onClick={() => onSelect(node.node_id)}>
                 <span className="sf-taskgraph-node-label" title={node.title || node.node_id}>
-                  {node.title || node.node_id.replace(/_/g, ' ')}
+                  {label}
                 </span>
                 <span className={`planner-badge ${statusClass}`}>
                   {t(`softwareFactory.scheduler.taskGraph.states.${state}`, { defaultValue: state })}
