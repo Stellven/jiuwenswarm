@@ -2,7 +2,7 @@ schema: intent.contract/2
 contract: {id: mimo-mxfp4-spark-improve, version: 1, state: draft}
 basis:
   request: {sha256: 0fe7620c0927fdc2e3d90d858063afdcc606d17323265891f85ccc00fd3f3b13, origin: Request text taken verbatim from the title of spec/mimo-mxfp4-on-dgx-spark/target (2026-12-03).}
-  target: {spec: spec/mimo-mxfp4-on-dgx-spark/target, sha256: de7e838988dcfb4b1ed4486adb01000f0934fb851ecf8566ac8519ab5421dd45, checked: 'cannot be finalised (blocking 1, non-blocking 1)'}
+  target: {spec: spec/mimo-mxfp4-on-dgx-spark/target, sha256: 387991958e42449d355a4335f29ee940c31c7c46b54dd39e146f7b8b0efe434a, checked: 'cannot be finalised (blocking 1, non-blocking 1)'}
   node_types: {draft: '0.9', sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
   written_by: {agent: intent-compiler, assembler: intent_compile.py (v5.2), instructions: SKILL.md, review: none run}
 objective:
@@ -160,7 +160,7 @@ obligations:
   verdict: {opinion: Recorded as a reviewed opinion once the implementation and change description exist; not an automated pass/fail verdict., reviewer: engine code reviewer, who_could_automate: adding automated tests per declared invariant}
   depends_on: [O2]
 measurement:
-  workload: {from: spec/mimo-mxfp4-on-dgx-spark/target#contract.workload, status: reported, definition: 'One Spark, identical MXFP4 bytes and prompt tokens, t=tb=12, np=1, ctx=4096, seed 1234, greedy, no fit or repack. A/B arms use matched lengths and order with at least 3 warm repetitions per measured arm.'}
+  workload: {from: spec/mimo-mxfp4-on-dgx-spark/target#contract.workload, status: proposed, definition: 'One Spark, identical MXFP4 bytes and prompt tokens, t=tb=12, np=1, ctx=4096, seed 1234, greedy, no fit or repack. A/B arms use matched lengths and order with at least 3 warm repetitions per measured arm.'}
   arms:
   - {id: reference, is: 'the engine at the pinned revision, unchanged', settings: The pinned engine with its unchanged settings for the target workload.}
   - {id: changed, is: the engine with the change in effect, settings: 'The improved engine using placement, caching, or scheduling changes.'}
@@ -171,33 +171,33 @@ measurement:
       quantity: memory_budget
       kind: pass_fail
       polarity: lower_is_better
-      status: reported
+      status: proposed
       definition: {pool: mem0, unit: GB, unit_basis: binary, accounting_boundary: 'The Spark engine cgroup, including charged file cache, with swap disabled.'}
       state: {value: 108, unit: GB}
     c-context:
       quantity: context_length
       kind: pass_fail
       polarity: higher_is_better
-      status: reported
+      status: proposed
       definition: {unit: tokens}
       state: {value: 4096, unit: tokens}
     c-ttft:
       quantity: ttft
       kind: report
       polarity: lower_is_better
-      status: reported
+      status: proposed
       definition: {timing_start: 'Spark streaming request submission, after model load and fixture prime.', timing_end: The first non-empty generated token arrives., workload: 'Paired identical 128, 512, and 2048-token prompts after a controlled prime. Compare fresh prompt and exact-prefix reuse separately.'}
     c-decode:
       quantity: decode_rate
       kind: report
       polarity: higher_is_better
-      status: reported
+      status: proposed
       definition: {includes_first_token: false, workload: 'Same paired Spark requests, up to 64 generated tokens.'}
     c-peak:
       quantity: peak_memory
       kind: report
       polarity: lower_is_better
-      status: reported
+      status: proposed
       definition: {pool: mem0, accounting_boundary: 'The same engine cgroup as c-mem, with host available-memory telemetry.', workload: 'Whole run including startup, prime, cold diagnostic, and warm pairs.'}
   reference_evidence: 'none comparable (4 stored run(s) on llama.cpp/hw/dgx-spark: 0 comparable (fail model, requirement, revision, settings; stored models: UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS)))'
 open:
