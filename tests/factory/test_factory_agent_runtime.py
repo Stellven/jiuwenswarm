@@ -89,6 +89,7 @@ def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path
 
     scripted, calls = model_api
     mailbox = tmp_path / 'mailbox'
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(mailbox))
     task_id = 'native-delivery'
     preliminary = dict(node_id='deliver', kind='deliver', stage='preliminary',

@@ -29,6 +29,7 @@ type Props = {
   graph?: GraphModel | null;
   replay?: GraphReplay;
   initialMode?: Mode;
+  showMetadata?: boolean;
 } & ({ value: unknown; source?: never } | { value?: never; source: string });
 
 const PAGE_SIZE = 48;
@@ -296,7 +297,7 @@ function Pagination({
   );
 }
 
-export function DataViewer({ name, file, source, value, graph, replay, initialMode }: Props) {
+export function DataViewer({ name, file, source, value, graph, replay, initialMode, showMetadata = true }: Props) {
   const { label, lang } = useViewerLabels();
   const locale = useMemo(
     () => ({
@@ -358,7 +359,7 @@ export function DataViewer({ name, file, source, value, graph, replay, initialMo
               </button>
             ))}
           </div>
-          <EvidenceMetadata file={file} size={size} />
+          {showMetadata && <EvidenceMetadata file={file} size={size} />}
         </header>
         {'issue' in document && document.issue && (
           <p className="evidence-muted" role="status" data-testid="factory-runs-data-issue">
