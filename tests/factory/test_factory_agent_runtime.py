@@ -140,7 +140,10 @@ def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path
 
     def last_output(request):
         messages = [row['content'] for row in request['messages'] if row['role'] == 'tool']
-        receipt = json.loads(ast.literal_eval(messages[-1])[0]['text'])
+        try:
+            receipt = json.loads(messages[-1])
+        except json.JSONDecodeError:
+            receipt = json.loads(ast.literal_eval(messages[-1])[0]['text'])
         assert receipt['state'] == 'succeeded', receipt.get('diagnostics')
         return receipt['outputs']['result']
 

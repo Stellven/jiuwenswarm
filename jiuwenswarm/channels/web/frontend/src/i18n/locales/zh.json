@@ -5269,6 +5269,8 @@
   },
   "softwareFactory": {
     "taskView": {
+      "openTask": "打开任务",
+      "plannerGraphJson": "查看计划器任务图 JSON",
       "recent": "最近任务",
       "newest": "最新优先",
       "new": "新建任务",

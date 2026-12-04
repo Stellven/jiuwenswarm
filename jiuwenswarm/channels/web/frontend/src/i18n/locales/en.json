@@ -5273,10 +5273,12 @@
   },
   "softwareFactory": {
     "taskView": {
+      "openTask": "Open task",
+      "plannerGraphJson": "View Planner graph JSON",
       "recent": "Recent tasks",
       "newest": "Newest first",
       "new": "New task",
-      "created": "Opened",
+      "created": "Created",
       "viewPlan": "View original plan",
       "viewRecord": "View run record",
       "jsonLoading": "Loading JSON…",

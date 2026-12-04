@@ -5,6 +5,7 @@ import {
   intentApi, schedulerApi, type IntentDetail, type ScheduledRunDetail, type SchedulerInputPlan,
 } from './softwareFactoryApi';
 import { factoryTaskHref, type FactoryTaskTab } from './softwareFactoryNav';
+import { InlineJsonEvidence } from './views/InlineJsonEvidence';
 import { GraphViewer } from './views/GraphViewer';
 import { detectGraph } from './views/graphModel';
 
@@ -113,6 +114,8 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
           {plan?.status.error && <p role="alert">{plan.status.error}</p>}
           {plan?.verification?.passed && <p>{t(`${k}.planVerified`)}</p>}
           {graph && <div className="factory-planner-graph"><GraphViewer graph={graph} /></div>}
+          {planGraph && <InlineJsonEvidence key={plan?.id ?? intentId} label={t(`${k}.plannerGraphJson`)}
+            load={async () => planGraph} testId="sf-inline-planner-json" />}
           {plan?.node_contracts && <details>
             <summary>{t(`${k}.contract`)}</summary>
             <pre className="sf-code-block">{JSON.stringify(plan.node_contracts, null, 2)}</pre>

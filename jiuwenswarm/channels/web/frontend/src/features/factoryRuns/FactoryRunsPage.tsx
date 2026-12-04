@@ -48,6 +48,8 @@ import { capsuleApi, type CapsuleCard } from './cc/capsuleApi';
 import { useCapsuleCopy } from './cc/copy';
 import { capsuleHref, runFilesHref, runHref, type FactoryEntry } from './cc/navigation';
 import { useCapsuleResource } from './cc/useCapsuleResource';
+import { factoryTaskHref } from './softwareFactoryNav';
+import { schedulerApi } from './softwareFactoryApi';
 import { hasStaticRun, staticBuild } from './staticData';
 import './factoryRuns.css';
 
@@ -149,6 +151,19 @@ function FactoryReplay({ entry, engineViewer }: FactoryRunsProps) {
   const [focusedRecordId, setFocusedRecordId] = useState(entry?.record);
   const nodeEvidenceSection = useRef<HTMLDivElement>(null);
   const [runStatus, setRunStatus] = useState<{ id: string; run_state?: RunStateRecord; controls?: Controls }>();
+  const [taskHref, setTaskHref] = useState<string>();
+  const detailRunId = detail?.run.id;
+  useEffect(() => {
+    let active = true;
+    setTaskHref(undefined);
+    if (detailRunId) {
+      void schedulerApi.runs().then(({ runs }) => {
+        const row = runs.find((run) => run.run_id === detailRunId);
+        if (row && active) setTaskHref(factoryTaskHref(row.source_intent_id ?? row.run_id, 'scheduler'));
+      }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [detailRunId]);
   // Demo build: light theme only. The scoped dark palette had unreadable
   // text on several surfaces, so the page no longer follows the OS setting.
   const appearance = 'light';
@@ -714,6 +729,9 @@ function FactoryReplay({ entry, engineViewer }: FactoryRunsProps) {
                     : [detail.stack, records.tasks?.map(({ component_cc, capability_cc }) => [component_cc, capability_cc])]}
                 />}
               </div>
+              {taskHref && <a className="planner-btn" href={taskHref} data-testid="sf-open-task-from-story">
+                {t('softwareFactory.taskView.openTask')}
+              </a>}
               {isLiveHome && !isTerminalDemo && (
                 <label className="factory-live">
                   <input

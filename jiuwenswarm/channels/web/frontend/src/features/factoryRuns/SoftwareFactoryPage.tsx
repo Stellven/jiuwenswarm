@@ -50,6 +50,7 @@ import {
 import { SchedulerActivity } from './SchedulerActivity';
 import { SoftwareFactoryTaskList } from './SoftwareFactoryTaskList';
 import { SoftwareFactoryTaskView } from './SoftwareFactoryTaskView';
+import { InlineJsonEvidence } from './views/InlineJsonEvidence';
 import { ScheduledTaskGraph } from './ScheduledTaskGraph';
 import './factoryRuns.css';
 import './planner/planner.css';
@@ -2037,15 +2038,9 @@ function SchedulerStage({
                           Stage 1-2 footage.jsonl
                         </a>
                       )}
-                      <a
-                        href={schedulerApi.runRecordUrl(detail.run_id)}
-                        className="planner-btn is-primary"
-                        style={{ padding: '4px 9px', fontSize: 11.5 }}
-                        data-testid="sf-audit-link-run-record"
-                      >
-                        <Download size={12} aria-hidden />
-                        factory.run-record/2
-                      </a>
+                      <InlineJsonEvidence key={detail.run_id} label={t('softwareFactory.taskView.viewRecord')}
+                        load={() => schedulerApi.runRecord(detail.run_id)} download={schedulerApi.runRecordUrl(detail.run_id)}
+                        testId="sf-audit-link-run-record" />
                     </div>
                   </div>
 
