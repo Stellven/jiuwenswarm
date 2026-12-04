@@ -495,12 +495,9 @@ def bind_dispatch(host, task_id, graph_node):
     expected = proposal['cc_releases']
     if frozen is None:
         roots = capsule_roots(selected_catalog(host, task_id, node_id))
-        candidate = resolver.dispatch_binding(host, task_id, node_id, ccs_roots=roots)
-        if {cc: item['release'] for cc, item in candidate['releases'].items()} != expected:
-            raise ValueError(f'Node {node_id}: capsule release changed after finalization')
-        frozen = resolver.freeze_binding(host, task_id, node_id, ccs_roots=roots, by='scheduler dispatch')
-    else:
-        resolver.require_binding_current(host, task_id, node_id, frozen)
+        return resolver.freeze_binding(host, task_id, node_id, ccs_roots=roots, by='scheduler dispatch',
+                                       expected_releases=expected)
+    resolver.require_binding_current(host, task_id, node_id, frozen)
     if {cc: item['release'] for cc, item in frozen['releases'].items()} != expected:
         raise ValueError(f'Node {node_id}: dispatch capsule pins differ from the scheduler final')
     return frozen
@@ -508,7 +505,7 @@ def bind_dispatch(host, task_id, graph_node):
 
 def next_work(host, task_id):
     """The nodes that can run now and why the others cannot. Pure read."""
-    from .node_check import effective_spec, outputs_of, pending
+    from .node_check import _decision_state, effective_spec, node_verification_progress, outputs_of, pending
     from .scheduler_actions import fix_progress, latest_failure, run_end
     task = host.get_task(task_id)
     graph = _graph(host, task_id)
@@ -572,7 +569,9 @@ def next_work(host, task_id):
         except ValueError as exc:
             waiting[key] = str(exc)
             continue
-        if is_finalized(contracts, node) and node['state'] != 'failed':
+        finalized = is_finalized(contracts, node)
+        frozen = None
+        if finalized and node['state'] != 'failed':
             try:  # the admitted final, and the binding it was dispatched on, must still hold (pure read)
                 resolver = _final_binding()
                 resolver.require_final(host, task_id, key, purpose='dispatch')
@@ -601,17 +600,21 @@ def next_work(host, task_id):
                         authority_ceiling=contract_node.get('authority_ceiling', {}),
                         hands_to=contract_node['hands_to'],
                         **({'briefing': contract_node['briefing']} if contract_node.get('briefing') else {}))
-            if is_finalized(contracts, node):
+            if finalized:
                 if failure := latest_failure(host, task_id, node):
                     waiting[key] = 'awaiting scheduler repair: ' + failure['reason']
                     continue
-                repairs = fix_progress(host, task_id, node, contract_node)
-                if repairs['findings']:
-                    item['capsule_repairs'] = repairs
-                from .scheduler_actions import worker_brief_for
-                said = worker_brief_for(host, task_id, node)
-                if said:  # the scheduler's brief for this attempt: what failed, what to change, which method
-                    item['worker_brief'] = said
+                progress = (node_verification_progress(node, spec, frozen, _decision_state(host, task_id, node))
+                            if frozen and spec and 'ccs' in spec else None)
+                if progress:
+                    item['node_verification'] = progress
+                else:
+                    repairs = fix_progress(host, task_id, node, contract_node)
+                    if repairs['findings']:
+                        item['capsule_repairs'] = repairs
+                    from .scheduler_actions import worker_brief_for
+                    if said := worker_brief_for(host, task_id, node):
+                        item['worker_brief'] = said
         if node['state'] == 'failed':
             waiting[key] = 'failed: ' + (node['reason'] or 'revise or supersede it')
             continue
@@ -634,7 +637,8 @@ def brief(work):
     return dict(graph_rev=work['graph_rev'], done=work['done'], waiting=work['waiting'],
                 runnable=[{k: item[k] for k in ('node_id', 'kind', 'objective', 'outputs', 'done_blocked_by', 'bound_ccs',
                                                  'helpful_ccs', 'inputs', 'limits_left', 'hands_to', 'briefing',
-                                                 'worker_brief', 'final_contract', 'capsule_checks', 'verifier', 'capsule_repairs', 'actor_kits') if k in item}
+                                                 'worker_brief', 'final_contract', 'capsule_checks', 'verifier',
+                                                 'capsule_repairs', 'node_verification', 'actor_kits') if k in item}
                           for item in work['runnable']],
                 **({'to_finalize': [i['node_id'] for i in work['to_finalize']]} if work.get('to_finalize') else {}))
 

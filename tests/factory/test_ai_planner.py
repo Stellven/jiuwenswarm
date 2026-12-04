@@ -263,7 +263,7 @@ def test_shipped_task_inputs_and_catalog(tmp_path):
     assert req.problems(standalone_task_input()) == []
     compose = req.load(COMPOSE_INPUT)
     assert req.input_id(compose) == '6-compose-ttft-features'
-    assert len(req.obligations_list(compose)) == 28
+    assert len(req.obligations_list(compose)) == 27
     # Legacy JSON extension and factory.task-input/1 payload must be explicitly rejected
     legacy_file = tmp_path / 'legacy.json'
     legacy_file.write_text(json.dumps({'format': 'factory.task-input/1', 'task_id': 'old'}), encoding='utf-8')
@@ -384,7 +384,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     }
     assert [g['part'] for g in sel_gap['missing_capabilities']] == ['residency-policy']
     gap = sel_gap['missing_capabilities'][0]
-    assert {'O2', 'O7', 'O10'} <= set(gap['obligations'])
+    assert {'O1', 'O6', 'O9'} <= set(gap['obligations'])
     nearest_ids = [n['capsule'] for n in gap['nearest_existing_ccs']]
     assert 'engine.build_expert_weight_cache' in nearest_ids
     assert 'engine.expert_weight_residency_builder' in nearest_ids
@@ -399,7 +399,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     parked = asyncio.run(ai_planner.synthesize(compose, async_dir, invoke=must_not_call))
     assert parked['state'] == 'awaiting_cc'
     assert parked['missing_capabilities'] == ['residency-policy']
-    assert {'O2', 'O7', 'O10'} <= set(parked['blocked_obligations'])
+    assert {'O1', 'O6', 'O9'} <= set(parked['blocked_obligations'])
     cc_req = json.loads((async_dir / 'cc_request.json').read_text(encoding='utf-8'))
     assert cc_req['schema'] == 'factory.cc-request/1'
     assert cc_req['gaps'][0]['part'] == 'residency-policy'

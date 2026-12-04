@@ -15,7 +15,8 @@
 * Capsule sign-off and node verdict histories by node, including pinned release identities;
 * ``machine``: the machine state file and the job queue (this task's attempts and the shared jobq);
 * ``capsules``: for each capsule the scheduler may bind, its cc.yaml, docs (SKILL.md and its skill and method
-  materials), verification units, file list and where this run bound it before.
+  materials), capability audiences and result fields, eligible checker rows by output, verification units, file list
+  and where this run bound it before.
 
 Every file and record is bounded (``FILE_CHARS``, ``RECORD_CHARS``); a cut one says so and names the call that
 reads it whole: ``factory.scheduler.capsule`` for capsule files, ``factory.scheduler.evidence`` for records. The
@@ -184,23 +185,76 @@ def _verification_scope(cc_id, documents):
                     f'Read the listed material with factory.scheduler.capsule {{"id": "{cc_id}", "path": "<file>"}}.')
 
 
-def capsule_view(cc_id, entry, file_chars=FILE_CHARS):
+def _checker_tool_rows(declaration, roles, node, release):
+    from .node_contract import candidate_input_problem
+    from .node_check import RetiredVerifier, _require_active_release
+
+    prior = {(output, row['tool']): row for bound in node.get('ccs', []) if bound['cc'] == declaration['id']
+             for row in bound['checker']['tools'] for output in row['outputs']}
+    result = {out['name']: [] for out in node['outputs']}
+    for capability, role in roles.items():
+        if role['for'] != 'checker':
+            continue
+        if release:
+            try:
+                _require_active_release(release, capability)
+            except RetiredVerifier:
+                continue
+        tool = f'{declaration["id"]}.{capability}'
+        gives = declaration['capabilities'][capability].get('gives', {})
+        for out in node['outputs']:
+            name = out['name']
+            row = prior.get((name, tool), dict(tool=tool, outputs=[name]))
+            # Stage-less tool rows require a done verdict. Staged rows may use verified.
+            if ('done' in gives or row.get('stage') and 'verified' in gives) and not candidate_input_problem(
+                    out['kind'], dict(row, verifier=tool), declaration):
+                result[name].append(row)
+    return result
+
+
+def capsule_view(cc_id, entry, file_chars=FILE_CHARS, *, node=None, summary=False):
     """One capsule as the scheduler reads it in the brief."""
+    from jiuwenswarm.ccv2.roles import read_audience_roles
+    from .cc_declaration import parse_declaration
+    from .cc_roles import release_kit
+
     folder = ccs_root() / entry['folder']
     how = 'Read it whole with factory.scheduler.capsule {"id": "%s", "path": "%s"}.'
-    import yaml
     text = _read_text(folder / 'cc.yaml')
-    declaration = yaml.safe_load(text) or {}
-    roles = _roles(folder)
+    declaration = parse_declaration(text) or {}
+    view = dict(entry)
+    try:
+        audience_roles = read_audience_roles(declaration, folder)['capabilities']
+    except ValueError as exc:
+        view['capability_evidence_unavailable'] = str(exc)[:300]
+    else:
+        if node is not None:
+            try:
+                release_kit(declaration, folder, 'checker')
+            except ValueError as exc:
+                view['checker_binding_unavailable'] = str(exc)[:300]
+            else:
+                view['checker_tools_by_output'] = _checker_tool_rows(declaration, audience_roles, node, entry.get('release'))
+        if not summary:
+            qualified = set(entry['capabilities']) if entry.get('release') else None
+            view['capability_evidence'] = {
+                name: dict(actor=role['for'] in ('actor', 'both') and (qualified is None or name in qualified),
+                           checker=role['for'] in ('checker', 'both'),
+                           result_fields=list(declaration['capabilities'][name].get('gives') or {}))
+                for name, role in audience_roles.items()
+            }
     units = _verification(folder, declaration)
-    view = dict(entry, cc_yaml=dict(path='cc.yaml', **_cut_text(text, max(file_chars, 2000), how % (cc_id, 'cc.yaml'))),
+    if scope := _verification_scope(cc_id, units):
+        view['declared_verification_scope'] = scope
+    if summary:
+        return dict(view, reading=f'Read the capsule with factory.scheduler.capsule {{"id": "{cc_id}"}}.')
+    roles = _roles(folder)
+    view.update(cc_yaml=dict(path='cc.yaml', **_cut_text(text, max(file_chars, 2000), how % (cc_id, 'cc.yaml'))),
                 materials={name: dict(path=m.get('path'), role=roles.get(name, 'unlisted'))
                            for name, m in (declaration.get('materials') or {}).items() if isinstance(m, dict)},
                 verification_units=_unit_names(units),
                 verification={path: _bounded(doc, max(file_chars, 2000), how % (cc_id, path)) for path, doc in units.items()},
                 files=_files(folder)[:LIST_LIMIT])
-    if scope := _verification_scope(cc_id, units):
-        view['declared_verification_scope'] = scope
     docs = []
     for relative in doc_paths(folder, declaration):
         try:
@@ -678,42 +732,26 @@ def _registration_scope(host, task_id, pin):
     return scope
 
 
-def _capsules(known, eligible, used, file_chars, *, advisory=False, detail=None, summaries=None):
-    import yaml
-    from .cc_declaration import parse_declaration
-
+def _capsules(known, eligible, used, file_chars, node=None, summaries=None, *, advisory=False, detail=None):
     out = {}
     summaries = {} if summaries is None else summaries
     for cc, entry in known.items():
         outside_shortlist = bool(eligible and cc not in eligible)
         if outside_shortlist and not advisory:
             continue
-        advisory_summary = outside_shortlist and cc not in used
-        if advisory_summary or (detail is not None and cc not in detail):
-            if cc not in summaries:
-                item = {key: entry[key] for key in ('version', 'purpose', 'capabilities', 'capability_roles',
-                                                     'role_evidence_gap', 'qualification_scope', 'performance_scope',
-                                                     'release', 'registration')
-                        if key in entry}
-                if advisory_summary:
-                    item.update(entry)
-                item['reading'] = f'Read the capsule with factory.scheduler.capsule {{"id": "{cc}"}}.'
-                folder = ccs_root() / entry['folder']
-                try:
-                    declaration = parse_declaration(_read_text(folder / 'cc.yaml')) or {}
-                    scope = _verification_scope(cc, _verification(folder, declaration))
-                except (OSError, ValueError, yaml.YAMLError, AttributeError):
-                    scope = {}
-                if scope:
-                    item['declared_verification_scope'] = scope
-                summaries[cc] = item
+        summary = (outside_shortlist and cc not in used) or (detail is not None and cc not in detail)
+        if summary and cc in summaries:
             out[cc] = summaries[cc]
             continue
         try:
-            item = capsule_view(cc, entry, file_chars)
+            item = capsule_view(cc, entry, file_chars, node=node, summary=summary)
         except Exception as exc:  # noqa: BLE001 - a broken capsule folder must not stop the brief
-            item = dict(entry, unavailable=str(exc)[:300])
-        item['used_in_this_run'] = used.get(cc, [])
+            item = dict(entry, unavailable=str(exc)[:300],
+                        reading=f'Read the capsule with factory.scheduler.capsule {{"id": "{cc}"}}.')
+        if summary:
+            summaries[cc] = item
+        else:
+            item['used_in_this_run'] = used.get(cc, [])
         out[cc] = item
     return out
 
@@ -748,6 +786,19 @@ def _failure_view(host, task_id, node, contracts):
                             'WHERE task_id=?', (task_id,))
     attempts = [dict(attempt_id=a, kind=k, state=s, started=st, ended=en, result_refs=json.loads(refs or '[]')[:12])
                 for a, k, s, r, st, en, refs in rows if json.loads(r or '{}').get('node_id') == node_id]
+    # A measurement can arrive after the verifier and after the original job result was sealed.
+    # Point the repair session to that evidence without modifying the old verdict or result.
+    if failed:
+        additions = host._db.execute("""
+            SELECT a.producer_attempt, a.artifact_id FROM artifacts a
+            JOIN attempts j ON j.task_id=a.task_id AND j.attempt_id=a.producer_attempt
+            JOIN observations v ON v.task_id=a.task_id AND v.obs_id=?
+            WHERE a.task_id=? AND json_extract(j.request, '$.node_id')=? AND a.created>v.created
+            ORDER BY a.created DESC, a.artifact_id LIMIT 12
+        """, (failed['obs_id'], task_id, node_id))
+        indexed = {attempt['attempt_id']: attempt for attempt in attempts}
+        for producer, artifact_id in additions:
+            indexed[producer].setdefault('evidence_since_check', []).append(artifact_id)
     return dict(current_final=current, draft_final=current, failure=dict(
         failed_check=failed['obs_id'] if failed else None,
         issues=(failed or {}).get('issues', []),
@@ -769,7 +820,8 @@ def _failure_view(host, task_id, node, contracts):
                  + ('; scheduler.reopen {node_id, predecessor, rationale, worker_brief}: reopen one done predecessor '
                     'named in the merge conflict with a brief for its worker (a revised final of this join instead '
                     'runs it with the diffs that apply and hands it the conflicting ones)' if conflict else '')
-                 + '. Retain every criterion and every required capsule check.'),
+                 + '. Retain every prior criterion and every required capsule check. Explain in the worker brief '
+                   'how the available evidence satisfies the affected criteria.'),
         **({'merge_conflict': conflict} if conflict else {})))
 
 
@@ -855,13 +907,14 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
             invocation='The worker calls factory.node_check.start with process.exec; the host runs the contracted '
                        'verifier under these independent grants. Preserve the worker authority ceiling.')
     direct = set(node.get('depends_on', []))
+    checker_node = fixed.get('current_final', prelim)
     capsule_summaries = {}
     for level, (file_chars, record_chars, other_chars) in enumerate(levels):
         history = _history(host, task_id, graph, node, record_chars)
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(known, eligible, used, file_chars, advisory=planner_advice, detail=detail,
+            capsules=_capsules(known, eligible, used, file_chars, node=checker_node, advisory=planner_advice, detail=detail,
                                summaries=capsule_summaries),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
                         brief_chars=budget,
@@ -871,8 +924,12 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                     'factory.scheduler.evidence {"id", "offset"?} reads any record of this task in full.',
             rule='The final contract may be more concrete or stricter than the preliminary one, never weaker. '
                  'Fill every slot, keep every criterion word for word, keep limits at or under the ceiling, '
-                 'bind capsules in ccs, declare checker.tools, and keep the single node verifier. If the preliminary contract cannot be met as written, do not '
-                 'propose; report it as a spec gap.'
+                 'bind capsules in ccs, and keep the single node verifier. For checker.tools, select an eligible row '
+                 'from the capsule\'s checker_tools_by_output for the actual output. Each row has tool (fully qualified '
+                 'capsule ID and capability) and outputs (the output names it checks). Use checker.tools: [] for '
+                 'agent-only sign-off where the contract permits it. Preserve required tool rows and their stage, seal, '
+                 'and input pins. Use the task and capsule materials to establish the stage of any new checker row. '
+                 'If the preliminary contract cannot be met as written, report it as a spec gap.'
                  + (' The native planner capsule shortlist is advice. The catalog includes other binding choices.'
                     if planner_advice else ''),
             # Kept at the top level as in brief 1: refusals of this node, earlier finals and failures of this node
@@ -946,7 +1003,10 @@ def _neighbour_ids(neighbours):
 
 REDUCERS = (
     ('upstream', _upstream_ids),
-    ('capsules', lambda v: {k: {f: c.get(f) for f in ('version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope', 'performance_scope', 'release', 'registration', 'used_in_this_run') if f in c}
+    ('capsules', lambda v: {k: {f: c[f] for f in (
+        'version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope',
+        'performance_scope', 'release', 'registration', 'used_in_this_run', 'checker_tools_by_output',
+        'checker_binding_unavailable') if f in c}
                             for k, c in v.items()}),
     ('performance_context', lambda v: {k: v[k] for k in ('primary_kpi', 'target', 'workload', 'status')
                                      if k in v} | {'report_ids': [r['id'] for r in v.get('reports', [])]}),

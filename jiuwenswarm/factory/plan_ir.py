@@ -54,6 +54,7 @@ PURE_BUILD_ALLOWED_CCS = frozenset({
     'factory.engine_inspector',
     'factory.source_workbench',
 })
+NO_CODE_CHANGE_ANALYSIS_KINDS = frozenset({'measure', 'accept', 'report', 'investigate', 'decide'})
 _ANALYSIS_STOP_TOKENS = frozenset({
     'analysis', 'the', 'and', 'for', 'with', 'from', 'into', 'across', 'engine',
     'model', 'build', 'run', 'runs', 'target', 'spark', 'dgx', 'llama', 'cpp',
@@ -74,6 +75,28 @@ def _match_tokens(raw: str) -> set[str]:
     return {t for t in re.findall(r'[a-z0-9]+', (raw or '').lower()) if len(t) > 2}
 
 
+def is_allowed_no_code_change_cc(
+    capsule_id: str,
+    capsule_entry: dict | None = None,
+    *,
+    step_kind: str | None = None,
+) -> bool:
+    """True when ``capsule_id`` may be bound on a ``no_code_change`` task.
+
+    Capsules that change engine source or compile feature/weight packs stay excluded;
+    read-only ``analysis.*`` measurement instruments are allowed on evaluation/profiling steps.
+    """
+    if capsule_id in PURE_BUILD_ALLOWED_CCS:
+        return True
+    if not isinstance(capsule_id, str) or not capsule_id.startswith('analysis.'):
+        return False
+    if capsule_entry is not None and (capsule_entry.get('builder') or capsule_entry.get('realizable')):
+        return False
+    if step_kind is not None and step_kind not in NO_CODE_CHANGE_ANALYSIS_KINDS:
+        return False
+    return True
+
+
 def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) -> list[str]:
     helpers = ((selection.get('cc_resolution') or {}).get('helper_ccs_by_kind') or {})
     no_code_change = bool(selection.get('no_code_change'))
@@ -88,10 +111,10 @@ def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) 
     req_toks = _match_tokens(reqs_text) - _ANALYSIS_STOP_TOKENS
     bound: list[str] = []
 
-    if not no_code_change and skind in {'measure', 'accept', 'report', 'investigate', 'decide'}:
-        # Check analysis.* / instrumentation helper capsules first if semantically requested
+    if skind in NO_CODE_CHANGE_ANALYSIS_KINDS:
+        # Check read-only analysis.* measurement instruments first when the step asks for that analysis
         for cid, cap in sorted(catalog_capsules.items()):
-            if cap.get('realizable'):
+            if cap.get('realizable') or cap.get('builder'):
                 continue
             if not cid.startswith('analysis.'):
                 continue
@@ -669,11 +692,11 @@ def problems(ir, selection, catalog=None):
                     f'steps/{sid}/kind: {skind!r} modifies source code, which is forbidden when scope.parts has no changed parts'
                 )
             for cid in (step.get('capsules') or []):
-                if isinstance(cid, str) and cid in catalog_capsules and cid not in PURE_BUILD_ALLOWED_CCS:
-                    found.append(
-                        f'steps/{sid}/capsules: {cid!r} is an unrelated feature/analysis capsule; '
-                        f'no-code-change tasks only bind {sorted(PURE_BUILD_ALLOWED_CCS)}'
-                    )
+                if isinstance(cid, str) and cid in catalog_capsules:
+                    if not is_allowed_no_code_change_cc(cid, catalog_capsules[cid], step_kind=skind):
+                        found.append(
+                            f'steps/{sid}/capsules: {cid!r} is a source-changing or disallowed capsule for {skind!r} on a no-code-change task'
+                        )
     if not found and isinstance(steps_raw, list):
         for unit, add in decided.items():
             if not add:

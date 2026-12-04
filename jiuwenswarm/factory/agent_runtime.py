@@ -225,6 +225,8 @@ async def _run(request, mcp_path, role, events, settings):
         'from the specific checker finding and cited source location in the retained checkout. Read '
         'the kit material relevant to that finding. Use the source workbench to '
         'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.')
+    if role == 'actor':
+        instructions += f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     iterations = ACTOR_ITERATIONS if role == 'actor' else 16

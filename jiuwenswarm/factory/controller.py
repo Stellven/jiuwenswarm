@@ -140,7 +140,8 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     # default queue, which the operator's worker does not read.
     for key in ('FACTORY_BRIDGE_DIR', 'FACTORY_HOST_PYTHON', 'FACTORY_JOBQ_BIN', 'JOBQ_DIR', 'FACTORY_LAB_STATE',
                 'FACTORY_YIELD_ON_JOBS', 'FACTORY_BUILD_RECIPE', 'FACTORY_NATIVE_BUILDER_IMAGE',
-                'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_MUSE_DEMO',
+                'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX',
+                'FACTORY_LAB_MANAGER_URL', 'FACTORY_MUSE_DEMO',
                 'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_TIMEOUT', 'FACTORY_REVIEW_MAX_DIFF',
                 'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
         if key in os.environ:
@@ -164,7 +165,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     # Trusted CC tool processes inherit the reviewer configuration without serializing credentials.
     inherited = ['FACTORY_TURN', 'HOME', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'TMP', 'TEMP',
                  'FACTORY_REVIEW_CMD', 'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_API_KEY',
-                 'FACTORY_REVIEW_API_KEY_FILE']
+                 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_LAB_TOKEN_FILE']
     quote = json.dumps
     mcp.write_text('[mcp_servers.cc]\n' + f'command = {quote(sys.executable)}\n'
                    + 'args = ' + json.dumps(args) + '\n'
@@ -438,6 +439,10 @@ class Controller:
         work = next_work(self.store, task['task_id'])
         if work['graph_rev']:
             message['next_work'] = brief(dict(work, runnable=[]))
+            message['scope'] = ('Task coordination. Capsule work for a planned node runs in its scheduler-bound actor '
+                                'session. Use factory.evidence.plan_next to inspect node readiness and '
+                                'factory.node_check.status with the node ID to inspect checks. '
+                                'Treat capsule access errors in this session as session-scope information.')
         needs_context = state.pop('needs_context', False)
         if state['turns'] == 0 or needs_context or self.facade is None:
             if state['turns'] and needs_context:
@@ -459,6 +464,10 @@ class Controller:
         if latest.get('action', {}).get('type') not in TERMINAL or not latest.get('evidence_ids'):
             return False
         if any(a['state'] in ACTIVE | {'unknown'} for a in data['attempts']):
+            return False
+        from . import scheduler_actions as actions
+        if (actions.pending_decisions(self.store, task_id) or actions.failures(self.store, task_id, include_running=True)
+                or actions.repair_turn_after(self.store, task_id, latest['decision_id'])):
             return False
         task = self.store.get_task(task_id)
         if latest['action']['type'] == 'accept':
@@ -739,7 +748,7 @@ class Controller:
                     continue
                 if self._paused(task_id, state):  # before the scheduler agent
                     return self._finish(task_id, state, 'paused')
-                from .scheduler_actions import pending_decisions, retry_check_errors
+                from .scheduler_actions import failures, pending_decisions, retry_check_errors
                 checking, _ = retry_check_errors(self.store, task_id)
                 if checking:
                     if not self._paused(task_id, state):
@@ -798,6 +807,9 @@ class Controller:
                 work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in blocked]
                 if blocked and not work['runnable']:
                     await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
+                    continue
+                if failures(self.store, task_id, include_running=True):
+                    # A review can settle after the Scheduler scan and remove the node from runnable work.
                     continue
                 if work['runnable']:
                     from .parallel_run import serial_node_turn

@@ -117,8 +117,20 @@ def _check(store, task_id, obs):
     # A failed host check may have been submitted without refs.
     refs = {} if refs is None else refs
     found = v.get('found', {})
-    artifacts = dict.fromkeys([*obs['source_artifacts'], *refs.get('artifact_ids', []), *found.get('artifacts', [])])
+    artifacts = dict.fromkeys([*obs['source_artifacts'], *found.get('artifacts', [])])
     ids = [*refs.get('evidence_ids', []), *found.get('evidence_ids', [])]
+    # An actor can cite an observation alongside file receipts. Export its recorded
+    # identity as evidence. Host-owned source and sealed-artifact references stay strict.
+    for ref in refs.get('artifact_ids', []):
+        cited_observation = store._db.execute(
+            "SELECT 1 FROM evidence WHERE task_id=? AND id=? AND type='observation' AND cursor < "
+            "(SELECT cursor FROM evidence WHERE task_id=? AND id=? AND type='observation') "
+            "AND NOT EXISTS (SELECT 1 FROM artifacts WHERE task_id=? AND artifact_id=?)",
+            (task_id, ref, task_id, obs['obs_id'], task_id, ref)).fetchone()
+        if cited_observation:
+            ids.append(ref)
+        else:
+            artifacts.setdefault(ref, None)
     if 'build_attempt_id' in refs:
         ids.append(refs['build_attempt_id'])
     if 'request_id' in refs:

@@ -253,7 +253,7 @@ def _route(store, task_id, capability, packet, inputs):
     if capability.startswith('builder.'):
         from .builder import Builder
         operation = capability.removeprefix('builder.')
-        if operation not in {'submit', 'status', 'cancel', 'result'}:
+        if operation not in {'submit', 'status', 'cancel', 'result', 'inspect_checkout'}:
             raise ValueError('Unknown builder capability')
         # Unwrap only after enforcing the current task's write boundary. Read
         # grants must never allow cancellation or use of another task's build.

@@ -42,13 +42,22 @@ def _resolve_for_task_target(task: dict, target: str) -> str | Path:
         _TASK_CONTRACT_BASES.get((tid, approved)),
         _TASK_LATEST_BASE.get(tid),
         os.environ.get('FACTORY_HOME'),
-        Path.cwd(),
     ):
         if raw_base:
             bp = Path(raw_base).expanduser()
             if bp not in candidate_bases:
                 candidate_bases.append(bp)
 
+    constraints = task.get('constraints') or {}
+    if (isinstance(constraints, dict) and target == constraints.get('contract_revision')
+            and re.fullmatch(r'[A-Za-z0-9_-]+', target)):
+        for base in candidate_bases:
+            candidate = base.resolve() / 'planner_handoff' / 'revisions' / f'{target}.json'
+            if candidate.is_file() and candidate.resolve() == candidate:
+                return candidate
+
+    if Path.cwd() not in candidate_bases:
+        candidate_bases.append(Path.cwd())
     if '/' in target or '\\' in target or target.endswith('.json'):
         p = Path(target)
         if p.is_absolute():

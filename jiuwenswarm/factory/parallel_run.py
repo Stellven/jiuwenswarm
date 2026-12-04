@@ -26,7 +26,7 @@ TASK_SESSION = '@task'
 ACTOR_INSTRUCTIONS = """# Factory node actor
 
 Work on the node and final contract in this turn's message. Use the bound actor kits
-to read capsule materials and call capabilities. Work in the owned checkout.
+to read capsule materials and call capabilities. Work within the assigned workspace.
 
 Publish decisions and cite evidence with the Factory evidence capsule. Read the task
 and graph for source inputs, dependencies, and decision and graph revisions. Keep
@@ -149,6 +149,15 @@ def node_message(c, task, state, item, checkout, first, notes=()):
     message['closure'] = ('Submit candidates for each bound capsule check and act on any repair findings. Then '
                           'submit every output candidate together to the one node verifier. Cite its passing '
                           'verdict and all current passing sign-offs in the decision that closes this node.')
+    if review := item.get('node_verification'):
+        message['closure'] = {
+            'ready': ('The retained candidate has current passing capsule sign-offs. For that candidate, use '
+                      'node.node_verification.call for factory.node_check.start after supplying any missing_candidates. '
+                      'If you change the candidate, request new sign-offs for the affected outputs.'),
+            'running': ('The node verifier is reviewing the signed candidate. Use node.node_verification.call '
+                        'to check its status.'),
+            'passed': 'Cite the passing verdict and sign-off IDs from node.node_verification in the done patch.',
+        }[review['state']]
     unmerged = Path(str(checkout) + '.unmerged') if checkout else None
     if unmerged is not None and unmerged.is_dir():
         message['unmerged_diffs'] = sorted(str(p) for p in unmerged.iterdir())
@@ -552,6 +561,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             if state.get('idle_turns', 0) >= STALL_TURNS:
                 state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without a decision or job'
                 return finish('partial')
+            if actions.failures(host, task_id, include_running=True):
+                continue  # A background review settled after this iteration's Scheduler scan.
             inflight[('task', TASK_SESSION)] = asyncio.create_task(task_turn(remaining['wall_clock_s']))
             await drain(None)
     finally:
