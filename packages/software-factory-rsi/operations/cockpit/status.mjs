@@ -46,12 +46,19 @@ const knownMetrics = new Map([
 ]);
 const knownUnits = new Set(['ms', 's', 'seconds', 'tokens/s', 'tokens_per_second', '%']);
 const acceptedRoles = new Set(['A0', 'A1', 'A2', 'A3', 'A4']);
+const handoffStates = ['waiting_report', 'rejected', 'needs_evidence', 'assessed', 'resumed', 'observed'];
 const iso = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const number = value => Number.isFinite(value) ? value : null;
+const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const list = value => Array.isArray(value) ? value : [];
 const id = value => typeof value === 'string' && /^[\w.:/-]{1,512}$/.test(value) ? value : null;
 const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
 const bounded = (value, max = 400) => typeof value === 'string' ? value.slice(0, max) : null;
+const references = value => list(value).flatMap(ref => {
+  const refId = id(ref?.id) ?? id(ref);
+  const refSha = sha(ref?.sha256);
+  return refId || refSha ? [{ id: refId, sha256: refSha }] : [];
+});
 const redact = [
   /(?:https?|ssh|file):\/\/[^\s<>"']+/gi,
   /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g,
@@ -93,6 +100,36 @@ function projectProposal(proposal, operator, privateValues) {
     result.evidence = list(proposal.evidence).slice(0, 12).map(ref => sha(ref?.sha256)).filter(Boolean);
   }
   return result;
+}
+
+function projectReportHandoff(handoff, operator, privateValues) {
+  if (!Array.isArray(handoff?.items)) return {};
+  const items = handoff.items.filter(item => handoffStates.includes(item?.status));
+  const itemCounts = Object.fromEntries(handoffStates.map(state => [state, 0]));
+  for (const item of items) itemCounts[item.status] += 1;
+  const counts = Object.fromEntries(handoffStates.map(state => [state, count(handoff.counts?.[state]) ?? itemCounts[state]]));
+  return {
+    reportHandoff: { total: count(handoff.total) ?? Object.values(counts).reduce((sum, value) => sum + value, 0), counts },
+    ...(operator && { operatorReportHandoff: {
+      error: safeMessage(handoff.error, privateValues),
+      items: items.map(item => ({
+        status: item.status,
+        runId: id(item.run_id),
+        requestId: id(item.request_id),
+        taskId: id(item.task_id),
+        packageId: id(item.package_id),
+        receiptId: id(item.receipt_id),
+        receiptSha256: sha(item.receipt_sha256),
+        releaseDigest: sha(item.release_digest),
+        reportSha256: sha(item.report_sha256),
+        reason: safeMessage(item.reason, privateValues),
+        sourceId: id(item.source_id),
+        reproductionKey: id(item.reproduction_key),
+        assessmentRefs: references(item.assessment_refs),
+        opportunityRefs: references(item.opportunity_refs),
+      })),
+    } }),
+  };
 }
 
 function operatorSources(studios, observers, failedRuns, map, privateValues) {
@@ -214,6 +251,7 @@ export function projectStatus(view, worker, map, operator) {
       gaps: Array.isArray(map.gaps) ? map.gaps.length : number(map.gaps),
       created: iso(map.created),
     } : null,
+    ...projectReportHandoff(worker?.reportHandoff, operator, privateValues),
     ...(operator && { operatorSources: operatorSources(studios, observers, failedRuns, map, privateValues) }),
   };
 }

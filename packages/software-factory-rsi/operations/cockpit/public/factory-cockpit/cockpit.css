@@ -71,6 +71,18 @@ pre { max-height: 440px; overflow: auto; font: 12px/1.55 'Geist Mono', ui-monosp
 .sources dl div { display: block; border: 0; }
 .sources dd { text-align: left; padding-top: 3px; }
 .panel-body { padding: 16px 20px; }
+#handoff-empty, #handoff-error, #handoff-coverage { margin: 0; }
+#handoff-total, #handoff-coverage { color: #b8b3b0; }
+#handoff-counts { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0 16px; }
+#handoff-counts > div { display: block; border: 0; }
+#handoff-counts dd { text-align: left; padding-top: 3px; }
+#handoff-operator { border-top: 1px solid #3d3a39; }
+#handoff-items > details { padding-block: 10px; }
+#handoff-items > details + details { border-top: 1px solid #3d3a39; }
+#handoff-items summary { cursor: pointer; font-weight: 500; }
+#handoff-items dl { padding: 0; }
+#handoff-items dl > div { display: grid; grid-template-columns: minmax(8rem, 13rem) minmax(0, 1fr); }
+#handoff-items dd { text-align: left; }
 .private-evidence { overflow-wrap: anywhere; }
 .private-evidence pre { padding-left: 0; }
 .private-evidence select, .private-evidence input, .reply-input input { max-width: 100%; min-width: 0; }
@@ -95,7 +107,9 @@ dialog footer { justify-content: flex-end; }
   .top { gap: 8px 12px; }
   .live-grid { grid-template-columns: minmax(0, 1fr); }
   .stages, .sources dl { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #handoff-counts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 420px) {
-  .sources dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sources dl, #handoff-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #handoff-items dl > div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }

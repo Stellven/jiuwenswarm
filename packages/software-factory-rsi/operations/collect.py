@@ -366,7 +366,10 @@ def observation(item):
         row["error"] = row["error"] or "Read-only Factory mount unverified"
         return row
     try:
-        with database_snapshot(Path(item["journal"]).expanduser().absolute()) as db:
+        location = Path(item["journal"]).expanduser().absolute()
+        workspace = location.parent.resolve(strict=True)
+        journal = workspace / location.name
+        with database_snapshot(journal) as db:
             source, row["poll"], error = db.execute(
                 "SELECT source,last_poll_at,last_error FROM observer_state WHERE slot=1").fetchone()
             pinned = json.loads(source)
@@ -376,6 +379,11 @@ def observation(item):
             if item.get("origin_root") and origin != original_path(item["origin_root"]):
                 raise ValueError("Observer origin does not match its active configuration")
             row["origin_root"] = str(origin)
+            root = Path(item["root"])
+            if (item.get("running", True) and journal == workspace / "observer.sqlite" and not workspace.is_relative_to(root)
+                and not root.is_relative_to(workspace)):
+                row["_report_source"] = dict(root=str(root), origin_root=str(origin), mount=pinned["factory_home"],
+                                             journal=str(journal), observerWorkspace=str(workspace))
             row["running"] = item.get("running", True) and fresh(row["poll"], 75)
             previous_error = json.loads(error) if error else None
             if previous_error:
@@ -566,6 +574,12 @@ def publish_status(ops):
     failures.update(discovery_failures)
     at = stamp()
     public = ops / "view"
+    verified_stores = {(host["root"], host["origin_root"]) for host in hosts if host["active"]}
+    report_sources = {}
+    for reader in observers:
+        source = reader.pop("_report_source", None)
+        if source and (source["root"], source["origin_root"]) in verified_stores:
+            report_sources[(source["root"], source["journal"])] = source
     previous_status = optional_json(public / "status.json")
     previous = previous_status.get("discovery", {}).get("failures", {}) if isinstance(previous_status, dict) else {}
     health = {
@@ -589,6 +603,8 @@ def publish_status(ops):
     if mapped:
         atomic_json(public / "map.json", mapped)
     if epoch:
+        atomic_json(public / "report-sources.json", dict(epoch=epoch, discovered=at,
+                         sources=[report_sources[key] for key in sorted(report_sources)]))
         atomic_json(public / "warmup-topology.json", dict(epoch=epoch, discovered=at, studios=hosts,
                                                         observers=observers, discovery=status["discovery"]))
     atomic_json(public / "status.json", status)

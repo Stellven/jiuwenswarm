@@ -4,6 +4,14 @@ const format = value => Number.isFinite(value) ? value.toLocaleString() : '—';
 const recent = (at, limit) => at && Math.abs(Date.now() - Date.parse(at)) < limit;
 const stamp = at => at ? new Date(at).toLocaleString() : 'Unavailable';
 const stages = ['Observe', 'Diagnose', 'Experiment', 'Change', 'Critic', 'Qualify', 'Promote', 'Record'];
+const handoffStates = new Map([
+  ['waiting_report', 'Waiting for report'],
+  ['rejected', 'Receipt rejected'],
+  ['needs_evidence', 'More evidence needed'],
+  ['assessed', 'Assessed'],
+  ['resumed', 'Reproduction resumed'],
+  ['observed', 'Observed'],
+]);
 const control = el('controls');
 const controlForm = el('control-form');
 const replyForm = el('reply');
@@ -285,8 +293,83 @@ function renderOperatorSources(sources, summary) {
   renderRun();
 }
 
+function renderHandoff(summary, operatorHandoff, operatorSources) {
+  el('handoff-empty').hidden = Boolean(summary);
+  el('handoff-counts').hidden = !summary;
+  text('handoff-total', summary ? format(summary.total) + (summary.total === 1 ? ' handoff' : ' handoffs') : '');
+  el('handoff-counts').replaceChildren(...(summary ? [...handoffStates].map(([state, label]) => {
+    const row = document.createElement('div');
+    const term = document.createElement('dt');
+    term.textContent = label;
+    const definition = document.createElement('dd');
+    definition.textContent = format(summary.counts[state]);
+    row.append(term, definition);
+    return row;
+  }) : []));
+
+  const limited = operatorHandoff && operatorHandoff.items.length < summary.total;
+  el('handoff-operator').hidden = !operatorHandoff || (!operatorHandoff.error && !operatorHandoff.items.length && !limited);
+  text('handoff-error', operatorHandoff?.error ?? '');
+  el('handoff-error').hidden = !operatorHandoff?.error;
+  text('handoff-coverage', limited ? 'Showing ' + format(operatorHandoff.items.length) + ' of ' + format(summary.total) + ' handoffs.' : '');
+  el('handoff-coverage').hidden = !limited;
+
+  const list = el('handoff-items');
+  const items = operatorHandoff?.items ?? [];
+  const runIds = new Set((operatorSources?.observers ?? []).flatMap(observer => observer.runs.map(run => run.id)));
+  const signature = JSON.stringify(items.map(item => [item, runIds.has(item.runId)]));
+  if (list.dataset.signature === signature) return;
+  list.dataset.signature = signature;
+  list.replaceChildren(...items.map(item => {
+    const entry = document.createElement('details');
+    entry.dataset.handoffStatus = item.status;
+    const heading = document.createElement('summary');
+    heading.textContent = [handoffStates.get(item.status), item.runId, item.requestId].filter(Boolean).join(' · ');
+    entry.append(heading);
+    if (item.reason) {
+      const reason = document.createElement('p');
+      reason.textContent = item.reason;
+      entry.append(reason);
+    }
+    const fields = [
+      ['Factory run', item.runId], ['Lab request', item.requestId], ['Task', item.taskId],
+      ['Lab package', item.packageId], ['Release digest', item.releaseDigest], ['Report SHA-256', item.reportSha256],
+      ['Observer receipt', item.receiptId], ['Receipt SHA-256', item.receiptSha256],
+      ['Source ID', item.sourceId], ['Reproduction key', item.reproductionKey],
+      ...item.assessmentRefs.map(ref => ['Assessment reference', [ref.id, ref.sha256].filter(Boolean).join(' · ')]),
+      ...item.opportunityRefs.map(ref => ['Opportunity reference', [ref.id, ref.sha256].filter(Boolean).join(' · ')]),
+    ];
+    const lineage = document.createElement('dl');
+    for (const [label, value] of fields) {
+      if (!value) continue;
+      const row = document.createElement('div');
+      const term = document.createElement('dt');
+      term.textContent = label;
+      const definition = document.createElement('dd');
+      const code = document.createElement('code');
+      code.textContent = value;
+      definition.append(code);
+      row.append(term, definition);
+      lineage.append(row);
+    }
+    entry.append(lineage);
+    if (runIds.has(item.runId)) {
+      const link = document.createElement('a');
+      link.href = '#runs-panel';
+      link.textContent = 'View observed run';
+      link.addEventListener('click', () => {
+        selectedRun = item.runId;
+        renderRun();
+        el('choose-run').focus({ preventScroll: true });
+      });
+      entry.append(link);
+    }
+    return entry;
+  }));
+}
+
 function render() {
-  const { at, operator, orchestration, sources, usage, map, resources } = status ?? {};
+  const { at, operator, orchestration, sources, usage, map, resources, reportHandoff, operatorReportHandoff, operatorSources } = status ?? {};
   const allowance = usage?.allowance;
   const running = Boolean(orchestration?.started && periodActive(allowance) && allowance.used < allowance.tokens);
   el('start').disabled = Boolean(!ready(status) || running || writing);
@@ -313,7 +396,8 @@ function render() {
   renderReply(pending, ready(status) && orchestration.mode === 'Manual'
     && periodActive(allowance) && allowance.used < allowance.tokens);
   renderOutput();
-  renderOperatorSources(status?.operatorSources, map);
+  renderOperatorSources(operatorSources, map);
+  renderHandoff(reportHandoff, operator && operatorReportHandoff, operatorSources);
 }
 
 async function poll() {

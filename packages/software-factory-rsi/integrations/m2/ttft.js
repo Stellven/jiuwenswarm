@@ -22,6 +22,9 @@ const approvedMetrics = deepFreeze([
     aggregation: 'single', direction: 'lower',
   } },
 ]);
+export function isOpportunityMetric({ metric, unit }) {
+  return approvedMetrics.some(({semantics}) => semantics.quantity === metric && semantics.unit === unit);
+}
 const semanticFields = Object.keys(ttft);
 const referenceFields = ['hardware_ref', 'environment_ref', 'workload_ref', 'protocol_ref', 'model_ref'];
 const sha256 = /^[a-f0-9]{64}$/;

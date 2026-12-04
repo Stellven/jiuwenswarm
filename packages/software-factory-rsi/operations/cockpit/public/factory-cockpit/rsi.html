@@ -16,6 +16,7 @@
         <a href="#loop">Overview</a>
         <a href="#logs">Logs</a>
         <a href="#output">Output</a>
+        <a href="#report-handoff">Report handoff</a>
       </nav>
       <div class="toolbar">
         <button type="button" data-testid="rsi-settings" id="settings">Settings</button>
@@ -84,6 +85,17 @@
           <div><dt>Runs needing attention</dt><dd id="failed-runs">—</dd></div>
           <div><dt>Mapped files</dt><dd id="map">—</dd></div>
         </dl>
+      </section>
+
+      <section class="panel" id="report-handoff" aria-labelledby="report-handoff-title" data-testid="rsi-report-handoff">
+        <header><h2 id="report-handoff-title">Lab report handoff</h2><span id="handoff-total"></span></header>
+        <p class="panel-body" id="handoff-empty">Waiting for report handoff status.</p>
+        <dl id="handoff-counts" hidden></dl>
+        <div class="panel-body private-evidence" id="handoff-operator" hidden>
+          <p id="handoff-error" hidden></p>
+          <p id="handoff-coverage" hidden></p>
+          <div id="handoff-items"></div>
+        </div>
       </section>
 
       <section class="panel private-evidence" id="runs-panel" aria-labelledby="runs-title" hidden>

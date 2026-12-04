@@ -12,6 +12,7 @@ const token = 'a'.repeat(64);
 const approval = 'b'.repeat(64);
 const evidence = 'e'.repeat(64);
 const privateValue = 'PRIVATE-PROBE';
+const handoffStatuses = ['waiting_report', 'rejected', 'needs_evidence', 'assessed', 'resumed', 'observed'];
 
 async function fixture(t, operatorToken) {
   const stateDir = await mkdtemp(join(tmpdir(), 'rsi-cockpit-'));
@@ -50,6 +51,20 @@ async function fixture(t, operatorToken) {
       },
       logs: [{ at, type: 'start', message: privateValue }, { type: privateValue, message: privateValue },
         { at, type: 'fix_decision', message: 'Operator rejected the proposed fix.' }],
+      reportHandoff: {
+        total: 12, counts: Object.fromEntries(handoffStatuses.map(state => [state, 2])),
+        error: 'Report scan interrupted at 192.0.2.13.',
+        items: [...handoffStatuses.map(state => ({
+          status: state, run_id: 'run-fixture', request_id: 'handoff-' + state, release_digest: approval,
+          report_sha256: state === 'waiting_report' ? null : evidence,
+          reason: state === 'rejected' ? 'Receipt mismatch at 192.0.2.14.' : state === 'needs_evidence' ? 'Baseline missing.' : null,
+          task_id: 'task-private', package_id: 'package-private', receipt_id: state === 'waiting_report' ? null : 'receipt-private',
+          ...(state === 'resumed' && { reproduction_key: 'reproduction-fixture',
+            assessment_refs: [{ id: 'assessment-fixture', sha256: evidence, path: 'do-not-project' }, 'assessment-secondary'],
+            opportunity_refs: [{ id: 'opportunity-fixture', sha256: approval }],
+            receipt_sha256: evidence, source_id: 'source-fixture' }),
+        })), { status: 'unknown', reason: 'do-not-project' }],
+      },
     }),
     writeFile(controlScript, `
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -106,6 +121,9 @@ test('public routes expose only published aggregates and cannot invoke controls'
   assert.deepEqual(data.resources.gpus, [{ utilization: 38, memory: 512, memoryTotal: 2048 }]);
   assert.deepEqual(data.usage.workers, [{ role: 'Research run', count: 1 }, { role: 'Other', count: 1 }]);
   assert.deepEqual(data.orchestration.pending, { kind: 'diagnosis' });
+  assert.deepEqual(data.reportHandoff, { total: 12, counts: Object.fromEntries(handoffStatuses.map(state => [state, 2])) });
+  assert.equal(data.operatorReportHandoff, undefined);
+  assert.doesNotMatch(raw, /handoff-rejected|Report scan interrupted|Receipt mismatch|Baseline missing|source-fixture|reproduction-fixture|assessment-fixture|opportunity-fixture/);
   assert.equal((await post(start, { Origin: url })).status, 403);
   const hostile = await new Promise((resolve, reject) => {
     get(url + '/status.json', { headers: { Host: 'other.test' } }, response => {
@@ -137,6 +155,19 @@ test('operator requests require the session key and same origin and preserve sta
   assert.equal(data.operatorSources.failedRuns[0].observed, true);
   assert.equal(data.operatorSources.failedRuns[0].summary, 'Fixture warmup failed.');
   assert.equal(data.operatorSources.map.files[0].sha256, evidence);
+  const handoff = data.operatorReportHandoff;
+  assert.equal(handoff.error, 'Report scan interrupted at [redacted].');
+  assert.deepEqual(handoff.items.map(item => item.status), handoffStatuses);
+  assert.equal(handoff.items.find(item => item.status === 'waiting_report').reportSha256, null);
+  assert.equal(handoff.items.find(item => item.status === 'rejected').reason, 'Receipt mismatch at [redacted].');
+  assert.equal(handoff.items.find(item => item.status === 'needs_evidence').reason, 'Baseline missing.');
+  assert.deepEqual(handoff.items.find(item => item.status === 'resumed'), {
+    status: 'resumed', runId: 'run-fixture', requestId: 'handoff-resumed', taskId: 'task-private',
+    packageId: 'package-private', receiptId: 'receipt-private', releaseDigest: approval, reportSha256: evidence,
+    receiptSha256: evidence, reason: null, reproductionKey: 'reproduction-fixture', sourceId: 'source-fixture',
+    assessmentRefs: [{ id: 'assessment-fixture', sha256: evidence }, { id: 'assessment-secondary', sha256: null }],
+    opportunityRefs: [{ id: 'opportunity-fixture', sha256: approval }],
+  });
   assert.equal((await post(start, { 'X-RSI-Operator': token })).status, 403);
   assert.equal((await post(start, { ...headers, Origin: 'https://other.test' })).status, 403);
   assert.equal((await post({ ...start, expected: undefined }, headers)).status, 400);
