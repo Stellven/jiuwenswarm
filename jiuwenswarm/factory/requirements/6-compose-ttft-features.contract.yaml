@@ -1,10 +1,10 @@
 schema: intent.contract/2
 contract: {id: 6-compose-ttft-features, version: 1, state: draft}
 basis:
-  request: {sha256: 45a5dfe441e3f08489b0fed6d8e4af9c6f85060e3a0315b69d899869594d91a6, origin: TEST REQUEST. Written on 2026-11-26 for v5.2 to test multi-change optional composition (independent toggles + combined build) and execution_constraints passthrough on the decided Muse NVFP4 baseline. Not a team request.}
-  target: {spec: spec/muse-spark-open-on-dgx-spark/target, sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c, checked: 'cannot be finalised (blocking 7, non-blocking 3)'}
+  request: {sha256: 2d1fa6d8a4335c7f9503f51e0be46eb3f0444dd6da3730517b3854672a09826a, origin: TEST REQUEST. Written on 2026-11-26 for v5.2 to test multi-change optional composition (independent toggles + combined build) and execution_constraints passthrough on the decided Muse NVFP4 baseline. Not a team request.}
+  target: {spec: spec/muse-spark-open-on-dgx-spark/target, sha256: 4aa0a8d294ccf86c14f5f75e8326343142849c9a84cdd8613598bcaf9288182c, checked: 'cannot be finalised (blocking 7, non-blocking 8)'}
   node_types: {draft: '0.9', sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
-  written_by: {agent: v5.2 design author, assembler: assemble.py (v5.2), instructions: AGENT-INSTRUCTIONS.md, review: none run}
+  written_by: {agent: intent-compiler skill agent, assembler: intent_compile.py (v5.2), instructions: SKILL.md, review: none run}
 objective:
   kind: change
   request: 'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy from an offline ranking, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry for cache and fetch timings. Keep every feature off by default behind its own switch so each can be enabled alone or together, with byte-identical output to unchanged llama.cpp when all switches are off.'
@@ -83,6 +83,7 @@ scope:
     stays:
       forms: [adjusted while running from use counts]
       because_quote: Keep every feature off by default behind its own switch
+    in_engine: [moe-expert-cache]
   - node_type: expert-fetch
     role: changed
     meaning: Bring absent selectively used weights into fast memory, in an order the computation that follows can rely on.
@@ -91,6 +92,7 @@ scope:
     stays:
       forms: [fetches a computation waits for]
       because_quote: Keep every feature off by default behind its own switch
+    in_engine: [host-expert-streamer]
   - node_type: telemetry
     role: changed
     meaning: Record what the run chose and what it did, in a form that can be attached to the requirements the engine is judged on.
@@ -98,36 +100,53 @@ scope:
     stays:
       choices: [what is recorded by default and what on request]
       because_quote: Keep every feature off by default behind its own switch
-  - {node_type: expert-cache, role: relied_on, meaning: 'Hold as many selectively used weights in fast memory as its budget allows, and answer for any of them whether it is there and where.', why: Shared bounded fast-memory expert cache populated by preloading and warming without changing slot ownership semantics.}
-  - {node_type: expert-source, role: relied_on, meaning: Keep every selectively used weight obtainable for the whole run from the slow place where all of them are held., why: Supplies complete expert weight blocks from slower storage for both preloading and ahead-of-need warming.}
-  - {node_type: storage-reader, role: relied_on, meaning: 'Run the engine''s reads from storage for every node that needs them, so that reads the current step depends on go ahead of reads made ahead of need.', why: Arbitrates concurrent storage reads from ssd0 to mem0 so demand expert fetches are never delayed behind best-effort ahead-of-need warming reads.}
-  - {node_type: configuration, role: relied_on, meaning: 'Turn the operator''s choices and the machine''s facts into one validated set of settings, and refuse combinations the engine does not support or that are known to give wrong output.', why: 'Exposes three independent off-by-default switches (preload, prefetch, telemetry), validates combinations, and refuses unsupported or wrong-output combinations.'}
+    in_engine: [telemetry]
+  - node_type: expert-cache
+    role: relied_on
+    meaning: Hold as many selectively used weights in fast memory as its budget allows, and answer for any of them whether it is there and where.
+    why: Shared bounded fast-memory expert cache populated by preloading and warming without changing slot ownership semantics.
+    in_engine: [moe-expert-cache]
+  - node_type: expert-source
+    role: relied_on
+    meaning: Keep every selectively used weight obtainable for the whole run from the slow place where all of them are held.
+    why: Supplies complete expert weight blocks from slower storage for both preloading and ahead-of-need warming.
+    in_engine: []
+  - node_type: storage-reader
+    role: relied_on
+    meaning: Run the engine's reads from storage for every node that needs them, so that reads the current step depends on go ahead of reads made ahead of need.
+    why: Arbitrates concurrent storage reads from ssd0 to mem0 so demand expert fetches are never delayed behind best-effort ahead-of-need warming reads.
+    in_engine: []
+  - node_type: configuration
+    role: relied_on
+    meaning: Turn the operator's choices and the machine's facts into one validated set of settings, and refuse combinations the engine does not support or that are known to give wrong output.
+    why: Exposes three independent off-by-default switches (preload, prefetch, telemetry), validates combinations, and refuses unsupported or wrong-output combinations.
+    in_engine: [backend-registry]
+  - node_type: expert-dispatch
+    role: acted_through
+    meaning: 'For each layer of each step, decide how every selected block gets computed: from fast memory, after a fetch, by another device, or not at all.'
+    in_engine: [moe-expert-cache]
+  - node_type: layer-compute
+    role: acted_through
+    meaning: 'Compute what the model defines: embedding, attention of every kind the model has, recurrent layers, feed-forward blocks, expert selection and the selected experts, and the projection to the vocabulary.'
+    in_engine: [graph-builder, op-kernels]
   acted_through_status: derived from engine description at pinned revision (9048bad8)
 obligations:
 - id: O1
-  form: provide
-  statement: Inspect llama.cpp at the pinned revision (9048bad8) and verify the ontology anchors, handoffs, output effects, and cache/fetch/storage/telemetry entry points of residency-policy, expert-fetch, telemetry, expert-cache, expert-source, storage-reader, and configuration.
-  from: {origin: agent, because: 'Handoffs, storage read paths, and entry points for all three composed features must be verified together at the pinned revision (9048bad8) before patching.'}
-  deliverable: {kind: description}
-  judged_by: inspection
-  verdict: {rule: 'Passes the ontology validator and documents the seven in-scope node types, their downstream handoffs, and output effects at the pinned revision.', instrument: ontology validator + pinned-revision source inspection}
-- id: O2
   form: provide
   statement: Combined source change against the pinned revision adding three independent off-by-default features—offline-ranked expert preloading in residency-policy, best-effort warming in expert-fetch (preserving demand-read priority over warming), and runtime cache/fetch event recording in telemetry—each toggleable alone or together.
   from: {origin: kind, item: SOURCE}
   deliverable: {kind: source_change}
   judged_by: inspection
   verdict: {rule: 'Applies cleanly to the pinned revision, compiles for DGX Spark, passes existing engine unit tests, keeps all three switches off by default, accepts the N-ranking schema, and emits activation/event traces for each feature.', instrument: git apply + build system + engine unit test suite}
-  depends_on: [O1]
-- id: O3
+- id: O2
   form: provide
-  statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O2.
+  statement: Single combined runnable engine build for DGX Spark compiled strictly from the pinned revision plus O1.
   from: {origin: kind, item: BUILD}
   deliverable: {kind: build}
   judged_by: inspection
-  verdict: {rule: 'Built strictly from pinned revision plus O2, starts on DGX Spark, reports commit and build flags, exposes all three off-by-default switches, and records an immutable build digest.', instrument: build system + startup probe on DGX Spark}
-  depends_on: [O2]
-- id: O4
+  verdict: {rule: 'Built strictly from pinned revision plus O1, starts on DGX Spark, reports commit and build flags, exposes all three off-by-default switches, and records an immutable build digest.', instrument: build system + startup probe on DGX Spark}
+  depends_on: [O1]
+- id: O3
   form: provide
   statement: Per-arm ontology evidence files for the four non-preload arms (reference, off, on-prefetch, on-telemetry) verifying all six observed target requirements without waiting on offline calibration N-ranking.
   from: {origin: kind, item: EVIDENCE}
@@ -138,8 +157,8 @@ obligations:
   arms: [reference, 'off', on-prefetch, on-telemetry]
   judged_by: inspection
   verdict: {rule: 'Each per-arm file passes the ontology validator, names model/hardware/env/build digest/arm_id/resolved_settings, and verifies all six observed requirements.', instrument: ontology validator + schema check}
-  depends_on: [O3, N-model-files, N-baseline, N-inst-c-peak]
-- id: O5
+  depends_on: [O2, N-model-files, N-baseline, N-inst-c-peak]
+- id: O4
   form: provide
   statement: Per-arm ontology evidence files for the two preload-enabled arms (on-preload and combined on) verifying all six observed target requirements using the offline ranking from N-ranking.
   from: {origin: kind, item: EVIDENCE}
@@ -150,8 +169,8 @@ obligations:
   arms: [on-preload, 'on']
   judged_by: inspection
   verdict: {rule: 'Each per-arm file passes the ontology validator, names model/hardware/env/build digest/arm_id/resolved_settings, and verifies all six observed requirements.', instrument: ontology validator + schema check}
-  depends_on: [O3, N-model-files, N-baseline, N-ranking, N-inst-c-peak]
-- id: O6
+  depends_on: [O2, N-model-files, N-baseline, N-ranking, N-inst-c-peak]
+- id: O5
   form: invariant
   statement: With all three feature switches left at their off defaults, output tokens match the unchanged reference arm byte-for-byte (or within reference two-run repeatability spread if reference itself is non-deterministic).
   from: {origin: kind, item: OPT-OFF}
@@ -160,8 +179,8 @@ obligations:
   level: bit_exact
   judged_by: comparison
   verdict: {rule: 'Token-by-token identical when reference is deterministic; else top-1 agreement, KL divergence, and task scores stay within reference two-run repeatability spread.', instrument: token-identity diff harness (requires N-inst-token-diff) + bench quality harness}
-  depends_on: [O4, N-baseline, N-inst-token-diff]
-- id: O7
+  depends_on: [O3, N-baseline, N-inst-token-diff]
+- id: O6
   form: bound
   statement: Enabling only the residency-policy preload switch activates offline-ranked expert preloading before generation without enabling prefetch warming or the event recorder, distinguishing arm on-preload from arm off.
   from: {origin: request, quote: each can be enabled alone}
@@ -169,9 +188,9 @@ obligations:
   observe: activation marker and pre-generation cache residency trace on arm on-preload vs arm off
   arms: [on-preload, 'off']
   judged_by: comparison
-  verdict: {withheld: U-preload-semantics, until_then: report, rule_once_decided: 'On arm on-preload, top-K ranked experts from N-ranking enter the cache per decided preload trigger/pin semantics while prefetch and telemetry switches remain inactive; arm off performs zero preloads.', instrument: activation & cache residency trace exposed by O2 (requires N-inst-activation-trace)}
-  depends_on: [O4, O5, N-ranking, N-inst-activation-trace]
-- id: O8
+  verdict: {withheld: U-preload-semantics, until_then: report, rule_once_decided: 'On arm on-preload, top-K ranked experts from N-ranking enter the cache per decided preload trigger/pin semantics while prefetch and telemetry switches remain inactive; arm off performs zero preloads.', instrument: activation & cache residency trace exposed by O1 (requires N-inst-activation-trace)}
+  depends_on: [O3, O4, N-ranking, N-inst-activation-trace]
+- id: O7
   form: bound
   statement: Enabling only the expert-fetch warming switch activates best-effort ahead-of-need expert warming without enabling offline preloading or the event recorder, distinguishing arm on-prefetch from arm off.
   from: {origin: request, quote: each can be enabled alone}
@@ -179,9 +198,9 @@ obligations:
   observe: activation marker and staged/in-flight warming trace on arm on-prefetch vs arm off
   arms: [on-prefetch, 'off']
   judged_by: comparison
-  verdict: {withheld: U-prefetch-lookahead, until_then: report, rule_once_decided: 'On arm on-prefetch, best-effort warming issues ahead-of-need fetches per decided prediction signal and staging cap while preload and telemetry remain inactive; arm off issues zero warming fetches.', instrument: activation & fetch warming trace exposed by O2 (requires N-inst-activation-trace)}
-  depends_on: [O4, N-inst-activation-trace]
-- id: O9
+  verdict: {withheld: U-prefetch-lookahead, until_then: report, rule_once_decided: 'On arm on-prefetch, best-effort warming issues ahead-of-need fetches per decided prediction signal and staging cap while preload and telemetry remain inactive; arm off issues zero warming fetches.', instrument: activation & fetch warming trace exposed by O1 (requires N-inst-activation-trace)}
+  depends_on: [O3, N-inst-activation-trace]
+- id: O8
   form: bound
   statement: Enabling only the telemetry event recorder switch emits structured cache residency and fetch timing event records without enabling preloading or prefetch warming, distinguishing arm on-telemetry from arm off.
   from: {origin: request, quote: each can be enabled alone}
@@ -190,8 +209,8 @@ obligations:
   arms: [on-telemetry, 'off']
   judged_by: comparison
   verdict: {rule: 'On arm on-telemetry, the event recorder reports active and emits non-empty cache hit/miss and fetch timing event records while preload and prefetch remain inactive; arm off emits zero recorder events.', instrument: activation & event-recorder output parser (requires N-inst-activation-trace)}
-  depends_on: [O4, N-inst-activation-trace]
-- id: O10
+  depends_on: [O3, N-inst-activation-trace]
+- id: O9
   form: bound
   statement: Enabling all three feature switches together in the combined build activates preloading, ahead-of-need warming, and runtime event recording simultaneously under the decided cache-slot arbitration without starving warming or thrashing preloaded slots, distinguishing arm on from arm off.
   from: {origin: kind, item: OPT-ON, quote: Combine three optional changes into one llama.cpp candidate build}
@@ -203,9 +222,9 @@ obligations:
     withheld: [U-preload-semantics, U-prefetch-lookahead, U-compose-arbitration]
     until_then: report
     rule_once_decided: On arm on, all three features report active and execute cleanly together under decided slot/staging arbitration (preloaded ranked experts retained per policy, warming fetches issued within remaining slot/staging budget, and cache/fetch timing events emitted); arm off activates none.
-    instrument: combined activation & event trace exposed by O2 (requires N-inst-activation-trace)
-  depends_on: [O4, O5, N-ranking, N-inst-activation-trace]
-- id: O11
+    instrument: combined activation & event trace exposed by O1 (requires N-inst-activation-trace)
+  depends_on: [O3, O4, N-ranking, N-inst-activation-trace]
+- id: O10
   form: bound
   statement: Peak memory (c-peak, guarding c-mem, normalized to decimal GB) on every active solo and combined arm (on-preload, on-prefetch, on-telemetry, on) is no worse than on the reference arm beyond reference two-run repeatability spread.
   from: {origin: target_requirement, requirement: c-mem, as: guard}
@@ -214,8 +233,8 @@ obligations:
   arms: [on-preload, on-prefetch, on-telemetry, 'on', reference]
   judged_by: comparison
   verdict: {rule: 'For every arm in {on-preload, on-prefetch, on-telemetry, on}, c-peak(arm) <= c-peak(reference) + reference repeatability spread (relative guard; normalizes GiB to decimal GB).', instrument: container + page-cache memory monitor (requires N-inst-c-peak)}
-  depends_on: [O4, O5, N-baseline, N-inst-c-peak]
-- id: O12
+  depends_on: [O3, O4, N-baseline, N-inst-c-peak]
+- id: O11
   form: bound
   statement: Offered and workload-completed context length (c-context) on every active solo and combined arm (on-preload, on-prefetch, on-telemetry, on) is at least that of the reference arm without silent context reduction on 16K prompts.
   from: {origin: target_requirement, requirement: c-context, as: guard}
@@ -224,8 +243,8 @@ obligations:
   arms: [on-preload, on-prefetch, on-telemetry, 'on', reference]
   judged_by: comparison
   verdict: {rule: 'For every arm in {on-preload, on-prefetch, on-telemetry, on}, offered_context(arm) >= offered_context(reference) and the arm completes the same maximum prompt length as reference without automatic context reduction.', instrument: engine startup probe + workload completion log}
-  depends_on: [O4, O5, N-baseline]
-- id: O13
+  depends_on: [O3, O4, N-baseline]
+- id: O12
   form: bound
   statement: Output quality (c-quality) on every active solo and combined arm (on-preload, on-prefetch, on-telemetry, on) is no worse than on the reference arm beyond reference two-run repeatability spread on both task scores and token-probability metrics.
   from: {origin: target_requirement, requirement: c-quality, as: guard}
@@ -234,8 +253,8 @@ obligations:
   arms: [on-preload, on-prefetch, on-telemetry, 'on', reference]
   judged_by: comparison
   verdict: {rule: 'For every arm in {on-preload, on-prefetch, on-telemetry, on}, neither task scores nor token-probability agreement (top-1/KL) degrade relative to reference beyond reference two-run repeatability noise.', instrument: bench quality harness}
-  depends_on: [O4, O5, N-baseline]
-- id: O14
+  depends_on: [O3, O4, N-baseline]
+- id: O13
   form: report
   statement: Warmed steady-state time to first token (c-ttft) across all six arms to attribute TTFT impact of each feature alone and combined.
   from: {origin: target_requirement, requirement: c-ttft, as: report}
@@ -243,8 +262,8 @@ obligations:
   arms: [reference, 'off', on-preload, on-prefetch, on-telemetry, 'on']
   judged_by: measurement
   verdict: {none: c-ttft is report-only in target and no numeric TTFT threshold is stated in the request., who_could: the target owner or requester, instrument: bench speed harness}
-  depends_on: [O4, O5]
-- id: O15
+  depends_on: [O3, O4]
+- id: O14
   form: report
   statement: Decode rate (c-decode) across all six arms.
   from: {origin: target_requirement, requirement: c-decode, as: report}
@@ -252,17 +271,17 @@ obligations:
   arms: [reference, 'off', on-preload, on-prefetch, on-telemetry, 'on']
   judged_by: measurement
   verdict: {none: c-decode is report-only in target., who_could: the target owner or requester, instrument: bench speed harness}
-  depends_on: [O4, O5]
-- id: O16
+  depends_on: [O3, O4]
+- id: O15
   form: report
   statement: Peak memory (c-peak) across all six arms.
   from: {origin: target_requirement, requirement: c-peak, as: report}
   observe: c-peak
   arms: [reference, 'off', on-preload, on-prefetch, on-telemetry, 'on']
   judged_by: measurement
-  verdict: {none: c-peak is report-only in target; relative guard across active arms is in O11., who_could: the target owner, instrument: container + page-cache memory monitor (requires N-inst-c-peak)}
-  depends_on: [O4, O5, N-inst-c-peak]
-- id: O17
+  verdict: {none: c-peak is report-only in target; relative guard across active arms is in O10., who_could: the target owner, instrument: container + page-cache memory monitor (requires N-inst-c-peak)}
+  depends_on: [O3, O4, N-inst-c-peak]
+- id: O16
   form: report
   statement: Cold load time until server ready and cold-start first-request TTFT (requests 1..6 before warm-up discard) across all five candidate arms (off, on-preload, on-prefetch, on-telemetry, on), measured externally without requiring the new telemetry switch.
   from: {origin: agent, because: 'Target workload discards warm-up requests and excludes model load, hiding startup preload cost, cold-start benefit, and telemetry overhead on arms where telemetry is off.'}
@@ -270,8 +289,8 @@ obligations:
   arms: ['off', on-preload, on-prefetch, on-telemetry, 'on']
   judged_by: measurement
   verdict: {none: 'Empirical startup-cost, cold-start-gain, and per-switch wall-clock overhead observation.', who_could: the target owner or requester, instrument: bench startup and cold-request wall-clock timer}
-  depends_on: [O4, O5]
-- id: O18
+  depends_on: [O3, O4]
+- id: O17
   form: report
   statement: Cache hit/miss/eviction and expert-fetch warming timing breakdown captured by the new telemetry event recorder on the two telemetry-enabled arms (on-telemetry vs combined on).
   from: {origin: agent, because: The new event recorder is active only when the telemetry switch is on; comparing on-telemetry vs on attributes cache/fetch timing effects of preload+prefetch without contradicting telemetry-off arms.}
@@ -279,8 +298,8 @@ obligations:
   arms: [on-telemetry, 'on']
   judged_by: measurement
   verdict: {none: Diagnostic internal timing breakdown across telemetry-enabled arms., who_could: the target owner or requester, instrument: telemetry event recorder parser (requires N-inst-activation-trace)}
-  depends_on: [O4, O5, N-inst-activation-trace]
-- id: O19
+  depends_on: [O3, O4, N-inst-activation-trace]
+- id: O18
   form: invariant
   statement: Output equivalence on every active solo and combined arm (on-preload, on-prefetch, on-telemetry, on) stays within the target's allowed_transformations against the reference arm (noting expert-fetch may reach numeric differences and telemetry callbacks must not alter computed outputs).
   from: {origin: output_level}
@@ -288,83 +307,83 @@ obligations:
   arms: [on-preload, on-prefetch, on-telemetry, 'on', reference]
   judged_by: comparison
   verdict: {withheld: U-allowed, until_then: report, rule_once_decided: 'For every arm in {on-preload, on-prefetch, on-telemetry, on}, observed equivalence level against reference is at least as strict as target allowed_transformations.', instrument: bench quality harness + token-identity diff}
-  depends_on: [O1, O4, O5, N-baseline]
+  depends_on: [O3, O4, N-baseline]
   levels:
     status: from pinned revision (9048bad8)
     can_reach: [bit_exact, numeric, approximate]
-    through: [expert-cache, expert-fetch, storage-reader, telemetry]
-- id: O20
+    through: [expert-cache, expert-dispatch, layer-compute]
+- id: O19
   form: report
   statement: A change of contents never makes a block unavailable to a computation already started.
   from: {origin: node_type_rule, part: residency-policy}
   observe: code review of the changed engine against this must-rule of residency-policy
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O21
+  depends_on: [O1]
+- id: O20
   form: report
   statement: A fetch a computation depends on is complete before that computation starts. Best-effort warming carries no such obligation.
   from: {origin: node_type_rule, part: expert-fetch}
   observe: code review of the changed engine against this must-rule of expert-fetch
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O22
+  depends_on: [O1]
+- id: O21
   form: report
   statement: Recording does not change what the engine computes.
   from: {origin: node_type_rule, part: telemetry}
   observe: code review of the changed engine against this must-rule of telemetry
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O23
+  depends_on: [O1]
+- id: O22
   form: report
   statement: Every reader of a block is ordered after the arrival of all its bytes, by completion or by the ordering of the stream.
   from: {origin: node_type_rule, part: expert-cache}
   observe: code review of the changed engine against this must-rule of expert-cache
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O24
+  depends_on: [O1]
+- id: O23
   form: report
   statement: A slot is not overwritten while a computation may still read it.
   from: {origin: node_type_rule, part: expert-cache}
   observe: code review of the changed engine against this must-rule of expert-cache
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O25
+  depends_on: [O1]
+- id: O24
   form: report
   statement: What it delivers is complete; a partial read is an error, never reported as ready.
   from: {origin: node_type_rule, part: expert-source}
   observe: code review of the changed engine against this must-rule of expert-source
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O26
+  depends_on: [O1]
+- id: O25
   form: report
   statement: A read the current step waits for is not delayed behind reads made ahead of need.
   from: {origin: node_type_rule, part: storage-reader}
   observe: code review of the changed engine against this must-rule of storage-reader
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O27
+  depends_on: [O1]
+- id: O26
   form: report
   statement: A failed or short read is reported to the node that asked, never passed on as data.
   from: {origin: node_type_rule, part: storage-reader}
   observe: code review of the changed engine against this must-rule of storage-reader
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
-- id: O28
+  depends_on: [O1]
+- id: O27
   form: report
   statement: 'A combination known to give wrong output is not run by default: it is refused, or one member is replaced by a safe setting. An operator''s override is explicit.'
   from: {origin: node_type_rule, part: configuration}
   observe: code review of the changed engine against this must-rule of configuration
   judged_by: review
   verdict: {opinion: 'Code-level invariant; checked by human/agent review of the diff, recorded as a reviewed opinion rather than an automated pass/fail verdict.', reviewer: engine code reviewer, who_could_automate: adding a concurrency/runtime stress-test instrument covering this invariant}
-  depends_on: [O2]
+  depends_on: [O1]
 measurement:
   workload: {from: spec/muse-spark-open-on-dgx-spark/target#contract.workload, status: proposed, definition: 'Fixed values, not distributions. Speed: a prompt of about 2,000 tokens after 0, 4,000 or 16,000 tokens of earlier context, 128 output tokens; one request at a time; new prompts only (prompt cache off; the measured share of reused prefix is 0.8%); up to 6 warm-up requests, discarded. No workload with several turns of one conversation. Quality: the task set of c-quality.'}
   arms:
@@ -452,12 +471,12 @@ open:
   needs:
   - id: N-baseline
     need: evidence
-    says: Comparable reference-arm baseline on model/muse-spark-open at 9048bad8 with non-zero expert-cache settings matching U-compose-arm-settings.
+    says: Comparable baseline evidence for reference arm on model/muse-spark-open at 9048bad8 with matching settings (including two-run repeatability spread).
     met: false
     comparable_evidence_for: [c-quality, c-ttft, c-decode, c-peak]
     screened_summary: '4 stored run(s) on llama.cpp/hw/dgx-spark: 0 comparable (fail model, requirement, revision, settings; stored models: UNSET (written: Muse-Spark-Open-816B-A42B UD-IQ2_XXS))'
-    settled_by: a characterize baseline run with matching non-zero cache settings (after enable if 9048bad8 cannot load NVFP4)
-  - {id: N-inst-activation-trace, need: instrument, says: Activation marker and residency/warming/event-recorder trace parser confirming each switch activates independently on its solo arm and together on arm on., met: false, owner: the engine builder / bench owner, settled_by: activation markers and event-recorder output added in O2 + bench trace parser}
+    settled_by: a characterize contract on this subject with matching reference settings
+  - {id: N-inst-activation-trace, need: instrument, says: Activation marker and residency/warming/event-recorder trace parser confirming each switch activates independently on its solo arm and together on arm on., met: false, owner: the engine builder / bench owner, settled_by: activation markers and event-recorder output added in O1 + bench trace parser}
   - {id: N-inst-c-peak, need: instrument, says: Measurement instrument computing c-peak as the target defines it (currently not computed)., met: false, for_requirement: c-peak, owner: the bench owner, settled_by: adding compliant c-peak accounting to the bench measurement tool}
   - {id: N-inst-token-diff, need: instrument, says: Token-by-token identity comparison instrument (target notes bench tool does not compare token-by-token)., met: false, owner: the bench owner, settled_by: adding exact token-sequence diff to the bench harness}
   - {id: N-mech-selection-frequency-skew, need: evidence, says: 'Unknown precondition of mech/hot-expert-residency: "The objects are not selected equally often" (no measured statement of selection_frequency_skew; an experiment is needed).', met: false, precondition_of: mech/hot-expert-residency, settled_by: a characterize run producing a workload profile for selection_frequency_skew}
