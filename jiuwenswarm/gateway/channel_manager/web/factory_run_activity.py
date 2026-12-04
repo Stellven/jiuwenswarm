@@ -101,10 +101,25 @@ def activity(store, task_id, node_ids):
                                  'problems', 'summary', 'code') if isinstance(value.get(field), (str, list))), None)
         if kind == 'taskgraph_patch':
             row['subject'] = f"rev {value['rev']}" if 'rev' in value else None
+            patch = value.get('patch') or {}
+            for action in ('reopen', 'hold', 'release', 'retire', 'cancel'):
+                for index, change in enumerate(patch.get(action) or []):
+                    if isinstance(change, dict):
+                        events.append(dict(row, id=f'{obs_id}:{action}:{index}', label=f'graph_{action}',
+                                           node_id=change.get('node_id'), reason=change.get('reason')))
+        if kind in {'lab_request', 'lab_status', 'lab_report'}:
+            row['subject'] = value.get('request_id')
         if kind == END_KIND:
             terminal = created
         row['state'] = value.get('verdict') or value.get('outcome') or value.get('state') or value.get('action')
         events.append(row)
+
+    for decision_id, action, hypothesis, created in store._db.execute(
+        'SELECT decision_id, action, hypothesis, created FROM decisions WHERE task_id=?', (task_id,),
+    ):
+        value = json.loads(action)
+        events.append(dict(id=decision_id, time=created, kind='decision', label='run_decision',
+                           node_id=value.get('node_id'), state=value.get('type'), reason=hypothesis))
 
     for attempt, kind, state, started, ended in store._db.execute(
         'SELECT attempt_id, kind, state, started, ended FROM attempts WHERE task_id=?', (task_id,),
