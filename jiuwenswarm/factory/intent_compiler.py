@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 import uuid
@@ -108,7 +109,8 @@ class ModelReplyError(RuntimeError):
     """The injected model adapter returned something other than ``{"text": str}``."""
 
 
-_REPLACE_ATTEMPTS = 50
+_REPLACE_ATTEMPTS = 150
+_RUN_FILE_LOCK = threading.RLock()
 
 
 def _write(path: Path, value: Any) -> None:
@@ -119,13 +121,14 @@ def _write(path: Path, value: Any) -> None:
     tmp.write_text(text, encoding='utf-8')
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
-            tmp.replace(path)
+            with _RUN_FILE_LOCK:
+                tmp.replace(path)
             return
         except PermissionError:
             if attempt == _REPLACE_ATTEMPTS - 1:
                 tmp.unlink(missing_ok=True)
                 raise
-            time.sleep(0.02)
+            time.sleep(0.01)
 
 
 def failure_excerpt(text: str, limit: int = 1500) -> str:
@@ -141,16 +144,17 @@ def failure_excerpt(text: str, limit: int = 1500) -> str:
 def read_run_text(path: Path) -> str | None:
     """Read a run file written by ``_write``; Windows briefly denies access during the replace."""
     for attempt in range(_REPLACE_ATTEMPTS):
-        if not path.is_file():
-            return None
         try:
-            return path.read_text(encoding='utf-8')
+            with _RUN_FILE_LOCK:
+                if not path.is_file():
+                    return None
+                return path.read_text(encoding='utf-8')
         except FileNotFoundError:
             return None
         except PermissionError:
             if attempt == _REPLACE_ATTEMPTS - 1:
                 return None
-            time.sleep(0.02)
+            time.sleep(0.01)
         except OSError:
             return None
     return None

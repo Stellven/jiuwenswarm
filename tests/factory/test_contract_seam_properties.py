@@ -119,7 +119,6 @@ FORMAL_WORDINGS = [
 ]
 
 
-@pytest.mark.xfail(strict=True, reason='#50: smoke-only gating is decided from step wording, not structure')
 def test_smoke_only_data_never_reaches_a_measurement_of_all_arms(catalog):
     demo = load_yaml(DEMO)
     sel = plan_select.context(demo, catalog)
@@ -149,7 +148,6 @@ def test_smoke_only_data_never_reaches_a_measurement_of_all_arms(catalog):
 # #50 item 2: "no code change" does not change which analysis capsule a step gets
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='#50: plan_ir disables analysis capsules on every no-code-change task')
 def test_no_code_change_does_not_change_analysis_binding(catalog):
     sel = plan_select.context(load_yaml(MIMO), catalog)
     assert sel['no_code_change'] is True
