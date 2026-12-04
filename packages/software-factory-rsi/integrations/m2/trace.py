@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing, contextmanager
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -28,6 +29,38 @@ def require(condition, message):
 
 def factory_run_id(source_home, task_id):
     return digest(f'{source_home}\0{task_id}'.encode())[:24]
+
+
+SCHEDULER = 'jiuwenswarm.factory.scheduler_actions'
+CC_FACTORY = {'by': 'cc_factory', 'module': 'jiuwenswarm.factory.cc_factory'}
+CC_REGISTRATION = {'by': 'cc_factory', 'module': 'cc_selection'}
+CC_FACTORY_KINDS = ('cc_factory_job', 'cc_factory_stage', 'cc_factory_result',
+                    'cc_factory_qualification', 'cc_factory_wait')
+CC_FACTORY_POLICIES = {'cc-factory-fixture/1', 'cc-factory-fixture/2'}
+CC_QUALIFICATION_KINDS = ('cc_unit_verification', 'cc_admission_assessment')
+CC_REQUEST_KINDS = ('cc_request', 'cc_request_dispatch', 'cc_request_expired', 'cc_request_resolved')
+
+
+def fields(value, names):
+    return {key: value[key] for key in names.split() if key in value}
+
+
+def is_digest(value):
+    return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
+
+
+def is_timestamp(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def source_receipt(value):
+    if value is None:
+        return None
+    require(isinstance(value, dict), 'Invalid CC Factory source receipt')
+    receipt = {key: item for key, item in fields(value, 'kind locator revision license file symbol component').items()
+               if isinstance(item, str)}
+    receipt['sha256'] = value['sha256'] if is_digest(value.get('sha256')) else None
+    return receipt
 
 
 class Trace:
@@ -68,6 +101,365 @@ class Trace:
             if document:
                 value = json.loads(data)
         return ref, value
+
+    def capsule_release(self, release, cc):
+        if release is None:
+            return None
+        require(is_digest(release), 'Invalid CC release digest')
+        path = self.home / 'ccstore' / 'releases' / release / 'manifest.json'
+        require(path.resolve() == path, f'Unexpected CC release manifest path: {release}')
+        if not path.exists():
+            return dict(release_digest=release, manifest=None, status='no_local_manifest')
+        data = path.read_bytes()
+        require(digest(data) == release, f'CC release manifest digest mismatch: {release}')
+        manifest = json.loads(data)
+        require(manifest['format'] == 'cc-release/2' and manifest['declaration']['id'] == cc,
+                f'CC release manifest identity mismatch: {release}')
+        return dict(release_digest=release, status='manifest_verified',
+                    manifest=dict(location=path.relative_to(self.home).as_posix(), sha256=release,
+                                  version=manifest['declaration']['version']))
+
+    def capsule_evidence(self):
+        kinds = (*CC_REQUEST_KINDS, *CC_FACTORY_KINDS, *CC_QUALIFICATION_KINDS,
+                 'cc_request_registration', 'node_check', 'node_dispatch_binding',
+                 'replan_request', 'replan_result')
+        rows = self.db.execute(f'SELECT * FROM observations WHERE task_id=? AND kind IN '
+                               f'({",".join("?" for _ in kinds)}) ORDER BY rowid', (self.task, *kinds))
+        records = {row['obs_id']: row for row in rows}
+        requests, jobs, registrations, qualifications, bindings, findings = {}, {}, {}, {}, {}, []
+        quarantines = []
+
+        def cited(row, names):
+            return dict(observation_id=row['obs_id'], kind=row['kind'], recorded_at=row['created'],
+                        provenance=json.loads(row['host_run']), limitations=row['limitations'],
+                        evidence=[self.artifact(aid)[0] for aid in json.loads(row['source_artifacts'])],
+                        values=fields(json.loads(row['values']), names))
+
+        def lookup(ref, kind):
+            row = records.get(ref)
+            require(row is not None and row['kind'] == kind, f'Missing task-scoped {kind}: {ref}')
+            return json.loads(row['values'])
+
+        def request_for(value):
+            key = value.get('request_id')
+            require(key in requests, f'Missing task-scoped CC request: {key}')
+            return requests[key]
+
+        def verification_for(ref):
+            value = lookup(ref, 'cc_unit_verification')
+            require(value.get('evidence_task_id') == self.task, f'Wrong CC verification task: {ref}')
+            source = self.db.execute('SELECT "values" FROM observations WHERE task_id=? AND obs_id=?',
+                                     (self.task, value['evidence_id'])).fetchone()
+            require(source, f'Missing task-scoped qualification evidence: {ref}')
+            payload = json.dumps(json.loads(source[0]), ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+            require(digest(payload) == value['evidence_values_sha256'], f'Wrong qualification evidence digest: {ref}')
+            return value
+
+        def check_stage_links(value):
+            for key, stage in (('checker_id', 'checker_author'), ('actor_id', 'actor_author'),
+                               ('qualifier_id', 'qualifier'), ('defect_id', 'cc_defect')):
+                if value.get(key):
+                    evidence = lookup(value[key], 'cc_factory_stage')
+                    require(all(evidence.get(field) == value.get(field) for field in ('job_id', 'request_id', 'target'))
+                            and evidence['stage'] == stage, f'Wrong CC candidate stage: {value[key]}')
+
+        for ref, row in records.items():
+            kind, value, host = row['kind'], json.loads(row['values']), json.loads(row['host_run'])
+            if kind in CC_REQUEST_KINDS:
+                require(host.get('module') == SCHEDULER and host.get('by'), f'Wrong CC scheduler provenance: {ref}')
+            elif kind in CC_FACTORY_KINDS:
+                require(host == CC_FACTORY and value.get('task_id') == self.task, f'Wrong CC Factory scope: {ref}')
+            if kind == 'cc_request':
+                cc = (value.get('target') or {}).get('cc')
+                release = value.get('target_release')
+                # Early scheduler requests could record only the capability, so an absent target remains explicit.
+                require(release is None or cc, f'CC request pins a release without a target: {ref}')
+                evidence_ids = value.get('evidence_ids', [])
+                require(isinstance(evidence_ids, list) and all(isinstance(aid, str) for aid in evidence_ids),
+                        f'Invalid CC request evidence: {ref}')
+                request = cited(row, 'node_id kind capability why target target_version at deadline turn_id evidence_ids')
+                for aid in evidence_ids:
+                    evidence = self.db.execute('SELECT type FROM evidence WHERE task_id=? AND id=? ORDER BY cursor LIMIT 1',
+                                               (self.task, aid)).fetchone()
+                    require(evidence, f'Missing task-scoped CC evidence: {aid}')
+                    if evidence[0] == 'artifact' and not any(item['artifact_id'] == aid for item in request['evidence']):
+                        request['evidence'].append(self.artifact(aid)[0])
+                current = self.capsule_release(release, cc)
+                if current and current['manifest'] and value.get('target_version'):
+                    require(current['manifest']['version'] == value['target_version'], f'Wrong current CC version: {ref}')
+                requests[ref] = dict(request, request_id=ref, current_release=current,
+                                     proposed_releases=[], actions=[], registration=None, factory_job_ids=[])
+            elif kind == 'cc_factory_job':
+                job_id = value['job_id']
+                require(isinstance(job_id, str) and job_id and job_id not in jobs, f'Duplicate or invalid CC job: {ref}')
+                job = cited(row, 'job_id request_id trigger targets deadline source previous_release started_at intake_sha256')
+                job['values']['source'] = source_receipt(job['values'].get('source'))
+                jobs[job_id] = dict(job, result=None, stages=[], waits=[])
+            elif kind in CC_QUALIFICATION_KINDS:
+                payload = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+                require(ref == kind.replace('_', '-') + '-' + digest(payload), f'Wrong qualification identity: {ref}')
+                qualifications[ref] = cited(row, 'identity evidence_id evidence_task_id evidence_values_sha256 unit '
+                                            'verdict reasons observed tier checked_by policy_id policy_sha256 '
+                                            'capabilities verification_ids claim_scope runtime_qualified scientific_benefit '
+                                            'execution_authorized promotion_authorized')
+                if kind == 'cc_unit_verification':
+                    verification_for(ref)
+                    findings.append(qualifications[ref])
+                else:
+                    for unit in value['verification_ids']:
+                        if value.get('policy_id') in CC_FACTORY_POLICIES:
+                            verification = lookup(unit, 'cc_factory_qualification')
+                            identity = value['identity']
+                            require(verification['release'] == identity['release']
+                                    and verification['cc'] == identity['package_id'],
+                                    f'Wrong Factory verification release: {unit}')
+                        else:
+                            verification = verification_for(unit)
+                            require(verification['identity'] == value['identity'],
+                                    f'Wrong CC verification release: {unit}')
+            elif kind == 'node_dispatch_binding' and host:
+                binding_key = (value['node_id'], value['digest'])
+                require(binding_key not in bindings and value.get('task_id', self.task) == self.task,
+                        f'Invalid CC checker binding: {ref}')
+                bindings[binding_key] = value
+
+        for job_id, job in jobs.items():
+            if job['values'].get('request_id') is not None:
+                request = request_for(job['values'])
+                current = request['current_release'] or {}
+                require(job['values'].get('previous_release') == current.get('release_digest'),
+                        f'Wrong CC job previous release: {job_id}')
+                request['factory_job_ids'].append(job_id)
+
+        for ref, row in records.items():
+            kind, value = row['kind'], json.loads(row['values'])
+            if kind in CC_REQUEST_KINDS[1:]:
+                request = request_for(value)
+                require(value.get('node_id') == request['values'].get('node_id'), f'Wrong CC request node: {ref}')
+                action = cited(row, 'request_id node_id to target capsule returncode deadline at how reason')
+                if 'selected' in value:
+                    selected = value['selected']
+                    request_cc = (request['values'].get('target') or {}).get('cc')
+                    require(selected['cc'] == request_cc, f'Wrong resolved capsule: {ref}')
+                    if selected.get('registration'):
+                        pin = lookup(selected['registration'], 'cc_request_registration')
+                        require(selected['registration'] == 'cc-registration:' + request['request_id']
+                                and pin['cc'] == selected['cc'] and pin['release'] == selected['release'],
+                                f'Wrong selected registration: {ref}')
+                    else:
+                        request['proposed_releases'].append(dict(observation_id=ref, cc=request_cc,
+                            **self.capsule_release(selected['release'], request_cc)))
+                    action['values']['selected'] = fields(selected, 'cc version release capabilities registration')
+                request['actions'].append(action)
+            elif kind == 'cc_request_registration':
+                request = request_for({'request_id': ref.removeprefix('cc-registration:')})
+                target = request['values'].get('target') or {}
+                proof = value['qualification']
+                require(json.loads(row['host_run']) == CC_REGISTRATION and ref == 'cc-registration:' + request['request_id']
+                        and proof['verdict'] == 'eligible' and value['cc'] == target.get('cc') == proof['identity']['package_id']
+                        and value['release'] == proof['identity']['release'] and value['version'] == proof['identity']['version'],
+                        f'Wrong CC registration identity: {ref}')
+                for unit in proof['verification_ids']:
+                    if proof['policy_id'] in CC_FACTORY_POLICIES:
+                        verification = lookup(unit, 'cc_factory_qualification')
+                        require(verification['request_id'] == request['request_id'] and verification['verdict'] == 'passed'
+                                and verification['cc'] == value['cc'] and verification['release'] == value['release'],
+                                f'Wrong CC Factory registration receipt: {unit}')
+                    else:
+                        verification = verification_for(unit)
+                        require(verification['identity'] == proof['identity'], f'Wrong CC verification release: {unit}')
+                request['registration'] = registrations[ref] = cited(row, 'cc version release capabilities qualification')
+                release = self.capsule_release(value['release'], value['cc'])
+                require(release and (not release['manifest'] or release['manifest']['version'] == value['version']),
+                        f'Wrong registered CC version: {ref}')
+                request['proposed_releases'].append(dict(observation_id=ref, cc=value['cc'],
+                                                        **release))
+            elif kind in CC_FACTORY_KINDS[1:]:
+                job = jobs.get(value.get('job_id'))
+                request = request_for(value) if value.get('request_id') is not None else None
+                if kind == 'cc_factory_wait' and value.get('job_id') is None:
+                    require(request is not None, f'Unscoped CC wait: {ref}')
+                    request['actions'].append(cited(row, 'request_id owner session_id status deadline at'))
+                    continue
+                require(job is not None and value.get('request_id') == job['values'].get('request_id'),
+                        f'Wrong or missing CC job: {ref}')
+                if kind in ('cc_factory_stage', 'cc_factory_qualification'):
+                    require(value['target'] in job['values']['targets'], f'Unknown CC Factory target: {ref}')
+                if kind == 'cc_factory_stage':
+                    stage = cited(row, 'job_id request_id target stage session_id status details started_at finished_at at')
+                    job['stages'].append(stage)
+                    if value['stage'] == 'cc_defect' and value['status'] == 'completed':
+                        details = value['details']
+                        current = (request or {}).get('current_release') or {}
+                        require(is_digest(details.get('release')) and details['release'] ==
+                                job['values']['previous_release'] == current.get('release_digest')
+                                and 'expected' in details and 'actual' in details
+                                and document_digest(details['expected']) != document_digest(details['actual']),
+                                f'Invalid reproduced CC defect: {ref}')
+                        quarantines.append(dict(
+                            observation_id=ref, job_id=value['job_id'], request_id=value['request_id'],
+                            release=details['release'], fixture=details['fixture'], call_key=details['call_key']))
+                elif kind == 'cc_factory_wait':
+                    job['waits'].append(cited(row, 'job_id request_id owner session_id status deadline at'))
+                elif kind == 'cc_factory_qualification':
+                    require(value['scope'] == 'bounded_native_fixture' and value['verdict'] in ('passed', 'failed')
+                            and all(value[key] for key in ('checker_id', 'actor_id', 'qualifier_id'))
+                            and value['release'] and value.get('previous_release') == job['values'].get('previous_release'),
+                            f'Invalid CC qualification identity: {ref}')
+                    check_stage_links(value)
+                    qualification = cited(row, 'job_id request_id target cc release previous_release defect_id '
+                                          'checker_id actor_id qualifier_id verdict checks scope source started_at finished_at at')
+                    qualification['values']['source'] = source_receipt(value.get('source'))
+                    require(qualification['values']['source'] == job['values']['source']
+                            and is_digest((qualification['values']['source'] or {}).get('sha256')),
+                            f'Wrong CC qualification source: {ref}')
+                    qualification['release'] = self.capsule_release(value['release'], value['cc'])
+                    qualifications[ref] = qualification
+                    if value.get('checks'):
+                        findings.append(dict(qualification, values=fields(qualification['values'],
+                                             'job_id request_id target release checker_id qualifier_id verdict checks')))
+                else:
+                    require(job['result'] is None, f'Multiple CC Factory results for {value["job_id"]}')
+                    job['result'] = cited(row, 'job_id request_id outcome reason candidates source started_at finished_at')
+
+        factory_registrations = set()
+        for job_id, job in jobs.items():
+            result = job['result']
+            if result is None:
+                continue
+            value = result['values']
+            value['source'] = source_receipt(value.get('source'))
+            require(value['source'] == job['values']['source'] and value.get('started_at') == job['values'].get('started_at'),
+                    f'Wrong CC result source or start time: {job_id}')
+            times = (value.get('started_at'), value.get('finished_at'))
+            require(all(stamp is None or is_timestamp(stamp) for stamp in times), f'Invalid CC job timing: {job_id}')
+            if None not in times:
+                require(times[1] >= times[0], f'Invalid CC job timing sequence: {job_id}')
+                value['elapsed_seconds'] = value['finished_at'] - value['started_at']
+            request = request_for(value) if value.get('request_id') is not None else None
+            value['candidates'] = [fields(candidate, 'target cc previous_release release status reasons source '
+                                           'defect_id checker_id actor_id qualifier_id qualification_id registration_id')
+                                   for candidate in value['candidates']]
+            for candidate in value['candidates']:
+                candidate['source'] = source_receipt(candidate.get('source'))
+                refs = ('checker_id', 'actor_id', 'qualifier_id', 'defect_id')
+                require(candidate['target'] in job['values']['targets'] and candidate['source'] == value['source']
+                        and candidate.get('previous_release') == job['values'].get('previous_release'), 'Wrong CC candidate scope')
+                check_stage_links(dict(candidate, job_id=job_id, request_id=value.get('request_id')))
+                if candidate.get('qualification_id'):
+                    receipt = lookup(candidate['qualification_id'], 'cc_factory_qualification')
+                    require(receipt['job_id'] == job_id and all(receipt.get(key) == candidate.get(key)
+                            for key in ('target', 'cc', 'release', 'previous_release', *refs)),
+                            f'Wrong CC qualification: {candidate["qualification_id"]}')
+                if candidate.get('registration_id'):
+                    registration = registrations.get(candidate['registration_id'])
+                    require(request and request['registration'] == registration and registration
+                            and registration['values']['release'] == candidate['release']
+                            and registration['values']['cc'] == candidate['cc'], 'Wrong CC candidate registration')
+                    proof = registration['values']['qualification']
+                    require(proof['policy_id'] in CC_FACTORY_POLICIES and value['outcome'] == 'experimental_admitted'
+                            and proof['verification_ids'] == [candidate.get('qualification_id')],
+                            'CC candidate registration differs from its terminal result')
+                    factory_registrations.add(candidate['registration_id'])
+                cc = candidate.get('cc')
+                candidate['current_release'] = self.capsule_release(candidate.get('previous_release'), cc)
+                candidate['proposed_release'] = self.capsule_release(candidate.get('release'), cc)
+                if request and candidate['proposed_release']:
+                    require(cc == (request['values'].get('target') or {}).get('cc'), 'Wrong CC proposal target')
+                    request['proposed_releases'].append(dict(observation_id=result['observation_id'], cc=cc,
+                                                             **candidate['proposed_release']))
+
+        for ref, row in registrations.items():
+            if row['values']['qualification']['policy_id'] in CC_FACTORY_POLICIES:
+                require(ref in factory_registrations, f'No matching terminal CC Factory result for {ref}')
+
+        for ref, row in records.items():
+            if row['kind'] != 'node_check':
+                continue
+            value = json.loads(row['values'])
+            output = value.get('output', '')
+            if not (output.startswith('cc:') and 'subjects' in value and value.get('state') == 'finished'):
+                continue
+            require(ref.startswith(f'node-check:{value["node_id"]}:{output}:'), f'Wrong checker identity: {ref}')
+            finding = cited(row, 'node_id output state passed outcome findings reason binding release session_id')
+            cc = output.removeprefix('cc:')
+            binding = bindings.get((value['node_id'], value.get('binding')))
+            pin = (binding or {}).get('releases', {}).get(cc)
+            require(pin and value.get('release', pin['release']) == pin['release'], f'Wrong checker release: {ref}')
+            finding['values']['release'] = pin['release']
+            finding['values']['rules'] = (value.get('agent_reply') or {}).get('rules', [])
+            findings.append(finding)
+
+        planner_advice = []
+        for ref, row in records.items():
+            if row['kind'] != 'replan_result':
+                continue
+            value = json.loads(row['values'])
+            offered = value.get('capsule_advice')
+            if not offered:
+                continue
+            require(isinstance(offered, list) and json.loads(row['host_run']) ==
+                    {'by': 'controller', 'module': SCHEDULER}, f'Invalid planner advice provenance: {ref}')
+            replan = lookup(value['request_id'], 'replan_request')
+            replan_host = json.loads(records[value['request_id']]['host_run'])
+            require(replan_host.get('module') == SCHEDULER and replan_host.get('by'),
+                    f'Wrong planner request provenance: {ref}')
+            pins = []
+            for pin in offered:
+                require(isinstance(pin, dict), f'Invalid planner advice pin: {ref}')
+                request = request_for(pin)
+                registration = request['registration']
+                require(registration and pin.get('registration') == registration['observation_id']
+                        and pin.get('node_id') == request['values']['node_id'] == replan['node_id']
+                        and all(pin.get(key) == registration['values'].get(key)
+                                for key in ('cc', 'release', 'version', 'capabilities')),
+                        f'Planner advice differs from the task/node registration: {ref}')
+                resolved = any(action['values'].get('selected', {}).get('registration') == pin['registration']
+                               for action in request['actions'] if action['kind'] == 'cc_request_resolved')
+                require(resolved, f'Planner advice capsule was not resolved: {ref}')
+                proof_keys = 'claim_scope verification_ids runtime_qualified scientific_benefit'
+                require(pin.get('qualification') == fields(registration['values']['qualification'], proof_keys),
+                        f'Planner advice qualification differs from the registration: {ref}')
+                pins.append(fields(pin, 'cc version release capabilities request_id registration node_id qualification'))
+            result = cited(row, 'request_id outcome contract_revision graph_rev')
+            planner_advice.append(dict(result, node_id=replan['node_id'], offered_capsules=pins))
+
+        for job in jobs.values():
+            result = job['result']
+            if result is not None:
+                times = result['values']
+                started, ended = times.get('started_at'), times.get('finished_at')
+                if is_timestamp(started) and is_timestamp(ended) and ended >= started:
+                    times['elapsed_seconds'] = ended - started
+
+        dispatches = []
+        for ref, row in records.items():
+            if row['kind'] != 'node_dispatch_binding':
+                continue
+            value = json.loads(row['values'])
+            if (value.get('node_id'), value.get('digest')) not in bindings:
+                continue
+            sealed = {cc: fields(pin, 'release version') for cc, pin in value['releases'].items()}
+            registrations_for_node = [
+                registration['observation_id']
+                for request in requests.values() if request['values']['node_id'] == value['node_id']
+                if (registration := request['registration'])
+                and sealed.get(registration['values']['cc']) == fields(registration['values'], 'release version')
+            ]
+            if registrations_for_node:
+                dispatches.append(dict(cited(row, 'node_id digest final_digest generation'),
+                                       releases=sealed, registration_ids=registrations_for_node))
+
+        return dict(cc_requests=list(requests.values()), cc_factory_jobs=list(jobs.values()),
+                    planner_capsule_advice=planner_advice, cc_dispatch_bindings=dispatches,
+                    cc_release_quarantines=quarantines,
+                    qualification_receipts=list(qualifications.values()), checker_findings=findings,
+                    cc_evidence_unavailable=[label for values, label in (
+                        (requests, 'no_recorded_cc_request'), (jobs, 'no_recorded_cc_factory_job'),
+                        (qualifications, 'no_recorded_qualification_receipt'), (findings, 'no_recorded_checker_finding'),
+                        (any((job['values']['source'] or {}).get('sha256') for job in jobs.values()),
+                         'no_recorded_cc_source_digest'))
+                        if not values])
 
     def request(self, request_row, report_row, releases):
         values = json.loads(request_row['values'])
@@ -252,7 +644,7 @@ class Trace:
             native.append(trial)
         return dict(schema='software-factory-rsi/run-trace/1', task_id=self.task, factory_outcome=outcome,
                     finished=outcome in terminal, releases=[dict(release_digest=k, artifact=v) for k, v in releases.items()],
-                    requests=links, native_trials=native)
+                    requests=links, native_trials=native, **self.capsule_evidence())
 
     def release(self, sha):
         ref, doc = self.artifact('release:' + sha, document=True)

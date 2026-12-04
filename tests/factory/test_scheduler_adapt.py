@@ -155,10 +155,15 @@ def test_deadline_pauses_a_held_request(failing, monkeypatch, contract_capsules)
     assert actions.poll_cc_requests(failing, 'rv') == []
     reason = run_pause.current(failing, 'rv')['reason']
     assert 'deadline' in reason and PREFILL_CC in reason and result['request_id'] in reason
-    assert node(failing)['hold'].endswith(result['request_id'])
+    hold = node(failing)['hold']
+    assert hold.endswith(result['request_id'])
+    expired, = records(failing, 'cc_request_expired')
+    assert expired['request_id'] == result['request_id']
     register(result['request_id'])
-    assert actions.poll_cc_requests(failing, 'rv')[0]['request_id'] == result['request_id']
-    assert run_pause.current(failing, 'rv')
+    assert actions.poll_cc_requests(failing, 'rv') == []
+    assert node(failing)['hold'] == hold
+    assert run_pause.current(failing, 'rv')['reason'] == reason
+    assert records(failing, 'cc_request_expired') == [expired]
 
 
 @pytest.mark.parametrize(('command', 'detail'), [

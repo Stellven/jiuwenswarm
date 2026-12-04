@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
-from jiuwenswarm.factory.node_check import assess
+from jiuwenswarm.factory.node_check import NodeChecks, assess
 from test_baseline_numerical_replay import fixture as vectors, pack
 from test_capsules import setup as inspector
 from test_cc_qualification import pair_v2, v2_setup
@@ -17,6 +17,17 @@ from test_prefix_reuse_cpu_fixture import log_slice
 
 CCS = Path(__file__).resolve().parents[2] / 'jiuwenswarm/factory/ccs'
 NATIVE = 'native CC execution'
+
+
+def test_incomplete_native_check_passes_actionable_guard_detail_to_repair():
+    guard = dict(status='inconclusive', name='gate_unset_silence', stage=NATIVE,
+                 detail='No local gate recognized at ledger.cpp:195')
+    checks = [dict(status='info', name='high_churn_signatures'), guard]
+    outputs = dict(done=False, checks=checks)
+    passed, _, reason = assess(dict(state='succeeded', outputs=outputs), None)
+    assert not passed and 'gate_unset_silence (inconclusive)' in reason
+    failure = NodeChecks.failure(dict(reason=reason, verifier=dict(checks=checks)))
+    assert failure['failed_checks'] == [guard]
 
 
 def invoke(root, package, capability, inputs, grants=('process.exec',)):

@@ -313,6 +313,14 @@ def end_run(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent',
     return dict(admitted=True, outcome='ended', record=record['obs_id'])
 
 
+def _decision_retry_packet(check):
+    """Retain the originally reserved evidence selection across retries."""
+    packet = {field: check[field] for field in DECISION_PACKET_FIELDS}
+    if 'runtime_probe_ids' in check:
+        packet['runtime_probe_ids'] = check['runtime_probe_ids']
+    return packet
+
+
 def _retry_decision(host, task_id, node, check):
     """Retry the same capsule sign-off or node-verdict packet under its host reservation."""
     from .node_check import NodeChecks, _spawn
@@ -321,7 +329,7 @@ def _retry_decision(host, task_id, node, check):
     output = check['output']
     if not re.fullmatch(r'[0-9a-f]{64}', check['key']):
         raise ValueError(f'Invalid decision key in {check["obs_id"]}')
-    request = {field: check[field] for field in DECISION_PACKET_FIELDS}
+    request = _decision_retry_packet(check)
     seq = checks._request(task_id, node['node_id'], output, request)
     if seq is None:
         return False
@@ -372,7 +380,7 @@ def _lost_review(host, task_id, request, previous):
             except (OSError, ValueError):
                 packet = None
             if packet is None and previous is not None:
-                packet = {field: previous[field] for field in DECISION_PACKET_FIELDS}
+                packet = _decision_retry_packet(previous)
             recoverable = (isinstance(packet, dict) and all(field in packet for field in DECISION_PACKET_FIELDS)
                            and _packet_digest(packet) == request['packet_sha256'])
             if not recoverable:
@@ -559,16 +567,34 @@ def repair_turn_after(host, task_id, decision_id):
 
 
 def worker_brief_for(host, task_id, node):
-    """The scheduler's brief for the worker on this node's current final (from its latest revision) or on its current
-    generation (a reopen for a merge conflict at a join after it), or None."""
+    """The repair context for the node's current revision or conflict reopen."""
+    from .node_check import KIND as CHECK_KIND, _actor_result
+    from .store import NotFound
+
     for obs_id, values, _ in reversed(_records(host, task_id, MERGE_REOPEN_KIND)):
         if values.get('predecessor') == node['node_id'] and node.get('checks_after') \
                 and values.get('generation') == node.get('checks_after'):
             return dict(values['worker_brief'], merge_conflict=values['conflict'], join=values['node_id'], record=obs_id)
     for item in reversed(revisions(host, task_id, node['node_id'])):
-        if item.get('digest') == node.get('final_contract'):
-            return dict(item.get('worker_brief') or {}, revision=item.get('revision'), failed_check=item.get('failed_check'),
-                        record=item['obs_id']) if item.get('worker_brief') else None
+        if item.get('digest') != node.get('final_contract') or (
+                item.get('generation') and item['generation'] != node.get('checks_after')):
+            continue
+        failed_id = item['failed_check']
+        brief = dict(item.get('worker_brief') or {}, revision=item['revision'], failed_check=failed_id, record=item['obs_id'])
+        brief.setdefault('evidence_ids', [failed_id])
+        brief.setdefault('what_to_change', item['reason'])
+        try:
+            record = host.read(task_id, failed_id)
+        except NotFound:
+            return brief
+        if record.get('kind') == CHECK_KIND and record['values'].get('node_id') == node['node_id']:
+            check = record['values']
+            brief.setdefault('what_failed', check.get('reason'))
+            previous = _actor_result(dict(check, obs_id=failed_id))
+            if check.get('candidates'):
+                previous['candidate_digests'] = check['candidates']
+            brief['previous_failure'] = previous
+        return brief
     return None
 
 
@@ -886,6 +912,7 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
 
 
 def _send_to_cc_factory(host, task_id, request):
+    from . import cc_factory
     command = os.environ.get('FACTORY_CC_FACTORY', '').strip()
     cc, request_id = request['target']['cc'], request['request_id']
     target = 'cc_factory' if command else 'operator'
@@ -898,6 +925,9 @@ def _send_to_cc_factory(host, task_id, request):
             result.update(returncode=done.returncode, stdout=done.stdout[-2000:], stderr=done.stderr[-1000:])
             if done.returncode:
                 reason = f'capsule factory exited {done.returncode}: {result["stderr"] or result["stdout"]}'
+        elif cc_factory.request_intake(host, task_id, cc):
+            deadline = min(request['deadline'], time.time() + cc_factory.launch_budget(host, task_id))
+            result.update(to='cc_factory', target='cc_factory', queued=True, deadline=deadline)
         else:
             path = Path(host.home, 'CC_REQUESTS.md')
             head = [] if path.exists() else ['# Capsule requests (no CC factory configured: FACTORY_CC_FACTORY)', '']
@@ -923,6 +953,30 @@ def open_cc_requests(store, task_id):
     host = _host(store)
     resolved = {v.get('request_id') for _, v, _ in _records(host, task_id, CC_RESOLVED_KIND)}
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, CC_REQUEST_KIND) if o not in resolved]
+
+
+def pending_cc_wait(store, task_id):
+    """Return the deadline and reason for live CC work without extending the request."""
+    from . import cc_factory
+
+    host = _host(store)
+    now = time.time()
+    dispatches = {v['request_id']: v for _, v, _ in _records(host, task_id, 'cc_request_dispatch')}
+    for request in open_cc_requests(host, task_id):
+        request_id = request['obs_id']
+        deadline = request.get('deadline', request['at'] + CC_REQUEST_DEADLINE_S)
+        if cc_factory.result(host, task_id, request_id=request_id):
+            return f'Awaiting scheduler reconciliation for capsule request {request_id}', now
+        wait = cc_factory.pending_rsi_wait(host, task_id, request_id)
+        if wait:
+            return f'Awaiting RSI for capsule request {request_id}', wait['deadline']
+        job = cc_factory.pending_job(host, task_id, request_id)
+        if job:
+            return f'Awaiting CC Factory job {job["job_id"]}', job['deadline']
+        dispatch = dispatches.get(request_id) or {}
+        if not job and dispatch.get('queued'):
+            return f'Awaiting CC Factory launch for request {request_id}', dispatch.get('deadline', deadline)
+    return None
 
 
 def cancel_cc_request(host, task_id, request_id, reason):
@@ -958,6 +1012,7 @@ def _pause_request(host, task_id, reason):
 
 def poll_cc_requests(store, task_id):
     """Resolve only the named capsule, then release and restart a node still held for this request."""
+    from . import cc_factory
     from .scheduler import _graph
     from .cc_selection import resolve
     from .taskgraph import _apply_patch
@@ -970,13 +1025,18 @@ def poll_cc_requests(store, task_id):
             _pause_request(host, task_id, f'Capsule request {request_id} has no target capsule id')
             continue
         deadline = request.get('deadline', request['at'] + CC_REQUEST_DEADLINE_S)
-        expired = time.time() >= deadline
         try:
-            selected = resolve(host, task_id, request_id)
+            snapshot = cc_factory.reconcile_request(host, task_id, request_id)
+            registered_at = snapshot['registered_at']
+            selected = resolve(host, task_id, request_id) if registered_at is not None else None
         except ValueError as exc:
             _pause_request(host, task_id, f'Capsule request {request_id} has an invalid selection: {exc}')
             continue
+        wait = snapshot['wait']
+        if not selected and wait and wait['status'] == 'pending':
+            continue
         how = f'qualified release of {cc} ({selected["version"]})' if selected else None
+        expired = snapshot['at'] >= deadline if registered_at is None else registered_at > deadline
         if expired:
             reason = f'Capsule request {request_id} for {cc} reached its deadline'
             already_expired = any(v['request_id'] == request_id for _, v, _ in _records(host, task_id, 'cc_request_expired'))
@@ -984,12 +1044,30 @@ def poll_cc_requests(store, task_id):
                 host_record(host, task_id, 'cc_request_expired', dict(request_id=request_id, node_id=request['node_id'],
                             capsule=cc, deadline=deadline), by='controller', module=MODULE,
                             limitations='The capsule request outlived its deadline.')
-            if not already_expired or how is None:
-                _pause_request(host, task_id, reason)
-                continue
+            _pause_request(host, task_id, reason)
+            continue
         if how is None:
             dispatch = next((v for _, v, _ in reversed(_records(host, task_id, 'cc_request_dispatch'))
                              if v['request_id'] == request_id), None)
+            terminal = snapshot['terminal']
+            if terminal:
+                _pause_request(host, task_id, f'CC Factory {terminal["outcome"]} for request {request_id} '
+                               f'(result {terminal["obs_id"]})')
+                continue
+            if dispatch and dispatch.get('queued') and not snapshot['job']:
+                try:
+                    # RSI can consume a valid launch window by design. Its expiry
+                    # may still leave time inside the enclosing request.
+                    if not wait and snapshot['at'] >= dispatch.get('deadline', deadline):
+                        raise ValueError('bounded launch window expired')
+                    cc_factory.launch_request(host, task_id, request_id, cc_factory.request_intake(host, task_id, cc))
+                except (ValueError, TypeError, OSError) as exc:
+                    reason = f'CC Factory intake error for request {request_id}: {exc}'
+                    host_record(host, task_id, 'cc_request_dispatch', dict(dispatch, queued=False,
+                                stop_reason=reason), by='controller', module=MODULE,
+                                limitations='Built-in CC Factory launch failed before qualification.')
+                    _pause_request(host, task_id, reason)
+                continue
             if dispatch and dispatch.get('stop_reason'):
                 _pause_request(host, task_id, dispatch['stop_reason'])
             continue
@@ -1015,14 +1093,51 @@ def poll_cc_requests(store, task_id):
     return done
 
 
-def selected_capsules(host, task_id, node_id):
-    """Qualified releases returned for this node, keyed by capsule id."""
+def selected_capsules(host, task_id, node_id, *, bound_releases=None):
+    """Return selectable releases, or historical qualifications for the given frozen release digests."""
+    from .cc_factory import quarantined_releases
+
     selected = {}
     for _, record, _ in _records(host, task_id, CC_RESOLVED_KIND):
         if record['node_id'] == node_id and 'selected' in record:
             pin = record['selected']
-            selected[pin['cc']] = pin
-    return selected
+            cc = pin['cc']
+            if bound_releases is None or bound_releases.get(cc) == pin['release']:
+                selected[cc] = pin
+    if bound_releases is not None:
+        return selected
+    quarantined = quarantined_releases(host, task_id) if selected else set()
+    return {cc: pin for cc, pin in selected.items() if pin['release'] not in quarantined}
+
+
+def planner_capsule_advice(host, task_id, node_id):
+    """Return advisory facts for this node's checked registrations, without catalog promotion."""
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from .cc_selection import resolve
+
+    advice = []
+    for cc, pin in sorted(selected_capsules(host, task_id, node_id).items()):
+        registration = pin['registration']
+        request_id = registration.removeprefix('cc-registration:')
+        if request_id == registration:
+            raise ValueError(f'Invalid capsule registration for {cc}')
+        request = host.read(task_id, request_id)
+        selected = resolve(host, task_id, request_id)
+        if (request['values'].get('node_id') != node_id or not selected
+                or any(selected.get(key) != pin.get(key)
+                       for key in ('cc', 'version', 'release', 'capabilities', 'registration'))):
+            raise ValueError(f'Capsule registration does not match the requested node: {cc}')
+        declaration, _ = Host(host.home / 'ccstore').release(pin['release'])
+        proof = selected['qualification']
+        advice.append(dict(
+            cc=cc, version=pin['version'], release=pin['release'], request_id=request_id,
+            registration=registration, node_id=node_id,
+            capabilities=pin['capabilities'],
+            operations={name: declaration['capabilities'][name]['does'][:300] for name in pin['capabilities']},
+            qualification={key: proof[key] for key in ('claim_scope', 'verification_ids', 'runtime_qualified',
+                                                       'scientific_benefit')},
+        ))
+    return advice
 
 
 # -- replan --------------------------------------------------------------------------------------------------
@@ -1140,6 +1255,7 @@ def run_replans(store, task_id):
     from .contract import load_for_task
     from .node_contract import for_task
     from .run_pause import current
+    from .store import NotFound
     from .taskgraph import operator_revise, plan_get
     host = _host(store)
     results = []
@@ -1173,7 +1289,17 @@ def run_replans(store, task_id):
                 result.update(outcome='surfaced', target='operator', file=str(path))
             else:
                 task = host.get_task(task_id)
-                answer = planner(task, load_for_task(task, task['contract_id']), for_task(task), request)
+                contract, nodes = load_for_task(task, task['contract_id']), for_task(task)
+                try:
+                    advice = planner_capsule_advice(host, task_id, request['node_id'])
+                except (NotFound, ValueError):
+                    # Optional advice cannot justify blocking an otherwise valid replan.
+                    advice = []
+                    result['capsule_advice_unavailable'] = 'Task-local capsule registration could not be verified'
+                if advice:
+                    result['capsule_advice'] = advice
+                    request = dict(request, capsule_advice=advice)
+                answer = planner(task, contract, nodes, request)
                 revision = answer.get('contract_revision') if isinstance(answer, dict) else None
                 if isinstance(answer, dict) and answer.get('outcome') == 'surfaced' and not revision:
                     result.update(outcome='surfaced', target='replanner')

@@ -18,7 +18,8 @@ import { FactoryAudience } from './features/factoryRuns/FactoryAudience';
 import { SkillPanel } from './components/SkillPanel';
 import { AgentManagementPanel } from './components/AgentManagementPanel';
 import { SoftwareFactoryPage } from './features/factoryRuns/SoftwareFactoryPage';
-import { factoryHref, readFactoryEntry } from './features/factoryRuns/softwareFactoryNav';
+import { CapsulesWorkspace } from './features/factoryRuns/CapsulesWorkspace';
+import { capsuleHref, navigationSection, factoryHref, readFactoryEntry } from './features/factoryRuns/softwareFactoryNav';
 import { RsiPage } from './features/rsi/RsiPage';
 import {
   normalizeRSIEnabled,
@@ -401,15 +402,16 @@ function AppContent({
   const [trajectoryUiRequested, setTrajectoryUiRequested] = useState(false);
 
   const [factoryEntry, setFactoryEntry] = useState(() => readFactoryEntry(window.location.hash));
-  const [activeNav, setActiveNav] = useState<MainNavKey>(() => (factoryEntry ? 'softwareFactory' : 'chat'));
+  const [activeNav, setActiveNav] = useState<MainNavKey>(() => (navigationSection(factoryEntry) ?? 'chat'));
 
   useEffect(() => {
     const syncFactoryEntry = () => {
       const next = readFactoryEntry(window.location.hash);
       setFactoryEntry(next);
-      if (next) setActiveNav('softwareFactory');
+      const section = navigationSection(next);
+      if (section) setActiveNav(section);
       else if (!window.location.hash) {
-        setActiveNav((current) => current === 'softwareFactory' ? 'chat' : current);
+        setActiveNav((current) => (current === 'softwareFactory' || current === 'capabilityCapsules') ? 'chat' : current);
       }
     };
     window.addEventListener('hashchange', syncFactoryEntry);
@@ -3459,9 +3461,9 @@ function AppContent({
         return;
       }
       if (nav !== 'settings') setRequestedSettingsModuleId(null);
-      if (nav === 'softwareFactory') {
-        if (!readFactoryEntry(window.location.hash)) {
-          const hash = factoryHref();
+      if (nav === 'softwareFactory' || nav === 'capabilityCapsules') {
+        if (navigationSection(readFactoryEntry(window.location.hash)) !== nav) {
+          const hash = nav === 'capabilityCapsules' ? capsuleHref() : factoryHref();
           window.location.hash = hash;
           setFactoryEntry(readFactoryEntry(hash));
         }
@@ -3873,6 +3875,11 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
             </div>
           </>
         )}
+        {activeNav === 'capabilityCapsules' && (
+          <div className="app-section min-h-0" data-testid="app-capsules">
+            <CapsulesWorkspace entry={factoryEntry} />
+          </div>
+        )}
         {activeNav === 'softwareFactory' && (
           <div className="app-section min-h-0" data-testid="app-software-factory">
             <SoftwareFactoryPage entry={factoryEntry} />
@@ -4054,7 +4061,7 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
       <ToastStack />
 
       {/* 连接状态提示 */}
-      {!isConnected && activeNav !== 'softwareFactory' && (
+      {!isConnected && activeNav !== 'softwareFactory' && activeNav !== 'capabilityCapsules' && (
         <div className="app-toast-wrapper app-toast-wrapper--top" data-testid="app-connection-toast">
           <div
             className="app-connection-toast animate-rise"

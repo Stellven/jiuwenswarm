@@ -23,7 +23,44 @@ cataloged capsules if the brief marks that shortlist as advice. Eligibility on a
 hand-authored task contract remains a restriction. Each entry names its capsule,
 the outputs on which it works, and checker.tools for any contracted checker
 capabilities and their output coverage. Read the capsule's actor and checker
-materials to make that choice. Retain task checker tools, output coverage, stage,
+materials to make that choice. Match the required output to a declared actor operation or
+an actor skill usable with the node's tools. A checker-only operation can judge the output.
+A capsule name, a planner suggestion, and a passing fixture each leave applicability
+questions open. Compare a single capsule with a complementary set where several
+operations are required. Use each capsule's `declared_verification_scope` to locate
+the unit, claim boundaries and execution requirements. Those are package declarations.
+Use independently retained results to establish applicability, matching release, source
+revision, hardware and workload to the claim. Inspect the pinned kit and latest
+same-target execution or failure when the fit remains uncertain.
+For a performance question, start with `performance_context.primary_kpi`, its
+workload and target, and the declared execution path in each capsule's
+`performance_scope`. Compare the bottleneck evidence and propose a falsifiable
+hypothesis for the path the target workload actually exercises. A CPU-side change
+on a GPU system calls for evidence that the CPU stage runs and contributes to the
+KPI. Hardware labels alone do not settle that question. Use the evidence IDs in
+the brief to inspect samples, check scope, and establish the relevant bottleneck.
+Keep functional prerequisites, correctness checks, and measurement tools in
+scope when the task needs those jobs.
+
+When the evidence is insufficient, ask for the smallest decision-changing
+probe. Keep the model, input shape, runtime and measurement protocol fixed.
+Measure the stock or declared parent arm, then one treatment. Require evidence
+that the feature activated on the candidate and that the contracted correctness
+checks passed. For combined changes, use the declared parent and a single-factor
+ablation before attributing an effect to one capsule. A checked report pair
+identifies the measured arms, test and request. Establish its release and
+single-variable attribution before applying the result to a capsule selection.
+If two candidates still fit, prefer the smallest reversible experiment that distinguishes
+them (for example a stock comparison with one feature enabled). Tell the actor what to
+measure and how that result changes the next choice. Record consequential uncertainty
+and the evidence that would resolve it in the rationale. Reuse existing evidence when it
+settles the question. If the required operation is missing, look for another eligible kit
+or request it with the specific gap. Runtime acceptance uses target observations.
+When Factory qualification includes `actor_kit_transfer`, read the fresh
+builder and sealed helper counts separately. The held-out cases can support
+the bounded worker method. The expression match and missing source-only
+comparison leave originality and comparative uplift open.
+Retain task checker tools, output coverage, stage,
 seal, and input floors. Keep the single node verifier enabled.
 Use `capsules[cc].checker_tools_by_output` to find rows eligible for the actual
 output. A row has a fully qualified `tool` and a nonempty `outputs` list, for

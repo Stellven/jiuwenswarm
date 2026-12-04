@@ -1,0 +1,319 @@
+{
+  "preregistration": {
+    "arms": [
+      "source_only_1",
+      "source_and_skill_1",
+      "source_and_skill_2",
+      "source_only_2"
+    ],
+    "checks_per_actor": 24,
+    "deadline_seconds_per_actor": 120,
+    "excerpt_sha256": "4b3a0acb095a4830180d837f0494e698f1ea90ea3ccc169ec0014858f60d2f30",
+    "frozen_unix": 1796326472.4527693,
+    "input_sha256": {
+      "source_and_skill_1": "93169fd4da6e304b5c0f12ec36dc118124884dbdd14fd931548c931cff294890",
+      "source_and_skill_2": "93169fd4da6e304b5c0f12ec36dc118124884dbdd14fd931548c931cff294890",
+      "source_only_1": "a0885f0472639ebf3ebd953349af2d671cc94274d247edcd51463a9b067e080e",
+      "source_only_2": "a0885f0472639ebf3ebd953349af2d671cc94274d247edcd51463a9b067e080e"
+    },
+    "limits": "Single task and two fresh sessions per arm. The source excerpt already contains the arithmetic. No engine runtime or latency claim.",
+    "model": "gpt-6.2-sol",
+    "model_calls_per_actor": 1,
+    "native_command": [
+      "cc",
+      "-O2",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "oracle.c",
+      "ds4_kvstore.c",
+      "-Wl,--gc-sections",
+      "-o",
+      "oracle"
+    ],
+    "native_executable_sha256": "1f287bfc7343097f5eeaa79a4a2bb26c9704e735a560547a97a38fe94c528c31",
+    "oracle_sha256": "1994079b998c5a32db7ab40d52cd51efbe9c8114d78ee1a457e8542e597f1cdd",
+    "release": "524e60987c1c459075af544e9b1191c266a2931df95bbee18cf5626b94009a80",
+    "role": "matched_snapshot_transfer_actor",
+    "scoring": "Exact JSON integer output on both operations for every hidden case; no promotion on a tie.",
+    "skill_sha256": "89f757cb27b1549b2f9d7569f3265cef04b0a1dafd0f08a4f01d7e8ae4b1f549",
+    "source_file_sha256": "e8d9849f979470d500c5f3370a59bd5b10283eb694cae042f6103e8d1bebe2dc",
+    "source_revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7"
+  },
+  "oracle": [
+    {
+      "arguments": {
+        "budget_bytes": 53,
+        "payload_bytes": 0,
+        "text_bytes": 0,
+        "trailer_bytes": 0
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 53
+      },
+      "file_bytes": 52,
+      "id": "empty_equal"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 52,
+        "payload_bytes": 0,
+        "text_bytes": 0,
+        "trailer_bytes": 0
+      },
+      "expected": {
+        "fits_budget": 0,
+        "required_bytes": 53
+      },
+      "file_bytes": 52,
+      "id": "empty_under"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 100,
+        "payload_bytes": 38,
+        "text_bytes": 3,
+        "trailer_bytes": 6
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 100
+      },
+      "file_bytes": 99,
+      "id": "under_100_exact"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 101,
+        "payload_bytes": 29,
+        "text_bytes": 13,
+        "trailer_bytes": 6
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 101
+      },
+      "file_bytes": 100,
+      "id": "at_100_exact"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 102,
+        "payload_bytes": 23,
+        "text_bytes": 17,
+        "trailer_bytes": 9
+      },
+      "expected": {
+        "fits_budget": 0,
+        "required_bytes": 103
+      },
+      "file_bytes": 101,
+      "id": "over_100_below"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 103,
+        "payload_bytes": 23,
+        "text_bytes": 17,
+        "trailer_bytes": 9
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 103
+      },
+      "file_bytes": 101,
+      "id": "over_100_equal"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 605,
+        "payload_bytes": 507,
+        "text_bytes": 41,
+        "trailer_bytes": 0
+      },
+      "expected": {
+        "fits_budget": 0,
+        "required_bytes": 606
+      },
+      "file_bytes": 600,
+      "id": "long_no_trailer"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 901,
+        "payload_bytes": 787,
+        "text_bytes": 27,
+        "trailer_bytes": 25
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 900
+      },
+      "file_bytes": 891,
+      "id": "three_components"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 121200101,
+        "payload_bytes": 120000017,
+        "text_bytes": 21,
+        "trailer_bytes": 10
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 121200101
+      },
+      "file_bytes": 120000100,
+      "id": "large_exact_multiple"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 121200102,
+        "payload_bytes": 120000018,
+        "text_bytes": 21,
+        "trailer_bytes": 10
+      },
+      "expected": {
+        "fits_budget": 0,
+        "required_bytes": 121200103
+      },
+      "file_bytes": 120000101,
+      "id": "large_after_multiple"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 8990000000000000,
+        "payload_bytes": 8900000000000000,
+        "text_bytes": 49,
+        "trailer_bytes": 0
+      },
+      "expected": {
+        "fits_budget": 1,
+        "required_bytes": 8989000000000103
+      },
+      "file_bytes": 8900000000000101,
+      "id": "large_near_numeric_limit"
+    },
+    {
+      "arguments": {
+        "budget_bytes": 1,
+        "payload_bytes": 37,
+        "text_bytes": 4,
+        "trailer_bytes": 67
+      },
+      "expected": {
+        "fits_budget": 0,
+        "required_bytes": 162
+      },
+      "file_bytes": 160,
+      "id": "budget_one"
+    }
+  ],
+  "fixture-overlap": {
+    "recorded_unix": 1796326517.9062834,
+    "earlier_intake_sha256": "5a5bbc999eab90c7157bac0fd020c756582c33111487497b47d02e766bc1d01c",
+    "novel_cases": [
+      "under_100_exact",
+      "at_100_exact",
+      "over_100_below",
+      "over_100_equal",
+      "long_no_trailer",
+      "three_components",
+      "large_exact_multiple",
+      "large_after_multiple",
+      "large_near_numeric_limit",
+      "budget_one"
+    ],
+    "repeated_boundary_controls": [
+      "empty_equal",
+      "empty_under"
+    ],
+    "scope": "All 12 fixture inputs were frozen before actor dispatch and hidden from all four actors. Prior-qualification input comparison was checked after dispatch, so novel-only results are reported descriptively alongside the preregistered all-case outcome."
+  },
+  "summary": {
+    "status": "tie",
+    "release": "524e60987c1c459075af544e9b1191c266a2931df95bbee18cf5626b94009a80",
+    "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+    "primary": {
+      "source_only": "48/48",
+      "source_and_skill": "48/48"
+    },
+    "novel_only": {
+      "source_only": "40/40",
+      "source_and_skill": "40/40"
+    },
+    "arms": [
+      {
+        "arm": "source_only_1",
+        "session_id": "ds4-transfer-b71843cf36264c0f8c098e2d999b9567",
+        "actor_status": "completed",
+        "elapsed_seconds": 66.166,
+        "exact_passes": 24,
+        "checks_attempted": 24,
+        "evaluation_error": null,
+        "error_type": null,
+        "novel_exact_passes": 20,
+        "novel_checks_attempted": 20,
+        "provider_usage": {
+          "prompt_tokens": 11009,
+          "completion_tokens": 597,
+          "total_tokens": 11606
+        }
+      },
+      {
+        "arm": "source_and_skill_1",
+        "session_id": "ds4-transfer-13f4886094d54ed685048abfdf581835",
+        "actor_status": "completed",
+        "elapsed_seconds": 30.344,
+        "exact_passes": 24,
+        "checks_attempted": 24,
+        "evaluation_error": null,
+        "error_type": null,
+        "novel_exact_passes": 20,
+        "novel_checks_attempted": 20,
+        "provider_usage": {
+          "prompt_tokens": 11193,
+          "completion_tokens": 522,
+          "total_tokens": 11715
+        }
+      },
+      {
+        "arm": "source_and_skill_2",
+        "session_id": "ds4-transfer-fa478970e36e4da3995fb9732ac00594",
+        "actor_status": "completed",
+        "elapsed_seconds": 52.67,
+        "exact_passes": 24,
+        "checks_attempted": 24,
+        "evaluation_error": null,
+        "error_type": null,
+        "novel_exact_passes": 20,
+        "novel_checks_attempted": 20,
+        "provider_usage": {
+          "prompt_tokens": 11193,
+          "completion_tokens": 446,
+          "total_tokens": 11639
+        }
+      },
+      {
+        "arm": "source_only_2",
+        "session_id": "ds4-transfer-f6590eef41fa48d894f9c5b503b75e87",
+        "actor_status": "completed",
+        "elapsed_seconds": 42.11,
+        "exact_passes": 24,
+        "checks_attempted": 24,
+        "evaluation_error": null,
+        "error_type": null,
+        "novel_exact_passes": 20,
+        "novel_checks_attempted": 20,
+        "provider_usage": {
+          "prompt_tokens": 11009,
+          "completion_tokens": 516,
+          "total_tokens": 11525
+        }
+      }
+    ],
+    "sessions": 4,
+    "decision": "No promotion on the tied control.",
+    "interpretation": "Both arms reached ceiling on this particular arithmetic task. This run does not establish benefit from the skill. Latency is descriptive for two fresh actors per arm with concurrent traffic. No conclusion about engine performance."
+  }
+}

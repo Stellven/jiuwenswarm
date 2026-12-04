@@ -1,0 +1,163 @@
+{
+  "run_id": "262f512c02e44595bc2f9de31aa68818",
+  "repository": "https://github.com/antirez/ds4",
+  "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+  "status": "completed",
+  "scope": "Live Jiuwen source discovery and catalog review on Blue Zone. Recommendations precede implementation and qualification.",
+  "lanes": [
+    {
+      "lane": "Weight formats",
+      "decision": "upgrade",
+      "considered_cc": "engine.performance_baseline",
+      "operation": "inspect_gguf",
+      "mechanism": "Validate NVFP4 payload sizes from the block layout. Each block stores 64 weights in 36 bytes: four UE4M3 scale bytes, one per 16 weights, followed by 32 bytes of packed E2M1 values.",
+      "source": {
+        "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+        "path": "cuda/mmq/ggml-common.h",
+        "blob": "f05683b44cd9cf45aaf2fbd6dc38763290b9ef4e",
+        "line": 214
+      },
+      "gap": "For rows whose width is divisible by 64, compute the expected tensor payload as 36 bytes per block across all rows and compare it with the declared payload length after excluding file alignment padding. Report widths that require partial blocks as unsupported. The check covers payload size only.",
+      "next_test": "Run inspect_gguf on bounded GGUF fixtures with a single 128-weight NVFP4 row. Require a 72-byte payload to pass even when alignment adds padding and a 64-byte payload to fail. Include a row width that is not divisible by 64 and require an unsupported-layout result.",
+      "evidence_ids": [],
+      "related_sources": [
+        {
+          "repo": "https://github.com/mw00/project-maya",
+          "revision": "4c85ea5bbf54067dc843367c353196f130d0de7c",
+          "path": "src/core/weights.cpp",
+          "line": 352,
+          "scope": "Historical source inspection only"
+        }
+      ]
+    },
+    {
+      "lane": "Expert execution",
+      "decision": "defer",
+      "considered_cc": "engine.gpu_kernel_lab",
+      "operation": "evaluate",
+      "mechanism": "Compact expert-major work mapping for batched routed MoE matmul",
+      "source": {
+        "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+        "path": "metal/moe.metal",
+        "blob": "82132f75c730adcafa2f121e50de0beffe0424c1",
+        "line": 8042
+      },
+      "gap": "An inspected actor contract that accepts token-major top-k expert IDs and emits compact expert slices with one entry per routed token-slot pair. The Metal excerpt leaves within-slice ordering and invalid-ID handling unspecified.",
+      "next_test": "Inspect the engine.build_batch_layout_mapper contract and the full Metal map producer and consumer to establish ownership and input semantics. Check a case in which two tokens select the same expert in different slots and another expert receives no routes. Compare slice bounds and the exact multiset of token-slot pairs against a CPU reference, and confirm that dropping either shared-expert entry fails.",
+      "evidence_ids": [
+        "21aac0beda9fc47bff7918ca86e452d29695856953abf243d9506c762cdd5937"
+      ],
+      "related_sources": [
+        {
+          "repo": "https://github.com/mw00/project-maya",
+          "revision": "4c85ea5bbf54067dc843367c353196f130d0de7c",
+          "path": "src/prefill/moe_fused_rdna4.cu",
+          "line": 763,
+          "scope": "Historical source inspection only"
+        }
+      ]
+    },
+    {
+      "lane": "Cache and memory",
+      "decision": "upgrade",
+      "considered_cc": "engine.expert_cache_lab",
+      "operation": "replay",
+      "mechanism": "Size the resident routed-expert cache by converting the model memory target left after non-routed weights into whole expert slots, then applying a one-slot minimum and any configured model expert cap.",
+      "source": {
+        "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+        "path": "ds4_ssd.c",
+        "blob": "42b1a415c05a574410689362b149c71582ddc358",
+        "line": 130
+      },
+      "gap": "Given a resolved model memory target, non-routed weight bytes, a positive per-expert byte cost, and an optional model expert cap, compute the available budget as max(target minus non-routed bytes, 0). Divide by the per-expert cost with truncation, apply a one-slot minimum, then apply the model cap when nonzero and the UINT32_MAX ceiling. Return the resulting slot count and its byte cost. The minimum can make the effective cache bytes exceed the available budget. The cited source establishes the arithmetic. The passing NVMe-backed fixture exercised eviction, prefetch, and failure recovery using paths alone. Peak RAM use and cold NVMe throughput remain unverified.",
+      "next_test": "Compare the proposed operation with a CPU harness for the native planner using the same resolved target. Confirm the supplied cases yield three slots and 600 bytes, and one slot and 200 bytes. Also test a target at or below non-routed bytes, a positive fractional-slot remainder, a binding model cap, and a quotient above UINT32_MAX.",
+      "evidence_ids": [
+        "f8ef3e7fa18b6d89a148b6a7bb11896dc5b4abb7685f62b61ff9f1c210d3e1d8"
+      ],
+      "related_sources": [
+        {
+          "repo": "https://github.com/mw00/project-maya",
+          "revision": "4c85ea5bbf54067dc843367c353196f130d0de7c",
+          "path": "src/core/expert_cache.cpp",
+          "line": 162,
+          "scope": "Historical source inspection only"
+        }
+      ]
+    },
+    {
+      "lane": "Attention and decoding",
+      "decision": "upgrade",
+      "considered_cc": "decode.build_speculative_decoder",
+      "operation": "replay",
+      "mechanism": "Score only a leading vocabulary prefix to select the MTP draft argmax, then use the full output head to verify proposed tokens.",
+      "source": {
+        "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+        "path": "ds4.c",
+        "blob": "ae6767ca0318c2908627c944e391914c27d608ff",
+        "line": 60590
+      },
+      "gap": "Add a draft-selection operation that takes draft logits and a valid vocabulary prefix length and returns the winning token ID within that prefix using the decoder's tie-breaking rule. Confirm the engine's tie-breaking rule from implementation source.",
+      "next_test": "Test a full-head winner inside the prefix, a strictly higher score just outside it, and ties within and across the prefix boundary. In a matched deterministic DS4 replay, capture the output-head row counts for draft and verification, then compare committed token IDs and full teacher-forced logits with prefix scoring disabled.",
+      "evidence_ids": [],
+      "related_sources": [
+        {
+          "repo": "https://github.com/mw00/project-maya",
+          "revision": "4c85ea5bbf54067dc843367c353196f130d0de7c",
+          "path": "serve/mixed_gpus.py",
+          "line": 132,
+          "scope": "Historical source inspection only"
+        }
+      ]
+    },
+    {
+      "lane": "Device placement",
+      "decision": "defer",
+      "considered_cc": "engine.heterogeneous_placement_lab",
+      "operation": "plan",
+      "mechanism": "Budget-aware layer placement across logical GPU tiers, with CPU spill when GPU capacity is insufficient.",
+      "source": {
+        "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+        "path": "ds4_gpu_mgpu.h",
+        "blob": "b82e802c1f97851def01c0eff4f767bbf946a4d5",
+        "line": 73
+      },
+      "gap": "Determine whether an existing actor accepts ordered model entries, tensor byte sizes, explicit logical-tier budgets, and context-dependent runtime reserves, and returns per-entry placement with CPU spill.",
+      "next_test": "Inspect the actor contract of placement.build_weight_placement_planner. If it declares the required inputs and outputs, compare its assignments and byte accounting with DS4 fixture runs for forced two-tier placement, tiny budgets, a zero-budget tier, and a context increase that changes the fit. Native throughput and peer-read performance remain unverified.",
+      "evidence_ids": [],
+      "related_sources": [
+        {
+          "repo": "https://github.com/mw00/project-maya",
+          "revision": "4c85ea5bbf54067dc843367c353196f130d0de7c",
+          "path": "serve/mixed_gpus.py",
+          "line": 132,
+          "scope": "Historical source inspection only"
+        }
+      ]
+    },
+    {
+      "lane": "Build and validation",
+      "decision": "defer",
+      "considered_cc": "factory.numerical_investigation_lab",
+      "operation": "compare_logits",
+      "mechanism": "Validate session rewind by comparing its logits with a fresh session that replays the same retained tokens using the same prefill and decode split.",
+      "source": {
+        "revision": "b3f50180ec2c7324892be1f50bc83555ccb8d5e7",
+        "path": "tests/ds4_test.c",
+        "blob": "684cfbe01690d976347833dd96572e147f541bd8",
+        "line": 153
+      },
+      "gap": "Identify which capsule owns running both rewind paths and capturing finite full-vocabulary logits from each path and its fresh-session reference, with matched retained tokens and prefill/decode split.",
+      "next_test": "Run the one-token snapshot restore and deeper reset-and-replay on the pinned Qwen3.8 fixture. Capture full-vocabulary logits for each path and its matched fresh session, and verify both pairs pass. Then bypass the recurrent-state reset only on the deeper rewind and record whether the resulting logits diverge and the comparison rejects them.",
+      "evidence_ids": [],
+      "related_sources": [
+        {
+          "repo": "https://github.com/mw00/project-maya",
+          "revision": "4c85ea5bbf54067dc843367c353196f130d0de7c",
+          "path": "tools/test_metal_build_inputs.py",
+          "line": 14,
+          "scope": "Historical source inspection only"
+        }
+      ]
+    }
+  ]
+}

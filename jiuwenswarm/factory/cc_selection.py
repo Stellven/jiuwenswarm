@@ -62,7 +62,11 @@ def admit_policy(store: Store, task_id, request_id, release, capabilities, requi
 
 
 def _candidate(store, task_id, request_id, request, policy_id, verification_ids):
-    proof = evaluate_admission(store, task_id, policy_id, verification_ids, request_id=request_id)
+    from . import cc_factory
+    if policy_id in cc_factory.POLICIES:
+        proof = cc_factory.verify_selection(store, task_id, request_id, verification_ids, policy_id=policy_id)
+    else:
+        proof = evaluate_admission(store, task_id, policy_id, verification_ids, request_id=request_id)
     if proof['verdict'] != 'eligible':
         raise ValueError(f'CC qualification blocked: {"; ".join(proof["reasons"])}')
     cc = proof['identity']['package_id']
@@ -79,8 +83,7 @@ def _candidate(store, task_id, request_id, request, policy_id, verification_ids)
     if isinstance(requested, str) and ID.fullmatch(requested):
         # Descriptive requests are matched by the operator's frozen policy.
         capability = requested.removeprefix(cc + '.')
-        names_capability = '.' in requested or requested in declaration['capabilities']
-        if names_capability and capability not in proof['capabilities']:
+        if capability not in proof['capabilities']:
             raise ValueError(f'{cc}: requested capability {capability} is outside the qualification')
     actor = release_kit(declaration, bundle, 'actor')
     release_kit(declaration, bundle, 'checker')
@@ -95,18 +98,34 @@ def register(store: Store, task_id, request_id, policy_id, verification_ids):
     if not isinstance(store, Store):
         raise TypeError('Capsule registration requires the trusted Factory store')
     with store._transaction():
-        request = _request(store, task_id, request_id)
-        result, bundle = _candidate(store, task_id, request_id, request, policy_id, verification_ids)
-        record = _registration(store, task_id, request_id)
-        if record:
-            if record['values'] != result:
-                raise ValueError(f'{request_id}: capsule registration already pins another qualification')
-        else:
-            record = store._insert('observations', dict(
-                obs_id=f'cc-registration:{request_id}', task_id=task_id, kind=KIND,
-                source_artifacts=[], values=result, error={}, host_run=PROVENANCE, confidence=None,
-                limitations='Task-scoped capsule selection under the frozen qualification policy.',
-                created=time.time()))
+        from . import cc_factory
+        if policy_id in cc_factory.POLICIES and not _registration(store, task_id, request_id):
+            raise ValueError('New Factory registrations require the atomic Factory result')
+        return _register(store, task_id, request_id, policy_id, verification_ids)
+
+
+def _register(store: Store, task_id, request_id, policy_id, verification_ids, *, deadline=None):
+    from . import cc_factory
+
+    if not store._db.in_transaction:
+        raise ValueError('Capsule registration requires a host transaction')
+    request = _request(store, task_id, request_id)
+    record = _registration(store, task_id, request_id)
+    if policy_id == cc_factory.LEGACY_POLICY and not record:
+        raise ValueError('New Factory registrations require native negative-control evidence')
+    result, bundle = _candidate(store, task_id, request_id, request, policy_id, verification_ids)
+    if record:
+        if record['values'] != result:
+            raise ValueError(f'{request_id}: capsule registration already pins another qualification')
+    else:
+        created = time.time()
+        if policy_id == cc_factory.POLICY and (deadline is None or created >= deadline):
+            raise TimeoutError('Factory job exceeded its deadline before registration')
+        record = store._insert('observations', dict(
+            obs_id=f'cc-registration:{request_id}', task_id=task_id, kind=KIND,
+            source_artifacts=[], values=result, error={}, host_run=PROVENANCE, confidence=None,
+            limitations='Task-scoped capsule selection under the frozen qualification policy.',
+            created=created))
     return dict(result, folder=str(bundle), registration=record['obs_id'])
 
 

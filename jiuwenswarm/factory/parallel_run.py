@@ -54,10 +54,78 @@ def _event(c, task_id, **values):
         out.write(json.dumps(dict(t=c.clock(), **values)) + '\n')
 
 
+def _last_node_starts(home, task_id):
+    """Restore worker dispatch ordering from the existing task journal on resume."""
+    starts = {}
+    path = home / 'sessions' / f'{task_id}.parallel.jsonl'
+    if path.exists():
+        with path.open(encoding='utf-8') as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue  # An interrupted append does not change recorded starts.
+                if row.get('event') == 'node.start' and isinstance(row.get('turn'), int):
+                    starts[row['node']] = row['turn']
+    return starts
+
+
+def _oldest_ready_first(items, starts):
+    """Give unserved nodes a slot first, then those waiting longest for another turn."""
+    return sorted(items, key=lambda item: starts.get(item['node_id'], 0))
+
+
 def node_notes(c, task_id, state, node_id):
     """The operator notes a node turn delivers: those for this node and those for no node in particular."""
     from .operator_notes import pending
     return [n for n in pending(c.home, task_id, state) if n.get('node_id') in (None, node_id)]
+
+
+def _retained_handoff(host, task, node, graph_nodes, item, info):
+    """Offer one handoff per changed candidate and final while the checker has no submission."""
+    from .controller import STALL_TURNS
+    from .node_check import current_checks, requests_for
+    from .parallel import retained_work_digest
+
+    identity = [item['final_contract'], item.get('generation')]
+    if info.get('final') != identity or info.get('idle', 0) < STALL_TURNS:
+        return None
+    generation = item['generation']
+    selectors = ['node'] + ['cc:' + row['cc'] for row in (node.get('check') or {}).get('ccs', [])]
+    task_id = task['task_id']
+    if any(request['generation'] == generation for selector in selectors
+           for request in requests_for(host, task_id, node, selector)):
+        return None
+    if any(row.get('generation') == generation for row in current_checks(host, task_id, node, None)):
+        return None
+    digest = retained_work_digest(host, task_id, task, node, graph_nodes)
+    return digest if digest and digest not in info.get('handoff_digests', ()) else None
+
+
+def resumable_retained_work(controller, task, state):
+    """Allow a previously partial run to reconsider unsubmitted retained work once."""
+    from .controller import ACTIVE
+    from .parallel import node_attempts_active, settings
+    from .scheduler import next_work
+    from .taskgraph import plan_get
+
+    cap, per_node, worktrees = settings(task)
+    if cap <= 1 or not worktrees:
+        return False
+    remaining = controller._remaining(task, state)
+    if remaining['turns'] <= 0 or remaining['wall_clock_s'] <= 0:
+        return False
+    host, task_id = controller.store, task['task_id']
+    graph = plan_get(host, task_id)['nodes']
+    by_id = {node['node_id']: node for node in graph}
+    for item in next_work(host, task_id)['runnable']:
+        key = item['node_id']
+        info = state.get('nodes', {}).get(key, {})
+        if (key not in state.get('parallel_stuck', {}) and not node_attempts_active(host, task_id, key, ACTIVE)
+                and (per_node is None or info.get('turns', 0) - len(unworked_turns(host, task_id, key)) < per_node)
+                and _retained_handoff(host, task, by_id[key], graph, item, info)):
+            return True
+    return False
 
 
 def node_message(c, task, state, item, checkout, first, notes=()):
@@ -190,6 +258,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     from .run_pause import current
     host = c.store
     nodes = state.setdefault('nodes', {})
+    last_node_starts = _last_node_starts(c.home, task_id)
     stuck = state.setdefault('parallel_stuck', {})
     merge_failed = state.setdefault('merge_failed', {})
     inflight = {}  # ('node'|'finalize'|'revise'|'task', node) -> asyncio.Task
@@ -211,7 +280,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             c._end_scheduler_turn(task_id, state, key, turn_id, code, error)
         c._save(task_id, state)
 
-    async def node_turn(item, remaining):
+    async def node_turn(item, remaining, handoff=None):
         key = item['node_id']
         info = nodes.setdefault(key, dict(turns=0, idle=0, gen=0))
         checkout = None
@@ -228,7 +297,16 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         identity = (item['final_contract'], item.get('generation'))
         fresh = info.get('final') != list(identity)
         if fresh:
-            info.update(final=list(identity), gen=info['gen'] + 1, idle=0)
+            info.update(final=list(identity), gen=info['gen'] + 1, idle=0, handoff_digests=[])
+        if handoff:
+            info['gen'] += 1
+            info['needs_context'] = True
+            info.setdefault('handoff_digests', []).append(handoff)
+            item = dict(item, retained_handoff=dict(
+                digest=handoff, reason='The current checkout has unsubmitted work under this final.',
+                action=('Inspect the retained changes. Submit the existing candidate to its first required check '
+                        'when it meets the node contract. If incomplete, make the smallest correction needed for '
+                        'that handoff. Keep the current scope and report concrete blockers.')))
         first = fresh or info['turns'] == 0 or info.pop('needs_context', False)
         info['turns'] += 1
         state['turns'] += 1
@@ -241,7 +319,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         before = node_signature(host, task_id, key)
         query = node_message(c, task, state, item, checkout, first, notes)
         actions.record_fix_turn(host, task_id, item, turn)
-        _event(c, task_id, event='node.start', node=key, turn=turn)
+        _event(c, task_id, event='node.start', node=key, turn=turn, **({'retained_handoff': handoff} if handoff else {}))
+        last_node_starts[key] = turn
         try:
             error = await asyncio.wait_for(_worker_turn(c, task_id, key, query, turn, f'{task_id}-{key}-g{info["gen"]}',
                                                         checkout), timeout=max(1, remaining))
@@ -309,15 +388,16 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             c._manage(task_id, state, fresh)
 
     def finish(outcome):
-        """End the run: integrate the done nodes' accepted diffs and remove the task's node worktrees (a paused run
-        keeps the worktrees of nodes that may run again)."""
+        """Integrate accepted diffs and retain unfinished worktrees for resumable outcomes."""
         if worktrees and task.get('source'):
             try:
                 if outcome != 'paused':
                     source = task['source']
                     state['integration'] = (integrate(host, task_id, c.home / 'agent-workspace' / source['subpath'],
                                                       source['pre_integration_commit']) or {}).get('obs_id')
-                removed = remove_node_worktrees(host, task_id, all_idle=outcome != 'paused')
+                removed = remove_node_worktrees(host, task_id, all_idle=outcome not in {
+                    'paused', 'partial', 'report_inconclusive', 'stop_missing_prerequisite',
+                })
                 _event(c, task_id, event='worktrees.removed', paths=removed)
             except Exception as exc:  # noqa: BLE001 - cleanup never changes the run's outcome
                 _event(c, task_id, event='worktrees.cleanup_failed', error=f'{type(exc).__name__}: {exc}'[:500])
@@ -364,12 +444,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 state['idle_turns'] = 0
                 continue
             checking, failed_retries = actions.retry_check_errors(host, task_id, busy)
-            if checking:  # finish in-flight turns, then re-evaluate the check before any new dispatch
-                if inflight:
-                    await drain(min(1, remaining['wall_clock_s']))
-                elif not current(host, task_id):
-                    await c.sleep(min(1, remaining['wall_clock_s']))
-                continue
+            if current(host, task_id):
+                continue  # Recovery may have recorded a task-wide infrastructure pause.
+            busy.update(checking)
             actions.close_failed_attempts(host, task_id, busy)
             failures = actions.failures(host, task_id)
             for item in failures:
@@ -380,7 +457,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     # Reconcile recovered checks and record exhausted attempts before evaluating generic halts.
                     inflight['revise', key] = asyncio.create_task(scheduler_node(key, item['check_id']))
                     busy.add(key)
-            if not any(kind in {'finalize', 'revise'} for kind, _ in inflight):
+            if not checking and not any(kind in {'finalize', 'revise'} for kind, _ in inflight):
                 halted = c._halt(task_id, state)
                 c._manage(task_id, state)
                 if halted:
@@ -390,7 +467,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                         await drain(min(15, remaining['wall_clock_s']))
                         continue
                     return finish('paused')
-            if not inflight and c._terminal_ready(task_id) and not (state.get('operator_notes') or pending(c.home, task_id, state)):
+            if not inflight and not checking and c._terminal_ready(task_id) and not (
+                    state.get('operator_notes') or pending(c.home, task_id, state)):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
@@ -419,19 +497,24 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             from .lab_manager import pending_reports
             pending_lab = pending_reports(host, task_id, work['runnable'])
             blocked = {}
-            for item in work['runnable']:
+            graph_rows = list(graph_nodes.values())
+            for item in _oldest_ready_first(work['runnable'], last_node_starts):
                 key = item['node_id']
                 info = nodes.get(key, {})
+                handoff = None
                 if key in busy or key in pending_checks or key in pending_lab:
                     continue
                 if key in merge_failed and merge_failed[key]['graph_rev'] == work['graph_rev']:
                     blocked[key] = 'merge conflict: record ' + merge_failed[key]['record']
                 elif key in stuck:
                     continue
-                elif info.get('final') == [item['final_contract'], item.get('generation')] and info.get('idle', 0) >= STALL_TURNS:
-                    blocked[key] = f'stalled: {STALL_TURNS} consecutive turns changed nothing on it'
                 elif per_node is not None and info.get('turns', 0) - len(unworked_turns(host, task_id, key)) >= per_node:
                     blocked[key] = f'used its {per_node} node turns'
+                elif (info.get('final') == [item['final_contract'], item.get('generation')]
+                      and info.get('idle', 0) >= STALL_TURNS
+                      and not (worktrees and (handoff := _retained_handoff(
+                          host, task, graph_nodes[key], graph_rows, item, info)))):
+                    blocked[key] = f'stalled: {STALL_TURNS} consecutive turns changed nothing on it'
                 elif node_attempts_active(host, task_id, key, ACTIVE) or task_jobs:
                     continue
                 elif remaining['turns'] <= 0 or workers >= cap:
@@ -442,7 +525,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     workers += 1
                     held.update({r: key for r in hold(graph_nodes.get(key, item))})
                     remaining['turns'] -= 1
-                    inflight[('node', key)] = asyncio.create_task(node_turn(item, remaining['wall_clock_s']))
+                    inflight[('node', key)] = asyncio.create_task(node_turn(item, remaining['wall_clock_s'], handoff))
                     busy.add(key)
             if stuck or blocked:
                 manage_nodes({**{k: ('blocked', v) for k, v in blocked.items()},
@@ -451,7 +534,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 await drain(min(15, remaining['wall_clock_s']))
                 continue
             # Nothing in flight and nothing dispatched.
-            if pending_checks:
+            if checking or pending_checks:
                 await c.sleep(min(1, remaining['wall_clock_s']))
                 continue
             if pending_lab:
@@ -460,6 +543,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             if any(a['state'] in ACTIVE for a in c._snapshot(task_id)['attempts']):
                 await c.sleep(min(15, remaining['wall_clock_s']))
                 c._save(task_id, state)
+                continue
+            if await c._wait_for_cc(task_id, state, remaining['wall_clock_s'], work):
                 continue
             if blocked and not work['delivered']:
                 state['stop_reason'] = 'no node can run: ' + '; '.join(f'{k} ({v})' for k, v in blocked.items())

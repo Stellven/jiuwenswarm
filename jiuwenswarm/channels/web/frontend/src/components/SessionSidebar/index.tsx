@@ -4,6 +4,7 @@
  * Redesigned sidebar with logo and navigation.
  */
 
+import { Layers } from 'lucide-react';
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import './SessionSidebar.css';
@@ -90,6 +91,7 @@ const softwareFactoryNavIcon = (
 const mainNavItems: NavItem[] = [
   { key: 'chat', labelKey: 'nav.work', icon: <WorkIcon aria-hidden /> },
   { key: 'softwareFactory', labelKey: 'nav.softwareFactory', icon: softwareFactoryNavIcon },
+  { key: 'capabilityCapsules', labelKey: 'nav.capsules', icon: <Layers size={18} aria-hidden /> },
   { key: 'agents', labelKey: 'nav.agent', icon: <AgentDesignIcon aria-hidden /> },
   { key: 'skills', labelKey: 'nav.skills', icon: <SkillDesignIcon aria-hidden /> },
   { key: 'connectorMarket', labelKey: 'nav.connectorMarket', icon: connectorMarketNavIcon },

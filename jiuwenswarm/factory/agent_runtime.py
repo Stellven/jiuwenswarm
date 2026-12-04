@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,10 @@ import uuid
 BASE_URL = 'FACTORY_AGENT_OPENAI_BASE_URL'
 MODEL = {'actor': 'FACTORY_ACTOR_MODEL', 'scheduler': 'FACTORY_SCHEDULER_MODEL', 'planner': 'FACTORY_PLANNER_MODEL'}
 REVIEW_PRIVATE_ENV = ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD')
+ACTOR_ITERATIONS = 20
+HANDOFF_ITERATIONS = 5
+ITERATIONS_EXHAUSTED = 'Max iterations reached without completion'
+
 
 
 def valid_model_endpoint(endpoint):
@@ -62,7 +67,7 @@ def model_api_settings(role, model=None):
             (model or os.environ[MODEL[role]]).strip())
 
 
-def _tool(client, definition, events, timeout, agent_id):
+def _tool(client, definition, events, timeout, agent_id, authorize=None):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
     name = definition.name
@@ -74,6 +79,11 @@ def _tool(client, definition, events, timeout, agent_id):
         events.put_nowait(dict(event_type='chat.tool_call', tool_call=dict(
             name=f'cc.{name}', tool_call_id=call_id, arguments=arguments)))
         try:
+            if authorize is not None and not authorize(arguments):
+                payload = {'error': 'The handoff permits only checks of the retained candidate for this node.'}
+                events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
+                                       tool_name=f'cc.{name}', result=payload))
+                return payload
             result = await asyncio.wait_for(client.call_tool(name, arguments), timeout)
             content = [item.model_dump(mode='json') for item in result.content]
             if result.isError:
@@ -96,10 +106,110 @@ def _tool(client, definition, events, timeout, agent_id):
                                  input_params=definition.inputSchema), call)
 
 
+def _handoff_packet(query, env):
+    """Use only the finalized single-checkout diff contract from the host's turn query."""
+    try:
+        payload = json.loads(query)
+        node = payload['node']
+        node_id, checkout = payload['node_id'], Path(payload['checkout']).resolve()
+        outputs = node['outputs']
+        if (node_id != env.get('FACTORY_NODE_ID') or checkout != Path(env['FACTORY_WORKSPACE']).resolve()
+                or not node.get('final_contract') or not outputs
+                or any(out['kind'] != 'diff' for out in outputs) or not (checkout / '.git').exists()):
+            return None
+        names = [out['name'] for out in outputs]
+        checks = {f'cc:{entry["cc"]}': entry['outputs'] for entry in node['capsule_checks']}
+    except (TypeError, ValueError, KeyError, OSError):
+        return None
+    if not checks:
+        return None
+    if (node.get('verifier') or {}).get('review'):
+        checks['node'] = names
+    return dict(node_id=node_id, checkout=str(checkout), objective=node['objective'],
+                outputs=outputs, checks=checks)
+
+
+def _handoff_allows(packet, arguments):
+    """Permit verification against the same checkout, with no source edits or substitute inputs."""
+    inputs = arguments.get('inputs')
+    if arguments.get('cc') != 'factory.node_check' or not isinstance(inputs, dict):
+        return False
+    if inputs.get('node_id') != packet['node_id']:
+        return False
+    operation = arguments.get('capability')
+    if operation == 'status':
+        return set(inputs) == {'node_id'}
+    if operation != 'start' or set(inputs) - {'node_id', 'output', 'candidates', 'step_claim'}:
+        return False
+    output = inputs.get('output')
+    names = packet['checks'].get(output) if isinstance(output, str) else None
+    return bool(names) and inputs.get('candidates') == {
+        name: {'checkout': packet['checkout']} for name in names}
+
+
+async def _has_working_diff(checkout):
+    """Avoid spending a handoff on a pristine checkout, and do not refresh its index."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            'git', '--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal',
+            cwd=checkout, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return False
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), 5)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return False
+    return process.returncode == 0 and bool(stdout.strip())
+
+
+async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
+                        authorize=None):
+    from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+
+    api_key, base_url, model = settings
+    config = ReActAgentConfig().configure_model_client('OpenAI', api_key, base_url, model, verify_ssl=True)
+    config.configure_prompt_template([{'role': 'system', 'content': instructions}])
+    config.configure_parallel_tool_calls(False)
+    config.configure_max_iterations(iterations)
+    agent = ReActAgent(AgentCard(id=f'factory-{role}-{uuid.uuid4().hex}', name=role))
+    agent.configure(config)
+    registered = []
+    try:
+        for definition in definitions:
+            tool = _tool(client, definition, events, timeout, agent.card.id, authorize)
+            if not agent.ability_manager.add_ability(tool.card, tool).added:
+                raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
+            registered.append(definition.name)
+        return await agent.invoke({'query': query, 'conversation_id': session_id})
+    finally:
+        agent.ability_manager.remove_ability(registered)
+        await agent.clear_session(session_id)
+
+
+HANDOFF_INSTRUCTIONS = (
+    'You are the Jiuwen Software Factory actor completing a bounded handoff after source work. '
+    'Review the existing working diff through the same host checks. Do not claim validation or runtime results '
+    'unless a receipt supports them. Use cc_call with cc=factory.node_check and capability=status, '
+    'inputs={node_id}, once. For each pending capsule use capability=start with '
+    'inputs={node_id, output, candidates, step_claim}. The checks map gives the output selector and names. '
+    'For each required name set candidates[name]={checkout: checkout} using the exact path supplied. '
+    'Use a factual step claim about what the retained working diff is intended to implement and what remains unverified. '
+    'When capsule submissions already pass, use selector node with all output candidates if available. '
+    'End the turn after submitting the needed asynchronous checks. If blocked, state the concrete blocker.'
+)
+
+
 async def _run(request, mcp_path, role, events, settings):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
-    from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 
     with Path(mcp_path).open('rb') as stream:
         server = tomllib.load(stream)['mcp_servers']['cc']
@@ -109,37 +219,45 @@ async def _run(request, mcp_path, role, events, settings):
         env['FACTORY_TURN'] = str(request.params['factory_turn'])
     params = StdioServerParameters(command=server['command'], args=server['args'], env=env,
                                    cwd=env['FACTORY_WORKSPACE'])
-    api_key, base_url, model = settings
-    config = ReActAgentConfig().configure_model_client('OpenAI', api_key, base_url, model, verify_ssl=True)
-    config.configure_prompt_template([{'role': 'system', 'content':
-        f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
-        'Use cc_list to discover capabilities and cc_call to invoke them. Use the source workbench to '
-        'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.'
-        + (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
-           if role == 'actor' else '')}])
-    config.configure_parallel_tool_calls(False)
-    # A repair turn needs room for discovery, evidence reads, and an admitted action.
-    # The controller still bounds each turn by the task's remaining wall-clock budget.
-    config.configure_max_iterations(20 if role == 'actor' else 16)
-    agent = ReActAgent(AgentCard(id=f'factory-{role}-{uuid.uuid4().hex}', name=role))
-    agent.configure(config)
+    instructions = (f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
+        'Use cc_call to invoke capabilities. A node brief already lists its bound actor_kits, including '
+        'capabilities and materials. Use cc_list for missing catalog information. On a repair, start '
+        'from the specific checker finding and cited source location in the retained checkout. Read '
+        'the kit material relevant to that finding. Use the source workbench to '
+        'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.')
+    if role == 'actor':
+        instructions += f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
+    query = request.params['query']
+    packet = _handoff_packet(query, env) if role == 'actor' else None
+    iterations = ACTOR_ITERATIONS if role == 'actor' else 16
     timeout = server.get('tool_timeout_sec', 120)
     session_timeout = timedelta(seconds=max(server.get('startup_timeout_sec', 60), timeout))
     async with stdio_client(params) as (reader, writer):
         async with ClientSession(reader, writer, read_timeout_seconds=session_timeout) as client:
             await client.initialize()
             page = await client.list_tools()
-            registered = []
-            try:
-                for definition in page.tools:
-                    tool = _tool(client, definition, events, timeout, agent.card.id)
-                    if not agent.ability_manager.add_ability(tool.card, tool).added:
-                        raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
-                    registered.append(definition.name)
-                result = await agent.invoke({'query': request.params['query'], 'conversation_id': request.request_id})
-            finally:
-                agent.ability_manager.remove_ability(registered)
-                await agent.clear_session(request.request_id)
+            if role == 'actor' and {'cc_source_find', 'cc_source_edit'} <= {tool.name for tool in page.tools}:
+                instructions += (' Use cc_source_find to locate call sites by literal and cc_source_edit to edit '
+                                 'without guessing byte offsets or digests. Batch independent anchors for the '
+                                 'same file with also_find. For a line number from a capsule source map, pass '
+                                 'path and start_line alone. Once you have a safe edit, apply it and use the '
+                                 'remaining turn to check the candidate or advance the next concrete source change.')
+            if role == 'actor' and any(tool.name == 'cc_source_apply_input' for tool in page.tools):
+                instructions += (' If a repair supplies a retained Source Workbench input, inspect its origin '
+                                 'and destination and use cc_source_apply_input with its artifact ID, SHA256 '
+                                 'and path. On a stale preimage, inspect and reconcile the existing edits.')
+            handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
+            result = await _invoke_agent(settings, role, instructions,
+                                         iterations,
+                                         client, page.tools, query, request.request_id, events, timeout)
+            if (handoff_tools and result.get('result_type') == 'error'
+                    and result.get('output') == ITERATIONS_EXHAUSTED
+                    and await _has_working_diff(packet['checkout'])):
+                events.put_nowait(dict(event_type='factory.actor_handoff', node_id=packet['node_id'],
+                                       reason='iteration budget reached; retained diff awaiting checks'))
+                result = await _invoke_agent(settings, role, HANDOFF_INSTRUCTIONS, HANDOFF_ITERATIONS,
+                                             client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
+                                             events, timeout, authorize=lambda args: _handoff_allows(packet, args))
     if result.get('result_type') != 'answer':
         raise RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
     events.put_nowait(dict(event_type='chat.final', content=result.get('output', '')))

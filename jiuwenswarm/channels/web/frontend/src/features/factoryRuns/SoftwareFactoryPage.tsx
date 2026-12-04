@@ -15,7 +15,6 @@ import { useTranslation } from 'react-i18next';
 import { getApiBase } from '../../utils/env';
 import type { JsonRecord } from './api';
 import { FactoryRunsPage } from './FactoryRunsPage';
-import { CapsulesPage } from './cc/CapsulesPage';
 import { capsuleApi, type CapsuleCard } from './cc/capsuleApi';
 import {
   capsuleHref,
@@ -60,7 +59,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry, with byte-identical fallback when all switches are off.',
     objective:
       'Combine three optional changes into one llama.cpp candidate build to reduce Muse Spark Open TTFT on DGX Spark: add a preloaded list to residency-policy, add best-effort warming ahead of need to expert-fetch, and add a runtime event recorder to telemetry, with byte-identical fallback when all switches are off.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -72,7 +71,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
     objective:
       'Reduce Muse Spark Open TTFT on DGX Spark by preloading top offline-ranked NVFP4 experts into a bounded resident cache in llama.cpp before token generation, with byte-identical fallback when disabled.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -84,7 +83,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Reduce Muse Spark Open TTFT on DGX Spark by integrating the NVFP4 safetensors reader, expert scale wiring, weight pack compiler, and bounded residency cache in llama.cpp at the pinned revision, preserving parity when disabled.',
     objective:
       'Reduce Muse Spark Open TTFT on DGX Spark by integrating the NVFP4 safetensors reader, expert scale wiring, weight pack compiler, and bounded residency cache in llama.cpp at the pinned revision, preserving parity when disabled.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -96,7 +95,7 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     text: 'Compose residency-policy, expert-fetch, telemetry, placement, and batch-layout optimizations for DeepSeek-V2 on DGX Spark in llama.cpp at the pinned commit with independent feature flags and strict parity fallback.',
     objective:
       'Compose residency-policy, expert-fetch, telemetry, placement, and batch-layout optimizations for DeepSeek-V2 on DGX Spark in llama.cpp at the pinned commit with independent feature flags and strict parity fallback.',
-    target: 'targets/dgx-spark.yaml',
+    target: 'spec/muse-spark-open-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   },
@@ -166,8 +165,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   }, [entry]);
 
   // Determine active surface: pipeline stage vs utility view
-  const activeUtility: 'pipeline' | 'capsules' | 'ablation' | 'inspector' = useMemo(() => {
-    if (entry?.view === 'capabilityCapsules') return 'capsules';
+  const activeUtility = useMemo(() => {
     if (entry?.view === 'factoryRuns') return 'inspector';
     if (entry?.view === 'softwareFactory' && entry.tab === 'ablation') return 'ablation';
     return 'pipeline';
@@ -212,10 +210,10 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
       setHandoffPlanId(planId);
       setSchedulerHandoffNotice('');
       const sourceIntent = detail?.status.intent_run_id ?? handoffIntentId;
-      const desiredMode: SchedulerMode = options?.mode ?? (autoChainRef.current ? 'live' : 'live');
+      const desiredMode: SchedulerMode = options?.mode ?? 'live';
       const shouldStartController = options?.autoStartController ?? autoChainRef.current;
       try {
-        const res = await schedulerApi.initFromPlan(planId, sourceIntent, desiredMode);
+        const res = await schedulerApi.initFromPlan(planId, sourceIntent, desiredMode, desiredMode === 'live');
         if (shouldStartController) {
           try {
             await schedulerApi.startController(res.run_id);
@@ -250,7 +248,11 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   );
 
   return (
-    <div className="sf-studio" data-testid="software-factory-page" data-appearance="light">
+    <div
+      className="sf-studio"
+      data-testid="software-factory-page"
+      data-appearance="light"
+    >
       <header className="sf-header" data-testid="software-factory-header">
         <div className="sf-brand">
           <div className="sf-brand-title">
@@ -321,13 +323,6 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
           </label>
 
           <a
-            href={capsuleHref()}
-            className={`sf-util-btn ${activeUtility === 'capsules' ? 'is-active' : ''}`}
-            data-testid="sf-util-capsules"
-          >
-            {t('softwareFactory.views.capsules')}{capsulesCount !== null ? ` (${capsulesCount})` : ''}
-          </a>
-          <a
             href={plannerHref(handoffPlanId, 'ablation')}
             className={`sf-util-btn ${activeUtility === 'ablation' ? 'is-active' : ''}`}
             data-testid="sf-util-ablation"
@@ -345,9 +340,6 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
       </header>
 
       <div className="sf-body">
-        {activeUtility === 'capsules' && (
-          <CapsulesPage name={entry?.view === 'capabilityCapsules' ? entry.capsule : undefined} />
-        )}
         {activeUtility === 'inspector' && (
           <FactoryRunsPage entry={entry?.view === 'factoryRuns' ? entry : undefined} />
         )}
@@ -417,7 +409,7 @@ function IntentCompilerStage({
   const [chosenPreset, setChosenPreset] = useState(DEFAULT_OFFICIAL_PRESETS[0].id);
   const [requestText, setRequestText] = useState(DEFAULT_OFFICIAL_PRESETS[0].text ?? '');
   const [requestSlug, setRequestSlug] = useState(DEFAULT_OFFICIAL_PRESETS[0].slug ?? DEFAULT_OFFICIAL_PRESETS[0].id);
-  const [requestTarget, setRequestTarget] = useState(DEFAULT_OFFICIAL_PRESETS[0].target ?? 'targets/dgx-spark.yaml');
+  const [requestTarget, setRequestTarget] = useState(DEFAULT_OFFICIAL_PRESETS[0].target ?? 'spec/muse-spark-open-on-dgx-spark/target');
   const [requestRepo, setRequestRepo] = useState(
     DEFAULT_OFFICIAL_PRESETS[0].repo ?? 'https://github.com/ggml-org/llama.cpp',
   );
@@ -466,7 +458,7 @@ function IntentCompilerStage({
     setChosenPreset(preset.id);
     setRequestText(preset.text || preset.objective || '');
     setRequestSlug(preset.slug || preset.id);
-    setRequestTarget(preset.target || 'targets/dgx-spark.yaml');
+    setRequestTarget(preset.target || 'spec/muse-spark-open-on-dgx-spark/target');
     setRequestRepo(preset.repo || 'https://github.com/ggml-org/llama.cpp');
     setRequestRevision(preset.revision || '9048bad8d6e3a0f9f1726e238e451181c7e02613');
     if (switchToCustom) {
@@ -1042,7 +1034,7 @@ function SchedulerStage({
     setBusyAction(true);
     setError('');
     try {
-      const res = await schedulerApi.initFromPlan(chosenPlanId, incomingIntentId, schedulerMode);
+      const res = await schedulerApi.initFromPlan(chosenPlanId, incomingIntentId, schedulerMode, schedulerMode === 'live');
       if (autoStart) {
         await schedulerApi.startController(res.run_id);
       }

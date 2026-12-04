@@ -1,9 +1,86 @@
 import hashlib
 import json
+import subprocess
 
 import pytest
 
 from jiuwenswarm.factory import node_check
+
+
+def test_carried_draft_distinguishes_inherited_bytes_from_subsequent_edits(store, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import scheduler
+
+    checkout = tmp_path / 'inspection'
+    checkout.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(checkout), *args])
+
+    git('init', '-q')
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'base')
+    (checkout / 'keep.cpp').write_text('keep\n')
+    (checkout / 'revise.cpp').write_text('draft\n')
+    git('add', 'keep.cpp', 'revise.cpp')
+    patch = git('diff', '--binary', '--cached', 'HEAD')
+    art = store.put_artifact('t', 'previous-draft', patch, 'text/x-diff', None)
+    (checkout / 'revise.cpp').write_text('revision\n')
+    git('add', 'revise.cpp')
+    current_tree = git('write-tree')
+    versions = node_check._source_file_versions(checkout)
+    carry = dict(node_id='patch', generation='plan:2', revision='revision', artifact_id=art['artifact_id'],
+                 diff_sha256=art['sha256'])
+    monkeypatch.setattr(scheduler, '_host_records', lambda *args: [('transfer', carry, 1)])
+    trace = node_check._carried_source_trace(store, 't', dict(node_id='patch', checks_after='plan:2'), checkout, versions)
+    assert trace['files']['keep.cpp']['unchanged_in_candidate']
+    assert not trace['files']['revise.cpp']['unchanged_in_candidate']
+    assert trace['files']['revise.cpp']['inherited_sha256'] == hashlib.sha256(b'draft\n').hexdigest()
+    assert node_check._carried_source_trace(store, 't', dict(node_id='patch', checks_after='plan:3'), checkout, versions) is None
+    assert git('write-tree') == current_tree
+
+
+def test_source_file_versions_hash_exact_base_and_staged_bytes(tmp_path):
+    def git(*args):
+        subprocess.run(['git', '-C', str(tmp_path), *args], check=True, capture_output=True)
+
+    git('init')
+    path = tmp_path / 'old file.cpp'
+    path.write_bytes(b'base\n')
+    git('add', '--', path.name)
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture')
+    path.write_bytes(b'new\n')
+    (tmp_path / 'added.cpp').write_bytes(b'added\n')
+    git('add', '--', path.name, 'added.cpp')
+    path.write_bytes(b'other changes outside the reserved snapshot\n')
+    versions = node_check._source_file_versions(tmp_path)
+    digest = lambda data: hashlib.sha256(data).hexdigest()
+    assert versions == {'old file.cpp': dict(base_sha256=digest(b'base\n'), candidate_sha256=digest(b'new\n'),
+                                            lines_added=1, lines_removed=1),
+                        'added.cpp': dict(base_sha256=None, candidate_sha256=digest(b'added\n'),
+                                          lines_added=1, lines_removed=0)}
+
+
+def test_source_edit_receipt_reaches_the_bound_checker_without_source_payloads(store):
+    result = dict(cc='2', capability='edit', release='pin', state='succeeded',
+                  outputs=dict(result=dict(path='file.cpp', before_sha256='old', sha256='new', bytes=12)),
+                  provenance=dict(inputs=dict(path='file.cpp', expected_sha256='old', result_sha256='new',
+                                              replacements=[dict(old='private source', new='revised source')])))
+    call = dict(tool_call_id='edit', name='cc.cc_source_edit', arguments=dict(path='file.cpp'))
+    events = [dict(event='turn.start', turn=2, t=11, query=json.dumps(dict(node_id='build'))),
+              dict(event_type='chat.tool_call', turn=2, t=12, tool_call=call),
+              dict(event_type='chat.tool_result', turn=2, t=13, tool_call_id='edit', result=dict(
+                  status='success', result=dict(content=[dict(type='text', text=json.dumps(result))])))]
+    path = store.home / 'sessions' / 't.jsonl'
+    path.parent.mkdir()
+    path.write_text(''.join(json.dumps(event) + '\n' for event in events))
+    traces = node_check._attempt_traces(store, 't', dict(node_id='build'), 10, {}, cc_id='factory.source_workbench')
+    receipt, = traces['tool_results']
+    assert receipt['file'] == result['outputs']['result']
+    assert receipt['requested_file'] == dict(path='file.cpp', expected_sha256='old', result_sha256='new')
+    assert 'private source' not in json.dumps(traces)
+    assert not node_check._attempt_traces(store, 't', dict(node_id='build'), 10, {}, cc_id='other')['calls']
+    specialist = node_check._attempt_traces(store, 't', dict(node_id='build'), 10, {},
+                                            cc_id='builder', share_source_writes=True)
+    assert specialist['tool_results'] == [receipt]
+    assert 'private source' not in json.dumps(specialist)
 
 
 def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(store):
@@ -202,3 +279,60 @@ def test_evidence_measurement_cache_binds_artifact_refs(store):
     assert checks._measurement('t', first)['refs'] == refs
     assert checks._measurement('t', second)['refs'] == enhanced_refs
     assert checks._measurement('t', repeated)['reused_from'] == second['obs_id']
+
+
+def test_capsule_review_reservation_tracks_its_candidate(store, monkeypatch):
+    request = dict(output='cc:example.checker', candidates={'change': 'reserved'},
+                   subjects={'change': {'kind': 'diff', 'inputs': {'checkout': 'owned'}}})
+    node = {'node_id': 'build'}
+    monkeypatch.setattr(node_check, '_subject', lambda *args: ('reserved', {}))
+    assert not node_check.node_request_superseded(store, 't', node, request)
+    monkeypatch.setattr(node_check, '_subject', lambda *args: ('changed', {}))
+    assert node_check.node_request_superseded(store, 't', node, request)
+
+
+def test_only_matching_host_runtime_probe_reaches_review(store):
+    from jiuwenswarm.factory.candidate_runtime import HOST_RUN, KIND, match_runtime_probes
+
+    evidence = store.put_artifact('t', 'factory:kv-runtime', b'capture', 'text/plain', None)
+    values = dict(node_id='build', binding='dispatch', output='change', head='base', diff_sha256='same',
+                  summary={'gate_unset': 'pass', 'activation': 'not measured'})
+    probe = store.append_observation('t', dict(kind=KIND, values=values, host_run=HOST_RUN,
+                                             source_artifacts=[evidence['artifact_id']]))
+    store.append_observation('t', dict(kind=KIND, values=values, source_artifacts=[evidence['artifact_id']]))
+    exact = {'change': dict(head='base', diff_sha256='same')}
+    rows = match_runtime_probes(store, 't', 'build', 'dispatch', exact)
+    assert [row['obs_id'] for row in rows] == [probe['obs_id']]
+    assert rows[0]['artifacts'][0]['sha256'] == evidence['sha256']
+    assert not match_runtime_probes(store, 't', 'build', 'dispatch', exact, reserved=[])
+    assert not match_runtime_probes(store, 't', 'build', 'other', exact)
+    assert not match_runtime_probes(store, 't', 'build', 'dispatch', {'change': dict(head='base', diff_sha256='other')})
+    for index in range(101):
+        store.append_observation('t', dict(kind=KIND, values=dict(values, node_id=f'other-{index}'),
+                                           source_artifacts=[evidence['artifact_id']], host_run=HOST_RUN))
+    assert match_runtime_probes(store, 't', 'build', 'dispatch', exact, reserved=[probe['obs_id']]) == rows
+    with pytest.raises(ValueError, match='Reserved runtime evidence'):
+        match_runtime_probes(store, 't', 'build', 'other', exact, reserved=[probe['obs_id']])
+
+
+def test_operator_source_creation_requires_absent_preimage_and_exact_new_blob(store):
+    from jiuwenswarm.factory.candidate_runtime import match_operator_source_edits
+
+    blob = store.put_artifact('t', 'new-header', b'source', 'text/plain', None)
+    record = dict(path='feature.h', node_id='mapper', checkout='/owned', expected_sha256=None,
+                  result_sha256=blob['sha256'])
+    store.append_observation('t', dict(kind='operator_source_workbench_repair', values=record,
+        host_run=dict(by='operator', module='jiuwenswarm.factory.source_workbench'), source_artifacts=['new-header']))
+    versions = {'feature.h': dict(base_sha256=None, candidate_sha256=blob['sha256'])}
+    assert match_operator_source_edits(store, 't', 'mapper', '/owned', versions)[0]['operator_assisted']
+    revised = store.put_artifact('t', 'revised-header', b'revised', 'text/plain', None)
+    store.append_observation('t', dict(kind='operator_source_workbench_repair', values=dict(record,
+        expected_sha256=blob['sha256'], result_sha256=revised['sha256']),
+        host_run=dict(by='operator', module='jiuwenswarm.factory.source_workbench'),
+        source_artifacts=['new-header', 'revised-header']))
+    versions['feature.h']['candidate_sha256'] = revised['sha256']
+    chain = match_operator_source_edits(store, 't', 'mapper', '/owned', versions)
+    assert [row['matches_current_file'] for row in chain] == [True, False]
+    assert chain[0]['preimage_sha256'] == chain[1]['result_sha256']
+    versions['feature.h']['base_sha256'] = '0' * 64
+    assert len(match_operator_source_edits(store, 't', 'mapper', '/owned', versions)) == 1
