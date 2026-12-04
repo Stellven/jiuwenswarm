@@ -1309,6 +1309,11 @@ def _role_prompt(role, packet):
                         'the Builder did not request the isolated startup probe. For the post-build checkout '
                         'state, rely on checkout_measurements in the host image check. An artifact with a '
                         'producer_attempt field alone does not establish a Builder measurement.')
+    if any(isinstance(subject, dict) and subject.get('kind') == 'lab_request' for subject in subjects.values()):
+        instruction += (' For a Lab request output, the host checks the current dispatch and matches the report '
+                        'to its sealed package. Artifact sources contain the authenticated package identity and '
+                        'retained report files. Use those for subject custody, tests, and file digests. '
+                        'Treat incidental mailbox questions as context unless the output requires a specific reply.')
     return f'{instruction}\n{REVIEW_EVIDENCE_BOUNDARY}\nReturn JSON matching {json.dumps(schema)}.\n' + json.dumps(packet)
 
 
@@ -2358,6 +2363,9 @@ class NodeChecks:
                     subject['delivery']['report'] = [review_record(self.store.read(task['task_id'], report_id))
                                                      for report_id in delivery.get('evidence_ids', [])]
         artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
+        for subject in outputs.values():
+            if subject['kind'] == 'lab_request' and 'delivery' in subject:
+                artifact_sources.update(self._review_lab_delivery(task['task_id'], subject['delivery']))
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()))
         for name in req['subjects'].keys() - set(cc['outputs']):
@@ -2482,7 +2490,7 @@ class NodeChecks:
         if refs := evidence.get('result_artifact_ids'):
             values.setdefault('build_evidence_artifacts', {})[name] = refs
 
-    def _review_artifact(self, task_id, record):
+    def _review_artifact(self, task_id, record, *, json_lines=False):
         media = record['media_type'].split(';', 1)[0].strip().lower()
         is_json = media == 'application/json' or media.endswith('+json')
         if is_json or media.startswith('text/'):
@@ -2491,7 +2499,16 @@ class NodeChecks:
             data = self.store.artifact_bytes(task_id, record['artifact_id'])
             if _sha(data) != record['sha256']:
                 raise ExecutionError(f'Cited artifact digest changed: {record["artifact_id"]}')
-            record['content'] = _without_narrative(json.loads(data)) if is_json else data.decode('utf-8')
+            if is_json:
+                try:
+                    content = json.loads(data)
+                except json.JSONDecodeError:
+                    if not json_lines:
+                        raise
+                    content = [json.loads(line) for line in data.splitlines() if line.strip()]
+                record['content'] = _without_narrative(content)
+            else:
+                record['content'] = data.decode('utf-8')
         return record
 
     def _review_subject_artifacts(self, task_id, subjects):
@@ -2510,6 +2527,30 @@ class NodeChecks:
                         linked[aid] = self._review_artifact(task_id, _trace_fields(
                             artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt')))
         return linked
+
+    def _review_lab_delivery(self, task_id, found):
+        # Only project artifacts from the successful host check for this exact dispatch.
+        package_id = 'lab-package:' + found['package_id']
+        artifacts = {}
+        for artifact_id in found['artifacts']:
+            record = self.store.read_artifact(task_id, artifact_id)
+            entry = _trace_fields(record, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt'))
+            if artifact_id == package_id:
+                package = json.loads(self.store.artifact_bytes(task_id, artifact_id))
+                release = (package.get('release') or {}).get('document') or {}
+                engine = release.get('engine') or {}
+                entry['content'] = dict(
+                    package_id=package['package_id'], origin=package['origin'], subjects=package['subjects'],
+                    contract=_trace_fields(package['contract'], ('id', 'sha256')),
+                    release_digest=(package.get('release') or {}).get('digest'),
+                    engine=_trace_fields(engine, ('manifest', 'config', 'platform', 'build_attempt_id', 'executable')),
+                    pack=_trace_fields(release.get('pack') or {}, ('members', 'manifest')),
+                    workload=release.get('workload'),
+                    tests=package['lab_task']['tests'])
+            else:
+                entry = self._review_artifact(task_id, entry, json_lines=True)
+            artifacts[artifact_id] = entry
+        return artifacts
 
     def _source_commit_evidence(self, task_id, node, checkout, subject, traces):
         current = _matching_source_commits(checkout, subject, traces)
@@ -2598,6 +2639,8 @@ class NodeChecks:
             results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
             if out['kind'] == 'image' and row['passed']:
                 self._attach_build_evidence(values, name, row)
+            if out['kind'] == 'lab_request' and row['passed']:
+                linked.update(self._review_lab_delivery(task_id, row['found']))
             if not row['passed']:
                 values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
                                              likely_cause='work', severity='blocker'))

@@ -396,3 +396,24 @@ def test_source_commit_trace_matches_only_the_exact_git_patch(tmp_path):
                             call='native-commit')]
     assert node_check._matching_source_commits(
         tmp_path, dict(subject, diff_sha256='wrong'), {'tool_results': [trace]}) == []
+
+
+def test_review_lab_delivery_projects_sealed_identities_and_json_lines(store):
+    package_id = 'labpkg-reviewed'
+    package_artifact = 'lab-package:' + package_id
+    manifest = {'digest': 'image-manifest'}
+    package = dict(package_id=package_id, origin={'node_id': 'deliver'}, subjects={},
+                   contract={'id': 'task', 'sha256': 'pin', 'document': {'private': 'omitted'}},
+                   release={'digest': 'release', 'document': {
+                       'engine': {'manifest': manifest, 'build_attempt_id': 'builder-attempt'},
+                       'pack': {'members': [{'sha256': 'weight-shard'}]},
+                   }},
+                   lab_task={'tests': [{'id': 'completion'}]})
+    store.put_artifact('t', package_artifact, json.dumps(package).encode(), 'application/json', None)
+    store.put_artifact('t', 'reported-results', b'{"tokens": 128}\n{"tokens": 512}\n',
+                       'application/json', None)
+    found = dict(package_id=package_id, artifacts=[package_artifact, 'reported-results'])
+    projected = node_check.NodeChecks(store)._review_lab_delivery('t', found)
+    assert projected[package_artifact]['content']['engine']['manifest'] == manifest
+    assert 'document' not in projected[package_artifact]['content']['contract']
+    assert projected['reported-results']['content'] == [{'tokens': 128}, {'tokens': 512}]
