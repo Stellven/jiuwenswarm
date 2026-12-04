@@ -8,7 +8,7 @@ import { observerDatabase } from '../integrations/m2/observer.js';
 import { withObserverSnapshot } from '../integrations/m2/observer-store.js';
 import { resumeReproductionReport } from '../integrations/m2/reproduction-host.js';
 import { listReproductions } from '../integrations/m2/reproduction.js';
-import { isOpportunityMetric } from '../integrations/m2/ttft.js';
+import { isOpportunityMetric, opportunityMetricPolicyPin } from '../integrations/m2/ttft.js';
 import { sameRef } from '../rsi/adapters/index.js';
 import { digest } from '../rsi/records/index.js';
 import { checkOpportunityBudget } from '../rsi/workflow/evidence.js';
@@ -97,7 +97,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const jobs = matchingJobs(controller, report.packet);
   if (jobs.length) return digest(jobs.map(({key, plan_ref}) => ({key, plan_ref})));
   const {signature, review} = await readReview(directory, report);
-  if (!review) return signature;
+  if (!review) return digest([opportunityMetricPolicyPin, signature]);
   const locations = locationsFor(source);
   let evidence = null;
   try {
@@ -109,7 +109,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const state = controller.status();
   const budget = checkOpportunityBudget({state, now:controller.now(), diagnosisCost:review.diagnosis_cost,
     sessionCost:review.session_cost});
-  return digest([signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
+  return digest([opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
     state.budgetRef ?? null, budget.status, budget.reason, evidence]);
 }
 

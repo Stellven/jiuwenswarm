@@ -103,6 +103,20 @@ test('verified decode report is reconsidered after an exact review arrives acros
   assert.equal(options.controller.store.events({type:'observer_assessment_reviewed'}).length,1);
 });
 
+test('client-streamed decode opens an opportunity with reviewed recurrence and an independent reproduction', async t => {
+  const metric = {...throughput,quantity:'decode',boundary:'client_first_to_last_streamed_token_id'};
+  const {options,review,receipt,writeReview} = await setup(t,metric,{editReport: body => {
+    const cell = body.results[0];
+    cell.value = cell.samples[1];
+  }});
+  const report = await receipt(review.mapping.measurements[0].measurement);
+  assert.equal((await decideReport({...options,report})).status,'needs_evidence');
+  writeReview(report,review);
+  const decision = await decideReport({...options,report});
+  assert.equal(decision.status,'assessed',decision.reason);
+  assert.equal(decision.opportunity_refs.length,1);
+});
+
 test('a smoke report remains an observation without a governed measurement', async t => {
   const {options,review,receipt} = await setup(t,decode,{editReport:report => {
     report.results[0].metric = 'generated_tokens';

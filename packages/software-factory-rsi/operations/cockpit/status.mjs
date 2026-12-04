@@ -40,6 +40,7 @@ const knownMetrics = new Map([
   ['scheduler_ttft', 'Scheduler time to first token'],
   ['throughput', 'Throughput'],
   ['decode_rate', 'Decode rate'],
+  ['decode', 'Client streamed decode rate'],
   ['decode_tokens_per_second', 'Decode rate'],
   ['latency', 'Latency'],
   ['duration', 'Duration'],

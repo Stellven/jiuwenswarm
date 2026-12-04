@@ -79,8 +79,11 @@ window, warmup and workload configuration in `protocol_ref`.
 | --- | --- | --- | --- | --- |
 | `client_ttft_ms` | `ms` | `client_send_to_first_streamed_token` | `median` | `lower` |
 | `decode_tokens_per_second` | `tokens/s` | `server_decode_after_first_token` | `median` | `higher` |
+| `decode` | `tokens/s` | `client_first_to_last_streamed_token_id` | `median` | `higher` |
 | `decode_ms_per_token` | `ms/token` | `server_eval_decode` | `single` | `lower` |
 | `sampled_peak_memory_bytes` | `bytes` | `engine_process_group_during_measurement` | `single` | `lower` |
+
+The MiMo paired placement protocol computes client `decode` from streamed token ID timestamps as `(n - 1) / (t_last - t_first)`. Select it only when the pinned protocol uses this boundary. When the report includes both raw sample rates and an unlabeled summary value, RSI recomputes the median and checks the value against it. Each workload keeps its own baseline. Workloads and repeated samples from one Factory run count as one run toward recurrence.
 
 The Star DeepSeek v2 contract measures throughput over server-timed tokens
 generated after the first token. The development Lab queue reports latency
