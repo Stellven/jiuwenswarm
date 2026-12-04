@@ -1,5 +1,6 @@
 """Real local Git/files/CC transport; no shell agent, build, remote or GPU work."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -256,3 +257,66 @@ def test_exact_edit_rejects_ambiguous_match_and_symlink(owned):
     with pytest.raises(OSError):
         call(store, 'edit', path='linked', expected_sha256=before['sha256'],
              result_sha256='0'*64, replacements=[{'old': 'original', 'new': 'x'}])
+
+
+def test_actor_source_find_and_digest_checked_edit(owned, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory.actor_source_tools import register
+    store, root = owned
+    monkeypatch.setenv('FACTORY_HOME', str(store.home))
+    monkeypatch.setenv('FACTORY_TASK_ID', 'task')
+    monkeypatch.setenv('FACTORY_PYTHON', sys.executable)
+    monkeypatch.setenv('PYTHONPATH', str(ROOT))
+    host = Host(tmp_path / 'tools-store', python=sys.executable,
+                session_grants=['process.exec', 'workspace.write'])
+    release = host.prepare(ROOT / 'jiuwenswarm/factory/ccs/source_workbench')
+    tools = {}
+    def tool():
+        def attach(fn):
+            tools[fn.__name__] = fn
+            return fn
+        return attach
+    evidence_release = host.prepare(ROOT / 'jiuwenswarm/factory/ccs/evidence')
+    catalog = SimpleNamespace(host=host, dispatch_digest='test', release_for={
+        'factory.source_workbench': release, 'factory.evidence': evidence_release}.__getitem__)
+    register(SimpleNamespace(tool=tool), catalog)
+    read_sizes = []
+    host_call = host.call
+    def observe_call(release, capability, inputs):
+        if capability == 'read' and release != evidence_release:
+            read_sizes.append(inputs['limit'])
+        return host_call(release, capability, inputs)
+    monkeypatch.setattr(host, 'call', observe_call)
+    original = 'a' * 65535 + 'é\nneedle\n'
+    (root/'anchor.cpp').write_text(original, encoding='utf8')
+    found = tools['cc_source_find']('anchor.cpp', 'needle')
+    assert [m['line'] for m in found['matches']] == [2]
+    read_sizes.clear()
+    batch = tools['cc_source_find']('anchor.cpp', 'needle', also_find=['é', 'absent'])
+    assert read_sizes == [1]
+    assert batch['sha256'] == found['sha256']
+    assert batch['also_found']['é']['matches'][0]['line'] == 1
+    assert batch['also_found']['absent']['matches'] == []
+    window = tools['cc_source_find']('anchor.cpp', start_line=2)
+    assert window['lines'] == [dict(line=2, text='needle', truncated=False)]
+    assert window['next_line'] is None
+    replacements = [{'old':'needle', 'new':'edited'}]
+    with pytest.raises(ValueError, match='Source changed'):
+        tools['cc_source_edit']('anchor.cpp', 'stale', replacements)
+    receipt = tools['cc_source_edit']('anchor.cpp', found['sha256'], replacements)
+    assert receipt['state'] == 'succeeded' and receipt['capability'] == 'edit'
+    assert (root/'anchor.cpp').read_text(encoding='utf8') == original.replace('needle', 'edited')
+    assert tools['cc_source_find']('anchor.cpp', 'edited')['matches'][0]['line'] == 2
+    assert tools['cc_source_find']('anchor.cpp', 'needle')['matches'] == []
+
+    data = json.dumps(dict(path='new.cpp', expected_sha256=None, text='reviewed source')).encode()
+    ref = store.put_artifact('task', 'repair', data, 'application/json', None)
+    apply = tools['cc_source_apply_input']
+    with pytest.raises(ValueError, match='digest-matched'):
+        apply('repair', '0'*64, 'new.cpp')
+    with pytest.raises(ValueError, match='requested path'):
+        apply('repair', ref['sha256'], 'other.cpp')
+    assert apply('repair', ref['sha256'], 'new.cpp')['state'] == 'succeeded'
+    assert (root/'new.cpp').read_text() == 'reviewed source'
+    assert apply('repair', ref['sha256'], 'new.cpp')['state'] != 'succeeded'

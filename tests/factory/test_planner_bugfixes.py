@@ -831,7 +831,7 @@ def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path
     cat = plan_catalog.load()
     sel = plan_select.context(compose, cat)
     assert len(sel['stays']) == 3
-    assert {w['id'] for w in sel['withheld_verdicts']} == {'O7', 'O8', 'O10', 'O19'}
+    assert {w['id'] for w in sel['withheld_verdicts']} == {'O6', 'O7', 'O9', 'O18'}
     assert sel['engine_description_stale'] is True
     assert 'router-gate' in sel['acted_through_parts']
     assert sel['misfit'][0]['id'] == 'M1'
@@ -1236,27 +1236,27 @@ def test_issue40_item3_pure_build_mimo_and_stories260k_no_overfitting_and_image_
         for forbidden_cc in (
             'weights.build_muse_nvfp4_reader',
             'observability.build_runtime_event_recorder',
-            'analysis.expert_routing_profile',
-            'analysis.cache_size_pareto',
+            'engine.build_expert_weight_cache',
+            'weights.build_weight_pack_compiler',
         ):
             assert forbidden_cc not in prompt_txt, f'{label}: {forbidden_cc} leaked into pure-build prompt'
 
-        # Reject rogue IRs that try to inject unrelated feature/analysis CCs or integrate steps on pure build
+        # Reject rogue IRs that try to inject source-changing feature capsules (or analysis CCs onto build steps)
         rogue_ir = {
             'format': 'factory.plan-ir/1',
             'steps': [
                 {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect.', 'depends_on': []},
                 {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build.', 'depends_on': ['inspect_engine'],
                  'capsules': ['weights.build_muse_nvfp4_reader', 'factory.builder']},
-                {'id': 'measure_routing', 'kind': 'measure', 'objective': 'Expert routing and cache size pareto.',
-                 'depends_on': ['build_candidate'], 'capsules': ['analysis.expert_routing_profile']},
+                {'id': 'measure_routing', 'kind': 'measure', 'objective': 'Run probe.',
+                 'depends_on': ['build_candidate'], 'capsules': ['observability.build_runtime_event_recorder']},
                 {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': ['measure_routing']},
             ],
         }
         rogue_probs = plan_ir.problems(rogue_ir, sel, catalog=cat)
-        assert any('unrelated feature/analysis capsule' in p for p in rogue_probs), rogue_probs
+        assert any('source-changing or disallowed capsule' in p for p in rogue_probs), rogue_probs
 
-        # Decoupled pure build + post-build smoke measure (mentioning expert routing / cache size / runtime events)
+        # Decoupled pure build + generic post-build smoke/version probe binds only factory.* helpers
         clean_ir = {
             'format': 'factory.plan-ir/1',
             'preflight': [],
@@ -1266,7 +1266,7 @@ def test_issue40_item3_pure_build_mimo_and_stories260k_no_overfitting_and_image_
                  'objective': 'Compile unmodified stock llama.cpp engine image for DGX Spark.',
                  'depends_on': ['inspect_engine']},
                 {'id': 'verify_smoke', 'kind': 'measure',
-                 'objective': 'Verify expert routing, cache size, and runtime event smoke probe on built image.',
+                 'objective': 'Run one version probe and read cgroup memory peak on built image.',
                  'depends_on': ['build_candidate']},
                 {'id': 'deliver', 'kind': 'deliver',
                  'objective': 'Deliver verified engine image to lab manager.',
@@ -1468,6 +1468,135 @@ def test_audit_fixes_smoke_negation_schema_fallback_replan_and_model_routing(tmp
     )
     direct_status = asyncio.run(ai_planner.synthesize(fb_min, tmp_path / 'plan-direct-model-api'))
     assert direct_status['state'] == 'succeeded', direct_status
+
+
+def test_issue50_formal_measure_smoke_exclusion_analysis_cc_and_compiler_6_compose(tmp_path: Path):
+    """Issue #50: formal measure nodes mentioning smoke never take smoke_only/partial datasets; no-code-change tasks bind requested analysis.* CCs; 6-compose passes check_core.py with 0 findings."""
+    import subprocess
+    import sys
+
+    cat = plan_catalog.load()
+    repo_root = Path(__file__).resolve().parents[2]
+    demo = req.load(repo_root / 'system-ontology' / 'compiler' / 'examples' / 'muse-nvfp4-task-input-demo' / 'contract.yaml')
+    sel_demo = plan_select.context(demo, cat)
+
+    # 1. Exact Issue #50 Repro 1: formal measure steps referencing a prior smoke check never bind smoke_only datasets
+    objectives = {
+        'measure_arms': 'Measure TTFT and decode on speed prompts across all arms once the smoke check has passed.',
+        'measure_after_smoke': 'Measure TTFT and decode across reference, off and on arms after smoke verification succeeds.',
+        'measure_full': 'Measure TTFT and decode on speed prompts across all arms on the full target workload.',
+        'verify_smoke': 'Measure TTFT across all arms using ds-speed-prompts.',
+    }
+    for sid, obj in objectives.items():
+        ir = {
+            'format': 'factory.plan-ir/1',
+            'preflight': [],
+            'steps': [
+                {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
+                {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+                 'objective': 'Integrate startup preloader.', 'depends_on': ['inspect_engine']},
+                {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate engine.', 'depends_on': ['integrate_residency']},
+                {'id': sid, 'kind': 'measure', 'objective': obj, 'depends_on': ['build_candidate']},
+                {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': ['build_candidate', sid]},
+            ],
+        }
+        nc, _, _ = plan_compile.compile_plan(ir, sel_demo, demo, catalog=cat)
+        node = next(n for n in nc['nodes'] if n['node_id'] == sid)
+        contract_refs = [i['from'] for i in node.get('inputs', []) if i['from'].startswith('contract:')]
+        assert contract_refs == [], f'{sid} illegally received {contract_refs}'
+
+    # 2. Exact Issue #50 Repro 2: no-code-change profiling task binds analysis.expert_routing_profile while excluding source-changing CCs
+    stock_doc = _pure_build_contract(
+        contract_id='stock-routing-profile',
+        model_name='Stories260K',
+        request_text='Profile expert routing per layer on the stock engine with no source change.',
+    )
+    sel_stock = plan_select.context(stock_doc, cat)
+    assert sel_stock['no_code_change'] is True
+    assert sel_stock['candidates'] == []
+
+    routing_step = {
+        'id': 'rank_routing',
+        'kind': 'measure',
+        'depends_on': [],
+        'objective': 'Rank routed experts per layer from a routing trace of the stock engine.',
+    }
+    version_step = {
+        'id': 'version_probe',
+        'kind': 'measure',
+        'depends_on': [],
+        'objective': 'Run one version probe and read cgroup memory peak.',
+    }
+    assert plan_ir._match_helper_for_step(routing_step, cat['capsules'], sel_stock) == [
+        'analysis.expert_routing_profile',
+        'factory.lab_manager',
+    ]
+    assert plan_ir._match_helper_for_step(version_step, cat['capsules'], sel_stock) == ['factory.lab_manager']
+
+    profile_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock llama.cpp checkout.', 'depends_on': []},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build stock llama.cpp engine image.', 'depends_on': ['inspect_engine']},
+            {'id': 'rank_routing', 'kind': 'measure',
+             'objective': 'Rank routed experts per layer from a routing trace of the stock engine.',
+             'depends_on': ['build_candidate']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver stock image and routing profile.',
+             'depends_on': ['build_candidate', 'rank_routing']},
+        ],
+    }
+
+    async def inv_prof(_p: str, _s: str) -> dict:
+        return {'text': json.dumps(profile_ir), 'identity': 'issue50-profile'}
+
+    prof_dir = tmp_path / 'plan-stock-routing'
+    prof_status = asyncio.run(ai_planner.synthesize(stock_doc, prof_dir, invoke=inv_prof))
+    assert prof_status['state'] == 'succeeded', prof_status
+    prof_nc = node_contract.from_contract(json.loads((prof_dir / 'contract.json').read_text(encoding='utf-8')))
+    rank_node = next(n for n in prof_nc['nodes'] if n['node_id'] == 'rank_routing')
+    assert 'analysis.expert_routing_profile' in rank_node['work']['helpful_ccs']
+    assert 'analysis.expert_routing_profile' in rank_node['work']['eligible_ccs']
+
+    # 3. Issue #50 Part 3: 6-compose-ttft-features.contract.yaml passes real compiler check_core.py (16 checks, 0 findings)
+    compose_path = SHIPPED / '6-compose-ttft-features.contract.yaml'
+    compose_doc = req.load(compose_path)
+    req_payload = {
+        'origin': compose_doc['basis']['request']['origin'],
+        'description': compose_doc['objective']['request'],
+        'target': {
+            'model': compose_doc['subject']['model']['name'],
+            'hardware': compose_doc['subject']['machine']['name'],
+        },
+        'source': {
+            'repository': compose_doc['subject']['engine']['repository'],
+            'revision': compose_doc['subject']['engine']['revision'],
+        },
+        'constraints': {
+            'allowed_effects': compose_doc['execution_constraints']['allowed_effects'],
+            'budget': compose_doc['execution_constraints']['budget'],
+        },
+        'notes': compose_doc['execution_constraints']['operational_notes'],
+    }
+    req_json_path = tmp_path / '6-compose.request.json'
+    req_json_path.write_text(json.dumps(req_payload, indent=2) + '\n', encoding='utf-8')
+    check_res = subprocess.run(
+        [
+            sys.executable,
+            '-B',
+            str(repo_root / 'system-ontology' / 'compiler' / 'scripts' / 'check_core.py'),
+            '--request', str(req_json_path),
+            '--contract', str(compose_path),
+            '--ontology', str(repo_root / 'system-ontology'),
+            '--quiet',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+    assert '0 findings' in check_res.stdout
+
 
 
 

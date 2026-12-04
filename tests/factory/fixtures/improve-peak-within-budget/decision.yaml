@@ -1,0 +1,308 @@
+schema: intent.decision/1
+request_id: 3-peak-within-budget
+written_by:
+  agent: v5.1 design author
+  instructions: AGENT-INSTRUCTIONS.md
+objective:
+  kind: improve
+  in_target_terms:
+    aims_at: c-mem
+    relation: at_most
+    observed_by: c-peak
+  because:
+  - M1
+scope:
+  means_bounded_by: U-allowed
+  parts:
+  - node_type: configuration
+    role: relied_on
+    why: Validates and records reference and changed runtime settings.
+  - node_type: sampling
+    role: relied_on
+    why: Held equal across arms so quality guards remain comparable.
+  - node_type: telemetry
+    role: relied_on
+    why: Records memory and timing measurements without altering computation.
+arms:
+  list:
+  - id: reference
+    settings: U-improve-ref-settings
+  - id: changed
+    settings: reference settings (U-improve-ref-settings) updated strictly by the
+      change declared in O2
+  held_equal:
+  - machine and environment (DGX Spark)
+  - workload (target workload) and sampling settings (greedy, fixed seed)
+  - model files unless O2 declares a permitted precision/conversion change under U-allowed
+obligations:
+- id: O1
+  form: provide
+  statement: Ontology description of what was changed (touched node types, changed
+    forms/choices, and any model-file conversion record) based on pinned-revision
+    inspection; does not embed mechanism evidence.
+  from:
+    origin: kind
+    item: DECLARE
+  deliverable:
+    kind: description
+  judged_by: inspection
+  verdict:
+    rule: Passes the ontology validator and names every touched node type and deliverable
+      produced (source patch, prepared model files, or settings).
+    instrument: ontology validator
+  depends_on:
+  - N-baseline
+- id: O2
+  form: provide
+  statement: Implementing source change against the pinned revision (or empty patch
+    + declared configuration/conversion artifact if non-code means) realizing the
+    memory reduction declared in O1.
+  from:
+    origin: kind
+    item: IMPLEMENT
+  deliverable:
+    kind: source_change
+  judged_by: inspection
+  verdict:
+    rule: Applies cleanly to the pinned revision (or verified empty patch for settings/conversion-only
+      means), compiles for DGX Spark, and passes existing engine unit tests.
+    instrument: git apply + build system + engine unit test suite
+  depends_on:
+  - O1
+- id: O3
+  form: provide
+  statement: Runnable changed engine build for DGX Spark from the pinned revision
+    plus O2.
+  from:
+    origin: kind
+    item: BUILD
+  deliverable:
+    kind: build
+  judged_by: inspection
+  verdict:
+    rule: Built from pinned revision plus O2, starts on DGX Spark, and records an
+      immutable build digest.
+    instrument: build system + startup probe
+  depends_on:
+  - O2
+- id: O4
+  form: provide
+  statement: Per-arm ontology evidence files (reference and changed) verifying all
+    six observed requirements with resolved settings and normalized GB/GiB memory
+    units.
+  from:
+    origin: kind
+    item: EVIDENCE
+  deliverable:
+    kind: evidence
+    per_arm: true
+    verifies:
+    - c-mem
+    - c-context
+    - c-peak
+    - c-quality
+    - c-ttft
+    - c-decode
+  arms:
+  - reference
+  - changed
+  judged_by: inspection
+  verdict:
+    rule: Each per-arm file passes the ontology validator and records model/hardware/env/build
+      digest/arm_id/resolved_settings for all six requirements.
+    instrument: ontology validator + schema check
+  depends_on:
+  - O3
+  - N-baseline
+  - N-inst-c-peak
+- id: O5
+  form: bound
+  statement: Peak memory (c-peak, normalized to decimal GB against c-mem) of the changed
+    engine is at most the chosen target memory budget (c-mem) at the required context
+    length (c-context).
+  from:
+    origin: target_requirement
+    requirement: c-mem
+    as: aim
+    item: AIM
+  bound:
+    relation: at_most
+    basis: absolute
+    quantity: memory_budget
+    against: c-peak
+  observe: c-peak on arm changed (converted from GiB to decimal GB)
+  arms:
+  - changed
+  judged_by: measurement
+  verdict:
+    withheld:
+    - U-c-mem
+    - U-c-context
+    until_then: report
+    rule_once_decided: c-peak(changed) in decimal GB <= c-mem at offered context >=
+      c-context. If baseline N-baseline is already <= c-mem, no change is needed;
+      if unchanged 9048bad8 fails to run NVFP4, an enable contract precedes this work.
+    instrument: container + page-cache memory monitor (requires N-inst-c-peak)
+  depends_on:
+  - O4
+  - N-baseline
+  - N-inst-c-peak
+- id: O6
+  form: bound
+  statement: Offered and workload-completed context length (c-context) is at least
+    the target's required context length (floor guard preventing shrinking context
+    to pass memory budget).
+  from:
+    origin: target_requirement
+    requirement: c-context
+    as: guard
+  bound:
+    relation: at_least
+    basis: absolute
+    quantity: context_length
+  observe: offered and workload-completed context_length on arm changed
+  arms:
+  - changed
+  judged_by: measurement
+  verdict:
+    withheld: U-c-context
+    until_then: report
+    rule_once_decided: offered_context(changed) >= c-context and completes target
+      context prompts without automatic context reduction.
+    instrument: engine startup probe + workload completion log
+  depends_on:
+  - O4
+- id: O7
+  form: bound
+  statement: Output quality (c-quality) meets the target's quality threshold on the
+    NVFP4 baseline.
+  from:
+    origin: target_requirement
+    requirement: c-quality
+    as: guard
+  bound:
+    relation: at_least
+    basis: absolute
+    quantity: quality_score
+  observe: c-quality on arm changed against NVFP4 baseline
+  arms:
+  - changed
+  - reference
+  judged_by: comparison
+  verdict:
+    withheld: U-c-quality
+    until_then: report
+    rule_once_decided: c-quality(changed) passes the target threshold against the
+      NVFP4 baseline.
+    instrument: bench quality harness
+  depends_on:
+  - O4
+  - N-baseline
+- id: O8
+  form: report
+  statement: Peak memory (c-peak, in both GiB and decimal GB) on both reference and
+    changed arms so the before/after reduction is visible.
+  from:
+    origin: target_requirement
+    requirement: c-peak
+    as: report
+  observe: c-peak
+  arms:
+  - reference
+  - changed
+  judged_by: measurement
+  verdict:
+    none: Reports raw before/after peak memory alongside the withheld aim O5.
+    who_could: the project
+    instrument: container + page-cache memory monitor (requires N-inst-c-peak)
+  depends_on:
+  - O4
+  - N-inst-c-peak
+- id: O9
+  form: report
+  statement: Time to first token (c-ttft) on both arms.
+  from:
+    origin: target_requirement
+    requirement: c-ttft
+    as: report
+  observe: c-ttft
+  arms:
+  - reference
+  - changed
+  judged_by: measurement
+  verdict:
+    none: c-ttft is report-only in target.
+    who_could: the target owner
+    instrument: bench speed harness
+  depends_on:
+  - O4
+- id: O10
+  form: report
+  statement: Decode rate (c-decode) on both arms.
+  from:
+    origin: target_requirement
+    requirement: c-decode
+    as: report
+  observe: c-decode
+  arms:
+  - reference
+  - changed
+  judged_by: measurement
+  verdict:
+    none: c-decode is report-only in target.
+    who_could: the target owner
+    instrument: bench speed harness
+  depends_on:
+  - O4
+- id: O11
+  form: invariant
+  statement: Output equivalence of the changed engine against the NVFP4 reference
+    stays within target allowed_transformations.
+  from:
+    origin: output_level
+  observe: output equivalence between changed and reference arms
+  arms:
+  - changed
+  - reference
+  judged_by: comparison
+  verdict:
+    withheld:
+    - U-allowed
+    - U-checkpoint-precision
+    until_then: report
+    rule_once_decided: Output equivalence stays within target allowed_transformations
+      and respects whether NVFP4 weight precision may be lowered.
+    instrument: bench quality harness + token diff
+  depends_on:
+  - O4
+  - N-baseline
+extra_needs:
+- id: N-baseline
+  need: evidence
+  says: Comparable reference-arm baseline on model/muse-spark-open at 9048bad8 under
+    U-improve-ref-settings (if unchanged 9048bad8 fails to load NVFP4, an enable contract
+    precedes this baseline).
+  met: false
+  settled_by: a characterize baseline run matching U-improve-ref-settings (after enable
+    if 9048bad8 cannot load NVFP4)
+extra_undecided:
+- id: U-improve-ref-settings
+  in: the contract
+  about:
+  - reference_arm_settings
+  says:
+  - Reference arm settings are not stated, so whether baseline peak memory exceeds
+    budget depends on run configuration.
+  question: Which reference arm settings define the 'before' peak memory for this
+    improvement?
+  owner: the bench owner
+- id: U-checkpoint-precision
+  in: the contract
+  about:
+  - delivery.model_checkpoint
+  says:
+  - 'Target marks model_checkpoint Muse-Spark-Open-816B-A42B-NVFP4 as resolution:
+    required, while allowed_transformations is UNSET.'
+  question: Does requiring the NVFP4 checkpoint forbid re-quantizing weights to lower
+    precision (such as 2-bit) as a means to meet c-mem?
+  owner: the project

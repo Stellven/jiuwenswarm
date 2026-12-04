@@ -53,19 +53,19 @@ python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive FEATURE
 python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive all
 ```
 
-`drive all --profile auto|runtime|full` defaults to `auto`. In a runtime checkout it runs the compiler, planner handoff and task input drives and prints `SKIPPED` for both offline ontology features. Use `runtime` to select those three on any checkout, or `full` to require all five and report missing offline files as failures.
+`drive all --profile auto|runtime|full` defaults to `auto`. In a runtime checkout it runs the compiler, planner handoff, task input, and generalization invariants drives and prints `SKIPPED` for both offline ontology features. Use `runtime` to select those four on any checkout, or `full` to require all six and report missing offline files as failures.
 
-The five mapped features are `compiler-pipeline`, `ontology-upgrades`, `pinned-engine-o1`, `planner-handoff`, and `task-input-resources`; [`features/README.md`](features/README.md) indexes each feature recipe. A drive runs each feature's real CLI commands via subprocess, prints `ok` or `FAIL` for every expectation, and finishes each feature with `PROVED` or `NOT PROVED`. Exit codes: `0` when all expectations hold, `1` when any expectation fails, `2` when `doctor` refuses or arguments are invalid.
+The six mapped features are `compiler-pipeline`, `ontology-upgrades`, `pinned-engine-o1`, `planner-handoff`, `task-input-resources`, and `generalization-invariants` ([`features/06-generalization-invariants.md`](features/06-generalization-invariants.md)); [`features/README.md`](features/README.md) indexes the baseline feature recipes. A drive runs each feature's real CLI commands via subprocess, prints `ok` or `FAIL` for every expectation, and finishes each feature with `PROVED` or `NOT PROVED`. Exit codes: `0` when all expectations hold, `1` when any expectation fails, `2` when `doctor` refuses or arguments are invalid.
 
 What a change needs:
 
 | You changed | Drive |
 |---|---|
-| `system-ontology/compiler/` CLI, scripts, schemas, or example | `compiler-pipeline`, `planner-handoff`, `task-input-resources` |
-| `task-input.schema.json`, `--task-dir`, resource preflight, or `muse-nvfp4-task-input-demo` | `task-input-resources`, `compiler-pipeline` |
-| `system-ontology/ontology/`, `tools/`, or `spec/` descriptions | `ontology-upgrades`, `compiler-pipeline` |
+| `system-ontology/compiler/` CLI, scripts, schemas, or example | `compiler-pipeline`, `planner-handoff`, `task-input-resources`, `generalization-invariants` |
+| `task-input.schema.json`, `--task-dir`, resource preflight, or `muse-nvfp4-task-input-demo` | `task-input-resources`, `compiler-pipeline`, `generalization-invariants` |
+| `system-ontology/ontology/`, `tools/`, or `spec/` descriptions | `ontology-upgrades`, `compiler-pipeline`, `generalization-invariants` |
 | `system-ontology/validation/engines/llama-cpp-9048bad8.yaml` or mapping | `pinned-engine-o1`, `planner-handoff` |
-| Planner handoff contract format or `origin/M2` planner seam | `planner-handoff` |
+| Planner handoff contract format or `origin/M2` planner seam | `planner-handoff`, `generalization-invariants` |
 | Before declaring delivery ready, packaging, or pushing | `drive all` |
 
 **Isolation.** `verify_compiler.py` writes `.claude/verify-evidence/verify-intent-compiler/RUNNING.lock` during a drive and refuses concurrent drives in the same checkout (`so_docs.py` rewrites derived docs in `system-ontology/` and checks consistency). All compiler runs (`ground`, `verify`, fault tampers, isolated sheet renders) operate only inside disposable temp directories (`verify-ic-*`). Never run two drives simultaneously against the same checkout.

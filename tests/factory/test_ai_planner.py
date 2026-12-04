@@ -49,8 +49,11 @@ def test_scheduler_replan_defaults_to_the_jiuwen_model_api(tmp_path, monkeypatch
 
     monkeypatch.setitem(sys.modules, 'openjiuwen.core.foundation.llm', SimpleNamespace(init_model=init_model))
 
-    async def synthesize(_task_input, _directory, *, invoke, initial_feedback, **_):
+    advice = [{'cc': 'fixture.checked', 'node_id': 'inspect', 'release': 'a' * 64}]
+
+    async def synthesize(_task_input, _directory, *, invoke, initial_feedback, capsule_advice, **_):
         assert 'need a new plan' in initial_feedback['problems'][0]
+        assert capsule_advice == advice
         reply = await invoke('Repair the plan', 'Build a plan')
         assert reply['text'] == '{}' and reply['identity']['effective'] == 'planner-model'
         return dict(state='failed', error='test stops before TLC')
@@ -58,7 +61,21 @@ def test_scheduler_replan_defaults_to_the_jiuwen_model_api(tmp_path, monkeypatch
     monkeypatch.setattr(ai_planner, 'synthesize', synthesize)
     task = dict(task_id='replan-subject', _base_dir=tmp_path)
     with pytest.raises(RuntimeError, match='test stops before TLC'):
-        ai_planner.replan_for_scheduler(task, dict(contract_id='replan-subject'), None, dict(reason='need a new plan'))
+        ai_planner.replan_for_scheduler(task, dict(contract_id='replan-subject'), None,
+                                        dict(reason='need a new plan', capsule_advice=advice))
+
+
+def test_capsule_advice_is_outside_the_planner_catalog():
+    task_input = standalone_task_input()
+    catalog = plan_catalog.load()
+    selection = plan_select.context(task_input, catalog)
+    generated = 'fixture.task_only_capsule'
+    advice = [dict(cc=generated, release='a' * 64, node_id='inspect', capabilities=['count'])]
+    prompt = ai_planner.build_prompt(task_input, selection, catalog=catalog, capsule_advice=advice)
+    assert generated in prompt and advice[0]['release'] in prompt
+    assert 'Do not add these IDs to Plan IR capsule bindings' in prompt
+    assert generated not in catalog['capsules']
+    assert all(candidate['capsule'] != generated for candidate in selection['candidates'])
 
 
 def standalone_task_input():
@@ -246,7 +263,7 @@ def test_shipped_task_inputs_and_catalog(tmp_path):
     assert req.problems(standalone_task_input()) == []
     compose = req.load(COMPOSE_INPUT)
     assert req.input_id(compose) == '6-compose-ttft-features'
-    assert len(req.obligations_list(compose)) == 28
+    assert len(req.obligations_list(compose)) == 27
     # Legacy JSON extension and factory.task-input/1 payload must be explicitly rejected
     legacy_file = tmp_path / 'legacy.json'
     legacy_file.write_text(json.dumps({'format': 'factory.task-input/1', 'task_id': 'old'}), encoding='utf-8')
@@ -367,7 +384,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     }
     assert [g['part'] for g in sel_gap['missing_capabilities']] == ['residency-policy']
     gap = sel_gap['missing_capabilities'][0]
-    assert {'O2', 'O7', 'O10'} <= set(gap['obligations'])
+    assert {'O1', 'O6', 'O9'} <= set(gap['obligations'])
     nearest_ids = [n['capsule'] for n in gap['nearest_existing_ccs']]
     assert 'engine.build_expert_weight_cache' in nearest_ids
     assert 'engine.expert_weight_residency_builder' in nearest_ids
@@ -382,7 +399,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     parked = asyncio.run(ai_planner.synthesize(compose, async_dir, invoke=must_not_call))
     assert parked['state'] == 'awaiting_cc'
     assert parked['missing_capabilities'] == ['residency-policy']
-    assert {'O2', 'O7', 'O10'} <= set(parked['blocked_obligations'])
+    assert {'O1', 'O6', 'O9'} <= set(parked['blocked_obligations'])
     cc_req = json.loads((async_dir / 'cc_request.json').read_text(encoding='utf-8'))
     assert cc_req['schema'] == 'factory.cc-request/1'
     assert cc_req['gaps'][0]['part'] == 'residency-policy'
@@ -952,6 +969,7 @@ def test_planner_http_boundaries(tmp_path, monkeypatch):
     listing = api.get('/api/factory/planner/requirements').json()
     assert [r['id'] for r in listing['requirements']] == [
         '6-compose-ttft-features',
+        'mimo-mxfp4-spark-improve',
         'muse-nvfp4-preload',
         'muse-q2-ttft-v2',
         'star-deepseek-v2',

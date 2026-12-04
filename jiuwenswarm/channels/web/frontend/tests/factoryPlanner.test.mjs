@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   capsuleHref,
+  capsuleSwarmHref,
+  navigationSection,
   factoryHref,
   plannerHref,
   readFactoryEntry,
@@ -37,12 +39,21 @@ test('Software Factory and factoryPlanner translation keys match symmetrically b
   assert.deepEqual(zhSfKeys, enSfKeys);
 });
 
-test('SessionSidebar exposes a single unified Software Factory entry with no Workflow icon or fragmented factory items', () => {
+test('SessionSidebar exposes separate Capsules and Software Factory entries', () => {
   const sidebar = readFileSync(path.join(ROOT, 'src', 'components', 'SessionSidebar', 'index.tsx'), 'utf8');
   const mainNavBlock = sidebar.slice(sidebar.indexOf('const mainNavItems'), sidebar.indexOf('export function SessionSidebar'));
   assert.match(mainNavBlock, /key:\s*'softwareFactory',\s*labelKey:\s*'nav\.softwareFactory'/);
   assert.doesNotMatch(sidebar, /\bWorkflow\b/);
-  assert.doesNotMatch(mainNavBlock, /key:\s*'(factoryRuns|capabilityCapsules|planner)'/);
+  assert.match(mainNavBlock, /key:\s*'capabilityCapsules',\s*labelKey:\s*'nav\.capsules'/);
+  assert.doesNotMatch(mainNavBlock, /key:\s*'(factoryRuns|planner)'/);
+});
+
+test('Capsules owns the library and both current and historical discovery links', () => {
+  for (const hash of [capsuleHref(), capsuleHref('workbench'), capsuleSwarmHref('abc'), '#factory/capsule-swarm/abc']) {
+    assert.equal(navigationSection(readFactoryEntry(hash)), 'capabilityCapsules');
+  }
+  assert.deepEqual(readFactoryEntry(capsuleSwarmHref('abc')), { view: 'capsuleSwarm', swarmRunId: 'abc' });
+  assert.equal(navigationSection(readFactoryEntry(factoryHref('scheduler'))), 'softwareFactory');
 });
 
 test('Unified Software Factory navigation round-trips Stage 1, Stage 2, Stage 3, CC Library, and Run Inspector hashes', () => {
@@ -220,6 +231,7 @@ test('One-Click E2E auto-run, 4 official Auto-Fill task chips, live scheduler mo
     'muse-nvfp4-preload',
     'muse-q2-ttft-v2',
     'star-deepseek-v2',
+    'mimo-mxfp4-spark-improve',
   ]) {
     assert.match(sfPage, new RegExp(taskId));
   }

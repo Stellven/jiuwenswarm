@@ -1,0 +1,55 @@
+{
+  "task_id": "issue42-ds4-kv-snapshot-budget",
+  "node_id": "snapshot_preflight",
+  "request_id": "8708d605d9a24341a71bf823150ce890",
+  "registration_id": "cc-registration:8708d605d9a24341a71bf823150ce890",
+  "cc": "ds4.kv_snapshot_budget",
+  "release": "524e60987c1c459075af544e9b1191c266a2931df95bbee18cf5626b94009a80",
+  "finalized_by": "operator using the host scheduler",
+  "final_record_id": "issue42-ds4-kv-snapshot-budget:final:snapshot_preflight:1:8b1e87350969",
+  "final_digest": "8b1e87350969d36ccf462ac889047a6610351e1d56c63886bf05c57223d7424e",
+  "binding_record_id": "issue42-ds4-kv-snapshot-budget:binding:snapshot_preflight:f773fe46f760a4e6",
+  "binding_digest": "f773fe46f760a4e6f639990de578789f40c3f5dd5aaab96ff65d1f79762e8246",
+  "actor_kit": {
+    "release": "524e60987c1c459075af544e9b1191c266a2931df95bbee18cf5626b94009a80",
+    "materials": [
+      "references",
+      "skill",
+      "tools"
+    ],
+    "capabilities": [
+      "fits_budget",
+      "required_bytes"
+    ]
+  },
+  "actor_catalog_dispatch_digest": "f773fe46f760a4e6f639990de578789f40c3f5dd5aaab96ff65d1f79762e8246",
+  "checker_only_replay_rejected": true,
+  "bound_native_calls": [
+    {
+      "operation": "required_bytes",
+      "argument": {
+        "text_bytes": 0,
+        "payload_bytes": 248,
+        "trailer_bytes": 0,
+        "budget_bytes": 303
+      },
+      "expected": 303,
+      "actual": 303,
+      "receipt_key": "efd59099-9501-4434-8287-c0d814371171",
+      "state": "succeeded"
+    },
+    {
+      "operation": "fits_budget",
+      "argument": {
+        "text_bytes": 0,
+        "payload_bytes": 248,
+        "trailer_bytes": 0,
+        "budget_bytes": 303
+      },
+      "expected": 1,
+      "actual": 1,
+      "receipt_key": "2ea6c28b-2e3a-4e73-8467-17d6f7ae115d",
+      "state": "succeeded"
+    }
+  ]
+}

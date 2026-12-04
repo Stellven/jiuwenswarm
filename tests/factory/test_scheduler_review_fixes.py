@@ -267,6 +267,18 @@ def test_lost_retry_is_charged_until_pause(failing, tmp_path, monkeypatch, worke
     assert all(c['outcome'] == 'error' and c['key'] == error['key'] for c in finished)
 
 
+@pytest.mark.parametrize('with_probes', [False, True])
+def test_decision_retry_preserves_reserved_runtime_evidence(with_probes):
+    packet = {field: None for field in actions.DECISION_PACKET_FIELDS}
+    packet['request_seq'] = 3
+    if with_probes:
+        packet['runtime_probe_ids'] = ['exact-runtime-probe']
+    result = dict(packet, runtime_probes=[{'expanded': True}], outcome='error')
+    retry = actions._decision_retry_packet(result)
+    assert retry == packet
+    assert node_check._packet_digest(retry) == node_check._packet_digest(packet)
+
+
 def test_host_error_pause_survives_interruption(planned, monkeypatch):
     turn = scheduler.issue_turn(planned, 'pf', 'integrate', 1, deadline_s=60)
 

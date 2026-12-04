@@ -82,8 +82,15 @@ def cmd_doctor(args):
         so_check = ground.load_so_check(onto)
         ws = so_check.Workspace(onto)
         if args.target in ws.objects:
-            concl, _, _ = ground.parse_so_check(ground.run_so_check(onto, args.target, ws=ws))
-            print(f'Target {args.target}: ok ({concl})')
+            concl, findings, _ = ground.parse_so_check(ground.run_so_check(onto, args.target, ws=ws))
+            schema_findings = [f for f in findings if f['kind'] == 'schema']
+            if schema_findings:
+                print(f'Target {args.target}: INVALID ({len(schema_findings)} ontology schema findings)')
+                for f in schema_findings:
+                    print(f"  [schema] {f['path']}: {f['says']}")
+                ok = False
+            else:
+                print(f'Target {args.target}: ok ({concl})')
         else:
             print(f'Target {args.target}: NOT FOUND in workspace')
             ok = False
@@ -155,6 +162,8 @@ def cmd_ground(args):
                 inferred_id = args.id or (None if raw.get('requirements_id') else fallback_slug)
         else:
             raw = args.text
+
+        ground.check_request_prose(raw)
 
         # Resolve target: explicit --target > anchors.target_spec > DEFAULT_TARGET
         if args.target:
@@ -658,7 +667,13 @@ def main():
     p_rev.set_defaults(func=cmd_review_brief)
 
     args = ap.parse_args()
-    raise SystemExit(args.func(args))
+    try:
+        status = args.func(args)
+    except Exception as exc:
+        message = ' '.join(str(exc).splitlines())
+        print(f'[ERROR] {type(exc).__name__}: {message}', file=sys.stderr)
+        status = 1
+    raise SystemExit(status)
 
 
 if __name__ == '__main__':

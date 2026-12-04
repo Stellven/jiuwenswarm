@@ -1,0 +1,17 @@
+kind: model
+id: model/mimo-v2.6-flash-mopd-mxfp4
+title: MiMo-V2.6-Flash-MOPD MXFP4
+note: The baseline is the ggml-org two-shard GGUF conversion at fa1fa132b750e66281864dc378d15aac2cf6bf1d. Aggregate on-disk bytes include metadata and mixed tensor encodings. The full file exceeds Spark physical memory, and CPU mmap is a measured working baseline.
+operations:
+  - id: model_step
+    kind: compute
+    reads: [checkpoint]
+data:
+  - id: checkpoint
+    kind: weight
+    size:
+      value: 167.369465248
+      unit: GB
+      unit_basis: decimal
+      status: measured
+      source: ggml-org/MiMo-V2.6-Flash-MOPD-GGUF@fa1fa132b750e66281864dc378d15aac2cf6bf1d

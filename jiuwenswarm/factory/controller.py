@@ -660,6 +660,9 @@ class Controller:
             reopen = bool(state.get('operator_notes') or pending(self.home, task_id, state)) and state['outcome'] in {'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
             if ended := self._scheduler_end(task_id, state):
                 return ended
+            if state['outcome'] == 'partial' and not reopen:
+                from .parallel_run import resumable_retained_work
+                reopen = resumable_retained_work(self, task, state)
             if state['outcome'] in TERMINAL and not reopen:
                 return self.status(task_id)
             missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))
@@ -770,6 +773,8 @@ class Controller:
                     state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
                                             'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
                     return self._finish(task_id, state, 'paused')
+                if await self._wait_for_cc(task_id, state, remaining['wall_clock_s']):
+                    continue
                 if state.get('parallel_stuck'):
                     state['stop_reason'] = self._stuck_reason(state)
                     return self._finish(task_id, state, 'paused')
@@ -897,6 +902,24 @@ class Controller:
         work = next_work(self.store, task_id)
         stops = {k: v for k, v in work['waiting'].items() if v.startswith(('held by operator', 'failed:'))}
         return stops if stops and not work['runnable'] and not work.get('to_finalize') and not work['delivered'] else {}
+
+    async def _wait_for_cc(self, task_id, state, budget, work=None):
+        from .scheduler import next_work
+        from .scheduler_actions import pending_cc_wait
+
+        previous = state.pop('cc_wait_reason', None)
+        if previous and state.get('stop_reason') == previous:
+            state.pop('stop_reason')
+        wait = pending_cc_wait(self.store, task_id)
+        if wait:
+            work = work if work is not None else next_work(self.store, task_id)
+            reason, deadline = wait
+            if not work['runnable'] and not work.get('to_finalize') and not work['delivered'] and budget > 0:
+                state['cc_wait_reason'] = state['stop_reason'] = reason
+                self._save(task_id, state)
+                await self.sleep(min(1, budget, max(0, deadline - time.time())))
+                return True
+        return False
 
     def _scheduler_runner_result(self, runner, task_id, node_id, **kwargs):
         """Preserve a transport exception even when the runner already submitted a proposal."""
