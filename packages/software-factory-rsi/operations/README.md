@@ -114,6 +114,8 @@ The timer scans scheduler handoffs, links applied changes to their recorded reas
 
 Install the Factory and RSI package from the same checkout. The Factory Python environment needs its usual planner dependencies and TLC runtime. The RSI service and every Studio or scheduler process that can run the planner need Linux user namespaces, `bwrap`, and `/usr/bin/prlimit`. Set the Java and TLC paths in the service environment for installations outside the Factory defaults.
 
+The admission unit sends compilation inputs over a private Unix socket to `rsi-planner-compiler@.service`. The worker runs as the same user, checks the Factory host revision and invokes the existing isolated compiler. This avoids nesting the compiler sandbox inside the admission unit's filesystem namespace. Static checks, TLC and registry writes remain in the admission process. Set `Environment=RSI_PLANNER_PYTHON=/absolute/path/to/factory/.venv/bin/python` in the compiler service's systemd drop-in when the Factory dependencies are in a virtual environment. Point both units at the same deployed package directory.
+
 1. Run the existing operations installer. Set `FACTORY_PLANNER_RELEASES` to the installed operations directory's `planner-releases` path. Use the Factory Python interpreter to initialize it from the package directory with `echo '{}' | "$FACTORY_PYTHON" -IB integrations/m2/planner_trial.py init`. Give the RSI admission service write access. Give Studio and scheduler processes read access to the same directory, mounting it read-only when running in containers. Set `FACTORY_PLANNER_RELEASES` in those processes when deploying this revision. Keep each host-code revision and its registry together for in-flight plans and replay.
 2. Write `planner-scope.json` in the private operations directory. Use absolute host paths visible to the service. The preservation case must identify a distinct accepted TaskInput. For example:
 
@@ -125,6 +127,8 @@ Install the Factory and RSI package from the same checkout. The Factory Python e
      "limits": {"per_day": 4, "per_case": 2, "timeout_ms": 90000, "context_bytes": 240000}
    }
    ```
+
+   Set `per_day` to JSON `null` for a standing allocation without a daily proposal count. Each case still uses its own attempt limit and each invocation uses the configured timeout and context limit.
 
 3. Use the configured RSI Codex subscription for proposals. For a reproducible trial of an existing change, set `candidate_checkout` and `candidate_revision` to a Git directory and full commit. A fixed `defect` entry in the same format as `control` selects one case. For relocated cases, `origin_home` identifies their original absolute scheduler home. Older plans need a catalog whose digest matches their acceptance record. Optional `cc_root` and `include_builtin` select that catalog.
 4. Enable the installed user timer with `systemctl --user enable --now rsi-planner-admission.timer`. Read results with `journalctl --user -u rsi-planner-admission.service`. The existing RSI journal records reservations, proposals, comparison results and Factory activation receipts. The compiler registry retains exact source bytes for replay.

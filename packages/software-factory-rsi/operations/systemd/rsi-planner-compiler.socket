@@ -1,0 +1,10 @@
+[Unit]
+Description=Local socket for isolated Factory planner compilation
+
+[Socket]
+ListenStream=%t/rsi-planner-compiler/compile.sock
+Accept=yes
+DirectoryMode=0700
+SocketMode=0600
+RemoveOnStop=yes
+MaxConnections=4

@@ -46,7 +46,7 @@ function reserve(store, factory, key, limits) {
   return store.transaction(()=>{
     const events = store.events({type:'planner_trial_reserved'}).filter(e=>e.payload.factory===factory);
     const now = Date.now();
-    if (events.filter(e=>now-e.payload.at < 86400000).length >= limits.per_day) return null;
+    if (limits.per_day !== null && events.filter(e=>now-e.payload.at < 86400000).length >= limits.per_day) return null;
     const prior = events.filter(e=>e.payload.key===key);
     if (prior.length >= limits.per_case) return null;
     // An interrupted model call consumes its reservation. A timer cannot race another call.
@@ -110,6 +110,7 @@ async function propose(settings, directory, trial, history) {
 export async function tick(settings, store, factory) {
   for (const [name,max] of Object.entries({per_case:32,per_day:256,timeout_ms:120000,context_bytes:524288})) {
     const n=settings.limits?.[name];
+    if (name === 'per_day' && n === null) continue;
     if (!Number.isSafeInteger(n)||n<1||n>max) throw Error('Invalid standing planner limit '+name);
   }
   await reconcile(store,factory,settings);
