@@ -165,6 +165,11 @@ def install_recorded_proposer(directory, monkeypatch, source, candidate, revise=
                     prediction='Select the tighter declared ceiling.',
                     disproved_if='The corrected graph still permits eight turns.',
                     patch=f'diff --git a/{path} b/{path}\n'+patch)
+    if check_feedback:
+        before, = (line for line in source.splitlines() if 'values[field] = max(5,' in line)
+        after, = (line for line in candidate.splitlines() if 'values[field] = min(values.get(' in line)
+        proposal.pop('patch')
+        proposal['edits'] = [dict(before=before, after=after)]
     review = dict(decision='revise' if revise else 'admit', case='transfer', node='deliver',
                   field='node_limits', cause='The independent delivery contract changes its turn ceiling.',
                   feedback='Honor tighter explicit ceilings.')
