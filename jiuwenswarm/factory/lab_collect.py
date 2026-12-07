@@ -14,12 +14,19 @@ from .store import FactoryError, Store
 
 def record_terminal(manager, task_id, receipt, result):
     request_id = result['request_id']
-    return manager._observation(task_id, request_id + ':terminal', dict(
+    obs_id = request_id + ':terminal'
+    delivery = receipt.get('delivery')
+    record = dict(
         kind='lab_delivery_blocker',
-        values=dict(result, package_id=receipt['package_id'], delivery=receipt.get('delivery'),
+        values=dict(result, package_id=receipt['package_id'], delivery=delivery,
+                    node_id=(delivery or {}).get('node_id'),
                     request_state=result['state'], blocker=result.get('note')),
         source_artifacts=['lab-package:' + receipt['package_id']],
-        limitations='Lab ended this request without a report.'))
+        limitations='Lab ended this request without a report.')
+    try:
+        return manager._observation(task_id, obs_id, record)
+    except ValueError:
+        return manager.store._get('observations', task_id, obs_id)
 
 
 def collect_pending(store, manager=None, log=print):
@@ -42,13 +49,15 @@ def collect_pending(store, manager=None, log=print):
         task_id = row['task_id']
         values = json.loads(row['values'])
         request_id = values['request_id']
+        expected_node_id = (values.get('delivery') or {}).get('node_id')
         try:
-            result = manager.report(task_id, request_id)
+            result = manager.report(task_id, request_id, expected_node_id=expected_node_id)
             if result['state'] not in TERMINAL:
                 continue
             if result['state'] != 'reported':
                 record_terminal(manager, task_id, values, result)
-            log(dict(task_id=task_id, request_id=request_id, state=result['state']))
+            log(dict(task_id=task_id, request_id=request_id, state=result['state'],
+                     **({'node_id': expected_node_id} if expected_node_id else {})))
         except (FactoryError, MailboxError, OSError, ValueError, sqlite3.Error) as exc:
             log(dict(task_id=task_id, request_id=request_id, error=str(exc)))
 

@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 from threading import RLock
 
-from ..lab_mailbox import MailboxError
+from ..lab_mailbox import MailboxError, TERMINAL
 from ..store import FactoryError, PersistenceFailed
 from .history import canonical, compatibility_problems, digest, record_ingest
 from .interfaces import CandidateLifecycleSignal, CodeReadySignal, ControlError, LabFeedback, LoopTestRequest, identifier
@@ -52,12 +52,13 @@ def _teardown_disposition(run, data):
     rejected = ControlError('CLEANUP_NOT_ACKNOWLEDGED',
                             'Agent reply must acknowledge this exact container teardown directive')
     spark = run['lab_task']['extensions'].get('spark.agent-v1')
+    feedback = run.get('feedback') or {}
     # Earlier Spark workers answered a verified failed cleanup with an untyped NACK.
     # Only an independently validated infra-failure report makes that a quarantine decision.
     if (spark is not None and isinstance(data, dict) and set(data) == {'ack'} and data['ack'] is False
-            and run['feedback']['report_validity'] == 'valid'
-            and run['feedback']['failure_class'] == 'infra_failed'
-            and run['feedback']['machine_readiness'] == 'quarantined'):
+            and feedback.get('report_validity') == 'valid'
+            and feedback.get('failure_class') == 'infra_failed'
+            and feedback.get('machine_readiness') == 'quarantined'):
         return 'quarantined'
     if (not isinstance(data, dict) or data.get('idem_key') != run['cleanup_directive']['idem_key']
             or data.get('action') != 'teardown_container' or not isinstance(data.get('result'), dict)):
@@ -73,10 +74,12 @@ def _teardown_disposition(run, data):
                 or result.get('removed_container_ids') != []):
             raise rejected
     elif spark is not None:
-        manifest = _ingested_manifest(run['feedback'])
+        manifest = _ingested_manifest(feedback) if feedback else run.get('terminal_manifest_sha256')
         if (not manifest or result.get('manifest_sha256') != manifest or not spark.get('attempt_id')
                 or result.get('attempt_id') != spark['attempt_id']):
             raise rejected
+    elif data.get('ack') is False and result.get('ack') is False and result.get('cleanup_status') in {'uncertain', 'failed'}:
+        return 'quarantined'
     if data.get('ack') is not True or result.get('ack') is not True:
         raise rejected
     return 'clean'
@@ -301,10 +304,11 @@ class LabControl:
             task_id = code['signal']['task_id']
             composed = manager.compose(task_id, lab_task, contract_id=code['signal']['contract_ref']['id'],
                                        node_id=code['signal']['node_id'], release=code['release']['release_digest'])
+            image_manifest_digest = (line.get('engine') or {}).get('image_manifest_digest')
             run = dict(bound, task_id=task_id, version_id=version, target_id=lease.target_id,
                        package_id=composed['package_id'], lab_task=lab_task, failure_class='none',
-                       image_digest=line['engine']['image_manifest_digest'])
-            self.lifecycle.register_candidate(version, lease.target_id, line['engine']['image_manifest_digest'])
+                       image_digest=image_manifest_digest)
+            self.lifecycle.register_candidate(version, lease.target_id, image_manifest_digest)
             self.lifecycle.start_run(version, lease.run_id)
             prepared_version = version
             self.registry.transition(lease.target_id, lease.run_id, 'admitting_building')
@@ -360,12 +364,15 @@ class LabControl:
         thread = manager.mailbox.thread(run['request_id'])
         if thread['state'] != 'reported':
             raise ControlError('REPORT_NOT_READY', 'No final report; retain lease until a report or explicit failure cleanup')
-        state = self.registry.snapshot(run['target_id'])['state']
-        if state == 'admitting_building':
-            self.registry.transition(run['target_id'], run_id, 'running')
-            state = 'running'
-        if state == 'running':
-            self.registry.transition(run['target_id'], run_id, 'collecting')
+        target = self.registry.snapshot(run['target_id'])
+        owns_lease = target['run_id'] == run_id
+        if owns_lease:
+            state = target['state']
+            if state == 'admitting_building':
+                self.registry.transition(run['target_id'], run_id, 'running')
+                state = 'running'
+            if state == 'running':
+                self.registry.transition(run['target_id'], run_id, 'collecting')
         feedback = run.get('feedback')
         if feedback is None:
             try:
@@ -396,14 +403,20 @@ class LabControl:
             if image_digest:
                 self.lifecycle.register_candidate(run['version_id'], run['target_id'], image_digest)
                 run['image_digest'] = image_digest
-        if self.registry.snapshot(run['target_id'])['state'] != 'cleaning':
-            self.registry.transition(run['target_id'], run_id, 'cleaning')
         directive = self.lifecycle.finish_run(run['version_id'], run_id,
                          failure_class=feedback['failure_class'], report_validity=feedback['report_validity'])
-        run['cleanup_directive'] = directive
-        run['cleanup_question'] = emit_directive(manager, run['task_id'], run['request_id'], directive)['question']
+        run.setdefault('cleanup_directive', directive)
+        if run.get('cleaned'):
+            for gc_directive in self.lifecycle.collect_failed(run['version_id']):
+                self._emit_gc(gc_directive)
+            return _ack(feedback=feedback, cleanup_question=run.get('cleanup_question'), state=_cleanup_state(run),
+                        problems=run['verification_problems'])
+        if owns_lease and self.registry.snapshot(run['target_id'])['state'] != 'cleaning':
+            self.registry.transition(run['target_id'], run_id, 'cleaning')
+        if 'cleanup_question' not in run:
+            run['cleanup_question'] = emit_directive(manager, run['task_id'], run['request_id'], directive)['question']
         if ('spark.agent-v1' in run['lab_task']['extensions'] and feedback['report_validity'] == 'invalid'
-                and not _ingested_manifest(feedback)):
+                and not _ingested_manifest(feedback) and 'cleanup_quarantine' not in run):
             # No Agent reply can prove teardown against a manifest the Manager could not verify.
             self._quarantine_cleanup(run, run_id, _ack())
         return _ack(feedback=feedback, cleanup_question=run['cleanup_question'], state=_cleanup_state(run),
@@ -448,18 +461,57 @@ class LabControl:
             self.history.put_feedback(run['version_id'], run['request']['proposal_id'], feedback,
                                       request_id=run['request_id'])
             run['feedback'] = feedback
-        if self.registry.snapshot(run['target_id'])['state'] != 'cleaning':
+        target = self.registry.snapshot(run['target_id'])
+        if target['run_id'] == run_id and target['state'] != 'cleaning' and not run.get('cleaned'):
             self.registry.transition(run['target_id'], run_id, 'cleaning')
         directive = self.lifecycle.finish_run(run['version_id'], run_id, failure_class=failure_class, report_validity='invalid')
-        run['cleanup_directive'] = directive
+        run.setdefault('cleanup_directive', directive)
         run['failure_class'] = failure_class
         run['terminal_without_report'] = True
-        run['cleanup_question'] = emit_directive(manager, run['task_id'], run['request_id'], directive)['question']
-        return _ack(state='cleaning', cleanup_question=run['cleanup_question'], feedback=run['feedback'])
+        if 'cleanup_question' not in run:
+            run['cleanup_question'] = emit_directive(manager, run['task_id'], run['request_id'], directive)['question']
+        return _ack(state=_cleanup_state(run), cleanup_question=run['cleanup_question'], feedback=run['feedback'])
 
-    @_boundary
-    def complete_cleanup(self, run_id):
-        run = self._runs[run_id]
+    def _begin_terminal_cleanup(self, run, run_id, *, failure_class=None):
+        """Enter cleanup once the mailbox holds a durable terminal state, without requiring Factory collect()."""
+        if run.get('cleaned'):
+            return _ack(state='completed', cleanup_question=run.get('cleanup_question'), target=run['cleanup_target'])
+        if 'cleanup_quarantine' in run:
+            return run['cleanup_quarantine']
+        if 'cleanup_question' in run:
+            return _ack(state=_cleanup_state(run), cleanup_question=run['cleanup_question'])
+        manager = self.managers[run['target_id']]
+        thread = manager.mailbox.thread(run['request_id'])
+        if thread['state'] not in TERMINAL:
+            raise ControlError('RUN_NOT_TERMINAL',
+                               'No durable terminal mailbox state; retain lease until terminal')
+        if failure_class is None:
+            failure_class = 'none' if thread['state'] in {'reported', 'cancelled'} else 'build_failed'
+        if thread['state'] != 'reported':
+            run['terminal_without_report'] = True
+        else:
+            ignored = {row['id'] for row in thread['ignored']}
+            report_msg = next((m for m in thread['messages']
+                               if m['sender'] == 'lab' and m['type'] == 'report' and m['id'] not in ignored), None)
+            if report_msg:
+                manifest_ref = next((ref for ref in report_msg.get('files', [])
+                                     if ref.get('name') == 'spark-manifest.json'), None)
+                if manifest_ref and manifest_ref.get('sha256'):
+                    run['terminal_manifest_sha256'] = manifest_ref['sha256']
+        target = self.registry.snapshot(run['target_id'])
+        if target['run_id'] == run_id and target['state'] != 'cleaning':
+            self.registry.transition(run['target_id'], run_id, 'cleaning')
+        directive = self.lifecycle.finish_run(
+            run['version_id'], run_id,
+            failure_class=failure_class,
+            report_validity='valid' if thread['state'] == 'reported' else 'invalid',
+        )
+        run['cleanup_directive'] = directive
+        run['failure_class'] = failure_class
+        run['cleanup_question'] = emit_directive(manager, run['task_id'], run['request_id'], directive)['question']
+        return _ack(state='cleaning', cleanup_question=run['cleanup_question'])
+
+    def _finish_cleanup(self, run, run_id):
         if run.get('cleaned'):
             return _ack(state='completed', target=run['cleanup_target'])
         if 'cleanup_quarantine' in run:
@@ -467,7 +519,7 @@ class LabControl:
         manager = self.managers[run['target_id']]
         reply = manager.reply(run['task_id'], run['request_id'], run['cleanup_question'])
         if reply['state'] != 'answered':
-            return _ack(state='cleaning')
+            return _ack(state='cleaning', cleanup_question=run['cleanup_question'])
         data = reply['answer'].get('data') or {}
         try:
             disposition = _teardown_disposition(run, data)
@@ -488,6 +540,29 @@ class LabControl:
         run['cleanup_target'] = self.registry.finish(run['target_id'], run_id, run['failure_class'])
         run['cleaned'] = True
         return _ack(state='completed', target=run['cleanup_target'])
+
+    @_boundary
+    def release_after_terminal(self, run_id, *, failure_class=None):
+        """Begin or complete target cleanup once a run reaches a durable terminal mailbox state,
+        even while Factory collect() / report ingestion is paused."""
+        run = self._runs[run_id]
+        started = self._begin_terminal_cleanup(run, run_id, failure_class=failure_class)
+        if started.get('state') in {'completed', 'quarantined'}:
+            return started
+        return self._finish_cleanup(run, run_id)
+
+    @_boundary
+    def complete_cleanup(self, run_id):
+        run = self._runs[run_id]
+        if run.get('cleaned'):
+            return _ack(state='completed', target=run['cleanup_target'])
+        if 'cleanup_quarantine' in run:
+            return run['cleanup_quarantine']
+        if 'cleanup_question' not in run:
+            started = self._begin_terminal_cleanup(run, run_id)
+            if started.get('state') in {'completed', 'quarantined'}:
+                return started
+        return self._finish_cleanup(run, run_id)
 
     def _quarantine_cleanup(self, run, run_id, response):
         target = self.registry.quarantine_cleanup(run['target_id'], run_id)
@@ -517,7 +592,7 @@ class LabControl:
             raise ControlError('LEASE_MISMATCH', 'Only the quarantined run owner may be reconciled')
         # Keep the failed evidence immutable and separately record the trusted host's decision.
         record = dict(run_id=run_id, request_id=run['request_id'], package_id=run['package_id'],
-                      attempt_id=run['lab_task']['extensions']['spark.agent-v1']['attempt_id'],
+                      attempt_id=(run['lab_task']['extensions'].get('spark.agent-v1') or {}).get('attempt_id'),
                       target_id=run['target_id'], readiness_verified=True, reason=reason.strip(),
                       cleanup_question=run['cleanup_question'])
         manager = self.managers[run['target_id']]

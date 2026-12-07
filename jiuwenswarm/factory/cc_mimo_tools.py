@@ -1,0 +1,740 @@
+"""Shared, fast, zero-LLM deterministic toolkit for MiMo specialist CCs.
+
+Provides callable actor capabilities (`locate_hooks`, `local_patch_check`,
+`inspect_layout`) so coding agents can anchor symbols, verify local diffs, and
+inspect GGUF pack layouts directly in their own session before submitting for
+checker / Lab Manager custody.
+"""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+from typing import Any, Iterable, Sequence
+
+DEFAULT_GLOBS: tuple[str, ...] = (
+    "*.cpp",
+    "*.c",
+    "*.cu",
+    "*.cuh",
+    "*.h",
+    "*.hpp",
+    "*.py",
+)
+
+SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "build",
+    "build-cuda",
+    "third_party",
+    "__pycache__",
+    ".venv",
+    "node_modules",
+})
+
+MAX_SCAN_BYTES = 2 * 1024 * 1024
+MAX_PATCH_FILE_BYTES = 1024 * 1024  # 1 MiB
+C_LIKE_SUFFIXES: frozenset[str] = frozenset({
+    ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hh", ".hpp",
+})
+CONFLICT_START_RE = re.compile(r"^(<{7}|>{7})(\s|$)")
+CONFLICT_MID_RE = re.compile(r"^={7}$")
+
+# Standard ggml_type enum values for lightweight GGUF header inspection.
+_GGML_TYPE_NAMES: dict[int, str] = {
+    0: "F32",
+    1: "F16",
+    2: "Q4_0",
+    3: "Q4_1",
+    6: "Q5_0",
+    7: "Q5_1",
+    8: "Q8_0",
+    9: "Q8_1",
+    10: "Q2_K",
+    11: "Q3_K",
+    12: "Q4_K",
+    13: "Q5_K",
+    14: "Q6_K",
+    15: "Q8_K",
+    16: "IQ2_XXS",
+    17: "IQ2_XS",
+    18: "IQ3_XXS",
+    19: "IQ1_S",
+    20: "IQ4_NL",
+    21: "IQ3_S",
+    22: "IQ2_S",
+    23: "IQ4_XS",
+    24: "I8",
+    25: "I16",
+    26: "I32",
+    27: "I64",
+    28: "F64",
+    29: "IQ1_M",
+    30: "BF16",
+    34: "TQ1_0",
+    35: "TQ2_0",
+    39: "MXFP4",
+}
+
+# GGUF metadata value type scalar sizes (bytes).
+_GGUF_SCALAR_SIZES: dict[int, int] = {
+    0: 1,   # UINT8
+    1: 1,   # INT8
+    2: 2,   # UINT16
+    3: 2,   # INT16
+    4: 4,   # UINT32
+    5: 4,   # INT32
+    6: 4,   # FLOAT32
+    7: 1,   # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
+
+
+def _resolve_checkout(checkout: str | os.PathLike[str]) -> Path:
+    if not checkout or not str(checkout).strip():
+        raise ValueError("checkout path is required")
+    raw = Path(checkout)
+    if not raw.exists() or not raw.is_dir():
+        raise ValueError(f"checkout directory does not exist: {checkout}")
+    return raw.resolve()
+
+
+def _is_contained(root: Path, candidate: Path) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return resolved == root or resolved.is_relative_to(root)
+
+
+def _compile_patterns(patterns: Iterable[str]) -> list[tuple[str, re.Pattern[str]]]:
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    seen: set[str] = set()
+    for raw in patterns:
+        if not isinstance(raw, str):
+            continue
+        pat = raw.strip()
+        if not pat or pat in seen:
+            continue
+        seen.add(pat)
+        try:
+            compiled.append((pat, re.compile(pat)))
+        except re.error:
+            compiled.append((pat, re.compile(re.escape(pat))))
+    return compiled
+
+
+def locate_symbols(
+    checkout: str | os.PathLike[str],
+    patterns: Iterable[str],
+    *,
+    globs: Sequence[str] = DEFAULT_GLOBS,
+    max_matches: int = 60,
+) -> dict[str, Any]:
+    """Search matching source files inside `checkout` for regex/literal `patterns`.
+
+    Validates `checkout` exists, skips `.git` and common build directories, and
+    never follows symlinks or traverses outside `checkout`.
+    """
+    root = _resolve_checkout(checkout)
+    if not isinstance(max_matches, int) or isinstance(max_matches, bool) or max_matches < 1:
+        raise ValueError("max_matches must be a positive integer")
+    capped_max = min(max_matches, 500)
+
+    compiled = _compile_patterns(patterns)
+    active_globs = tuple(g for g in globs if isinstance(g, str) and g.strip()) or DEFAULT_GLOBS
+
+    matches: list[dict[str, Any]] = []
+    files_hit_set: set[str] = set()
+    searched_files = 0
+    truncated = False
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink()
+        )
+        cur_dir = Path(dirpath)
+        for fname in sorted(filenames):
+            if not any(fnmatch.fnmatch(fname, g) for g in active_globs):
+                continue
+            fpath = cur_dir / fname
+            if fpath.is_symlink() or not _is_contained(root, fpath):
+                continue
+            try:
+                st = fpath.stat()
+            except OSError:
+                continue
+            if not fpath.is_file() or st.st_size > MAX_SCAN_BYTES:
+                continue
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            searched_files += 1
+            text = raw.decode("utf-8", errors="replace")
+            rel = fpath.resolve().relative_to(root).as_posix()
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                for pat_str, regex in compiled:
+                    if regex.search(line):
+                        if len(matches) >= capped_max:
+                            truncated = True
+                            break
+                        matches.append({
+                            "file": rel,
+                            "line": lineno,
+                            "symbol": pat_str,
+                            "text": line.strip()[:240],
+                        })
+                        files_hit_set.add(rel)
+                if truncated:
+                    break
+            if truncated:
+                break
+        if truncated:
+            break
+
+    return {
+        "checkout": str(root),
+        "pattern_count": len(compiled),
+        "matches": matches,
+        "files_hit": sorted(files_hit_set),
+        "searched_files": searched_files,
+        "truncated": truncated,
+    }
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        check=False,
+    )
+
+
+def _strip_c_comments_and_strings(text: str) -> str:
+    """Remove C/C++/CUDA comments, string literals, and char literals for brace balance."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch == '"' or ch == "'":
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _check_brace_balance(text: str) -> str | None:
+    cleaned = _strip_c_comments_and_strings(text)
+    depth = 0
+    for ch in cleaned:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return "unbalanced braces: unexpected closing '}'"
+    if depth != 0:
+        return f"unbalanced braces: {depth} unclosed '{{'"
+    return None
+
+
+def local_patch_check(
+    checkout: str | os.PathLike[str],
+    *,
+    base_commit: str | None = None,
+    max_files: int = 64,
+) -> dict[str, Any]:
+    """Run fast local git diff/tree verification on `checkout`.
+
+    Supports both working-tree changes (staged, unstaged, non-ignored untracked)
+    and committed changes ahead of `base_commit`. Never touches global state or
+    invokes any LLM.
+    """
+    root = _resolve_checkout(checkout)
+    if not isinstance(max_files, int) or isinstance(max_files, bool) or max_files < 1:
+        raise ValueError("max_files must be a positive integer")
+
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    inside = _git(root, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0 or inside.stdout.strip() != b"true":
+        return {
+            "passed": False,
+            "base_commit": base_commit or "",
+            "head": "",
+            "head_tree": "",
+            "diff_sha256": "",
+            "paths": [],
+            "issues": [f"not a git work tree: {root}"],
+            "warnings": warnings,
+        }
+
+    head_proc = _git(root, "rev-parse", "HEAD")
+    tree_proc = _git(root, "rev-parse", "HEAD^{tree}")
+    if head_proc.returncode != 0 or tree_proc.returncode != 0:
+        return {
+            "passed": False,
+            "base_commit": base_commit or "",
+            "head": "",
+            "head_tree": "",
+            "diff_sha256": "",
+            "paths": [],
+            "issues": ["repository has no valid HEAD commit"],
+            "warnings": warnings,
+        }
+
+    head = head_proc.stdout.decode("utf-8", errors="replace").strip()
+    head_tree = tree_proc.stdout.decode("utf-8", errors="replace").strip()
+
+    if base_commit:
+        base_proc = _git(root, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
+        if base_proc.returncode != 0:
+            return {
+                "passed": False,
+                "base_commit": str(base_commit),
+                "head": head,
+                "head_tree": head_tree,
+                "diff_sha256": "",
+                "paths": [],
+                "issues": [f"invalid base_commit: {base_commit}"],
+                "warnings": warnings,
+            }
+        base = base_proc.stdout.decode("utf-8", errors="replace").strip()
+    else:
+        base = head
+
+    # Tracked changes between base and working tree (captures committed + staged + unstaged).
+    diff_proc = _git(root, "diff", "--no-ext-diff", "--binary", base)
+    if diff_proc.returncode != 0:
+        issues.append(f"git diff failed: {diff_proc.stderr.decode('utf-8', errors='replace').strip()}")
+        tracked_diff_bytes = b""
+    else:
+        tracked_diff_bytes = diff_proc.stdout
+
+    names_proc = _git(root, "diff", "--name-only", "-z", base)
+    tracked_paths: list[str] = []
+    if names_proc.returncode == 0 and names_proc.stdout:
+        tracked_paths = [
+            p.decode("utf-8", errors="replace")
+            for p in names_proc.stdout.split(b"\x00")
+            if p
+        ]
+
+    untracked_proc = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    untracked_paths: list[str] = []
+    if untracked_proc.returncode == 0 and untracked_proc.stdout:
+        untracked_paths = [
+            p.decode("utf-8", errors="replace")
+            for p in untracked_proc.stdout.split(b"\x00")
+            if p
+        ]
+
+    paths = sorted(set(tracked_paths) | set(untracked_paths))
+
+    hasher = hashlib.sha256()
+    hasher.update(tracked_diff_bytes)
+    for rel in sorted(set(untracked_paths)):
+        fpath = root / rel
+        hasher.update(f"\n--- /dev/null\n+++ b/{rel}\n".encode("utf-8"))
+        if fpath.is_file() and not fpath.is_symlink() and _is_contained(root, fpath):
+            try:
+                hasher.update(fpath.read_bytes())
+            except OSError:
+                pass
+    diff_sha256 = hasher.hexdigest()
+
+    if not paths:
+        issues.append(f"no changed or untracked files relative to base_commit {base[:12]}")
+
+    if len(paths) > max_files:
+        issues.append(f"changed file count ({len(paths)}) exceeds max_files ({max_files})")
+
+    for rel in paths:
+        fpath = root / rel
+        if not fpath.exists() and not fpath.is_symlink():
+            # Deleted tracked file: allowed, nothing on disk to syntax-check.
+            continue
+        if fpath.is_symlink() or not _is_contained(root, fpath):
+            issues.append(f"{rel}: symlink or path outside checkout is not allowed")
+            continue
+        if not fpath.is_file():
+            issues.append(f"{rel}: changed path is not a regular file")
+            continue
+        try:
+            size = fpath.stat().st_size
+        except OSError as exc:
+            issues.append(f"{rel}: stat failed ({exc})")
+            continue
+        if size > MAX_PATCH_FILE_BYTES:
+            issues.append(f"{rel}: file size {size} exceeds 1 MiB limit ({MAX_PATCH_FILE_BYTES})")
+            continue
+        try:
+            raw = fpath.read_bytes()
+        except OSError as exc:
+            issues.append(f"{rel}: read failed ({exc})")
+            continue
+        if b"\x00" in raw:
+            issues.append(f"{rel}: binary file (contains NUL bytes)")
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            issues.append(f"{rel}: invalid UTF-8 ({exc})")
+            continue
+
+        conflict_lines: list[int] = []
+        mid_lines: list[int] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if CONFLICT_START_RE.match(line):
+                conflict_lines.append(lineno)
+            elif CONFLICT_MID_RE.match(line):
+                mid_lines.append(lineno)
+        if conflict_lines:
+            all_lines = sorted(conflict_lines + mid_lines)
+            issues.append(f"{rel}: git merge conflict markers at lines {all_lines[:8]}")
+
+        suffix = fpath.suffix.lower()
+        if suffix == ".py":
+            try:
+                compile(text, rel, "exec")
+            except SyntaxError as exc:
+                issues.append(f"{rel}: python syntax error at line {exc.lineno}: {exc.msg}")
+        elif suffix in C_LIKE_SUFFIXES:
+            brace_warn = _check_brace_balance(text)
+            if brace_warn:
+                warnings.append(f"{rel}: {brace_warn}")
+
+    return {
+        "passed": len(issues) == 0,
+        "base_commit": base,
+        "head": head,
+        "head_tree": head_tree,
+        "diff_sha256": diff_sha256,
+        "paths": paths,
+        "issues": issues,
+        "warnings": warnings,
+    }
+
+
+def _read_exact(fp: Any, n: int) -> bytes:
+    data = fp.read(n)
+    if len(data) != n:
+        raise EOFError("truncated GGUF header")
+    return data
+
+
+def _read_gguf_str(fp: Any) -> str:
+    (length,) = struct.unpack("<Q", _read_exact(fp, 8))
+    if length > 1024 * 1024:
+        raise ValueError("GGUF string length exceeds safety bound")
+    return _read_exact(fp, length).decode("utf-8", errors="replace")
+
+
+def _skip_gguf_value(fp: Any, vtype: int, depth: int = 0) -> None:
+    if depth > 8:
+        raise ValueError("GGUF metadata nesting too deep")
+    if vtype in _GGUF_SCALAR_SIZES:
+        fp.seek(_GGUF_SCALAR_SIZES[vtype], os.SEEK_CUR)
+    elif vtype == 8:  # STRING
+        (length,) = struct.unpack("<Q", _read_exact(fp, 8))
+        fp.seek(length, os.SEEK_CUR)
+    elif vtype == 9:  # ARRAY
+        elem_type, count = struct.unpack("<IQ", _read_exact(fp, 12))
+        if elem_type in _GGUF_SCALAR_SIZES:
+            fp.seek(_GGUF_SCALAR_SIZES[elem_type] * count, os.SEEK_CUR)
+        else:
+            for _ in range(count):
+                _skip_gguf_value(fp, elem_type, depth + 1)
+    else:
+        raise ValueError(f"unknown GGUF value type {vtype}")
+
+
+def _inspect_single_gguf_header(path: Path) -> tuple[int, dict[str, int]]:
+    """Read only the GGUF header tensor table (never tensor payload bytes)."""
+    precision_counts: dict[str, int] = {}
+    try:
+        with path.open("rb") as fp:
+            magic = fp.read(4)
+            if magic != b"GGUF":
+                return 0, {}
+            version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(fp, 20))
+            if version not in (2, 3) or tensor_count > 500_000 or kv_count > 100_000:
+                return 0, {}
+            for _ in range(kv_count):
+                _read_gguf_str(fp)
+                (vtype,) = struct.unpack("<I", _read_exact(fp, 4))
+                _skip_gguf_value(fp, vtype)
+            for _ in range(tensor_count):
+                _read_gguf_str(fp)
+                (n_dims,) = struct.unpack("<I", _read_exact(fp, 4))
+                fp.seek(8 * n_dims, os.SEEK_CUR)
+                ggml_type, _offset = struct.unpack("<IQ", _read_exact(fp, 12))
+                label = _GGML_TYPE_NAMES.get(ggml_type, f"TYPE_{ggml_type}")
+                precision_counts[label] = precision_counts.get(label, 0) + 1
+            return int(tensor_count), precision_counts
+    except (OSError, EOFError, ValueError, struct.error):
+        return 0, {}
+
+
+def _extract_manifest_shards(data: dict[str, Any], base_dir: Path) -> list[dict[str, Any]]:
+    raw_list = (
+        data.get("files")
+        or data.get("shards")
+        or data.get("parts")
+        or []
+    )
+    shards: list[dict[str, Any]] = []
+    if isinstance(raw_list, list):
+        for entry in raw_list:
+            if isinstance(entry, str):
+                p = Path(entry)
+                if not p.is_absolute():
+                    p = base_dir / p
+                size = p.stat().st_size if p.is_file() else 0
+                shards.append({"name": Path(entry).name, "bytes": int(size)})
+            elif isinstance(entry, dict):
+                name = str(entry.get("name") or entry.get("path") or entry.get("file") or "")
+                size_val = entry.get("bytes", entry.get("size_bytes", entry.get("size")))
+                if size_val is None and name:
+                    p = Path(name)
+                    if not p.is_absolute():
+                        p = base_dir / p
+                    size_val = p.stat().st_size if p.is_file() else 0
+                item: dict[str, Any] = {
+                    "name": Path(name).name if name else "",
+                    "bytes": int(size_val or 0),
+                }
+                if entry.get("sha256"):
+                    item["sha256"] = str(entry["sha256"])
+                shards.append(item)
+    return shards
+
+
+def _extract_manifest_precision_groups(data: dict[str, Any]) -> tuple[int, dict[str, int]]:
+    groups: dict[str, int] = {}
+    tensor_count = 0
+
+    role_census = data.get("role_census")
+    if isinstance(role_census, dict):
+        for role, info in role_census.items():
+            if isinstance(info, dict):
+                if isinstance(info.get("types"), dict):
+                    for dtype, cnt in info["types"].items():
+                        if isinstance(cnt, int):
+                            groups[f"{role}:{dtype}"] = groups.get(f"{role}:{dtype}", 0) + cnt
+                            tensor_count += cnt
+                elif isinstance(info.get("count"), int):
+                    dtype = str(info.get("dtype") or info.get("type") or "unknown")
+                    groups[f"{role}:{dtype}"] = groups.get(f"{role}:{dtype}", 0) + info["count"]
+                    tensor_count += info["count"]
+            elif isinstance(info, int):
+                groups[str(role)] = groups.get(str(role), 0) + info
+                tensor_count += info
+
+    tensors = data.get("tensors")
+    if isinstance(tensors, list) and not groups:
+        tensor_count = len(tensors)
+        for item in tensors:
+            if isinstance(item, dict):
+                dtype = str(item.get("type") or item.get("dtype") or item.get("target_type") or "unknown")
+                groups[dtype] = groups.get(dtype, 0) + 1
+    elif isinstance(tensors, dict) and not groups:
+        tensor_count = len(tensors)
+        for item in tensors.values():
+            dtype = str(item.get("type") or item.get("dtype") or "unknown") if isinstance(item, dict) else str(item)
+            groups[dtype] = groups.get(dtype, 0) + 1
+
+    explicit_groups = data.get("precision_groups") or data.get("tensor_types") or data.get("dtypes")
+    if isinstance(explicit_groups, dict) and not groups:
+        for k, v in explicit_groups.items():
+            if isinstance(v, int):
+                groups[str(k)] = v
+                tensor_count += v
+
+    if tensor_count == 0 and isinstance(data.get("tensor_count"), int):
+        tensor_count = data["tensor_count"]
+
+    return tensor_count, groups
+
+
+def inspect_gguf_layout(path_or_manifest: str | os.PathLike[str]) -> dict[str, Any]:
+    """Read a GGUF pack manifest JSON or directory of `.gguf` shards.
+
+    Returns shard count, total bytes, and tensor/precision group summary without
+    re-hashing shards or reading tensor payloads.
+    """
+    if not path_or_manifest or not str(path_or_manifest).strip():
+        raise ValueError("path_or_manifest is required")
+    target = Path(path_or_manifest).resolve()
+    if not target.exists():
+        raise ValueError(f"path does not exist: {path_or_manifest}")
+
+    if target.is_file() and target.suffix.lower() == ".json":
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"manifest JSON must be an object: {target}")
+        shards = _extract_manifest_shards(data, target.parent)
+        total_bytes = sum(s["bytes"] for s in shards)
+        if total_bytes == 0 and isinstance(data.get("total_bytes"), int):
+            total_bytes = data["total_bytes"]
+        tensor_count, precision_groups = _extract_manifest_precision_groups(data)
+        return {
+            "path": str(target),
+            "source_kind": "manifest",
+            "shard_count": len(shards),
+            "total_bytes": int(total_bytes),
+            "shards": shards,
+            "tensor_count": int(tensor_count),
+            "precision_groups": precision_groups,
+        }
+
+    if target.is_file():
+        size = target.stat().st_size
+        tcount, pgroups = _inspect_single_gguf_header(target)
+        return {
+            "path": str(target),
+            "source_kind": "gguf_file",
+            "shard_count": 1,
+            "total_bytes": int(size),
+            "shards": [{"name": target.name, "bytes": int(size)}],
+            "tensor_count": int(tcount),
+            "precision_groups": pgroups,
+        }
+
+    # Directory: collect .gguf shards sorted by name; if none exist, fall back to a manifest JSON.
+    gguf_files = sorted(p for p in target.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+    if not gguf_files:
+        for candidate in ("manifest.json", "pack-manifest.json"):
+            mpath = target / candidate
+            if mpath.is_file():
+                return inspect_gguf_layout(mpath)
+        json_files = sorted(p for p in target.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+        if len(json_files) == 1:
+            return inspect_gguf_layout(json_files[0])
+        return {
+            "path": str(target),
+            "source_kind": "directory",
+            "shard_count": 0,
+            "total_bytes": 0,
+            "shards": [],
+            "tensor_count": 0,
+            "precision_groups": {},
+        }
+
+    shards = []
+    total_bytes = 0
+    total_tensors = 0
+    precision_groups: dict[str, int] = {}
+    for gf in gguf_files:
+        size = gf.stat().st_size
+        total_bytes += size
+        shards.append({"name": gf.name, "bytes": int(size)})
+        tcount, pgroups = _inspect_single_gguf_header(gf)
+        total_tensors += tcount
+        for k, v in pgroups.items():
+            precision_groups[k] = precision_groups.get(k, 0) + v
+
+    return {
+        "path": str(target),
+        "source_kind": "directory",
+        "shard_count": len(shards),
+        "total_bytes": int(total_bytes),
+        "shards": shards,
+        "tensor_count": int(total_tensors),
+        "precision_groups": precision_groups,
+    }
+
+
+def dispatch_actor_tool(
+    capability: str | None,
+    inputs: dict[str, Any] | None,
+    *,
+    domain_patterns: Sequence[str],
+    default_globs: Sequence[str] = DEFAULT_GLOBS,
+) -> dict[str, Any] | None:
+    """Dispatch callable actor capabilities (`locate_hooks`, `local_patch_check`, `inspect_layout`).
+
+    Returns a complete CCv2 response envelope (`{"outcome": ..., ...}`) when
+    `capability` is an actor tool, or `None` to fall through to the CC's existing
+    `verify` / checker logic.
+    """
+    payload = inputs if isinstance(inputs, dict) else {}
+    try:
+        if capability == "locate_hooks":
+            checkout = payload.get("checkout")
+            raw_patterns = payload.get("patterns")
+            patterns = raw_patterns if raw_patterns else domain_patterns
+            raw_globs = payload.get("globs")
+            globs = tuple(raw_globs) if raw_globs else default_globs
+            max_matches = payload.get("max_matches", 60)
+            outputs = locate_symbols(
+                checkout,
+                patterns,
+                globs=globs,
+                max_matches=max_matches,
+            )
+            return {"outcome": "ok", "outputs": outputs}
+
+        if capability == "local_patch_check":
+            checkout = payload.get("checkout")
+            base_commit = payload.get("base_commit")
+            max_files = payload.get("max_files", 64)
+            outputs = local_patch_check(
+                checkout,
+                base_commit=base_commit,
+                max_files=max_files,
+            )
+            return {"outcome": "ok", "outputs": outputs}
+
+        if capability == "inspect_layout":
+            target = (
+                payload.get("path_or_manifest")
+                or payload.get("path")
+                or payload.get("manifest")
+            )
+            outputs = inspect_gguf_layout(target)
+            return {"outcome": "ok", "outputs": outputs}
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "outcome": "error",
+            "error": {
+                "code": "INVALID_INPUT",
+                "message": str(exc),
+            },
+        }
+    return None

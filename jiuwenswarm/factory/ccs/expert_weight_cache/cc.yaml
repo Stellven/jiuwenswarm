@@ -65,7 +65,8 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   check_seeding_premise:
-    does: Replay AQBC demand fill and calibration-only startup seeding over the same held-out routing and report the byte-weighted hit rate without loading the model.
+    does: Replay AQBC demand fill and calibration-only startup seeding over the same
+      held-out routing and report the byte-weighted hit rate without loading the model.
     takes:
       request: json
     gives:
@@ -91,7 +92,8 @@ capabilities:
       env_gate:
         kind: text
         optional: true
-        description: LLAMA_EXPERT_CACHE for the independent cache (default), or LLAMA_EXPERT_CACHE_NATIVE_PROFILE for the separately scoped native-bank profile.
+        description: LLAMA_EXPERT_CACHE for the independent cache (default), or LLAMA_EXPERT_CACHE_NATIVE_PROFILE
+          for the separately scoped native-bank profile.
       markers:
         kind: json
         optional: true
@@ -104,7 +106,8 @@ capabilities:
     gives:
       done:
         kind: json
-        description: Whether required tools were available, mandatory static checks passed and no syntax error was observed.
+        description: Whether required tools were available, mandatory static checks
+          passed and no syntax error was observed.
         schema:
           type: boolean
       checks:
@@ -135,6 +138,135 @@ capabilities:
                 enum:
                 - native CC execution
                 - compile
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec
+  locate_hooks:
+    does: Deterministically locate llama.cpp / MiMo expert weight cache, MoE copy
+      callback, and lease/residency hooks in the owned checkout.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      patterns:
+        kind: json
+        optional: true
+        description: Optional regex/literal symbol patterns overriding the specialist
+          defaults.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      globs:
+        kind: json
+        optional: true
+        description: Optional filename globs limiting scanned files.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      max_matches:
+        kind: json
+        optional: true
+        description: Maximum number of symbol matches to return (1..500, default 60).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+    gives:
+      checkout: text
+      pattern_count:
+        kind: json
+        schema:
+          type: integer
+      matches:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required:
+            - file
+            - line
+            - symbol
+            - text
+            properties:
+              file:
+                type: string
+              line:
+                type: integer
+              symbol:
+                type: string
+              text:
+                type: string
+      files_hit:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
+      searched_files:
+        kind: json
+        schema:
+          type: integer
+      truncated:
+        kind: json
+        schema:
+          type: boolean
+    needs:
+    - python
+    changes:
+    - workspace.read
+  local_patch_check:
+    does: Run fast local git diff, UTF-8/size, conflict-marker, and lightweight syntax
+      verification on the owned checkout before custody handoff.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      base_commit:
+        kind: text
+        optional: true
+        description: Optional base git commit SHA/ref to diff against (defaults to
+          HEAD).
+      max_files:
+        kind: json
+        optional: true
+        description: Maximum allowed changed files (default 64).
+        schema:
+          type: integer
+          minimum: 1
+    gives:
+      passed:
+        kind: json
+        schema:
+          type: boolean
+      base_commit: text
+      head: text
+      head_tree: text
+      diff_sha256: text
+      paths:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
+      issues:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
+      warnings:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
     needs:
     - python
     changes:

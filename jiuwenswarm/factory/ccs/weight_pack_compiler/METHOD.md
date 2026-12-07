@@ -1,5 +1,11 @@
 # Method: requantize a pack with stock llama-quantize
 
+## Fast Reuse & Custody Handoff
+
+- **Reuse cached shards and receipts**: Always pass existing ingest manifests (`plan_recipe`) and reuse previously verified GGUF shards/receipts when inputs and target precision are unchanged — never re-hash unchanged shards or re-run full quantization when a verified manifest already exists.
+- **Inspect headers, not payloads**: Check shard count, total bytes, and tensor precision groups from manifest JSON or GGUF headers only before committing disk or compute.
+- **Direct Lab Manager custody handoff**: Once `verify_pack` and `publish_manifest` pass, hand off the verified pack manifest and receipts directly to Lab Manager custody (no separate Factory image build is needed in this node).
+
 The node owes two evidence outputs: a **recipe** (checked by `verify_recipe`) and the **pack** (checked by
 `verify_pack`). The worker decides the recipe; `plan_recipe` only drafts one from the census. Run the steps in
 order and keep every command, log and JSON result with the task. Pass absolute paths to every capability.

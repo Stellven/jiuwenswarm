@@ -270,8 +270,43 @@ def verify(inputs):
     return result()
 
 
+
+DOMAIN_HOOK_PATTERNS = (
+    'server_batch',
+    'server_context_impl',
+    'pre_decode',
+    'update_slots',
+    'llama_n_batch',
+    'llama_n_ubatch',
+    'split_simple',
+    'llama_batch_allocr',
+    'get_common_prefix',
+    'LLAMA_BATCH_LAYOUT',
+)
+
+
+def _dispatch_actor_capability(packet):
+    capability = packet.get("capability") if isinstance(packet, dict) else None
+    if capability not in ("locate_hooks", "local_patch_check"):
+        return None
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "jiuwenswarm").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from jiuwenswarm.factory.cc_mimo_tools import dispatch_actor_tool
+
+    return dispatch_actor_tool(
+        capability,
+        packet.get("inputs"),
+        domain_patterns=DOMAIN_HOOK_PATTERNS,
+    )
+
+
 def main():
     packet = json.load(sys.stdin)
+    actor_reply = _dispatch_actor_capability(packet)
+    if actor_reply is not None:
+        print(json.dumps(actor_reply))
+        return
     if packet.get("capability") != "verify":
         response = {"outcome": "error", "error": {"code": "INVALID_INPUT", "message": "Expected verify"}}
     else:

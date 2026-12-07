@@ -75,9 +75,13 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def request_id_for(task_id, package_id, idem_key):
-    """The mailbox identity of a particular Factory send, including resumed sends."""
-    return 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+def request_id_for(task_id, package_id=None, idem_key=None):
+    """The mailbox identity of a particular Factory send, derived strictly from (task_id, idem_key)."""
+    if idem_key is None:
+        idem_key = package_id
+    if not isinstance(task_id, str) or not task_id or not isinstance(idem_key, str) or not idem_key:
+        raise ValueError('task_id and idem_key are required')
+    return 'labreq-' + hashlib.sha256(f'{task_id}\0{idem_key}'.encode()).hexdigest()[:24]
 
 
 def default_root(home=None):
@@ -263,6 +267,23 @@ class Mailbox:
         if not base.is_dir():
             return []
         return sorted(p.name for p in base.iterdir() if REQUEST_ID.fullmatch(p.name) and (p / 'package.json').is_file())
+
+    def queued_requests(self):
+        """Durable published, non-terminal requests in accepted/created order across restarts."""
+        found = []
+        for request_id in self.requests():
+            thread = self.thread(request_id)
+            if not request_published(thread) or thread['state'] in TERMINAL:
+                continue
+            posted = next(m for m in thread['messages'] if m['sender'] == 'factory' and m['type'] == 'request')
+            msg_path = self._dir(request_id) / 'messages' / f"{posted['id']}.json"
+            try:
+                mtime_ns = msg_path.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            found.append((posted['at'], mtime_ns, request_id))
+        found.sort()
+        return [request_id for _, _, request_id in found]
 
     # ---- writing ----------------------------------------------------------------------
     def open_request(self, request_id, package):
