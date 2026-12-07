@@ -39,6 +39,8 @@ in its report. Other questions wait for the operator.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import errno
 import hashlib
 import json
 import os
@@ -643,6 +645,27 @@ class CommandAdapter:
                 except ProcessLookupError:
                     pass
 
+    @contextmanager
+    def target_slot(self, lab):
+        """Pollers for the same command target share its execution slot across processes."""
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(lab.encode()).hexdigest()
+        with (self.work_root / f'.target-{key}.lock').open('a+b') as lock:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                yield False
+                return
+            yield True
+
     def step(self, agent, request_id, package, thread):
         status = thread['state']
         if not owned(agent, thread):
@@ -720,40 +743,68 @@ class CommandAdapter:
             return agent.fail(request_id, 'lab command wrote an invalid report', [str(exc)[:1000]])
 
 
-def serve(agent, adapter, once=False, interval_s=10.0, log=print):
-    while True:
-        command_queue = []
-        for request_id in agent.mailbox.requests():
-            try:
-                package = agent.mailbox.package(request_id)
-                if not agent.matches(package):
-                    continue
-                thread = agent.mailbox.thread(request_id)
-                if not request_published(thread):
-                    continue  # the factory is still uploading the release; it posts the request when done
-                if isinstance(adapter, CommandAdapter) and thread['state'] not in TERMINAL and owned(agent, thread):
-                    published = next(m for m in thread['messages'] if m['type'] == 'request')
-                    command_queue.append((thread['state'] == 'requested', published['at'], request_id, package, thread))
-                elif adapter is not None and not isinstance(adapter, CommandAdapter) and thread['state'] not in TERMINAL:
+def _serve_once(agent, adapter, log):
+    mailbox = agent.mailbox
+    command = isinstance(adapter, CommandAdapter)
+    queue = getattr(mailbox, 'delivery_queue', None)
+    try:
+        rows = queue() if queue else None
+    except NotImplementedError:  # An older HTTP gateway only exposes /v1/requests.
+        rows = None
+    if rows is None:
+        rows = [dict(request_id=rid) for rid in mailbox.requests()]
+
+    candidates = []
+    for row in rows:
+        if row.get('state') in TERMINAL and not row.get('open_questions'):
+            continue
+        if row.get('state') == 'requested' and row['readiness'] != 'ready':
+            continue
+        request_id = row['request_id']
+        try:
+            package = mailbox.package(request_id)
+            if not agent.matches(package):
+                continue
+            thread = mailbox.thread(request_id)
+            if not request_published(thread):
+                continue
+            if adapter is not None and thread['state'] not in TERMINAL and owned(agent, thread):
+                if command:
+                    # Finish existing work on this slot before admitting fresh work.
+                    requested = thread['state'] == 'requested'
+                    order = row.get('receipt_sequence')
+                    if order is None:
+                        order = next(m['at'] for m in thread['messages'] if m['type'] == 'request')
+                    candidates.append((requested, order, request_id, package, thread))
+                else:
                     message = adapter.step(agent, request_id, package, thread)
                     if message:
                         log(f'{now()} {request_id} {message["type"]}')
-                for question in agent.auto_answer(request_id, thread):
-                    log(f'{now()} {request_id} answered {question}')
-            except Exception as exc:  # one bad request never stops the lab
-                log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
-        message = None
-        if command_queue:
-            _, _, request_id, package, thread = min(command_queue, key=lambda row: row[:3])
-            try:
-                message = adapter.step(agent, request_id, package, thread)
-                if message:
-                    log(f'{now()} {request_id} {message["type"]}')
-            except Exception as exc:
-                log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+            for question in agent.auto_answer(request_id, thread):
+                log(f'{now()} {request_id} answered {question}')
+        except Exception as exc:  # One bad request never stops the lab.
+            log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+
+    if candidates:
+        _, _, request_id, package, thread = min(candidates, key=lambda row: row[:3])
+        try:
+            message = adapter.step(agent, request_id, package, thread)
+            if message:
+                log(f'{now()} {request_id} {message["type"]}')
+                return True
+        except Exception as exc:
+            log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+    return False
+
+
+def serve(agent, adapter, once=False, interval_s=10.0, log=print):
+    while True:
+        slot = adapter.target_slot(agent.name) if isinstance(adapter, CommandAdapter) else nullcontext(True)
+        with slot as available:
+            progressed = available and _serve_once(agent, adapter, log)
         if once:
             return
-        if not message:
+        if not progressed:
             time.sleep(interval_s)
 
 
@@ -780,6 +831,12 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     inbox = sub.add_parser('inbox', help='list open requests and open questions')
     inbox.add_argument('--all', action='store_true')
+    sub.add_parser('queue', help='list published, unclaimed deliveries in receipt order, including held deliveries')
+    hold = sub.add_parser('hold', help='hold a pending delivery while a prerequisite is unavailable')
+    hold.add_argument('request_id')
+    hold.add_argument('--reason', required=True)
+    release = sub.add_parser('release', help='mark a pending delivery ready again at its original queue position')
+    release.add_argument('request_id')
     fetch = sub.add_parser('fetch', help='download and check the shipped subjects of a request')
     fetch.add_argument('request_id')
     fetch.add_argument('--load', action='store_true', help='docker load image archives after checking them')
@@ -830,6 +887,13 @@ def main(argv=None):
     try:
         if args.command == 'inbox':
             result = agent.inbox(args.all)
+        elif args.command == 'queue':
+            result = [row for row in mailbox.delivery_queue() if row['state'] == 'requested'
+                      and (not args.profile or agent.matches(mailbox.package(row['request_id'])))]
+        elif args.command == 'hold':
+            result = mailbox.set_delivery_readiness(args.request_id, False, args.reason)
+        elif args.command == 'release':
+            result = mailbox.set_delivery_readiness(args.request_id, True)
         elif args.command == 'show':
             result = agent.show(args.request_id)
         elif args.command == 'fetch':
@@ -872,7 +936,7 @@ def main(argv=None):
                                          recover_command=args.recover_command)
             serve(agent, adapter, args.once, args.interval)
             return 0
-    except (MailboxError, ValueError) as exc:
+    except (MailboxError, ValueError, NotImplementedError) as exc:
         print(json.dumps(dict(error=str(exc))), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, ensure_ascii=False))

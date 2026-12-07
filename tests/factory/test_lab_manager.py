@@ -350,6 +350,32 @@ def test_interrupted_command_run_fails_cleanly(setup, tmp_path):
     assert status['state'] == 'failed' and 'interrupted' in status['messages'][-1]['note']
 
 
+def test_second_command_poller_leaves_a_busy_target_alone(setup, tmp_path):
+    manager, _, subjects = setup
+    request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
+    command = LabAgent(manager.mailbox, 'cmd-lab', 'command')
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    command.accept(request)
+    command.progress(request, 'lab command started')
+    with adapter.target_slot(command.name) as acquired:
+        assert acquired
+        serve(command, CommandAdapter('unused', tmp_path / 'work'), once=True)
+    assert manager.status('lt', request)['state'] == 'running'
+
+
+def test_worker_can_still_read_a_legacy_mailbox(setup, tmp_path, monkeypatch):
+    manager, _, subjects = setup
+    request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
+    command = LabAgent(manager.mailbox, 'cmd-lab', 'command')
+
+    def unsupported():
+        raise NotImplementedError('legacy mailbox')
+
+    monkeypatch.setattr(command.mailbox, 'delivery_queue', unsupported)
+    serve(command, CommandAdapter('unused', tmp_path / 'work'), once=True)
+    assert manager.status('lt', request)['state'] == 'accepted'
+
+
 def test_factory_judges_against_its_sealed_package(setup, tmp_path):
     manager, agent, subjects = setup
     request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
@@ -428,7 +454,11 @@ def test_queue_route_runs_a_format_1_contract_without_a_lab_agent(lab, worker, t
                                          build_attempt_id=build_attempt['attempt_id'])),
                 arms=dict(ref=dict(subject='image')),
                 tests=[dict(id='parity', check='reference_parity', arms=['ref'])])
-    sent = labs.send('t', labs.compose('t', task, contract_id='fixture-v1')['package_id'], 'auto')
+    package_id = labs.compose('t', task, contract_id='fixture-v1')['package_id']
+    held = LabManager(manager.store, labs.mailbox, route='mailbox').send('t', package_id, 'held')['request_id']
+    labs.mailbox.set_delivery_readiness(held, False, 'prepare target')
+    assert labs.status('t', held)['state'] == 'requested'
+    sent = labs.send('t', package_id, 'auto')
     assert sent['state'] == 'accepted' and sent['route'] == 'factory lab queue'
     assert labs.status('t', sent['request_id'])['state'] == 'running'
     worker()

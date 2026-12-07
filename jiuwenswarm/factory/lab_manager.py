@@ -46,7 +46,7 @@ import time
 
 import yaml
 
-from .lab_mailbox import (MailboxError, TERMINAL, canonical, fold, manager_url, open_mailbox, request_id_for,
+from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, fold, manager_url, open_mailbox, request_id_for,
                           request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
@@ -393,7 +393,10 @@ class LabManager:
             if reason:
                 return f'left for a lab agent: {reason}'
         agent = LabAgent(self.mailbox, QUEUE_LAB, 'queue')
-        adapter.step(agent, request_id, package, thread)
+        try:
+            adapter.step(agent, request_id, package, thread)
+        except QueueClaimError as exc:
+            return str(exc)  # Status remains readable while preparation or another claimant owns the slot.
         agent.auto_answer(request_id)
         return 'factory lab queue'
 
