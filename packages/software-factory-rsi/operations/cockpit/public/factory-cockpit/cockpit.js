@@ -348,6 +348,24 @@ function renderAdmissions() {
     return;
   }
   choices.value=current.receipt;
+  if (current.summary) {
+    const summary=current.summary;
+    panel.append(element('h3','Admission summary'));
+    const live=current.future.length ? current.future.length+' later scheduler '+(current.future.length===1 ? 'run has' : 'runs have')+
+      ' verified results below.' : 'Live evidence is pending. No later scheduler run has verified results yet.';
+    for (const [label,body] of [
+      ['What the scheduler had to fix',summary.scheduler],
+      ['What RSI tried',summary.tried],
+      ['How RSI revised it',summary.retry],
+      ['What the tests showed',summary.tests+' '+live],
+      ['What changed',summary.change],
+    ]) {
+      if (!body) continue;
+      const paragraph=element('p');
+      paragraph.append(element('strong',label+'. '),document.createTextNode(body));
+      panel.append(paragraph);
+    }
+  }
   panel.append(element('h3','Planner code change'));
   if (current.patch) {
     panel.append(element('p','jiuwenswarm/factory/plan_compile.py · '+current.patch.added+' lines added, '+current.patch.removed+' removed.'));
