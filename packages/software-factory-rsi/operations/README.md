@@ -110,14 +110,14 @@ Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s
 
 ## Local planner admission
 
-The timer scans scheduler handoffs, links applied changes to their recorded reason and evidence, and compares the parent and candidate on archived planning inputs. The supported target is `jiuwenswarm/factory/plan_compile.py`. An applied node contract revision or a single-node scheduler dependency update supplies the expected graph. The service replays both graph revisions for a dependency update. Node additions, cancellations and changes to the model prompt require a different evaluator.
+The timer scans scheduler handoffs, links applied changes to their recorded reason and evidence, and compares the parent and candidate on archived planning inputs. The supported target is `jiuwenswarm/factory/plan_compile.py`. An applied node contract revision or a single-node dependency update supplies the reason to investigate. The resulting admission decision concerns the behavior on a distinct task. The service replays both graph revisions for a dependency update. Node additions, cancellations and changes to the model prompt require a different evaluator.
 
 Install the Factory and RSI package from the same checkout. The Factory Python environment needs its usual planner dependencies and TLC runtime. The RSI service and every Studio or scheduler process that can run the planner need Linux user namespaces, `bwrap`, and `/usr/bin/prlimit`. Set the Java and TLC paths in the service environment for installations outside the Factory defaults.
 
 The admission unit sends compilation inputs over a private Unix socket to `rsi-planner-compiler@.service`. The worker runs as the same user, checks the Factory host revision and invokes the existing isolated compiler. This avoids nesting the compiler sandbox inside the admission unit's filesystem namespace. Static checks, TLC and registry writes remain in the admission process. Set `Environment=RSI_PLANNER_PYTHON=/absolute/path/to/factory/.venv/bin/python` in the compiler service's systemd drop-in when the Factory dependencies are in a virtual environment. Point both units at the same deployed package directory.
 
 1. Run the existing operations installer. Set `FACTORY_PLANNER_RELEASES` to the installed operations directory's `planner-releases` path. Use the Factory Python interpreter to initialize it from the package directory with `echo '{}' | "$FACTORY_PYTHON" -IB integrations/m2/planner_trial.py init`. Give the RSI admission service write access. Give Studio and scheduler processes read access to the same directory, mounting it read-only when running in containers. Set `FACTORY_PLANNER_RELEASES` in those processes when deploying this revision. Keep each host-code revision and its registry together for in-flight plans and replay.
-2. Write `planner-scope.json` in the private operations directory. Use absolute host paths visible to the service. The preservation case must identify a distinct accepted TaskInput. For example:
+2. Write `planner-scope.json` in the private operations directory. Use absolute host paths visible to the service. The control identifies a distinct accepted TaskInput. For example:
 
    ```json
    {
