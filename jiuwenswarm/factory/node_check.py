@@ -2110,14 +2110,19 @@ class NodeChecks:
                                        {name: snapshot[1] for name, snapshot in snapshots.items()})
         deterministic_only = _is_deterministic_only(spec)
         signed = {}
-        if selector == 'node' and not deterministic_only:
+        if selector == 'node':
             latest = signoffs(self.store, task_id, node)
-            for cc in spec['ccs']:
-                part = latest.get(cc['cc'])
-                if (not part or not part['passed'] or part['binding'] != binding['digest'] or
-                        any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
-                    raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
-                signed[cc['cc']] = part['obs_id']
+            if deterministic_only:
+                for cc_id, part in latest.items():
+                    if part and part.get('passed') and part.get('obs_id'):
+                        signed[cc_id] = part['obs_id']
+            else:
+                for cc in spec['ccs']:
+                    part = latest.get(cc['cc'])
+                    if (not part or not part['passed'] or part['binding'] != binding['digest'] or
+                            any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
+                        raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
+                    signed[cc['cc']] = part['obs_id']
         reviewer = self.reviewer
         role = 'node_verifier' if selector == 'node' else 'checker'
         if deterministic_only:
