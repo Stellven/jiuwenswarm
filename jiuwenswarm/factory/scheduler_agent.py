@@ -135,7 +135,7 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                            params=params, is_stream=True)
     log = Path(home).resolve() / 'sessions' / f'{task_id}.scheduler.jsonl'
     log.parent.mkdir(parents=True, exist_ok=True)
-    started, outcome, calls = clock(), 'error', {}
+    started, outcome, calls, tokens = clock(), 'error', {}, {}
     try:
         with log.open('a', encoding='utf-8') as out:
             def emit(payload):
