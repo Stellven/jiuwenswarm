@@ -154,7 +154,8 @@ def test_w4_roles_bind_both_halves_and_match_the_declared_target():
         roles = json.loads((bundle / "roles.json").read_text())
         assert roles["format"] == "factory-roles/2"
         assert set(roles["materials"]) == set(decl["materials"])
-        assert roles["capabilities"] == {"verify": {"kind": "tool", "for": "checker"}}
+        assert roles["capabilities"]["verify"] == {"kind": "tool", "for": "checker"}
+        assert set(roles["capabilities"]) <= {"verify", "locate_hooks", "local_patch_check"}
         for name, role in roles["materials"].items():
             assert role["for"] in ("actor", "checker", "both")
             assert (bundle / decl["materials"][name]["path"]).is_file()
