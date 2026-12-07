@@ -100,6 +100,10 @@ Rules:
 
 The same levels govern RSI's work on its own skills and code (section 8).
 
+### Local planner service allocation
+
+For local graph admission v1, deployment sets the scheduler sources, control case, compiler target, maximum daily attempts, attempts per case, model context and timeout. Within that standing allocation the PC service can start, evaluate and activate qualifying compiler revisions automatically. The service records each reservation before invoking a proposer. Its authority covers local graph correctness.
+
 ### Private development screening
 
 Once all five opening conditions pass, a human can authorize a bounded screening session for that opportunity. The controller must have reached A1, the current human budget must allow at least A2, and the development run reader and Lab binding must be verified. The approval pins one Factory revision and author-declared target, the permitted files, the reproduced workload and Lab, model and build settings, attempt limits, costs and expiry. Each attempt draws from the same budget. Revisions within those bounds can proceed on the existing approval.

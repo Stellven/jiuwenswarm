@@ -1,0 +1,20 @@
+[Unit]
+Description=Evaluate planner corrections against locally proven task graphs
+ConditionPathExists=%h/.local/share/rsidemo/operations/planner-scope.json
+
+[Service]
+Type=oneshot
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+Environment=RSI_OPERATIONS_DIR=%h/.local/share/rsidemo/operations
+Environment=FACTORY_PLANNER_RELEASES=%h/.local/share/rsidemo/operations/planner-releases
+Environment=CODEX_HOME=%h/.local/share/rsidemo/operations/codex-home
+EnvironmentFile=-%h/.config/rsi-operations/runtime.env
+ExecStart=/usr/bin/env node operations/planner-admission.mjs
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-%h/.ssh -%h/.config/rsi-operations/cockpit.env
+ReadWritePaths=%h/.local/share/rsidemo/operations/controller %h/.local/share/rsidemo/operations/planner-releases %h/.local/share/rsidemo/operations/codex-home
