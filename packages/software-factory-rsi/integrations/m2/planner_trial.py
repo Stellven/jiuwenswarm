@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 from functools import partial
+import difflib
 import importlib.util
 import json
 import os
@@ -18,7 +19,7 @@ _spec.loader.exec_module(trace)
 REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO))
 from jiuwenswarm.factory import ai_planner, node_contract, plan_catalog, planner_versions as versions
-from jiuwenswarm.factory import requirements, taskgraph, tla_check
+from jiuwenswarm.factory import requirements, plan_select, taskgraph, tla_check
 
 
 def checked(path, expected):
@@ -134,43 +135,83 @@ def graph_digest(plan, document):
     return ai_planner._sha(ai_planner._canonical(dict(graph=graph['nodes'], node_contracts=document, plan=plan)))
 
 
-def evaluate(case, catalog, source, folder, target=None):
+def evaluate(case, catalog, source, folder):
     _, _, task, ir, selection, _ = case
     layer, problems, _, verification, compiled = ai_planner.evaluate(ir, task, selection, catalog, folder,
                                                                      compiler_source=source)
     if problems or layer != 'passed':
         return dict(passed=False, layer=layer, problems=problems[:12]), {}
     doc, plan = compiled['node_contracts'], compiled['plan']
-    result = dict(passed=True, graph_sha256=graph_digest(plan, doc), tlc=verification.get('spec_sha256'))
-    nodes = {n['node_id']: n for n in doc['nodes']}
-    if target and target['node'] in nodes:
-        key = target['node']
-        updates = target['expected']
-        if 'depends_on' in updates:
-            expected = doc['nodes']
-            original = next(n for n in plan['nodes'] if n['node_id'] == key)
-            nodes[key] = dict(nodes[key], depends_on=original.get('depends_on', []))
-        else:
-            expected = [dict(n, **updates) if n['node_id'] == key else n for n in doc['nodes']]
-        edges = updates.get('depends_on', updates.get('predecessors'))
-        if edges is not None:
-            plan = dict(plan, nodes=[dict(n, depends_on=edges)
-                                     if n['node_id'] == key else n for n in plan['nodes']])
-        result['expected_graph_sha256'] = graph_digest(plan, dict(doc, nodes=expected))
-    return result, nodes
+    nodes = {n['node_id']: dict(n) for n in doc['nodes']}
+    for node in plan['nodes']:
+        nodes[node['node_id']]['plan'] = node
+    return dict(passed=True, graph_sha256=graph_digest(plan, doc), tlc=verification.get('spec_sha256')), nodes
 
 
-def parent_graph(root, case, catalog, baseline, folder, identity, target=None):
-    key = ai_planner._sha(ai_planner._canonical([identity, case[0]['handoff']['plan_record_sha256']]))
+def digest(value):
+    return ai_planner._sha(ai_planner._canonical(value))
+
+
+def parent_graph(root, case, catalog, baseline, folder, identity):
+    key = digest([identity, case[1]['task_input']['sha256'], digest(case[3]), digest(case[4])])
     with closing(sqlite3.connect(root / 'versions.sqlite')) as db:
         cached = db.execute('SELECT result FROM parent_graphs WHERE cache_key=?', (key,)).fetchone()
         if cached:
             return json.loads(cached[0])
-        output = evaluate(case, catalog, baseline, folder, target)
+        output = evaluate(case, catalog, baseline, folder)
         if output[0]['passed']:
             db.execute('INSERT OR IGNORE INTO parent_graphs VALUES(?,?)', (key, json.dumps(output)))
             db.commit()
         return output
+
+
+def transfer_case(spec):
+    if 'file' not in spec:
+        return original({'transfer': spec}, 'transfer')
+    data = json.loads(checked(Path(spec['file']), spec['sha256']))
+    task, ir = data['task_input'], data['ir']
+    problems = requirements.problems(task)
+    if problems:
+        raise ValueError('Invalid transfer TaskInput: ' + str(problems[:3]))
+    catalog = plan_catalog.load()
+    record = dict(task_input=dict(sha256=digest(task)), catalog_sha256=catalog['sha256'])
+    provenance = dict(run_id=data['origin'], handoff=dict(plan_record_sha256=spec['sha256']))
+    return provenance, record, task, ir, plan_select.context(task, catalog), catalog
+
+
+def differences(before, after):
+    changes = {}
+    for key in sorted(before.keys() | after.keys()):
+        a, b = before.get(key, {}), after.get(key, {})
+        fields = {k:dict(before=a.get(k), after=b.get(k)) for k in sorted(a.keys() | b.keys())
+                  if k not in a or k not in b or a[k] != b[k]}
+        if fields:
+            changes[key] = fields
+    return changes
+
+
+def decide(root, config, source):
+    ticket = config['ticket']
+    with closing(sqlite3.connect(root / 'versions.sqlite')) as db:
+        row = db.execute('SELECT proof FROM planner_reviews WHERE ticket=?', (ticket,)).fetchone()
+    if not row:
+        raise ValueError('Unknown planner comparison')
+    proof = json.loads(row[0])
+    if digest(proof) != ticket or versions.sha(source) != proof['candidate_sha256']:
+        raise ValueError('Candidate or comparison receipt changed')
+    review = config['review']
+    role, node, field = (review.get(k) for k in ('case','node','field'))
+    if (review.get('decision') != 'admit' or role not in ('transfer','control') or
+            field not in proof['cases'].get(role, {}).get('changes', {}).get(node, {}) or
+            not all(isinstance(review.get(k), str) and review[k].strip() for k in ('cause','feedback'))):
+        raise ValueError('Admission requires a reason and a measured change on an independent task')
+    rollback = proof['action'] == 'rollback'
+    installing = None if rollback and proof['restore_version'] == versions.BUILTIN else source
+    evidence = dict(proof, ticket=ticket, review=review, status='rolled_back' if rollback else 'admitted')
+    receipt = digest(evidence)
+    head = versions.activate(root, tuple(proof['identity']['head']), installing, receipt, rollback=rollback, evidence=evidence)
+    return dict(status=evidence['status'], head=head, receipt=receipt, candidate_sha256=proof['candidate_sha256'],
+                ticket=ticket, review=review)
 
 
 def run(config, command, source=None):
@@ -199,78 +240,85 @@ def run(config, command, source=None):
         parent = last[0]
         restored = None if parent == versions.BUILTIN else versions.source_for(root, parent)
         return dict(head=versions.activate(root, state, restored, f'rollback-{state[0]}', rollback=True))
+    if command == 'decide':
+        return decide(root, config, source)
     defect = original(config, 'defect')
     target = correction(Path(config['defect']['home']).resolve(), defect[0])
-    control = original(config, 'control')
-    if defect[1]['task_input']['sha256'] == control[1]['task_input']['sha256']:
-        raise ValueError('A distinct control TaskInput is required')
-    current_catalog = None
-    if any(case[5] is None for case in (defect, control)):
-        current_catalog = plan_catalog.reload(config.get('cc_root'),
-                                              include_builtin=config.get('include_builtin', True))
-    catalog, control_catalog = (case[5] or current_catalog for case in (defect, control))
-    if any(case[1]['catalog_sha256'] != cat['sha256'] for case, cat in ((defect,catalog),(control,control_catalog))):
+    cases = {'trigger': defect, 'control': original(config, 'control')}
+    if config.get('transfer'):
+        cases['transfer'] = transfer_case(config['transfer'])
+    task_ids = [c[1]['task_input']['sha256'] for c in cases.values()]
+    if len(set(task_ids)) != len(task_ids):
+        raise ValueError('Cross-run evaluation requires distinct TaskInputs')
+    legacy = None
+    if any(c[5] is None for c in cases.values()):
+        legacy = plan_catalog.reload(config.get('cc_root'), include_builtin=config.get('include_builtin', True))
+    catalogs = {role:c[5] or legacy for role,c in cases.items()}
+    if any(c[1]['catalog_sha256'] != catalogs[role]['sha256'] for role,c in cases.items()):
         raise ValueError('Catalog differs from the original planner inputs')
-    inputs = [dict(run=c[0]['run_id'], plan_record=c[0]['handoff']['plan_record_sha256']) for c in (defect, control)]
     _, jar = tla_check.tools()
-    identity = dict(policy='local-planner-admission/1', head=list(state), cases=inputs, correction=target,
-                    catalog_sha256=catalog['sha256'], control_catalog_sha256=control_catalog['sha256'],
-                    verifier_sha256=versions.sha(Path(jar).read_bytes()), host_revision=versions.host_revision(),
-                    evaluator_sha256=versions.sha(Path(__file__).read_bytes()),
+    identity = dict(policy='cross-run-planner-admission/2', head=list(state), correction=target,
+                    cases={role:dict(run=c[0]['run_id'], plan_record=c[0]['handoff']['plan_record_sha256'],
+                                     task=c[1]['task_input']['sha256'], catalog=catalogs[role]['sha256'])
+                           for role,c in cases.items()}, host_revision=versions.host_revision(),
+                    verifier_sha256=versions.sha(Path(jar).read_bytes()), evaluator_sha256=versions.sha(Path(__file__).read_bytes()),
                     trace_sha256=versions.sha(Path(trace.__file__).read_bytes()))
     baseline = versions.pinned(state[1])
+    with closing(sqlite3.connect(root / 'versions.sqlite')) as db:
+        last = db.execute('SELECT a.parent,a.action,t.evidence FROM activations a LEFT JOIN trials t ON '
+                          'a.receipt=t.receipt WHERE a.seq=?', (state[0],)).fetchone()
+    previous = None
+    if last and last[1] == 'admit':
+        if last[2]:
+            prior = json.loads(last[2]).get('identity',{})
+            if prior.get('cases') == identity['cases'] and prior.get('correction') == target:
+                return dict(status='already_addressed')
+        if defect[1].get('compiler_version') == state[1]:
+            previous = last[0]
     with tempfile.TemporaryDirectory(prefix='rsi-planner-tlc-') as folder:
-        parent, nodes = parent_graph(root, defect, catalog, baseline, Path(folder) / 'parent', identity, target)
-        key = target['node']
-        if not parent['passed'] or any(nodes.get(key, {}).get(k) != v for k,v in target['previous'].items()):
-            return dict(status='parent_not_reproduced', identity=identity, parent=parent)
-        if command in ('inspect','recover') and state[1] != versions.BUILTIN and defect[1].get('compiler_version') == state[1]:
-            with closing(sqlite3.connect(root / 'versions.sqlite')) as db:
-                last = db.execute('SELECT parent,action FROM activations WHERE seq=?', (state[0],)).fetchone()
-            if last and last[1] == 'admit':
-                previous_version = last[0]
-                previous_source = versions.pinned(previous_version)
-                restored, _ = evaluate(defect, catalog, previous_source, Path(folder) / 'rollback-parent')
-                if restored['passed'] and restored['graph_sha256'] == parent['expected_graph_sha256']:
-                    if command == 'inspect':
-                        return dict(status='rollback_available', identity=identity)
-                    if config.get('expected_identity') != identity:
-                        raise ValueError('Active planner or rollback evidence changed')
-                    proof = dict(identity=identity, current=parent, restored=restored)
-                    receipt = 'rollback-' + ai_planner._sha(ai_planner._canonical(proof))
-                    return dict(status='rolled_back', head=versions.activate(root,state,previous_source,receipt,
-                                rollback=True,evidence=proof))
-        if command == 'recover':
-            raise ValueError('Rollback evidence is no longer current')
+        root_tmp = Path(folder)
+        parents = {role:parent_graph(root,c,catalogs[role],baseline,root_tmp/(role+'-parent'),identity)
+                   for role,c in cases.items()}
+        failed = [role for role,(r,_) in parents.items() if not r['passed']]
+        if failed:
+            return dict(status='parent_unavailable', reason='Parent failed on '+', '.join(failed), parent=parents[failed[0]][0])
         if command == 'inspect':
-            return dict(status='reproduced', identity=identity, parent=parent,
-                        inputs=dict(ir=defect[3], task_input=defect[2]),
-                        source=versions.source_for(root, state[1]).decode())
+            return dict(status='reproduced', identity=identity, rollback_parent=previous,
+                        inputs=dict(ir=defect[3], task_input=defect[2]), source=versions.source_for(root,state[1]).decode())
         if config.get('expected_identity') != identity:
             raise ValueError('Trial inputs or active parent changed during proposal')
-        child, _ = evaluate(defect, catalog, source, Path(folder) / 'candidate')
-        result = dict(status='rejected', identity=identity, parent=parent, child=child,
-                      candidate_sha256=versions.sha(source))
-        if not child['passed']:
-            return result
-        if child['graph_sha256'] != parent['expected_graph_sha256']:
-            result['reason'] = 'Candidate graph differs from the recorded correction'
-            return result
-        old, _ = parent_graph(root, control, control_catalog, baseline, Path(folder) / 'control-parent', identity)
-        new, _ = evaluate(control, control_catalog, source, Path(folder) / 'control-candidate')
-        result.update(control_parent=old, control_candidate=new)
-        if not old['passed'] or not new['passed'] or old['graph_sha256'] != new['graph_sha256']:
-            return result
-        result['attempt_id'] = config['attempt_id']
-        result['status'] = 'admitted'
-        result['receipt'] = ai_planner._sha(ai_planner._canonical(result))
-        result['head'] = versions.activate(root, state, source, result['receipt'], evidence=result)
-        return result
+        if command == 'recover':
+            if previous is None:
+                raise ValueError('No recovery candidate for this evidence')
+            source = versions.source_for(root, previous)
+        proof = dict(identity=identity, candidate_sha256=versions.sha(source), attempt_id=config['attempt_id'],
+                     action='rollback' if command == 'recover' else 'admit', restore_version=previous, cases={})
+        for role,c in cases.items():
+            child, nodes = evaluate(c,catalogs[role],source,root_tmp/(role+'-candidate'))
+            parent, old_nodes = parents[role]
+            if not child['passed']:
+                return dict(status='rejected', candidate_sha256=proof['candidate_sha256'], child=child,
+                            reason=f"{role}: {child['layer']} checks failed: " + str(child['problems'][:4]))
+            changes = differences(old_nodes, nodes)
+            proof['cases'][role] = dict(parent=parent, candidate=child, changes=changes,
+                                        task_input=c[2], ir=c[3])
+        if not any(case['changes'] for role,case in proof['cases'].items() if role != 'trigger'):
+            return dict(status='rejected', candidate_sha256=proof['candidate_sha256'],
+                        reason='The edit had no observable effect on the independent tasks. Generalize the rule or select a relevant transfer case.')
+        active = versions.source_for(root,state[1]).decode().splitlines(keepends=True)
+        proof['diff'] = ''.join(difflib.unified_diff(active,source.decode().splitlines(keepends=True),n=3))
+        ticket = digest(proof)
+        with closing(sqlite3.connect(root / 'versions.sqlite')) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS planner_reviews(ticket TEXT PRIMARY KEY, proof TEXT NOT NULL)')
+            db.execute('INSERT OR IGNORE INTO planner_reviews VALUES(?,?)',(ticket,json.dumps(proof)))
+            db.commit()
+        return dict(status='review', ticket=ticket, proof=proof,
+                    **({'restore_source':source.decode()} if command == 'recover' else {}))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['init', 'inspect', 'compare', 'recover', 'rollback', 'receipts'])
+    parser.add_argument('command', choices=['init', 'inspect', 'compare', 'decide', 'recover', 'rollback', 'receipts'])
     args = parser.parse_args()
     packet = json.load(sys.stdin)
     try:
@@ -280,7 +328,7 @@ if __name__ == '__main__':
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from planner_compiler_socket import compile_remote
             versions.isolated_compile = partial(compile_remote, endpoint)
-        source = Path(packet['source']).read_bytes() if args.command == 'compare' else None
+        source = Path(packet['source']).read_bytes() if args.command in ('compare','decide') else None
         print(json.dumps(run(packet, args.command, source)))
     except (OSError, KeyError, ValueError, StopIteration, RuntimeError) as exc:
         sys.exit(f'Planner trial unavailable: {exc}')

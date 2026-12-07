@@ -6,7 +6,7 @@ RSI proposes. The lab executes. RSI never runs the measurement that will judge i
 
 ## The Lab's two jobs
 
-Local planner admission v1 uses the PC's graph compiler and trusted graph checks under section 5. Scheduler correction evidence can open that evaluation directly. Spark time and Lab submissions for this evaluation are zero.
+Cross-run planner admission v2 uses one applied scheduler correction to open a compiler edit. Evaluate the resulting task graphs locally against a distinct workload frozen before proposal. The Factory host performs static checks and TLC. This route consumes zero Lab submissions.
 
 | Job | For | Output |
 |---|---|---|
