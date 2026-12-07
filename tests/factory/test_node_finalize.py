@@ -90,7 +90,7 @@ def _set(path, value):
     (_set(['ccs', 0, 'checker', 'tools', 0, 'inputs', 'tolerance'], 9), 'outside the allowed'),
     (lambda f: f['ccs'][0]['checker']['tools'][0]['inputs'].pop('tolerance'), 'tolerance is not filled'),
     (_set(['ccs', 0, 'checker', 'tools', 0, 'inputs', 'skip_slow_checks'], True), 'only through a slot'),
-    (_set(['verifier', 'review'], False), 'requires node verifier review'),
+    (_set(['verifier', 'review'], False), 'must stay on'),
     (_set(['ccs', 0, 'checker', 'tools', 0, 'stage'], 'fixture'), 'stage must remain at least native CC execution'),
     (_set(['node_limits', 'turns'], 40), 'exceeds the ceiling'),
     (lambda f: f['node_limits'].pop('build_attempts'), 'a ceiling stays'),

@@ -159,11 +159,16 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                     calls[name] = calls.get(name, 0) + 1
                 if kind in {'chat.error', 'error'}:
                     outcome = 'stream_error'
+                usage = payload.get('usage') or payload.get('tokens')
+                if isinstance(usage, dict):
+                    for uk, uv in usage.items():
+                        if isinstance(uv, int):
+                            tokens[uk] = tokens.get(uk, 0) + uv
             emit({'event': 'turn.end', 'node_id': node_id})
             outcome = 'ok' if outcome != 'stream_error' else 'error'
     finally:
         telemetry_emit(Path(home).resolve(), 'scheduler.turn', task_id, node_id=node_id, attempt=attempt,
-                       duration_ms=(clock() - started) * 1000, tool_calls=calls, outcome=outcome,
+                       duration_ms=(clock() - started) * 1000, tool_calls=calls, tokens=tokens, outcome=outcome,
                        model=model_name)
     return outcome
 

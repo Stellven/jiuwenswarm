@@ -22,7 +22,7 @@
   - Reviewer telemetry (`telemetry.emit_reviewer_call`) and `acceptance.validate_promotion` separating `delivered`/smoke from performance `accept` (`127/127` pytest passed).
 
 ## Next Slices (In Order)
-- [ ] **Wave C / Slice 2 â€” Scheduler Core (`SC-01`, `SC-03`â€“`05`, `SC-07` hook, `CC-06` roster/cache, `#76`):**
+- [x] **Wave C / Slice 2 â€” Scheduler Core (`SC-01`, `SC-03`â€“`05`, `SC-07` hook, `CC-06` roster/cache, `#76`):**
   - `node_finalize.deterministic_final` + `scheduler.auto_finalize_ready` (0 Scheduler LLM finalize turns for known typed plans).
   - In-process `scheduler.catalog()` cache + `cc_roster` pruning in `scheduler.py` & `scheduler_brief.py`.
   - Native `delivered` closure & multi-delivery branch independence (`controller.py`, `parallel_run.py`, `scheduler_actions.py`, `cli.py`).
@@ -31,3 +31,5 @@
   - Matched before/after trace (`test_throughput_before_after_trace.py`).
   - A1/A2/B1 collector pause/restart demo (`test_collector_pause_restart_demo.py`).
   - Cut list tied to exact diff + final PR `#83` ready for review.
+
+- **Host-direct 0-LLM execution (`scheduler_direct.py`) & `agent_context` enrichment:** wired into `parallel_run.py` (`127/127` Wave C Scheduler tests passed).

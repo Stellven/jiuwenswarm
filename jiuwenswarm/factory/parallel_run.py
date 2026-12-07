@@ -166,6 +166,13 @@ def node_message(c, task, state, item, checkout, first, notes=()):
                              'under the revised node contract.')
     if notes:
         message['operator_notes'] = [n['text'] for n in notes]
+    try:
+        from .scheduler_direct import build_agent_context
+        from .final_binding import require_final
+        _final = require_final(c.store, task_id, node['node_id'], purpose='agent context')['final'] if node.get('final_contract') else None
+        message['agent_context'] = build_agent_context(c.store, task, node, _final)
+    except Exception:
+        pass
     if custody_delivery(task, node):
         message['closure'] = ('Package the predecessor source diff and its pinned base with the Lab build recipe. '
                               'Compose and send through the bound Lab Manager with a stable idempotency key. '
@@ -480,6 +487,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
+            if (c.scheduler is None or (task.get('constraints') or {}).get('auto_finalize')) and sched.auto_finalize_ready(
+                    host, task_id, busy=busy, stuck=stuck):
+                state['idle_turns'] = 0
             work = sched.next_work(host, task_id)
             for item in work.get('to_finalize', []):
                 key = item['node_id']

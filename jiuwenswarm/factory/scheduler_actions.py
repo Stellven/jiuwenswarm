@@ -274,6 +274,12 @@ def complete_verified_node(host, task_id, *, busy=(), stepped=()):
                              graph['rev'], 0, scheduler=True)
             except ClosureBlocked:
                 continue  # Current checks can still fail a closure-time condition, such as a replaced lab request.
+            try:
+                from .scheduler import record_node_reuse
+                record_node_reuse(host, task_id, key, 'succeeded', evidence_ids[-1],
+                                  metadata={'evidence_ids': evidence_ids})
+            except Exception:
+                pass
             return key
     return None
 

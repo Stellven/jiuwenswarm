@@ -650,9 +650,8 @@ class Controller:
         return self.status(task_id)
 
     def _custody_complete(self, task):
-        if (task.get('constraints') or {}).get('lab_delivery') != 'custody':
-            return False
-        from .lab_manager import custody_receipt
+        """SC-01: Close delivery-only runs as 'delivered' (strictly distinct from performance 'accept')."""
+        from .lab_manager import custody_receipt, requires_lab_report
         from .scheduler import next_work
         from .taskgraph import plan_get
 
@@ -661,8 +660,12 @@ class Controller:
             return False
         graph = plan_get(self.store, task_id)
         deliveries = [node for node in graph['nodes'] if node['kind'] == 'deliver' and node['state'] == 'done']
-        return bool(deliveries and all(custody_receipt(self.store, task, node, node['evidence_ids'])
-                                       for node in deliveries)
+        if not deliveries:
+            return False
+        is_custody_mode = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
+        if not is_custody_mode and any(requires_lab_report(node) for node in deliveries):
+            return False
+        return bool(all(custody_receipt(self.store, task, node, node['evidence_ids']) for node in deliveries)
                     and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
 
     async def run(self, task_id):
@@ -711,6 +714,8 @@ class Controller:
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
                     continue
+                if self.scheduler is None or (task.get("constraints") or {}).get("auto_finalize"):
+                    _sched.auto_finalize_ready(self.store, task_id)
                 work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
                     from .node_worker import worker_start_problem
@@ -1108,6 +1113,8 @@ class Controller:
         """Finalize pending nodes and return the ones the scheduler could not finalize."""
         from . import scheduler as sched
         sched.reconcile_turns(self.store, task_id)
+        if self.scheduler is None:
+            sched.auto_finalize_ready(self.store, task_id)
         pending = sched.next_work(self.store, task_id)['to_finalize']
         for item in pending:
             self._run_scheduler_node(task_id, state, item['node_id'])

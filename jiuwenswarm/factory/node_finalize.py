@@ -644,3 +644,78 @@ def draft_final(prelim):
     final.pop('slots', None)
     final.pop('bounds', None)
     return final
+
+
+def deterministic_final(host, task, graph, node, prelim, known):
+    """SC-05: Deterministically finalize a ready node with zero LLM turns when unambiguous.
+
+    Returns a validated final node contract dict, or None to defer to the LLM scheduler
+    (for example when non-CC dynamic slots, unfixed bounds, unresolved upstream inputs,
+    or post-failure reopenings require model judgment).
+    """
+    if not isinstance(prelim, dict):
+        return None
+    if node.get('checks_after') or node.get('reopen'):
+        return None
+    if any(s.get('at') != 'ccs' for s in (prelim.get('slots') or [])):
+        return None
+    if prelim.get('bounds'):
+        return None
+
+    from . import cc_roster
+    from .scheduler import _resolve, proposal_problems
+
+    resolved_inputs = _resolve(host, task, prelim, graph.get('nodes', []), node)
+    if any(isinstance(v, dict) and v.get('pending') for v in resolved_inputs.values()):
+        return None
+
+    final = draft_final(prelim)
+    constraints = task.get('constraints') or {}
+    exploratory = bool(
+        constraints.get('lab_delivery') == 'custody'
+        or constraints.get('exploratory_source_delivery')
+        or constraints.get('actor_only_source_delivery')
+    )
+    if exploratory and not (prelim.get('verifier') or {}).get('required'):
+        final['verifier'] = dict(final.get('verifier') or {}, review=False)
+
+    if not final.get('ccs'):
+        work = prelim.get('work') or {}
+        candidates = []
+        cap = work.get('capability')
+        if isinstance(cap, str) and '.' in cap:
+            cc_prefix = cap.rpartition('.')[0]
+            if cc_prefix in known:
+                candidates.append(cc_prefix)
+        if not candidates:
+            eligible = [c for c in (work.get('eligible_ccs') or []) if c in known]
+            if len(eligible) == 1:
+                candidates = eligible
+            elif len(eligible) > 1:
+                filtered = [c for c in eligible if cc_roster.is_default_allowed(c, profile='mimo_spark')]
+                if len(filtered) == 1:
+                    candidates = filtered
+        if not candidates:
+            defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in known]
+            if len(defaults) == 1:
+                candidates = defaults
+        if not candidates:
+            return None
+        outputs = [o['name'] for o in (final.get('outputs') or []) if o.get('required', True)] or [
+            o['name'] for o in (final.get('outputs') or [])
+        ]
+        if not outputs:
+            return None
+        final['ccs'] = [dict(cc=cc_id, outputs=outputs, checker=dict(tools=[])) for cc_id in candidates]
+
+    # Ensure every bound CC is present in known catalog.
+    if any(entry.get('cc') not in known for entry in (final.get('ccs') or [])):
+        return None
+
+    try:
+        problems = proposal_problems(host, task['task_id'], node['node_id'], final, known=known)
+    except Exception:
+        return None
+    if problems:
+        return None
+    return final

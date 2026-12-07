@@ -732,6 +732,19 @@ def _registration_scope(host, task_id, pin):
     return scope
 
 
+def _roster_known(known, eligible, used, planner_advice):
+    """CC-06: Prune advisory catalog exposure to the active MiMo roster plus explicitly eligible/used CCs."""
+    if not planner_advice:
+        return known
+    from . import cc_roster
+    keep = set(eligible or ()) | set(used or ())
+    filtered = cc_roster.filter_catalog(known, profile='mimo_spark')
+    for cc_id in keep:
+        if cc_id in known and cc_id not in filtered:
+            filtered[cc_id] = known[cc_id]
+    return filtered
+
+
 def _capsules(known, eligible, used, file_chars, node=None, summaries=None, *, advisory=False, detail=None):
     out = {}
     summaries = {} if summaries is None else summaries
@@ -914,7 +927,8 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(known, eligible, used, file_chars, node=checker_node, advisory=planner_advice, detail=detail,
+            capsules=_capsules(_roster_known(known, eligible, used, planner_advice), eligible, used, file_chars,
+                               node=checker_node, advisory=planner_advice, detail=detail,
                                summaries=capsule_summaries),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
                         brief_chars=budget,
