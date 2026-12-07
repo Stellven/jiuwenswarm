@@ -1304,7 +1304,7 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
         node = nodes.get(key)
         if not node:
             continue
-        prelim = preliminary_for(host, task, node, contracts)
+        prelim = preliminary_for(task, node, contracts)
         if not prelim:
             continue
         proposed = deterministic_final(host, task, graph, node, prelim, known)
