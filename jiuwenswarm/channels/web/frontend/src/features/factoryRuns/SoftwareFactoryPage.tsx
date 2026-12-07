@@ -336,6 +336,9 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
         </nav>
 
         <div className="sf-utility-bar">
+          <a href="#factory/tasks" className="sf-util-btn" data-testid="sf-util-recent-tasks">
+            {t('softwareFactory.taskView.recent')}
+          </a>
           <label
             className="sf-autochain-toggle"
             title="Automatically run Stage 1 -> Stage 2 -> Stage 3 (live mode + Controller.run) end-to-end"

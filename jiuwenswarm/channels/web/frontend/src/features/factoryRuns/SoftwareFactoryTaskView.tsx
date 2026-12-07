@@ -4,21 +4,12 @@ import { plannerApi, type PlanDetail } from './planner/plannerApi';
 import {
   intentApi, schedulerApi, type IntentDetail, type ScheduledRunDetail, type SchedulerInputPlan,
 } from './softwareFactoryApi';
-import { factoryTaskHref, type FactoryTaskTab } from './softwareFactoryNav';
+import { factoryTaskHref, plannerHref, type FactoryTaskTab } from './softwareFactoryNav';
 import { InlineJsonEvidence } from './views/InlineJsonEvidence';
 import { GraphViewer } from './views/GraphViewer';
 import { detectGraph } from './views/graphModel';
 
 const tabs = ['intent', 'plan', 'scheduler', 'results'] as const;
-
-const sparkComparisonSteps = new Map([
-  ['inspect_engine', ['Inspect pinned llama.cpp source', 'Source Workbench and Engine Inspector confirm the revision and checkpoint code.']],
-  ['inspect_candidate_pack', ['Verify cached Q2_K_S weights', 'Weight Pack Compiler checks both published shards and their receipts. This starts alongside source inspection.']],
-  ['integrate_checkpoint_offset', ['Apply checkpoint offset fix', 'Source Workbench removes static from the declaration and records the commit. The verifier checks the resulting diff.']],
-  ['build_candidate', ['Build candidate ARM64 image', 'Builder cross-builds llama-server from the verified commit.']],
-  ['measure_spark_pair', ['Prepare the Spark A/B', 'Link the stock Lab receipt and shared prompt fixtures to the candidate image and weights.']],
-  ['deliver', ['Deliver Image to Lab', 'Lab Manager receives the candidate image, weights and launch profile. Lab verifies startup, runs the candidate and returns the measurements for the A/B report.']],
-]);
 
 export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
   intentId: string;
@@ -41,14 +32,17 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
         const direct = runs.runs.find((row) => row.run_id === intentId);
         const sourceIntent = direct ? direct.source_intent_id : intentId;
         const scheduler = direct ?? runs.runs.find((row) => row.source_intent_id === intentId);
-        const [upstream, plans, current, original] = await Promise.all([
+        const [upstream, plans, current] = await Promise.all([
           sourceIntent ? intentApi.detail(sourceIntent).catch(() => undefined) : undefined,
           sourceIntent && !scheduler?.source_plan_id ? plannerApi.runs().catch(() => undefined) : undefined,
           scheduler ? schedulerApi.detail(scheduler.run_id) : undefined,
-          scheduler && !sourceIntent ? schedulerApi.inputPlan(scheduler.run_id) : undefined,
         ]);
         const planId = scheduler?.source_plan_id ?? plans?.runs.find((row) => row.intent_run_id === sourceIntent)?.id;
         const matchingPlan = planId ? await plannerApi.detail(planId).catch(() => undefined) : undefined;
+        const original = scheduler && (
+          !sourceIntent || !matchingPlan?.graph || !matchingPlan.requirements?.measurement?.arms?.length
+        )
+          ? await schedulerApi.inputPlan(scheduler.run_id).catch(() => undefined) : undefined;
         if (!active) return;
         setIntent(upstream);
         setPlan(matchingPlan);
@@ -70,16 +64,16 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
   const seedGraph = input ? { nodes: input.seed.patch.add } : null;
   const planGraph = plan?.graph ?? seedGraph;
   const graph = tab === 'plan' && planGraph && detectGraph(planGraph);
-  const isSparkComparison = Boolean(graph && graph.nodes.length === sparkComparisonSteps.size
-    && graph.nodes.every((node) => node.planId && sparkComparisonSteps.has(node.planId)));
-  const displayGraph = graph && isSparkComparison ? {
-    ...graph,
-    nodes: graph.nodes.map((node) => {
-      const step = sparkComparisonSteps.get(node.planId ?? '');
-      return step ? { ...node, label: step[0] } : node;
-    }),
-  } : graph;
-  const reference = run?.final_outputs?.lab_reference;
+  const planId = plan?.id ?? run?.source_plan_id;
+  const intentArms = plan?.requirements?.measurement?.arms ?? [];
+  const storedArms: unknown[] = Array.isArray(input?.contract?.arms) ? input.contract.arms : [];
+  const arms = intentArms.length
+    ? intentArms.map(({ id, is, settings }) => ({ id, summary: is, settings }))
+    : storedArms.flatMap((value) => {
+      if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string') return [];
+      const summary = 'summary' in value && typeof value.summary === 'string' ? value.summary : undefined;
+      return [{ id: value.id, summary, settings: undefined }];
+    });
   const originalTask = input?.contract ?? run?.task;
   const rawObjective = originalTask?.purpose ?? originalTask?.objective;
   const objective = typeof intent?.request?.description === 'string' ? intent.request.description
@@ -140,25 +134,22 @@ export function SoftwareFactoryTaskView({ intentId, tab, renderScheduler }: {
           <p>{plan?.status.state ?? (input ? t(`${k}.recordedPlan`) : t(`${k}.waitingPlan`))}</p>
           {plan?.status.error && <p role="alert">{plan.status.error}</p>}
           {plan?.verification?.passed && <p>{t(`${k}.planVerified`)}</p>}
-          {isSparkComparison && (
-            <section className="sf-card" aria-label="Spark A/B execution plan" data-testid="sf-spark-ab-plan">
-              <h3>Spark A/B execution plan</h3>
+          {planId && <a className="planner-btn" href={plannerHref(planId)}>{t(`${k}.viewPlan`)}</a>}
+          {arms.length > 0 && (
+            <section className="sf-card" aria-label={t(`${k}.experimentArms`)} data-testid="sf-experiment-arms">
+              <h3>{t(`${k}.experimentArms`)}</h3>
               <dl className="sf-task-io">
-                <div><dt>A · Stock MXFP4</dt><dd>Stock llama.cpp image, cached MXFP4 weights and the retained control launch profile.
-                  {reference && <> Lab receipt <a href={factoryTaskHref(intentId, 'results')}>{reference.request_id}</a>.</>}
-                </dd></div>
-                <div><dt>B · Patched Q2_K_S hybrid</dt><dd>Fresh ARM64 image and cached Q2_K_S weights. Routed experts run on CPU. The remaining model layers and KV cache run on GPU.</dd></div>
-              </dl>
-              <p>Both arms use one DGX Spark and the same 128-, 512- and 2048-token greedy fixtures. Compare time to first token, decode tokens/s, peak container memory and generated token IDs in <a href={factoryTaskHref(intentId, 'results')}>Results</a>.</p>
-              <ol>
-                {[...sparkComparisonSteps].map(([id, [title, operation]]) => (
-                  <li key={id}><strong>{title}</strong><p>{operation}</p></li>
+                {arms.map(({ id, summary, settings }) => (
+                  <div key={id}>
+                    <dt>{id}</dt>
+                    <dd>{summary && <p>{summary}</p>}
+                      {settings && settings !== summary && <p>{settings}</p>}</dd>
+                  </div>
                 ))}
-              </ol>
-              <p className="factory-muted">The original Planner JSON below records a single paired workload. The active run links the separately recorded stock Lab receipt and measures the candidate through the terminal image delivery.</p>
+              </dl>
             </section>
           )}
-          {displayGraph && <div className="factory-planner-graph"><GraphViewer graph={displayGraph} /></div>}
+          {graph && <div className="factory-planner-graph"><GraphViewer graph={graph} /></div>}
           {planGraph && <InlineJsonEvidence key={plan?.id ?? intentId} label={t(`${k}.plannerGraphJson`)}
             load={async () => planGraph} testId="sf-inline-planner-json" />}
           {plan?.node_contracts && <details>

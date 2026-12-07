@@ -71,7 +71,7 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
     }
   }
 
-  if (/^#\/?(?:software-)?factory(?:\/tasks)?\/?$/.test(hash)) {
+  if (/^#\/?(?:software-)?factory\/tasks\/?$/.test(hash)) {
     return { view: 'softwareFactoryTasks' };
   }
 

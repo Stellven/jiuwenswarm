@@ -5273,6 +5273,7 @@
   },
   "softwareFactory": {
     "taskView": {
+      "experimentArms": "Experiment arms",
       "currentState": "Current state",
       "accepted": "Accepted",
       "rejected": "Rejected",

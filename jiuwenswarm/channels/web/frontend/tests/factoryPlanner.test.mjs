@@ -58,6 +58,9 @@ test('Capsules owns the library and both current and historical discovery links'
 
 test('Unified Software Factory navigation round-trips Stage 1, Stage 2, Stage 3, CC Library, and Run Inspector hashes', () => {
   assert.deepEqual(readFactoryEntry(factoryHref()), { view: 'softwareFactory', stage: 'intent' });
+  assert.deepEqual(readFactoryEntry('#software-factory'), { view: 'softwareFactory', stage: 'intent' });
+  assert.deepEqual(readFactoryEntry('#factory/tasks'), { view: 'softwareFactoryTasks' });
+  assert.deepEqual(readFactoryEntry('#software-factory/tasks'), { view: 'softwareFactoryTasks' });
   assert.deepEqual(readFactoryEntry(factoryHref('intent', 'intent-20261130-abc')), {
     view: 'softwareFactory',
     stage: 'intent',
