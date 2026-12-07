@@ -161,11 +161,10 @@ def latest_failure(host, task_id, node):
     if verdict and review_inconclusive(verdict):
         reviews['node'] = verdict
     if reviews:
-        for request, result, prior_errors in _error_retries(host, task_id, node, _graph(host, task_id), recover=False):
-            review = reviews.get(request['output'])
-            if result and review and result['obs_id'] == review['obs_id'] and prior_errors >= ERROR_RETRIES:
-                return dict(review, reason=f'Review remained inconclusive after {ERROR_RETRIES} retries: '
-                            + review['reason'])
+        # An inconclusive or missing-input review is a stable verdict: it goes to the actor or scheduler at once.
+        for review in reviews.values():
+            if review_inconclusive(review) or review.get('error_kind') == 'missing_input':
+                return dict(review, reason='Review was inconclusive: ' + review['reason'])
     repair = fix_progress(host, task_id, node, final)
     if repair['findings'] and repair['used'] >= repair['limit']:
         # A pending new sign-off must be allowed to report before the budget decides.
@@ -393,7 +392,8 @@ def _lost_review(host, task_id, request, previous):
                               key=request['key'], generation=request['generation'], binding=request['binding'],
                               subjects=request.get('subjects', {}), candidates=request['candidates'],
                               signoffs=request.get('signoffs', {}))
-            details = {'retry_packet_missing': True} if not recoverable else {}
+            details = ({'retry_packet_missing': True, 'error_kind': 'stable_defect'} if not recoverable
+                   else {'error_kind': 'transient_transport'})
             return checks._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
                                   state='finished', outcome='error', passed=False, issues=[], findings=[],
                                   measurements=[], **details,
@@ -476,10 +476,15 @@ def retry_check_errors(host, task_id, busy=()):
             if not result or key in busy or _active(host, task_id, key):
                 waiting.add(key)
                 continue
-            if result.get('retry_packet_missing') or prior_errors >= ERROR_RETRIES:
-                if review_inconclusive(result):
-                    failed.add(result['obs_id'])
-                    continue
+            kind = result.get('error_kind')
+            if review_inconclusive(result) or kind == 'missing_input':
+                failed.add(result['obs_id'])  # a stable verdict: revise at once, zero retries
+                continue
+            if result.get('retry_packet_missing') or kind == 'stable_defect':
+                if _pause_check_error(host, task_id, key, request, result):
+                    return waiting | {key}, failed
+                continue
+            if prior_errors >= ERROR_RETRIES:  # transient transport errors stay bounded
                 if _pause_check_error(host, task_id, key, request, result):
                     return waiting | {key}, failed
                 continue

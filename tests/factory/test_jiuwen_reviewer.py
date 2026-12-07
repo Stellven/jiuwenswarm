@@ -25,7 +25,7 @@ def test_reviewer_retry_uses_http_client_owned_by_its_event_loop(tmp_path, monke
 
         def do_POST(self):
             requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-            content = json.dumps(inconclusive if len(requests) == 1 else valid)
+            content = 'not json' if len(requests) == 1 else json.dumps(valid)
             payload = json.dumps(dict(id='completion', object='chat.completion', created=1, model='fixture',
                                       choices=[dict(index=0, message=dict(role='assistant', content=content),
                                                     finish_reason='stop')])).encode()

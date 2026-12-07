@@ -99,12 +99,36 @@ class ExecutionError(CheckError):
     """The check could not run (reviewer or verifier infrastructure); retryable, never a verdict."""
 
 
+class TransientTransportError(ExecutionError):
+    """A transient transport, timeout, or process-spawn error eligible for bounded retry."""
+
+
+def _is_deterministic_only(spec):
+    return bool(isinstance(spec, dict) and 'ccs' in spec and not (spec.get('verifier') or {}).get('review', True))
+
+
+def _classify_error_kind(exc):
+    if isinstance(exc, (TransientTransportError, subprocess.TimeoutExpired, TimeoutError, ConnectionError, OSError)):
+        return 'transient_transport'
+    if isinstance(exc, InconclusiveDecision):
+        return 'missing_input'
+    if isinstance(exc, ExecutionError):
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ('timeout', 'timed out', 'connection reset', 'connection refused', '502', '503', '504', 'temporarily unavailable', 'temporary', 'reviewer command exited')):
+            return 'transient_transport'
+        return 'stable_defect'
+    if isinstance(exc, CheckError):
+        return 'missing_input'
+    return 'stable_defect'
+
+
 class InconclusiveDecision(ExecutionError):
     """A reviewer ran twice and still could not judge the submitted evidence."""
 
-    def __init__(self, role, reply, repeated=True):
+    def __init__(self, role, reply, repeated=False):
         self.reply = reply
-        super().__init__(f'{role} returned cant_tell ' + ('twice' if repeated else 'after format correction'))
+        suffix = ' twice' if repeated else ''
+        super().__init__(f'{role} returned cant_tell{suffix}')
 
 
 class SupersededDecision(CheckError):
@@ -836,7 +860,9 @@ def accepted_delivery(host, task_id, runtime_node):
     document, staged = _staged_document(host.get_task(task_id))
     if not staged:
         raise CheckError('This task does not declare staged release')
-    delivery = next(node for node in document['nodes'] if node['kind'] == 'deliver')
+    delivers = [n for n in document['nodes'] if n['kind'] == 'deliver']
+    deps = set(runtime_node.get('depends_on') or ())
+    delivery = next((n for n in delivers if n['node_id'] in deps), delivers[0])
     output = next(out['name'] for out in delivery['outputs']
                   if out['kind'] == 'lab_request' and out.get('required', True))
     producer = _predecessor(host, task_id, runtime_node, delivery['node_id'])
@@ -1361,11 +1387,8 @@ def _role_decision(reviewer, role, packet, workspace):
             continue
         if passed is not None:
             return reply, passed
-        if attempt:
-            raise InconclusiveDecision(role, reply, repeated=inconclusive)
-        inconclusive = True
-        correction = ('Your prior verdict was inconclusive. Re-examine the same evidence. Return cant_tell '
-                      'and identify what is missing if you still cannot substantiate a judgment.\n')
+        # SC-04: Do not re-prompt the model on identical unchanged evidence when it returns cant_tell.
+        raise InconclusiveDecision(role, reply, repeated=False)
 
 
 def review_inconclusive(result):
@@ -1377,6 +1400,8 @@ def review_inconclusive(result):
 
 
 def _has_agent_judgment(row):
+    if row.get('decided_by') == 'host' and row.get('deterministic') is True and row.get('reviewer') == 'host:deterministic':
+        return bool(row.get('session_id'))
     return bool(row.get('reviewer') and row.get('session_id') and row.get('agent_reply'))
 
 
@@ -1511,32 +1536,36 @@ def _repair_rows(checks):
 def _decision_pending(host, task, node, context, closing):
     from .final_binding import binding_record, require_binding_current
     parts, verdict, _ = _decision_state(host, task['task_id'], node)
-    for cc in context['check']['ccs']:
-        part = parts.get(cc['cc'])
-        if not part or not part['passed']:
-            return f'{cc["cc"]}: ' + (part['reason'] if part else 'needs a current passing sign-off; candidate changed or has no sign-off')
+    deterministic_only = _is_deterministic_only(context['check'])
+    if not deterministic_only:
+        for cc in context['check']['ccs']:
+            part = parts.get(cc['cc'])
+            if not part or not part['passed']:
+                return f'{cc["cc"]}: ' + (part['reason'] if part else 'needs a current passing sign-off; candidate changed or has no sign-off')
     if not verdict or not verdict['passed']:
         return verdict['reason'] if verdict else 'needs a current passing node verdict'
-    for row in [*parts.values(), verdict]:
+    checked_rows = [verdict] if deterministic_only else [*parts.values(), verdict]
+    for row in checked_rows:
         if row['obs_id'] not in node['evidence_ids']:
             return f'cite {row["obs_id"]} to close this node'
     if closing:
         try:
             binding = binding_record(host, task['task_id'], node['node_id'], verdict['binding'])
             require_binding_current(host, task['task_id'], node['node_id'], binding)
-            for bound in context['check']['ccs']:
-                cc = bound['cc']
-                row = parts[cc]
-                _require_verifier_pin(cc, binding['releases'], row['release'])
-                expected = list(tool_entries(dict(outputs=context['check']['outputs'], ccs=[bound])))
-                if [m['entry'] for m in row['measurements']] != expected:
-                    return f'{cc}: sign-off does not cover every contracted checker tool and output'
-                for measurement in row['measurements']:
-                    receipt = measurement['verifier']
-                    _require_verifier_pin(cc, binding['releases'], receipt['release'])
-                    if f'{cc}.{receipt["capability"]}' != measurement['entry']['verifier'] or cc != receipt['cc']:
-                        return f'{cc}: tool receipt differs from the accepted checker capability'
-            for row in [*parts.values(), verdict]:
+            if not deterministic_only:
+                for bound in context['check']['ccs']:
+                    cc = bound['cc']
+                    row = parts[cc]
+                    _require_verifier_pin(cc, binding['releases'], row['release'])
+                    expected = list(tool_entries(dict(outputs=context['check']['outputs'], ccs=[bound])))
+                    if [m['entry'] for m in row['measurements']] != expected:
+                        return f'{cc}: sign-off does not cover every contracted checker tool and output'
+                    for measurement in row['measurements']:
+                        receipt = measurement['verifier']
+                        _require_verifier_pin(cc, binding['releases'], receipt['release'])
+                        if f'{cc}.{receipt["capability"]}' != measurement['entry']['verifier'] or cc != receipt['cc']:
+                            return f'{cc}: tool receipt differs from the accepted checker capability'
+            for row in checked_rows:
                 if row['binding'] != binding['digest']:
                     return 'decision belongs to a different dispatch binding'
                 for measure in row['measurements']:
@@ -1835,8 +1864,13 @@ class JiuwenReviewer:
         agent.configure(config)
         try:
             reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+            raise TransientTransportError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
         except Exception as exc:
-            raise ExecutionError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
+            msg = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))
+            if any(tok in msg.lower() for tok in ('timeout', 'timed out', 'connection', '502', '503', '504', 'temporarily unavailable')):
+                raise TransientTransportError(msg) from None
+            raise ExecutionError(msg) from None
         finally:
             await agent.clear_session(session_id)
         if reply.get('result_type') != 'answer' or not isinstance(reply.get('output'), str):
@@ -2074,8 +2108,9 @@ class NodeChecks:
         from .candidate_runtime import match_runtime_probes
         runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
                                        {name: snapshot[1] for name, snapshot in snapshots.items()})
+        deterministic_only = _is_deterministic_only(spec)
         signed = {}
-        if selector == 'node':
+        if selector == 'node' and not deterministic_only:
             latest = signoffs(self.store, task_id, node)
             for cc in spec['ccs']:
                 part = latest.get(cc['cc'])
@@ -2085,11 +2120,15 @@ class NodeChecks:
                 signed[cc['cc']] = part['obs_id']
         reviewer = self.reviewer
         role = 'node_verifier' if selector == 'node' else 'checker'
-        if reviewer is None:
-            raise ExecutionError(f'No {role} reviewer configured for {selector}')
+        if deterministic_only:
+            reviewer_id = 'host:deterministic'
+        else:
+            if reviewer is None:
+                raise ExecutionError(f'No {role} reviewer configured for {selector}')
+            reviewer_id = reviewer.identity
         req = dict(format=FORMAT, task_id=task_id, node_id=node_id, output=selector, subjects=subjects,
                    candidates=digests, generation=generation_of(node, context), binding=binding['digest'],
-                   reviewer=reviewer.identity, step_claim=claim, signoffs=signed,
+                   reviewer=reviewer_id, step_claim=claim, signoffs=signed,
                    runtime_probe_ids=[row['obs_id'] for row in runtime],
                    catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
         req['key'] = _sha(req)
@@ -2149,8 +2188,46 @@ class NodeChecks:
             with dispatched_catalog(self.store, task_id, req['catalog_roots']):
                 return self._judge(req, task_id, node_id, selector)
 
+    def _deterministic_node_check(self, task, node, context, binding, req, values, subjects):
+        """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
+        task_id = task['task_id']
+        for out in context['check']['outputs']:
+            name = out['name']
+            if name not in subjects:
+                continue
+            inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
+            measure = self._measure(task, node, context, out, **inputs)
+            row = self._measurement(task_id, measure)
+            values['measurements'].append(row)
+            if out['kind'] == 'image' and row['passed']:
+                self._attach_build_evidence(values, name, row)
+            if not row['passed']:
+                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
+                                             likely_cause='work', severity='blocker'))
+        for entry in tool_entries(context['check']):
+            name = entry['output']
+            if name not in subjects:
+                continue
+            inputs = dict(req['subjects'][name]['inputs'])
+            measure = self._measure(task, node, context, entry, **inputs)
+            row = self._measurement(task_id, measure)
+            values['measurements'].append(row)
+            if not row['passed']:
+                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
+                                             likely_cause='work', severity='blocker'))
+        values['session_id'] = uuid.uuid4().hex
+        values['decided_by'] = 'host'
+        values['deterministic'] = True
+        if values['issues']:
+            values.update(passed=False, outcome='fail',
+                          reason='Deterministic check failed: ' + str(values['issues'][0].get('what', 'failed'))[:300])
+        else:
+            values.update(passed=True, outcome='pass', reason='passed (deterministic host check)')
+
     def _judge(self, req, task_id, node_id, selector):
         from .final_binding import binding_record, require_binding_current, require_final
+        started_mono = time.monotonic()
+        role = 'node_verifier' if selector == 'node' else 'checker'
         values = dict(req, state='finished', passed=False, outcome='error', findings=[], issues=[],
                       measurements=[], session_id=None, agent_reply=None)
         artifacts = []
@@ -2158,13 +2235,15 @@ class NodeChecks:
             node = self._node(task_id, node_id)
             if node_request_superseded(self.store, task_id, node, req):
                 raise SupersededDecision('The candidate or its required sign-offs changed after review was reserved')
-            reviewer = self.reviewer
-            if reviewer is None:
-                raise ExecutionError(f'No reviewer configured for {selector}')
-            if not req['reviewer'] or reviewer.identity != req['reviewer']:
-                raise ExecutionError('Configured reviewer differs from the reserved reviewer')
             task = self.store.get_task(task_id)
             context = require_final(self.store, task_id, node_id, purpose='node checks')
+            deterministic_only = _is_deterministic_only(context['check']) and req.get('reviewer') == 'host:deterministic'
+            reviewer = self.reviewer
+            if not deterministic_only:
+                if reviewer is None:
+                    raise ExecutionError(f'No reviewer configured for {selector}')
+                if not req['reviewer'] or reviewer.identity != req['reviewer']:
+                    raise ExecutionError('Configured reviewer differs from the reserved reviewer')
             binding = binding_record(self.store, task_id, node_id, req['binding'])
             require_binding_current(self.store, task_id, node_id, binding)
             subjects = {}
@@ -2179,7 +2258,10 @@ class NodeChecks:
             artifacts.extend(artifact['artifact_id'] for row in runtime for artifact in row['artifacts'])
             with tempfile.TemporaryDirectory(prefix='factory-review-') as tmp:
                 workspace = Path(tmp)
-                if selector == 'node':
+                if deterministic_only:
+                    self._deterministic_node_check(task, node, context, binding, req, values, subjects)
+                    packet = None
+                elif selector == 'node':
                     packet = self._node_packet(task, node, context, req, values, subjects)
                     role = 'node_verifier'
                 else:
@@ -2231,7 +2313,7 @@ class NodeChecks:
                     if any(v.get('truncated') for v in subjects.values()):
                         values.update(outcome='fail', reason=f'{role} had incomplete artifact coverage')
                     elif inconclusive and values.get('reason') is None:
-                        values.update(outcome='error', reason=inconclusive + detail)
+                        values.update(outcome='error', error_kind='missing_input', reason=inconclusive + detail)
                     elif not passed and values.get('reason') is None:
                         values.update(outcome='fail', reason=f'{role} failed' + detail)
                     elif passed and values.get('reason') is None:
@@ -2242,8 +2324,20 @@ class NodeChecks:
                     raise SupersededDecision(f'{name}: candidate changed during review')
         except SupersededDecision as exc:
             values.update(passed=False, outcome='superseded', reason=str(exc))
-        except Exception as exc:  # Record a retryable infrastructure failure with its reason.
-            values.update(passed=False, outcome='error', reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
+        except Exception as exc:  # Classify error_kind so Scheduler only retries transient transport failures.
+            values.update(passed=False, outcome='error', error_kind=_classify_error_kind(exc),
+                          reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
+        try:
+            from . import telemetry
+            telemetry.emit_reviewer_call(
+                self.store.home, task_id, node_id=node_id, selector=selector, role=role,
+                reviewer=values.get('reviewer'), outcome=values.get('outcome'),
+                passed=bool(values.get('passed')), decided_by=values.get('decided_by', 'reviewer'),
+                duration_ms=int((time.monotonic() - started_mono) * 1000),
+                error_kind=values.get('error_kind'),
+            )
+        except Exception:
+            pass
         return self._record(task_id, node_id, values, artifacts)
 
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
