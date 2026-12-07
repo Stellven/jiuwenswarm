@@ -1,0 +1,818 @@
+"""Day 1 tests for the unified 3-Loop Software Factory Cockpit BFF (/api/factory/cockpit/*).
+
+Covers:
+1. Full online aggregation (mock Lab :8790 + mock RSI :19207 + local Studio Factory services)
+2. Full offline graceful degradation (Mac / no Spark / no systemd environment)
+3. Partial file fallback (local Lab Mailbox directory + local RSI_OPERATIONS_DIR/view/*.json & sessions)
+4. Cross-loop lineage lookup across intent_id, plan_id, run_id, lab_request_id, release_digest, report_sha256
+5. Multi-delivery (C1..C3 -> deliver_1..3) IE/h calculation
+6. Custody export via real lab_report_custody.export_received_report() + archive download
+7. Extension slots registry (6 built-in slots, 501 contract descriptor, dynamic handler promotion)
+8. Security: Origin enforcement on POST routes, path-traversal rejection, zero token/path leakage
+9. WebChannel gateway route wiring
+"""
+from __future__ import annotations
+
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+from pathlib import Path
+import tarfile
+import threading
+import time
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from jiuwenswarm.factory import lab_mailbox
+from jiuwenswarm.factory.cockpit_adapters import (
+    LabBridgeAdapter,
+    RsiBridgeAdapter,
+)
+from jiuwenswarm.factory.cockpit_schema import (
+    CapabilityStatus,
+    SCHEMA_LINEAGE,
+    SCHEMA_SLOTS,
+    SCHEMA_SLOT_RESULT,
+    SCHEMA_SNAPSHOT,
+    build_delivery_record,
+    compute_ie_per_hour,
+)
+from jiuwenswarm.factory.cockpit_slots import SlotRegistry
+from jiuwenswarm.factory.store import Store
+from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
+    FactoryCockpitService,
+    attach_cockpit_routes,
+)
+
+
+# ---------------------------------------------------------------------------
+# Lightweight test doubles & local HTTP mock servers
+# ---------------------------------------------------------------------------
+
+class _MockServer:
+    """Context-managed loopback ThreadingHTTPServer for mock :8790 / :19207."""
+
+    def __init__(self, handler_cls):
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
+        self.port = self.server.server_address[1]
+        self.url = f'http://127.0.0.1:{self.port}'
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+def _start_mock_lab_server(token: str, req_id: str, package: dict, messages: list[dict], diagnoses: list[dict]):
+    seen_headers: list[dict[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, body: dict):
+            raw = json.dumps(body).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            seen_headers.append(dict(self.headers))
+            if self.headers.get('Authorization') != f'Bearer {token}':
+                return self._send(401, {'error': 'A valid bearer token is required'})
+            path = self.path.split('?')[0]
+            if path == '/v1/health':
+                return self._send(200, {'format': 'factory.lab-mailbox/1', 'role': 'factory'})
+            if path == '/v1/requests':
+                return self._send(200, {'requests': [req_id]})
+            if path == f'/v1/requests/{req_id}/package':
+                return self._send(200, package)
+            if path == f'/v1/requests/{req_id}/messages':
+                return self._send(200, {'messages': messages, 'invalid': []})
+            if path == f'/v1/requests/{req_id}/diagnoses':
+                return self._send(200, {'messages': diagnoses, 'cursor': len(diagnoses)})
+            return self._send(404, {'error': 'Not found'})
+
+    return _MockServer(Handler), seen_headers
+
+
+def _start_mock_rsi_server(
+    operator_token: str,
+    status_payload: dict,
+    run_evidence: dict[str, dict],
+    *,
+    conflict_error: str | None = None,
+):
+    recorded_controls: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, body: dict):
+            raw = json.dumps(body).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split('?')[0]
+            presented = self.headers.get('X-RSI-Operator')
+            authorized = presented == operator_token
+            if path == '/status.json':
+                if presented is not None and not authorized:
+                    return self._send(403, {'error': 'Operator session is invalid.'})
+                return self._send(200, status_payload)
+            if path.startswith('/operator/run-evidence/'):
+                if not authorized:
+                    return self._send(403, {'error': 'Operator access is required.'})
+                rid = path.rsplit('/', 1)[-1]
+                if rid in run_evidence:
+                    return self._send(200, run_evidence[rid])
+                return self._send(404, {'error': 'No current verified run source.'})
+            return self._send(404, {'error': 'Not found'})
+
+        def do_POST(self):  # noqa: N802
+            path = self.path.split('?')[0]
+            host = self.headers.get('Host')
+            origin = self.headers.get('Origin')
+            presented = self.headers.get('X-RSI-Operator')
+            if path != '/operator/orchestration':
+                return self._send(404, {'error': 'Not found'})
+            if presented != operator_token or origin != f'http://{host}':
+                return self._send(403, {'error': 'Operator access is required.'})
+            length = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(length).decode('utf-8'))
+            recorded_controls.append({'origin': origin, 'body': body})
+            if conflict_error:
+                return self._send(409, {'ok': False, 'error': conflict_error})
+            return self._send(200, {'ok': True})
+
+    return _MockServer(Handler), recorded_controls
+
+
+class _StubIntentService:
+    def __init__(self, runs: list[dict], busy: list[str] | None = None):
+        self._runs = runs
+        self._busy = busy or []
+
+    def listing(self):
+        return {'runs': list(self._runs), 'busy': list(self._busy)}
+
+
+class _StubPlannerService:
+    def __init__(self, runs: list[dict], busy: list[str] | None = None):
+        self._runs = runs
+        self._busy = busy or []
+
+    def listing(self):
+        return {'runs': list(self._runs), 'busy': list(self._busy)}
+
+
+class _StubSchedulerService:
+    def __init__(self, runs: list[dict], homes: list[tuple[str, Path, str, dict]], active: list[str] | None = None):
+        self._runs = runs
+        self._home_rows = homes
+        self._active = active or []
+
+    def listing(self):
+        return {'runs': list(self._runs), 'active_controllers': list(self._active)}
+
+    def _homes(self):
+        return list(self._home_rows)
+
+
+def _seed_factory_store_with_report(
+    home: Path,
+    *,
+    task_id: str,
+    run_id: str,
+    req_id: str,
+    release_digest: str,
+    deliver_nodes: list[str] | None = None,
+    valid: bool = True,
+) -> tuple[dict, str]:
+    """Create a real Factory SQLite store with a task, graph, release, lab_request, and lab_report."""
+    home.mkdir(parents=True, exist_ok=True)
+    store = Store(home)
+    try:
+        store.create_task({
+            'task_id': task_id,
+            'objective': 'Test MiMo delivery',
+            'constraints': {},
+            'allowed_effects': ['workspace.read'],
+            'target': 'spark-gb10',
+            'budget': {'max_turns': 20, 'wall_clock_s': 600},
+            'contract_id': 'contract.json',
+            'initial_run_config': {'env': {}},
+            'component_cc': 'engine.build_host_expert_store',
+            'source': {'subpath': 'llama.cpp', 'pre_integration_commit': '9048bad8d6e3a0f9f1726e238e451181c7e02613'},
+        })
+        # Seed sealed release artifact
+        release_doc = {
+            'schema': 'factory.release/1',
+            'engine': {'platform': {'os': 'linux', 'architecture': 'arm64'}},
+            'contract': {'id': task_id, 'sha256': 'c' * 64},
+        }
+        store.put_artifact(
+            task_id,
+            f'release:{release_digest}',
+            json.dumps(release_doc).encode('utf-8'),
+            'application/vnd.factory.release+json',
+            None,
+        )
+
+        package_id = 'pkg-' + release_digest[:12]
+        package_doc = {
+            'schema': 'factory.lab-package/1',
+            'package_id': package_id,
+            'origin': {'task_id': task_id, 'run_id': run_id},
+            'contract': {
+                'id': task_id,
+                'sha256': 'c' * 64,
+                'document': {
+                    'subject': {'engine': {'name': 'llama.cpp', 'revision': '9048bad8d6e3a0f9f1726e238e451181c7e02613'}},
+                    'target': {'profile': 'spark-gb10'},
+                    'workload': {'requests': []},
+                },
+            },
+            'release': {'digest': release_digest, 'document': release_doc},
+            'lab_task': {'purpose': 'Spark A/B evaluation', 'arms': {'changed': {'subject': 'cand'}}, 'extensions': {}},
+            'subjects': {'cand': {'build_attempt_id': 'att-1'}},
+        }
+        store.put_artifact(
+            task_id,
+            f'lab-package:{package_id}',
+            lab_mailbox.canonical(package_doc).encode('utf-8'),
+            'application/json',
+            None,
+        )
+
+        report_body = {
+            'schema': 'factory.lab-report/1',
+            'request_id': req_id,
+            'lab_task_id': 'labtask-1',
+            'package_id': package_id,
+            'contract': {'id': task_id, 'sha256': 'c' * 64},
+            'outcome': 'completed' if valid else 'failed',
+            'verdict': 'pass' if valid else 'fail',
+            'admission': {'decision': 'admitted', 'admission_id': 'adm-001'},
+            'setup': {'started_at': '2026-12-07T18:00:00+00:00', 'ended_at': '2026-12-07T18:01:00+00:00'},
+            'results': [
+                {'test_id': 'speed_128', 'arm': 'changed', 'metric': 'c-ttft', 'value': 123.4, 'unit': 'ms'},
+                {'test_id': 'speed_128', 'arm': 'changed', 'metric': 'c-decode', 'value': 48.2, 'unit': 'tok/s'},
+            ],
+            'checks': [],
+            'not_run': [],
+            'files': [],
+        }
+        report_sha = hashlib.sha256(lab_mailbox.canonical(report_body).encode('utf-8')).hexdigest()
+        envelope = {
+            'schema': lab_mailbox.MESSAGE,
+            'id': 'lab-000001',
+            'seq': 1,
+            'sender': 'lab',
+            'type': 'report',
+            'request_id': req_id,
+            'at': '2026-12-07T18:01:05+00:00',
+            'body': report_body,
+            'files': [],
+        }
+        aid = f'{req_id}:report.json'
+        store.put_artifact(
+            task_id,
+            aid,
+            lab_mailbox.canonical(envelope).encode('utf-8'),
+            'application/json',
+            None,
+        )
+        store.append_observation(
+            task_id,
+            {
+                'obs_id': f'{req_id}:request',
+                'kind': 'lab_request',
+                'values': {'request_id': req_id, 'package_id': package_id, 'release_digest': release_digest, 'state': 'reported'},
+                'source_artifacts': [f'lab-package:{package_id}'],
+            },
+        )
+        store.append_observation(
+            task_id,
+            {
+                'obs_id': f'{req_id}:report',
+                'kind': 'lab_report',
+                'values': {
+                    'request_id': req_id,
+                    'package_id': package_id,
+                    'valid': valid,
+                    'problems': [] if valid else ['Synthetic rejection'],
+                    'verdict': 'pass' if valid else 'fail',
+                    'report_sha256': report_sha,
+                    'results': report_body['results'],
+                    'files': [],
+                },
+                'source_artifacts': [aid],
+            },
+        )
+    finally:
+        store.close()
+    return package_doc, report_sha
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tmp_path):
+    now = time.time()
+    lab_token = 'lab_secret_token_' + 'a' * 32
+    rsi_token = 'b' * 64
+    req_id = 'labreq-' + '1' * 24
+    release_digest = 'd' * 64
+    run_id = 'a1b2c3d4e5f6a1b2c3d4e5f6'
+    intent_id = 'intent-20261207T180000Z-112233'
+    plan_id = 'plan-20261207T180100Z-445566'
+    task_id = 'mimo-mxfp4-spark-improve'
+
+    factory_home = tmp_path / 'sched-home'
+    package_doc, report_sha = _seed_factory_store_with_report(
+        factory_home,
+        task_id=task_id,
+        run_id=run_id,
+        req_id=req_id,
+        release_digest=release_digest,
+    )
+
+    lab_messages = [
+        {
+            'schema': lab_mailbox.MESSAGE,
+            'id': 'factory-000001',
+            'seq': 1,
+            'sender': 'factory',
+            'type': 'request',
+            'request_id': req_id,
+            'at': '2026-12-07T18:00:00+00:00',
+            'body': {'note': 'Run Spark A/B'},
+            'files': [],
+        },
+        {
+            'schema': lab_mailbox.MESSAGE,
+            'id': 'lab-000001',
+            'seq': 1,
+            'sender': 'lab',
+            'type': 'accepted',
+            'request_id': req_id,
+            'at': '2026-12-07T18:00:10+00:00',
+            'body': {},
+            'files': [],
+        },
+        {
+            'schema': lab_mailbox.MESSAGE,
+            'id': 'lab-000002',
+            'seq': 2,
+            'sender': 'lab',
+            'type': 'report',
+            'request_id': req_id,
+            'at': '2026-12-07T18:01:05+00:00',
+            'body': {
+                'schema': 'factory.lab-report/1',
+                'request_id': req_id,
+                'lab_task_id': 'labtask-1',
+                'package_id': package_doc['package_id'],
+                'contract': {'id': task_id, 'sha256': 'c' * 64},
+                'outcome': 'completed',
+                'verdict': 'pass',
+                'admission': {'decision': 'admitted', 'admission_id': 'adm-001'},
+                'setup': {'started_at': '2026-12-07T18:00:00+00:00', 'ended_at': '2026-12-07T18:01:00+00:00'},
+                'results': [{'test_id': 'speed_128', 'arm': 'changed', 'metric': 'c-ttft', 'value': 123.4, 'unit': 'ms'}],
+                'checks': [],
+                'not_run': [],
+                'files': [],
+            },
+            'files': [],
+        },
+    ]
+    lab_diags = [
+        {
+            'id': 'lab-000003',
+            'seq': 3,
+            'sender': 'lab',
+            'type': 'request_diagnosis',
+            'request_id': req_id,
+            'body': {'report_sha256': report_sha, 'question': 'Why did TTFT spike on cold run?'},
+        },
+    ]
+    rsi_status_doc = {
+        'autonomy_level': 'A1',
+        'mode': 'Manual',
+        'orchestration': {
+            'started': True,
+            'mode': 'Manual',
+            'allowance': {'remaining_tokens': 42000},
+            'pending_approvals': [{'key': 'diag-001', 'kind': 'fix'}],
+        },
+        'report_handoffs': [
+            {
+                'receipt_sha256': 'e' * 64,
+                'report_sha256': report_sha,
+                'request_id': req_id,
+                'run_id': run_id,
+                'state': 'assessed',
+                'updated_at': now,
+            },
+        ],
+        'diagnoses': [
+            {
+                'diagnosis_key': 'diag-001',
+                'request_id': req_id,
+                'report_sha256': report_sha,
+                'status': 'awaiting_approval',
+                'updated_at': now,
+            },
+        ],
+        'studio_devices': [{'name': 'spark-gb10', 'online': True}],
+        'debug_path': str(tmp_path / 'secret-host-dir'),
+    }
+
+    lab_server, lab_headers = _start_mock_lab_server(lab_token, req_id, package_doc, lab_messages, lab_diags)
+    rsi_server, rsi_controls = _start_mock_rsi_server(
+        rsi_token,
+        rsi_status_doc,
+        {run_id: {'run_id': run_id, 'events': [{'kind': 'observed', 'note': f'path={tmp_path}'}]}},
+    )
+
+    with lab_server, rsi_server:
+        intent_svc = _StubIntentService(
+            [{'id': intent_id, 'contract_id': task_id, 'state': 'succeeded', 'finished': now - 120}],
+        )
+        planner_svc = _StubPlannerService(
+            [{'id': plan_id, 'intent_run_id': intent_id, 'requirements_id': task_id, 'state': 'succeeded', 'finished': now - 60}],
+        )
+        sched_svc = _StubSchedulerService(
+            [{
+                'run_id': run_id,
+                'task_id': task_id,
+                'source_plan_id': plan_id,
+                'source_intent_id': intent_id,
+                'created_at': now - 30,
+                'controller_running': False,
+                'counts': {'done': 1, 'delivered': True},
+            }],
+            homes=[(run_id, factory_home, task_id, {
+                'source_plan_id': plan_id,
+                'source_intent_id': intent_id,
+                'created_at': now - 30,
+            })],
+        )
+
+        token_file = tmp_path / 'rsi.env'
+        token_file.write_text(f'RSI_OPERATOR_TOKEN={rsi_token}\n', encoding='utf-8')
+
+        app = FastAPI()
+        attach_cockpit_routes(
+            app,
+            intent_service=intent_svc,
+            planner_service=planner_svc,
+            scheduler_service=sched_svc,
+            lab_adapter=LabBridgeAdapter(
+                manager_url=lab_server.url,
+                token=lab_token,
+                custody_export_root=tmp_path / 'custody-exports',
+            ),
+            rsi_adapter=RsiBridgeAdapter(
+                cockpit_url=rsi_server.url,
+                operator_token_file=token_file,
+            ),
+        )
+        client = TestClient(app)
+
+        # 1. Unified snapshot
+        snap_resp = client.get('/api/factory/cockpit/snapshot')
+        assert snap_resp.status_code == 200
+        snap = snap_resp.json()
+        assert snap['schema'] == SCHEMA_SNAPSHOT
+        assert snap['loops']['factory']['status'] == CapabilityStatus.LIVE.value
+        assert snap['loops']['lab']['status'] == CapabilityStatus.LIVE.value
+        assert snap['loops']['rsi']['status'] == CapabilityStatus.LIVE.value
+        assert snap['kpi']['factory']['tlc_pass_rate'] == 1.0
+        assert snap['kpi']['lab']['reported_valid_count'] == 1
+        assert snap['kpi']['lab']['diagnosis_requests'] == 1
+        assert snap['kpi']['rsi']['autonomy_level'] == 'A1'
+        assert snap['kpi']['rsi']['pending_approvals'] == 1
+        assert snap['kpi']['rsi']['codex_tokens_remaining'] == 42000
+        assert len(snap['connections']) == 7
+        assert len(snap['slots']) == 6
+        assert snap['kpi']['ie_per_hour']['window_1h']['delivered_count'] >= 1
+        assert any(h.get('Authorization') == f'Bearer {lab_token}' for h in lab_headers)
+
+        # 2. Cross-loop lineage lookup by every anchor type
+        for ref in (intent_id, plan_id, run_id, req_id, release_digest[:12], report_sha):
+            lin_resp = client.get(f'/api/factory/cockpit/lineage/{ref}')
+            assert lin_resp.status_code == 200, f'Lineage lookup failed for {ref}'
+            lin = lin_resp.json()
+            assert lin['schema'] == SCHEMA_LINEAGE
+            assert lin['intent_run_id'] == intent_id
+            assert lin['plan_id'] == plan_id
+            assert lin['scheduler_run_id'] == run_id
+            assert len(lin['lab_requests']) == 1
+            assert len(lin['rsi_handoffs']) == 1
+            assert len(lin['diagnoses']) == 1
+            assert len(lin['timeline']) >= 5
+
+        # 3. Lab requests list & detail (including rendered markdown)
+        lab_list_resp = client.get('/api/factory/cockpit/lab/requests')
+        assert lab_list_resp.status_code == 200
+        assert lab_list_resp.json()['requests'][0]['request_id'] == req_id
+
+        lab_detail_resp = client.get(f'/api/factory/cockpit/lab/requests/{req_id}')
+        assert lab_detail_resp.status_code == 200
+        detail = lab_detail_resp.json()
+        assert detail['request_id'] == req_id
+        assert detail['state'] == 'reported'
+        assert detail['admission']['admission_id'] == 'adm-001'
+        assert len(detail['diagnoses']) == 1
+        assert isinstance(detail['report_markdown'], str) and 'Summary and scope' in detail['report_markdown']
+
+        # 4. Custody export & archive download
+        origin_headers = {'Origin': 'http://127.0.0.1:5175'}
+        export_resp = client.post(
+            f'/api/factory/cockpit/lab/requests/{req_id}/export-custody',
+            headers=origin_headers,
+        )
+        assert export_resp.status_code == 200, export_resp.text
+        exported = export_resp.json()
+        assert exported['request_id'] == req_id
+        assert exported['valid'] is True
+        assert 'receipt.json' in exported['files']
+        assert 'report.md' in exported['files']
+        dl_resp = client.get(exported['download_url'])
+        assert dl_resp.status_code == 200
+        with tarfile.open(fileobj=io.BytesIO(dl_resp.content), mode='r:gz') as tar:
+            names = tar.getnames()
+            assert f'{req_id}/receipt.json' in names
+            assert f'{req_id}/report.md' in names
+
+        # 5. RSI status, run evidence, and orchestration proxy
+        rsi_st_resp = client.get('/api/factory/cockpit/rsi/status')
+        assert rsi_st_resp.status_code == 200
+        assert rsi_st_resp.json()['operator_configured'] is True
+
+        ev_resp = client.get(f'/api/factory/cockpit/rsi/run-evidence/{run_id}')
+        assert ev_resp.status_code == 200
+        assert ev_resp.json()['status'] == CapabilityStatus.LIVE.value
+
+        orch_payload = {
+            'action': 'reply',
+            'expected': None,
+            'key': 'diag-001',
+            'kind': 'fix',
+            'approval': 'f' * 64,
+            'text': 'approve',
+        }
+        orch_resp = client.post(
+            '/api/factory/cockpit/rsi/orchestration',
+            json=orch_payload,
+            headers=origin_headers,
+        )
+        assert orch_resp.status_code == 200, orch_resp.text
+        assert orch_resp.json()['ok'] is True
+        assert len(rsi_controls) == 1
+        assert rsi_controls[0]['origin'] == rsi_server.url
+        assert rsi_controls[0]['body']['action'] == 'reply'
+
+        # 6. Strict zero-leak check across all responses (tokens & host paths must NEVER appear)
+        for resp in (snap_resp, lab_list_resp, lab_detail_resp, export_resp, rsi_st_resp, ev_resp, orch_resp):
+            body_text = resp.text
+            assert lab_token not in body_text
+            assert rsi_token not in body_text
+            assert str(tmp_path) not in body_text
+
+
+def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
+    # Ensure env vars don't point to external services during offline test
+    for var in (
+        'FACTORY_LAB_MANAGER_URL',
+        'FACTORY_LAB_MAILBOX',
+        'FACTORY_LAB_TOKEN',
+        'FACTORY_LAB_TOKEN_FILE',
+        'RSI_COCKPIT_URL',
+        'RSI_OPERATOR_TOKEN',
+        'RSI_OPERATOR_TOKEN_FILE',
+        'RSI_OPERATIONS_DIR',
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Complete offline (Mac local dev with no Lab or RSI)
+    app_off = FastAPI()
+    attach_cockpit_routes(
+        app_off,
+        intent_service=_StubIntentService([]),
+        planner_service=_StubPlannerService([]),
+        scheduler_service=_StubSchedulerService([], homes=[]),
+        lab_adapter=LabBridgeAdapter(manager_url='http://127.0.0.1:1', timeout=0.3),
+        rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', timeout=0.3),
+    )
+    client_off = TestClient(app_off)
+    snap_off = client_off.get('/api/factory/cockpit/snapshot')
+    assert snap_off.status_code == 200
+    body_off = snap_off.json()
+    assert body_off['loops']['factory']['status'] == CapabilityStatus.LIVE.value
+    assert body_off['loops']['lab']['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
+    assert body_off['loops']['rsi']['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
+    assert client_off.get('/api/factory/cockpit/rsi/status').json()['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
+    assert client_off.get('/api/factory/cockpit/lab/requests').json()['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
+
+    # 2. Partial file fallback: offline HTTP -> local Mailbox dir + local RSI_OPERATIONS_DIR/view/*.json
+    mb_dir = tmp_path / 'local-mailbox'
+    mb = lab_mailbox.Mailbox(mb_dir)
+    req_id = 'labreq-' + '2' * 24
+    mb.open_request(req_id, {
+        'schema': 'factory.lab-package/1',
+        'package_id': 'pkg-local',
+        'origin': {'task_id': 'local-task', 'run_id': 'run-local'},
+        'release': {'digest': 'a' * 64},
+    })
+    mb.post(req_id, 'factory', 'request', {'note': 'queued locally'})
+
+    rsi_ops = tmp_path / 'rsi-ops'
+    (rsi_ops / 'view').mkdir(parents=True)
+    (rsi_ops / 'sessions').mkdir(parents=True)
+    (rsi_ops / 'view' / 'status.json').write_text(
+        json.dumps({'autonomy_level': 'A1', 'mode': 'Manual', 'orchestration': {'started': True}}),
+        encoding='utf-8',
+    )
+    (rsi_ops / 'sessions' / 'run-local.jsonl').write_text(
+        json.dumps({'event': 'diagnosis', 'finding': 'cached fallback'}) + '\n',
+        encoding='utf-8',
+    )
+
+    app_fb = FastAPI()
+    attach_cockpit_routes(
+        app_fb,
+        intent_service=_StubIntentService([]),
+        planner_service=_StubPlannerService([]),
+        scheduler_service=_StubSchedulerService([], homes=[]),
+        lab_adapter=LabBridgeAdapter(manager_url='http://127.0.0.1:1', mailbox_dir=mb_dir, timeout=0.3),
+        rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', operations_dir=rsi_ops, timeout=0.3),
+    )
+    client_fb = TestClient(app_fb)
+    snap_fb = client_fb.get('/api/factory/cockpit/snapshot').json()
+    assert snap_fb['loops']['lab']['status'] == CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+    assert snap_fb['loops']['lab']['source'] == 'local_mailbox'
+    assert snap_fb['loops']['lab']['summary']['queue_depth'] == 1
+    assert snap_fb['loops']['rsi']['status'] == CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+    assert snap_fb['loops']['rsi']['source'] == 'rsi_operations_dir'
+
+    ev_fb = client_fb.get('/api/factory/cockpit/rsi/run-evidence/run-local')
+    assert ev_fb.status_code == 200
+    assert ev_fb.json()['status'] == CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+    assert ev_fb.json()['evidence']['entries'][0]['finding'] == 'cached fallback'
+
+
+def test_multi_delivery_ie_per_hour_and_extension_slots_and_security(tmp_path):
+    now = 1_765_000_000.0
+    deliveries = [
+        build_delivery_record(
+            delivery_id='run1:deliver_1', node_id='deliver_1', candidate_id='C1',
+            run_id='run1', delivered_at=now - 600, valid=True, verdict='pass',
+        ),
+        build_delivery_record(
+            delivery_id='run1:deliver_2', node_id='deliver_2', candidate_id='C2',
+            run_id='run1', delivered_at=now - 1200, valid=False, verdict='fail',
+        ),
+        build_delivery_record(
+            delivery_id='run1:deliver_3', node_id='deliver_3', candidate_id='C3',
+            run_id='run1', delivered_at=now - 5 * 3600, valid=True, verdict='pass',
+        ),
+    ]
+    ie = compute_ie_per_hour(deliveries, now_ts=now)
+    assert ie['window_1h']['delivered_count'] == 2
+    assert ie['window_1h']['valid_count'] == 1
+    assert ie['window_1h']['ie_per_hour'] == 2.0
+    assert ie['window_24h']['delivered_count'] == 3
+    assert ie['window_24h']['valid_count'] == 2
+    assert ie['window_24h']['winning_count'] == 2
+    assert ie['multi_delivery_runs'] == 1
+
+    # Slots contract & dynamic promotion + security gates
+    registry = SlotRegistry()
+    rsi_token = 'c' * 64
+    rsi_server, _ = _start_mock_rsi_server(
+        rsi_token,
+        {'autonomy_level': 'A1'},
+        {},
+        conflict_error='Mode changed. Refresh and retry.',
+    )
+
+    with rsi_server:
+        app = FastAPI()
+        attach_cockpit_routes(
+            app,
+            slot_registry=registry,
+            lab_adapter=LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'missing'),
+            rsi_adapter=RsiBridgeAdapter(cockpit_url=rsi_server.url, operator_token=rsi_token),
+        )
+        client = TestClient(app)
+
+        slots_resp = client.get('/api/factory/cockpit/slots')
+        assert slots_resp.status_code == 200
+        slots_body = slots_resp.json()
+        assert slots_body['schema'] == SCHEMA_SLOTS
+        assert slots_body['count'] == 6
+        expected_ids = {
+            'factory.multi_delivery_feed',
+            'lab.autonomous_daemon',
+            'lab.general_benchmark_validator',
+            'rsi.approved_fix_to_iteration',
+            'rsi.a2_a4_factory_writeback',
+            'rsi.diagnosis_reply_to_lab',
+        }
+        assert {s['id'] for s in slots_body['slots']} == expected_ids
+
+        # Planned slot invocation returns standardized 501
+        ok_origin = {'Origin': 'http://127.0.0.1:5175'}
+        res_501 = client.post(
+            '/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke',
+            json={'action': 'create_child'},
+            headers=ok_origin,
+        )
+        assert res_501.status_code == 501
+        body_501 = res_501.json()
+        assert body_501['schema'] == SCHEMA_SLOT_RESULT
+        assert body_501['implemented'] is False
+        assert body_501['status'] == CapabilityStatus.PLANNED_SLOT.value
+        assert body_501['contract_schema'] == 'software-factory-rsi/factory-writeback/1'
+        assert len(body_501['prerequisites']) >= 1
+
+        # Unknown slot returns 404
+        assert client.post('/api/factory/cockpit/slots/unknown.slot/invoke', json={}, headers=ok_origin).status_code == 404
+
+        # Promoting a slot dynamically makes it immediately invocable
+        registry.register_handler(
+            'factory.multi_delivery_feed',
+            lambda payload, _ctx: {'accepted_candidates': payload.get('candidates', [])},
+        )
+        res_200 = client.post(
+            '/api/factory/cockpit/slots/factory.multi_delivery_feed/invoke',
+            json={'candidates': ['C1', 'C2']},
+            headers=ok_origin,
+        )
+        assert res_200.status_code == 200
+        assert res_200.json()['implemented'] is True
+        assert res_200.json()['result']['accepted_candidates'] == ['C1', 'C2']
+
+        # Upstream 409 conflict on RSI orchestration passes through without leaking token
+        conflict_resp = client.post(
+            '/api/factory/cockpit/rsi/orchestration',
+            json={'action': 'mode', 'expected': None, 'mode': 'Manual', 'modeVersion': 'v1'},
+            headers=ok_origin,
+        )
+        assert conflict_resp.status_code == 409
+        assert rsi_token not in conflict_resp.text
+
+        # Bad Origin rejected with 403 on all POST routes
+        bad_origin = {'Origin': 'https://evil.example'}
+        assert client.post('/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke', json={}, headers=bad_origin).status_code == 403
+        assert client.post('/api/factory/cockpit/rsi/orchestration', json={'action': 'start'}, headers=bad_origin).status_code == 403
+        assert client.post('/api/factory/cockpit/lab/requests/labreq-1111111111111111/export-custody', headers=bad_origin).status_code == 403
+
+        # Invalid / path traversal IDs rejected
+        assert client.get('/api/factory/cockpit/lineage/..%2Fetc%2Fpasswd').status_code in {400, 404}
+        assert client.get('/api/factory/cockpit/lab/custody/..%2Fsecret/download').status_code in {400, 404}
+        assert client.get('/api/factory/cockpit/rsi/run-evidence/..%2Fsecret').status_code in {400, 404}
+
+
+def test_web_channel_app_mounts_cockpit_routes():
+    from jiuwenswarm.gateway.channel_manager.web import web_channel_app
+
+    class _DummyChannel:
+        container_file_client = None
+
+    app = FastAPI()
+    web_channel_app.register_http_routes(app, _DummyChannel())
+    paths = {getattr(route, 'path', None) for route in app.routes}
+    expected = {
+        '/api/factory/cockpit/snapshot',
+        '/api/factory/cockpit/lineage/{ref_id}',
+        '/api/factory/cockpit/lab/requests',
+        '/api/factory/cockpit/lab/requests/{req_id}',
+        '/api/factory/cockpit/lab/requests/{req_id}/export-custody',
+        '/api/factory/cockpit/lab/custody/{export_id}/download',
+        '/api/factory/cockpit/rsi/status',
+        '/api/factory/cockpit/rsi/run-evidence/{run_id}',
+        '/api/factory/cockpit/rsi/orchestration',
+        '/api/factory/cockpit/slots',
+        '/api/factory/cockpit/slots/{slot_id}/invoke',
+    }
+    assert expected <= paths
+    assert isinstance(app.state.factory_cockpit_service, FactoryCockpitService)
