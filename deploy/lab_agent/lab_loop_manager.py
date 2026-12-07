@@ -56,6 +56,87 @@ M2_REQ_ROUTE = re.compile(
 )
 RUN_ROUTE = re.compile(r"^/v1/runs/(?P<id>[A-Za-z0-9._-]+)$")
 
+# Shared vocabulary mapping aligned with RSI-Lab integration brief (one unified term per measurement + boundary).
+SHARED_VOCABULARY = {
+    "decode": {
+        "unified_term": "decode_rate",
+        "default_unit": "tokens/s",
+        "default_timing_source": "client_stream_tokens",
+        "default_boundary": "client_stream_first_to_last_token",
+        "default_memory_pool": None,
+    },
+    "decode_rate": {
+        "unified_term": "decode_rate",
+        "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.predicted_per_second",
+        "default_boundary": "server_decode_after_first_token",
+        "default_memory_pool": None,
+    },
+    "decode_tokens_per_second": {
+        "unified_term": "decode_rate",
+        "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.predicted_per_second",
+        "default_boundary": "server_decode_after_first_token",
+        "default_memory_pool": None,
+    },
+    "prefill": {
+        "unified_term": "prefill_rate",
+        "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.prompt_per_second",
+        "default_boundary": "server_prompt_eval",
+        "default_memory_pool": None,
+    },
+    "prefill_rate": {
+        "unified_term": "prefill_rate",
+        "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.prompt_per_second",
+        "default_boundary": "server_prompt_eval",
+        "default_memory_pool": None,
+    },
+    "prefill_tokens_per_second": {
+        "unified_term": "prefill_rate",
+        "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.prompt_per_second",
+        "default_boundary": "server_prompt_eval",
+        "default_memory_pool": None,
+    },
+    "ttft": {
+        "unified_term": "ttft",
+        "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "server_prompt_eval_ms",
+        "default_memory_pool": None,
+    },
+    "ttft_ms": {
+        "unified_term": "ttft",
+        "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "server_prompt_eval_ms",
+        "default_memory_pool": None,
+    },
+    "client_ttft_ms": {
+        "unified_term": "ttft",
+        "default_unit": "ms",
+        "default_timing_source": "client_stream_first_token",
+        "default_boundary": "client_request_to_first_token",
+        "default_memory_pool": None,
+    },
+    "whole_request_latency": {
+        "unified_term": "whole_request_latency",
+        "default_unit": "ms",
+        "default_timing_source": "client_whole_request_fallback",
+        "default_boundary": "client_whole_request_elapsed_ms",
+        "default_memory_pool": None,
+    },
+    "peak_memory": {
+        "unified_term": "peak_memory",
+        "default_unit": "bytes",
+        "default_timing_source": "container_cgroup_v2",
+        "default_boundary": "container_cgroup_memory_peak",
+        "default_memory_pool": None,
+    },
+}
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -63,6 +144,345 @@ def utc_now() -> str:
 
 def factory_run_id(source_home: str, task_id: str) -> str:
     return hashlib.sha256(f"{source_home}\0{task_id}".encode()).hexdigest()[:24]
+
+
+class MeasurementIndex:
+    """Rebuildable SQLite measurement index over immutable Factory Store reports."""
+
+    def __init__(self, db_path: Path, factory_home: Path):
+        self.db_path = db_path
+        self.factory_home = factory_home
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_schema(self):
+        with self._lock, self._connect() as db:
+            cols = {row[1]: row for row in db.execute("PRAGMA table_info(measurements)").fetchall()}
+            required_cols = {"timing_source", "aggregation", "sample_count", "measurement_status"}
+            if cols and (not required_cols.issubset(cols) or cols.get("value", (None, None, None, 0))[3] == 1):
+                db.execute("DROP TABLE measurements")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS measurements (
+                    id TEXT PRIMARY KEY,
+                    unified_metric TEXT NOT NULL,
+                    original_metric TEXT NOT NULL,
+                    value REAL,
+                    unit TEXT NOT NULL,
+                    timing_source TEXT,
+                    boundary TEXT,
+                    memory_pool TEXT,
+                    aggregation TEXT,
+                    sample_count INTEGER,
+                    measurement_status TEXT NOT NULL DEFAULT 'measured',
+                    arm TEXT NOT NULL,
+                    test_id TEXT NOT NULL,
+                    workload TEXT,
+                    model TEXT,
+                    hardware TEXT,
+                    target_id TEXT,
+                    target_profile TEXT,
+                    environment TEXT,
+                    protocol TEXT,
+                    baseline TEXT,
+                    engine_revision TEXT,
+                    release_digest TEXT,
+                    admitted_release_digest TEXT,
+                    launch_digest TEXT,
+                    outcome TEXT,
+                    factory_run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    report_sha256 TEXT NOT NULL,
+                    report_pointer TEXT NOT NULL,
+                    supporting_files_json TEXT NOT NULL,
+                    samples_json TEXT,
+                    recorded_at TEXT NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_meas_unified ON measurements(unified_metric, workload, model, hardware)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_meas_req ON measurements(request_id, factory_run_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_meas_pool ON measurements(unified_metric, memory_pool, boundary)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_meas_status ON measurements(unified_metric, measurement_status, boundary)")
+
+    def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
+        report_aid = f"{request_id}:report.json"
+        try:
+            rep_art = store.read_artifact(task_id, report_aid)
+            envelope = json.loads((self.factory_home / rep_art["location"]).read_bytes().decode("utf-8"))
+        except Exception:
+            return 0
+        body = envelope.get("body")
+        if not isinstance(body, dict) or body.get("schema") != "factory.lab-report/1":
+            return 0
+
+        report_sha = rep_art["sha256"]
+        f_run_id = factory_run_id(str(self.factory_home), task_id)
+        pkg_id = body.get("package_id")
+        pkg = {}
+        if pkg_id:
+            try:
+                pkg = json.loads(store.artifact_bytes(task_id, f"lab-package:{pkg_id}").decode("utf-8"))
+            except Exception:
+                pkg = {}
+        contract_doc = ((pkg.get("contract") or {}).get("document")) or {}
+        target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
+        target_id = ((body.get("lab") or {}).get("name")) or ""
+        hardware = f"{target_id}/{target_profile}" if target_id and target_profile else (target_id or target_profile)
+        protocol = json.dumps(((contract_doc.get("measurement") or {}).get("protocol")) or {}, sort_keys=True, separators=(",", ":"))
+        baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
+        baseline = ",".join(baseline_arms) if baseline_arms else None
+        engine_cfg = ((contract_doc.get("subject") or {}).get("engine")) or {}
+        engine_rev = f"{engine_cfg.get('name', '')}@{engine_cfg.get('revision', '')}".strip("@") or None
+        release_digest = ((pkg.get("release") or {}).get("digest")) or None
+        admission = body.get("admission") or {}
+        admitted_release_digest = admission.get("release_digest")
+        launch_digest = admission.get("launch_digest")
+
+        supporting_files = []
+        telemetry = {}
+        measurement_record = {}
+        with sqlite3.connect(self.factory_home / "factory.sqlite") as fdb:
+            frows = fdb.execute(
+                "SELECT artifact_id, sha256, size, media_type, location FROM artifacts WHERE task_id=? AND artifact_id LIKE ?",
+                (task_id, f"{request_id}:file:%"),
+            ).fetchall()
+        for aid, sha, sz, mtype, loc in frows:
+            fname = aid.split(":")[-1]
+            supporting_files.append({"name": fname, "artifact_id": aid, "sha256": sha, "size": sz, "media_type": mtype})
+            if fname == "spark-telemetry.json":
+                try:
+                    telemetry = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
+                except Exception:
+                    telemetry = {}
+            elif fname == "measurement-record.json":
+                try:
+                    rec_doc = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
+                    if isinstance(rec_doc, dict) and rec_doc.get("schema") == "factory.lab-measurement-record/1":
+                        measurement_record = rec_doc
+                except Exception:
+                    measurement_record = {}
+
+        semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
+        exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
+        run_ctx = measurement_record.get("run_context") if isinstance(measurement_record.get("run_context"), dict) else {}
+        model = run_ctx.get("model") or telemetry.get("model") or exec_info.get("pack_dir_mounted") or ((contract_doc.get("subject") or {}).get("model") or {}).get("name")
+        env_parts = [exec_info.get("execution_mode"), telemetry.get("host"), exec_info.get("image_id", "")[:19] if exec_info.get("image_id") else None]
+        environment = run_ctx.get("environment") or "|".join([p for p in env_parts if p]) or ((body.get("setup") or {}).get("runner")) or None
+        if run_ctx.get("baseline") is not None:
+            baseline = run_ctx.get("baseline")
+        workload_tool = ((contract_doc.get("workload") or {}).get("tool")) or ""
+
+        count = 0
+        recorded_at = envelope.get("at") or utc_now()
+        supporting_files_json = json.dumps(supporting_files, sort_keys=True)
+        body_results = body.get("results") or []
+
+        def _upsert_row(
+            row_id: str, unified: str, orig_metric: str, val: float | None, unit: str,
+            timing_source: str | None, boundary: str | None, memory_pool: str | None,
+            aggregation: str | None, sample_count: int, measurement_status: str,
+            arm: str, test_id: str, workload: str | None, pointer: str, samples_obj,
+        ):
+            db.execute(
+                """
+                INSERT OR REPLACE INTO measurements (
+                    id, unified_metric, original_metric, value, unit, timing_source, boundary, memory_pool,
+                    aggregation, sample_count, measurement_status,
+                    arm, test_id, workload, model, hardware, target_id, target_profile,
+                    environment, protocol, baseline, engine_revision, release_digest,
+                    admitted_release_digest, launch_digest, outcome, factory_run_id,
+                    task_id, request_id, report_sha256, report_pointer,
+                    supporting_files_json, samples_json, recorded_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
+                    aggregation, sample_count, measurement_status,
+                    arm, test_id, workload, model, hardware,
+                    target_id, target_profile, environment, protocol, baseline, engine_rev,
+                    release_digest, admitted_release_digest, launch_digest, body.get("outcome"),
+                    f_run_id, task_id, request_id, report_sha, pointer,
+                    supporting_files_json,
+                    json.dumps(samples_obj) if samples_obj is not None else None,
+                    recorded_at,
+                ),
+            )
+
+        rec_entries = measurement_record.get("measurements")
+        if isinstance(rec_entries, list) and rec_entries:
+            for rec in rec_entries:
+                if not isinstance(rec, dict) or not rec.get("original_metric"):
+                    continue
+                orig_metric = str(rec["original_metric"])
+                vocab = SHARED_VOCABULARY.get(orig_metric, {})
+                unified = str(rec.get("unified_metric") or vocab.get("unified_term") or orig_metric)
+                unit = str(rec.get("unit") or vocab.get("default_unit") or "unit")
+                m_status = str(rec.get("measurement_status") or "measured")
+                raw_val = rec.get("value")
+                val = float(raw_val) if (m_status == "measured" and isinstance(raw_val, (int, float))) else None
+                timing_source = rec.get("timing_source")
+                boundary = rec.get("boundary")
+                memory_pool = rec.get("memory_pool") if "memory_pool" in rec else vocab.get("default_memory_pool")
+                aggregation = rec.get("aggregation")
+                sample_count = int(rec.get("sample_count") or 0)
+                arm = str(rec.get("arm") or "")
+                test_id = str(rec.get("test_id") or "")
+                workload = rec.get("workload")
+                pointer = str(rec.get("report_pointer") or "")
+                samples_obj = None
+                if pointer.startswith("/body/results/"):
+                    try:
+                        r_idx = int(pointer.rsplit("/", 1)[-1])
+                        if 0 <= r_idx < len(body_results) and isinstance(body_results[r_idx], dict):
+                            samples_obj = body_results[r_idx].get("samples")
+                    except (ValueError, IndexError):
+                        samples_obj = None
+                    row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
+                else:
+                    row_id = hashlib.sha256(
+                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
+                    ).hexdigest()[:32]
+                _upsert_row(
+                    row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
+                    aggregation, sample_count, m_status, arm, test_id, workload, pointer, samples_obj,
+                )
+                count += 1
+            return count
+
+        loop_ext = ((contract_doc.get("extensions") or {}).get("factory.lab-loop")) or {}
+        deviations_text = str((body.get("sections") or {}).get("deviations") or "").lower()
+        is_legacy_sim = (
+            exec_info.get("execution_mode") == "simulated_failure"
+            or bool(loop_ext.get("simulate_failure"))
+            or "simulated failure" in deviations_text
+        )
+        for idx, row in enumerate(body_results):
+            if not isinstance(row, dict) or "metric" not in row:
+                continue
+            orig_metric = str(row["metric"])
+            raw_val = row.get("value")
+            if raw_val is None and isinstance(row.get("samples"), list) and row["samples"]:
+                raw_val = row["samples"][0]
+            if not is_legacy_sim and not isinstance(raw_val, (int, float)):
+                continue
+
+            sem = semantics_map.get(orig_metric) if isinstance(semantics_map.get(orig_metric), dict) else {}
+            vocab = SHARED_VOCABULARY.get(orig_metric, {})
+            unified = sem.get("unified_term") or vocab.get("unified_term") or orig_metric
+            unit = str(row.get("unit") or sem.get("unit") or vocab.get("default_unit") or "unit")
+            memory_pool = sem.get("memory_pool") if "memory_pool" in sem else vocab.get("default_memory_pool")
+            samples_list = row.get("samples") if isinstance(row.get("samples"), list) else None
+
+            if is_legacy_sim:
+                m_status = "simulated"
+                val = None
+                timing_source = None
+                boundary = None
+                aggregation = None
+                sample_count = 0
+                samples_list = None
+            else:
+                m_status = "measured"
+                val = float(raw_val)
+                timing_source = sem.get("timing_source") or vocab.get("default_timing_source")
+                boundary = sem.get("boundary") or vocab.get("default_boundary")
+                sample_count = len(samples_list) if samples_list is not None else 1
+                aggregation = row.get("statistic") or ("max" if orig_metric == "peak_memory" else ("single" if sample_count == 1 else "median"))
+
+            req_tag = row.get("request") or ""
+            workload = f"{workload_tool}:{req_tag}" if workload_tool and req_tag else (req_tag or workload_tool or None)
+            pointer = f"/body/results/{idx}"
+            row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
+            _upsert_row(
+                row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
+                aggregation, sample_count, m_status,
+                str(row.get("arm") or ""), str(row.get("test_id") or ""), workload, pointer, samples_list,
+            )
+            count += 1
+        return count
+
+    def rebuild_from_store(self) -> dict:
+        """Rebuild the entire SQLite index deterministically from immutable Factory artifacts."""
+        started = datetime.now(timezone.utc)
+        indexed_reports = 0
+        indexed_rows = 0
+        with self._lock, self._connect() as db:
+            db.execute("DELETE FROM measurements")
+            if (self.factory_home / "factory.sqlite").is_file():
+                with sqlite3.connect(self.factory_home / "factory.sqlite") as fdb:
+                    obs_rows = fdb.execute(
+                        "SELECT task_id, obs_id FROM observations WHERE kind='lab_report' ORDER BY rowid"
+                    ).fetchall()
+                with Store(self.factory_home) as store:
+                    for task_id, obs_id in obs_rows:
+                        m = re.fullmatch(r"(labreq-[a-f0-9]{16,64}):report", obs_id or "")
+                        if not m:
+                            continue
+                        n = self._index_single_report(db, store, task_id, m.group(1))
+                        if n > 0:
+                            indexed_reports += 1
+                            indexed_rows += n
+        elapsed_ms = round((datetime.now(timezone.utc) - started).total_seconds() * 1000.0, 2)
+        return {
+            "status": "rebuilt",
+            "db_path": str(self.db_path),
+            "factory_home": str(self.factory_home),
+            "reports_indexed": indexed_reports,
+            "measurements_indexed": indexed_rows,
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def index_request(self, task_id: str, request_id: str) -> int:
+        with self._lock, self._connect() as db, Store(self.factory_home) as store:
+            return self._index_single_report(db, store, task_id, request_id)
+
+    def query(self, params: dict[str, str]) -> dict:
+        clauses = []
+        args = []
+        metric = params.get("metric") or params.get("unified_metric")
+        if metric:
+            clauses.append("(unified_metric = ? OR original_metric = ?)")
+            args.extend([metric, metric])
+        m_status = params.get("measurement_status") or params.get("status")
+        if m_status:
+            clauses.append("measurement_status = ?")
+            args.append(m_status)
+        for col in (
+            "timing_source", "boundary", "memory_pool", "aggregation", "arm", "workload",
+            "model", "hardware", "target_id", "target_profile", "protocol", "baseline",
+            "outcome", "request_id", "task_id", "release_digest",
+        ):
+            if col in params and params[col] != "":
+                clauses.append(f"{col} = ?")
+                args.append(params[col])
+        if params.get("run_id"):
+            clauses.append("factory_run_id = ?")
+            args.append(params["run_id"])
+        limit = min(max(int(params.get("limit", "100")), 1), 1000)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM measurements {where} ORDER BY recorded_at DESC, id ASC LIMIT ?"
+        args.append(limit)
+        with self._lock, self._connect() as db:
+            rows = [dict(r) for r in db.execute(sql, args).fetchall()]
+        for r in rows:
+            r["supporting_files"] = json.loads(r.pop("supporting_files_json"))
+            raw_s = r.pop("samples_json")
+            r["samples"] = json.loads(raw_s) if raw_s else None
+        return {
+            "schema": "lab-loop.measurements/1",
+            "db_path": str(self.db_path),
+            "count": len(rows),
+            "filters": params,
+            "measurements": rows,
+        }
 
 
 class NSparkLabManager:
@@ -74,6 +494,7 @@ class NSparkLabManager:
         self.contracts_dir = self.factory_home / "contracts"
         self.contracts_dir.mkdir(parents=True, exist_ok=True)
         self.state_file = self.factory_home.parent / "manager-runs.json"
+        self.index_db_path = self.factory_home.parent / "measurement-index.sqlite"
         self.rsi_token_file = Path(self.config["rsi_token_file"]).expanduser()
         self.factory_token_file = Path(self.config["factory_token_file"]).expanduser()
         self._lock = threading.RLock()
@@ -101,6 +522,8 @@ class NSparkLabManager:
         self.runs: dict[str, dict] = {}
         self.req_to_target: dict[str, str] = {}
         self._load_state()
+        self.index = MeasurementIndex(self.index_db_path, self.factory_home)
+        self.index.rebuild_from_store()
 
     def _load_state(self):
         if self.state_file.exists():
@@ -270,6 +693,7 @@ class NSparkLabManager:
         return {
             "schema": "lab-loop.targets/1",
             "factory_home": str(self.factory_home),
+            "measurement_index_db": str(self.index_db_path),
             "allow_spillover": self.registry.allow_spillover,
             "targets": [self.probe_target(tid) for tid in self.targets_cfg],
         }
@@ -305,9 +729,10 @@ class NSparkLabManager:
             "measurement": {
                 "primary": "decode_tokens_per_second",
                 "metrics": {
-                    "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode throughput across live prompts."},
-                    "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prefill throughput across live prompts."},
-                    "ttft_ms": {"unit": "ms", "better": "lower", "how": "Median prompt evaluation latency before first token."},
+                    "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
+                    "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
+                    "ttft_ms": {"unit": "ms", "better": "lower", "how": "Median prompt evaluation latency before first token (unified: ttft)."},
+                    "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
                 },
                 "protocol": {"repeats": 1, "order": "sequential"},
             },
@@ -386,6 +811,12 @@ class NSparkLabManager:
         task_id, target_id, contract_id = (record[k] for k in ("task_id", "target_id", "contract_id"))
         purpose, proposal_id, hypothesis_id = (record[k] for k in ("purpose", "proposal_id", "hypothesis_id"))
         lab_loop_ext = dict(payload.get("lab_loop_ext") or {})
+        for key in (
+            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts",
+            "min_decode_tps", "model_path", "llama_server", "context", "engine_id", "engine_revision",
+        ):
+            if key in payload and key not in lab_loop_ext:
+                lab_loop_ext[key] = payload[key]
         profile = self.targets_cfg[target_id].get("profile", "spark-gb10")
         contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
         try:
@@ -487,6 +918,7 @@ class NSparkLabManager:
                 store.advance_decision(task_id, 0, dict(action={"type": "accept" if accepted else "reject"},
                                                        evidence_ids=[collected["evidence_id"]],
                                                        reason_for_change=summary))
+            indexed = self.index.index_request(task_id, request_id)
             instructions = record.get("_instructions", {})
             question = instructions.get("diagnosis_question")
             diagnosis = record.get("diagnosis_request")
@@ -499,7 +931,8 @@ class NSparkLabManager:
             self._update_run(run_id, state="reported", outcome=body.get("outcome"), summary=summary,
                              report_valid=valid, report_sha256=report_sha, problems=collected["problems"],
                              results=body.get("results", []), checks=body.get("checks", []),
-                             files=body.get("files", []), diagnosis_request=diagnosis, error=None)
+                             files=body.get("files", []), indexed_measurements=indexed,
+                             diagnosis_request=diagnosis, error=None)
 
     def _work_experiments(self, publish):
         while not self._stop.is_set():
@@ -693,6 +1126,7 @@ def make_handler(manager: NSparkLabManager):
                         self._send_json(200, {
                             "status": "ok",
                             "factory_home": str(manager.factory_home),
+                            "measurement_index_db": str(manager.index_db_path),
                             "enabled_targets": manager.enabled_target_ids(),
                             "total_targets": len(manager.targets_cfg),
                         })
@@ -715,6 +1149,13 @@ def make_handler(manager: NSparkLabManager):
                     if path == "/v1/targets":
                         self._send_json(200, manager.list_targets())
                         return
+                    if path == "/v1/dictionary":
+                        self._send_json(200, {"schema": "lab-loop.dictionary/1", "terms": SHARED_VOCABULARY})
+                        return
+                    if path == "/v1/measurements":
+                        params = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+                        self._send_json(200, manager.index.query(params))
+                        return
                     if path == "/v1/runs":
                         self._send_json(200, {"runs": manager.list_runs()})
                         return
@@ -726,6 +1167,9 @@ def make_handler(manager: NSparkLabManager):
 
                 if method == "POST":
                     body = self._read_json()
+                    if path == "/v1/measurements/rebuild":
+                        self._send_json(200, manager.index.rebuild_from_store())
+                        return
                     if path == "/v1/experiments":
                         self._send_json(200, manager.submit_experiment(body))
                         return

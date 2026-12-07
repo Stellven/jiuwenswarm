@@ -156,6 +156,43 @@ with the same mailbox endpoint and Factory role token, independently of Schedule
 For one run home, use `--home <run-home>`. The collector writes into the existing
 Factory store so RSI can observe results there.
 
+### Measurement index, shared vocabulary, and N-Spark deployment
+
+The gateway (`lab_loop_manager.py`) maintains a rebuildable SQLite measurement
+index (`measurement-index.sqlite` by default, or `measurement_index_db` in
+`sparks.json`) over the immutable Factory SHA-256 artifact store:
+
+- `GET /v1/dictionary` returns the shared metric vocabulary and timing/accounting
+  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `whole_request_latency`,
+  `peak_memory`, etc.).
+- `GET /v1/measurements` queries cross-run measurements by `metric`,
+  `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
+  `boundary`, `aggregation`, `target_id`, `model`, `memory_pool`,
+  `release_digest`, `task_id`, `run_id`, and `limit`, returning each row's
+  `report_sha256` and `report_pointer`.
+- `POST /v1/measurements/rebuild` deterministically rebuilds the SQLite index from
+  the Factory store (`factory_home`).
+
+In `spark_command_adapter.py`:
+- A versioned JSON attachment `measurement-record.json`
+  (`factory.lab-measurement-record/1`) is emitted per run with run-level context
+  (`model`, `hardware`, `environment`, `protocol`, `baseline`, `outcome`) and
+  per-measurement `timing_source`, `boundary`, `aggregation`, `sample_count`,
+  `measurement_status`, and `report_pointer`.
+- Simulated failures emit `measurement_status: "simulated"` with `value: null`
+  (no `0` / `9999` placeholder numbers) and place the measure test in `not_run`.
+- `ttft_ms` distinguishes server `timings.prompt_ms` (`unified_metric: ttft`)
+  from client whole-request fallback (`unified_metric: whole_request_latency`).
+- `peak_memory` is measured from the container's cgroup v2 (`memory.peak`,
+  fallback `memory.current` / `docker stats`) and emitted with accounting boundary
+  `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
+  `memory_pool=gpu` never conflate container cgroup memory.
+
+To provision additional Spark nodes with the M2 mailbox and command agent
+(three role tokens, `sg docker`, and `FACTORY_LAB_BLOB_CACHE`), run
+`deploy/lab_agent/deploy-spark-node.sh <target_id> <ssh_host> <bind_ip> [port] [ssh_key]`
+and register the node in `sparks.json`.
+
 - `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
 - `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.
 - On incomplete ownership, ambiguous create/start or readiness failure, inspect the attempt, exact Docker IDs and labels, scratch identity, SSD, independent GPU/port health, receipts, and cache pins. With the service stopped, `reconcile --generation N --reason RECORD` verifies live absence and records the operator's resolution of outstanding rows for the sealed owner. A remaining object, an unsealed owner, or a mismatched generation blocks release. The historical report keeps its original readiness verdict. [Manager handoff after recovery](factory.md#persistence-and-operator-recovery)
