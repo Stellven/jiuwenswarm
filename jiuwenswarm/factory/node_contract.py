@@ -130,7 +130,7 @@ def retained_verifiers(previous, proposed, node_id, *, output_field='name'):
     return problems
 
 
-def retained_checks(previous, proposed, node_id, *, planner_advice=False, revising=False):
+def retained_checks(previous, proposed, node_id, *, planner_advice=False, revising=False, enforce_no_extra_review=False):
     """Keep task checks and the evidence coverage of a previous scheduler final."""
     from .node_finalize import _direction_problems, same
     if ('ccs' in previous) != ('ccs' in proposed):
@@ -197,6 +197,14 @@ def retained_checks(previous, proposed, node_id, *, planner_advice=False, revisi
                     problems.append(f'{path}: new checker inputs come only through a slot')
     if previous['verifier']['review'] and not proposed['verifier']['review']:
         problems.append(f'{node_id}: the node verifier review must stay on')
+    if enforce_no_extra_review and not previous['verifier']['review']:
+        if proposed['verifier']['review']:
+            problems.append(f'{node_id}: host-verified exploratory/custody node must keep verifier.review false')
+        if not any(s.get('at') == 'ccs' for s in (previous.get('slots') or [])):
+            prev_ccs = {entry['cc'] for entry in previous.get('ccs', [])}
+            extra_ccs = sorted({entry['cc'] for entry in proposed.get('ccs', [])} - prev_ccs)
+            if extra_ccs:
+                problems.append(f'{node_id}: host-verified exploratory/custody node cannot add extra CCs {extra_ccs}')
     return problems
 
 

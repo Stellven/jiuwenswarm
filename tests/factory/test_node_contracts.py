@@ -725,3 +725,48 @@ def test_report_required_delivery_closes_on_current_request(store, contract_caps
     node, = plan_get(store, task_id)['nodes']
     assert not verify(newest, new_report['evidence_id'])['passed']
     assert pending_reports(store, task_id, [node]) == set()
+
+
+def test_custody_admission_rejects_added_semantic_review_and_extra_ccs():
+    from jiuwenswarm.factory.node_contract import retained_checks
+
+    prelim = {
+        'stage': 'preliminary',
+        'verifier': {'review': False},
+        'ccs': [{'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}}],
+        'slots': [],
+    }
+    # Flipping review False -> True on a custody/exploratory node is rejected
+    flipped = {
+        'stage': 'final',
+        'verifier': {'review': True},
+        'ccs': [{'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}}],
+    }
+    probs_flip = retained_checks(prelim, flipped, 'integrate_a', enforce_no_extra_review=True)
+    assert any('must keep verifier.review false' in p for p in probs_flip)
+
+    # Adding an extra unrequested CC on a custody/exploratory node is rejected
+    extra_cc = {
+        'stage': 'final',
+        'verifier': {'review': False},
+        'ccs': [
+            {'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}},
+            {'cc': 'factory.source_workbench', 'outputs': ['patch_a'], 'checker': {'tools': []}},
+        ],
+    }
+    probs_extra = retained_checks(prelim, extra_cc, 'integrate_a', enforce_no_extra_review=True)
+    assert any('cannot add extra CCs' in p for p in probs_extra)
+
+    # Preserving review=False and original CCs passes cleanly
+    clean = {
+        'stage': 'final',
+        'verifier': {'review': False},
+        'ccs': [{'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}}],
+    }
+    assert retained_checks(prelim, clean, 'integrate_a', enforce_no_extra_review=True) == []
+
+    # Mandatory review=True still cannot be turned off
+    mandatory = dict(prelim, verifier={'review': True})
+    weakened = dict(clean, verifier={'review': False})
+    probs_weak = retained_checks(mandatory, weakened, 'integrate_a', enforce_no_extra_review=True)
+    assert any('must stay on' in p for p in probs_weak)

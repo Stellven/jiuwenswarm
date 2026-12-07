@@ -1111,13 +1111,19 @@ class Controller:
 
     def _finalize_pending(self, task_id, state):
         """Finalize pending nodes and return the ones the scheduler could not finalize."""
-        from . import scheduler as sched
+        from concurrent.futures import ThreadPoolExecutor
+        from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
         if self.scheduler is None:
             sched.auto_finalize_ready(self.store, task_id)
         pending = sched.next_work(self.store, task_id)['to_finalize']
-        for item in pending:
-            self._run_scheduler_node(task_id, state, item['node_id'])
+        max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
+        if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:
+            with ThreadPoolExecutor(max_workers=min(len(pending), max_nodes)) as pool:
+                list(pool.map(lambda item: self._run_scheduler_node(task_id, state, item['node_id']), pending))
+        else:
+            for item in pending:
+                self._run_scheduler_node(task_id, state, item['node_id'])
         return [i['node_id'] for i in pending if i['node_id'] in state.get('parallel_stuck', {})]
 
     def _revise_failed(self, task_id, state):

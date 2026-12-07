@@ -808,7 +808,9 @@ def proposal_problems(contract, document, prelim, final, known, task=None, *, pl
     never-weaker against the preliminary contract, then the whole node-contract document with the final in place."""
     from .node_contract import problems
     from .node_finalize import check_final
-    found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice)
+    _c = task.get('constraints') if isinstance(task.get('constraints'), dict) else {}
+    _no_extra_rev = bool(_c.get('exploratory_source_delivery') or _c.get('enforce_no_extra_review'))
+    found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice, enforce_no_extra_review=_no_extra_rev)
     if found:
         return found
     if document and contract_node_named(document, prelim['node_id']) is not None:

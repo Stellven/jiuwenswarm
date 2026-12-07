@@ -355,7 +355,7 @@ def _direction_problems(path, spec, before, after):
     return []
 
 
-def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
+def check_final(prelim, final, *, known_ccs=None, planner_advice=False, enforce_no_extra_review=False):
     """Every reason the proposed final contract may not replace the preliminary one; empty to admit."""
     if isinstance(prelim, dict) and 'verifiers' in prelim:
         return [V1_CONVERSION_REQUIRED]
@@ -364,22 +364,22 @@ def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
     found = shape_problems(final)
     if found:
         return found
-    return _compare(prelim, final, known_ccs, planner_advice=planner_advice)
+    return _compare(prelim, final, known_ccs, planner_advice=planner_advice, enforce_no_extra_review=enforce_no_extra_review)
 
 
-def check_revision(prelim, previous, final, *, known_ccs, planner_advice=False):
+def check_revision(prelim, previous, final, *, known_ccs, planner_advice=False, enforce_no_extra_review=False):
     """Check prior commitments after the proposed final passed preliminary admission."""
     before = dict(previous, stage=PRELIMINARY)
     if 'bounds' in prelim:
         before['bounds'] = prelim['bounds']
-    return _compare(before, final, known_ccs, planner_advice=planner_advice, revising=True)
+    return _compare(before, final, known_ccs, planner_advice=planner_advice, revising=True, enforce_no_extra_review=enforce_no_extra_review)
 
 
 def _texts(values):
     return {canonical(v) for v in values or []}
 
 
-def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
+def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False, enforce_no_extra_review=False):
     found = []
     if final.get('stage') != FINAL:
         found.append('the final contract must say stage: final')
@@ -411,7 +411,7 @@ def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
         if lost:
             found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost))
 
-    found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising))
+    found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising, enforce_no_extra_review=enforce_no_extra_review))
 
     before_limits, after_limits = prelim.get('node_limits') or {}, final.get('node_limits') or {}
     for key, value in before_limits.items():

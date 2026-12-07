@@ -71,27 +71,47 @@ MAX_TOOL_RESULT_CHARS = 32000
 
 
 def _bound_tool_payload(payload, limit=MAX_TOOL_RESULT_CHARS):
-    """Prevent oversized MCP tool responses (e.g. 1MB+ repo dumps) from overflowing LLM context."""
+    """Enforce one total serialized character budget across an entire MCP tool response."""
     if isinstance(payload, str):
         if len(payload) > limit:
             return payload[:limit] + f'\n... [truncated {len(payload) - limit} chars; full receipt in ccstore]'
         return payload
+    raw_all = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(raw_all) <= limit:
+        return payload
     if isinstance(payload, list):
         out = []
-        for item in payload:
-            if isinstance(item, dict) and isinstance(item.get('text'), str) and len(item['text']) > limit:
+        remaining = limit
+        dropped = 0
+        for idx, item in enumerate(payload):
+            item_raw = json.dumps(item, ensure_ascii=False, default=str)
+            if len(item_raw) <= remaining:
+                out.append(item)
+                remaining -= len(item_raw)
+                continue
+            if remaining > 256 and isinstance(item, dict) and isinstance(item.get('text'), str):
                 trimmed = dict(item)
                 t = item['text']
-                trimmed['text'] = t[:limit] + f'\n... [truncated {len(t) - limit} chars; full receipt in ccstore]'
+                keep = max(remaining - 160, 0)
+                trimmed['text'] = t[:keep] + f'\n... [truncated {len(t) - keep} chars; full receipt in ccstore]'
                 out.append(trimmed)
-            else:
-                out.append(item)
+                remaining = 0
+                dropped = len(payload) - idx - 1
+                break
+            dropped = len(payload) - idx
+            break
+        if dropped > 0:
+            out.append({'type': 'text', 'text': f'[truncated {dropped} remaining response item(s); total {len(raw_all)} chars exceeded {limit} budget; full receipt in ccstore]'})
         return out
     if isinstance(payload, dict):
-        raw = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(raw) > limit:
-            return {'truncated': True, 'original_chars': len(raw), 'preview': raw[:limit]}
-    return payload
+        summary = {'truncated': True, 'original_chars': len(raw_all)}
+        for k in ('call', 'key', 'state', 'reason', 'status', 'error'):
+            if k in payload:
+                summary[k] = payload[k]
+        budget = max(limit - len(json.dumps(summary, ensure_ascii=False, default=str)) - 32, 256)
+        summary['preview'] = raw_all[:budget]
+        return summary
+    return raw_all[:limit] + f'\n... [truncated {len(raw_all) - limit} chars]'
 
 
 def _tool(client, definition, events, timeout, agent_id, authorize=None):
