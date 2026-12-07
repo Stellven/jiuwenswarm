@@ -121,10 +121,19 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     if proposal == 'pinned_commit':
         settings.update(candidate_checkout=str(checkout), candidate_revision=git('rev-parse','HEAD'))
     else:
-        install_recorded_proposer(tmp_path, monkeypatch, source, candidate.decode())
-    result, events = service_tick(settings, tmp_path/'journal')
+        settings['limits'].update(per_case=None, per_day=None)
+        first_edit = source.replace(old, old + '  # Retain the declared limit.')
+        install_recorded_proposer(tmp_path, monkeypatch, source, first_edit)
+        rejected, _ = service_tick(settings, tmp_path/'journal')
+        assert rejected['status'] == 'rejected'
+        paused, _ = service_tick(settings, tmp_path/'journal', decision={'limit': 1})
+        assert paused['status'] == 'no_attempt'
+        install_recorded_proposer(tmp_path, monkeypatch, first_edit, candidate.decode())
+    decision = {'limit': None} if proposal == 'recorded_model_reply' else None
+    result, events = service_tick(settings, tmp_path/'journal', decision=decision)
     assert result['status'] == 'admitted', result
-    assert events == ['planner_trial_reserved','planner_change_proposed','planner_trial_finished','planner_factory_activation']
+    assert events[-4:] == ['planner_trial_reserved','planner_change_proposed','planner_trial_finished','planner_factory_activation']
+    assert events.count('planner_trial_reserved') == (2 if proposal == 'recorded_model_reply' else 1)
     repeat, repeated_events = service_tick(settings, tmp_path/'journal')
     assert repeat['status'] == 'no_attempt'
     assert repeated_events == events
@@ -164,20 +173,27 @@ def install_recorded_proposer(directory, monkeypatch, source, candidate):
     monkeypatch.setenv('RSI_CODEX_BIN', str(executable))
 
 
-def service_tick(settings, workspace):
+def service_tick(settings, workspace, decision=None):
     package = Path(__file__).resolve().parents[2] / 'packages/software-factory-rsi'
     script = """
         import {Store} from './rsi/store/index.js';
         import {tick} from './operations/planner-admission.mjs';
+        import {setPlannerIterationLimit} from './operations/orchestrator.mjs';
         import {readFileSync} from 'node:fs';
         const store = new Store(process.argv[1]);
         try {
-          const result = await tick(JSON.parse(readFileSync(0, 'utf8')), store, 'factory');
+          const {settings,decision} = JSON.parse(readFileSync(0, 'utf8'));
+          if (decision) {
+            const key = store.events({type:'planner_trial_reserved'}).at(-1).payload.key;
+            setPlannerIterationLimit({store,factoryId:'factory',now:Date.now},
+              {key,reason:'Exercise the per-case orchestration decision',...decision});
+          }
+          const result = await tick(settings, store, 'factory');
           console.log(JSON.stringify([result, store.events().map(e=>e.type)]));
         } finally {store.close();}
     """
     return json.loads(subprocess.check_output(['node','--input-type=module','-e',script,str(workspace)],
-                      cwd=package, input=json.dumps(settings), text=True))
+                      cwd=package, input=json.dumps(dict(settings=settings, decision=decision)), text=True))
 
 
 def record_correction(defect, home, before, after):
