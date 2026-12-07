@@ -220,14 +220,17 @@ def join_before_build(nodes):
             shared_sinks = shared_builds + shared_delivers
             if not shared_sinks:
                 continue
-            joined = any(
-                n['kind'] == 'integrate' and {u, v} <= lineage[k] and all(sink in below[k] for sink in shared_sinks)
-                for k, n in nodes.items()
-            )
-            if not joined:
+            unjoined_sinks = [
+                sink for sink in shared_sinks
+                if not any(
+                    n['kind'] == 'integrate' and {u, v} <= lineage[k] and sink in below[k]
+                    for k, n in nodes.items()
+                )
+            ]
+            if unjoined_sinks:
                 found.append(
-                    f'{u} and {v} change code independently before shared sink(s) {", ".join(shared_sinks)}; '
-                    f'add an integrate step that takes both changes as inputs and precedes {", ".join(shared_sinks)}'
+                    f'{u} and {v} change code independently before shared sink(s) {", ".join(unjoined_sinks)}; '
+                    f'add an integrate step that takes both changes as inputs and precedes {", ".join(unjoined_sinks)}'
                 )
     return found
 

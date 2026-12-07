@@ -210,10 +210,12 @@ def is_part_optional(part_spec: dict | None, term_spec: dict | None = None) -> b
     def _explicit_optional(spec: dict | None) -> bool | None:
         if not isinstance(spec, dict):
             return None
-        if isinstance(spec.get('optional'), bool):
-            return spec['optional']
-        if isinstance(spec.get('required'), bool):
-            return not spec['required']
+        opt = spec.get('optional') if isinstance(spec.get('optional'), bool) else None
+        req_flag = spec.get('required') if isinstance(spec.get('required'), bool) else None
+        if opt is False or req_flag is True:
+            return False
+        if opt is True or req_flag is False:
+            return True
         return None
 
     p_flag = _explicit_optional(part_spec)

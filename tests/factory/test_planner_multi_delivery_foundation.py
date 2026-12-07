@@ -248,6 +248,39 @@ def test_phase1_join_before_build_allows_independent_branches_but_blocks_shared_
     probs = plan_checks.join_before_build(converged)
     assert len(probs) == 1 and 'shared sink(s) deliver_a' in probs[0], probs
 
+    # Two upstream diffs merged independently by two separate branch merges before separate delivers -> allowed
+    dual_merged = copy.deepcopy(by_id)
+    for suffix, target_deliver in (('a', 'deliver_a'), ('b', 'deliver_b')):
+        merge_id = f'merge_{suffix}'
+        dual_merged[merge_id] = {
+            'node_id': merge_id,
+            'kind': 'integrate',
+            'predecessors': ['integrate_a', 'integrate_b'],
+            'inputs': [
+                {'name': 'change_a', 'from': 'integrate_a.change'},
+                {'name': 'change_b', 'from': 'integrate_b.change'},
+            ],
+            'outputs': [{'name': 'change', 'kind': 'diff'}],
+        }
+        dual_merged[target_deliver]['predecessors'] = ['inspect_engine', merge_id]
+        dual_merged[target_deliver]['inputs'] = [
+            {'name': 'change', 'from': f'{merge_id}.change'},
+            {'name': 'engine_map', 'from': 'inspect_engine.engine_map'},
+        ]
+    assert plan_checks.join_before_build(dual_merged) == []
+
+    # If only deliver_a merges both diffs while deliver_b consumes both directly, only deliver_b is flagged
+    partial_merged = copy.deepcopy(dual_merged)
+    partial_merged.pop('merge_b')
+    partial_merged['deliver_b']['predecessors'] = ['inspect_engine', 'integrate_a', 'integrate_b']
+    partial_merged['deliver_b']['inputs'] = [
+        {'name': 'change_a', 'from': 'integrate_a.change'},
+        {'name': 'change_b', 'from': 'integrate_b.change'},
+        {'name': 'engine_map', 'from': 'inspect_engine.engine_map'},
+    ]
+    partial_probs = plan_checks.join_before_build(partial_merged)
+    assert len(partial_probs) == 1 and 'shared sink(s) deliver_b' in partial_probs[0], partial_probs
+
 
 def test_phase1_coverage_requires_shippable_input_per_deliver():
     task_input = _base_task_input()
@@ -322,7 +355,10 @@ def test_phase3_is_part_optional_explicit_rules():
     assert req.is_part_optional({'node_type': 'x', 'required': False}) is True
     assert req.is_part_optional({'node_type': 'x'}, {'part': 'x', 'optional': True}) is True
     assert req.is_part_optional({'node_type': 'x'}, {'part': 'x', 'required': False}) is True
-    # Explicit required: true or optional: false overrides sibling
+    # Explicit required: true or optional: false overrides both within one spec and across sibling specs
+    assert req.is_part_optional({'node_type': 'x', 'optional': True, 'required': True}) is False
+    assert req.is_part_optional({'node_type': 'x', 'optional': False, 'required': False}) is False
+    assert req.is_part_optional({'node_type': 'x'}, {'part': 'x', 'optional': True, 'required': True}) is False
     assert req.is_part_optional({'node_type': 'x', 'required': True}, {'part': 'x', 'optional': True}) is False
     assert req.is_part_optional({'node_type': 'x', 'optional': False}, {'part': 'x', 'optional': True}) is False
     # Never guessed from prose
