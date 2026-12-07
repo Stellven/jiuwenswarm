@@ -240,7 +240,14 @@ def report_problems(report, package):
     for wanted in lab_task.get('deliverables', {}).get('files', []):
         if wanted['name'] not in names and report['outcome'] != 'failed':
             found.append(f'files: deliverable {wanted["name"]!r} is missing')
-    for name, build in (report.get('builds') or {}).items():
+    builds = report.get('builds') or {}
+    if report['outcome'] == 'completed':
+        tested_subjects = {lab_task['arms'][arm]['subject'] for test in tests.values() for arm in test['arms']}
+        for name in sorted(tested_subjects - builds.keys()):
+            payload = package['subjects'][name].get('payload') or {}
+            if payload.get('format') == 'source-bundle':
+                found.append(f'builds/{name}: no Lab build receipt for the tested source bundle')
+    for name, build in builds.items():
         payload = (package.get('subjects', {}).get(name) or {}).get('payload') or {}
         if payload.get('format') != 'source-bundle':
             found.append(f'builds/{name}: not a subject shipped as source')

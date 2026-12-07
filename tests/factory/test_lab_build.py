@@ -10,7 +10,7 @@ import pytest
 from jiuwenswarm.factory import lab_build
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_build import BuildError, assemble, make_bundle, read_bundle
-from jiuwenswarm.factory.lab_manager import LabManager
+from jiuwenswarm.factory.lab_manager import LabManager, report_problems
 
 from test_lab_manager import lab_task
 
@@ -85,6 +85,22 @@ def test_a_changed_patch_or_tree_is_refused(repo, tmp_path):
         assemble(tmp_path / 'retree.tar', tmp_path / 'cache')
 
 
+def test_lab_rebuilds_source_shipped_from_a_shallow_checkout(repo, tmp_path):
+    root, _ = repo
+    checkout = tmp_path / 'shallow'
+    git(root, 'commit', '--allow-empty', '-m', 'base with a parent')
+    git(tmp_path, 'clone', '-q', '--depth=1', root.as_uri(), str(checkout))
+    base = git(checkout, 'rev-parse', 'HEAD')
+    (checkout / 'util.c').write_text('int util(void){return 7;}\n')
+    bundle = tmp_path / 'shallow.tar'
+    made = make_bundle(checkout, base, bundle, 'hello', include_base=True)
+
+    record = assemble(bundle, tmp_path / 'lab-cache')
+
+    assert record['head_tree'] == made['head_tree']
+    assert run_app(record) == 'stock 7'
+
+
 def test_recipes_and_flags_are_the_lab_s_choice(repo, tmp_path):
     root, base = repo
     with pytest.raises(BuildError, match='Unknown recipe'):
@@ -149,6 +165,9 @@ report = dict(outcome="completed", summary="built from source and ran",
     assert observation['values']['valid']
     report_message = manager.mailbox.latest(request, 'report')
     assert report_message['body']['builds']['cache']['head_tree'] == shipped['subject']['identity']['head_tree']
+    without_build = dict(report_message['body'], builds={})
+    assert report_problems(without_build, manager.mailbox.package(request)) == [
+        'builds/cache: no Lab build receipt for the tested source bundle']
 
 
 def test_agent_checkouts_must_be_in_the_workspace(repo, store, tmp_path, monkeypatch):
