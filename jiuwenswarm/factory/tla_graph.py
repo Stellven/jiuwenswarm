@@ -221,7 +221,7 @@ PlannerName == __PLANNER_NAME__
 AllowedEffects == __ALLOWED_EFFECTS__
 
 Nodes == __NODES__
-Deliver == __DELIVER__
+Delivers == __DELIVERS__
 MaxParallel == __MAX_PARALLEL__
 
 Preds == __PREDS__
@@ -234,18 +234,19 @@ Exclusive == __EXCLUSIVE__
 NodeSpec == __NODE_SPEC__
 
 \* -- 3. Static contract & safety assertions verified by TLC on load -------
-ASSUME /\ Deliver \in Nodes
+ASSUME /\ Delivers \subseteq Nodes
+       /\ Delivers # {}
        /\ Preds \in [Nodes -> SUBSET Nodes]
        /\ Limit \in [Nodes -> Nat]
        /\ MaxParallel \in Nat \ {0}
        /\ Cooperative \in BOOLEAN
-       /\ ~(\E m \in Nodes : Deliver \in Preds[m])
-       /\ \A n \in Nodes : n = Deliver \/ (\E m \in Nodes : n \in Preds[m])
+       /\ ~(\E d \in Delivers : \E m \in Nodes : d \in Preds[m])
+       /\ \A n \in Nodes : n \in Delivers \/ (\E m \in Nodes : n \in Preds[m])
        /\ \A n \in Nodes : NodeSpec[n].authority.effects \subseteq AllowedEffects
        /\ \A n \in Nodes :
             (\E i \in 1..Len(NodeSpec[n].outputs) : NodeSpec[n].outputs[i].kind = "diff")
               => NodeSpec[n].authority.workspace = "write"
-       /\ \A n \in Nodes : (NodeSpec[n].kind = "deliver") <=> (n = Deliver)
+       /\ \A n \in Nodes : (NodeSpec[n].kind = "deliver") <=> (n \in Delivers)
        /\ \A n \in Nodes : (NodeSpec[n].kind = "deliver") => NodeSpec[n].authority.workspace = "none"
        /\ \A n \in Nodes : (NodeSpec[n].kind \in {"inspect", "investigate", "build", "measure"}) => NodeSpec[n].authority.workspace # "write"
 
@@ -281,7 +282,7 @@ SendBack(n) == /\ st[n] = "active"
 
 Step == \E n \in Nodes : Start(n) \/ Succeed(n) \/ SendBack(n)
 
-Delivered == st[Deliver] = "done"
+Delivered == \A d \in Delivers : st[d] = "done"
 Failed == \E n \in Nodes : st[n] = "failed"
 CanStep == Active # {} \/ \E n \in Nodes : CanStart(n)
 Halt == ~CanStep /\ UNCHANGED vars
@@ -380,13 +381,14 @@ def render_graph_tla(
     spec_map = {n['node_id']: _build_node_spec_record(n, out_kinds) for n in nodes}
     nodespec_entries = [f'    {_fmt_str(nid)} :> {_fmt_val(spec_map[nid], 4)}' for nid in node_ids]
 
+    delivers = model.get('delivers') or ([model['deliver']] if model.get('deliver') else [])
     replacements = {
         '__TASK_ID__': _fmt_str(task_id),
         '__OBJECTIVE__': _fmt_str(objective),
         '__PLANNER_NAME__': _fmt_str(planner_name),
         '__ALLOWED_EFFECTS__': _fmt_val(allowed_effects),
         '__NODES__': _fmt_val(set(node_ids)),
-        '__DELIVER__': _fmt_str(model['deliver']),
+        '__DELIVERS__': _fmt_val(set(delivers)),
         '__MAX_PARALLEL__': str(int(model['max_parallel'])),
         '__PREDS__': _fn(model['preds'], lambda ps: _fmt_val(set(ps))),
         '__LIMIT__': _fn(model['limits'], lambda lim: str(int(lim))),
@@ -592,6 +594,7 @@ _TARGET_CONSTANTS = (
     'PlannerName',
     'AllowedEffects',
     'Nodes',
+    'Delivers',
     'Deliver',
     'MaxParallel',
     'Preds',
@@ -637,11 +640,20 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
         text = str(path_or_source)
 
     defs = _extract_definitions(text)
-    missing = [k for k in ('Nodes', 'Preds', 'Deliver', 'Limit', 'Exclusive', 'MaxParallel', 'NodeSpec') if k not in defs]
+    missing = [k for k in ('Nodes', 'Preds', 'Limit', 'Exclusive', 'MaxParallel', 'NodeSpec') if k not in defs]
+    if 'Delivers' not in defs and 'Deliver' not in defs:
+        missing.append('Delivers')
     if missing:
         raise TlaParseError(f'Graph.tla missing required definitions: {missing}')
 
     parsed = {k: _parse_tla_value(v) for k, v in defs.items()}
+    if 'Delivers' in parsed:
+        raw_delivers = parsed['Delivers']
+        delivers_list = sorted(raw_delivers) if isinstance(raw_delivers, (set, list, tuple)) else [str(raw_delivers)]
+    else:
+        delivers_list = [str(parsed['Deliver'])]
+    if not delivers_list:
+        raise TlaParseError('Graph.tla Delivers set must not be empty')
     nodes_set = set(parsed['Nodes'])
     preds_map = {k: sorted(v) for k, v in parsed['Preds'].items()}
     limit_map = {k: int(v) for k, v in parsed['Limit'].items()}
@@ -758,7 +770,8 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
         'execution_model': {
             'nodes': ordered_ids,
             'preds': preds_map,
-            'deliver': parsed['Deliver'],
+            'deliver': delivers_list[0],
+            'delivers': delivers_list,
             'limits': limit_map,
             'exclusive': excl_map,
             'max_parallel': int(parsed['MaxParallel']),

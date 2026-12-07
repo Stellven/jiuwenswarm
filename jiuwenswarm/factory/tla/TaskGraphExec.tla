@@ -32,13 +32,14 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Nodes,        \* node ids of the plan
     Preds,        \* [Nodes -> SUBSET Nodes]: predecessors (data and ordering)
-    Deliver,      \* the deliver node: the one leaf
+    Delivers,     \* non-empty set of terminal deliver nodes
     Limit,        \* [Nodes -> Nat]: attempts a node may start
     Exclusive,    \* [Nodes -> SUBSET resource names] held while active
     MaxParallel,  \* nodes the scheduler runs at once
     Cooperative   \* TRUE: the last allowed attempt of a node does not fail
 
-ASSUME /\ Deliver \in Nodes
+ASSUME /\ Delivers \subseteq Nodes
+       /\ Delivers # {}
        /\ Preds \in [Nodes -> SUBSET Nodes]
        /\ Limit \in [Nodes -> Nat]
        /\ MaxParallel \in Nat \ {0}
@@ -79,7 +80,7 @@ SendBack(n) == /\ st[n] = "active"
 
 Step == \E n \in Nodes : Start(n) \/ Succeed(n) \/ SendBack(n)
 
-Delivered == st[Deliver] = "done"
+Delivered == \A d \in Delivers : st[d] = "done"
 Failed == \E n \in Nodes : st[n] = "failed"
 
 \* Step is enabled. Written out so TLC evaluates a plain state predicate.

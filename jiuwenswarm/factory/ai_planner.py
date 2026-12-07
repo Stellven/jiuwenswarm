@@ -698,6 +698,7 @@ async def _run_synthesis_rounds(
                     warnings,
                     record,
                     verification,
+                    selection=selection,
                     round_evaluated_event=round_eval_event,
                 )
             except ValueError as exc:
@@ -844,6 +845,7 @@ async def synthesize(
         merge_options=selection['merge_options'],
         cc_resolution=selection['cc_resolution'],
         missing_capabilities=selection.get('missing_capabilities', []),
+        optional_missing_capabilities=selection.get('optional_missing_capabilities', []),
         unrealizable=selection.get('unrealizable', []),
     )
 
@@ -967,6 +969,7 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         selection_sha256=record['selection_sha256'],
         cc_resolution=selection['cc_resolution'],
         missing_capabilities=selection.get('missing_capabilities', []),
+        optional_missing_capabilities=selection.get('optional_missing_capabilities', []),
     )
 
     if selection['unrealizable']:
@@ -1147,7 +1150,7 @@ def deliverable_bundle(directory: str | Path) -> dict:
     }
 
 
-def _accept(run, task_input, ir, compiled, warnings, record, verification, *, round_evaluated_event=None):
+def _accept(run, task_input, ir, compiled, warnings, record, verification, *, selection=None, round_evaluated_event=None):
     engine = req.engine_info(task_input)
     resolved_rev, is_pinned = _source_commit_info(engine)
     effective_warnings = list(warnings)
@@ -1156,6 +1159,20 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
             f'subject.engine.revision is {resolved_rev!r} (not a 40-char commit SHA); '
             'rehearsal works, but live execution requires pinning a 40-char pre_integration_commit.'
         )
+    optional_gaps = list(
+        ((compiled.get('cc_resolution') or {}).get('optional_gaps') if isinstance(compiled, dict) else None)
+        or ((selection or {}).get('optional_missing_capabilities'))
+        or []
+    )
+    for gap in optional_gaps:
+        part = gap.get('part') or 'unknown'
+        feat = gap.get('requested_feature') or part
+        msg = (
+            f'Skipped optional missing CC for part {part!r}: {feat} '
+            f'(plan stays runnable using resolved bindings)'
+        )
+        if msg not in effective_warnings:
+            effective_warnings.append(msg)
     base_contract = req.contract_of(task_input)
     contract = dict(
         base_contract,

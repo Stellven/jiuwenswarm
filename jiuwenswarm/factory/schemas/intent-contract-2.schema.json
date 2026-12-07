@@ -43,7 +43,9 @@
                 "required": ["part"],
                 "properties": {
                   "part": {"type": "string", "minLength": 1},
-                  "form_added": {"type": "string"}
+                  "form_added": {"type": "string"},
+                  "optional": {"type": "boolean"},
+                  "required": {"type": "boolean"}
                 }
               }
             },
@@ -119,7 +121,9 @@
             "required": ["node_type", "role"],
             "properties": {
               "node_type": {"type": "string", "minLength": 1},
-              "role": {"type": "string", "minLength": 1}
+              "role": {"type": "string", "minLength": 1},
+              "optional": {"type": "boolean"},
+              "required": {"type": "boolean"}
             }
           }
         }

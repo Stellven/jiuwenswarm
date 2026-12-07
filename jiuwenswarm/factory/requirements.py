@@ -199,6 +199,32 @@ def scope_parts(document):
     return changed, relied_on, parts
 
 
+def is_part_optional(part_spec: dict | None, term_spec: dict | None = None) -> bool:
+    """True iff ``part_spec`` or ``term_spec`` explicitly marks a part/change as optional.
+
+    Never inferred from prose: requires an explicit boolean ``optional: true`` or
+    ``required: false`` on ``scope.parts[*]`` or ``objective.in_target_terms.changes[*]``.
+    An explicit ``optional: false`` or ``required: true`` on either spec takes precedence
+    and keeps the part required.
+    """
+    def _explicit_optional(spec: dict | None) -> bool | None:
+        if not isinstance(spec, dict):
+            return None
+        opt = spec.get('optional') if isinstance(spec.get('optional'), bool) else None
+        req_flag = spec.get('required') if isinstance(spec.get('required'), bool) else None
+        if opt is False or req_flag is True:
+            return False
+        if opt is True or req_flag is False:
+            return True
+        return None
+
+    p_flag = _explicit_optional(part_spec)
+    t_flag = _explicit_optional(term_spec)
+    if p_flag is False or t_flag is False:
+        return False
+    return bool(p_flag or t_flag)
+
+
 def is_open_means_task(document) -> bool:
     """True when ``document`` leaves engine implementation means open (``scope.means == 'open'``)."""
     if not isinstance(document, dict):
