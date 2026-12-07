@@ -76,9 +76,13 @@ def holds(task, worktrees):
     named = {key: set(value) - drop for key, value in (found or {}).items()}
 
     def hold(node):
-        if node['node_id'] in named:
-            return named[node['node_id']]
-        return ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+        base = set(named[node['node_id']]) if node['node_id'] in named else (
+            ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+        )
+        bid = branch_identifier(node)
+        if worktrees and bid:
+            base.add('branch:' + bid)
+        return base
     return hold
 
 
@@ -416,8 +420,29 @@ def worktree_root(home):
     return Path(home) / 'node-worktrees'
 
 
+def branch_identifier(node):
+    """Extract a stable branch identifier from `node['branch']` (dict with `hypothesis` or string), or None."""
+    import re
+    branch = node.get('branch')
+    raw = None
+    if isinstance(branch, dict):
+        raw = branch.get('hypothesis') or branch.get('branch_id') or branch.get('name')
+    elif isinstance(branch, str):
+        raw = branch
+    if isinstance(raw, str) and raw.strip():
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', raw.strip()).strip('-')
+        if safe:
+            return safe
+    return None
+
+
+def worktree_key(node):
+    """Identify a node's isolated worktree using the existing `branch` field when present."""
+    return branch_identifier(node) or node['node_id']
+
+
 def _candidate_path(root, task_id, node, stamp, resolve):
-    return root / task_id / (f'{node["node_id"]}-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else ''))
+    return root / task_id / (f'{worktree_key(node)}-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else ''))
 
 
 def retained_work_digest(host, task_id, task, node, nodes):

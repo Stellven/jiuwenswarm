@@ -122,7 +122,9 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     )
     lab_task = lm.draft_task(task_id, subjects={'candidate': bundle['subject']})
     composed = lm.compose(task_id, lab_task, node_id=node['node_id'])
-    idem_key = f'{task_id}:{node["node_id"]}:{(receipt.get("head_tree") or bundle["sha256"])[:12]}'
+    from .parallel import worktree_key
+    branch_tag = worktree_key(node)
+    idem_key = f'{task_id}:{branch_tag}:{(receipt.get("head_tree") or bundle["sha256"])[:12]}'
     sent = lm.send(task_id, composed['package_id'], idem_key, wait_for_report=False)
     return dict(mode='direct_source_deliver', node_id=node['node_id'],
                 request_id=sent['request_id'], package_id=composed['package_id'],
@@ -176,10 +178,20 @@ def build_agent_context(host, task, node, final=None):
     except Exception:
         pass
 
+    mimo_hint = None
+    text = f'{task.get("objective", "")} {task.get("contract_id", "")}'.lower()
+    if any(tok in text for tok in ('mimo', 'spark', 'moe', 'ggml_mul_mat_id')):
+        mimo_hint = dict(
+            target='dgx-spark-gb10 (ARM64, SM121, 121 GiB unified RAM, 16 GiB runtime reserve)',
+            engine_base='llama.cpp @ 9048bad (ggml-cpu.c:ggml_compute_forward_mul_mat_id, llama-graph.cpp:build_moe_ffn, ggml-cuda/mmid.cu)',
+            boundary='Produce a clean source diff + verify_change receipt; Lab Manager owns ARM64 build, hooks, and Spark evaluation.',
+        )
     return dict(
         callable_tools=callable_tools,
         prior_lessons=prior_lessons[:5],
+        branch=(node['branch'].get('hypothesis') if isinstance(node.get('branch'), dict) else node.get('branch')),
         branch_id=node.get('node_id'),
-        branch_objective=node.get('objective'),
+        branch_objective=node.get('objective') or node.get('title'),
         deterministic_verify=bool(final and not (final.get('verifier') or {}).get('review', True)),
+        **({'mimo_context': mimo_hint} if mimo_hint else {}),
     )
