@@ -300,6 +300,69 @@ def mark_done(store, node_id, evidence):
     return plan_patch(store, 'lt', {'update': [dict(node_id=node_id, state='done', evidence_ids=evidence)]}, rev, 1)
 
 
+def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(store, tmp_path, monkeypatch):
+    import asyncio
+
+    from jiuwenswarm.factory.controller import Controller
+    from jiuwenswarm.factory.lab_collect import collect_pending
+
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
+    monkeypatch.setenv('FACTORY_NODE_ID', 'deliver')
+    monkeypatch.setattr(lab_build, 'RECIPES', RECIPES)
+    root = tmp_path / 'engine'
+    git(tmp_path, 'init', '-q', str(root))
+    (root / 'code').write_text('base')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-m', 'base')
+    base = git(root, 'rev-parse', 'HEAD')
+    (root / 'code').write_text('candidate')
+    declaration = tiny_nodes()['nodes'][-1]
+    declaration.pop('predecessors')
+    declaration.pop('inputs')
+    path = write_contract(tmp_path, dict(format=node_contract.FORMAT, nodes=[declaration]))
+    task_id = 'source-custody'
+    store.create_task(dict(task_id=task_id, objective='Send exact source', contract_id=path,
+                           constraints=dict(lab_delivery='custody'), budget=dict(max_turns=4, wall_clock_s=60)))
+    seed_plan(store, store.get_task(task_id))
+    finalize_planned_node(store, task_id, 'deliver')
+    manager = LabManager(store, route='mailbox')
+    shipped = manager.source_bundle(task_id, root, base, 'hello', include_base=True)
+    package = manager.compose(task_id, lab_task(dict(stock=shipped['subject'], cache=shipped['subject'])),
+                              contract_id=path, node_id='deliver')['package_id']
+    calls = []
+
+    async def actor(_):
+        from jiuwenswarm.factory.lab_mailbox import request_id_for
+        request_id = request_id_for(task_id, package, 'candidate')
+        original = manager._observation
+
+        def lose_receipt(*_args):
+            raise OSError('lost local commit')
+
+        with monkeypatch.context() as fault:
+            fault.setattr(manager, '_observation', lose_receipt)
+            with pytest.raises(OSError, match='lost local commit'):
+                manager.send(task_id, package, 'candidate')
+        assert manager.mailbox.thread(request_id)['state'] == 'requested'
+        assert manager._observation == original
+        calls.append(manager.send(task_id, package, 'candidate')['request_id'])
+        yield {'event': 'chat.final'}
+
+    result = asyncio.run(Controller(store=store, facade=actor).run(task_id))
+    request_id, = calls
+    assert result['outcome'] == 'delivered' and plan_get(store, task_id)['nodes'][0]['state'] == 'done'
+    assert [m['type'] for m in manager.mailbox.thread(request_id)['messages']] == ['request']
+    agent = LabAgent(manager.mailbox, 'test-spark', 'command')
+    agent.accept(request_id)
+    agent.fail(request_id, 'Build failed')
+    events = []
+    collect_pending(store, manager, events.append)
+    collect_pending(store, manager, events.append)
+    assert len(events) == 1 and events[0]['state'] == 'failed'
+    assert store.read(task_id, request_id + ':terminal')['values']['note'] == 'Build failed'
+    assert plan_get(store, task_id)['nodes'][0]['state'] == 'done'
+
+
 def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
     store, ccs, root, base = pipeline
     checks = NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[ccs])
@@ -358,7 +421,10 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
                       '(out / "files" / "samples").write_text("[]")\n'
                       f'shutil.copy({str(tmp_path / "report.json")!r}, out / "report.json")\n')
     agent = LabAgent(LabManager(store, route='mailbox').mailbox, 'test-lab', 'command')
-    adapter = CommandAdapter(f'{sys.executable} {script} {{package}} {{output}}', tmp_path / 'work')
+    LabManager(store, route='mailbox').cancel('lt', thin_req, 'Incomplete test package')
+    agent.cancelled(thin_req)
+    adapter = CommandAdapter(f'{sys.executable} {script} {{package}} {{output}}', tmp_path / 'work',
+                             build_sources=True, build_cache=tmp_path / 'cache')
     serve(agent, adapter, once=True, log=lambda line: None)
     serve(agent, adapter, once=True, log=lambda line: None)
     recorded = LabManager(store, route='mailbox').report('lt', request)

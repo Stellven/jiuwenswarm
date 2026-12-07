@@ -134,6 +134,28 @@ These are preparation and deployment instructions. Docker access, image setup, s
 
 ## Operations and measurement boundaries
 
+### Asynchronous M2 mailbox
+
+Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing
+gateway configuration and role-token files. The gateway publishes
+`POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
+`wait: false` returns a persisted run ID immediately. Poll `GET /v1/runs/<run_id>`
+for progress and results. Reuse the same `idem_key` and inputs when retrying.
+
+On Spark, run the command Lab Agent with `spark_command_adapter.py {package}
+{output} {payloads}` and set `--recover-command "python spark_command_adapter.py
+--recover {request_id}"` using the same interpreter and absolute adapter path.
+Set `FACTORY_LAB_MIMO_MODEL` to the staged MiMo GGUF and
+`FACTORY_LAB_BUILD_CACHE` to the Spark-local build cache. The adapter builds
+direct source candidates and uses the built binary for the MiMo smoke run.
+
+For opted-in source-only Factory tasks, set `constraints.lab_delivery: custody`
+in the task envelope. Point Scheduler at the gateway in mailbox mode. Run
+`python -m jiuwenswarm.factory.lab_collect --scheduler-root <factory-scheduler>`
+with the same mailbox endpoint and Factory role token, independently of Scheduler.
+For one run home, use `--home <run-home>`. The collector writes into the existing
+Factory store so RSI can observe results there.
+
 - `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
 - `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.
 - On incomplete ownership, ambiguous create/start or readiness failure, inspect the attempt, exact Docker IDs and labels, scratch identity, SSD, independent GPU/port health, receipts, and cache pins. With the service stopped, `reconcile --generation N --reason RECORD` verifies live absence and records the operator's resolution of outstanding rows for the sealed owner. A remaining object, an unsealed owner, or a mismatched generation blocks release. The historical report keeps its original readiness verdict. [Manager handoff after recovery](factory.md#persistence-and-operator-recovery)

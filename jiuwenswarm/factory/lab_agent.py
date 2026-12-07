@@ -44,6 +44,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -392,9 +393,9 @@ class LabAgent:
             atomic_json(self.state / 'reports' / request_id / (digest + '.json'), envelope)
         return self._publish_report(request_id, filled, refs)
 
-    def auto_answer(self, request_id):
+    def auto_answer(self, request_id, thread=None):
         """Answer open questions that ask only for files, metrics or tests already reported."""
-        thread = self.mailbox.thread(request_id)
+        thread = thread if thread is not None else self.mailbox.thread(request_id)
         report = next((m for m in thread['messages'] if m['type'] == 'report'), None)
         answered = []
         if report is None:
@@ -616,10 +617,31 @@ class CommandAdapter:
     kind = 'command'
 
     def __init__(self, command, work_root, timeout_s=None, load_images=False, build_sources=False, build_cache=None,
-                 verify_blobs=False):
+                 verify_blobs=False, recover_command=None):
         self.command, self.work_root, self.timeout_s = command, Path(work_root), timeout_s
         self.load_images, self.build_sources, self.build_cache = load_images, build_sources, build_cache
         self.verify_blobs = verify_blobs
+        self.recover_command = recover_command
+
+    def _recover(self, request_id):
+        if self.recover_command:
+            argv = [part.replace('{request_id}', request_id) for part in shlex.split(self.recover_command)]
+            subprocess.run(argv, check=True, timeout=60)
+
+    @staticmethod
+    def _run(argv, limit, env):
+        if os.name == 'nt':
+            return subprocess.run(argv, capture_output=True, text=True, timeout=limit, env=env)
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              start_new_session=True, env=env) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=limit)
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def step(self, agent, request_id, package, thread):
         status = thread['state']
@@ -628,9 +650,12 @@ class CommandAdapter:
         if status == 'requested':
             return agent.accept(request_id, 'lab command ' + shlex.split(self.command)[0])
         if status == 'cancel_requested':
+            if any(message['type'] == 'progress' for message in thread['messages']):
+                self._recover(request_id)
             return agent.cancelled(request_id)
         if status == 'running':
             # The command runs inside one step, so a running request seen later was interrupted.
+            self._recover(request_id)
             return agent.fail(request_id, 'the lab command was interrupted before it reported; send the request again')
         if status != 'accepted':
             return None
@@ -672,15 +697,16 @@ class CommandAdapter:
         limit = self.timeout_s or package['lab_task'].get('constraints', {}).get('wall_clock_s') or 6 * 3600
         agent.progress(request_id, 'lab command started', dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
         try:
-            process = subprocess.run(argv, capture_output=True, text=True, timeout=limit,
-                                     env=dict(os.environ, FACTORY_LAB_PACKAGE=str(package_path), FACTORY_LAB_OUTPUT=str(output),
-                                              FACTORY_LAB_PAYLOADS=str(payloads_path), **extra_env))
+            process = self._run(argv, limit, dict(os.environ, FACTORY_LAB_PACKAGE=str(package_path),
+                                FACTORY_LAB_OUTPUT=str(output), FACTORY_LAB_PAYLOADS=str(payloads_path), **extra_env))
         except subprocess.TimeoutExpired:
+            self._recover(request_id)
             return agent.fail(request_id, f'lab command exceeded {limit} s')
         (work / 'stdout.txt').write_text(process.stdout)
         (work / 'stderr.txt').write_text(process.stderr)
         report_path = output / 'report.json'
         if process.returncode != 0 or not report_path.is_file():
+            self._recover(request_id)
             tail = ' | '.join(process.stderr.strip().splitlines()[-3:])[-400:]
             return agent.fail(request_id, f'lab command exited {process.returncode} without a report: {tail}')
         try:
@@ -696,6 +722,7 @@ class CommandAdapter:
 
 def serve(agent, adapter, once=False, interval_s=10.0, log=print):
     while True:
+        command_queue = []
         for request_id in agent.mailbox.requests():
             try:
                 package = agent.mailbox.package(request_id)
@@ -704,17 +731,30 @@ def serve(agent, adapter, once=False, interval_s=10.0, log=print):
                 thread = agent.mailbox.thread(request_id)
                 if not request_published(thread):
                     continue  # the factory is still uploading the release; it posts the request when done
-                if adapter is not None and thread['state'] not in TERMINAL:
+                if isinstance(adapter, CommandAdapter) and thread['state'] not in TERMINAL and owned(agent, thread):
+                    published = next(m for m in thread['messages'] if m['type'] == 'request')
+                    command_queue.append((thread['state'] == 'requested', published['at'], request_id, package, thread))
+                elif adapter is not None and not isinstance(adapter, CommandAdapter) and thread['state'] not in TERMINAL:
                     message = adapter.step(agent, request_id, package, thread)
                     if message:
                         log(f'{now()} {request_id} {message["type"]}')
-                for question in agent.auto_answer(request_id):
+                for question in agent.auto_answer(request_id, thread):
                     log(f'{now()} {request_id} answered {question}')
             except Exception as exc:  # one bad request never stops the lab
                 log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+        message = None
+        if command_queue:
+            _, _, request_id, package, thread = min(command_queue, key=lambda row: row[:3])
+            try:
+                message = adapter.step(agent, request_id, package, thread)
+                if message:
+                    log(f'{now()} {request_id} {message["type"]}')
+            except Exception as exc:
+                log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
         if once:
             return
-        time.sleep(interval_s)
+        if not message:
+            time.sleep(interval_s)
 
 
 # ---- command line ----------------------------------------------------------------------
@@ -775,6 +815,7 @@ def main(argv=None):
     run.add_argument('--home', help='for --adapter queue: the factory home (default $FACTORY_HOME)')
     run.add_argument('--load-images', action='store_true', help='for --adapter command: docker load shipped images first')
     run.add_argument('--build-sources', action='store_true', help='for --adapter command: assemble shipped source bundles first')
+    run.add_argument('--recover-command', help='for --adapter command: clean interrupted resources for {request_id}')
     run.add_argument('--verify-blobs', action='store_true', help='for --adapter command: rehash cached release blobs before admission')
     run.add_argument('--once', action='store_true')
     run.add_argument('--interval', type=float, default=10.0)
@@ -827,7 +868,8 @@ def main(argv=None):
                 if not args.lab_command:
                     raise SystemExit('--adapter command needs --command')
                 adapter = CommandAdapter(args.lab_command, state / 'lab-work' / args.lab, load_images=args.load_images,
-                                         build_sources=args.build_sources, verify_blobs=args.verify_blobs)
+                                         build_sources=args.build_sources, verify_blobs=args.verify_blobs,
+                                         recover_command=args.recover_command)
             serve(agent, adapter, args.once, args.interval)
             return 0
     except (MailboxError, ValueError) as exc:

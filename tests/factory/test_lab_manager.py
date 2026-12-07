@@ -382,6 +382,26 @@ def test_queue_lab_agent_rejects_what_it_cannot_run(setup, tmp_path):
     assert status['state'] == 'rejected' and 'format-1 contracts only' in status['messages'][-1]['note']
 
 
+def test_command_queue_recovers_the_active_request_before_claiming_another(setup, tmp_path):
+    manager, agent, subjects = setup
+    package = manager.compose('lt', lab_task(subjects))['package_id']
+    first = manager.send('lt', package, 'first')['request_id']
+    second = manager.send('lt', package, 'second')['request_id']
+    agent.accept(first)
+    agent.progress(first, 'started')
+    cleaned = tmp_path / 'cleaned'
+    recover = tmp_path / 'recover.py'
+    recover.write_text(f'from pathlib import Path\nimport sys\nPath({str(cleaned)!r}).write_text(sys.argv[1])\n')
+    adapter = CommandAdapter(sys.executable, tmp_path / 'work',
+                             recover_command=f'"{sys.executable}" "{recover}" {{request_id}}')
+    serve(agent, adapter, once=True, log=lambda line: None)
+    assert cleaned.read_text() == first
+    assert manager.mailbox.thread(first)['state'] == 'failed'
+    assert manager.mailbox.thread(second)['state'] == 'requested'
+    serve(agent, adapter, once=True, log=lambda line: None)
+    assert manager.mailbox.thread(second)['state'] == 'accepted'
+
+
 def test_report_problems_requires_every_test(setup):
     manager, agent, subjects = setup
     request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']

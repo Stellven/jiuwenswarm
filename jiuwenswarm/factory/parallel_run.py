@@ -131,6 +131,7 @@ def resumable_retained_work(controller, task, state):
 def node_message(c, task, state, item, checkout, first, notes=()):
     """The worker brief of one node turn: this node only."""
     from pathlib import Path
+    from .lab_manager import custody_delivery
     task_id = task['task_id']
     from .scheduler import actor_kits, bind_dispatch
     from .taskgraph import plan_get
@@ -165,10 +166,15 @@ def node_message(c, task, state, item, checkout, first, notes=()):
                              'under the revised node contract.')
     if notes:
         message['operator_notes'] = [n['text'] for n in notes]
+    if custody_delivery(task, node):
+        message['closure'] = ('Package the predecessor source diff and its pinned base with the Lab build recipe. '
+                              'Compose and send through the bound Lab Manager with a stable idempotency key. '
+                              'End the turn after confirmed publication. Scheduler closes from the custody '
+                              'receipt and the background collector ingests results.')
     if first:
         message.update(objective=task['objective'], operator_labels=task.get('operator_labels', {}),
                        resources=task.get('resources', {}),
-                       instructions=ACTOR_INSTRUCTIONS)
+                       instructions=message['closure'] if custody_delivery(task, node) else ACTOR_INSTRUCTIONS)
     return json.dumps(message, ensure_ascii=False, default=str)
 
 
@@ -427,6 +433,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     await drain(min(15, remaining['wall_clock_s']))
                     continue
                 return finish('paused')
+            if not inflight and c._custody_complete(task):
+                return finish('delivered')
             sched.reconcile_turns(host, task_id, running={node for kind, node in inflight if kind in {'finalize', 'revise'}})
             if current(host, task_id):
                 continue  # reconciling an interrupted turn can expose a host validation error
