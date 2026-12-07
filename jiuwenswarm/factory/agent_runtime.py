@@ -67,6 +67,33 @@ def model_api_settings(role, model=None):
             (model or os.environ[MODEL[role]]).strip())
 
 
+MAX_TOOL_RESULT_CHARS = 32000
+
+
+def _bound_tool_payload(payload, limit=MAX_TOOL_RESULT_CHARS):
+    """Prevent oversized MCP tool responses (e.g. 1MB+ repo dumps) from overflowing LLM context."""
+    if isinstance(payload, str):
+        if len(payload) > limit:
+            return payload[:limit] + f'\n... [truncated {len(payload) - limit} chars; full receipt in ccstore]'
+        return payload
+    if isinstance(payload, list):
+        out = []
+        for item in payload:
+            if isinstance(item, dict) and isinstance(item.get('text'), str) and len(item['text']) > limit:
+                trimmed = dict(item)
+                t = item['text']
+                trimmed['text'] = t[:limit] + f'\n... [truncated {len(t) - limit} chars; full receipt in ccstore]'
+                out.append(trimmed)
+            else:
+                out.append(item)
+        return out
+    if isinstance(payload, dict):
+        raw = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(raw) > limit:
+            return {'truncated': True, 'original_chars': len(raw), 'preview': raw[:limit]}
+    return payload
+
+
 def _tool(client, definition, events, timeout, agent_id, authorize=None):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
@@ -100,7 +127,7 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
             receipt = payload
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
-        return payload
+        return _bound_tool_payload(payload)
 
     return LocalFunction(ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
                                  input_params=definition.inputSchema), call)
