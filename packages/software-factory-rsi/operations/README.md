@@ -16,6 +16,19 @@ jiuwenswarm-factory lab-agent --mailbox "$LAB_MANAGER_URL" request-diagnosis "$R
 
 RSI matches the returned report to its Factory receipt and records the question in its controller journal. Reposting the same question for the same run and report reuses the request. In Manual mode the operator approves or rejects it in Logs. An accepted diagnosis produces a finding linked to the request and report. The Lab can keep working while RSI reviews it.
 
+## Check an indexed Lab measurement
+
+On the Factory PC, use a finished request that RSI has already observed. Supply the unified metric name and the result pointer from Lab’s measurement index.
+
+```sh
+python3 operations/check_lab_measurement.py \
+  --url "$RSI_LAB_MANAGER_URL" --factory-home "$FACTORY_HOME" \
+  --journal "$RSI_OPERATIONS_DIR/controller/journal.sqlite" \
+  --request-id "$REQUEST_ID" --metric decode_rate --pointer /body/results/0
+```
+
+The check reads the Lab dictionary and measurement index, hashes the original Factory report, compares the indexed cell’s metric, value and unit, and looks up RSI’s receipt for the same run and request. On success it prints the result with its digest and RSI decision. A decision of `needs_evidence` can accompany a successful handoff. The check uses existing data and consumes no Spark time.
+
 ## Install the user services
 
 Use a Linux user account with systemd, delegated cgroup v2 CPU and memory controllers, Node 24+, Python 3.12+, Git, and access to the Studio instances and the existing [read-only observer journals](../../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc). Run the installer from this package on the PC. Supply the Factory checkout whose source should be inspected.
