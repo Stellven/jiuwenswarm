@@ -62,6 +62,72 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 60.0) -> t
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
+def _read_container_cgroup_peak_memory(container_id: str) -> tuple[int | None, str]:
+    """Read peak memory in bytes charged to the container's cgroup (memory pool unspecified)."""
+    try:
+        pid_out = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.State.Pid}}", container_id],
+            text=True,
+            timeout=5,
+        ).strip()
+        if pid_out.isdigit() and int(pid_out) > 0:
+            cg_file = Path(f"/proc/{pid_out}/cgroup")
+            if cg_file.is_file():
+                for line in cg_file.read_text(encoding="utf-8").splitlines():
+                    parts = line.split(":", 2)
+                    if len(parts) == 3 and parts[2].startswith("/"):
+                        rel = parts[2].lstrip("/")
+                        for fname in ("memory.peak", "memory.current"):
+                            cand = Path("/sys/fs/cgroup") / rel / fname
+                            if cand.is_file():
+                                val = cand.read_text(encoding="utf-8").strip()
+                                if val.isdigit() and int(val) > 0:
+                                    boundary = "container_cgroup_memory_peak" if fname == "memory.peak" else "container_cgroup_memory_current"
+                                    return int(val), boundary
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["docker", "exec", container_id, "sh", "-c", "cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory.current 2>/dev/null"],
+            text=True,
+            timeout=5,
+        ).strip()
+        if out.isdigit() and int(out) > 0:
+            return int(out), "container_cgroup_memory_peak"
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container_id],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.split("/")[0].strip()
+        m = re.fullmatch(r"([0-9.]+)\s*([KMGT]?i?B)", first, re.IGNORECASE)
+        if m:
+            num = float(m.group(1))
+            unit = m.group(2).lower()
+            mult = {
+                "b": 1, "kb": 1000, "kib": 1024, "mb": 10**6, "mib": 1024**2,
+                "gb": 10**9, "gib": 1024**3, "tb": 10**12, "tib": 1024**4,
+            }.get(unit, 1)
+            return int(num * mult), "container_cgroup_docker_stats"
+    except Exception:
+        pass
+    return None, "unavailable"
+
+
+def _read_proc_vmhwm(pid: int) -> tuple[int | None, str]:
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+        for line in status.splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024, "host_process_vmhwm"
+    except Exception:
+        pass
+    return None, "unavailable"
+
+
 def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive) -> dict:
     deadline = time.monotonic() + 180.0
     ready = False
@@ -285,6 +351,9 @@ def run_docker_oci_engine(
                 raise RuntimeError(f"Container {cname} exited early: {st.stdout.strip()} {st.stderr.strip()}")
 
         live = benchmark_server(port, prompts, n_predict, check_alive)
+        peak_mem_bytes, peak_mem_boundary = _read_container_cgroup_peak_memory(container_id)
+        if peak_mem_bytes is not None:
+            live["peak_memory"] = [peak_mem_bytes]
         live["model"] = launch_meta["pack_dir_mounted"] or str(model_path)
         live["image_id"] = image_ref
         live["container_name"] = cname
@@ -294,6 +363,9 @@ def run_docker_oci_engine(
             "load_status": load_status,
             "container_name": cname,
             "container_id": container_id[:16],
+            "peak_memory_bytes": peak_mem_bytes,
+            "peak_memory_boundary": peak_mem_boundary,
+            "peak_memory_pool": None,
             **launch_meta,
         }
     finally:
@@ -324,6 +396,10 @@ def run_local_llama_server(model_path: Path, llama_bin: Path, prompts: list[str]
             if proc.poll() is not None:
                 raise RuntimeError(f"llama-server exited early with code {proc.returncode}")
         live = benchmark_server(port, prompts, n_predict, check_alive)
+        peak_mem_bytes, peak_mem_boundary = _read_proc_vmhwm(proc.pid)
+        if peak_mem_bytes is not None:
+            live["peak_memory"] = [peak_mem_bytes]
+        live["peak_memory_boundary"] = peak_mem_boundary
         live["model"] = str(model_path)
         live["binary"] = str(llama_bin)
         return live
@@ -475,8 +551,44 @@ def main() -> int:
     metrics_cfg = (contract_doc.get("measurement") or {}).get("metrics") or {}
     default_units = {
         "decode_tokens_per_second": "tokens/s",
+        "decode_rate": "tokens/s",
         "prefill_tokens_per_second": "tokens/s",
+        "prefill_rate": "tokens/s",
         "ttft_ms": "ms",
+        "peak_memory": "bytes",
+    }
+    peak_boundary = exec_meta.get("peak_memory_boundary") or live_data.get("peak_memory_boundary") or "container_cgroup_memory_peak"
+    measurement_semantics = {
+        "decode_tokens_per_second": {
+            "unified_term": "decode_rate",
+            "unit": "tokens/s",
+            "boundary": "server_decode_after_first_token",
+            "memory_pool": None,
+        },
+        "decode_rate": {
+            "unified_term": "decode_rate",
+            "unit": "tokens/s",
+            "boundary": "server_decode_after_first_token",
+            "memory_pool": None,
+        },
+        "prefill_tokens_per_second": {
+            "unified_term": "prefill_rate",
+            "unit": "tokens/s",
+            "boundary": "server_prompt_eval",
+            "memory_pool": None,
+        },
+        "ttft_ms": {
+            "unified_term": "ttft",
+            "unit": "ms",
+            "boundary": "server_prompt_eval_ms",
+            "memory_pool": None,
+        },
+        "peak_memory": {
+            "unified_term": "peak_memory",
+            "unit": "bytes",
+            "boundary": peak_boundary,
+            "memory_pool": None,
+        },
     }
 
     for test in lab_task.get("tests", []):
@@ -492,14 +604,14 @@ def main() -> int:
                     "verdict": "fail" if failure_reasons else "pass",
                 })
         for metric in test.get("measure", []):
-            samples = live_data.get(metric) or []
+            samples = live_data.get(metric) or (live_data.get("decode_tokens_per_second") if metric == "decode_rate" else [])
             if not samples:
                 if not any(nr["test_id"] == test_id for nr in not_run):
                     not_run.append({"test_id": test_id, "reason": f"No samples captured for {metric}"})
                 continue
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None
             unit = (m_info.get("unit") if isinstance(m_info, dict) else None) or default_units.get(metric, "unit")
-            val = round(float(statistics.median(samples)), 4)
+            val = int(max(samples)) if metric == "peak_memory" else round(float(statistics.median(samples)), 4)
             for arm in arms:
                 for req_id in requests:
                     row = {
@@ -508,7 +620,7 @@ def main() -> int:
                         "metric": metric,
                         "unit": unit,
                         "value": val,
-                        "samples": [round(float(x), 4) for x in samples],
+                        "samples": [int(x) if metric == "peak_memory" else round(float(x), 4) for x in samples],
                     }
                     if req_id is not None:
                         row["request"] = req_id
@@ -516,26 +628,30 @@ def main() -> int:
 
     outcome = "failed" if failure_reasons else "completed"
     mode_label = exec_meta.get("execution_mode", "local_llama_server")
+    peak_val = exec_meta.get("peak_memory_bytes") or (live_data["peak_memory"][0] if live_data.get("peak_memory") else None)
+    peak_str = f", peak_memory={peak_val} B ({peak_boundary})" if peak_val else ""
     summary_text = (
         f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
         if failure_reasons
         else f"Live GB10 {mode_label} run completed on {socket.gethostname()}: "
              f"decode={statistics.median(live_data['decode_tokens_per_second']):.2f} tok/s, "
-             f"ttft={statistics.median(live_data['ttft_ms']):.2f} ms"
+             f"ttft={statistics.median(live_data['ttft_ms']):.2f} ms{peak_str}"
     )
 
     telemetry_payload = {
         "host": socket.gethostname(),
+        "model": exec_meta.get("pack_dir_mounted") or model_path.name,
         "started_at": started_at,
         "ended_at": ended_at,
         "pre_gpu": pre_gpu,
         "post_gpu": post_gpu,
         "teardown_verified": True,
         "execution": exec_meta,
+        "measurement_semantics": measurement_semantics,
         "failure_reasons": failure_reasons,
     }
     (files_dir / "spark-telemetry.json").write_text(json.dumps(telemetry_payload, indent=2) + "\n", encoding="utf-8")
-    (files_dir / "summary.json").write_text(json.dumps({"summary": summary_text, "execution": exec_meta, "live": live_data}, indent=2) + "\n", encoding="utf-8")
+    (files_dir / "summary.json").write_text(json.dumps({"summary": summary_text, "execution": exec_meta, "measurement_semantics": measurement_semantics, "live": live_data}, indent=2) + "\n", encoding="utf-8")
 
     report = {
         "outcome": outcome,
