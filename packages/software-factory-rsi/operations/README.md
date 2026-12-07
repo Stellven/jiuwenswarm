@@ -128,9 +128,11 @@ The admission unit sends compilation inputs over a private Unix socket to `rsi-p
    }
    ```
 
-   Set `per_day` to JSON `null` for a standing allocation without a daily proposal count. Each case still uses its own attempt limit and each invocation uses the configured timeout and context limit.
+   Both proposal counts are optional. Omit `per_day` and `per_case`, or set them to JSON `null`, to allow further attempts on each timer tick. A retry starts from the last saved edit for the same parent and evidence. RSI compares the new result to the original parent. Each model invocation uses the configured timeout and context limit.
 
 3. Use the configured RSI Codex subscription for proposals. For a reproducible trial of an existing change, set `candidate_checkout` and `candidate_revision` to a Git directory and full commit. A fixed `defect` entry in the same format as `control` selects one case. For relocated cases, `origin_home` identifies their original absolute scheduler home. Older plans need a catalog whose digest matches their acceptance record. Optional `cc_root` and `include_builtin` select that catalog.
 4. Enable the installed user timer with `systemctl --user enable --now rsi-planner-admission.timer`. Read results with `journalctl --user -u rsi-planner-admission.service`. The existing RSI journal records reservations, proposals, comparison results and Factory activation receipts. The compiler registry retains exact source bytes for replay.
 
 New plans select the active compiler at synthesis. Existing plans and their replans use the version recorded at handoff. If a later applied correction reproduces a regression in the active compiler and its parent produces the required graph, the service automatically restores the parent. An explicit rollback uses `node operations/planner-admission.mjs rollback <active-sequence> <active-version>` with the same operations and release directories.
+
+The orchestrator can apply an optional ceiling to one investigation. With the same operations directory, pass a JSON object containing the reservation's `key`, a `limit` and a `reason` to `node operations/orchestrator.mjs planner-limit` on standard input. The limit counts total reservations for that case. Zero pauses future reservations and `null` clears the orchestrator's ceiling. The decision is recorded in the RSI journal.

@@ -4,7 +4,7 @@ import {mkdtemp, mkdir, readFile, readdir, rm, writeFile} from 'node:fs/promises
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {digest} from '../rsi/records/index.js';
+import {createRecord, digest} from '../rsi/records/index.js';
 import {readOnlyCodex} from '../integrations/m2/subscription.js';
 import {checkProposal} from '../integrations/m2/iteration-services.js';
 import {openWorkspace, operationsDirectory} from './workspace.mjs';
@@ -46,9 +46,11 @@ function reserve(store, factory, key, limits) {
   return store.transaction(()=>{
     const events = store.events({type:'planner_trial_reserved'}).filter(e=>e.payload.factory===factory);
     const now = Date.now();
-    if (limits.per_day !== null && events.filter(e=>now-e.payload.at < 86400000).length >= limits.per_day) return null;
+    if (limits.per_day != null && events.filter(e=>now-e.payload.at < 86400000).length >= limits.per_day) return null;
     const prior = events.filter(e=>e.payload.key===key);
-    if (prior.length >= limits.per_case) return null;
+    const directive = store.events({type:'orchestration_planner_limit'})
+      .filter(e=>e.payload.factory_id===factory && e.payload.key===key).at(-1);
+    if ([limits.per_case, directive?.payload.limit].some(n=>n != null && prior.length >= n)) return null;
     // An interrupted model call consumes its reservation. A timer cannot race another call.
     if (prior.some(e=>now-e.payload.at<900000 &&
         !store.db.prepare('SELECT 1 FROM events WHERE id=?').get(e.id+'/finished'))) return null;
@@ -108,9 +110,12 @@ async function propose(settings, directory, trial, history) {
 }
 
 export async function tick(settings, store, factory) {
-  for (const [name,max] of Object.entries({per_case:32,per_day:256,timeout_ms:120000,context_bytes:524288})) {
+  for (const name of ['per_case','per_day']) {
     const n=settings.limits?.[name];
-    if (name === 'per_day' && n === null) continue;
+    if (n != null && (!Number.isSafeInteger(n) || n < 0)) throw Error('Invalid planner count '+name);
+  }
+  for (const [name,max] of Object.entries({timeout_ms:120000,context_bytes:524288})) {
+    const n=settings.limits?.[name];
     if (!Number.isSafeInteger(n)||n<1||n>max) throw Error('Invalid standing planner limit '+name);
   }
   await reconcile(store,factory,settings);
@@ -136,9 +141,22 @@ export async function tick(settings, store, factory) {
       const history=store.events({type:'planner_trial_finished'}).filter(e=>e.payload.cause===cause)
         .slice(-3).map(({payload})=>({status:payload.status,reason:payload.reason ?? payload.child?.problems,
           candidate_sha256:payload.candidate_sha256,receipt:payload.receipt}));
-      const {target,...proposal}=await propose(settings,directory,trial,history);
-      store.appendEvent('planner_change_proposed',{factory,key,attempt,...proposal,identity:trial.identity},
-        {id:attempt+'/proposal'});
+      const previous=store.events({type:'planner_change_proposed'}).filter(e=>e.payload.factory===factory &&
+        e.payload.key===key && e.payload.source_ref).at(-1)?.payload;
+      let source=trial.source;
+      if (previous && !settings.candidate_revision) {
+        source=store.resolve(previous.source_ref).payload.source;
+        if (digest(source)!==previous.candidate_sha256) throw Error('Previous planner edit differs from its receipt');
+      }
+      const {target,...proposal}=await propose(settings,directory,{...trial,source},history);
+      const edited=await readFile(target,'utf8');
+      const candidate_sha256=digest(edited);
+      store.transaction(()=>{
+        const source_ref=store.put(createRecord({kind:'artifact',factory_id:factory,visibility:'restricted',
+          payload:{artifact_type:'planner_candidate_source',path:compiler,source:edited}}));
+        store.appendEvent('planner_change_proposed',{factory,key,attempt,...proposal,identity:trial.identity,
+          source_ref,candidate_sha256,based_on:digest(source)},{id:attempt+'/proposal'});
+      });
       const result=await runner(settings,'compare',{...packet,source:target,expected_identity:trial.identity,attempt_id:attempt});
       finish(result);
       await reconcile(store,factory,settings);

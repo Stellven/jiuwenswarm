@@ -118,6 +118,20 @@ export function control(c,input,guide) {
   }
 }
 
+// Set an optional total reservation count for a single investigation. A change
+// affects the next reservation and leaves an already-running proposal alone.
+export function setPlannerIterationLimit(c, {key,limit,reason}) {
+  if (!/^[0-9a-f]{64}$/.test(key) || (limit!==null && (!Number.isSafeInteger(limit) || limit<0)) ||
+      typeof reason!=='string' || !reason.trim()) throw Error('Expected a planner case, limit and reason');
+  return c.store.transaction(()=>{
+    const known=c.store.events({type:'planner_trial_reserved'}).some(e=>
+      e.payload.factory===c.factoryId && e.payload.key===key);
+    if (!known) throw Error('Unknown planner investigation');
+    log(c,'planner_limit',reason.trim(),{key,limit});
+    return {key,limit};
+  });
+}
+
 const waitForTopology = 'Warmup is waiting for fresh Studio and read-only observer connections.';
 
 function verifiedStores(c,state,directory) {
@@ -391,13 +405,17 @@ async function main() {
   try {
     const mode = process.argv[2]??'daemon';
     const release = config.skillRelease??'1';
+    if (mode==='planner-limit') {
+      console.log(JSON.stringify(setPlannerIterationLimit(c,JSON.parse(readFileSync(0,'utf8')))));
+      return;
+    }
     if (mode==='control') {
       const input = JSON.parse(readFileSync(0,'utf8'));
       const guide = input?.action==='reply' ? await guidance(c,release) : undefined;
       console.log(JSON.stringify(control(c,input,guide)));
       return;
     }
-    if (mode!=='daemon') throw Error('Choose daemon or control.');
+    if (mode!=='daemon') throw Error('Choose daemon, control or planner-limit.');
     handoff = new ReportHandoff(directory);
     const labInbox = process.env.RSI_LAB_MANAGER_URL || process.env.RSI_LAB_TOKEN_FILE
       ? new LabDiagnosisInbox(process.env.RSI_LAB_MANAGER_URL,process.env.RSI_LAB_TOKEN_FILE) : null;
