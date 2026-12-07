@@ -145,7 +145,7 @@ export async function tick(settings, store, factory) {
         e.payload.key===key && e.payload.source_ref).at(-1)?.payload;
       let source=trial.source;
       if (previous && !settings.candidate_revision) {
-        source=store.resolve(previous.source_ref).payload.source;
+        source=store.resolve(previous.source_ref).payload.content;
         if (digest(source)!==previous.candidate_sha256) throw Error('Previous planner edit differs from its receipt');
       }
       const {target,...proposal}=await propose(settings,directory,{...trial,source},history);
@@ -153,7 +153,7 @@ export async function tick(settings, store, factory) {
       const candidate_sha256=digest(edited);
       store.transaction(()=>{
         const source_ref=store.put(createRecord({kind:'artifact',factory_id:factory,visibility:'restricted',
-          payload:{artifact_type:'planner_candidate_source',path:compiler,source:edited}}));
+          payload:{artifact_type:'planner_candidate_source',path:compiler,content:edited}}));
         store.appendEvent('planner_change_proposed',{factory,key,attempt,...proposal,identity:trial.identity,
           source_ref,candidate_sha256,based_on:digest(source)},{id:attempt+'/proposal'});
       });
