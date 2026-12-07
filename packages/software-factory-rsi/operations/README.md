@@ -16,6 +16,19 @@ jiuwenswarm-factory lab-agent --mailbox "$LAB_MANAGER_URL" request-diagnosis "$R
 
 RSI matches the returned report to its Factory receipt and records the question in its controller journal. Reposting the same question for the same run and report reuses the request. In Manual mode the operator approves or rejects it in Logs. An accepted diagnosis produces a finding linked to the request and report. The Lab can keep working while RSI reviews it.
 
+## Check an indexed Lab measurement
+
+On the Factory PC, use a finished request that RSI has already observed. Supply the unified metric name and the result pointer from Lab’s measurement index.
+
+```sh
+python3 operations/check_lab_measurement.py \
+  --url "$RSI_LAB_MANAGER_URL" --factory-home "$FACTORY_HOME" \
+  --journal "$RSI_OPERATIONS_DIR/controller/journal.sqlite" \
+  --request-id "$REQUEST_ID" --metric decode_rate --pointer /body/results/0
+```
+
+The check reads the Lab dictionary and measurement index, hashes the original Factory report, compares the indexed cell’s metric, value and unit, and looks up RSI’s receipt for the same run and request. On success it prints the result with its digest and RSI decision. A decision of `needs_evidence` can accompany a successful handoff. The check uses existing data and consumes no Spark time.
+
 ## Install the user services
 
 Use a Linux user account with systemd, delegated cgroup v2 CPU and memory controllers, Node 24+, Python 3.12+, Git, and access to the Studio instances and the existing [read-only observer journals](../../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc). Run the installer from this package on the PC. Supply the Factory checkout whose source should be inspected.
@@ -114,6 +127,8 @@ The timer scans scheduler handoffs, links applied changes to their recorded reas
 
 Install the Factory and RSI package from the same checkout. The Factory Python environment needs its usual planner dependencies and TLC runtime. The RSI service and every Studio or scheduler process that can run the planner need Linux user namespaces, `bwrap`, and `/usr/bin/prlimit`. Set the Java and TLC paths in the service environment for installations outside the Factory defaults.
 
+The admission unit sends compilation inputs over a private Unix socket to `rsi-planner-compiler@.service`. The worker runs as the same user, checks the Factory host revision and invokes the existing isolated compiler. This avoids nesting the compiler sandbox inside the admission unit's filesystem namespace. Static checks, TLC and registry writes remain in the admission process. Set `Environment=RSI_PLANNER_PYTHON=/absolute/path/to/factory/.venv/bin/python` in the compiler service's systemd drop-in when the Factory dependencies are in a virtual environment. Point both units at the same deployed package directory.
+
 1. Run the existing operations installer. Set `FACTORY_PLANNER_RELEASES` to the installed operations directory's `planner-releases` path. Use the Factory Python interpreter to initialize it from the package directory with `echo '{}' | "$FACTORY_PYTHON" -IB integrations/m2/planner_trial.py init`. Give the RSI admission service write access. Give Studio and scheduler processes read access to the same directory, mounting it read-only when running in containers. Set `FACTORY_PLANNER_RELEASES` in those processes when deploying this revision. Keep each host-code revision and its registry together for in-flight plans and replay.
 2. Write `planner-scope.json` in the private operations directory. Use absolute host paths visible to the service. The preservation case must identify a distinct accepted TaskInput. For example:
 
@@ -126,7 +141,11 @@ Install the Factory and RSI package from the same checkout. The Factory Python e
    }
    ```
 
+   Both proposal counts are optional. Omit `per_day` and `per_case`, or set them to JSON `null`, to allow further attempts on each timer tick. A retry starts from the last saved edit for the same parent and evidence. RSI compares the new result to the original parent. Each model invocation uses the configured timeout and context limit.
+
 3. Use the configured RSI Codex subscription for proposals. For a reproducible trial of an existing change, set `candidate_checkout` and `candidate_revision` to a Git directory and full commit. A fixed `defect` entry in the same format as `control` selects one case. For relocated cases, `origin_home` identifies their original absolute scheduler home. Older plans need a catalog whose digest matches their acceptance record. Optional `cc_root` and `include_builtin` select that catalog.
 4. Enable the installed user timer with `systemctl --user enable --now rsi-planner-admission.timer`. Read results with `journalctl --user -u rsi-planner-admission.service`. The existing RSI journal records reservations, proposals, comparison results and Factory activation receipts. The compiler registry retains exact source bytes for replay.
 
 New plans select the active compiler at synthesis. Existing plans and their replans use the version recorded at handoff. If a later applied correction reproduces a regression in the active compiler and its parent produces the required graph, the service automatically restores the parent. An explicit rollback uses `node operations/planner-admission.mjs rollback <active-sequence> <active-version>` with the same operations and release directories.
+
+The orchestrator can apply an optional ceiling to one investigation. With the same operations directory, pass a JSON object containing the reservation's `key`, a `limit` and a `reason` to `node operations/orchestrator.mjs planner-limit` on standard input. The limit counts total reservations for that case. Zero pauses future reservations and `null` clears the orchestrator's ceiling. The decision is recorded in the RSI journal.

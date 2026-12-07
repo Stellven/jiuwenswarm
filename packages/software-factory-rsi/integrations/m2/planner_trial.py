@@ -1,8 +1,10 @@
 """Local planner evaluation. Inputs and expected outcomes come from accepted Factory records."""
 import argparse
 from contextlib import closing
+from functools import partial
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -272,6 +274,12 @@ if __name__ == '__main__':
     args = parser.parse_args()
     packet = json.load(sys.stdin)
     try:
+        if endpoint := os.environ.get('RSI_PLANNER_COMPILE_SOCKET'):
+            # Only this one-shot adapter uses the sibling compiler. The Factory owns
+            # graph checking, TLC, the admission transaction and Studio's run pin.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from planner_compiler_socket import compile_remote
+            versions.isolated_compile = partial(compile_remote, endpoint)
         source = Path(packet['source']).read_bytes() if args.command == 'compare' else None
         print(json.dumps(run(packet, args.command, source)))
     except (OSError, KeyError, ValueError, StopIteration, RuntimeError) as exc:

@@ -1,0 +1,19 @@
+[Unit]
+Description=Compile one Factory planning input in bubblewrap
+
+[Service]
+Type=exec
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+Environment=RSI_PLANNER_PYTHON=python3
+Environment=PATH=/usr/bin:/bin
+ExecStart=/usr/bin/env ${RSI_PLANNER_PYTHON} -IB integrations/m2/planner_compiler_socket.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+UMask=0077
+Nice=10
+MemoryMax=768M
+TasksMax=48
+RuntimeMaxSec=50

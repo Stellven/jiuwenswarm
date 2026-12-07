@@ -62,6 +62,72 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 60.0) -> t
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
+def _read_container_cgroup_peak_memory(container_id: str) -> tuple[int | None, str]:
+    """Read peak memory in bytes charged to the container's cgroup (memory pool unspecified)."""
+    try:
+        pid_out = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.State.Pid}}", container_id],
+            text=True,
+            timeout=5,
+        ).strip()
+        if pid_out.isdigit() and int(pid_out) > 0:
+            cg_file = Path(f"/proc/{pid_out}/cgroup")
+            if cg_file.is_file():
+                for line in cg_file.read_text(encoding="utf-8").splitlines():
+                    parts = line.split(":", 2)
+                    if len(parts) == 3 and parts[2].startswith("/"):
+                        rel = parts[2].lstrip("/")
+                        for fname in ("memory.peak", "memory.current"):
+                            cand = Path("/sys/fs/cgroup") / rel / fname
+                            if cand.is_file():
+                                val = cand.read_text(encoding="utf-8").strip()
+                                if val.isdigit() and int(val) > 0:
+                                    boundary = "container_cgroup_memory_peak" if fname == "memory.peak" else "container_cgroup_memory_current"
+                                    return int(val), boundary
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["docker", "exec", container_id, "sh", "-c", "cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory.current 2>/dev/null"],
+            text=True,
+            timeout=5,
+        ).strip()
+        if out.isdigit() and int(out) > 0:
+            return int(out), "container_cgroup_memory_peak"
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container_id],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.split("/")[0].strip()
+        m = re.fullmatch(r"([0-9.]+)\s*([KMGT]?i?B)", first, re.IGNORECASE)
+        if m:
+            num = float(m.group(1))
+            unit = m.group(2).lower()
+            mult = {
+                "b": 1, "kb": 1000, "kib": 1024, "mb": 10**6, "mib": 1024**2,
+                "gb": 10**9, "gib": 1024**3, "tb": 10**12, "tib": 1024**4,
+            }.get(unit, 1)
+            return int(num * mult), "container_cgroup_docker_stats"
+    except Exception:
+        pass
+    return None, "unavailable"
+
+
+def _read_proc_vmhwm(pid: int) -> tuple[int | None, str]:
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+        for line in status.splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024, "host_process_vmhwm"
+    except Exception:
+        pass
+    return None, "unavailable"
+
+
 def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive) -> dict:
     deadline = time.monotonic() + 180.0
     ready = False
@@ -80,6 +146,7 @@ def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive)
     decode_tps = []
     prefill_tps = []
     ttft_ms = []
+    ttft_sources = []
     completions = []
     for idx, prompt in enumerate(prompts):
         t0 = time.monotonic()
@@ -105,8 +172,10 @@ def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive)
             prefill_tps.append(float(p_tps))
         if isinstance(p_ms, (int, float)) and p_ms >= 0:
             ttft_ms.append(float(p_ms))
+            ttft_sources.append("server_timings.prompt_ms")
         else:
             ttft_ms.append(elapsed_ms)
+            ttft_sources.append("client_whole_request_fallback")
         completions.append({
             "index": idx,
             "prompt": prompt[:80],
@@ -119,6 +188,7 @@ def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive)
         "decode_tokens_per_second": decode_tps,
         "prefill_tokens_per_second": prefill_tps,
         "ttft_ms": ttft_ms,
+        "ttft_sources": ttft_sources,
         "completions": completions,
         "port": port,
     }
@@ -285,6 +355,9 @@ def run_docker_oci_engine(
                 raise RuntimeError(f"Container {cname} exited early: {st.stdout.strip()} {st.stderr.strip()}")
 
         live = benchmark_server(port, prompts, n_predict, check_alive)
+        peak_mem_bytes, peak_mem_boundary = _read_container_cgroup_peak_memory(container_id)
+        if peak_mem_bytes is not None:
+            live["peak_memory"] = [peak_mem_bytes]
         live["model"] = launch_meta["pack_dir_mounted"] or str(model_path)
         live["image_id"] = image_ref
         live["container_name"] = cname
@@ -294,6 +367,9 @@ def run_docker_oci_engine(
             "load_status": load_status,
             "container_name": cname,
             "container_id": container_id[:16],
+            "peak_memory_bytes": peak_mem_bytes,
+            "peak_memory_boundary": peak_mem_boundary,
+            "peak_memory_pool": None,
             **launch_meta,
         }
     finally:
@@ -324,6 +400,10 @@ def run_local_llama_server(model_path: Path, llama_bin: Path, prompts: list[str]
             if proc.poll() is not None:
                 raise RuntimeError(f"llama-server exited early with code {proc.returncode}")
         live = benchmark_server(port, prompts, n_predict, check_alive)
+        peak_mem_bytes, peak_mem_boundary = _read_proc_vmhwm(proc.pid)
+        if peak_mem_bytes is not None:
+            live["peak_memory"] = [peak_mem_bytes]
+        live["peak_memory_boundary"] = peak_mem_boundary
         live["model"] = str(model_path)
         live["binary"] = str(llama_bin)
         return live
@@ -449,7 +529,7 @@ def main() -> int:
     elif simulate_failure:
         server_log.write_text("Simulated engine failure requested by factory.lab-loop.simulate_failure\n", encoding="utf-8")
         failure_reasons.append(loop_ext.get("failure_reason", "Simulated inference engine smoke failure for RSI diagnosis verification"))
-        live_data = {"decode_tokens_per_second": [0.0], "prefill_tokens_per_second": [0.0], "ttft_ms": [9999.0], "completions": []}
+        live_data = {"completions": []}
         exec_meta = {"execution_mode": "simulated_failure"}
     else:
         try:
@@ -475,9 +555,77 @@ def main() -> int:
     metrics_cfg = (contract_doc.get("measurement") or {}).get("metrics") or {}
     default_units = {
         "decode_tokens_per_second": "tokens/s",
+        "decode_rate": "tokens/s",
         "prefill_tokens_per_second": "tokens/s",
+        "prefill_rate": "tokens/s",
         "ttft_ms": "ms",
+        "peak_memory": "bytes",
     }
+    peak_boundary = exec_meta.get("peak_memory_boundary") or live_data.get("peak_memory_boundary") or "container_cgroup_memory_peak"
+    peak_source = {
+        "container_cgroup_memory_peak": "container_cgroup_v2",
+        "container_cgroup_memory_current": "container_cgroup_v2",
+        "container_cgroup_docker_stats": "docker_stats",
+        "host_process_vmhwm": "proc_status_vmhwm",
+    }.get(peak_boundary)
+    ttft_sources = live_data.get("ttft_sources") or []
+    if ttft_sources and all(s == "server_timings.prompt_ms" for s in ttft_sources):
+        ttft_unified = "ttft"
+        ttft_source = "server_timings.prompt_ms"
+        ttft_boundary = "server_prompt_eval_ms"
+    elif ttft_sources and all(s == "client_whole_request_fallback" for s in ttft_sources):
+        ttft_unified = "whole_request_latency"
+        ttft_source = "client_whole_request_fallback"
+        ttft_boundary = "client_whole_request_elapsed_ms"
+    elif ttft_sources:
+        ttft_unified = "whole_request_latency"
+        ttft_source = "mixed_server_prompt_and_client_whole_request"
+        ttft_boundary = "mixed_server_prompt_and_client_whole_request_ms"
+    else:
+        ttft_unified = "ttft"
+        ttft_source = None
+        ttft_boundary = "server_prompt_eval_ms"
+
+    measurement_semantics = {
+        "decode_tokens_per_second": {
+            "unified_term": "decode_rate",
+            "unit": "tokens/s",
+            "timing_source": "server_timings.predicted_per_second",
+            "boundary": "server_decode_after_first_token",
+            "memory_pool": None,
+        },
+        "decode_rate": {
+            "unified_term": "decode_rate",
+            "unit": "tokens/s",
+            "timing_source": "server_timings.predicted_per_second",
+            "boundary": "server_decode_after_first_token",
+            "memory_pool": None,
+        },
+        "prefill_tokens_per_second": {
+            "unified_term": "prefill_rate",
+            "unit": "tokens/s",
+            "timing_source": "server_timings.prompt_per_second",
+            "boundary": "server_prompt_eval",
+            "memory_pool": None,
+        },
+        "ttft_ms": {
+            "unified_term": ttft_unified,
+            "unit": "ms",
+            "timing_source": ttft_source,
+            "boundary": ttft_boundary,
+            "memory_pool": None,
+        },
+        "peak_memory": {
+            "unified_term": "peak_memory",
+            "unit": "bytes",
+            "timing_source": peak_source,
+            "boundary": peak_boundary,
+            "memory_pool": None,
+        },
+    }
+
+    workload_tool = ((contract_doc.get("workload") or {}).get("tool")) or ""
+    measurement_records = []
 
     for test in lab_task.get("tests", []):
         test_id = test["id"]
@@ -492,14 +640,44 @@ def main() -> int:
                     "verdict": "fail" if failure_reasons else "pass",
                 })
         for metric in test.get("measure", []):
-            samples = live_data.get(metric) or []
-            if not samples:
-                if not any(nr["test_id"] == test_id for nr in not_run):
-                    not_run.append({"test_id": test_id, "reason": f"No samples captured for {metric}"})
-                continue
+            samples = live_data.get(metric) or (live_data.get("decode_tokens_per_second") if metric == "decode_rate" else [])
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None
             unit = (m_info.get("unit") if isinstance(m_info, dict) else None) or default_units.get(metric, "unit")
-            val = round(float(statistics.median(samples)), 4)
+            sem = measurement_semantics.get(metric) or {}
+            unified_metric = sem.get("unified_term") or metric
+            if not samples:
+                m_status = "simulated" if simulate_failure else "missing"
+                nr_idx = next((i for i, nr in enumerate(not_run) if nr["test_id"] == test_id), None)
+                if nr_idx is None:
+                    reason = (
+                        "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
+                        if simulate_failure
+                        else f"No samples captured for {metric}"
+                    )
+                    not_run.append({"test_id": test_id, "reason": reason})
+                    nr_idx = len(not_run) - 1
+                for arm in arms:
+                    for req_id in requests:
+                        wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+                        measurement_records.append({
+                            "test_id": test_id,
+                            "arm": arm,
+                            "workload": wl,
+                            "original_metric": metric,
+                            "unified_metric": unified_metric,
+                            "value": None,
+                            "unit": unit,
+                            "timing_source": None if m_status == "simulated" else sem.get("timing_source"),
+                            "boundary": None if m_status == "simulated" else sem.get("boundary"),
+                            "memory_pool": sem.get("memory_pool"),
+                            "aggregation": None,
+                            "sample_count": 0,
+                            "measurement_status": m_status,
+                            "report_pointer": f"/body/not_run/{nr_idx}",
+                        })
+                continue
+            aggregation = "max" if metric == "peak_memory" else ("single" if len(samples) == 1 else "median")
+            val = int(max(samples)) if metric == "peak_memory" else round(float(statistics.median(samples)), 4)
             for arm in arms:
                 for req_id in requests:
                     row = {
@@ -508,34 +686,77 @@ def main() -> int:
                         "metric": metric,
                         "unit": unit,
                         "value": val,
-                        "samples": [round(float(x), 4) for x in samples],
+                        "statistic": aggregation,
+                        "samples": [int(x) if metric == "peak_memory" else round(float(x), 4) for x in samples],
                     }
                     if req_id is not None:
                         row["request"] = req_id
                     results.append(row)
+                    res_idx = len(results) - 1
+                    wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+                    measurement_records.append({
+                        "test_id": test_id,
+                        "arm": arm,
+                        "workload": wl,
+                        "original_metric": metric,
+                        "unified_metric": unified_metric,
+                        "value": val,
+                        "unit": unit,
+                        "timing_source": sem.get("timing_source"),
+                        "boundary": sem.get("boundary"),
+                        "memory_pool": sem.get("memory_pool"),
+                        "aggregation": aggregation,
+                        "sample_count": len(samples),
+                        "measurement_status": "measured",
+                        "report_pointer": f"/body/results/{res_idx}",
+                    })
 
     outcome = "failed" if failure_reasons else "completed"
     mode_label = exec_meta.get("execution_mode", "local_llama_server")
+    peak_val = exec_meta.get("peak_memory_bytes") or (live_data["peak_memory"][0] if live_data.get("peak_memory") else None)
+    peak_str = f", peak_memory={peak_val} B ({peak_boundary})" if peak_val else ""
+    med_decode = statistics.median(live_data["decode_tokens_per_second"]) if live_data.get("decode_tokens_per_second") else 0.0
+    med_ttft = statistics.median(live_data["ttft_ms"]) if live_data.get("ttft_ms") else 0.0
     summary_text = (
         f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
         if failure_reasons
         else f"Live GB10 {mode_label} run completed on {socket.gethostname()}: "
-             f"decode={statistics.median(live_data['decode_tokens_per_second']):.2f} tok/s, "
-             f"ttft={statistics.median(live_data['ttft_ms']):.2f} ms"
+             f"decode={med_decode:.2f} tok/s, ttft={med_ttft:.2f} ms{peak_str}"
     )
+
+    target_profile = ((contract_doc.get("target") or {}).get("profile")) or "spark-gb10"
+    baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
+    model_name = exec_meta.get("pack_dir_mounted") or model_path.name
+    env_parts = [mode_label, socket.gethostname(), exec_meta.get("image_id", "")[:19] if exec_meta.get("image_id") else None]
+    measurement_record_payload = {
+        "schema": "factory.lab-measurement-record/1",
+        "run_context": {
+            "model": model_name,
+            "hardware": f"{socket.gethostname()}/{target_profile}",
+            "target_profile": target_profile,
+            "environment": "|".join([p for p in env_parts if p]),
+            "protocol": ((contract_doc.get("measurement") or {}).get("protocol")) or {},
+            "baseline": ",".join(baseline_arms) if baseline_arms else None,
+            "outcome": outcome,
+        },
+        "measurements": measurement_records,
+    }
+    (files_dir / "measurement-record.json").write_text(json.dumps(measurement_record_payload, indent=2) + "\n", encoding="utf-8")
 
     telemetry_payload = {
         "host": socket.gethostname(),
+        "model": model_name,
         "started_at": started_at,
         "ended_at": ended_at,
         "pre_gpu": pre_gpu,
         "post_gpu": post_gpu,
         "teardown_verified": True,
         "execution": exec_meta,
+        "measurement_semantics": measurement_semantics,
         "failure_reasons": failure_reasons,
     }
     (files_dir / "spark-telemetry.json").write_text(json.dumps(telemetry_payload, indent=2) + "\n", encoding="utf-8")
-    (files_dir / "summary.json").write_text(json.dumps({"summary": summary_text, "execution": exec_meta, "live": live_data}, indent=2) + "\n", encoding="utf-8")
+    (files_dir / "summary.json").write_text(json.dumps({"summary": summary_text, "execution": exec_meta, "measurement_semantics": measurement_semantics, "live": live_data}, indent=2) + "\n", encoding="utf-8")
 
     report = {
         "outcome": outcome,

@@ -46,7 +46,7 @@ if [[ ! -e "$base/package" ]]; then
     ln -s -- "$package" "$base/package"
 fi
 mkdir -p -- "$units/rsidemo.slice.d" "$HOME/.config/rsi-operations"
-install -m 0644 operations/systemd/*.{service,timer} "$units/"
+install -m 0644 operations/systemd/*.{service,timer,socket} "$units/"
 install -m 0644 operations/systemd/rsidemo.slice.d/50-rsi-budget.conf "$units/rsidemo.slice.d/"
 systemctl --user daemon-reload
 echo "RSI user units installed. Configure the observer and operator view before activation."
