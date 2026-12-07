@@ -357,7 +357,13 @@ class MeasurementIndex:
                 count += 1
             return count
 
-        is_legacy_sim = exec_info.get("execution_mode") == "simulated_failure"
+        loop_ext = ((contract_doc.get("extensions") or {}).get("factory.lab-loop")) or {}
+        deviations_text = str((body.get("sections") or {}).get("deviations") or "").lower()
+        is_legacy_sim = (
+            exec_info.get("execution_mode") == "simulated_failure"
+            or bool(loop_ext.get("simulate_failure"))
+            or "simulated failure" in deviations_text
+        )
         for idx, row in enumerate(body_results):
             if not isinstance(row, dict) or "metric" not in row:
                 continue
