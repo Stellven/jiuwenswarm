@@ -146,15 +146,13 @@ def test_intake_pr31_dataset_gating_blocks_smoke_and_partial_from_production():
             {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'], 'needs': ['N-ranking'],
              'objective': 'Implement startup preloader.', 'depends_on': ['inspect_engine']},
             {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.', 'depends_on': ['integrate_residency']},
-            {'id': 'measure_full', 'kind': 'measure', 'needs': ['N-ranking'],
-             'objective': 'Measure TTFT and quality across reference, off, and on arms.', 'depends_on': ['build_candidate']},
-            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.', 'depends_on': ['build_candidate', 'measure_full']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.', 'depends_on': ['build_candidate']},
         ],
     }
     nc_doc, plan, _ = plan_compile.compile_plan(ir, sel, demo, catalog=cat)
     assert plan_checks.run(nc_doc, plan, demo, cat)[0] == []
     by_id = {n['node_id']: n for n in nc_doc['nodes']}
-    for nid in ('integrate_residency', 'build_candidate', 'measure_full', 'deliver'):
+    for nid in ('integrate_residency', 'build_candidate', 'deliver'):
         in_refs = {i['from'] for i in by_id[nid].get('inputs', [])}
         assert 'contract:ds-ranking' not in in_refs
         assert 'contract:ds-speed-prompts' not in in_refs

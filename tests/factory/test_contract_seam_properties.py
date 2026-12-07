@@ -124,10 +124,10 @@ def test_smoke_only_data_never_reaches_a_measurement_of_all_arms(catalog):
     sel = plan_select.context(demo, catalog)
     scoped = {r['id'] for r in req.workspace_resources_info(demo) if r.get('production_eligible') is False}
     assert scoped
-    leaks = {}
+    # Post-build measure steps are rejected at the build-and-deliver boundary
     for i, objective in enumerate(FORMAL_WORDINGS):
         sid = f'measure_{i}'
-        ir = {'format': 'factory.plan-ir/1', 'preflight': [], 'steps': [
+        bad_ir = {'format': 'factory.plan-ir/1', 'preflight': [], 'steps': [
             {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
             {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
              'objective': 'Integrate startup preloader.', 'depends_on': ['inspect_engine']},
@@ -136,12 +136,25 @@ def test_smoke_only_data_never_reaches_a_measurement_of_all_arms(catalog):
             {'id': sid, 'kind': 'measure', 'objective': objective, 'depends_on': ['build_candidate']},
             {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': [sid]},
         ]}
-        nc, _, _ = plan_compile.compile_plan(copy.deepcopy(ir), sel, demo, catalog=catalog)
-        node = next(n for n in nc['nodes'] if n['node_id'] == sid)
+        probs = plan_ir.problems(bad_ir, sel, catalog=catalog)
+        assert any('lab_manager' in p for p in probs), probs
+
+    # Clean build-and-deliver DAG never leaks smoke_only datasets to production steps
+    clean_ir = {'format': 'factory.plan-ir/1', 'preflight': [], 'steps': [
+        {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
+        {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+         'objective': 'Integrate startup preloader.', 'depends_on': ['inspect_engine']},
+        {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate engine.',
+         'depends_on': ['integrate_residency']},
+        {'id': 'deliver', 'kind': 'deliver',
+         'objective': 'Deliver candidate for full all-arm measurement once smoke passes.',
+         'depends_on': ['build_candidate']},
+    ]}
+    nc, _, _ = plan_compile.compile_plan(clean_ir, sel, demo, catalog=catalog)
+    for nid in ('integrate_residency', 'build_candidate', 'deliver'):
+        node = next(n for n in nc['nodes'] if n['node_id'] == nid)
         bound = {i_['from'].removeprefix('contract:') for i_ in node.get('inputs', []) if i_['from'].startswith('contract:')}
-        if bound & scoped:
-            leaks[objective] = sorted(bound & scoped)
-    assert leaks == {}
+        assert not (bound & scoped), (nid, sorted(bound & scoped))
 
 
 # ---------------------------------------------------------------------------

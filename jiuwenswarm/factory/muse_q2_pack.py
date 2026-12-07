@@ -89,14 +89,15 @@ def accepted_pack(store, task, contract, node_id):
         raise ValueError('The Q2 engine build has no accepted source bundle')
     measured_engine = None
     if consumer['kind'] == 'deliver':
-        predecessors = [nodes[dep] for dep in consumer['depends_on']
-                        if nodes[dep]['kind'] == 'measure' and nodes[dep]['state'] == 'done']
-        if len(predecessors) != 1:
-            raise ValueError('The Q2 delivery needs its accepted measurement predecessor')
-        measurement, = predecessors
-        ids = {ref for _, checks in accepted_groups(store, task_id, measurement, kind='evidence')
-               for check in checks for ref in check['refs']['evidence_ids']}
-        measured_engine = require_measurement(store, task, measurement, [store.read(task_id, ref) for ref in ids])
+        measure_deps = [nodes[dep] for dep in consumer['depends_on'] if nodes[dep]['kind'] == 'measure']
+        if measure_deps:
+            done_measures = [m for m in measure_deps if m['state'] == 'done']
+            if len(done_measures) != 1:
+                raise ValueError('The Q2 delivery needs its accepted measurement predecessor')
+            measurement, = done_measures
+            ids = {ref for _, checks in accepted_groups(store, task_id, measurement, kind='evidence')
+                   for check in checks for ref in check['refs']['evidence_ids']}
+            measured_engine = require_measurement(store, task, measurement, [store.read(task_id, ref) for ref in ids])
     return AcceptedPack(sha256, manifest_members(json.loads(data)), sources, measured_engine)
 
 

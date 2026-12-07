@@ -697,9 +697,6 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         helper_ccs = {
             'inspect': [c for c in ('factory.engine_inspector', 'factory.source_workbench') if c in catalog['capsules']],
             'build': [c for c in ('factory.builder', 'factory.lab_manager') if c in catalog['capsules']],
-            'measure': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-            'accept': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-            'report': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
             'deliver': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
         }
     else:
@@ -709,9 +706,6 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
             'merge': [c for c in ('factory.integration_skill', 'factory.source_workbench') if c in catalog['capsules']],
             'build_tool': [c for c in ('engine.precision_lab',) if c in catalog['capsules']],
             'build': [c for c in ('factory.builder', 'factory.lab_manager') if c in catalog['capsules']],
-            'measure': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-            'accept': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
-            'report': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
             'deliver': [c for c in ('factory.lab_manager',) if c in catalog['capsules']],
         }
 

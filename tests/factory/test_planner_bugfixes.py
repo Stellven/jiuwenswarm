@@ -507,7 +507,7 @@ def test_bug1_zero_loss_criteria_packing_and_distinct_multi_eval_nodes():
     for need in req.open_info(compose)['needs']:
         assert f"[{need['id']}]" in joined_c, f"Missing open.need {need['id']} in 6-compose deliver criteria"
 
-    # 1B. 21-obligation muse_nvfp contract with 5 distinct post/eval steps
+    # 1B. 21-obligation muse_nvfp contract with distinct pre-build investigation + build + deliver steps (zero loss on deliver)
     nvfp = _muse_nvfp_21_contract()
     assert req.problems(nvfp) == []
     sel_n = plan_select.context(nvfp, cat)
@@ -516,28 +516,19 @@ def test_bug1_zero_loss_criteria_packing_and_distinct_multi_eval_nodes():
         'preflight': [],
         'steps': [
             {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock MoE cache anchors.', 'depends_on': []},
+            {'id': 'audit_switch_off', 'kind': 'investigate',
+             'objective': 'Audit switch-off stock path invariants for c-quality byte-identical parity.',
+             'criteria': ['Confirm zero preload log lines on arm off.'],
+             'depends_on': ['inspect_engine']},
+            {'id': 'audit_slot_cap', 'kind': 'investigate',
+             'objective': 'Audit U-slot-cap preload share cap headroom against c-mem budget.',
+             'depends_on': ['inspect_engine']},
             {'id': 'integrate_preloader', 'kind': 'integrate', 'parts': ['residency-policy'],
-             'objective': 'Integrate offline-ranked preloader.', 'depends_on': ['inspect_engine']},
+             'objective': 'Integrate offline-ranked preloader.', 'depends_on': ['audit_switch_off', 'audit_slot_cap']},
             {'id': 'build_candidate', 'kind': 'build', 'objective': 'Compile candidate llama.cpp bundle.',
              'depends_on': ['integrate_preloader']},
-            {'id': 'verify_smoke', 'kind': 'measure',
-             'objective': 'Run arm off smoke check for c-quality byte-identical parity.',
-             'criteria': ['Confirm zero preload log lines on arm off.'],
-             'depends_on': ['build_candidate']},
-            {'id': 'measure_abba', 'kind': 'measure',
-             'objective': 'Measure cold/warm c-ttft and c-decode across ABBA repeats on arm on.',
-             'depends_on': ['verify_smoke']},
-            {'id': 'decide_arbitration', 'kind': 'decide',
-             'objective': 'Decide U-slot-cap preload share cap from c-mem headroom.',
-             'depends_on': ['measure_abba']},
-            {'id': 'accept_gates', 'kind': 'accept',
-             'objective': 'Verify invariant and bound pass/fail obligations O2, O3, O6, O7.',
-             'depends_on': ['decide_arbitration']},
-            {'id': 'compile_report', 'kind': 'report',
-             'objective': 'Compile structured ablation report for O4, O8, O12, O16, O20.',
-             'depends_on': ['accept_gates']},
             {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver candidate and evaluation bundle.',
-             'depends_on': ['build_candidate', 'compile_report']},
+             'depends_on': ['build_candidate']},
         ],
     }
     n_doc, n_plan, _ = plan_compile.compile_plan(nvfp_ir, sel_n, nvfp, catalog=cat)
@@ -555,10 +546,10 @@ def test_bug1_zero_loss_criteria_packing_and_distinct_multi_eval_nodes():
     for nid in ('N-ranking', 'N-ref-trace', 'N-lease-audit'):
         assert f'[{nid}]' in deliver_n_joined
 
-    eval_ids = ['verify_smoke', 'measure_abba', 'decide_arbitration', 'accept_gates', 'compile_report']
+    eval_ids = ['audit_switch_off', 'audit_slot_cap']
     eval_criteria_tuples = [tuple(by_id[eid]['outputs'][0]['criteria']) for eid in eval_ids]
-    assert len(set(eval_criteria_tuples)) == len(eval_ids), 'Eval nodes collapsed to identical copy-pasted criteria!'
-    assert by_id['verify_smoke']['outputs'][0]['criteria'][0] == 'Confirm zero preload log lines on arm off.'
+    assert len(set(eval_criteria_tuples)) == len(eval_ids), 'Audit nodes collapsed to identical copy-pasted criteria!'
+    assert by_id['audit_switch_off']['outputs'][0]['criteria'][0] == 'Confirm zero preload log lines on arm off.'
     for eid in eval_ids:
         joined_e = ' '.join(by_id[eid]['outputs'][0]['criteria'])
         assert eid in joined_e or by_id[eid]['objective'] in joined_e
@@ -610,12 +601,9 @@ def test_bug2_build_roles_and_deliver_ship_ref_with_pack_retention():
             {'id': 'build_candidate', 'kind': 'build',
              'objective': 'Build final candidate llama.cpp bundle with integrated changes.',
              'depends_on': ['combine', 'build_q2_pack']},
-            {'id': 'verify_evidence', 'kind': 'measure',
-             'objective': 'Verify candidate smoke and pack loading evidence.',
-             'depends_on': ['build_candidate', 'build_reference']},
             {'id': 'deliver', 'kind': 'deliver',
              'objective': 'Deliver candidate bundle, reference build, and compiled packs to lab.',
-             'depends_on': ['build_nvfp4_pack', 'build_q2_pack', 'build_reference', 'build_candidate', 'verify_evidence']},
+             'depends_on': ['build_nvfp4_pack', 'build_q2_pack', 'build_reference', 'build_candidate']},
         ],
     }
     doc, plan, _ = plan_compile.compile_plan(muse_ir, sel, muse, catalog=cat)
@@ -663,14 +651,13 @@ def test_bug2_build_roles_and_deliver_ship_ref_with_pack_retention():
     cand_crit = ' '.join(by_id['build_candidate']['outputs'][0]['criteria'])
     assert '[O99]' in cand_crit
 
-    # 5. deliver wires sources -> build_candidate.sources AND retains packs, reference build, and verify_evidence
+    # 5. deliver wires sources -> build_candidate.sources AND retains packs and reference build
     deliver_in = {i['name']: i['from'] for i in by_id['deliver']['inputs']}
     assert deliver_in['sources'] == 'build_candidate.sources'
     from_refs = set(deliver_in.values())
     assert 'build_nvfp4_pack.compiled_pack' in from_refs
     assert 'build_q2_pack.compiled_pack' in from_refs
     assert 'build_reference.sources' in from_refs
-    assert any(r.startswith('verify_evidence.') for r in from_refs)
 
 
 def test_bug3_single_feature_residency_cc_zero_compose_contamination():
@@ -858,11 +845,8 @@ def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path
             {'id': 'combine', 'kind': 'merge', 'objective': 'Merge three features.',
              'depends_on': ['integrate_residency', 'integrate_fetch', 'integrate_telemetry']},
             {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.', 'depends_on': ['combine']},
-            {'id': 'decide_withheld', 'kind': 'decide',
-             'objective': 'Record withheld verdict status and open decisions before acceptance.',
-             'depends_on': ['build_candidate']},
             {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver candidate bundle.',
-             'depends_on': ['build_candidate', 'decide_withheld']},
+             'depends_on': ['build_candidate']},
         ],
     }
 
@@ -910,8 +894,8 @@ def test_part2_intent_contract_seam_propagation_and_workspace_resources(tmp_path
     combine_crit = ' '.join(by_id['combine']['outputs'][0]['criteria'])
     assert '[stays:residency-policy]' in combine_crit
 
-    decide_crit = ' '.join(by_id['decide_withheld']['outputs'][0]['criteria'])
-    assert 'withheld->' in decide_crit
+    deliver_crit = ' '.join(by_id['deliver']['outputs'][0]['criteria'])
+    assert 'withheld->' in deliver_crit
 
 
 def _pure_build_contract(*, contract_id: str, model_name: str, request_text: str, relied_on_parts: list[dict] | None = None) -> dict:
@@ -1143,7 +1127,7 @@ def test_issue40_item2_pr31_workspace_resources_and_dataset_qualification_gating
     assert clean_ws['clean-ref-impl']['mutable'] is False
     assert clean_ws['clean-ref-impl']['sha256'] == 'f' * 64
 
-    # Plan compilation gating: smoke_only & partial blocked on integrate/build/measure/accept/deliver, allowed only on explicit smoke/qualification steps
+    # Plan compilation gating: smoke_only & partial blocked on integrate/build/deliver, allowed only on explicit pre-build qualification steps
     cat = plan_catalog.load()
     sel = plan_select.context(demo, cat)
     ir = {
@@ -1157,13 +1141,7 @@ def test_issue40_item2_pr31_workspace_resources_and_dataset_qualification_gating
              'objective': 'Integrate startup preloader honoring doc-preload-note.', 'depends_on': ['qualify_calib']},
             {'id': 'build_candidate', 'kind': 'build', 'needs': ['N-ranking'],
              'objective': 'Build candidate engine bundle.', 'depends_on': ['integrate_residency']},
-            {'id': 'verify_smoke', 'kind': 'measure',
-             'objective': 'Run smoke check using ds-speed-prompts and ds-gsm8k-smoke.', 'depends_on': ['build_candidate']},
-            {'id': 'measure_production', 'kind': 'measure', 'needs': ['N-ranking', 'N-calib-unscreened'],
-             'objective': 'Measure speed prompts and quality eval across arms on full workload.', 'depends_on': ['verify_smoke']},
-            {'id': 'accept_gates', 'kind': 'accept',
-             'objective': 'Check quality eval and ranking invariants on ds-partial-ruler.', 'depends_on': ['measure_production']},
-            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified bundle to lab.', 'depends_on': ['build_candidate', 'accept_gates']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified bundle to lab.', 'depends_on': ['build_candidate']},
         ],
     }
     nc_doc, plan, derivation = plan_compile.compile_plan(ir, sel, demo, catalog=cat)
@@ -1172,26 +1150,20 @@ def test_issue40_item2_pr31_workspace_resources_and_dataset_qualification_gating
     assert plan_checks.run(nc_doc, plan, demo, cat)[0] == []
 
     by_id = {n['node_id']: n for n in nc_doc['nodes']}
-    for prod_nid in ('integrate_residency', 'build_candidate', 'measure_production', 'accept_gates', 'deliver'):
+    for prod_nid in ('integrate_residency', 'build_candidate', 'deliver'):
         prod_from = {i['from'] for i in by_id[prod_nid].get('inputs', [])}
         for forbidden_ds in ('contract:ds-ranking', 'contract:ds-speed-prompts', 'contract:ds-gsm8k-smoke',
                              'contract:ds-partial-ruler', 'contract:ds-unscreened-calib', 'contract:local-dirty-llama'):
             assert forbidden_ds not in prod_from, f'{prod_nid} illegally bound {forbidden_ds}!'
 
-    # Production document and production_candidate dataset ARE bound appropriately
+    # Production document IS bound appropriately; qualification step binds needs_qualification
     assert 'contract:doc-preload-note' in {i['from'] for i in by_id['integrate_residency']['inputs']}
-    assert 'contract:ds-prod-prompts' in {i['from'] for i in by_id['measure_production']['inputs']}
-
-    # Explicit smoke step binds smoke_only fixtures with non-production scope note; qualification step binds needs_qualification
-    smoke_from = {i['from'] for i in by_id['verify_smoke']['inputs']}
-    assert 'contract:ds-speed-prompts' in smoke_from and 'contract:ds-gsm8k-smoke' in smoke_from
-    assert '[resource_scope:ds-speed-prompts]' in ' '.join(by_id['verify_smoke']['outputs'][0]['criteria'])
     assert 'contract:ds-unscreened-calib' in {i['from'] for i in by_id['qualify_calib']['inputs']}
     assert '[resource_qualification:ds-unscreened-calib]' in ' '.join(by_id['qualify_calib']['outputs'][0]['criteria'])
 
-    # Derivation log & production node criteria record the block explicitly
-    assert any(d['node'] == 'measure_production' and d['rule'] == 'workspace_resource_blocked' for d in derivation)
-    assert '[resource_gate:ds-ranking]' in ' '.join(by_id['measure_production']['outputs'][0]['criteria'])
+    # Derivation log & deliver criteria record the non-production dataset block explicitly
+    assert any(d['node'] == 'deliver' and d['rule'] == 'workspace_resource_blocked' for d in derivation)
+    assert '[resource_gate]' in ' '.join(by_id['deliver']['outputs'][0]['criteria'])
 
 
 def test_issue40_item3_pure_build_mimo_and_stories260k_no_overfitting_and_image_output(tmp_path: Path):
@@ -1241,22 +1213,20 @@ def test_issue40_item3_pure_build_mimo_and_stories260k_no_overfitting_and_image_
         ):
             assert forbidden_cc not in prompt_txt, f'{label}: {forbidden_cc} leaked into pure-build prompt'
 
-        # Reject rogue IRs that try to inject source-changing feature capsules (or analysis CCs onto build steps)
+        # Reject rogue IRs that try to inject source-changing feature capsules onto build steps
         rogue_ir = {
             'format': 'factory.plan-ir/1',
             'steps': [
                 {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect.', 'depends_on': []},
                 {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build.', 'depends_on': ['inspect_engine'],
                  'capsules': ['weights.build_muse_nvfp4_reader', 'factory.builder']},
-                {'id': 'measure_routing', 'kind': 'measure', 'objective': 'Run probe.',
-                 'depends_on': ['build_candidate'], 'capsules': ['observability.build_runtime_event_recorder']},
-                {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': ['measure_routing']},
+                {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': ['build_candidate']},
             ],
         }
         rogue_probs = plan_ir.problems(rogue_ir, sel, catalog=cat)
         assert any('source-changing or disallowed capsule' in p for p in rogue_probs), rogue_probs
 
-        # Decoupled pure build + generic post-build smoke/version probe binds only factory.* helpers
+        # Decoupled pure build + delivery stops at build_candidate -> deliver and binds only factory.* helpers
         clean_ir = {
             'format': 'factory.plan-ir/1',
             'preflight': [],
@@ -1265,12 +1235,9 @@ def test_issue40_item3_pure_build_mimo_and_stories260k_no_overfitting_and_image_
                 {'id': 'build_candidate', 'kind': 'build',
                  'objective': 'Compile unmodified stock llama.cpp engine image for DGX Spark.',
                  'depends_on': ['inspect_engine']},
-                {'id': 'verify_smoke', 'kind': 'measure',
-                 'objective': 'Run one version probe and read cgroup memory peak on built image.',
-                 'depends_on': ['build_candidate']},
                 {'id': 'deliver', 'kind': 'deliver',
                  'objective': 'Deliver verified engine image to lab manager.',
-                 'depends_on': ['build_candidate', 'verify_smoke']},
+                 'depends_on': ['build_candidate']},
             ],
         }
 
@@ -1380,10 +1347,10 @@ def test_audit_fixes_smoke_negation_schema_fallback_replan_and_model_routing(tmp
     missing_locs = contract_v2.verify_inputs(projected, {'inputs': {}})
     assert missing_locs == ['doc-preload-note: no location', 'doc-nvfp4-brief: no location']
 
-    # 2. [P1-2] Negated "do not use smoke fixtures" objective on formal measure step never binds smoke_only datasets
+    # 2. [P1-2] Post-build measure steps are rejected at build-and-deliver boundary; deliver never binds smoke_only datasets
     cat = plan_catalog.load()
     sel = plan_select.context(demo, cat)
-    neg_ir = {
+    bad_measure_ir = {
         'format': 'factory.plan-ir/1',
         'preflight': [],
         'steps': [
@@ -1398,12 +1365,26 @@ def test_audit_fixes_smoke_negation_schema_fallback_replan_and_model_routing(tmp
              'depends_on': ['build_candidate', 'measure_arms']},
         ],
     }
+    assert any('lab_manager' in p for p in plan_ir.problems(bad_measure_ir, sel, catalog=cat))
+    neg_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'], 'needs': ['N-ranking'],
+             'objective': 'Implement startup preloader.', 'depends_on': ['inspect_engine']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate bundle.', 'depends_on': ['integrate_residency']},
+            {'id': 'deliver', 'kind': 'deliver',
+             'objective': 'Deliver verified bundle for lab arms (do not use smoke fixtures).',
+             'depends_on': ['build_candidate']},
+        ],
+    }
     nc_neg, plan_neg, _ = plan_compile.compile_plan(neg_ir, sel, demo, catalog=cat)
     assert plan_checks.run(nc_neg, plan_neg, demo, cat)[0] == []
     neg_by_id = {n['node_id']: n for n in nc_neg['nodes']}
-    measure_refs = {i['from'] for i in neg_by_id['measure_arms'].get('inputs', [])}
-    assert 'contract:ds-speed-prompts' not in measure_refs
-    assert 'contract:ds-gsm8k-smoke' not in measure_refs
+    deliver_refs = {i['from'] for i in neg_by_id['deliver'].get('inputs', [])}
+    assert 'contract:ds-speed-prompts' not in deliver_refs
+    assert 'contract:ds-gsm8k-smoke' not in deliver_refs
 
     # 3. [P2-1] Malformed workspace_resources id / usage_scope rejected by req.problems(), and unknown usage_scope fails closed
     bad_ws = copy.deepcopy(demo)
@@ -1480,7 +1461,7 @@ def test_issue50_formal_measure_smoke_exclusion_analysis_cc_and_compiler_6_compo
     demo = req.load(repo_root / 'system-ontology' / 'compiler' / 'examples' / 'muse-nvfp4-task-input-demo' / 'contract.yaml')
     sel_demo = plan_select.context(demo, cat)
 
-    # 1. Exact Issue #50 Repro 1: formal measure steps referencing a prior smoke check never bind smoke_only datasets
+    # 1. Post-build measure steps are rejected; clean build-and-deliver steps never bind smoke_only datasets
     objectives = {
         'measure_arms': 'Measure TTFT and decode on speed prompts across all arms once the smoke check has passed.',
         'measure_after_smoke': 'Measure TTFT and decode across reference, off and on arms after smoke verification succeeds.',
@@ -1500,12 +1481,26 @@ def test_issue50_formal_measure_smoke_exclusion_analysis_cc_and_compiler_6_compo
                 {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver.', 'depends_on': ['build_candidate', sid]},
             ],
         }
-        nc, _, _ = plan_compile.compile_plan(ir, sel_demo, demo, catalog=cat)
-        node = next(n for n in nc['nodes'] if n['node_id'] == sid)
-        contract_refs = [i['from'] for i in node.get('inputs', []) if i['from'].startswith('contract:')]
-        assert contract_refs == [], f'{sid} illegally received {contract_refs}'
+        assert any('lab_manager' in p for p in plan_ir.problems(ir, sel_demo, catalog=cat)), sid
 
-    # 2. Exact Issue #50 Repro 2: no-code-change profiling task binds analysis.expert_routing_profile while excluding source-changing CCs
+    clean_demo_ir = {
+        'format': 'factory.plan-ir/1',
+        'preflight': [],
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect pinned checkout.', 'depends_on': []},
+            {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
+             'objective': 'Integrate startup preloader.', 'depends_on': ['inspect_engine']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build candidate engine.', 'depends_on': ['integrate_residency']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver to lab for full all-arm measurement.', 'depends_on': ['build_candidate']},
+        ],
+    }
+    nc_clean, _, _ = plan_compile.compile_plan(clean_demo_ir, sel_demo, demo, catalog=cat)
+    for nid in ('integrate_residency', 'build_candidate', 'deliver'):
+        node = next(n for n in nc_clean['nodes'] if n['node_id'] == nid)
+        contract_refs = [i['from'] for i in node.get('inputs', []) if i['from'].startswith('contract:')]
+        assert not (set(contract_refs) & {'contract:ds-ranking', 'contract:ds-speed-prompts', 'contract:ds-gsm8k-smoke'}), (nid, contract_refs)
+
+    # 2. Exact Issue #50 Repro 2: no-code-change pre-build investigate step binds analysis.expert_routing_profile while excluding source-changing CCs
     stock_doc = _pure_build_contract(
         contract_id='stock-routing-profile',
         model_name='Stories260K',
@@ -1517,33 +1512,31 @@ def test_issue50_formal_measure_smoke_exclusion_analysis_cc_and_compiler_6_compo
 
     routing_step = {
         'id': 'rank_routing',
-        'kind': 'measure',
-        'depends_on': [],
+        'kind': 'investigate',
+        'depends_on': ['inspect_engine'],
         'objective': 'Rank routed experts per layer from a routing trace of the stock engine.',
     }
     version_step = {
         'id': 'version_probe',
-        'kind': 'measure',
-        'depends_on': [],
-        'objective': 'Run one version probe and read cgroup memory peak.',
+        'kind': 'investigate',
+        'depends_on': ['inspect_engine'],
+        'objective': 'Inspect stock checkout build flags and memory limits.',
     }
-    assert plan_ir._match_helper_for_step(routing_step, cat['capsules'], sel_stock) == [
-        'analysis.expert_routing_profile',
-        'factory.lab_manager',
-    ]
-    assert plan_ir._match_helper_for_step(version_step, cat['capsules'], sel_stock) == ['factory.lab_manager']
+    assert 'analysis.expert_routing_profile' in plan_ir._match_helper_for_step(routing_step, cat['capsules'], sel_stock)
+    assert 'analysis.expert_routing_profile' not in plan_ir._match_helper_for_step(version_step, cat['capsules'], sel_stock)
 
     profile_ir = {
         'format': 'factory.plan-ir/1',
         'preflight': [],
         'steps': [
             {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock llama.cpp checkout.', 'depends_on': []},
-            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build stock llama.cpp engine image.', 'depends_on': ['inspect_engine']},
-            {'id': 'rank_routing', 'kind': 'measure',
+            {'id': 'rank_routing', 'kind': 'investigate',
              'objective': 'Rank routed experts per layer from a routing trace of the stock engine.',
-             'depends_on': ['build_candidate']},
+             'depends_on': ['inspect_engine']},
+            {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build stock llama.cpp engine image.',
+             'depends_on': ['rank_routing']},
             {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver stock image and routing profile.',
-             'depends_on': ['build_candidate', 'rank_routing']},
+             'depends_on': ['build_candidate']},
         ],
     }
 

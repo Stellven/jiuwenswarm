@@ -205,3 +205,102 @@ def test_mimo_open_means_end_to_end_synthesis_tlc_and_live_scheduler_handoff(tmp
     assert ingested['mode'] == 'live'
     assert ingested['graph']['nodes']
     assert ingested['tlc_provenance']['tlc']['passed'] is True
+
+
+def test_graph_stops_at_build_and_deliver_rejecting_post_build_benchmark_and_verify(tmp_path: Path):
+    """Planner rejects measure/accept/report/decide and any post-build non-deliver step, repairing on Round 2."""
+    tla_check.tools()
+    doc = req.load(MIMO_CONTRACT)
+    cat = plan_catalog.load()
+    sel = plan_select.context(doc, cat)
+
+    base_steps = [
+        {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock llama.cpp at 9048bad8.', 'depends_on': []},
+        {'id': 'integrate_store', 'kind': 'integrate', 'parts': ['expert-source'], 'objective': 'Integrate host expert store.', 'depends_on': ['inspect_engine']},
+        {'id': 'integrate_prefix', 'kind': 'integrate', 'parts': ['prefix-reuse'], 'objective': 'Integrate prefix state cache.', 'depends_on': ['inspect_engine']},
+        {'id': 'combine', 'kind': 'merge', 'objective': 'Merge store and prefix cache diffs.', 'depends_on': ['integrate_store', 'integrate_prefix']},
+        {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build DGX Spark candidate bundle.', 'depends_on': ['combine']},
+    ]
+
+    # 1. Every lab-owned kind (measure, accept, report, decide) is rejected by plan_ir.problems()
+    for bad_kind in ('measure', 'accept', 'report', 'decide'):
+        bad_ir = {
+            'format': 'factory.plan-ir/1',
+            'merge': {'option': 'M1', 'why': 'Merge two independent diffs.'},
+            'steps': [
+                *base_steps,
+                {'id': f'post_{bad_kind}', 'kind': bad_kind, 'objective': 'Run lab benchmark/acceptance.', 'depends_on': ['build_candidate']},
+                {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver to lab.', 'depends_on': ['build_candidate', f'post_{bad_kind}']},
+            ],
+        }
+        probs = plan_ir.problems(bad_ir, sel, catalog=cat)
+        assert any('lab_manager' in p and bad_kind in p for p in probs), (bad_kind, probs)
+
+    # 2. A disguised post-build verification step using kind='investigate' is also rejected
+    disguised_ir = {
+        'format': 'factory.plan-ir/1',
+        'merge': {'option': 'M1', 'why': 'Merge two independent diffs.'},
+        'steps': [
+            *base_steps,
+            {'id': 'verify_after_build', 'kind': 'investigate', 'objective': 'Verify paired benchmark after build.', 'depends_on': ['build_candidate']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver to lab.', 'depends_on': ['build_candidate', 'verify_after_build']},
+        ],
+    }
+    disguised_probs = plan_ir.problems(disguised_ir, sel, catalog=cat)
+    assert any('cannot run after build step' in p for p in disguised_probs), disguised_probs
+
+    # 3. Round 1 emits measure_paired + accept_results -> rejected; Round 2 stops at build_candidate -> deliver -> passes TLC
+    round1_bad = {
+        'format': 'factory.plan-ir/1',
+        'merge': {'option': 'M1', 'why': 'Merge two independent diffs.'},
+        'steps': [
+            *base_steps,
+            {'id': 'measure_paired', 'kind': 'measure', 'objective': 'Run paired A/B benchmark.', 'depends_on': ['build_candidate']},
+            {'id': 'accept_results', 'kind': 'accept', 'objective': 'Judge pass/fail.', 'depends_on': ['measure_paired']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver to lab.', 'depends_on': ['accept_results', 'build_candidate']},
+        ],
+    }
+    round2_clean = {
+        'format': 'factory.plan-ir/1',
+        'merge': {'option': 'M1', 'why': 'Merge two independent diffs.'},
+        'steps': [
+            *base_steps,
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified build bundle to lab manager for benchmarking and verification.', 'depends_on': ['build_candidate']},
+        ],
+    }
+    replies = iter([round1_bad, round2_clean])
+    prompts_seen: list[str] = []
+
+    async def invoke_two_round(prompt: str, _system: str) -> dict:
+        prompts_seen.append(prompt)
+        return {'text': json.dumps(next(replies)), 'identity': 'boundary-feedback-test'}
+
+    plan_dir = tmp_path / 'plan-boundary'
+    status = asyncio.run(ai_planner.synthesize(doc, plan_dir, invoke=invoke_two_round))
+    assert status['state'] == 'succeeded', status
+    assert status['round'] == 2
+    assert 'lab_manager' in prompts_seen[1]
+    graph_doc = json.loads((plan_dir / 'graph.json').read_text(encoding='utf-8'))
+    node_ids = [n['node_id'] for n in graph_doc['nodes']]
+    node_kinds = {n['kind'] for n in graph_doc['nodes']}
+    assert 'measure_paired' not in node_ids and 'accept_results' not in node_ids
+    assert node_ids[-2:] == ['build_candidate', 'deliver']
+    assert not (node_kinds & {'measure', 'accept', 'report', 'decide'})
+    assert graph_doc['verification']['static_checks']['passed'] is True
+    assert graph_doc['verification']['tlc']['passed'] is True
+
+
+def test_all_five_official_presets_prompt_and_boundary_enforce_build_then_deliver():
+    """All 5 official presets omit lab-owned kinds from prompt selection/defaults and reject post-build measure/accept."""
+    cat = plan_catalog.load()
+    for item in intent_compiler.presets():
+        doc = yaml.safe_load(item['contract_yaml'])
+        sel = plan_select.context(doc, cat)
+        helpers = sel['cc_resolution']['helper_ccs_by_kind']
+        assert not (set(helpers) & plan_ir.LAB_OWNED_STEP_KINDS), (item['id'], helpers)
+        prompt = ai_planner.build_prompt(doc, sel, catalog=cat)
+        assert 'BUILD-AND-DELIVER BOUNDARY' in prompt
+        sel_block = prompt.split('## Options the host offers (selection)\n', 1)[1].split('\n\n## Full CC Library', 1)[0]
+        offered_json = json.loads(sel_block)
+        assert not (set(offered_json['defaults']) & plan_ir.LAB_OWNED_STEP_KINDS), (item['id'], offered_json['defaults'])
+        assert not (set(offered_json['cc_resolution']['helper_ccs_by_kind']) & plan_ir.LAB_OWNED_STEP_KINDS), item['id']
