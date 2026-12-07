@@ -188,7 +188,10 @@ export async function tick(settings, store, factory) {
         }
       }
       const history=store.events({type:'planner_trial_finished'}).filter(e=>e.payload.cause===cause)
-        .slice(-3).map(({payload})=>({status:payload.status,reason:payload.reason ?? payload.child?.problems,
+        .slice(-3).map(({payload})=>({status:payload.status,
+          reason:payload.child && /^(control|transfer):/.test(payload.reason)
+            ? 'The candidate failed '+payload.child.layer+' checks on an independent task. Preserve valid graph generation across inputs.'
+            : payload.reason ?? payload.child?.problems,
           feedback:payload.feedback,candidate_sha256:payload.candidate_sha256,receipt:payload.receipt}));
       if (recoveryFeedback) history.push({status:'rollback_declined',feedback:recoveryFeedback});
       const previous=store.events({type:'planner_change_proposed'}).filter(e=>e.payload.factory===factory &&
