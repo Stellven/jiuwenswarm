@@ -196,3 +196,8 @@ button.worker-circle:is(:hover,:focus-visible) { border-color:#f4915a; }
 .device-facts dt { font:400 12px/1.5 var(--mono); color:var(--muted); }
 .device-facts dd { margin:0; overflow-wrap:anywhere; }
 .studio-device h3 { margin:16px 0 4px; }
+#planner-improvements h3 { margin: 1.25rem 0 .45rem; }
+#planner-improvements h4 { margin: .8rem 0 .25rem; }
+#planner-improvements p, #planner-improvements ul { margin: .3rem 0; }
+#planner-improvements pre { padding: .75rem; overflow: auto; max-height: 28rem; }
+#admission-choice { max-width: 100%; }

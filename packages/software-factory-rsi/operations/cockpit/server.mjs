@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectStatus } from './status.mjs';
+import { readPlannerDiff } from './planner-diff.mjs';
 import { readRunEvidence } from './run-evidence.mjs';
 
 const base = '/factory-cockpit/';
@@ -161,6 +162,14 @@ export function createCockpitServer({ stateDir, operatorToken, controlScript = o
       response.writeHead(302, { Location: home });
       response.end();
       return;
+    }
+    const admission = /^\/operator\/planner-diff\/([a-f0-9]{64})$/.exec(pathname);
+    if (admission) {
+      if (!authorized) return send(response,403,{error:'Operator access is required.'});
+      try {
+        const diff=readPlannerDiff(stateDir,admission[1]);
+        return diff ? send(response,200,diff) : send(response,404,{error:'No recorded compiler diff.'});
+      } catch { return send(response,503,{error:'Compiler diff unavailable.'}); }
     }
     const runEvidence = /^\/operator\/run-evidence\/([a-f0-9]{24})$/.exec(pathname);
     if (runEvidence) {

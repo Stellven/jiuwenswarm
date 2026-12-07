@@ -365,6 +365,15 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot, intak
   }).concat(plannerEvents(worker,false,privateValues));
   return {
     operator,
+    plannerAdmissions:list(worker?.plannerAdmissions).map(admission=>{
+      const runs = new Map();
+      const admissionRuns = new Set(admission.tests.map(test=>test.run));
+      for (const studio of studios) for (const check of list(studio.planner_checks)) {
+        if (check.version === admission.version && !admissionRuns.has(check.run) && /^[a-f0-9]{24}$/.test(check.run))
+          runs.set(check.run,check);
+      }
+      return {...admission,future:[...runs.values()].sort((a,b)=>b.finished-a.finished)};
+    }),
     labDiagnosis:worker?.labDiagnosis ? {requested:count(worker.labDiagnosis.requested),completed:count(worker.labDiagnosis.completed)} : null,
     observe: observeStatus(view?.local_observer, intake, worker, operator, privateValues),
     at: iso(view?.at),
