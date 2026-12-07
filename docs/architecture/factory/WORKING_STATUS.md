@@ -27,7 +27,7 @@
   - In-process `scheduler.catalog()` cache + `cc_roster` pruning in `scheduler.py` & `scheduler_brief.py`.
   - Native `delivered` closure & multi-delivery branch independence (`controller.py`, `parallel_run.py`, `scheduler_actions.py`, `cli.py`).
   - Cross-run reuse dispatch hook (`SC-07`) + `scheduler_agent.py` token telemetry (`ME-01`).
-- [ ] **Wave E / Slice 3 â€” Handoff Proofs & Walkthrough:**
+- [x] **Wave E / Slice 3 â€” Handoff Proofs & Walkthrough:**
   - Matched before/after trace (`test_throughput_before_after_trace.py`).
   - A1/A2/B1 collector pause/restart demo (`test_collector_pause_restart_demo.py`).
   - Cut list tied to exact diff + final PR `#83` ready for review.
