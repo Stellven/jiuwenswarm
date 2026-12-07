@@ -491,6 +491,12 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         raise ValueError('Incomplete planner deliverable: ' + '; '.join(problems))
     graph, graph_bytes = _read(gpath)
     provenance = validate_verified_graph(graph)
+    compiler_version = graph.get('compiler_version', 'builtin')
+    if compiler_version != 'builtin':
+        from . import planner_versions
+        if not isinstance(compiler_version, str):
+            raise ValueError('Invalid planner compiler version')
+        planner_versions.pinned(compiler_version)
     contract_doc, source_contract_bytes = _read(plan_dir / 'contract.json')
     _, plan_bytes = _read(plan_dir / 'plan.json')
     task_doc, source_task_bytes = _read(plan_dir / 'task.json')
@@ -583,6 +589,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
                 source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
                 contract_sha256=contract_sha256, checkout=checkout_info,
                 worker_login={'prepared': bool(worker_login_info.get('prepared'))})
+    meta['compiler_version'] = compiler_version
     if receipt:
         meta['planner_handoff_receipt'] = receipt['obs_id']
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')

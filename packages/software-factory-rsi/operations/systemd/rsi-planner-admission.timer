@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for locally reproducible planner corrections
+
+[Timer]
+OnStartupSec=45s
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

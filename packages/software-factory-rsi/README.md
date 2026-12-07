@@ -25,6 +25,8 @@ The optional [M2 observation adapter](integrations/m2/README.md) looks up a Fact
 
 The [continuous PC observer](../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc) discovers Studio runs and ingested Lab reports automatically. Its journal and status survive service restarts.
 
+The [local planner admission service](operations/README.md#local-planner-admission) can propose a compiler change from an applied scheduler correction and activate it automatically for new Studio plans.
+
 The [PC operations service and cockpit](operations/README.md) add read-only Studio discovery, policy-guided observer triage and restartable diagnosis. Operators start RSI, set a token allowance and review pending actions from the RSI cockpit.
 
 To find prior evidence about a particular measurement, select its lab request and result pointer and run `npm run diagnose:measurement`. The [diagnosis lookup](integrations/diagnosis/README.md) returns the measured cell, its release and report citation, and ranked findings with their original workloads and units.

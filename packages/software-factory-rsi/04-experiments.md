@@ -6,6 +6,8 @@ RSI proposes. The lab executes. RSI never runs the measurement that will judge i
 
 ## The Lab's two jobs
 
+Local planner admission v1 uses the PC's graph compiler and trusted graph checks under section 5. Scheduler correction evidence can open that evaluation directly. Spark time and Lab submissions for this evaluation are zero.
+
 | Job | For | Output |
 |---|---|---|
 | Factory tests and benchmarks | Every engine the factory builds | The report, to the Verifier. The run data, to the shared telemetry (section 2) |

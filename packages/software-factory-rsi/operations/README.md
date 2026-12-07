@@ -107,3 +107,26 @@ The orchestrator uses a private Codex home so the CLI can refresh its subscripti
 5. With the updated Studio and bound Spark worker, start RSI before sending a fresh Stories request. Match the Factory's ingested report digest to the private cockpit receipt. Restart `rsi-orchestrator.service` with the same operations directory and confirm the receipt count is stable. Send a later comparable decode request and confirm its distinct receipt and review disposition. For an RSI-requested reproduction, also check that the Lab mailbox still contains only the original submission for that key.
 
 Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s operations -p 'test_*.py'` from the package to exercise the local implementation.
+
+## Local planner admission
+
+The timer scans scheduler handoffs, links applied changes to their recorded reason and evidence, and compares the parent and candidate on archived planning inputs. The supported target is `jiuwenswarm/factory/plan_compile.py`. An applied node contract revision or a single-node scheduler dependency update supplies the expected graph. The service replays both graph revisions for a dependency update. Node additions, cancellations and changes to the model prompt require a different evaluator.
+
+Install the Factory and RSI package from the same checkout. The Factory Python environment needs its usual planner dependencies and TLC runtime. The RSI service and every Studio or scheduler process that can run the planner need Linux user namespaces, `bwrap`, and `/usr/bin/prlimit`. Set the Java and TLC paths in the service environment for installations outside the Factory defaults.
+
+1. Run the existing operations installer. Set `FACTORY_PLANNER_RELEASES` to the installed operations directory's `planner-releases` path. Use the Factory Python interpreter to initialize it from the package directory with `echo '{}' | "$FACTORY_PYTHON" -IB integrations/m2/planner_trial.py init`. Give the RSI admission service write access. Give Studio and scheduler processes read access to the same directory, mounting it read-only when running in containers. Set `FACTORY_PLANNER_RELEASES` in those processes when deploying this revision. Keep each host-code revision and its registry together for in-flight plans and replay.
+2. Write `planner-scope.json` in the private operations directory. Use absolute host paths visible to the service. The preservation case must identify a distinct accepted TaskInput. For example:
+
+   ```json
+   {
+     "python": "/srv/factory/.venv/bin/python",
+     "sources": [{"scheduler_root": "/srv/runs/factory-scheduler", "planner_root": "/srv/runs/factory-planner"}],
+     "control": {"home": "/srv/runs/factory-scheduler/control", "planner_root": "/srv/runs/factory-planner", "run_id": "0123456789abcdef01234567"},
+     "limits": {"per_day": 4, "per_case": 2, "timeout_ms": 90000, "context_bytes": 240000}
+   }
+   ```
+
+3. Use the configured RSI Codex subscription for proposals. For a reproducible trial of an existing change, set `candidate_checkout` and `candidate_revision` to a Git directory and full commit. A fixed `defect` entry in the same format as `control` selects one case. For relocated cases, `origin_home` identifies their original absolute scheduler home. Older plans need a catalog whose digest matches their acceptance record. Optional `cc_root` and `include_builtin` select that catalog.
+4. Enable the installed user timer with `systemctl --user enable --now rsi-planner-admission.timer`. Read results with `journalctl --user -u rsi-planner-admission.service`. The existing RSI journal records reservations, proposals, comparison results and Factory activation receipts. The compiler registry retains exact source bytes for replay.
+
+New plans select the active compiler at synthesis. Existing plans and their replans use the version recorded at handoff. If a later applied correction reproduces a regression in the active compiler and its parent produces the required graph, the service automatically restores the parent. An explicit rollback uses `node operations/planner-admission.mjs rollback <active-sequence> <active-version>` with the same operations and release directories.
