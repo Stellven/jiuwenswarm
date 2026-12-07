@@ -60,8 +60,7 @@ PRELOAD_IR = {
         {'id': 'integrate_residency', 'kind': 'integrate', 'parts': ['residency-policy'],
          'objective': 'Implement startup offline-ranking preloader behind off-by-default switch.', 'depends_on': ['inspect_engine']},
         {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build DGX Spark candidate binary.', 'depends_on': ['integrate_residency']},
-        {'id': 'verify_preload', 'kind': 'measure', 'objective': 'Measure cold/warm TTFT and switch-off parity.', 'depends_on': ['build_candidate']},
-        {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified candidate bundle to lab.', 'depends_on': ['build_candidate', 'verify_preload']},
+        {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified candidate bundle to lab.', 'depends_on': ['build_candidate']},
     ],
 }
 
@@ -87,10 +86,8 @@ COMPOSE_DECOUPLED_IR = {
         {'id': 'combine', 'kind': 'merge', 'objective': 'Merge preloader, predictor, and recorder cleanly.',
          'depends_on': ['integrate_residency', 'integrate_fetch', 'integrate_telemetry']},
         {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build DGX Spark candidate bundle.', 'depends_on': ['combine']},
-        {'id': 'verify_evidence', 'kind': 'measure', 'objective': 'Collect per-arm evidence across all six arms.',
-         'depends_on': ['build_candidate']},
         {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified candidate bundle to lab.',
-         'depends_on': ['build_candidate', 'verify_evidence']},
+         'depends_on': ['build_candidate']},
     ],
 }
 

@@ -428,9 +428,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
             {'id': 'combine', 'kind': 'merge', 'objective': 'Merge preloader, predictor, and recorder cleanly.',
              'depends_on': ['integrate_residency', 'integrate_fetch', 'integrate_telemetry']},
             {'id': 'build_candidate', 'kind': 'build', 'objective': 'Build verified DGX Spark candidate bundle.', 'depends_on': ['combine']},
-            {'id': 'verify_evidence', 'kind': 'measure', 'objective': 'Verify per-arm evidence and observed metrics.',
-             'depends_on': ['build_candidate']},
-            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified artifacts to lab.', 'depends_on': ['build_candidate', 'verify_evidence']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver verified artifacts to lab.', 'depends_on': ['build_candidate']},
         ],
     }
 
@@ -444,7 +442,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     cc_root = tmp_path / 'cc_overlay'
     bundle = _write_residency_preloader_cc(cc_root)
     resumed = asyncio.run(ai_planner.resume(async_dir, invoke=invoke_decoupled, cc_root=cc_root))
-    assert resumed['state'] == 'succeeded' and resumed['nodes'] == 10
+    assert resumed['state'] == 'succeeded' and resumed['nodes'] == 9
     res_art = json.loads((async_dir / 'cc_resolution.json').read_text(encoding='utf-8'))
     assert res_art['part_to_capsule'] == {
         'residency-policy': 'engine.residency_preloader',
@@ -469,7 +467,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     sync_status = asyncio.run(
         ai_planner.synthesize(compose, sync_dir, invoke=invoke_decoupled, request_cc=sync_cc_builder, cc_root=sync_root)
     )
-    assert len(requests_seen) == 1 and sync_status['state'] == 'succeeded' and sync_status['nodes'] == 10
+    assert len(requests_seen) == 1 and sync_status['state'] == 'succeeded' and sync_status['nodes'] == 9
     # Simulate installing the generated bundle into the factory's trusted runtime catalog.
     from jiuwenswarm.factory import node_check
     capsule_folder = node_check.capsule_folder
@@ -482,7 +480,7 @@ def test_official_compose_ttft_contract_end_to_end(store, tmp_path, monkeypatch)
     monkeypatch.setattr(node_check, 'capsule_folder', installed_capsule)
     task = store.create_task(dict(task_id='compose-e2e', objective='o', contract_id=str(sync_dir / 'contract.json')))
     seeded = seed_plan(store, task, json.loads((sync_dir / 'plan.json').read_text(encoding='utf-8')))
-    assert len(seeded['nodes']) == 10
+    assert len(seeded['nodes']) == 9
     plan_catalog.reload(None)
 
 
@@ -630,8 +628,8 @@ def test_every_compiled_capsule_verifier_requires_a_stage():
 
     muse = req.load(MUSE_INPUT)
     selection = plan_select.context(muse)
-    check_candidate = dict(id='check_candidate', kind='accept', objective='Check candidate fixture evidence.',
-                           depends_on=['build_candidate'], capsules=['engine.gpu_kernel_lab'])
+    check_candidate = dict(id='check_candidate', kind='investigate', objective='Check kernel fixture compatibility.',
+                           depends_on=['inspect_engine'], capsules=['engine.gpu_kernel_lab'])
     ir = multi_ir(selection, ['weights.build_muse_nvfp4_reader', 'weights.build_weight_pack_compiler'],
                   extra_steps=[check_candidate])
     document, _, _ = plan_compile.compile_plan(ir, selection, muse)
@@ -667,20 +665,21 @@ def test_prompt_offers_options_not_answers():
 
 
 def test_autonomous_steps_custom_cc_binding_and_validation(tmp_path):
-    """Planner autonomously inserts measure/investigate steps and binds arbitrary CC Library capsules."""
+    """Planner autonomously inserts pre-build investigate steps, binds custom CCs, and rejects post-build measure/accept."""
     task_input = standalone_task_input()
     sel = plan_select.context(task_input)
     extra = [
         {
             'id': 'profile_kernels',
-            'kind': 'measure',
-            'objective': 'Profile quantization kernel occupancy after candidate build.',
-            'depends_on': ['build_candidate'],
-            'capsules': ['analysis.quant_kernel_profile', 'factory.lab_manager'],
-            'limits': {'turns': 12},
+            'kind': 'investigate',
+            'objective': 'Inspect quantization kernel occupancy constraints before integration.',
+            'depends_on': ['inspect_engine'],
+            'capsules': ['analysis.quant_kernel_profile'],
+            'limits': {'turns': 8},
         },
     ]
     ir = multi_ir(sel, ['engine.build_expert_weight_cache'], preflight=True, extra_steps=extra)
+    ir['steps'][-1]['depends_on'] = ['build_candidate', 'profile_kernels']
     doc, plan, derivation = plan_compile.compile_plan(ir, sel, task_input)
     assert plan_checks.run(doc, plan, task_input, plan_catalog.load()) == ([], [])
     assert tla_check.check(doc, tmp_path / 'autonomous-custom')['passed']
@@ -697,6 +696,12 @@ def test_autonomous_steps_custom_cc_binding_and_validation(tmp_path):
     bad_kind = copy.deepcopy(ir)
     bad_kind['steps'][0]['kind'] = 'invented_kind'
     assert any('steps/inspect_engine/kind' in p for p in plan_ir.problems(bad_kind, sel))
+
+    bad_post_build = multi_ir(
+        sel, ['engine.build_expert_weight_cache'], preflight=True,
+        extra_steps=[{'id': 'measure_after', 'kind': 'measure', 'objective': 'Run benchmark.', 'depends_on': ['build_candidate']}],
+    )
+    assert any('lab_manager' in p for p in plan_ir.problems(bad_post_build, sel))
 
 
 def test_synthesize_feedback_loop_tlc_and_replay(tmp_path):
@@ -1094,12 +1099,10 @@ def test_compiled_deliverables_satisfy_obligation_and_source_pin_invariants(tmp_
     task_input = standalone_task_input()
     sel = plan_select.context(task_input)
     extra_steps = [
-        {'id': 'measure_candidate', 'kind': 'measure', 'objective': 'Measure candidate TTFT.', 'depends_on': ['build_candidate']},
-        {'id': 'decide_keep', 'kind': 'decide', 'objective': 'Decide whether candidate meets gate.', 'depends_on': ['measure_candidate']},
-        {'id': 'write_report', 'kind': 'report', 'objective': 'Summarize evidence across arms.', 'depends_on': ['decide_keep']},
+        {'id': 'audit_source_hooks', 'kind': 'investigate', 'objective': 'Audit source hooks before build.', 'depends_on': ['inspect_engine']},
     ]
     ir = multi_ir(sel, ['engine.build_expert_weight_cache'], preflight=True, extra_steps=extra_steps)
-    ir['steps'][-1]['depends_on'] = ['build_candidate', 'write_report']
+    ir['steps'][-1]['depends_on'] = ['build_candidate', 'audit_source_hooks']
     doc, plan, _ = plan_compile.compile_plan(ir, sel, task_input)
     assert plan_checks.run(doc, plan, task_input, plan_catalog.load()) == ([], [])
     assert node_contract.problems(doc) == []
