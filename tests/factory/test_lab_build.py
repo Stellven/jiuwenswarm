@@ -100,6 +100,13 @@ def test_lab_rebuilds_source_shipped_from_a_shallow_checkout(repo, tmp_path):
     assert record['head_tree'] == made['head_tree']
     assert run_app(record) == 'stock 7'
 
+    (checkout / 'util.c').write_text('int util(void){return 8;}\n')
+    next_patch = make_bundle(checkout, base, bundle, 'hello', include_base=True)
+    again = assemble(bundle, tmp_path / 'lab-cache')
+    assert again['slot'] == record['slot'] and again['warm']
+    assert again['head_tree'] == next_patch['head_tree']
+    assert run_app(again) == 'stock 8'
+
 
 def test_recipes_and_flags_are_the_lab_s_choice(repo, tmp_path):
     root, base = repo
@@ -168,6 +175,11 @@ report = dict(outcome="completed", summary="built from source and ran",
     without_build = dict(report_message['body'], builds={})
     assert report_problems(without_build, manager.mailbox.package(request)) == [
         'builds/cache: no Lab build receipt for the tested source bundle']
+    wrong_tree = dict(report_message['body'], builds={'cache': {'head_tree': '0' * 40}})
+    assert report_problems(wrong_tree, manager.mailbox.package(request)) == [
+        'builds/cache/head_tree: the lab built another tree than the sealed one']
+    build_failed = dict(without_build, outcome='failed')
+    assert report_problems(build_failed, manager.mailbox.package(request)) == []
 
 
 def test_agent_checkouts_must_be_in_the_workspace(repo, store, tmp_path, monkeypatch):

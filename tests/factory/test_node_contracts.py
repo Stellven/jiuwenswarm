@@ -358,7 +358,8 @@ def test_contract_to_lab_manager_end_to_end(pipeline, tmp_path):
                       '(out / "files" / "samples").write_text("[]")\n'
                       f'shutil.copy({str(tmp_path / "report.json")!r}, out / "report.json")\n')
     agent = LabAgent(LabManager(store, route='mailbox').mailbox, 'test-lab', 'command')
-    adapter = CommandAdapter(f'{sys.executable} {script} {{package}} {{output}}', tmp_path / 'work')
+    adapter = CommandAdapter(f'{sys.executable} {script} {{package}} {{output}}', tmp_path / 'work',
+                             build_sources=True, build_cache=tmp_path / 'cache')
     serve(agent, adapter, once=True, log=lambda line: None)
     serve(agent, adapter, once=True, log=lambda line: None)
     recorded = LabManager(store, route='mailbox').report('lt', request)

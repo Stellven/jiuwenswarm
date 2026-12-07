@@ -241,7 +241,8 @@ def report_problems(report, package):
         if wanted['name'] not in names and report['outcome'] != 'failed':
             found.append(f'files: deliverable {wanted["name"]!r} is missing')
     builds = report.get('builds') or {}
-    if report['outcome'] == 'completed':
+    # A direct source handoff has no release admission to identify the engine under test.
+    if report['outcome'] == 'completed' and not package.get('release'):
         tested_subjects = {lab_task['arms'][arm]['subject'] for test in tests.values() for arm in test['arms']}
         for name in sorted(tested_subjects - builds.keys()):
             payload = package['subjects'][name].get('payload') or {}

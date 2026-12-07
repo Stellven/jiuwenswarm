@@ -5,7 +5,8 @@ import pytest
 
 from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_mailbox import MailboxError
-from test_lab_manager import good_report, lab_task, setup  # noqa: F401
+from jiuwenswarm.factory.store import ScopeDenied
+from test_lab_manager import build, good_report, lab_task, setup  # noqa: F401
 
 
 @pytest.fixture
@@ -28,6 +29,35 @@ def test_sender_refuses_cross_request_or_contract_evidence(running, key, value):
     with pytest.raises(MailboxError, match=key):
         agent.report(request, dict(good_report(), **{key: value}), {'samples': sample})
     assert agent.mailbox.thread(request)['state'] == 'accepted'
+
+
+def test_reverse_order_reports_follow_their_request_across_tasks(setup, tmp_path):
+    manager, agent, first_subjects = setup
+    manager.store.create_task(dict(task_id='other', objective='Try another candidate', contract_id='star-deepseek-v2'))
+    other_subjects = {}
+    for name, subject in first_subjects.items():
+        attempt = build(manager.store, 'other', subject['identity']['executable_sha256'])
+        other_subjects[name] = dict(subject, build_attempt_id=attempt)
+    first = manager.compose('lt', lab_task(first_subjects))['package_id']
+    other = manager.compose('other', lab_task(other_subjects))['package_id']
+    submitted = [('lt', manager.send('lt', first, 'A1')['request_id'], 'pass'),
+                 ('lt', manager.send('lt', first, 'A2')['request_id'], 'fail'),
+                 ('other', manager.send('other', other, 'B1')['request_id'], 'pass')]
+    assert len({request for _, request, _ in submitted}) == 3
+    for _, request, _ in submitted:
+        agent.accept(request)
+    sample = tmp_path / 'samples.json'
+    sample.write_text('[]')
+    for owner, request, verdict in reversed(submitted):
+        report = good_report()
+        report['checks'][0]['verdict'] = verdict
+        agent.report(request, report, {'samples': sample})
+        recorded = manager.report(owner, request)
+        assert recorded['valid'] and recorded['report']['verdict'] == verdict
+        assert recorded == manager.report(owner, request)
+        with pytest.raises(ScopeDenied, match='belongs to another task'):
+            manager.report('other' if owner == 'lt' else 'lt', request)
+    assert manager.send('lt', first, 'A2')['request_id'] == submitted[1][1]
 
 
 @pytest.mark.parametrize('key,value', [('sha256', '0' * 64), ('size', 99)])
