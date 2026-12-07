@@ -664,7 +664,7 @@ class Trace:
         require(state.resolve() == state, 'Unexpected controller state path')
         if state.is_file():
             outcome = json.loads(state.read_bytes()).get('outcome')
-            terminal = {'accept', 'reject', 'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
+            terminal = {'accept', 'delivered', 'reject', 'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
         else:
             row = self.db.execute('SELECT action FROM decisions WHERE task_id=? ORDER BY rev DESC LIMIT 1',
                                   (self.task,)).fetchone()

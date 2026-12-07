@@ -15,7 +15,7 @@ from .export import snapshot
 from . import corrections
 from .redact import sanitize
 
-TERMINAL = {'accept', 'reject', 'report_inconclusive', 'partial'}
+TERMINAL = {'accept', 'delivered', 'reject', 'report_inconclusive', 'partial'}
 ACTIVE = {'queued', 'running', 'cancel_requested', 'unknown'}
 
 

@@ -316,7 +316,19 @@ def _mirror(cache, spec, files, seconds):
     if present:
         pass
     elif spec.get('base_bundle'):
-        _git(mirror, 'fetch', '-q', str(files / spec['base_bundle']['name']), f'+{spec["base_bundle"]["ref"]}:refs/bases/{spec["base_commit"]}')
+        base = spec['base_commit']
+        bundle = spec['base_bundle']
+        # Git bundles omit the shallow boundaries of the checkout that created them.
+        # Import the objects in isolation, then fetch exactly the base tree into the cache.
+        with tempfile.TemporaryDirectory(dir=files) as scratch:
+            staging = Path(scratch)
+            _git(staging, 'init', '-q', '--bare')
+            refs = _git(staging, 'bundle', 'unbundle', str(files / bundle['name'])).splitlines()
+            if f'{base} {bundle["ref"]}' not in refs:
+                raise BuildError('The shipped bundle does not contain the declared base ref')
+            (staging / 'shallow').write_text(base + '\n')
+            _git(staging, 'update-ref', 'refs/heads/base', base)
+            _git(mirror, 'fetch', '-q', '--depth=1', staging.as_uri(), f'+refs/heads/base:refs/bases/{base}')
     elif spec.get('repository'):
         _git(mirror, 'fetch', '-q', '--depth=1', spec['repository'], spec['base_commit'])
         _git(mirror, 'update-ref', f'refs/bases/{spec["base_commit"]}', spec['base_commit'])

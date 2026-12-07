@@ -422,7 +422,9 @@ class FactorySchedulerService:
         stop_reason = state_doc.get('stop_reason') or ctrl_err
         is_running = run_id in self.active_controllers
 
-        if ctrl_outcome == 'accept' or (terminal_dec and terminal_dec['action_type'] == 'accept'):
+        if ctrl_outcome == 'delivered':
+            term_status = 'delivered'
+        elif ctrl_outcome == 'accept' or (terminal_dec and terminal_dec['action_type'] == 'accept'):
             term_status = 'accepted'
         elif ctrl_outcome == 'reject' or (terminal_dec and terminal_dec['action_type'] in {'reject', 'abandon'}):
             term_status = 'rejected'
