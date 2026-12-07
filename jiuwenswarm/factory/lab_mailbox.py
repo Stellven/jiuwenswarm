@@ -168,6 +168,15 @@ def request_published(thread):
     return any(m['sender'] == 'factory' and m['type'] == 'request' for m in thread['messages'])
 
 
+def check_report_destination(request_id, package, body):
+    """Reject a report explicitly addressed to another delivery before consuming this one's slot."""
+    expected = {'request_id': request_id, 'package_id': package.get('package_id'),
+                'lab_task_id': (package.get('lab_task') or {}).get('lab_task_id')}
+    for key, value in expected.items():
+        if key in body and body[key] != value:
+            raise MailboxError(f'Report {key} differs from the originating delivery')
+
+
 def check_message(sender, kind, body, thread):
     """Raise unless ``sender`` may post ``kind`` on a request in this thread."""
     if sender not in SENDERS or kind not in SENDERS[sender]:
@@ -633,6 +642,8 @@ class Mailbox:
                 if row is not None and row['readiness'] == 'waiting_prep':
                     raise QueueClaimError('Delivery is waiting for preparation')
             check_message(sender, kind, body, thread)
+            if kind == 'report' and body and body.keys() & {'request_id', 'package_id', 'lab_task_id'}:
+                check_report_destination(request_id, self.package(request_id), body)
             if publication:
                 self._recover_deliveries(db)
             message = self._append(request_id, sender, kind, body, files)

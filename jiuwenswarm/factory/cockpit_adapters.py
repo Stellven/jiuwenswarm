@@ -10,6 +10,7 @@ Adapters strictly preserve process isolation and security boundaries:
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -35,7 +36,7 @@ from .cockpit_schema import (
 from .cockpit_slots import SlotRegistry, default_slot_registry
 from .lab_manager import LabManager
 from .redact import sanitize
-from .store import Store
+from .store import FactoryError, NotFound, Store
 from .telemetry import home_path
 
 SAFE_REF_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$')
@@ -129,6 +130,19 @@ def _http_json(
         return status, {'raw': raw.decode('utf-8', errors='replace')[:1000]}
 
 
+def _source_candidate(package):
+    subjects = package.get('subjects')
+    if not isinstance(subjects, dict):
+        return None
+    trees = set()
+    for subject in subjects.values():
+        if isinstance(subject, dict) and subject.get('kind') == 'source':
+            identity = subject.get('identity')
+            if isinstance(identity, dict) and isinstance(identity.get('head_tree'), str) and identity['head_tree']:
+                trees.add(identity['head_tree'])
+    return trees.pop() if len(trees) == 1 else None
+
+
 def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
@@ -210,18 +224,6 @@ class FactoryLoopAdapter:
             except Exception:  # noqa: BLE001
                 pass
 
-            # 2. Read sealed releases
-            releases: list[dict[str, Any]] = []
-            for row in store._db.execute(
-                "SELECT artifact_id, sha256, created FROM artifacts "
-                "WHERE task_id=? AND (artifact_id LIKE 'release:%' OR media_type='application/vnd.factory.release+json') "
-                "ORDER BY rowid DESC",
-                (task_id,),
-            ).fetchall():
-                raw_id = str(row[0])
-                digest = raw_id.split(':', 1)[1] if raw_id.startswith('release:') and len(raw_id.split(':', 1)[1]) == 64 else str(row[1])
-                releases.append({'artifact_id': raw_id, 'release_digest': digest, 'created': parse_timestamp(row[2])})
-
             # 3. Read lab_request & lab_report observations
             req_obs: dict[str, dict[str, Any]] = {}
             rep_obs: dict[str, dict[str, Any]] = {}
@@ -252,6 +254,23 @@ class FactoryLoopAdapter:
                 rq = (req_obs.get(rid) or {}).get('values') or {}
                 rp_entry = rep_obs.get(rid) or {}
                 rp = rp_entry.get('values') or {}
+                if rq.get('package_id') and rp.get('package_id') and rq['package_id'] != rp['package_id']:
+                    rp_entry, rp = {}, {}
+                package_id = rq.get('package_id') or rp.get('package_id')
+                node_id = (rq.get('delivery') or {}).get('node_id') or rp.get('node_id')
+                rel_digest = rq.get('release_digest') or rp.get('release_digest')
+                candidate_id = None
+                if package_id:
+                    # The sealed package identifies the source patch even for a publication-only receipt.
+                    try:
+                        sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
+                    except (FactoryError, OSError, ValueError):
+                        sealed = {}
+                    origin = sealed.get('origin') or {}
+                    if sealed.get('package_id') == package_id and origin.get('task_id') == task_id:
+                        node_id = node_id or origin.get('node_id')
+                        rel_digest = rel_digest or (sealed.get('release') or {}).get('digest')
+                        candidate_id = _source_candidate(sealed)
                 report_sha256 = rp.get('report_sha256')
                 if not report_sha256 and rp:
                     try:
@@ -262,7 +281,6 @@ class FactoryLoopAdapter:
                             report_sha256 = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
                     except Exception:  # noqa: BLE001
                         report_sha256 = None
-                rel_digest = rq.get('release_digest') or (releases[0]['release_digest'] if releases else None)
                 state = 'reported' if rp else str(rq.get('state') or 'requested')
                 ts = rp_entry.get('created') or (req_obs.get(rid) or {}).get('created') or parse_timestamp(meta.get('created_at'))
                 stored_lab.append({
@@ -271,7 +289,9 @@ class FactoryLoopAdapter:
                     'run_id': run_id,
                     'source_plan_id': meta.get('source_plan_id'),
                     'source_intent_id': meta.get('source_intent_id'),
-                    'package_id': rq.get('package_id') or rp.get('package_id'),
+                    'package_id': package_id,
+                    'node_id': node_id,
+                    'candidate_id': candidate_id,
                     'release_digest': rel_digest,
                     'state': state,
                     'verdict': rp.get('verdict'),
@@ -287,20 +307,18 @@ class FactoryLoopAdapter:
 
             # 5. Build deliveries[] natively supporting multi-delivery fan-out
             if all_rids:
-                for idx, item in enumerate(stored_lab):
-                    node_id = deliver_nodes[idx]['node_id'] if idx < len(deliver_nodes) else (
-                        deliver_nodes[0]['node_id'] if deliver_nodes else 'deliver'
-                    )
+                for item in stored_lab:
+                    node_id = item['node_id'] or 'deliver'
                     deliveries.append(
                         build_delivery_record(
                             delivery_id=f'{run_id}:{node_id}:{item["request_id"]}',
                             node_id=node_id,
-                            candidate_id=node_id if node_id != 'deliver' else None,
+                            candidate_id=item['candidate_id'],
                             task_id=task_id,
                             run_id=run_id,
                             plan_id=meta.get('source_plan_id'),
                             intent_run_id=meta.get('source_intent_id'),
-                            delivered_at=item.get('updated_at'),
+                            delivered_at=(req_obs.get(item['request_id']) or {}).get('created'),
                             release_digest=item.get('release_digest'),
                             lab_request_id=item.get('request_id'),
                             lab_state=item.get('state'),
@@ -312,22 +330,15 @@ class FactoryLoopAdapter:
                     )
             else:
                 done_delivers = [n for n in deliver_nodes if n.get('state') == 'done']
-                for idx, node in enumerate(done_delivers):
-                    rel_digest = releases[idx]['release_digest'] if idx < len(releases) else (
-                        releases[0]['release_digest'] if releases else None
-                    )
-                    delivered_at = releases[idx]['created'] if idx < len(releases) else parse_timestamp(meta.get('created_at'))
+                for node in done_delivers:
                     deliveries.append(
                         build_delivery_record(
                             delivery_id=f'{run_id}:{node["node_id"]}',
                             node_id=node['node_id'],
-                            candidate_id=node['node_id'] if node['node_id'] != 'deliver' else None,
                             task_id=task_id,
                             run_id=run_id,
                             plan_id=meta.get('source_plan_id'),
                             intent_run_id=meta.get('source_intent_id'),
-                            delivered_at=delivered_at,
-                            release_digest=rel_digest,
                             lab_state='delivered',
                         )
                     )
@@ -339,6 +350,7 @@ class FactoryLoopAdapter:
 
     def find_store_for_request(self, request_id: str) -> tuple[Path, str] | None:
         """Locate the Factory home directory and task_id that owns a stored lab request/report."""
+        owner = None
         for _rid, folder, task_id, _meta in self._iter_scheduler_homes():
             if not (folder / 'factory.sqlite').is_file():
                 continue
@@ -346,16 +358,19 @@ class FactoryLoopAdapter:
             try:
                 hit = store._db.execute(
                     "SELECT 1 FROM observations WHERE task_id=? AND kind IN ('lab_request', 'lab_report') "
-                    'AND (obs_id=? OR obs_id=? OR "values" LIKE ?) LIMIT 1',
-                    (task_id, f'{request_id}:report', f'{request_id}:request', f'%{request_id}%'),
+                    """AND (json_extract("values", '$.request_id') = ? OR
+                            (json_extract("values", '$.request_id') IS NULL AND obs_id IN (?, ?))) LIMIT 1""",
+                    (task_id, request_id, f'{request_id}:report', f'{request_id}:request'),
                 ).fetchone()
                 if hit is not None:
-                    return folder, task_id
+                    if owner is not None and owner != (folder, task_id):
+                        return None
+                    owner = folder, task_id
             except Exception:  # noqa: BLE001
                 continue
             finally:
                 store.close()
-        return None
+        return owner
 
     def collect(self) -> dict[str, Any]:
         intents: list[dict[str, Any]] = []
@@ -507,17 +522,16 @@ class LabBridgeAdapter:
         pkg = package if isinstance(package, dict) else {}
         origin = pkg.get('origin') if isinstance(pkg.get('origin'), dict) else {}
         release = pkg.get('release') if isinstance(pkg.get('release'), dict) else {}
-        report_msg = next((m for m in reversed(messages) if m.get('type') == 'report'), None)
+        ignored = {m['id'] for m in thread['ignored']}
+        report_msg = next((m for m in messages if m.get('type') == 'report' and m['id'] not in ignored), None)
         report_body = report_msg.get('body') if isinstance(report_msg, dict) and isinstance(report_msg.get('body'), dict) else None
         report_sha256 = (
             hashlib.sha256(lab_mailbox.canonical(report_body).encode('utf-8')).hexdigest()
             if report_body is not None else None
         )
         verdict = None
-        valid = None
         if report_body is not None:
             verdict = report_body.get('verdict') or report_body.get('outcome')
-            valid = bool(report_body.get('outcome') in {'ok', 'completed', 'passed', 'succeeded'} or verdict)
         latest_ts = None
         for msg in reversed(messages):
             ts = parse_timestamp(msg.get('at') or msg.get('timestamp') or msg.get('created'))
@@ -532,6 +546,8 @@ class LabBridgeAdapter:
             'request_id': req_id,
             'task_id': origin.get('task_id'),
             'run_id': origin.get('run_id'),
+            'node_id': origin.get('node_id'),
+            'candidate_id': _source_candidate(pkg),
             'package_id': pkg.get('package_id'),
             'release_digest': release.get('digest'),
             'state': thread['state'],
@@ -539,13 +555,13 @@ class LabBridgeAdapter:
             'open_questions': len(thread.get('open_questions') or []),
             'diagnosis_count': len(diag_messages),
             'verdict': verdict,
-            'valid': valid,
+            'valid': None,
             'report_sha256': report_sha256,
             'metrics': _extract_metrics_from_report(report_body),
             'updated_at': latest_ts,
             'updated_at_iso': iso_utc(latest_ts),
             'source': source,
-            'custody_available': custody_available or (report_body is not None),
+            'custody_available': custody_available,
         }
 
     def _fetch_remote_requests(self, url: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -642,11 +658,17 @@ class LabBridgeAdapter:
                 merged_from_sqlite = True
             else:
                 existing = next(r for r in requests_list if r['request_id'] == rid)
-                existing['custody_available'] = bool(existing.get('custody_available') or item.get('custody_available'))
-                if not existing.get('run_id') and item.get('run_id'):
-                    existing['run_id'] = item['run_id']
-                if not existing.get('task_id') and item.get('task_id'):
-                    existing['task_id'] = item['task_id']
+                if any(existing.get(key) and item.get(key) and item[key] != existing[key]
+                       for key in ('package_id', 'task_id', 'run_id')):
+                    existing.clear()
+                    existing.update(item)
+                    continue
+                for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'package_id', 'release_digest'):
+                    if item.get(key) is not None:
+                        existing[key] = item[key]
+                if item.get('custody_available'):
+                    for key in ('state', 'verdict', 'valid', 'report_sha256', 'metrics', 'custody_available'):
+                        existing[key] = item.get(key)
 
         if status == CapabilityStatus.DEGRADED_OFFLINE.value and merged_from_sqlite:
             status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
@@ -659,7 +681,7 @@ class LabBridgeAdapter:
 
         queue_depth = sum(1 for r in requests_list if r.get('state') in {'requested', 'accepted', 'cancel_requested'})
         running_count = sum(1 for r in requests_list if r.get('state') == 'running')
-        reported_valid = sum(1 for r in requests_list if r.get('state') == 'reported' and r.get('valid') is not False)
+        reported_valid = sum(1 for r in requests_list if r.get('state') == 'reported' and r.get('valid') is True)
         failed_count = sum(1 for r in requests_list if r.get('state') in {'failed', 'rejected', 'cancelled'})
         diag_count = sum(int(r.get('diagnosis_count') or 0) for r in requests_list)
 
@@ -695,7 +717,6 @@ class LabBridgeAdapter:
         diagnoses: list[dict[str, Any]] = []
         source = 'none'
         status = CapabilityStatus.DEGRADED_OFFLINE.value
-        custody_available = False
 
         url = self._resolved_url()
         if url:
@@ -728,56 +749,60 @@ class LabBridgeAdapter:
                     source = 'local_mailbox'
                     status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
 
+        receipt = None
         stored_report: dict[str, Any] | None = None
         stored_files: dict[str, bytes] = {}
         if factory_adapter is not None:
             owner = factory_adapter.find_store_for_request(req_id)
             if owner is not None:
                 folder, task_id = owner
-                store = Store(folder)
-                try:
+                with Store(folder) as store:
                     try:
-                        env_bytes = store.artifact_bytes(task_id, f'{req_id}:report.json')
-                        env = json.loads(env_bytes.decode('utf-8'))
-                        if isinstance(env, dict) and isinstance(env.get('body'), dict):
+                        observation = store.read(task_id, req_id + ':report')
+                        received, env = lab_report_custody.read_received_report(store, task_id, req_id, observation)
+                        package_id = received['report']['package_id']
+                        try:
+                            sent = store.read(task_id, req_id + ':request')['values']
+                        except NotFound:
+                            sent = {}  # Historical stores can contain just the verified report.
+                        sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
+                        if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
+                                and sent.get('request_id', req_id) == req_id
+                                and sent.get('package_id', package_id) == package_id
+                                and env['body'].get('request_id', req_id) == req_id
+                                and env['body'].get('package_id', package_id) == package_id):
+                            receipt = received
                             stored_report = env['body']
-                            custody_available = True
-                            if package is None and stored_report.get('package_id'):
-                                try:
-                                    package = json.loads(
-                                        store.artifact_bytes(task_id, f"lab-package:{stored_report['package_id']}").decode('utf-8')
-                                    )
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            if not messages:
+                            if not messages or (package and package.get('package_id') != package_id):
                                 messages = [env]
+                                invalid, diagnoses = [], []
+                            package = sealed
                             if source == 'none':
                                 source = 'factory_sqlite'
                                 status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
-                    except Exception:  # noqa: BLE001
+                    except (FactoryError, KeyError, OSError, TypeError, ValueError):
                         pass
-                finally:
-                    store.close()
 
         if package is None and not messages and stored_report is None:
             return None
 
         summary = self._summarize_thread(
             req_id, package, messages, invalid, diagnoses,
-            source=source, custody_available=custody_available,
+            source=source, custody_available=receipt is not None,
         )
-        report_msg = next((m for m in reversed(messages) if m.get('type') == 'report'), None)
-        report_body = (
-            report_msg.get('body')
-            if isinstance(report_msg, dict) and isinstance(report_msg.get('body'), dict)
-            else stored_report
-        )
+        report_body = stored_report
+        if receipt is not None:
+            summary.update(state='reported', valid=receipt['valid'], verdict=receipt['report']['verdict'],
+                           report_sha256=receipt['report_sha256'], metrics=_extract_metrics_from_report(receipt['report']))
+        elif summary['state'] == 'reported':
+            ignored = {m['id'] for m in lab_mailbox.fold(req_id, messages, invalid)['ignored']}
+            report_body = next(m['body'] for m in messages if m['type'] == 'report' and m['id'] not in ignored)
         admission = report_body.get('admission') if isinstance(report_body, dict) else None
 
         report_markdown = None
         if isinstance(report_body, dict) and isinstance(package, dict):
             try:
-                report_markdown = lab_report_markdown.render(report_body, package, stored_files, receipt=None)
+                report_markdown = lab_report_markdown.render(report_body, package, stored_files, receipt=receipt)
             except Exception:  # noqa: BLE001
                 report_markdown = None
 
@@ -1194,6 +1219,7 @@ class CockpitAggregator:
         intents_by_id = {str(i['id']): i for i in factory_data.get('intents') or [] if i.get('id')}
         plans_by_id = {str(p['id']): p for p in factory_data.get('plans') or [] if p.get('id')}
         sched_by_run = {str(s['run_id']): s for s in factory_data.get('scheduler_runs') or [] if s.get('run_id')}
+        task_run_counts = Counter(s.get('task_id') for s in sched_by_run.values())
         lab_requests = list(lab_data.get('requests') or [])
         lab_by_id = {str(r['request_id']): r for r in lab_requests if r.get('request_id')}
         rsi_handoffs = list(rsi_data.get('report_handoffs') or [])
@@ -1205,8 +1231,9 @@ class CockpitAggregator:
         for raw_d in factory_data.get('deliveries') or []:
             d = dict(raw_d)
             lrid = d.get('lab_request_id')
-            if lrid and lrid in lab_by_id:
-                lr = lab_by_id[lrid]
+            lr = lab_by_id.get(lrid)
+            if lr and not any(lr.get(key) and d.get(key) and lr[key] != d[key]
+                              for key in ('task_id', 'run_id', 'release_digest')):
                 seen_lab_ids.add(lrid)
                 d['lab_state'] = lr.get('state') or d.get('lab_state')
                 d['release_digest'] = lr.get('release_digest') or d.get('release_digest')
@@ -1226,7 +1253,8 @@ class CockpitAggregator:
             deliveries.append(
                 build_delivery_record(
                     delivery_id=f'lab:{lrid}',
-                    node_id='deliver',
+                    node_id=lr.get('node_id') or 'deliver',
+                    candidate_id=lr.get('candidate_id'),
                     task_id=lr.get('task_id'),
                     run_id=lr.get('run_id'),
                     plan_id=lr.get('source_plan_id'),
@@ -1357,13 +1385,20 @@ class CockpitAggregator:
                 used_intents.add(str(iid))
             if pid:
                 used_plans.add(str(pid))
-            chain_dels = [d for d in deliveries if d.get('run_id') == run_id or (srun.get('task_id') and d.get('task_id') == srun.get('task_id'))]
+            task_id = srun.get('task_id')
+
+            def belongs_to_run(record):
+                if record.get('run_id'):
+                    return record['run_id'] == run_id
+                return bool(task_id and task_run_counts[task_id] == 1 and record.get('task_id') == task_id)
+
+            chain_dels = [d for d in deliveries if belongs_to_run(d)]
             chain_lab_ids = {d['lab_request_id'] for d in chain_dels if d.get('lab_request_id')}
             chain_labs = [
                 lr for lr in lab_requests
-                if lr.get('request_id') in chain_lab_ids
-                or lr.get('run_id') == run_id
-                or (srun.get('task_id') and lr.get('task_id') == srun.get('task_id'))
+                if (lr.get('request_id') in chain_lab_ids and not lr.get('run_id')
+                    and (not lr.get('task_id') or lr['task_id'] == task_id))
+                or belongs_to_run(lr)
             ]
             for lr in chain_labs:
                 if lr.get('request_id'):
@@ -1391,7 +1426,8 @@ class CockpitAggregator:
             lrid = str(lr.get('request_id') or '')
             if not lrid or lrid in used_labs:
                 continue
-            chain_dels = [d for d in deliveries if d.get('lab_request_id') == lrid]
+            chain_dels = [d for d in deliveries if d.get('lab_request_id') == lrid
+                          and (not lr.get('run_id') or d.get('run_id') == lr['run_id'])]
             lineages.append(_attach_rsi_and_build(lrid, None, None, None, chain_dels, [lr]))
 
         return deliveries, lineages

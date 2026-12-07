@@ -46,8 +46,8 @@ import time
 
 import yaml
 
-from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, fold, manager_url, open_mailbox, request_id_for,
-                          request_published, sha256_file)
+from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, check_report_destination, diagnosis_report,
+                          fold, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
@@ -298,6 +298,15 @@ def return_problems(report, package, request_id, attached):
     return found + admission_problems(report, package, request_id)
 
 
+def delivery_report_message(request_id, package, thread):
+    """Select the terminal report and check its destination before processing evidence."""
+    message = diagnosis_report(thread)
+    if thread.get('request_id') != request_id or message is None or message.get('request_id') != request_id:
+        raise MailboxError('Expected a Lab report envelope for the requested delivery')
+    check_report_destination(request_id, package, message['body'])
+    return message
+
+
 def read_report_file(path, reference, limit):
     """Read a bounded evidence file and verify the bytes being interpreted."""
     from .release import open_payload
@@ -477,7 +486,7 @@ class LabManager:
                 raise ValueError(f'subjects/{name}/identity/executable_sha256: differs from the build receipt')
         return dict(verified=True, against=f'build receipt of {attempt_id}')
 
-    def _package_for(self, task_id, request_id):
+    def _package_for(self, task_id, request_id, *, delivered=False):
         try:
             package = self.mailbox.package(request_id)
         except MailboxError as exc:
@@ -486,9 +495,23 @@ class LabManager:
             raise
         if package.get('origin', {}).get('task_id') != task_id:
             raise ScopeDenied('Lab request belongs to another task')
+        package_id = package.get('package_id')
+        if delivered:
+            # A task can have many sealed candidates. Follow the immutable send
+            # receipt for this request even if the mailbox names another one.
+            try:
+                receipt = self.store._get('observations', task_id, f'{request_id}:request')
+            except NotFound:
+                raise ScopeDenied('Published lab request has no stored delivery receipt in this Factory task') from None
+            sent = receipt['values']
+            package_id = sent.get('package_id')
+            if (receipt['kind'] != 'lab_request' or sent.get('request_id') != request_id
+                    or request_id_for(task_id, package_id, sent.get('idem_key')) != request_id
+                    or 'lab-package:' + str(package_id) not in receipt['source_artifacts']):
+                raise ScopeDenied('Lab request differs from its stored delivery receipt')
         # Judge the lab against the package the factory sealed, never a copy in the mailbox.
         try:
-            sealed = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + str(package.get('package_id'))))
+            sealed = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + str(package_id)))
         except NotFound:
             raise ScopeDenied('Lab request names no package sealed by this task') from None
         if canonical(sealed) != canonical(package):
@@ -1202,10 +1225,14 @@ class LabManager:
                     files=files, evidence_id=observation['obs_id'])
 
     def report(self, task_id, request_id):
-        package = self._package_for(task_id, request_id)
-        self._advance(request_id, package)
         thread = self.mailbox.thread(request_id)
+        if thread.get('request_id') != request_id:
+            raise MailboxError('Mailbox returned a thread for another request')
         published = request_published(thread)
+        package = self._package_for(task_id, request_id, delivered=published)
+        if published and self.route == 'queue' and thread['state'] not in TERMINAL:
+            self._advance(request_id, package)
+            thread = self.mailbox.thread(request_id)
         state = thread['state'] if published else 'staged'
         ignored = {row['id'] for row in thread['ignored']}
         if state != 'reported':
@@ -1221,8 +1248,7 @@ class LabManager:
             body = terminal['body']
             return dict(result, note=body.get('reason') or body.get('note') or state,
                         message_id=terminal['id'], problems=body.get('problems', []))
-        message = next(m for m in sorted(thread['messages'], key=lambda m: (m['sender'], m['seq']))
-                       if m['type'] == 'report' and m['id'] not in ignored)
+        message = delivery_report_message(request_id, package, thread)
         body = message['body']
         found = return_problems(body, package, request_id, message['files'])
         files = []

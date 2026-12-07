@@ -75,6 +75,30 @@ def test_readiness_permissions_and_body_validation(endpoint):
     assert lab.delivery_queue() == before
 
 
+def test_misdirected_report_cannot_consume_another_delivery(endpoint):
+    factory = RemoteMailbox(endpoint, 'factory-token')
+    lab = RemoteMailbox(endpoint, 'lab-token')
+    first, second, unknown = ['labreq-' + digit * 24 for digit in ('1', '2', '3')]
+    for request in (first, second):
+        package = {'package_id': 'package-' + request,
+                   'lab_task': {'lab_task_id': 'test-' + request},
+                   'origin': {'task_id': 'same-factory-task'}}
+        factory.open_request(request, package)
+        factory.post(request, 'factory', 'request', {})
+        lab.post(request, 'lab', 'accepted', {})
+    before = {request: factory.thread(request) for request in (first, second)}
+    report = {'request_id': first, 'package_id': 'package-' + first, 'lab_task_id': 'test-' + first}
+    for key in report:
+        with pytest.raises(RemoteError, match=key):
+            lab.post(first, 'lab', 'report', dict(report, **{key: report[key].replace(first, second)}))
+    with pytest.raises(RemoteError):
+        lab.post(unknown, 'lab', 'report', report)
+    assert {request: factory.thread(request) for request in before} == before
+    lab.post(first, 'lab', 'report', report)
+    assert factory.thread(first)['state'] == 'reported'
+    assert factory.thread(second) == before[second]
+
+
 def test_only_missing_queue_endpoint_signals_legacy_mailbox(endpoint, monkeypatch):
     with pytest.raises(NotImplementedError, match='does not support'):
         RemoteMailbox(endpoint + '/old', 'lab-token').delivery_queue()

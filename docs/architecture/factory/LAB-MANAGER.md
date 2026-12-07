@@ -203,6 +203,10 @@ The workload supervisor can run the following inside the approved private runtim
 
 On the Manager host, use the existing Factory home, task ID and Lab request ID. Give the exporter a new directory under an existing parent.
 
+Keep the request ID returned by each `send`, including when one task sends several candidate patches. To collect a result, call `LabManager.report(task_id, request_id)` in the originating Factory store. The publication receipt identifies the sealed package for that request. For a source candidate, the package records the exact Git tree under its source subject. Reports can arrive in a different order from publication. Recollecting the same return reuses its stored observation.
+
+The `<request-id>:request` observation records publication and survives a failed evaluation. The separate `<request-id>:report` observation records Manager validation and the experimental verdict. For example, a valid report can establish that the candidate failed its required test.
+
 ```bash
 python -m jiuwenswarm.factory.lab_report_custody \
   --home "$FACTORY_HOME" --task "$FACTORY_TASK_ID" --request "$LAB_REQUEST_ID" \

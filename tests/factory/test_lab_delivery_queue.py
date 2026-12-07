@@ -9,13 +9,13 @@ import time
 
 import pytest
 
-from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
+from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, build_summary, serve
 from jiuwenswarm.factory.lab_http import MailboxServer
-from jiuwenswarm.factory.lab_mailbox import Mailbox
+from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager
-from jiuwenswarm.factory.store import Store
+from jiuwenswarm.factory.store import ScopeDenied, Store
 
-from test_lab_build import repo  # noqa: F401 - shared source checkout fixture
+from test_lab_build import repo, run_app  # noqa: F401 - shared source checkout fixture
 from test_lab_http import FACTORY, LAB, remote
 from test_lab_manager import good_report, lab_task, v2
 
@@ -33,11 +33,13 @@ def receiver(root, port=0):
         thread.join()
 
 
-def send_candidate(manager, checkout, base, number, task_id, delivery):
+def send_candidate(manager, checkout, base, number, task_id, delivery, *, checks_only=False):
     (checkout / 'util.c').write_text(f'int util(void){{return {number};}}\n')
     source = manager.source_bundle(task_id, checkout, base, 'hello', include_base=True)
     task = lab_task(dict(stock=dict(kind='stock', identity=dict(name='stock')), cache=source['subject']))
     task['lab_task_id'] = delivery
+    if checks_only:
+        task['tests'] = [test for test in task['tests'] if 'check' in test]
     package = manager.compose(task_id, task, node_id='deliver-' + delivery)
     sent = manager.send(task_id, package['package_id'], delivery)
     return sent['request_id'], package['package_id'], source['subject']['identity']['head_tree']
@@ -160,3 +162,91 @@ def test_busy_lab_queues_source_candidates_and_resumes_in_receipt_order(tmp_path
             report = manager.report(task_id, request_id)
             assert report['valid'], report['problems']
             assert store.artifact_bytes(task_id, report['report']['files'][0]['artifact_id']).decode() == head_tree
+
+
+def test_reports_return_to_original_deliveries_out_of_order(tmp_path, repo, monkeypatch):
+    checkout, base = repo
+    cases = [('task-a', 'a1', 11), ('task-a', 'a2', 12), ('task-b', 'b1', 13)]
+    with receiver(tmp_path / 'mailbox') as port, Store(tmp_path / 'factory') as store:
+        url = f'http://127.0.0.1:{port}'
+        manager = LabManager(store, remote(url, FACTORY, tmp_path, 'factory'))
+        lab = remote(url, LAB, tmp_path, 'lab')
+        agent = LabAgent(lab, 'native-fixture', 'operator')
+        for task in ('task-a', 'task-b'):
+            store.create_task(dict(task_id=task, objective='Check source patches', contract_id='star-deepseek-v2'))
+
+        deliveries = {}
+        claims = {}
+        custody = {}
+        for task, name, number in cases:
+            deliveries[name] = send_candidate(manager, checkout, base, number, task, name, checks_only=True)
+            request = deliveries[name][0]
+            claims[name] = agent.accept(request)
+            custody[name] = store.read(task, request + ':request')
+        assert [row['request_id'] for row in lab.delivery_queue()] == [row[0] for row in deliveries.values()]
+        assert all(len(set(column)) == 3 for column in zip(*deliveries.values()))
+
+        reports = {}
+        for task, name, number in reversed(cases):
+            request, package, tree = deliveries[name]
+            fetched = agent.fetch(request, build=True, build_cache=tmp_path / 'build')['cache']
+            assert fetched['build']['head_tree'] == tree
+            output = run_app(fetched['build'])
+            assert output == f'stock {number}'
+            # A2 deliberately returns 12 instead of the expected A1 baseline of 11.
+            expected = 'stock 13' if task == 'task-b' else 'stock 11'
+            verdict = 'pass' if output == expected else 'fail'
+            sample = tmp_path / f'{name}.txt'
+            sample.write_text(output)
+            check = dict(test_id='parity', check='gate_unset_parity', arm='C3', verdict=verdict)
+            draft = dict(outcome='completed', summary=f'Expected {expected}. Observed {output}.',
+                         checks=[check], builds=dict(cache=build_summary(fetched)))
+            message = agent.report(request, draft, {'samples': sample})
+
+            if name == 'a1':
+                cursors = {task_id: store.get_task(task_id)['evidence_cursor'] for task_id in ('task-a', 'task-b')}
+                # A2 is sealed by the same Factory task but was never the package on A1's send receipt.
+                a2_package = lab.package(deliveries['a2'][0])
+                with monkeypatch.context() as patch:
+                    patch.setattr(manager.mailbox, 'package', lambda _: a2_package)
+                    with pytest.raises(ScopeDenied, match='differs from the sealed package'):
+                        manager.report(task, request)
+                wrong_report = lab.latest(deliveries['a2'][0], 'report')
+                thread = manager.mailbox.thread(request)
+                # Simulate a receiver reading another candidate's terminal response in this thread.
+                thread['messages'] = [wrong_report if m['type'] == 'report' else m for m in thread['messages']]
+                with monkeypatch.context() as patch:
+                    patch.setattr(manager.mailbox, 'thread', lambda _: thread)
+                    with pytest.raises(MailboxError):
+                        manager.report(task, request)
+                with pytest.raises(ScopeDenied):
+                    manager.report('task-b', request)
+                with pytest.raises(ValueError, match='Unknown lab request'):
+                    manager.report(task, 'labreq-' + '0' * 24)
+                for task_id, cursor in cursors.items():
+                    assert store.get_task(task_id)['evidence_cursor'] == cursor
+
+            receipt = manager.report(task, request)
+            reports[name] = receipt
+            assert receipt['valid'], receipt['problems']
+            recorded = store.read(task, receipt['evidence_id'])['values']
+            assert recorded['package_id'] == package and recorded['request_id'] == request
+            assert recorded['node_id'] == 'deliver-' + name and recorded['lab_task_id'] == name
+            assert recorded['verdict'] == verdict
+            assert store.artifact_bytes(task, recorded['files'][0]['artifact_id']) == sample.read_bytes()
+            stored = json.loads(store.artifact_bytes(task, receipt['report_artifact_id']))
+            assert stored == message and stored['body']['builds']['cache']['head_tree'] == tree
+            if name == 'b1':
+                assert agent.report(request, draft, {'samples': sample}) == message
+                assert manager.report(task, request) == receipt
+
+        assert [reports[name]['report']['verdict'] for _, name, _ in cases] == ['pass', 'fail', 'pass']
+        for task, name, _ in cases:
+            request = deliveries[name][0]
+            assert store.read(task, request + ':request') == custody[name]
+            thread = lab.thread(request)
+            assert [m for m in thread['messages'] if m['type'] == 'accepted'] == [claims[name]]
+            assert sum(m['type'] == 'report' for m in thread['messages']) == 1
+        for task in ('task-a', 'task-b'):
+            assert {row['id'] for row in store.query(task, kinds=['lab_report'])['items']} == {
+                reports[name]['evidence_id'] for owner, name, _ in cases if owner == task}
