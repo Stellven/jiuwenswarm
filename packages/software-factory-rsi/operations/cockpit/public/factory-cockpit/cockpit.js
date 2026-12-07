@@ -399,7 +399,7 @@ function renderLogs(orchestration) {
   const list = el('log-list');
   const events = status?.operator && Array.isArray(status.operatorEvents) ? status.operatorEvents
     : (orchestration?.logs ?? []).map(entry => ({
-      ...entry, id: JSON.stringify([entry.at, entry.message]), level: 'LOG', agent: 'Orchestrator', stage: 'Orchestrator',
+      id: JSON.stringify([entry.at, entry.message]), level: 'LOG', agent: 'Orchestrator', stage: 'Orchestrator', ...entry,
     }));
   const presentRuns = new Set(events.map(entry => entry.runId));
   for (const id of runEvidence.keys()) {

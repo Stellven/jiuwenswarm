@@ -79,6 +79,50 @@ export function safeMessage(message, values) {
   return excerpt;
 }
 
+function plannerFailure(row) {
+  const reason = typeof row.reason === 'string' ? row.reason : '';
+  if (/resolve input need .* before dispatch/i.test(reason)) return 'Graph generation stopped on an unresolved input before dispatch.';
+  if (/no observable effect on the independent tasks/i.test(reason)) return 'The edit produced no graph change on an independent workload.';
+  if (/hardcod|overfit|case.specific/i.test(reason)) return 'The reviewer found the rule specific to one workload.';
+  if (/unnecessary blocker|unnecessary prerequisite/i.test(reason)) return 'The reviewer found an unnecessary prerequisite in the graph.';
+  if (/material regression/i.test(reason)) return 'The reviewer found a regression on another workload.';
+  if (/differs from the recorded correction/i.test(reason)) return 'The graph differed from the historical correction under the earlier admission policy.';
+  if (/patch (does not apply|failed)/i.test(reason)) return 'The proposed patch could not be applied to the compiler.';
+  if (/Codex subprocess failed/i.test(reason)) return 'The model call failed before comparison.';
+  if (/compiler sandbox|isolated planner compil/i.test(reason)) return 'The isolated compiler could not complete the comparison.';
+  if (['ir','static','tlc'].includes(row.layer)) return 'The candidate failed the ' + row.layer.toUpperCase() + ' graph check.';
+  return row.status === 'error' ? 'The trial ended before an admission decision.' : 'The admission check requested a revision.';
+}
+
+function plannerEvents(worker, operator, privateValues) {
+  const label = v => typeof v === 'string' && /^[\w.-]{1,160}$/.test(v) ? v : null;
+  return list(worker?.plannerActivity).flatMap(row=>{
+    const candidate = sha(row.version)?.slice(0,12);
+    const name = label(row.workload) || label(row.run);
+    const subject = [name,candidate].filter(Boolean).join(' / ');
+    let stage, level, summary, detail;
+    if (row.type === 'planner_change_proposed') {
+      stage='Change'; level='PROPOSAL'; summary='Planner edit proposed'; detail=row.hypothesis;
+    } else if (row.type === 'planner_trial_finished') {
+      stage='Critic'; level=row.status === 'error' ? 'ERROR' : 'REJECTED';
+      summary=row.status === 'error' ? 'Planner trial failed' : 'Planner edit rejected'; detail=row.reason;
+    } else if (row.type === 'planner_factory_activation') {
+      stage='Promote'; level=row.action === 'rollback' ? 'ROLLBACK' : 'ADMITTED';
+      summary=row.action === 'rollback' ? 'Previous planner restored' : 'New planner admitted'; detail=row.benefit;
+    } else return [];
+    const message = summary + (subject ? ' · '+subject : '') +
+      (row.type === 'planner_change_proposed' && label(row.node) ? ' · '+row.node : '') +
+      (row.type === 'planner_trial_finished' ? ' · '+plannerFailure(row) : '') +
+      (row.trialStart ? ' (trial start time)' : '');
+    const agent = 'RSI planner';
+    const comment = operator && safeMessage(detail,privateValues);
+    return [{id:'planner/'+row.seq, at:iso(row.at), stage, level, agent, message,
+      ...(operator && {comments:comment ? [{agent,text:comment}] : [],
+        details:[{label:'Factory run',value:label(row.run)}, {label:'Compiler SHA-256',value:sha(row.version)}].filter(pair=>pair.value),
+        refs:sha(row.receipt) ? [{label:'Admission receipt',value:row.receipt}] : []})}];
+  });
+}
+
 function operatorEvents(view, worker, privateValues) {
   const events = [];
   const fields = entries => entries.filter(([,value]) => value !== undefined && value !== null && value !== '')
@@ -124,7 +168,7 @@ function operatorEvents(view, worker, privateValues) {
         ['Factory run',id(row.run_id)],['Lab request',id(row.request_id)],['Lab report SHA-256',sha(row.report_sha256)]]),
       refs:fields([['Request key',id(row.key)],['Record SHA-256',sha(row.ref?.sha256)],['Factory map SHA-256',sha(row.map?.sha256)]])});
   }
-  return events.sort((a,b) => (b.at ?? '').localeCompare(a.at ?? ''));
+  return events.concat(plannerEvents(worker,true,privateValues)).sort((a,b) => (b.at ?? '').localeCompare(a.at ?? ''));
 }
 
 function orchestrationState(state) {
@@ -318,7 +362,7 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot, intak
     if (!summary) return [];
     const message = operator ? safeMessage(entry.message, privateValues) || summary : summary;
     return [{ at: iso(entry.at), message }];
-  });
+  }).concat(plannerEvents(worker,false,privateValues));
   return {
     operator,
     labDiagnosis:worker?.labDiagnosis ? {requested:count(worker.labDiagnosis.requested),completed:count(worker.labDiagnosis.completed)} : null,
