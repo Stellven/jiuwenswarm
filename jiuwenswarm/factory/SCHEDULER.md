@@ -183,3 +183,7 @@ run at the same time. With worktrees enabled, a node starts from the pinned sour
 and the accepted predecessor diffs. Revision checks reject a stale write when
 the node or its governing inputs changed. A completion records only the accepted
 work and the evidence that governed it.
+
+## Deterministic host-verified nodes
+
+When a preliminary node contract sets `verifier.review: false` (e.g., custody or exploratory source delivery), preserve `verifier.review: false` and bind only the preliminary CCs without adding extra CCs or turning on whole-node semantic review.
