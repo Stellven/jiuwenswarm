@@ -1,9 +1,12 @@
 [Unit]
 Description=Evaluate planner corrections against locally proven task graphs
+Requires=rsi-planner-compiler.socket
+After=rsi-planner-compiler.socket
 ConditionPathExists=%h/.local/share/rsidemo/operations/planner-scope.json
 
 [Service]
 Type=oneshot
+Environment=RSI_PLANNER_COMPILE_SOCKET=%t/rsi-planner-compiler/compile.sock
 Slice=rsidemo.slice
 WorkingDirectory=%h/.local/share/rsidemo/package
 Environment=RSI_OPERATIONS_DIR=%h/.local/share/rsidemo/operations
