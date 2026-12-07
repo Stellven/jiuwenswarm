@@ -169,6 +169,10 @@ def reprove(nc_doc: dict[str, Any], model: dict[str, Any], directory: Path) -> l
     proven = result.get('execution_model') or {}
     if proven.get('exclusive') != model.get('exclusive'):
         found.append('graph.json execution_model.exclusive is not what TLC derives from the contract')
+    proven_delivers = sorted(proven.get('delivers') or ([proven['deliver']] if proven.get('deliver') else []))
+    claimed_delivers = sorted(model.get('delivers') or ([model['deliver']] if model.get('deliver') else []))
+    if claimed_delivers and proven_delivers != claimed_delivers:
+        found.append('graph.json execution_model.delivers is not what TLC derives from the contract')
     return found
 
 

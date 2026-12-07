@@ -161,7 +161,7 @@ def test_fresh_v1_node_contracts_require_conversion(kind, store, tmp_path):
     (lambda d: d['nodes'][0]['ccs'][0].update(outputs=['other']), 'no output other'),
     (lambda d: d['nodes'][1].update(predecessors=[]), 'must be a predecessor'),
     (lambda d: d['nodes'][0].update(predecessors=['deliver']), 'cycle'),
-    (lambda d: d['nodes'][2].update(kind='build'), 'exactly one leaf, the deliver node'),
+    (lambda d: d['nodes'][2].update(kind='build'), 'every leaf must be a deliver node'),
     (lambda d: d['nodes'][2]['requirement_ids'].append('Z9'), 'no arm, check or metric Z9'),
     (lambda d: d['nodes'][1]['verifier'].update(review='advisory'), 'boolean'),
     (lambda d: d['nodes'][1]['ccs'][0].update(checker={'tools': [{'tool': 'test.build_thing.verify', 'outputs': ['sources']}]}),

@@ -556,10 +556,16 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         pname = str(t.get('part') or '')
         if pname and pname not in seen_p:
             seen_p.add(pname)
-            req_parts.append({'node_type': pname, 'role': 'changed', 'change': {'form_added': t.get('form_added', '')}})
+            entry = {'node_type': pname, 'role': 'changed', 'change': {'form_added': t.get('form_added', '')}}
+            if isinstance(t.get('optional'), bool):
+                entry['optional'] = t['optional']
+            if isinstance(t.get('required'), bool):
+                entry['required'] = t['required']
+            req_parts.append(entry)
 
     resolved: list[dict] = []
     gaps: list[dict] = []
+    optional_gaps: list[dict] = []
     part_to_capsule: dict[str, str] = {}
     used_caps: set[str] = set()
     open_means_candidates = _rank_open_means_candidates(task_input, candidates, profiles) if open_means else []
@@ -578,6 +584,7 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         pname = str(pspec.get('node_type') or 'task')
         pname_low = pname.lower()
         cterm = term_by_part.get(pname, {})
+        is_optional = req.is_part_optional(pspec, cterm)
         linked_obs = _linked_obligations(pspec, cterm, obligations, all_part_names=seen_p)
         need_preload = _requires_offline_preload(pspec, cterm, linked_obs)
         pchange = pspec.get('change') if isinstance(pspec.get('change'), dict) else {}
@@ -668,7 +675,7 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
             cid = best_cand['capsule']
             used_caps.add(cid)
             part_to_capsule[pname] = cid
-            resolved.append({
+            resolved_entry = {
                 'part': pname,
                 'status': 'resolved',
                 'capsule': cid,
@@ -679,11 +686,14 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
                 'obligations': [o['id'] for o in linked_obs],
                 'hardware_risk': None if best_cand['features']['hardware']['match'] is not False else best_cand['features']['hardware']['detail'],
                 'why': f"Selected {cid} for {pname} from task requirements ({pspec.get('why') or pchange.get('form_added') or req.objective_text(task_input)[:120]}).",
-            })
+            }
+            if is_optional:
+                resolved_entry['optional'] = True
+            resolved.append(resolved_entry)
         else:
             nearest_rows.sort(key=lambda pair: (-pair[0], pair[1]['capsule']))
             nearest = [row for _, row in nearest_rows[:5]]
-            gaps.append({
+            gap_entry = {
                 'part': pname,
                 'requested_feature': str(pchange.get('form_added') or cterm.get('form_added') or pname),
                 'change': dict(pchange) if pchange else {},
@@ -691,7 +701,15 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
                 'obligations': [o['id'] for o in linked_obs],
                 'obligation_details': linked_obs,
                 'nearest_existing_ccs': nearest,
-            })
+            }
+            if is_optional:
+                optional_gaps.append({
+                    **gap_entry,
+                    'optional': True,
+                    'status': 'skipped_optional',
+                })
+            else:
+                gaps.append(gap_entry)
 
     if pure_build:
         helper_ccs = {
@@ -723,6 +741,8 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
         'part_to_unit': {r['part']: r['unit'] for r in resolved},
         'open_means_candidates': open_means_candidates,
         'gaps': gaps,
+        'optional_gaps': optional_gaps,
+        'skipped_optional_parts': [g['part'] for g in optional_gaps],
         'helper_ccs_by_kind': helper_ccs,
     }
 
@@ -911,6 +931,7 @@ def context(task_input, catalog=None):
         rejected=rejected,
         unrealizable=unrealizable,
         missing_capabilities=list(cc_resolution['gaps']),
+        optional_missing_capabilities=list(cc_resolution['optional_gaps']),
         cc_resolution=cc_resolution,
         risks=risks,
         interference=pairs,

@@ -550,10 +550,17 @@ def run_m1_plan_checks(
         expected_refs=expected_refs,
         pin_exists=lambda pins: bool(pins and pins.get('check_bundle_id')),
     )
+    deliver_count = sum(1 for n in nodes if n.get('kind') == 'deliver')
+    depended_ids = {p for n in nodes for p in (n.get('predecessors') or [])}
+    multi_deliver_m2 = deliver_count > 1 and all(
+        n.get('kind') == 'deliver' for n in nodes if n.get('node_id') not in depended_ids
+    )
     failures = [
         f"[M1 {row['check_id']}] {row['reason']}"
         for row in results
-        if row['outcome'] == 'FAIL' and row['check_id'] != 'suggested_checks_known'
+        if row['outcome'] == 'FAIL'
+        and row['check_id'] != 'suggested_checks_known'
+        and not (multi_deliver_m2 and row['check_id'] == 'delivery_leaf_coverage')
     ]
     passed_count = sum(1 for row in results if row['outcome'] == 'PASS')
     failed_count = sum(1 for row in results if row['outcome'] == 'FAIL')
