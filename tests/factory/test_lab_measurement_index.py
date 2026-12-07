@@ -312,7 +312,12 @@ def test_ttft_fallback_and_legacy_simulated_failure_sanitization(tmp_path, serve
             outcome="completed",
             summary="Fallback timing run",
             checks=[dict(test_id="smoke", check="smoke", arm="candidate", verdict="pass")],
-            results=[dict(test_id="measure", arm="candidate", metric="ttft_ms", unit="ms", request="short-32", value=412.5, statistic="median", samples=[400.0, 412.5, 425.0])],
+            results=[
+                dict(test_id="measure", arm="candidate", metric="decode_tokens_per_second", unit="tokens/s", request="short-32", value=120.0, statistic="median", samples=[119.0, 120.0, 121.0]),
+                dict(test_id="measure", arm="candidate", metric="prefill_tokens_per_second", unit="tokens/s", request="short-32", value=1200.0, statistic="median", samples=[1190.0, 1200.0, 1210.0]),
+                dict(test_id="measure", arm="candidate", metric="ttft_ms", unit="ms", request="short-32", value=412.5, statistic="median", samples=[400.0, 412.5, 425.0]),
+                dict(test_id="measure", arm="candidate", metric="peak_memory", unit="bytes", request="short-32", value=512000000, statistic="max", samples=[512000000]),
+            ],
             sections=dict(setup="Fixture", results="Passed", deviations="None"),
         ),
         files={"measurement-record.json": str(rec1)},
@@ -342,7 +347,9 @@ def test_ttft_fallback_and_legacy_simulated_failure_sanitization(tmp_path, serve
             checks=[dict(test_id="smoke", check="smoke", arm="candidate", verdict="fail")],
             results=[
                 dict(test_id="measure", arm="candidate", metric="decode_tokens_per_second", unit="tokens/s", request="short-32", value=0.0, samples=[0.0]),
+                dict(test_id="measure", arm="candidate", metric="prefill_tokens_per_second", unit="tokens/s", request="short-32", value=0.0, samples=[0.0]),
                 dict(test_id="measure", arm="candidate", metric="ttft_ms", unit="ms", request="short-32", value=9999.0, samples=[9999.0]),
+                dict(test_id="measure", arm="candidate", metric="peak_memory", unit="bytes", request="short-32", value=0, samples=[0]),
             ],
             sections=dict(setup="Fixture", results="Failed", deviations="Simulated"),
         ),

@@ -805,6 +805,12 @@ class NSparkLabManager:
         task_id, target_id, contract_id = (record[k] for k in ("task_id", "target_id", "contract_id"))
         purpose, proposal_id, hypothesis_id = (record[k] for k in ("purpose", "proposal_id", "hypothesis_id"))
         lab_loop_ext = dict(payload.get("lab_loop_ext") or {})
+        for key in (
+            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts",
+            "min_decode_tps", "model_path", "llama_server", "context", "engine_id", "engine_revision",
+        ):
+            if key in payload and key not in lab_loop_ext:
+                lab_loop_ext[key] = payload[key]
         profile = self.targets_cfg[target_id].get("profile", "spark-gb10")
         contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
         try:
