@@ -722,7 +722,7 @@ def materialize_preset(
         _write(run.directory / 'request.json', {
             'id': cid,
             'description': req.objective_text(doc),
-            'target': DEFAULT_TARGET,
+            'target': _preset_target_spec(doc, {}),
             'source': {
                 'engine': eng.get('name') or 'llama.cpp',
                 'repository': eng.get('repository') or '',
