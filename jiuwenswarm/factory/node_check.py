@@ -665,9 +665,12 @@ def gate(host, task_id, before, after):
     """Refuse a patch that marks a checked node done without its passing checks, or sets a preliminary-contracted
     node running without its admitted final."""
     task = host.get_task(task_id)
+    from .lab_manager import custody_receipt
     for key, node in after.items():
         previous = (before.get(key) or {}).get('state')
         if node['state'] == 'done' and previous != 'done':
+            if custody_receipt(host, task, node, node['evidence_ids']):
+                continue
             reason = pending(host, task, node, closing=True)
             if reason:
                 raise ClosureBlocked(f'Node {key} cannot be done: {reason}')

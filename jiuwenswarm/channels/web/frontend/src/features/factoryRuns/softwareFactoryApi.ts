@@ -299,7 +299,7 @@ export type FinalLabReportView = {
 };
 
 export type TerminalDecisionView = {
-  status: 'accepted' | 'rejected' | 'paused' | 'partial' | 'running' | 'pending';
+  status: 'accepted' | 'delivered' | 'rejected' | 'paused' | 'partial' | 'running' | 'pending';
   controller_outcome?: string | null;
   stop_reason?: string | null;
   summary?: string | null;

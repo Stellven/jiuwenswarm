@@ -930,17 +930,24 @@ class LabManager:
 
     def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing):
         node_id = package['origin'].get('node_id')
-        if retained:
+        task = self.store.get_task(task_id)
+        graph_node = None
+        if node_id:
+            from .taskgraph import plan_get
+            graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), None)
+        custody = (graph_node and custody_delivery(task, graph_node)
+                   and not wait_for_report and self.route == 'mailbox' and direct_source_package(package))
+        if retained or custody:
             if node_id and node_id != os.environ.get('FACTORY_NODE_ID'):
                 raise ScopeDenied('Only the delivery node that composed the package can publish it')
-            if request_published(self.mailbox.thread(request_id)):
+            try:
+                authorization = json.loads(self.store.artifact_bytes(task_id, 'lab-publication:' + request_id))
+            except NotFound:
+                authorization = None
+            if (existing or authorization) and request_published(self.mailbox.thread(request_id)):
                 # A completed transfer may outlive the original dispatch. Reconcile the posted
                 # bytes with the sealed package and durable authorization without issuing a new POST.
                 if existing is None:
-                    try:
-                        authorization = json.loads(self.store.artifact_bytes(task_id, 'lab-publication:' + request_id))
-                    except NotFound:
-                        raise ScopeDenied('Posted retained-engine request has no Manager publication authorization') from None
                     delivery = authorization['delivery']
                 else:
                     delivery = existing.get('delivery', {})
@@ -948,7 +955,6 @@ class LabManager:
                     raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
                 return None, delivery  # Recovery can only read the already published request.
 
-        task = self.store.get_task(task_id)
         contract, current_digest = self._contract(task, package['contract']['id'])
         if package['contract']['sha256'] != current_digest:
             raise ValueError('The lab package was sealed under a stale contract. Compose it again.')
@@ -957,12 +963,10 @@ class LabManager:
             from .taskgraph import dispatch_precondition
             dispatch_precondition(self.store, task_id, node_id)
             check_package(expected, package, contract)
-        report_required = wait_for_report
-        if node_id:
-            from .taskgraph import plan_get
-            graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), {})
-            report_required = report_required or requires_lab_report(graph_node)
-        dispatch = self._delivery_dispatch(task_id, node_id, retained) if retained or report_required else {}
+        report_required = wait_for_report or requires_lab_report(graph_node or {})
+        dispatch = self._delivery_dispatch(task_id, node_id, retained) if retained or report_required or custody else {}
+        if custody:
+            return dispatch, dict(dispatch, custody=True)
         return dispatch, dispatch if report_required else {}
 
     def _publish(self, task_id, request_id, package, idem_key, wait_for_report):
@@ -979,7 +983,7 @@ class LabManager:
         may_publish = existing is None and dispatch is not None
         if may_publish:
             intent_id = request_id + ':send-intent'
-            if retained:
+            if retained or delivery.get('custody'):
                 try:
                     self.store.read_artifact(task_id, 'lab-publication:' + request_id)
                 except NotFound:
@@ -1036,7 +1040,7 @@ class LabManager:
             if dispatch:
                 if self._delivery_dispatch(task_id, package['origin']['node_id'], retained) != dispatch:
                     raise ScopeDenied('The delivery dispatch changed during transfer')
-                if retained:
+                if retained or delivery.get('custody'):
                     authorization = dict(dispatch=dispatch, delivery=delivery)
                     self._record(task_id, 'lab-publication:' + request_id, canonical(authorization).encode())
             try:
@@ -1286,6 +1290,48 @@ def requires_lab_report(node):
                for output in (node.get('check') or {}).get('outputs', []))
 
 
+def direct_source_package(package):
+    subjects = package['subjects']
+    arms = package['lab_task']['arms']
+    return not package.get('release') and bool(arms) and all(
+        (subjects[arm['subject']].get('payload') or {}).get('format') == 'source-bundle'
+        for arm in arms.values())
+
+
+def custody_delivery(task, node):
+    outputs = (node.get('check') or {}).get('outputs', [])
+    return ((task.get('constraints') or {}).get('lab_delivery') == 'custody'
+            and node.get('kind') == 'deliver' and node.get('final_contract')
+            and len(outputs) == 1 and outputs[0]['kind'] == 'lab_request'
+            and not requires_lab_report(node))
+
+
+def custody_receipt(store, task, node, evidence_ids=None):
+    """Find a Manager publication receipt for this exact, current delivery dispatch."""
+    if not custody_delivery(task, node):
+        return None
+    from .final_binding import frozen_binding, require_binding_current
+    task_id, node_id = task['task_id'], node['node_id']
+    binding = frozen_binding(store, task_id, node_id)
+    if not binding:
+        return None
+    require_binding_current(store, task_id, node_id, binding)
+    expected = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'], custody=True)
+    cursor = 0
+    while True:
+        page = store.query(task_id, kinds=['lab_request'], since=cursor)
+        if not page['items']:
+            return None
+        cursor = page['cursor']
+        for item in page['items']:
+            if evidence_ids is not None and item['id'] not in evidence_ids:
+                continue
+            receipt = store.read(task_id, item['id'])
+            values = receipt['values']
+            if values.get('delivery') == expected and receipt['obs_id'] == values['request_id'] + ':request':
+                return receipt['obs_id']
+
+
 def latest_report_requests(store, task_id, bindings):
     """The most recently sent report-bound request for each exact dispatch in the task."""
     latest = {}
@@ -1300,7 +1346,7 @@ def latest_report_requests(store, task_id, bindings):
             delivery = sent.get('delivery', {})
             node_id = delivery.get('node_id')
             binding = bindings.get(node_id)
-            if (binding and binding['digest'] == delivery.get('dispatch')
+            if (binding and not delivery.get('custody') and binding['digest'] == delivery.get('dispatch')
                     and binding['final_digest'] == delivery.get('final_digest')):
                 latest[node_id] = sent['request_id']
 

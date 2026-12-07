@@ -225,6 +225,7 @@ def close_failed_attempts(host, task_id, busy=()):
 def complete_verified_node(host, task_id, *, busy=(), stepped=()):
     """Publish one current, already verified node without spending another actor turn."""
     from .halt_policy import policy
+    from .lab_manager import custody_receipt
     from .loop import owned_attempts
     from .node_check import ClosureBlocked, _decision_state
     from .parallel import holds, settings
@@ -255,16 +256,20 @@ def complete_verified_node(host, task_id, *, busy=(), stepped=()):
                 continue
             if any(key != owner and hold(node) & held for owner, held in resources.items()):
                 continue
-            parts, verdict, running = _decision_state(host, task_id, node)
-            if running or not verdict or not verdict['passed']:
-                continue
-            if any(m.get('fresh_verdict') for part in parts.values() for m in part['measurements']):
-                continue  # Publication that requires another verifier invocation stays on the actor path.
             try:
                 dispatch_precondition(host, task_id, key)
+                receipt = custody_receipt(host, task, node)
             except (ValueError, ScopeDenied):
                 continue
-            evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
+            if receipt:
+                evidence_ids = [receipt]
+            else:
+                parts, verdict, running = _decision_state(host, task_id, node)
+                if running or not verdict or not verdict['passed']:
+                    continue
+                if any(m.get('fresh_verdict') for part in parts.values() for m in part['measurements']):
+                    continue
+                evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
             try:
                 _apply_patch(host, task_id, {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]},
                              graph['rev'], 0, scheduler=True)

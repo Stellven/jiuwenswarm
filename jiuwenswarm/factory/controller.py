@@ -32,7 +32,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTIVE = {'queued', 'running', 'cancel_requested'}
-TERMINAL = {'reject', 'accept', 'report_inconclusive', 'stop_missing_prerequisite'}
+TERMINAL = {'reject', 'accept', 'report_inconclusive', 'stop_missing_prerequisite', 'delivered'}
 
 
 EVOLVE_ACTIONS = {'investigate', 'tune', 'integrate', 'build', 'measure', 'keep_component', 'keep_dormant', 'revert_component'}
@@ -649,6 +649,22 @@ class Controller:
         self._save(task_id, state)
         return self.status(task_id)
 
+    def _custody_complete(self, task):
+        if (task.get('constraints') or {}).get('lab_delivery') != 'custody':
+            return False
+        from .lab_manager import custody_receipt
+        from .scheduler import next_work
+        from .taskgraph import plan_get
+
+        task_id = task['task_id']
+        if not next_work(self.store, task_id)['delivered']:
+            return False
+        graph = plan_get(self.store, task_id)
+        deliveries = [node for node in graph['nodes'] if node['kind'] == 'deliver' and node['state'] == 'done']
+        return bool(deliveries and all(custody_receipt(self.store, task, node, node['evidence_ids'])
+                                       for node in deliveries)
+                    and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
+
     async def run(self, task_id):
         with self._lock():
             task = self.store.get_task(task_id)
@@ -718,6 +734,8 @@ class Controller:
                 self._scheduler_requests(task_id, state)  # replans to the planner seam, resolved capsule requests
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
+                if self._custody_complete(task):
+                    return self._finish(task_id, state, 'delivered')
                 remaining = self._remaining(task, state)
                 if remaining['wall_clock_s'] <= 0:
                     return self._finish(task_id, state, 'partial')
