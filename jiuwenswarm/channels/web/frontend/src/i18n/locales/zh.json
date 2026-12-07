@@ -5437,7 +5437,13 @@
       "history": "意图编译记录",
       "empty": "暂无编译记录。请选择预设或输入自然语言需求开始编译。",
       "zeroFindings": "check_core.py · 0 项问题",
+      "schemaOnly": "仅通过模式校验 · 未重跑 16 项检查",
+      "handoffVerifiedTitle": "schema: intent.contract/2 · 已验证，可进入阶段 2 形式化规划器",
+      "handoffVerifiedSubtitle": "16/16 项本体与契约检查全部通过，0 项问题。",
+      "handoffSchemaOnlyTitle": "schema: intent.contract/2 · 仅通过模式校验（可进入阶段 2 形式化规划器）",
+      "handoffSchemaOnlySubtitle": "符合 contract.schema.json；未重跑 16 项本体与契约检查。",
       "plannerReady": "规划器准入 · 合法 intent.contract/2",
+      "plannerIncompatible": "规划器不兼容",
       "continueToPlanner": "继续进入规划器 →",
       "downloadYaml": "下载 contract.yaml",
       "tabs": {

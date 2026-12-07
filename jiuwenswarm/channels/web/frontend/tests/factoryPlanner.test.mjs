@@ -249,5 +249,30 @@ test('One-Click E2E auto-run, 4 official Auto-Fill task chips, live scheduler mo
   assert.match(sfApi, /environment:\s*\(\)\s*=>\s*fetchJson<SchedulerEnvironment>\('\/api\/factory\/scheduler',\s*'\/environment'\)/);
 });
 
+test('Stage 1 hides green zero-findings badge and verified banner copy on schema_only presets', () => {
+  const sfPage = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'SoftwareFactoryPage.tsx'), 'utf8');
+  const sfApi = readFileSync(path.join(ROOT, 'src', 'features', 'factoryRuns', 'softwareFactoryApi.ts'), 'utf8');
+  assert.match(sfApi, /verification\?:\s*'schema_only'\s*\|\s*null;/);
+  assert.doesNotMatch(sfApi, /^\s*findings\?:/m);
+  assert.match(
+    sfPage,
+    /detail\.status\.state\s*===\s*'succeeded'\s*&&\s*detail\.status\.verification\s*!==\s*'schema_only'[\s\S]{0,200}sf-intent-zero-findings/,
+  );
+  assert.match(
+    sfPage,
+    /detail\.status\.state\s*===\s*'succeeded'\s*&&\s*detail\.status\.verification\s*===\s*'schema_only'[\s\S]{0,200}planner-badge is-warn[\s\S]{0,120}sf-intent-schema-only/,
+  );
+  assert.match(
+    sfPage,
+    /sf-intent-handoff-banner[\s\S]{0,400}detail\.status\.verification\s*===\s*'schema_only'[\s\S]{0,160}handoffSchemaOnlyTitle[\s\S]{0,450}handoffSchemaOnlySubtitle/,
+  );
+  for (const key of ['schemaOnly', 'handoffVerifiedTitle', 'handoffVerifiedSubtitle', 'handoffSchemaOnlyTitle', 'handoffSchemaOnlySubtitle']) {
+    assert.ok(en.softwareFactory.intent[key], `missing en key ${key}`);
+    assert.ok(zh.softwareFactory.intent[key], `missing zh key ${key}`);
+  }
+  assert.doesNotMatch(en.softwareFactory.intent.handoffSchemaOnlyTitle, /Verified & Ready/i);
+  assert.doesNotMatch(en.softwareFactory.intent.handoffSchemaOnlySubtitle, /16\/16.*passed/i);
+});
+
 
 

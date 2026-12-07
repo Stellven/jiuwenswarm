@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -1052,15 +1053,27 @@ function IntentCompilerStage({
                     {detail.status.state}
                     {detail.status.phase ? ` · ${detail.status.phase}` : ''}
                   </span>
-                  {detail.status.state === 'succeeded' && (
+                  {detail.status.state === 'succeeded' && detail.status.verification !== 'schema_only' && (
                     <span className="planner-badge is-good" data-testid="sf-intent-zero-findings">
                       <CheckCircle2 size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} aria-hidden />
                       {t('softwareFactory.intent.zeroFindings')}
                     </span>
                   )}
-                  {detail.planner_compatible && (
+                  {detail.status.state === 'succeeded' && detail.status.verification === 'schema_only' && (
+                    <span className="planner-badge is-warn" data-testid="sf-intent-schema-only">
+                      <AlertTriangle size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} aria-hidden />
+                      {t('softwareFactory.intent.schemaOnly')}
+                    </span>
+                  )}
+                  {detail.status.state === 'succeeded' && detail.planner_compatible && (
                     <span className="planner-badge is-good" data-testid="sf-intent-planner-compatible">
                       {t('softwareFactory.intent.plannerReady')}
+                    </span>
+                  )}
+                  {detail.status.state === 'succeeded' && !detail.planner_compatible && (
+                    <span className="planner-badge is-bad" data-testid="sf-intent-planner-incompatible">
+                      <AlertTriangle size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} aria-hidden />
+                      {t('softwareFactory.intent.plannerIncompatible')}
                     </span>
                   )}
                 </div>
@@ -1082,9 +1095,17 @@ function IntentCompilerStage({
             {detail.status.state === 'succeeded' && detail.planner_compatible && (
               <div className="sf-banner-good" data-testid="sf-intent-handoff-banner">
                 <div>
-                  <strong>schema: intent.contract/2 · Verified & Ready for Stage 2 Formal Planner</strong>
+                  <strong>
+                    {detail.status.verification === 'schema_only'
+                      ? t('softwareFactory.intent.handoffSchemaOnlyTitle')
+                      : t('softwareFactory.intent.handoffVerifiedTitle')}
+                  </strong>
                   <p className="factory-muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
-                    {detail.contract_summary?.objective ?? '16/16 ontology & contract checks passed with zero findings.'}
+                    {detail.contract_summary?.objective ?? (
+                      detail.status.verification === 'schema_only'
+                        ? t('softwareFactory.intent.handoffSchemaOnlySubtitle')
+                        : t('softwareFactory.intent.handoffVerifiedSubtitle')
+                    )}
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

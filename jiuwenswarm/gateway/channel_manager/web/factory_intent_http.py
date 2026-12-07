@@ -21,7 +21,6 @@ from fastapi.responses import Response
 import yaml
 
 from jiuwenswarm.factory import footage, intent_compiler, requirements as req
-from jiuwenswarm.factory.intent_compiler import public_value
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
 
 PREFIX = '/api/factory/intent'
@@ -162,25 +161,33 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _public_contract(directory: Path, status: dict) -> str | None:
-    if status.get('state') != 'succeeded':
-        return None
-    raw = _read_text(directory / 'contract.yaml')
-    if raw is None or public_value(raw) == raw:
-        return raw
-    # Redact legacy paths and secrets in scalar values so YAML quoting survives.
-    doc = yaml.safe_load(raw)
-    return yaml.safe_dump(public_value(doc), sort_keys=False, allow_unicode=True)
-
-
 class FactoryIntentService:
     """Serve Stage 1 Intent Compiler runs under ``root``."""
 
     def __init__(self, root: str | Path | None = None, *, ontology_dir: str | Path | None = None, invoke=None):
-        self.root = Path(root).resolve() if root else intent_compiler.default_root()
-        self.ontology_dir = Path(ontology_dir).resolve() if ontology_dir else intent_compiler.ontology_root()
+        raw_root = Path(root).expanduser() if root else intent_compiler.default_root()
+        raw_onto = Path(ontology_dir).expanduser() if ontology_dir else intent_compiler.ontology_root()
+        self.root = raw_root.resolve()
+        self.ontology_dir = raw_onto.resolve()
+        self._roots = (self.root, raw_root, self.ontology_dir, raw_onto)
+        self._scrub = intent_compiler.make_scrubber(self._roots, ontology_dir=self.ontology_dir)
         self.invoke = invoke
         self.active: dict[str, asyncio.Task] = {}
+
+    def public(self, value: Any) -> Any:
+        return self._scrub(value)
+
+    def _run(self, directory: Path, *extra_roots: str | Path | None) -> intent_compiler.IntentRun:
+        return intent_compiler.IntentRun(directory, roots=(*self._roots, *extra_roots), ontology_dir=self.ontology_dir)
+
+    def _public_contract(self, directory: Path, status: dict) -> str | None:
+        if status.get('state') != 'succeeded':
+            return None
+        raw = _read_text(directory / 'contract.yaml')
+        if raw is None or self.public(raw) == raw:
+            return raw
+        doc = yaml.safe_load(raw)
+        return yaml.safe_dump(self.public(doc), sort_keys=False, allow_unicode=True)
 
     def _directory(self, intent_id: str) -> Path:
         if not intent_compiler.INTENT_ID.fullmatch(intent_id or ''):
@@ -199,7 +206,7 @@ class FactoryIntentService:
 
     def environment(self) -> dict[str, Any]:
         doc = intent_compiler.doctor(ontology_dir=self.ontology_dir)
-        return public_value({
+        return self.public({
             'ready': doc['ready'],
             'ontology_dir': doc['ontology_dir'],
             'target': doc['target'],
@@ -209,10 +216,10 @@ class FactoryIntentService:
         })
 
     def presets(self) -> dict[str, Any]:
-        return public_value({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
+        return self.public({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
 
     def listing(self) -> dict[str, Any]:
-        return public_value({
+        return self.public({
             'runs': [self._status(r['id'], r) | {'id': r['id']} for r in intent_compiler.runs(self.root)],
             'busy': sorted(self.active),
         })
@@ -236,7 +243,7 @@ class FactoryIntentService:
                 'passed': res.get('passed'),
                 'errors': res.get('errors') or res.get('error'),
             })
-        contract_yaml = _public_contract(directory, status)
+        contract_yaml = self._public_contract(directory, status)
         resources = {}
         contract_summary = None
         planner_problems: list[str] = []
@@ -263,7 +270,7 @@ class FactoryIntentService:
         for entry in [*summary.get('documents', []), *summary.get('datasets', []), summary.get('code_dir', {})]:
             if entry.get('id') in notes:
                 entry.setdefault('note', notes[entry['id']])
-        return public_value({
+        return self.public({
             'workspace_resources': summary,
             'tool_calls': record.get('tool_calls', []),
             'id': intent_id,
@@ -283,11 +290,12 @@ class FactoryIntentService:
 
     def footage(self, intent_id: str) -> dict[str, Any]:
         directory = self._directory(intent_id)
-        return public_value(footage.load_run_footage(directory, include_upstream=False))
+        return self.public(footage.load_run_footage(directory, include_upstream=False))
 
     def contract_yaml(self, intent_id: str) -> str:
         directory = self._directory(intent_id)
-        contract = _public_contract(directory, _read_json(directory / 'status.json') or {})
+        status = self._status(intent_id, _read_json(directory / 'status.json') or {})
+        contract = self._public_contract(directory, status)
         if contract is None:
             raise HTTPException(404, 'Verified contract.yaml not available')
         return contract
@@ -301,10 +309,16 @@ class FactoryIntentService:
         preset_id = payload.get('preset_id')
         text = payload.get('text')
         input_json = payload.get('input_json')
+        if input_json is not None and not isinstance(input_json, dict):
+            raise HTTPException(400, 'input_json must be a JSON object')
         slug = _optional(payload.get('id')) or _optional(payload.get('slug'))
         target = _optional(payload.get('target'))
         repo = _optional(payload.get('repo'))
         revision = _optional(payload.get('revision'))
+        try:
+            intent_compiler.validate_repositories(input_json, repo=repo, ontology_dir=self.ontology_dir)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
         task_dir_value = _optional(payload.get('task_dir'))
         task_dir = _local_directory(task_dir_value, 'task_dir') if task_dir_value is not None else None
@@ -342,7 +356,7 @@ class FactoryIntentService:
         except Exception:
             shutil.rmtree(directory)
             raise
-        intent_compiler.IntentRun(directory).update(state='pending', created=time.time())
+        self._run(directory).update(state='pending', created=time.time())
 
         if preset_id:
             async def go_preset():
@@ -352,10 +366,11 @@ class FactoryIntentService:
                         str(preset_id),
                         directory,
                         ontology_dir=self.ontology_dir,
+                        roots=self._roots,
                     )
                 except Exception as exc:
-                    intent_compiler.IntentRun(directory).update(
-                        state='failed', error=public_value(str(exc))[:400], finished=time.time(),
+                    self._run(directory).update(
+                        state='failed', error=self.public(str(exc))[:400], finished=time.time(),
                     )
                 finally:
                     self.active.pop(intent_id, None)
@@ -378,11 +393,13 @@ class FactoryIntentService:
                     invoke=self.invoke,
                     task_dir=task_dir,
                     code_dir=code_dir,
+                    roots=self._roots,
                     **staged,
                 )
             except Exception as exc:
-                intent_compiler.IntentRun(directory).update(
-                    state='failed', error=public_value(str(exc))[:400], finished=time.time(),
+                fallback_run = self._run(directory, task_dir, code_dir['path'] if code_dir else None)
+                fallback_run.update(
+                    state='failed', error=fallback_run.scrub(str(exc))[:400], finished=time.time(),
                 )
             finally:
                 self.active.pop(intent_id, None)
@@ -400,7 +417,7 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(500, public_value(str(exc) or type(exc).__name__)[:400]) from None
+            raise HTTPException(500, service.public(str(exc) or type(exc).__name__)[:400]) from None
 
     @app.get(PREFIX + '/environment')
     async def environment():
