@@ -132,14 +132,24 @@ def register_http_routes(app: FastAPI, channel: WebChannel, *, factory_service=N
     from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import attach_intent_routes
     from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import attach_planner_routes
     from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import attach_scheduler_routes
+    from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
 
     mount_research_routes(app, channel)
     resolved_factory = factory_service or FactoryHttpService()
     app.state.factory_service = resolved_factory
     attach_factory_routes(app, channel, service=resolved_factory)
-    attach_intent_routes(app)
-    attach_planner_routes(app)
-    attach_scheduler_routes(app, factory_service=resolved_factory)
+    intent_service = attach_intent_routes(app)
+    app.state.factory_intent_service = intent_service
+    planner_service = attach_planner_routes(app)
+    app.state.factory_planner_service = planner_service
+    scheduler_service = attach_scheduler_routes(app, factory_service=resolved_factory)
+    attach_cockpit_routes(
+        app,
+        intent_service=intent_service,
+        planner_service=planner_service,
+        scheduler_service=scheduler_service,
+        factory_service=resolved_factory,
+    )
 
 
 async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) -> None:

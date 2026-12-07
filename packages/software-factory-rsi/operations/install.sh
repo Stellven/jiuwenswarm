@@ -24,6 +24,7 @@ if [[ -e "$base/package" || -L "$base/package" ]]; then
     fi
 fi
 mkdir -p "$state"/{controller,orchestrator,triage,view,observer-state/requests,codex-home,report-reviews,comparison-scopes}
+mkdir -p "$state/planner-releases"
 cd -- "$package"
 args=(init --factory "$factory" --workspace "$state/controller")
 if [[ ! -e "$state/controller/journal.sqlite" ]]; then

@@ -1,0 +1,261 @@
+"""Unified 3-Loop Software Factory Cockpit BFF HTTP routes (``/api/factory/cockpit/*``).
+
+Aggregates Loop 1 (Factory), Loop 2 (Lab), Loop 3 (Software Factory RSI), and reserved
+future extension slots behind the Studio FastAPI server without weakening process
+isolation or exposing server-side Bearer / Operator tokens to browser clients.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+from jiuwenswarm.factory.cockpit_adapters import (
+    BridgeHttpError,
+    CockpitAggregator,
+    FactoryLoopAdapter,
+    LabBridgeAdapter,
+    RsiBridgeAdapter,
+    public_cockpit_value,
+)
+from jiuwenswarm.factory.cockpit_slots import (
+    SlotNotFoundError,
+    SlotNotReadyError,
+    SlotRegistry,
+    default_slot_registry,
+)
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
+    MAX_BODY,
+    check_origin,
+)
+
+PREFIX = '/api/factory/cockpit'
+
+
+async def _read_optional_json(request: Request, *, max_bytes: int = MAX_BODY) -> dict[str, Any]:
+    raw = await request.body()
+    if len(raw) > max_bytes:
+        raise HTTPException(413, 'Request body is too large')
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise HTTPException(400, 'Expected a JSON object') from None
+    if not isinstance(parsed, dict):
+        raise HTTPException(400, 'Expected a JSON object')
+    return parsed
+
+
+class FactoryCockpitService:
+    """Service facade backing ``/api/factory/cockpit/*`` endpoints."""
+
+    def __init__(
+        self,
+        *,
+        intent_service: Any = None,
+        planner_service: Any = None,
+        scheduler_service: Any = None,
+        factory_service: Any = None,
+        lab_adapter: LabBridgeAdapter | None = None,
+        rsi_adapter: RsiBridgeAdapter | None = None,
+        slot_registry: SlotRegistry | None = None,
+    ):
+        self.factory_adapter = FactoryLoopAdapter(
+            intent_service=intent_service,
+            planner_service=planner_service,
+            scheduler_service=scheduler_service,
+            factory_service=factory_service,
+        )
+        self.lab_adapter = lab_adapter or LabBridgeAdapter()
+        self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
+        self.slot_registry = slot_registry or default_slot_registry()
+        self.aggregator = CockpitAggregator(
+            factory_adapter=self.factory_adapter,
+            lab_adapter=self.lab_adapter,
+            rsi_adapter=self.rsi_adapter,
+            slot_registry=self.slot_registry,
+        )
+
+    def _secrets(self) -> tuple[str, ...]:
+        return (*self.lab_adapter.secrets(), *self.rsi_adapter.secrets())
+
+    def snapshot(self) -> dict[str, Any]:
+        return self.aggregator.snapshot()
+
+    def lineage(self, ref_id: str) -> dict[str, Any]:
+        try:
+            chain = self.aggregator.lineage(ref_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if chain is None:
+            raise HTTPException(404, f'No cross-loop lineage found for {ref_id}')
+        return chain
+
+    def lab_requests(self) -> dict[str, Any]:
+        factory_data = self.factory_adapter.collect()
+        lab_data = self.lab_adapter.collect(stored_lab_requests=factory_data.get('stored_lab_requests'))
+        return public_cockpit_value(lab_data, extra_secrets=self._secrets())
+
+    def lab_request_detail(self, req_id: str) -> dict[str, Any]:
+        try:
+            detail = self.lab_adapter.get_request_detail(req_id, factory_adapter=self.factory_adapter)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if detail is None:
+            raise HTTPException(404, f'Unknown Lab request: {req_id}')
+        return public_cockpit_value(detail, extra_secrets=self._secrets())
+
+    def export_lab_custody(self, req_id: str) -> dict[str, Any]:
+        try:
+            result = self.lab_adapter.export_custody(req_id, factory_adapter=self.factory_adapter)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return public_cockpit_value(result, extra_secrets=self._secrets())
+
+    def custody_archive_path(self, export_id: str):
+        try:
+            return self.lab_adapter.resolve_custody_archive(export_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    def rsi_status(self) -> dict[str, Any]:
+        return self.rsi_adapter.get_status()
+
+    def rsi_run_evidence(self, run_id: str) -> dict[str, Any]:
+        try:
+            return self.rsi_adapter.get_run_evidence(run_id)
+        except BridgeHttpError as exc:
+            raise HTTPException(exc.status_code, public_cockpit_value(exc.message, extra_secrets=self._secrets())) from None
+
+    def rsi_orchestration(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self.rsi_adapter.post_orchestration(payload)
+        except BridgeHttpError as exc:
+            detail = exc.payload if isinstance(exc.payload, dict) else {
+                'error': public_cockpit_value(exc.message, extra_secrets=self._secrets()),
+            }
+            raise HTTPException(exc.status_code, detail) from None
+
+    def slots(self) -> dict[str, Any]:
+        return public_cockpit_value(self.slot_registry.list_envelope(), extra_secrets=self._secrets())
+
+    def invoke_slot(self, slot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            res = self.slot_registry.invoke_slot(
+                slot_id,
+                payload,
+                context={
+                    'factory_adapter': self.factory_adapter,
+                    'lab_adapter': self.lab_adapter,
+                    'rsi_adapter': self.rsi_adapter,
+                },
+            )
+            return public_cockpit_value(res, extra_secrets=self._secrets())
+        except SlotNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+
+def attach_cockpit_routes(
+    app: FastAPI,
+    service: FactoryCockpitService | None = None,
+    *,
+    intent_service: Any = None,
+    planner_service: Any = None,
+    scheduler_service: Any = None,
+    factory_service: Any = None,
+    lab_adapter: LabBridgeAdapter | None = None,
+    rsi_adapter: RsiBridgeAdapter | None = None,
+    slot_registry: SlotRegistry | None = None,
+) -> FactoryCockpitService:
+    """Mount the 3-Loop Cockpit BFF routes under ``/api/factory/cockpit``."""
+    resolved_service = service or FactoryCockpitService(
+        intent_service=intent_service or getattr(app.state, 'factory_intent_service', None),
+        planner_service=planner_service or getattr(app.state, 'factory_planner_service', None),
+        scheduler_service=scheduler_service or getattr(app.state, 'factory_scheduler_service', None),
+        factory_service=factory_service or getattr(app.state, 'factory_service', None),
+        lab_adapter=lab_adapter,
+        rsi_adapter=rsi_adapter,
+        slot_registry=slot_registry,
+    )
+
+    async def call(fn, *args):
+        try:
+            return await asyncio.to_thread(fn, *args)
+        except HTTPException:
+            raise
+        except SlotNotReadyError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            msg = public_cockpit_value(str(exc) or type(exc).__name__, extra_secrets=resolved_service._secrets())
+            raise HTTPException(500, str(msg)[:400]) from None
+
+    @app.get(PREFIX + '/snapshot')
+    async def cockpit_snapshot():
+        return await call(resolved_service.snapshot)
+
+    @app.get(PREFIX + '/lineage/{ref_id}')
+    async def cockpit_lineage(ref_id: str):
+        return await call(resolved_service.lineage, ref_id)
+
+    @app.get(PREFIX + '/lab/requests')
+    async def cockpit_lab_requests():
+        return await call(resolved_service.lab_requests)
+
+    @app.get(PREFIX + '/lab/requests/{req_id}')
+    async def cockpit_lab_request_detail(req_id: str):
+        return await call(resolved_service.lab_request_detail, req_id)
+
+    @app.post(PREFIX + '/lab/requests/{req_id}/export-custody')
+    async def cockpit_lab_export_custody(req_id: str, request: Request):
+        check_origin(request)
+        return await call(resolved_service.export_lab_custody, req_id)
+
+    @app.get(PREFIX + '/lab/custody/{export_id}/download')
+    async def cockpit_lab_custody_download(export_id: str):
+        archive_path = await call(resolved_service.custody_archive_path, export_id)
+        return FileResponse(
+            path=archive_path,
+            media_type='application/gzip',
+            filename=f'{export_id}.tar.gz',
+        )
+
+    @app.get(PREFIX + '/rsi/status')
+    async def cockpit_rsi_status():
+        return await call(resolved_service.rsi_status)
+
+    @app.get(PREFIX + '/rsi/run-evidence/{run_id}')
+    async def cockpit_rsi_run_evidence(run_id: str):
+        return await call(resolved_service.rsi_run_evidence, run_id)
+
+    @app.post(PREFIX + '/rsi/orchestration')
+    async def cockpit_rsi_orchestration(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=8192)
+        return await call(resolved_service.rsi_orchestration, payload)
+
+    @app.get(PREFIX + '/slots')
+    async def cockpit_slots():
+        return await call(resolved_service.slots)
+
+    @app.post(PREFIX + '/slots/{slot_id}/invoke')
+    async def cockpit_slot_invoke(slot_id: str, request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request)
+        try:
+            return await call(resolved_service.invoke_slot, slot_id, payload)
+        except SlotNotReadyError as exc:
+            return JSONResponse(
+                status_code=501,
+                content=public_cockpit_value(exc.to_payload(), extra_secrets=resolved_service._secrets()),
+            )
+
+    app.state.factory_cockpit_service = resolved_service
+    return resolved_service

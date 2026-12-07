@@ -50,7 +50,7 @@ MEANING = {
     'ParallelBound': 'more steps ran at once than the scheduler allows',
     'AttemptBound': 'a step was attempted more often than its limit',
     'NoStuck': 'the run can get stuck: nothing is delivered, nothing has failed, and no step can start',
-    'DeliveredMeansAllDone': 'the deliver step finished while another step was not done',
+    'DeliveredMeansAllDone': 'all deliver steps finished while another step was not done',
     'Termination': 'a step does not make progress, so an execution may never end',
     'HaltsDelivered': 'even when every step\'s last allowed attempt succeeds, the run can end without delivering',
 }
@@ -91,11 +91,11 @@ def execution_model(document, *, max_parallel=None, attempts=None):
         if node['kind'] == 'build':
             held.add('builder')
         exclusive[node['node_id']] = sorted(held)
-    delivers = [n['node_id'] for n in nodes if n.get('kind') == 'deliver']
+    delivers = sorted(n['node_id'] for n in nodes if n.get('kind') == 'deliver')
     if not delivers:
         raise ValueError('TaskGraph has no deliver node')
     return dict(max_parallel=max_parallel, default_attempts=attempts, limits=limits, exclusive=exclusive,
-                deliver=delivers[0],
+                deliver=delivers[0], delivers=delivers,
                 preds={n['node_id']: sorted(n.get('predecessors', [])) for n in nodes})
 
 
@@ -114,12 +114,13 @@ def _function(mapping, render):
 
 def plan_module(model):
     """The Plan module: TaskGraphExec plus this graph's constants as definitions."""
+    delivers = model.get('delivers') or ([model['deliver']] if model.get('deliver') else [])
     return '\n'.join([
         '---- MODULE Plan ----',
         'EXTENDS TaskGraphExec, TLC',
         f'PlanNodes == {_set(model["preds"])}',
         f'PlanPreds == {_function(model["preds"], _set)}',
-        f'PlanDeliver == {_tla_str(model["deliver"])}',
+        f'PlanDelivers == {_set(delivers)}',
         f'PlanLimit == {_function(model["limits"], str)}',
         f'PlanExclusive == {_function(model["exclusive"], _set)}',
         '====', ''])
@@ -135,7 +136,7 @@ def standalone_config(cooperative, invariants=INVARIANTS, properties=()):
 
 def config(model, cooperative, invariants=INVARIANTS, properties=()):
     lines = ['SPECIFICATION Spec', 'CONSTANTS',
-             '    Nodes <- PlanNodes', '    Preds <- PlanPreds', '    Deliver <- PlanDeliver',
+             '    Nodes <- PlanNodes', '    Preds <- PlanPreds', '    Delivers <- PlanDelivers',
              '    Limit <- PlanLimit', '    Exclusive <- PlanExclusive',
              f'    MaxParallel = {model["max_parallel"]}', f'    Cooperative = {"TRUE" if cooperative else "FALSE"}',
              'INVARIANTS', *('    ' + name for name in invariants),

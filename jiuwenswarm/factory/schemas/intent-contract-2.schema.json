@@ -75,13 +75,10 @@
                   "part"
                 ],
                 "properties": {
-                  "part": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "form_added": {
-                    "type": "string"
-                  }
+                  "part": {"type": "string", "minLength": 1},
+                  "form_added": {"type": "string"},
+                  "optional": {"type": "boolean"},
+                  "required": {"type": "boolean"}
                 }
               }
             },
@@ -228,14 +225,10 @@
               "role"
             ],
             "properties": {
-              "node_type": {
-                "type": "string",
-                "minLength": 1
-              },
-              "role": {
-                "type": "string",
-                "minLength": 1
-              }
+              "node_type": {"type": "string", "minLength": 1},
+              "role": {"type": "string", "minLength": 1},
+              "optional": {"type": "boolean"},
+              "required": {"type": "boolean"}
             }
           }
         }

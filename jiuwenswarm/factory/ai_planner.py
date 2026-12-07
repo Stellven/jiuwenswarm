@@ -34,6 +34,7 @@ import uuid
 
 from . import cc_request, footage, node_contract, plan_catalog, plan_checks, plan_compile, plan_ir, plan_select, tla_check, tla_graph
 from . import requirements as req
+from . import planner_versions
 
 PLANNER = plan_compile.PLANNER
 ROUNDS = 3
@@ -141,12 +142,14 @@ def parse_reply(text):
     return value, None
 
 
-def evaluate(ir, task_input, selection, catalog, tla_dir):
+def evaluate(ir, task_input, selection, catalog, tla_dir, *, compiler_source=None):
     """(layer, problems, warnings, verification, compiled) of one Plan IR."""
     try:
-        document, plan, derivation, cc_resolution = plan_compile.compile_plan_with_resolution(
-            ir, selection, task_input, catalog=catalog,
-        )
+        if compiler_source is None:
+            outputs = plan_compile.compile_plan_with_resolution(ir, selection, task_input, catalog=catalog)
+        else:
+            outputs = planner_versions.isolated_compile(compiler_source, ir, selection, task_input, catalog)
+        document, plan, derivation, cc_resolution = outputs
     except plan_compile.CompileError as exc:
         return 'ir', exc.problems, [], None, None
     norm_ir = ir if 'selected_capsules' in ir else plan_ir.resolve_ir(ir, selection, catalog=catalog)[0]
@@ -601,8 +604,10 @@ async def _run_synthesis_rounds(
         else:
             run.update(phase='checking')
             try:
+                compiler = planner_versions.pinned(record.get('compiler_version', planner_versions.BUILTIN))
                 layer, problems, warnings, verification, compiled = await asyncio.to_thread(
-                    evaluate, ir, task_input, selection, catalog, folder / 'tla')
+                    evaluate, ir, task_input, selection, catalog, folder / 'tla',
+                    **({'compiler_source': compiler} if compiler is not None else {}))
             except tla_check.TlaUnavailable as exc:
                 footage.append_event(
                     run.directory,
@@ -684,6 +689,7 @@ async def _run_synthesis_rounds(
                 )
                 if isinstance(ir, dict):
                     previous_ir = copy.deepcopy(ir)
+                _write(run.directory / 'catalog.json', catalog)
                 return _accept(
                     run,
                     task_input,
@@ -692,6 +698,7 @@ async def _run_synthesis_rounds(
                     warnings,
                     record,
                     verification,
+                    selection=selection,
                     round_evaluated_event=round_eval_event,
                 )
             except ValueError as exc:
@@ -756,9 +763,12 @@ async def synthesize(
     rounds=ROUNDS,
     initial_feedback: dict | None = None,
     capsule_advice: list[dict] | None = None,
+    compiler_version: str | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
     invoke = invoke or default_model_invoke()
+    if compiler_version is None:
+        _, compiler_version = planner_versions.head(planner_versions.registry())
     run = PlanningRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
     plan_id = run.directory.name
@@ -835,6 +845,7 @@ async def synthesize(
         merge_options=selection['merge_options'],
         cc_resolution=selection['cc_resolution'],
         missing_capabilities=selection.get('missing_capabilities', []),
+        optional_missing_capabilities=selection.get('optional_missing_capabilities', []),
         unrealizable=selection.get('unrealizable', []),
     )
 
@@ -858,6 +869,7 @@ async def synthesize(
     record = dict(
         format='factory.plan-record/1',
         planner=PLANNER,
+        compiler_version=compiler_version,
         task_input=dict(id=tid, sha256=task_sha),
         **({'intent_run_id': intent_run_id} if intent_run_id else {}),
         catalog_sha256=catalog['sha256'],
@@ -957,6 +969,7 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         selection_sha256=record['selection_sha256'],
         cc_resolution=selection['cc_resolution'],
         missing_capabilities=selection.get('missing_capabilities', []),
+        optional_missing_capabilities=selection.get('optional_missing_capabilities', []),
     )
 
     if selection['unrealizable']:
@@ -1137,7 +1150,7 @@ def deliverable_bundle(directory: str | Path) -> dict:
     }
 
 
-def _accept(run, task_input, ir, compiled, warnings, record, verification, *, round_evaluated_event=None):
+def _accept(run, task_input, ir, compiled, warnings, record, verification, *, selection=None, round_evaluated_event=None):
     engine = req.engine_info(task_input)
     resolved_rev, is_pinned = _source_commit_info(engine)
     effective_warnings = list(warnings)
@@ -1146,6 +1159,20 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
             f'subject.engine.revision is {resolved_rev!r} (not a 40-char commit SHA); '
             'rehearsal works, but live execution requires pinning a 40-char pre_integration_commit.'
         )
+    optional_gaps = list(
+        ((compiled.get('cc_resolution') or {}).get('optional_gaps') if isinstance(compiled, dict) else None)
+        or ((selection or {}).get('optional_missing_capabilities'))
+        or []
+    )
+    for gap in optional_gaps:
+        part = gap.get('part') or 'unknown'
+        feat = gap.get('requested_feature') or part
+        msg = (
+            f'Skipped optional missing CC for part {part!r}: {feat} '
+            f'(plan stays runnable using resolved bindings)'
+        )
+        if msg not in effective_warnings:
+            effective_warnings.append(msg)
     base_contract = req.contract_of(task_input)
     contract = dict(
         base_contract,
@@ -1184,6 +1211,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
     effective_intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     graph['execution_model'] = exec_model
     graph['planner_run_id'] = run.directory.name
+    graph['compiler_version'] = record.get('compiler_version', planner_versions.BUILTIN)
     if effective_intent_id:
         graph['intent_run_id'] = effective_intent_id
         record['intent_run_id'] = effective_intent_id
@@ -1220,7 +1248,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, ro
     }
     aux_outputs = {
         name: _sha((run.directory / name).read_bytes())
-        for name in ('derivation.json', 'ir.json', 'cc_resolution.json')
+        for name in ('derivation.json', 'ir.json', 'cc_resolution.json', 'catalog.json')
         if (run.directory / name).is_file()
     }
     record.update(
@@ -1299,8 +1327,9 @@ def replay(directory):
             ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
             problems = ir_problems or [ir['unrealizable']['why']]
         else:
+            compiler = planner_versions.pinned(record.get('compiler_version', planner_versions.BUILTIN))
             _, problems, _, _, compiled = evaluate(ir, task_input, selection, catalog,
-                                                   directory / 'replay' / folder.name)
+                                                   directory / 'replay' / folder.name, compiler_source=compiler)
         recorded = json.loads((folder / 'result.json').read_text(encoding='utf-8')).get('problems')
         verdicts.append(dict(round=int(folder.name), same=problems == recorded, passed=not problems))
         if not problems and compiled and (directory / 'contract.json').is_file() and (directory / 'plan.json').is_file():
@@ -1644,6 +1673,7 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
             intent_run_id=meta.get('source_intent_id'),
             initial_feedback=initial_feedback,
             capsule_advice=request.get('capsule_advice'),
+            compiler_version=meta.get('compiler_version', planner_versions.BUILTIN),
         )
     )
     if not isinstance(status, dict) or status.get('state') != 'succeeded':

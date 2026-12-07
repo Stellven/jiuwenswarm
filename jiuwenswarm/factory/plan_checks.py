@@ -55,11 +55,38 @@ def _has_real_artifact(owners, *, allow_image: bool = False):
     return False
 
 
+def _deliver_has_shippable_input(dnode, nodes):
+    """True when ``dnode`` consumes at least one required shippable artifact from upstream.
+
+    Accepts ``source_bundle``, ``image``, ``diff``, or a capsule-verified non-inspect ``evidence``
+    artifact (such as ``converted_pack`` or ``compiled_pack``).
+    """
+    for item in dnode.get('inputs', []):
+        source = str(item.get('from') or '')
+        if '.' not in source or source.startswith(('task:', 'contract:')):
+            continue
+        producer, _, port = source.partition('.')
+        upstream = nodes.get(producer)
+        if not upstream:
+            continue
+        output = next((o for o in upstream.get('outputs', []) if o['name'] == port), None)
+        if not output or not output.get('required', True):
+            continue
+        kind = output.get('kind')
+        if kind in SHIPPED_KINDS or kind == 'diff':
+            return True
+        if kind == 'evidence' and upstream.get('kind') != 'inspect':
+            verified = {out_name for out_name, _ in _tool_rows(upstream)}
+            if port in verified:
+                return True
+    return False
+
+
 def coverage(nodes, known):
-    """Every acceptance criterion / metric is owned; the solution produces artifacts and ships one final build."""
+    """Every acceptance criterion / metric is owned; the solution produces artifacts and ships each terminal delivery."""
     found = []
     delivers = [n for n in nodes.values() if n['kind'] == 'deliver']
-    deliver_ids = set(delivers[0].get('requirement_ids', [])) if len(delivers) == 1 else set()
+    deliver_ids = {rid for d in delivers for rid in d.get('requirement_ids', [])}
     all_owned = {rid for n in nodes.values() for rid in n.get('requirement_ids', [])}
 
     if 'all_criteria' in known:
@@ -74,9 +101,15 @@ def coverage(nodes, known):
         producers = [n for n in nodes.values() if n['kind'] != 'deliver']
         if not _has_real_artifact(producers, allow_image=bool(known.get('no_code_change'))):
             found.append('no step produces a required code change (diff) or verified artifact')
-        shippers = [n for n in nodes.values() if any(o['kind'] in SHIPPED_KINDS and o.get('required', True) for o in n['outputs'])]
-        if not shippers:
-            found.append('no build step ships a final source_bundle or image for delivery')
+        if not delivers:
+            found.append('no deliver node ships a source_bundle, image, diff, or verified pack artifact for delivery')
+        else:
+            for dnode in delivers:
+                if not _deliver_has_shippable_input(dnode, nodes):
+                    found.append(
+                        f'{dnode["node_id"]}: deliver node must consume at least one required source_bundle, '
+                        f'image, diff, or verified pack artifact from an upstream step'
+                    )
         return found
 
     # Legacy multi-arm contract mode (used by verify-plan CLI on format-2 contracts)
@@ -166,33 +199,46 @@ def _diff_lineage(nodes):
 
 
 def join_before_build(nodes):
-    """Concurrent code changes are merged, directly or in stages, before anything is built."""
+    """Concurrent code changes are merged, directly or in stages, before any shared build or deliver."""
     found = []
     below = _descendants(nodes)
     lineage = _diff_lineage(nodes)
     diffs = sorted(k for k, n in nodes.items() if any(o['kind'] == 'diff' for o in n['outputs']))
-    sinks = [k for k, n in nodes.items()
-             if n['kind'] == 'build' and any(o['kind'] in SHIPPED_KINDS for o in n['outputs'])] \
-        or [k for k, n in nodes.items() if n['kind'] == 'deliver']
-    candidate_sinks = [s for s in sinks if any(s in below[d] for d in diffs)] or sinks
+    build_sinks = {
+        k for k, n in nodes.items()
+        if n['kind'] == 'build' and any(o['kind'] in SHIPPED_KINDS for o in n['outputs'])
+    }
+    deliver_sinks = {k for k, n in nodes.items() if n['kind'] == 'deliver'}
     for index, u in enumerate(diffs):
         for v in diffs[index + 1:]:
             if v in below[u] or u in below[v]:
                 continue
-            joined = any(
-                n['kind'] == 'integrate' and {u, v} <= lineage[k] and all(sink in below[k] for sink in candidate_sinks)
-                for k, n in nodes.items()
-            )
-            if not joined:
-                found.append(f'{u} and {v} change code independently; add an integrate step that takes both '
-                             f'changes as inputs and precedes {", ".join(candidate_sinks)}')
+            shared_below = below[u] & below[v]
+            shared_builds = sorted(shared_below & build_sinks)
+            covered_delivers = {d for b in shared_builds for d in (below[b] & deliver_sinks)}
+            shared_delivers = sorted((shared_below & deliver_sinks) - covered_delivers)
+            shared_sinks = shared_builds + shared_delivers
+            if not shared_sinks:
+                continue
+            unjoined_sinks = [
+                sink for sink in shared_sinks
+                if not any(
+                    n['kind'] == 'integrate' and {u, v} <= lineage[k] and sink in below[k]
+                    for k, n in nodes.items()
+                )
+            ]
+            if unjoined_sinks:
+                found.append(
+                    f'{u} and {v} change code independently before shared sink(s) {", ".join(unjoined_sinks)}; '
+                    f'add an integrate step that takes both changes as inputs and precedes {", ".join(unjoined_sinks)}'
+                )
     return found
 
 
 ACCEPTS = {'inspect': {'evidence'}, 'investigate': {'evidence', 'diff'}, 'decide': {'evidence'},
            'integrate': {'evidence', 'diff', 'source_bundle'}, 'build': {'diff', 'evidence', 'source_bundle'},
            'measure': {'image', 'source_bundle', 'evidence'}, 'tune': {'evidence', 'diff'},
-           'accept': {'evidence'}, 'report': {'evidence'}, 'deliver': {'source_bundle', 'image', 'evidence'}}
+           'accept': {'evidence'}, 'report': {'evidence'}, 'deliver': {'diff', 'source_bundle', 'image', 'evidence'}}
 
 
 def port_types(nodes):

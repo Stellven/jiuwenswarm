@@ -506,6 +506,8 @@ def resolve_ir(ir, selection, catalog=None):
         'part_to_capsule': dict(cc_res.get('part_to_capsule') or {}),
         'open_means_candidates': list(open_means_cands),
         'missing_capabilities': list(cc_res.get('gaps') or []),
+        'optional_gaps': list(cc_res.get('optional_gaps') or []),
+        'skipped_optional_parts': list(cc_res.get('skipped_optional_parts') or []),
         'selected_capsules': list(norm.get('selected_capsules') or []),
         'step_bindings': step_bindings,
     }

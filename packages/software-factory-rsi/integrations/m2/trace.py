@@ -122,6 +122,61 @@ class Trace:
                     manifest=dict(location=path.relative_to(self.home).as_posix(), sha256=release,
                                   version=manifest['declaration']['version']))
 
+    def planner_history(self, run_id):
+        """Link the scheduler's account to the original graph and the actual graph mutation."""
+        handoff = None
+        requests = {}
+        outcomes = []
+        repins = {}
+        rows = self.db.execute(
+            """SELECT obs_id, kind, host_run, "values" FROM observations WHERE task_id=?
+               AND kind IN ('release_contract','replan_request','replan_result','operator_contract_revision')
+               ORDER BY rowid""",
+            (self.task,))
+        for ref, kind, host_json, data in rows:
+            value, host = json.loads(data), json.loads(host_json)
+            if kind == 'release_contract':
+                entry = value.get('planner_handoff')
+                if not entry or host != {'by': 'scheduler_handoff', 'module': 'jiuwenswarm.factory.run_record'}:
+                    continue
+                require(handoff is None and entry.get('run_id') == run_id, 'Ambiguous or unrelated planner handoff')
+                expected = entry.get('outputs', {}).get('graph.json')
+                graph = self.home / 'planner_handoff' / 'graph.json'
+                require(is_digest(expected) and is_digest(entry.get('plan_record_sha256')), 'Invalid planner handoff')
+                verified = graph.is_file() and graph.resolve() == graph and digest(graph.read_bytes()) == expected
+                handoff = dict(observation_id=ref, source_plan_id=entry['source_plan_id'], graph_sha256=expected,
+                               plan_record_sha256=entry['plan_record_sha256'], graph_verified=verified)
+            elif kind == 'operator_contract_revision' and host == {'by': 'factory operator revise'}:
+                key = (value.get('contract_file'), value.get('graph_rev_after'))
+                repins.setdefault(key, []).append(dict(observation_id=ref, **fields(value,
+                    'graph_rev_before graph_rev_after contract_sha256 previous_sha256 contract_file')))
+            elif host.get('module') == SCHEDULER and kind == 'replan_request' and host.get('by'):
+                requests[ref] = dict(request_id=ref, **fields(value, 'node_id reason graph_rev evidence_ids plan_patch'), results=[])
+            elif kind == 'replan_result' and host == {'by': 'controller', 'module': SCHEDULER}:
+                outcomes.append((ref, value))
+        for ref, value in outcomes:
+            request = requests.get(value.get('request_id'))
+            if request is None:
+                continue
+            result = dict(observation_id=ref, **fields(value, 'outcome graph_rev contract_revision error stop_reason'))
+            rev = value.get('graph_rev')
+            if value.get('outcome') == 'revised' and type(rev) is int and rev >= 0:
+                revisions = repins.get((str(value.get('contract_revision')) + '.json', rev), [])
+                if len(revisions) == 1:
+                    result['contract_repin'] = revisions[0]
+                if revisions and (len(revisions) != 1 or revisions[0]['graph_rev_before'] == rev):
+                    request['results'].append(result)
+                    continue
+                patch_id = f'{self.task}:plan:{rev}'
+                row = self.db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? AND obs_id=?',
+                                      (self.task, 'taskgraph_patch', patch_id)).fetchone()
+                patch = json.loads(row[0]) if row else {}
+                if (request.get('graph_rev') == rev - 1 and patch.get('task_id') == self.task and patch.get('rev') == rev and
+                        patch.get('parent_rev') == rev - 1 and patch.get('patch', {}).get('revise')):
+                    result['applied_patch'] = dict(observation_id=patch_id, **fields(patch, 'rev parent_rev patch'))
+            request['results'].append(result)
+        return dict(run_id=run_id, task_id=self.task, handoff=handoff, requests=list(requests.values()))
+
     def capsule_evidence(self):
         kinds = (*CC_REQUEST_KINDS, *CC_FACTORY_KINDS, *CC_QUALIFICATION_KINDS,
                  'cc_request_registration', 'node_check', 'node_dispatch_binding',
@@ -729,7 +784,7 @@ def snapshot_db(home, prefix):
             yield db
 
 
-def trace_run(home, run_id, origin_home=None, verify_files=False):
+def trace_run(home, run_id, origin_home=None, verify_files=False, planner_only=False):
     require(re.fullmatch('[0-9a-f]{24}', run_id), 'Expected a 24-character Factory run ID')
     home = Path(home).expanduser().resolve(strict=True)
     with snapshot_db(home, 'rsi-trace-') as db:
@@ -737,7 +792,11 @@ def trace_run(home, run_id, origin_home=None, verify_files=False):
                    if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', task)
                    and factory_run_id(origin_home or str(home), task) == run_id]
         require(len(matches) == 1, 'Factory run ID did not resolve uniquely in this home')
-        return dict(run_id=run_id, **Trace(db, home, matches[0], verify_files).read())
+        reader = Trace(db, home, matches[0], verify_files)
+        history = reader.planner_history(run_id)
+        if planner_only:
+            return history
+        return dict(run_id=run_id, planner_history=history, **reader.read())
 
 
 def observe_reports(home, origin_home, task_cursor, report_cursor, retries):
@@ -788,11 +847,12 @@ if __name__ == '__main__':
     parser.add_argument('--observer-task-cursor', type=int, default=0)
     parser.add_argument('--origin-home', help='Exact original Factory home path for a relocated snapshot')
     parser.add_argument('--verify-files', action='store_true', help='Also hash raw evidence attachments')
+    parser.add_argument('--planner-only', action='store_true', help='Read scheduler corrections independently of Lab reports')
     parser.add_argument('--observer-retries', default='[]')
     args = parser.parse_args()
     try:
         if args.observer_cursor is None:
-            result = trace_run(args.home, args.run_id, args.origin_home, args.verify_files)
+            result = trace_run(args.home, args.run_id, args.origin_home, args.verify_files, args.planner_only)
         else:
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
             retries = json.loads(args.observer_retries)

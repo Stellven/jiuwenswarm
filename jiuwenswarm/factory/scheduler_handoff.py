@@ -169,6 +169,10 @@ def reprove(nc_doc: dict[str, Any], model: dict[str, Any], directory: Path) -> l
     proven = result.get('execution_model') or {}
     if proven.get('exclusive') != model.get('exclusive'):
         found.append('graph.json execution_model.exclusive is not what TLC derives from the contract')
+    proven_delivers = sorted(proven.get('delivers') or ([proven['deliver']] if proven.get('deliver') else []))
+    claimed_delivers = sorted(model.get('delivers') or ([model['deliver']] if model.get('deliver') else []))
+    if claimed_delivers and proven_delivers != claimed_delivers:
+        found.append('graph.json execution_model.delivers is not what TLC derives from the contract')
     return found
 
 
@@ -491,6 +495,12 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         raise ValueError('Incomplete planner deliverable: ' + '; '.join(problems))
     graph, graph_bytes = _read(gpath)
     provenance = validate_verified_graph(graph)
+    compiler_version = graph.get('compiler_version', 'builtin')
+    if compiler_version != 'builtin':
+        from . import planner_versions
+        if not isinstance(compiler_version, str):
+            raise ValueError('Invalid planner compiler version')
+        planner_versions.pinned(compiler_version)
     contract_doc, source_contract_bytes = _read(plan_dir / 'contract.json')
     _, plan_bytes = _read(plan_dir / 'plan.json')
     task_doc, source_task_bytes = _read(plan_dir / 'task.json')
@@ -583,6 +593,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
                 source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
                 contract_sha256=contract_sha256, checkout=checkout_info,
                 worker_login={'prepared': bool(worker_login_info.get('prepared'))})
+    meta['compiler_version'] = compiler_version
     if receipt:
         meta['planner_handoff_receipt'] = receipt['obs_id']
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')

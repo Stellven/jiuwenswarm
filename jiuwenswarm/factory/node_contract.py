@@ -428,8 +428,8 @@ def problems(document, contract=None, *, roots=None):
     staged = document.get('staged_release')
     if staged:
         found += _staged_problems(staged, by_id, leaves, delivers)
-    elif not (len(delivers) >= 1 and len(leaves) == len(delivers) and all(n['kind'] == 'deliver' for n in leaves)):
-        found.append('nodes: every leaf must be a deliver node (at least one), handing the engine to the lab manager')
+    elif not delivers or {n['node_id'] for n in leaves} != {n['node_id'] for n in delivers}:
+        found.append('nodes: every leaf must be a deliver node and every deliver node must be a terminal leaf handing to lab_manager')
     if not staged and any(o['kind'] == 'release' for n in nodes for o in n['outputs']):
         found.append('nodes: a release output requires staged_release')
     for node in delivers:
