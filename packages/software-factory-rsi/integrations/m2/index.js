@@ -13,6 +13,15 @@ const reader = fileURLToPath(new URL('./trace.py', import.meta.url));
 const isReproductionRun = trace => trace.requests.some(request => request.rsi_reproduction === true);
 const recurrenceGap = 'Native RSI reproduction runs are unavailable for recurrence';
 
+export function isRetryableReportEvidenceGap(reason) {
+  return [
+    'M2 trace failed:', 'Authoritative M2 Factory trace could not be read',
+    'PR04 observer journal is unavailable', 'PR04 observer journal changed while copying',
+    'Factory run is unobserved or its scheduler home is unavailable', 'Waiting for the mapped Factory run to finish',
+    'requires a finished Factory run', 'No matching PR04 observer receipt',
+  ].some(message => reason.includes(message));
+}
+
 /** An optional Lab-owned lookup returns records in the projection documented in README. */
 async function attachLabTrials(trace, lookup) {
   for (const request of trace.requests) {
@@ -114,7 +123,7 @@ export function createM2ObservationAdapter({
     if (lookupLabTrials) await attachLabTrials(trace, lookupLabTrials);
     return trace;
   }
-  async function readRuns({ finished_only, visibility }) {
+  async function readRuns({ finished_only, visibility, includeReceiptIdentity = false }) {
     if (finished_only !== true || visibility !== 'development') throw new Error('Unsupported run scope');
     if (observerWorkspace) return withObserver(async ({ readObserved, readPair }) => {
       const runs = [];
@@ -126,7 +135,11 @@ export function createM2ObservationAdapter({
           runs.push({ id, status: 'unavailable', visibility, signals: [], unavailable: [error.message] });
           continue;
         }
-        if (!trace.finished) continue;
+        if (!trace.finished) {
+          if (includeReceiptIdentity) runs.push({id, status:'unavailable', visibility, signals:[],
+            unavailable:['Waiting for the mapped Factory run to finish']});
+          continue;
+        }
         const record = { id, task_id: trace.task_id, status: 'finished', visibility, environment_ref: null,
           signals: [], unavailable: [] };
         if (isReproductionRun(trace)) {
@@ -138,8 +151,8 @@ export function createM2ObservationAdapter({
         if (!pairs.length) record.unavailable.push('No reviewed metric, baseline and frozen-environment mapping');
         for (const pair of pairs) {
           try {
-            const { signal } = await readPair(pair, validateComparison(pair, scope, mappingSchema));
-            record.signals.push(signal);
+            const { signal, measurement } = await readPair(pair, validateComparison(pair, scope, mappingSchema));
+            record.signals.push(includeReceiptIdentity ? {...signal, observer_receipt_ref:measurement.receipt_ref} : signal);
           } catch (error) {
             record.unavailable.push(error.message);
           }

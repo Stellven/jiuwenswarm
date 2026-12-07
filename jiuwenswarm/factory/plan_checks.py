@@ -10,6 +10,7 @@ from __future__ import annotations
 
 WORKSPACE_EFFECTS = {'none': set(), 'read': {'workspace.read'}, 'write': {'workspace.read', 'workspace.write'}}
 SHIPPED_KINDS = {'source_bundle', 'image'}
+LAB_OWNED_KINDS = frozenset({'measure', 'accept', 'report', 'decide'})
 
 
 def _descendants(nodes):
@@ -210,6 +211,32 @@ def port_types(nodes):
     return found
 
 
+def build_deliver_boundary(nodes):
+    """Factory TaskGraph stops at building and delivery; leave benchmarking & verification to lab_manager/lab_agent/verifier."""
+    found = []
+    below = _descendants(nodes)
+    for key, node in nodes.items():
+        if node.get('kind') in LAB_OWNED_KINDS:
+            found.append(
+                f'{key}: kind {node["kind"]!r} belongs to lab_manager / lab_agent / verifier after delivery; '
+                f'graph.json must stop at build and deliver'
+            )
+    shipped_builds = [
+        k for k, n in nodes.items()
+        if n.get('kind') == 'build' and any(o['kind'] in SHIPPED_KINDS and o.get('required', True) for o in n.get('outputs', []))
+    ]
+    for bkey in shipped_builds:
+        for desc in sorted(below.get(bkey, ())):
+            dkind = nodes[desc].get('kind')
+            if dkind not in {'build', 'deliver'}:
+                found.append(
+                    f'{desc}: step ({dkind!r}) runs after build step {bkey!r}; '
+                    f'graph.json must stop at build and deliver — leave post-build benchmarking and verification '
+                    f'to lab_manager, lab_agent, and verifier'
+                )
+    return found
+
+
 def purpose(nodes):
     found = []
     consumed = {i['from'].partition('.')[0] for n in nodes.values() for i in n.get('inputs', [])}
@@ -345,6 +372,8 @@ def run_detailed(document, plan, task_input, catalog, contract=None):
     found += authority(nodes, task_input, catalog)
     found += join_before_build(nodes)
     found += port_types(nodes)
+    if contract is None:
+        found += build_deliver_boundary(nodes)
     found += purpose(nodes)
     warns = budget(nodes, task_input) + seam_warnings(task_input)
     return dict(problems=found, warnings=warns, m1_bridge=m1_bridge)

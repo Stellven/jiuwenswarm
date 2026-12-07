@@ -2,6 +2,20 @@
 
 The PC hosts the deterministic Factory observer, the optional local LLM observer, a diagnosis orchestrator and the RSI cockpit. The operator starts an observation period in the cockpit. The orchestrator records that start in its SQLite journal, requests a fresh host discovery, and publishes a source map. The observer reads current evidence and the map. The controller checks a nomination against the current policy and reviewed evidence before a diagnosis can run.
 
+## Lab Manager diagnosis requests
+
+Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. The file contains that read-only credential. These settings are optional for installations using only Factory report handoff.
+
+After posting a report, the Lab can call `LabAgent.request_diagnosis` or use its existing Lab credential with the CLI:
+
+```sh
+jiuwenswarm-factory lab-agent --mailbox "$LAB_MANAGER_URL" request-diagnosis "$REQUEST_ID" \
+  --run-id "$FACTORY_RUN_ID" --report-sha256 "$FACTORY_REPORT_SHA256" \
+  --question "What could explain the decode difference between these arms?"
+```
+
+RSI matches the returned report to its Factory receipt and records the question in its controller journal. Reposting the same question for the same run and report reuses the request. In Manual mode the operator approves or rejects it in Logs. An accepted diagnosis produces a finding linked to the request and report. The Lab can keep working while RSI reviews it.
+
 ## Install the user services
 
 Use a Linux user account with systemd, delegated cgroup v2 CPU and memory controllers, Node 24+, Python 3.12+, Git, and access to the Studio instances and the existing [read-only observer journals](../../../deploy/factory/README.md#continuous-rsi-observer-on-the-factory-pc). Run the installer from this package on the PC. Supply the Factory checkout whose source should be inspected.
@@ -51,7 +65,36 @@ The cockpit binds to loopback. Forward the port over SSH from the operator works
 
 Choose **Start RSI**, set the Codex token allowance and period, and confirm in the dialog. The allowance and mode are also available in **Settings**. In **Manual** mode, open **Logs** to review the evidence for a proposal and type `approve` or `reject` for that proposal. **Autonomous** mode dispatches an eligible diagnosis under the active grant. A proposed fix is recorded for iteration planning. Building or promoting a release still uses the existing authority gates.
 
-The source of diagnosis candidates is an [existing reviewed Factory assessment](../README.md#assess-m2-development-runs). A failed run appears in observation even when it has insufficient evidence for diagnosis. Automatic assessment from an arriving Lab report and inbound Lab investigation requests are separate integrations.
+## Receive a Lab report
+
+For a standalone producer, mount its exact Factory home (the directory containing `factory.sqlite`) read-only in a dedicated observer and give that observer a persistent journal. Add an entry such as `{"id":"crossbuild","container":"rsi-crossbuild","standalone_root":"/srv/crossbuild/factory"}` to the `observers` list in `RSI_STUDIO_INSTANCES`. The collector matches the configured path, actual mount, journal binding and Factory task receipt. Standalone reports can be ingested without a Studio listener.
+
+When a hardened host service cannot inspect the Docker socket, replace `container` in that entry with `pid_file` (the runtime's absolute path to the selected container's `init.pid`), `root` (host Factory home), `mount` (that home's path in the observer), and `journal` (host path to its observer.sqlite). The Factory home and journal workspace must each have a dedicated mount. The collector checks the running observer arguments, kernel mount device and backing paths, read-only flags, writable aliases and journal binding on every poll. A container restart reuses the same PID file. Replacing the container requires updating the configured binding.
+
+After warmup, the orchestrator reads the observer journal for each active Studio run store discovered by the collector. It cross-checks each receipt against the Factory task, Lab request, package, sealed release and report artifact. The Lab Manager owns its mailbox and Studio owns report ingestion. The observer and the orchestrator read those records through snapshots. RSI writes each verified receipt and its decision to the controller journal, with a separate restart checkpoint in `orchestrator/report-handoff.sqlite`.
+
+The public **Lab report handoff** panel shows counts. In the private cockpit, open a report to see its run, request, release digest, report and receipt hashes, decision and any linked reproduction or assessment. A pending request, a Factory rejection and a verified smoke result each have a distinct status. Recent request discovery covers up to eight requests in each of the last eight observed runs. Verified receipts are paged through the full observer journal. The cockpit displays the 40 most recently updated items.
+
+If a receipt matches an existing RSI reproduction, the orchestrator reconciles it against the original request and reservation. Restarting the orchestrator or replaying the receipt does not submit another Lab job. A smoke report is recorded as an observation.
+
+For a paired development report the orchestrator reads the admitted release, sealed contract, Lab test and reported cells automatically. It takes arm roles from the test's explicit comparison or the contract, checks each declared workload and passing checks, verifies the aggregate, and journals each baseline and candidate value with its report pointer. The private handoff panel links to the comparison. One report with three workloads supplies one run of evidence for reproduction. It cannot establish cross-run recurrence.
+
+For cross-run assessment, the host can delegate a standing experiment scope once. Place a JSON object with `schema` set to `software-factory-rsi/m2-comparison-scope/1`, `contract_sha256`, and `review` under `comparison-scopes/<contract-sha256>.json` in the operations directory. The review uses the [M2 opportunity format](../README.md#assess-m2-development-runs), including target revision, costs, metric semantics, and physical Spark, environment, protocol, model and workload references. Use explicit metric selectors. The orchestrator resolves omitted `request_id`, `report_sha256`, and `report_pointer` from matching verified records. Each selector must match exactly one cell. A different Spark requires its own measurement identity. Scopes are trusted RSI configuration outside the Factory and Lab stores.
+
+To enroll later runs automatically, set the wrapper's `development_source_root` to the observer's exact origin root. Replace `measurement.run_id` with `measurement.task_ids` containing the authorized Factory development task names. Use a dedicated Lab identity bound to one physical device and frozen environment for that series. Keep the baseline and any designated independent reproduction as explicit run IDs in `review.development_run_ids`. On later receipts the orchestrator discovers matching runs in the same observer journal, resolves their measurements and rechecks all five opening gates. A shared Lab name or a class such as `spark-gb10` alone cannot identify a physical device. Use explicitly pinned runs when the Lab route is shared.
+
+An exact receipt override is also supported. Obtain the receipt ID and **receipt SHA-256** from the private cockpit. The report artifact has a separate digest used in the measured cell. Save the following wrapper as `report-reviews/<receipt-sha256>.json` under the operations directory. The example uses `jq` to wrap an existing review:
+
+```sh
+umask 077
+reviews="$RSI_OPERATIONS_DIR/report-reviews"
+tmp=$(mktemp "$reviews/.review.XXXXXX")
+jq --arg id "$RECEIPT_ID" --arg sha "$RECEIPT_SHA256" \
+  '{schema:"software-factory-rsi/m2-report-review/1",receipt_ref:{id:$id,sha256:$sha},review:.}' \
+  "$REVIEW_JSON" > "$tmp" && mv "$tmp" "$reviews/$RECEIPT_SHA256.json"
+```
+
+The orchestrator rechecks receipts for new evidence and applies the existing five opening conditions. An eligible assessment can then enter the policy-guided diagnosis flow. Manual mode requires operator approval for both an observer nomination and a Lab Manager request.
 
 The orchestrator uses a private Codex home so the CLI can refresh its subscription login under the service sandbox. Check the installed session with `env CODEX_HOME="$HOME/.local/share/rsidemo/operations/codex-home" codex login status`. If it needs sign-in, run the same command ending in `codex login`. The controller records reported token usage and pauses on an uncertain invocation after interruption. The allowance is an application spending gate. A subscription returns exact usage after a call, so the final receipt can put the period over its allowance.
 
@@ -61,5 +104,6 @@ The orchestrator uses a private Codex home so the CLI can refresh its subscripti
 2. Start RSI. Match each discovered Studio listener to its effective scheduler root and a healthy observer with a read-only mount. Use a known failed run from one Studio and verify its run ID and observer receipt under the same root.
 3. With a reviewed development candidate, check the evidence, the current policy and the selected mode. Restart the orchestrator while waiting for manual approval. The pending action should retain its identity. A restart after dispatch must never silently issue the same model call again.
 4. Inspect `systemctl --user show rsidemo.slice -p ControlGroup -p CPUQuotaPerSecUSec -p MemoryMax` and the corresponding `cpu.max` and `memory.max` in cgroup v2. Confirm the demo build and dedicated daemon are descendants before interpreting aggregate CPU and RAM in the cockpit.
+5. With the updated Studio and bound Spark worker, start RSI before sending a fresh Stories request. Match the Factory's ingested report digest to the private cockpit receipt. Restart `rsi-orchestrator.service` with the same operations directory and confirm the receipt count is stable. Send a later comparable decode request and confirm its distinct receipt and review disposition. For an RSI-requested reproduction, also check that the Lab mailbox still contains only the original submission for that key.
 
 Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s operations -p 'test_*.py'` from the package to exercise the local implementation.

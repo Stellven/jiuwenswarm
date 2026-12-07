@@ -64,12 +64,13 @@ def source_receipt(value):
 
 
 class Trace:
-    def __init__(self, db, home, task, verify_files, *, include_results=True):
+    def __init__(self, db, home, task, verify_files, *, include_results=True, max_document_bytes=None):
         self.db = db
         self.home = home
         self.task = task
         self.verify_files = verify_files
         self.include_results = include_results
+        self.max_document_bytes = max_document_bytes
 
     def artifact(self, artifact_id, *, document=False):
         row = self.db.execute(
@@ -89,7 +90,9 @@ class Trace:
         if document or self.verify_files:
             with path.open('rb') as source:
                 if document:
-                    data = source.read()
+                    limit = self.max_document_bytes
+                    data = source.read() if limit is None else source.read(limit + 1)
+                    require(limit is None or len(data) <= limit, f'Artifact document exceeds the read limit: {artifact_id}')
                     computed = digest(data)
                 else:
                     hasher = hashlib.sha256()
@@ -506,6 +509,13 @@ class Trace:
                    lab_profile=lab_profile, rsi_reproduction=idem_key.startswith('m2-reproduction/'),
                    release_digest=sha, release=release_ref, admitted_release_digest=None,
                    report_status='no_ingested_report', report=None)
+        if self.include_results:
+            # Supply the orchestrator with declarations from the verified package. Keep
+            # the immutable observer receipt and its on-disk identity unchanged.
+            measurement = contract_doc.get('measurement') or {}
+            out['comparison_plan'] = dict(
+                arms=contract_doc.get('arms'), metrics=measurement.get('metrics'),
+                tests=[fields(test, 'id arms compare measure requests check') for test in lab_task.get('tests', [])])
         if report_row:
             self.report(out, report_row, lab_task, release_doc)
         return out

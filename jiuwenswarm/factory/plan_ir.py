@@ -38,9 +38,9 @@ FIELDS = {
     'format', 'steps', 'selected_capsules', 'unrealizable', 'missing_capabilities',
     'units', 'preflight', 'merge', 'priority', 'criteria', 'limits',
 }
+LAB_OWNED_STEP_KINDS = frozenset({'measure', 'accept', 'report', 'decide'})
 STEP_KINDS = {
-    'inspect', 'investigate', 'integrate', 'merge', 'build',
-    'measure', 'decide', 'tune', 'accept', 'report', 'deliver',
+    'inspect', 'investigate', 'integrate', 'merge', 'build', 'tune', 'deliver',
 }
 STEP_FIELDS = {
     'id', 'kind', 'objective', 'depends_on', 'capsules',
@@ -599,7 +599,12 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
         seen_ids.add(sid)
         step_ids.append(sid)
         kind = step.get('kind')
-        if kind not in STEP_KINDS:
+        if kind in LAB_OWNED_STEP_KINDS:
+            found.append(
+                f'steps/{sid}/kind: {kind!r} belongs to lab_manager / lab_agent / verifier after delivery; '
+                f'graph.json must stop at build and deliver — remove {sid!r} and connect build directly to deliver'
+            )
+        elif kind not in STEP_KINDS:
             found.append(f'steps/{sid}/kind: {kind!r} not in {sorted(STEP_KINDS)}')
         if not _text(step.get('objective')):
             found.append(f'steps/{sid}/objective: non-empty summary of at most {TEXT} chars required')
@@ -650,10 +655,11 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
         found.append(
             f'steps: {len(valid_steps)} steps exceeds the {MAX_STEPS}-step TaskGraph bound '
             '(causing TLC interleaving explosion and exceeding turn budgets); consolidate hardware preflights '
-            'into one preflight_portability step, omit stock reference/instrument build steps, and keep '
-            'post-build verification to at most 1-2 steps before deliver'
+            'into one preflight_portability step, omit stock reference/instrument build steps, and stop the '
+            'TaskGraph at build_candidate -> deliver (leave benchmarking and verification to lab_manager, lab_agent, and verifier)'
         )
 
+    step_by_id = {s['id']: s for s in valid_steps}
     for step in valid_steps:
         sid = step['id']
         deps = step.get('depends_on')
@@ -666,6 +672,20 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
                 found.append(f'steps/{sid}/depends_on: step cannot depend on itself')
             elif dep not in seen_ids:
                 found.append(f'steps/{sid}/depends_on: unknown step {dep!r}')
+        if step.get('kind') not in {'build', 'deliver'}:
+            build_deps = [
+                d for d in deps
+                if isinstance(d, str)
+                and d in step_by_id
+                and step_by_id[d].get('kind') == 'build'
+                and not any(tok in d for tok in ('prepare', 'stage', 'model_files'))
+            ]
+            if build_deps:
+                found.append(
+                    f'steps/{sid}: non-deliver step ({step.get("kind")!r}) cannot run after build step(s) {build_deps}; '
+                    f'graph.json must stop at build and deliver — leave post-build benchmarking and verification '
+                    f'to lab_manager, lab_agent, and verifier'
+                )
 
     if not any('depends_on' in p or 'cycle' in p for p in found):
         _, cyc = toposort_steps(valid_steps)

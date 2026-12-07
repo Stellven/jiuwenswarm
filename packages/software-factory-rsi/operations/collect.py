@@ -216,6 +216,7 @@ def studio_http(item):
         doc = json.loads(body)
         if not isinstance(doc, dict) or not isinstance(doc.get("ready_for_rehearse"), bool):
             raise ValueError("Studio scheduler endpoint did not identify itself")
+        return doc
     finally:
         connection.close()
 
@@ -295,7 +296,7 @@ def studio_status(item):
                root=str(root), origin_root=str(origin), active=False, runs=None, matched=None,
                failed_runs=[], error=None)
     try:
-        studio_http(item)
+        row["_mailbox"] = studio_http(item).get("lab_mailbox_dir")
         row["active"] = True
     except (*UNAVAILABLE, http.client.HTTPException):
         row["error"] = "Studio scheduler endpoint unavailable"
@@ -307,14 +308,86 @@ def studio_status(item):
     return row
 
 
-def native_observer(item):
+def mailbox_identity(value):
+    if not isinstance(value, str) or not value:
+        return None, "No verified Lab device"
+    if original_path(value).is_absolute():
+        return None, "Local directory mailbox"
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if url.scheme in ("http", "https") and host and re.fullmatch(r"[a-zA-Z0-9_.:-]+", host):
+            port = url.port or (80 if url.scheme == "http" else 443)
+            address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            return dict(id=address, hostname=None, model=None), "Configured mailbox"
+    except ValueError:
+        pass
+    return None, "No verified Lab device"
+
+
+def studio_devices(studios):
+    peers = {}
+    result = []
+    for studio in studios:
+        device, state = mailbox_identity(studio.pop("_mailbox", None))
+        result.append(dict(listener=studio["listener"], root=studio["root"],
+                           hostDevice=socket.gethostname() if studio["active"] else None,
+                           labDevices=[device] if device else [], labState=state))
+    if any(row["labDevices"] for row in result):
+        try:
+            inventory = json.loads(command("tailscale", "status", "--json"))
+            for peer in (inventory.get("Peer") or {}).values():
+                for name in [*peer.get("TailscaleIPs", []), peer.get("DNSName", "")]:
+                    if name:
+                        peers[name.rstrip(".").lower()] = peer
+        except (AttributeError, *UNAVAILABLE):
+            pass
+    for row in result:
+        for device in row["labDevices"]:
+            peer = peers.get(urlsplit("//" + device["id"]).hostname.rstrip(".").lower())
+            if peer:
+                device["hostname"] = peer.get("HostName")
+                if isinstance(peer.get("Online"), bool):
+                    row["labState"] = "Mailbox peer online" if peer["Online"] else "Mailbox peer offline"
+    return result
+
+
+def mount_rows(table):
+    def mount_path(value):
+        return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value))
+    return [(r[2], mount_path(r[3]), mount_path(r[4]), r[5].split(","))
+            for r in (line.split() for line in table.splitlines())]
+
+
+def backing_location(mounts, path):
+    containing = [m for m in mounts if path.is_relative_to(m[2])]
+    depth = max(len(m[2].parts) for m in containing)
+    top = [m for m in containing if len(m[2].parts) == depth]
+    if len(top) != 1:
+        raise ValueError("Ambiguous mount identity")
+    device, source, destination, _ = top[0]
+    return device, source / path.relative_to(destination)
+
+
+def observer_pid(item):
+    if "pid_file" not in item:
+        return item["pid"]
+    file = Path(item["pid_file"])
+    if file.resolve(strict=True) != file or not file.is_file() or file.stat().st_size > 32:
+        raise ValueError("Invalid observer PID file")
+    value = file.read_text().strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+        raise ValueError("Invalid observer PID")
+    return int(value)
+
+
+def native_observer(item, proc_root=Path("/proc")):
     root = Path(item["root"]).expanduser().resolve()
     result = {**item, "root": str(root), "read_only": False}
     target = Path(item.get("mount") or item["root"])
-    proc = Path("/proc") / str(item["pid"])
-    def decode(value):
-        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
     try:
+        pid = observer_pid(item)
+        proc = proc_root / str(pid)
         start = proc.stat().st_ino
         args = (proc / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
         options = dict(zip(args, args[1:]))
@@ -324,19 +397,31 @@ def native_observer(item):
         namespace = proc / "root"
         journal = Path(item["journal"])
         workspace = Path(options["--workspace"])
-        if not workspace.is_absolute() or not (namespace / workspace.relative_to(workspace.anchor)
-            / "observer.sqlite").samefile(journal):
+        if not workspace.is_absolute() or journal.name != "observer.sqlite":
             return result
-        mount_rows = [line.split() for line in (proc / "mountinfo").read_text().splitlines()]
-        mounts = [(row[2], Path(decode(row[3])), Path(decode(row[4])), row[5].split(",")) for row in mount_rows]
+        table = (proc / "mountinfo").read_text()
+        mounts = mount_rows(table)
         device, source, path, flags = max((row for row in mounts if target.is_relative_to(row[2])),
                                            key=lambda row: len(row[2].parts))
         mounted_store = source / target.relative_to(path)
         writable = any("ro" not in opts and (location.is_relative_to(target) or
                        (dev == device and (mounted_store.is_relative_to(src) or src.is_relative_to(mounted_store))))
                        for dev, src, location, opts in mounts)
-        if ("ro" in flags and not writable and start == proc.stat().st_ino
-            and (namespace / target.relative_to(target.anchor)).samefile(root)):
+        if "ro" not in flags or writable:
+            return result
+        if "pid_file" in item:
+            # The hardened collector can read mountinfo even on hosts that deny
+            # /proc/PID/root and Docker socket access in user service namespaces.
+            host = mount_rows((proc_root / "self/mountinfo").read_text())
+            if not all(any(m[2] == p for m in mounts) for p in (workspace, target)):
+                return result
+            if (backing_location(mounts, target) != backing_location(host, root) or
+                backing_location(mounts, workspace / journal.name) != backing_location(host, journal.resolve(strict=True))):
+                return result
+        elif (not (namespace / workspace.relative_to(workspace.anchor) / journal.name).samefile(journal)
+              or not (namespace / target.relative_to(target.anchor)).samefile(root)):
+            return result
+        if start == proc.stat().st_ino and observer_pid(item) == pid and (proc / "mountinfo").read_text() == table:
             result.update(read_only=True, mount=str(target), origin_root=options.get("--origin-home") or str(target))
     except UNAVAILABLE:
         pass
@@ -366,7 +451,10 @@ def observation(item):
         row["error"] = row["error"] or "Read-only Factory mount unverified"
         return row
     try:
-        with database_snapshot(Path(item["journal"]).expanduser().absolute()) as db:
+        location = Path(item["journal"]).expanduser().absolute()
+        workspace = location.parent.resolve(strict=True)
+        journal = workspace / location.name
+        with database_snapshot(journal) as db:
             source, row["poll"], error = db.execute(
                 "SELECT source,last_poll_at,last_error FROM observer_state WHERE slot=1").fetchone()
             pinned = json.loads(source)
@@ -376,6 +464,11 @@ def observation(item):
             if item.get("origin_root") and origin != original_path(item["origin_root"]):
                 raise ValueError("Observer origin does not match its active configuration")
             row["origin_root"] = str(origin)
+            root = Path(item["root"])
+            if (item.get("running", True) and journal == workspace / "observer.sqlite" and not workspace.is_relative_to(root)
+                and not root.is_relative_to(workspace)):
+                row["_report_source"] = dict(root=str(root), origin_root=str(origin), mount=pinned["factory_home"],
+                                             journal=str(journal), observerWorkspace=str(workspace))
             row["running"] = item.get("running", True) and fresh(row["poll"], 75)
             previous_error = json.loads(error) if error else None
             if previous_error:
@@ -427,8 +520,12 @@ def configuration():
         elif not Path(item["socket"]).is_absolute():
             raise ValueError("Studio socket requires an absolute path")
     for item in observers:
+        if "standalone_root" in item and not Path(item["standalone_root"]).is_absolute():
+            raise ValueError("Standalone Factory home must be an absolute path")
         if "container" not in item and (
-            type(item["pid"]) is not int or item["pid"] <= 0 or
+            (("pid" in item) == ("pid_file" in item)) or
+            ("pid" in item and (type(item["pid"]) is not int or item["pid"] <= 0)) or
+            ("pid_file" in item and not Path(item["pid_file"]).is_absolute()) or
             not all(Path(item[key]).is_absolute() for key in ("root", "journal")) or
             ("mount" in item and not Path(item["mount"]).is_absolute())
         ):
@@ -443,6 +540,7 @@ def topology(ops):
     except UNAVAILABLE:
         failures["configuration"] = "Studio instance configuration unreadable or invalid"
         studios, observers = [], []
+    standalone = {item["id"]: Path(item["standalone_root"]) for item in observers if "standalone_root" in item}
     configured = [item for item in observers if "container" in item]
     containers, unavailable = inspect_containers([item["container"] for item in configured])
     for item in configured:
@@ -472,7 +570,24 @@ def topology(ops):
     for row in [*hosts, *readers]:
         if row.get("root") and ops.is_relative_to(Path(row["root"]).resolve()):
             raise ValueError("RSI_OPERATIONS_DIR must be outside Factory scheduler stores")
-    if not any(studio["active"] for studio in hosts):
+    for reader in readers:
+        root = standalone.get(reader["service"])
+        if root is None or reader["error"]:
+            continue
+        try:
+            if (root.resolve(strict=True) != root or str(root) != reader["root"] or
+                not reader["running"] or not reader["read_only"] or not reader.get("_report_source")):
+                raise ValueError("Observer does not verify the configured standalone home")
+            file = root / "factory.sqlite"
+            task = scheduler_task(file, database_file_stamp(file), database_file_stamp(root / "factory.sqlite-wal"))
+            run = run_id(reader["origin_root"], task) if task else None
+            if not any(item["id"] == run for item in reader["runs"]):
+                raise ValueError("Waiting for the standalone Factory task receipt")
+            reader["standalone_run"] = run
+            reader["_report_source"]["standalone_observer"] = reader["service"]
+        except UNAVAILABLE:
+            reader["error"] = "Standalone Factory home or matching observer task receipt unavailable"
+    if not any(studio["active"] for studio in hosts) and not any(row.get("standalone_run") for row in readers):
         failures["studios"] = "No active Studio schedulers discovered"
     for row in hosts:
         matching = [reader for reader in readers if reader["root"] == row["root"]
@@ -566,6 +681,13 @@ def publish_status(ops):
     failures.update(discovery_failures)
     at = stamp()
     public = ops / "view"
+    devices = studio_devices(hosts)
+    verified_stores = {(host["root"], host["origin_root"]) for host in hosts if host["active"]}
+    report_sources = {}
+    for reader in observers:
+        source = reader.pop("_report_source", None)
+        if source and (reader.get("standalone_run") or (source["root"], source["origin_root"]) in verified_stores):
+            report_sources[(source["root"], source["journal"])] = source
     previous_status = optional_json(public / "status.json")
     previous = previous_status.get("discovery", {}).get("failures", {}) if isinstance(previous_status, dict) else {}
     health = {
@@ -573,9 +695,14 @@ def publish_status(ops):
                   count=previous[key]["count"] + 1 if key in previous else 1)
         for key, message in failures.items()
     }
+    worker = optional_json(ops / "orchestrator/status.json")
+    if isinstance(worker, dict):
+        # The workstation telemetry mirror reads this file directly. The cockpit
+        # gets private receipt lineage from the separate operator-side worker file.
+        worker.pop("reportHandoff", None)
     status = dict(at=at, host=socket.gethostname(), topology_epoch=epoch,
                   discovery=dict(healthy=not health, failures=health), studios=hosts, observers=observers,
-                  controller=controller, orchestration=optional_json(ops / "orchestrator/status.json"),
+                  controller=controller, orchestration=worker,
                   local_observer=optional_json(ops / "observer-state/latest.json"))
     failed = {}
     for host in hosts:
@@ -589,8 +716,11 @@ def publish_status(ops):
     if mapped:
         atomic_json(public / "map.json", mapped)
     if epoch:
+        atomic_json(public / "report-sources.json", dict(epoch=epoch, discovered=at,
+                         sources=[report_sources[key] for key in sorted(report_sources)]))
         atomic_json(public / "warmup-topology.json", dict(epoch=epoch, discovered=at, studios=hosts,
                                                         observers=observers, discovery=status["discovery"]))
+    atomic_json(public / "studio-devices.json", dict(at=at, studios=devices))
     atomic_json(public / "status.json", status)
     return status
 

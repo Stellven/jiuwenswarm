@@ -113,6 +113,8 @@ A diagnostic request states the symptom, the runs it was seen in and what the Ve
 
 A request is diagnosed ahead of the opportunities RSI selected itself (`proposed`). It does not pick the target. RSI still attributes the cause, and the answer may be that the cause is not where the Verifier expected, or not in the factory.
 
+The Lab Manager can also ask a read-only question about measurements in a specific development report. Record this as `lab_requested` with the Factory run, native Lab request, report digest and question. One accepted report is sufficient to investigate. The orchestrator requires verified read access, an active allowance and, in Manual mode, approval for the pinned evidence. The answer is a linked advisory finding. Any subsequent RSI-selected opportunity still needs all five opening conditions below.
+
 ## When an opportunity opens
 
 All of the following, values `proposed`:

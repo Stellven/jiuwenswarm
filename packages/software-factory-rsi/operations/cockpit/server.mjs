@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectStatus } from './status.mjs';
+import { readRunEvidence } from './run-evidence.mjs';
 
 const base = '/factory-cockpit/';
 const home = base + 'rsi.html';
@@ -161,17 +162,28 @@ export function createCockpitServer({ stateDir, operatorToken, controlScript = o
       response.end();
       return;
     }
+    const runEvidence = /^\/operator\/run-evidence\/([a-f0-9]{24})$/.exec(pathname);
+    if (runEvidence) {
+      if (!authorized) return send(response,403,{error:'Operator access is required.'});
+      try {
+        const [view,manifest] = await Promise.all([readState(stateDir,'view/status.json'),readState(stateDir,'view/report-sources.json')]);
+        const result = await readRunEvidence(runEvidence[1],view,manifest);
+        return result ? send(response,200,result) : send(response,404,{error:'No current verified run source.'});
+      } catch { return send(response,503,{error:'Run evidence is temporarily unavailable.'}); }
+    }
     if (pathname === '/status.json') {
       if (presented !== undefined && !authorized) {
         send(response, 403, { error: 'Operator session is invalid.' });
         return;
       }
-      const [view, worker, map] = await Promise.all([
+      const [view, worker, map, devices, intake] = await Promise.all([
         readState(stateDir, 'view/status.json'),
         readState(stateDir, 'orchestrator/status.json'),
         readState(stateDir, 'view/map.json'),
+        authorized ? readState(stateDir, 'view/studio-devices.json') : null,
+        readState(stateDir, 'triage/context.json'),
       ]);
-      send(response, 200, projectStatus(view, worker, map, Boolean(authorized)));
+      send(response, 200, projectStatus(view, worker, map, Boolean(authorized), devices, intake));
       return;
     }
     const type = assets.get(pathname);

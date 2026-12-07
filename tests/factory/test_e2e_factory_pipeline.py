@@ -97,10 +97,8 @@ MUSE_DECOUPLED_IR = {
         {'id': 'build_compiler', 'kind': 'build', 'parts': ['weight-pack-compiler'], 'objective': 'Compile weight pack.', 'depends_on': ['integrate_reader']},
         {'id': 'combine', 'kind': 'merge', 'objective': 'Combine diffs.', 'depends_on': ['integrate_reader', 'integrate_wiring', 'integrate_cache']},
         {'id': 'build_candidate', 'kind': 'build', 'objective': 'Package build.', 'depends_on': ['combine', 'build_compiler']},
-        {'id': 'measure_candidate', 'kind': 'measure', 'capsules': ['analysis.cache_size_pareto'],
-         'objective': 'Collect checked per-arm memory and client TTFT evidence.', 'depends_on': ['build_candidate']},
         {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver bundle.',
-         'depends_on': ['build_candidate', 'measure_candidate']},
+         'depends_on': ['build_candidate']},
     ],
 }
 
@@ -1327,11 +1325,7 @@ def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_o
                 home, task_id, _ = scheduler_svc._resolve(run_id)
                 with Store(home) as store:
                     nodes = {node['node_id']: node for node in taskgraph.plan_get(store, task_id)['nodes']}
-                    measures = node_check.accepted_entries(
-                        store, task_id, nodes['measure_candidate'], 'measure_candidate_out',
-                    )
-                    measurement_id, = {ref for row in measures for ref in row['refs']['evidence_ids']}
-                    measurement = store.read(task_id, measurement_id)['values']
+                    assert 'measure_candidate' not in nodes
                     delivered = node_check.accepted_entries(store, task_id, nodes['deliver'], 'lab_request')
                     delivery_id, = {row['refs']['report_id'] for row in delivered}
                     delivery = store.read(task_id, delivery_id)['values']
@@ -1339,11 +1333,9 @@ def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_o
                         store, task_id, nodes['build_compiler'], 'compiled_pack',
                     ) if row['entry'].get('seal') == 'manifest']
                     manifest = store.read_artifact(task_id, compiler['verifier']['sealed_artifact'])
-                    assert measurement['request_id'] != delivery['request_id']
-                    for report in (measurement, delivery):
-                        assert report['valid'] and report['verdict'] == 'pass'
-                        assert report['admitted_pack_manifest_sha256'] == manifest['sha256']
-                        assert report['admitted_image']['manifest_digest'] == fo['release']['image']['manifest_digest']
+                    assert delivery['valid'] and delivery['verdict'] == 'pass'
+                    assert delivery['admitted_pack_manifest_sha256'] == manifest['sha256']
+                    assert delivery['admitted_image']['manifest_digest'] == fo['release']['image']['manifest_digest']
                     assert delivery['release_digest'] == fo['release']['release_digest']
                     assert fo['release']['pack']['manifest_sha256'] == manifest['sha256']
                     assert fo['lab_report']['request_id'] == delivery['request_id']
