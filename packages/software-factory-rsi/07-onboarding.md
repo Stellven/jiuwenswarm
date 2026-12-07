@@ -102,7 +102,7 @@ The same levels govern RSI's work on its own skills and code (section 8).
 
 ### Local planner service allocation
 
-For local graph admission v1, deployment sets the scheduler sources, control case, compiler target, maximum daily attempts, attempts per case, model context and timeout. Within that standing allocation the PC service can start, evaluate and activate qualifying compiler revisions automatically. The service records each reservation before invoking a proposer. Its authority covers local graph correctness.
+For local graph admission v1, deployment sets the scheduler sources, control case, compiler target, attempts per case, model context and timeout. Deployment may set a daily attempt limit or explicitly grant a standing allocation without a daily count. Within that allocation the PC service can start, evaluate and activate qualifying compiler revisions automatically. The service records each reservation before invoking a proposer. Its authority covers local graph correctness.
 
 ### Private development screening
 
