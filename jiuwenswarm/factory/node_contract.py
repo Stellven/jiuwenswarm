@@ -246,8 +246,6 @@ def cc_problems(node, roots=None):
     from jiuwenswarm.ccv2.roles import read_audience_roles
     outputs = {o['name']: o for o in node['outputs']}
     found, seen = [], set()
-    if any(o['kind'] == 'diff' for o in outputs.values()) and not node['verifier']['review']:
-        found.append('a diff requires node verifier review')
     for entry in node['ccs']:
         cc, checker = entry['cc'], entry['checker']
         if cc in seen:
@@ -272,7 +270,9 @@ def cc_problems(node, roots=None):
             else:
                 folder = capsule_folder(cc, roots if roots is not None or not catalog else catalog[4])
                 decl = _declaration((folder / 'cc.yaml').read_bytes())
-            release_kit(decl, folder, 'checker')
+            review_on = bool(node['verifier']['review'])
+            if checker['tools'] or review_on:
+                release_kit(decl, folder, 'checker', require_rules=review_on)
             roles = read_audience_roles(decl, folder)
             used = set()
             bound_outputs = set(entry['outputs'])
@@ -428,8 +428,8 @@ def problems(document, contract=None, *, roots=None):
     staged = document.get('staged_release')
     if staged:
         found += _staged_problems(staged, by_id, leaves, delivers)
-    elif len(leaves) != 1 or len(delivers) != 1 or leaves[0] is not delivers[0]:
-        found.append('nodes: exactly one leaf, the deliver node, which hands the engine to the lab manager')
+    elif not (len(delivers) >= 1 and len(leaves) == len(delivers) and all(n['kind'] == 'deliver' for n in leaves)):
+        found.append('nodes: every leaf must be a deliver node (at least one), handing the engine to the lab manager')
     if not staged and any(o['kind'] == 'release' for n in nodes for o in n['outputs']):
         found.append('nodes: a release output requires staged_release')
     for node in delivers:
@@ -450,11 +450,22 @@ def _staged_problems(staged, by_id, leaves, delivers):
     factory = by_id.get(factory_id, {})
     runtime = by_id.get(runtime_id, {})
     release = by_id.get(release_id, {})
-    delivery = delivers[0] if len(delivers) == 1 else {}
+    matching_delivers = [
+        d for d in delivers
+        if factory_id in d.get('predecessors', []) and d['node_id'] in runtime.get('predecessors', [])
+    ]
+    delivery = matching_delivers[0] if matching_delivers else (delivers[0] if len(delivers) == 1 else {})
     found = []
     for stage_id, stage_port, stage in ((factory_id, factory_port, factory), (runtime_id, runtime_port, runtime)):
         output = next((out for out in stage.get('outputs', []) if out['name'] == stage_port), {})
         tools = [row for name, row in checker_tools(stage) if name == stage_port] if stage else []
+        source_only_factory = (
+            stage_id == factory_id
+            and output.get('kind') in ('source_bundle', 'diff')
+            and output.get('required', True)
+        )
+        if source_only_factory:
+            continue
         if len(tools) != 1:
             found.append(f'staged_release: {stage_id}.{stage_port} needs exactly one capsule checker tool')
             continue
@@ -468,7 +479,8 @@ def _staged_problems(staged, by_id, leaves, delivers):
     if not delivery or factory_id not in delivery.get('predecessors', []) or runtime.get('kind') != 'measure' \
             or delivery.get('node_id') not in runtime.get('predecessors', []):
         found.append('staged_release: the factory stage must precede delivery and delivery must precede measurement')
-    if leaves != [release] or release.get('kind') != 'accept' or release.get('hands_to') != 'operator' \
+    valid_leaves = bool(release) and release in leaves and all(n is release or n['kind'] == 'deliver' for n in leaves)
+    if not valid_leaves or release.get('kind') != 'accept' or release.get('hands_to') != 'operator' \
             or runtime_id not in release.get('predecessors', []) \
             or not any(o['kind'] == 'release' and o.get('required', True) for o in release.get('outputs', [])):
         found.append('staged_release: the sole leaf must be an accept node with a required release output after measurement')
@@ -551,7 +563,10 @@ def obligation_problems(node_contract, host_checked=()):
         else:
             entries = [v for v in node_contract['verifiers'] if v['output'] == output['name']]
         reviewable = output['kind'] in ('diff', 'evidence')
-        if reviewable and output['name'] not in host_checked and not any(
+        host_verified = (output['name'] in host_checked) or (
+            output['kind'] == 'diff' and 'semantic_assessment' not in obligations
+        )
+        if reviewable and not host_verified and not any(
                 v.get('verifier') or v.get('review') is True for v in entries):
             found.append(f'{key}/outputs/{output["name"]}: its criteria have no mandatory decision (a capsule verifier, '
                          'a blocking review or a named host check; an advisory review decides nothing)')

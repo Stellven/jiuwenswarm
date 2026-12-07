@@ -161,7 +161,7 @@ def test_fresh_v1_node_contracts_require_conversion(kind, store, tmp_path):
     (lambda d: d['nodes'][0]['ccs'][0].update(outputs=['other']), 'no output other'),
     (lambda d: d['nodes'][1].update(predecessors=[]), 'must be a predecessor'),
     (lambda d: d['nodes'][0].update(predecessors=['deliver']), 'cycle'),
-    (lambda d: d['nodes'][2].update(kind='build'), 'exactly one leaf, the deliver node'),
+    (lambda d: d['nodes'][2].update(kind='build'), 'every leaf must be a deliver node'),
     (lambda d: d['nodes'][2]['requirement_ids'].append('Z9'), 'no arm, check or metric Z9'),
     (lambda d: d['nodes'][1]['verifier'].update(review='advisory'), 'boolean'),
     (lambda d: d['nodes'][1]['ccs'][0].update(checker={'tools': [{'tool': 'test.build_thing.verify', 'outputs': ['sources']}]}),
@@ -458,13 +458,12 @@ def test_the_checkout_must_still_hold_the_reviewed_work(pipeline):
     assert not result['passed'] and 'candidate changed during review' in result['reason']
 
 
-def test_a_diff_needs_a_real_check():
+def test_a_diff_allows_deterministic_host_check_without_review():
     from jiuwenswarm.factory.node_check import validate_spec
     document = tiny_nodes()
     document['nodes'][0]['verifier']['review'] = False
-    assert any('diff requires node verifier review' in p for p in node_contract.problems(document))
-    with pytest.raises(ValueError, match='diff requires node verifier review'):
-        validate_spec(node_contract.check_spec(document['nodes'][0]))
+    assert node_contract.problems(document) == []
+    assert validate_spec(node_contract.check_spec(document['nodes'][0])) is not None
 
 
 def test_advisory_is_refused_in_format_two():

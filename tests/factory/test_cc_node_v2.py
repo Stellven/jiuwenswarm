@@ -66,7 +66,6 @@ def test_v1_roles_name_capsule(capsule):
     (lambda n: n['ccs'][0]['checker']['tools'][0].update(tool='test.other.verify'), 'of test.build_thing'),
     (lambda n: n['ccs'][0]['checker']['tools'][0].pop('tool'), 'tool'),
     (lambda n: n.pop('verifier'), 'verifier'),
-    (lambda n: n['verifier'].update(review=False), 'diff'),
 ])
 def test_node_validation(capsule, mutation, reason):
     n = contract()

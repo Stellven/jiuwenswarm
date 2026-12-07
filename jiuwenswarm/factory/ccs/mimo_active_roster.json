@@ -1,0 +1,80 @@
+{
+  "format": "factory-cc-roster/1",
+  "default_profile": "mimo_spark",
+  "profiles": {
+    "mimo_spark": {
+      "description": "Effective default Factory CC roster for MiMo source delivery on DGX Spark.",
+      "generalist_defaults": [
+        "factory.source_workbench",
+        "factory.engine_inspector",
+        "factory.lab_manager"
+      ],
+      "mimo_specialists": [
+        "mimo.moe_specialist",
+        "weights.build_weight_pack_compiler",
+        "engine.expert_weight_cache",
+        "engine.expert_prediction",
+        "backend.build_quantized_matmul_kernel",
+        "engine.prefix_state_cache"
+      ],
+      "specialist_aliases": {
+        "engine.build_expert_weight_cache": "engine.expert_weight_cache",
+        "factory.expert_prediction": "engine.expert_prediction",
+        "routing.build_expert_demand_predictor": "engine.expert_prediction",
+        "memory.build_prefix_state_cache": "engine.prefix_state_cache"
+      },
+      "excluded_from_default_delivery": [
+        "factory.builder",
+        "factory.integration_skill",
+        "factory.lab_client",
+        "factory.standard_benchmark",
+        "factory.lab_lifecycle",
+        "factory.capped_runner",
+        "factory.engine_factory_loop",
+        "factory.inference_lab",
+        "engine.precision_lab",
+        "engine.expert_streaming"
+      ],
+      "excluded_prefixes": [
+        "factory.methodology_"
+      ],
+      "defaults_by_kind": {
+        "inspect": [
+          "factory.engine_inspector",
+          "factory.source_workbench"
+        ],
+        "investigate": [
+          "factory.engine_inspector",
+          "mimo.moe_specialist",
+          "factory.source_workbench"
+        ],
+        "integrate": [
+          "factory.source_workbench",
+          "mimo.moe_specialist"
+        ],
+        "build": [
+          "factory.source_workbench"
+        ],
+        "tune": [
+          "factory.source_workbench",
+          "mimo.moe_specialist"
+        ],
+        "deliver": [
+          "factory.lab_manager"
+        ],
+        "measure": [
+          "factory.lab_manager"
+        ],
+        "accept": [
+          "factory.lab_manager"
+        ],
+        "report": [
+          "factory.lab_manager"
+        ],
+        "decide": [
+          "factory.engine_inspector"
+        ]
+      }
+    }
+  }
+}

@@ -98,6 +98,15 @@ class Store:
             for table, (_, columns) in TABLES.items():
                 self._db.execute(f'CREATE TABLE IF NOT EXISTS {table} ({columns})')
             self._db.execute('CREATE TABLE IF NOT EXISTS builder_reuse_keys (task_id TEXT NOT NULL, idem_key TEXT NOT NULL, fingerprint TEXT NOT NULL, attempt_id TEXT NOT NULL, PRIMARY KEY(task_id, idem_key))')
+            self._db.execute('CREATE INDEX IF NOT EXISTS idx_attempts_kind_fp_state ON attempts(kind, fingerprint, state)')
+            self._db.execute(
+                'CREATE TABLE IF NOT EXISTS reuse_index ('
+                'compat_key TEXT NOT NULL, kind TEXT NOT NULL, task_id TEXT NOT NULL, '
+                'node_id TEXT NOT NULL, record_id TEXT NOT NULL, state TEXT NOT NULL, '
+                'metadata TEXT NOT NULL, created REAL NOT NULL, '
+                'PRIMARY KEY (compat_key, kind, task_id, node_id, record_id))'
+            )
+            self._db.execute('CREATE INDEX IF NOT EXISTS idx_reuse_compat_kind ON reuse_index(compat_key, kind, state, created)')
             columns = {r['name'] for r in self._db.execute('PRAGMA table_info(tasks)')}
             for name, declaration in TASK_INPUTS.items():
                 if name not in columns:
@@ -487,6 +496,79 @@ class Store:
             result[table] = records
         return result
 
+    def record_reuse(self, compat_key, kind, task_id, node_id, record_id, state, metadata=None):
+        identifier(compat_key)
+        identifier(kind)
+        identifier(task_id)
+        identifier(record_id)
+        identifier(state)
+        node_id = '' if node_id is None else str(node_id)
+        meta_json = encoded({} if metadata is None else metadata)
+        created = time.time()
+        ctx = nullcontext() if self._db.in_transaction else self._transaction()
+        with ctx:
+            self._db.execute(
+                'INSERT OR REPLACE INTO reuse_index '
+                '(compat_key, kind, task_id, node_id, record_id, state, metadata, created) '
+                'VALUES (?,?,?,?,?,?,?,?)',
+                (compat_key, kind, task_id, node_id, record_id, state, meta_json, created),
+            )
+        return dict(
+            compat_key=compat_key, kind=kind, task_id=task_id, node_id=node_id,
+            record_id=record_id, state=state, metadata=json.loads(meta_json), created=created,
+        )
+
+    def find_reuse(self, compat_key, kind=None, states=None, exclude_task_id=None):
+        identifier(compat_key)
+        clauses = ['compat_key=?']
+        params = [compat_key]
+        if kind is not None:
+            identifier(kind)
+            clauses.append('kind=?')
+            params.append(kind)
+        if states is not None:
+            state_list = list(states)
+            if not state_list:
+                return []
+            placeholders = ','.join('?' for _ in state_list)
+            clauses.append(f'state IN ({placeholders})')
+            params.extend(state_list)
+        if exclude_task_id is not None:
+            clauses.append('task_id!=?')
+            params.append(exclude_task_id)
+        rows = self._db.execute(
+            'SELECT compat_key, kind, task_id, node_id, record_id, state, metadata, created '
+            'FROM reuse_index WHERE ' + ' AND '.join(clauses) + ' ORDER BY created DESC, rowid DESC',
+            tuple(params),
+        ).fetchall()
+        return [
+            dict(
+                compat_key=row['compat_key'], kind=row['kind'], task_id=row['task_id'],
+                node_id=row['node_id'], record_id=row['record_id'], state=row['state'],
+                metadata=json.loads(row['metadata']) if row['metadata'] else {},
+                created=row['created'],
+            )
+            for row in rows
+        ]
+
+    def find_attempts_by_fingerprint(self, kind, fingerprint, states=('succeeded', 'running', 'queued')):
+        identifier(kind)
+        identifier(fingerprint)
+        clauses = ['kind=?', 'fingerprint=?']
+        params = [kind, fingerprint]
+        if states is not None:
+            state_list = list(states)
+            if not state_list:
+                return []
+            placeholders = ','.join('?' for _ in state_list)
+            clauses.append(f'state IN ({placeholders})')
+            params.extend(state_list)
+        rows = self._db.execute(
+            'SELECT * FROM attempts WHERE ' + ' AND '.join(clauses) + ' ORDER BY rowid DESC',
+            tuple(params),
+        ).fetchall()
+        return [self._decode('attempts', row) for row in rows]
+
 
 class ScopedStore:
     """Read grants never grant writes. Every public operation takes an explicit task id."""
@@ -545,7 +627,7 @@ class ScopedStore:
     def append_observation(self, task_id, record):
         self._agent_id(record.get('obs_id'))
         if 'host_run' in record or record.get('kind') in {'build_result', 'lab_result', 'evaluation', 'admission', 'operator_intervention', 'taskgraph_patch', 'branch_workbench_operation', 'lab_request', 'lab_report', 'lab_answer', 'node_check',
-                                                                            'node_contract_final', 'node_contract_refusal', 'prior_artifact', 'host_reading', 'capped_run', 'operator_halt', 'operator_input', 'attempt_excused', 'operator_pause', 'actor_turn_unavailable', 'operator_contract_revision'}:
+                                                                            'node_contract_final', 'node_contract_refusal', 'prior_artifact', 'host_reading', 'capped_run', 'operator_halt', 'operator_input', 'attempt_excused', 'operator_pause', 'actor_turn_unavailable', 'operator_contract_revision', 'reuse_decision'}:
             raise ScopeDenied('Observation fields are reserved for the host')
         self._check(task_id, write=True)
         return self._store.append_observation(task_id, record)

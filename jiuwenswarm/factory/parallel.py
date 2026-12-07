@@ -611,21 +611,15 @@ def node_worktree(host, task_id, node_id, checkout, base, root=None):
 
 # -- the task's integrated result and worktree removal ------------------------------------------------
 
-def integrate(host, task_id, checkout, base, root=None):
-    """The task's integrated result: ``base`` plus the accepted diffs of every done node in topological order, as
-    one commit (``refs/factory/<task>/integrated`` in the owned checkout) and one diff archived by digest, recorded
-    as ``node_integration``. Build and delivery take the task's change from there. None when no node has an
-    accepted diff; the same set of diffs is integrated once."""
+def _integrate_scope(host, task_id, checkout, base, root, nodes, sink, deps, ref, extra=None):
     from .scheduler import _host_records, host_record
-    from .taskgraph import plan_get
-    sink = '@integrated'
-    nodes = plan_get(host, task_id)['nodes']
-    graph = nodes + [dict(node_id=sink, depends_on=[n['node_id'] for n in nodes], state='proposed')]
+    graph = nodes + [dict(node_id=sink, depends_on=list(deps), state='proposed')]
     plan, stamp = merge_plan(host, task_id, sink, base, nodes=graph)
     if not plan:
         return None
+    branch_key = (extra or {}).get('branch_node_id')
     for obs_id, values, _ in _host_records(host, task_id, INTEGRATION_KIND):
-        if values.get('stamp') == stamp:
+        if values.get('stamp') == stamp and values.get('branch_node_id') == branch_key:
             return dict(values, obs_id=obs_id)
     root = Path(root) if root is not None else worktree_root(host.home)
     path = root / task_id / f'{sink}-{stamp}'
@@ -646,25 +640,68 @@ def integrate(host, task_id, checkout, base, root=None):
         _git(path, 'commit', '-q', '--allow-empty', '-m', f'factory integrate: {item["node_id"]} {item["output"]}')
         applied.append(record)
     values = dict(base=base, stamp=stamp, applied=applied, failed=failed)
+    if extra:
+        values.update(extra)
     if failed is None:
         commit = _git(path, 'rev-parse', 'HEAD').stdout.strip()
         data = subprocess.run(['git', '-C', str(path), 'diff', '--binary', '--full-index', base, commit],
                               capture_output=True, check=True).stdout
         digest = hashlib.sha256(data).hexdigest()
         artifact = host.put_artifact(task_id, f'integrated-{digest[:16]}', data, 'text/x-diff', None)
-        _git(checkout, 'update-ref', f'refs/factory/{task_id}/integrated', commit, check=False)
-        values.update(commit=commit, ref=f'refs/factory/{task_id}/integrated', diff_sha256=digest,
+        _git(checkout, 'update-ref', ref, commit, check=False)
+        values.update(commit=commit, ref=ref, diff_sha256=digest,
                       artifact_id=artifact['artifact_id'])
     _git(checkout, 'worktree', 'remove', '--force', str(path), check=False)
     return host_record(host, task_id, INTEGRATION_KIND, values, by='controller', module='jiuwenswarm.factory.parallel',
                        limitations='Host record: the done nodes\' accepted diffs combined on the source base.')
 
 
-def integration(host, task_id):
+def integrate(host, task_id, checkout, base, root=None, *, target_node_id=None):
+    """The task's integrated result: ``base`` plus the accepted diffs of every done node in topological order, as
+    one commit (``refs/factory/<task>/integrated`` in the owned checkout) and one diff archived by digest, recorded
+    as ``node_integration``. Build and delivery take the task's change from there. None when no node has an
+    accepted diff; the same set of diffs is integrated once.
+
+    When ``target_node_id`` is specified, or when multiple ``deliver`` leaves exist in a multi-delivery graph,
+    integration is scoped to each branch's ancestors (under ``refs/factory/<task>/integrated/<branch>``) so
+    mutually exclusive candidate branches are never merged into one conflicting ``@integrated`` commit."""
+    from .taskgraph import plan_get
+    nodes = plan_get(host, task_id)['nodes']
+    if target_node_id is not None:
+        sink = f'@integrated-{target_node_id}'
+        ref = f'refs/factory/{task_id}/integrated/{target_node_id}'
+        return _integrate_scope(host, task_id, checkout, base, root, nodes, sink, [target_node_id], ref,
+                                extra={'branch_node_id': target_node_id})
+
+    depended = {d for n in nodes for d in (n.get('depends_on') or [])}
+    deliver_leaves = [n for n in nodes if n.get('kind') == 'deliver' and n['node_id'] not in depended]
+    if len(deliver_leaves) > 1:
+        branches = {}
+        last = None
+        for leaf in deliver_leaves:
+            lid = leaf['node_id']
+            rec = _integrate_scope(
+                host, task_id, checkout, base, root, nodes,
+                f'@integrated-{lid}', [lid], f'refs/factory/{task_id}/integrated/{lid}',
+                extra={'branch_node_id': lid, 'multi_delivery': True},
+            )
+            if rec is not None:
+                branches[lid] = rec
+                last = rec
+        if not branches:
+            return None
+        return dict(last, multi_delivery=True, branches=branches)
+
+    sink = '@integrated'
+    ref = f'refs/factory/{task_id}/integrated'
+    return _integrate_scope(host, task_id, checkout, base, root, nodes, sink, [n['node_id'] for n in nodes], ref)
+
+
+def integration(host, task_id, *, branch_node_id=None):
     """The latest integrated result of the task (see integrate) with a commit, or None."""
     from .scheduler import _host_records
     found = [dict(v, obs_id=o) for o, v, _ in _host_records(getattr(host, '_store', host), task_id, INTEGRATION_KIND)
-             if v.get('commit')]
+             if v.get('commit') and (branch_node_id is None or v.get('branch_node_id') == branch_node_id)]
     return found[-1] if found else None
 
 

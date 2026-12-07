@@ -56,25 +56,25 @@ def host_paths(document):
 
 
 def arm_ids(contract):
-    return [arm['id'] for arm in contract['arms']]
+    return [arm['id'] for arm in (contract.get('arms') or [])]
 
 
 def check_ids(contract):
-    return [check['id'] for check in contract['correctness']['checks']]
+    return [check['id'] for check in ((contract.get('correctness') or {}).get('checks') or [])]
 
 
 def request_ids(contract):
-    return [request['id'] for request in contract['workload']['requests']]
+    return [request['id'] for request in ((contract.get('workload') or {}).get('requests') or [])]
 
 
 def metric_ids(contract):
-    return list(contract['measurement']['metrics'])
+    return list(((contract.get('measurement') or {}).get('metrics') or {}))
 
 
 def arms_for(contract, selectors):
     """Arm ids named by a list of arm ids or arm roles."""
     roles = {}
-    for arm in contract['arms']:
+    for arm in (contract.get('arms') or []):
         roles.setdefault(arm['role'], []).append(arm['id'])
     result = []
     for selector in selectors:
@@ -98,54 +98,60 @@ def problems(contract):
     found = schema_errors(contract, 'contract-2.schema.json')
     if found:
         return found
-    arms, roles = arm_ids(contract), {arm['role'] for arm in contract['arms']}
-    inputs = contract.get('inputs', {})
+    arms_list = contract.get('arms') or []
+    arms, roles = arm_ids(contract), {arm['role'] for arm in arms_list}
+    inputs = contract.get('inputs') or {}
     for label, values in (('arm', arms), ('check', check_ids(contract)), ('request', request_ids(contract))):
         for value in _duplicates(values):
             found.append(f'{label} id {value!r} is declared twice')
-    for arm in contract['arms']:
+    for arm in arms_list:
         if 'from' in arm and arm['from'] not in arms:
             found.append(f'arms/{arm["id"]}/from: unknown arm {arm["from"]!r}')
         if arm.get('from') == arm['id']:
             found.append(f'arms/{arm["id"]}/from: an arm cannot derive from itself')
-    measurement = contract['measurement']
-    metrics = set(measurement['metrics'])
-    if measurement['primary'] not in metrics:
-        found.append(f'measurement/primary: {measurement["primary"]!r} is not a declared metric')
-    for name, derived in measurement.get('derived', {}).items():
-        if name in metrics:
-            found.append(f'measurement/derived/{name}: name is already a metric')
-        for used in derived['uses']:
-            if used not in metrics and used not in arms:
-                found.append(f'measurement/derived/{name}/uses: {used!r} is neither a metric nor an arm')
-    correctness = contract['correctness']
-    reference = correctness.get('reference')
-    if reference:
-        if reference['arm'] not in arms:
-            found.append(f'correctness/reference/arm: unknown arm {reference["arm"]!r}')
-        frozen = reference.get('output_sha256')
-        if frozen and not (reference.get('frozen_at') and reference.get('run_ref')):
-            found.append('correctness/reference: a frozen reference needs frozen_at and run_ref')
-        if not frozen and (reference.get('frozen_at') or reference.get('run_ref')):
-            found.append('correctness/reference: frozen_at and run_ref need output_sha256')
-    elif correctness['equivalence'] not in {'not_required', 'approximate'}:
-        found.append('correctness/reference: equivalence ' + correctness['equivalence'] + ' needs a reference arm')
-    for check in correctness['checks']:
-        for selector in check['applies_to']:
-            if selector not in arms and selector not in roles:
-                found.append(f'correctness/checks/{check["id"]}/applies_to: {selector!r} is neither an arm nor a role in use')
-    workload = contract['workload']
-    texts = [*workload['argv'], *workload.get('env', {}).values()]
-    for request in workload['requests']:
-        if 'input' in request and request['input'] not in inputs:
-            found.append(f'workload/requests/{request["id"]}/input: unknown input {request["input"]!r}')
-        texts.extend(text for _, text in _strings(request.get('params', {})))
-    for text in texts:
-        for match in PLACEHOLDER.finditer(text):
-            if match.group(2) and match.group(2) not in inputs:
-                found.append(f'workload: placeholder {match.group(0)} names no declared input')
-            if match.group(1) in {'model', 'model_dir'} and 'model' not in contract['subject']:
-                found.append(f'workload: placeholder {match.group(0)} needs subject.model')
+    measurement = contract.get('measurement')
+    if measurement is not None:
+        if not arms_list:
+            found.append('arms: measurement requires at least one declared arm')
+        metrics = set(measurement.get('metrics') or {})
+        if measurement['primary'] not in metrics:
+            found.append(f'measurement/primary: {measurement["primary"]!r} is not a declared metric')
+        for name, derived in measurement.get('derived', {}).items():
+            if name in metrics:
+                found.append(f'measurement/derived/{name}: name is already a metric')
+            for used in derived['uses']:
+                if used not in metrics and used not in arms:
+                    found.append(f'measurement/derived/{name}/uses: {used!r} is neither a metric nor an arm')
+    correctness = contract.get('correctness')
+    if correctness is not None:
+        reference = correctness.get('reference')
+        if reference:
+            if reference['arm'] not in arms:
+                found.append(f'correctness/reference/arm: unknown arm {reference["arm"]!r}')
+            frozen = reference.get('output_sha256')
+            if frozen and not (reference.get('frozen_at') and reference.get('run_ref')):
+                found.append('correctness/reference: a frozen reference needs frozen_at and run_ref')
+            if not frozen and (reference.get('frozen_at') or reference.get('run_ref')):
+                found.append('correctness/reference: frozen_at and run_ref need output_sha256')
+        elif correctness['equivalence'] not in {'not_required', 'approximate'}:
+            found.append('correctness/reference: equivalence ' + correctness['equivalence'] + ' needs a reference arm')
+        for check in correctness.get('checks') or []:
+            for selector in check['applies_to']:
+                if selector not in arms and selector not in roles:
+                    found.append(f'correctness/checks/{check["id"]}/applies_to: {selector!r} is neither an arm nor a role in use')
+    workload = contract.get('workload')
+    if workload is not None:
+        texts = [*workload['argv'], *workload.get('env', {}).values()]
+        for request in workload['requests']:
+            if 'input' in request and request['input'] not in inputs:
+                found.append(f'workload/requests/{request["id"]}/input: unknown input {request["input"]!r}')
+            texts.extend(text for _, text in _strings(request.get('params', {})))
+        for text in texts:
+            for match in PLACEHOLDER.finditer(text):
+                if match.group(2) and match.group(2) not in inputs:
+                    found.append(f'workload: placeholder {match.group(0)} names no declared input')
+                if match.group(1) in {'model', 'model_dir'} and 'model' not in contract['subject']:
+                    found.append(f'workload: placeholder {match.group(0)} needs subject.model')
     for path in host_paths(contract):
         found.append(f'{path.lstrip("/")}: absolute host path; name the file in inputs or subject and let the lab resolve it')
     from .node_contract import EXTENSION, problems as node_problems
@@ -164,7 +170,7 @@ def validate(contract):
 
 
 def is_frozen(contract):
-    return bool((contract['correctness'].get('reference') or {}).get('output_sha256'))
+    return bool(((contract.get('correctness') or {}).get('reference') or {}).get('output_sha256'))
 
 
 def file_sha256(path):
@@ -202,7 +208,9 @@ def resolve(contract, binding):
             return {key: walk(item) for key, item in value.items()}
         return value
 
-    workload = contract['workload']
+    workload = contract.get('workload')
+    if not workload:
+        return dict(argv=[], env={}, requests=[])
     requests = []
     for request in workload['requests']:
         resolved = dict(request, params=walk(request.get('params', {})))
@@ -262,7 +270,7 @@ def freeze(path, output_sha256, run_ref, frozen_at=None):
         contract = validate(json.loads(path.read_text(encoding='utf-8')))
         if is_frozen(contract):
             raise ValueError('Contract is frozen; create a version+1 contract file')
-        reference = contract['correctness'].get('reference')
+        reference = (contract.get('correctness') or {}).get('reference')
         if not reference:
             raise ValueError('Contract has no reference arm to freeze')
         reference.update(output_sha256=output_sha256, run_ref=run_ref,
