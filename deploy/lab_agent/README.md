@@ -163,17 +163,30 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
 `sparks.json`) over the immutable Factory SHA-256 artifact store:
 
 - `GET /v1/dictionary` returns the shared metric vocabulary and timing/accounting
-  boundaries (`decode_rate`, `peak_memory`, `smoke`, etc.).
-- `GET /v1/measurements` queries cross-run measurements by `metric`, `target_id`,
-  `model`, `memory_pool`, `release_digest`, `task_id`, `proposal_id`, and `limit`,
-  returning each row's `report_sha256` and `report_pointer`.
+  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `whole_request_latency`,
+  `peak_memory`, etc.).
+- `GET /v1/measurements` queries cross-run measurements by `metric`,
+  `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
+  `boundary`, `aggregation`, `target_id`, `model`, `memory_pool`,
+  `release_digest`, `task_id`, `run_id`, and `limit`, returning each row's
+  `report_sha256` and `report_pointer`.
 - `POST /v1/measurements/rebuild` deterministically rebuilds the SQLite index from
   the Factory store (`factory_home`).
 
-In `spark_command_adapter.py`, `peak_memory` is measured from the container's
-cgroup v2 (`memory.peak`, fallback `memory.current` / `docker stats`) and emitted
-with accounting boundary `container_cgroup_memory_peak` and `memory_pool: null`
-so queries filtering `memory_pool=gpu` never conflate container cgroup memory.
+In `spark_command_adapter.py`:
+- A versioned JSON attachment `measurement-record.json`
+  (`factory.lab-measurement-record/1`) is emitted per run with run-level context
+  (`model`, `hardware`, `environment`, `protocol`, `baseline`, `outcome`) and
+  per-measurement `timing_source`, `boundary`, `aggregation`, `sample_count`,
+  `measurement_status`, and `report_pointer`.
+- Simulated failures emit `measurement_status: "simulated"` with `value: null`
+  (no `0` / `9999` placeholder numbers) and place the measure test in `not_run`.
+- `ttft_ms` distinguishes server `timings.prompt_ms` (`unified_metric: ttft`)
+  from client whole-request fallback (`unified_metric: whole_request_latency`).
+- `peak_memory` is measured from the container's cgroup v2 (`memory.peak`,
+  fallback `memory.current` / `docker stats`) and emitted with accounting boundary
+  `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
+  `memory_pool=gpu` never conflate container cgroup memory.
 
 To provision additional Spark nodes with the M2 mailbox and command agent
 (three role tokens, `sg docker`, and `FACTORY_LAB_BLOB_CACHE`), run

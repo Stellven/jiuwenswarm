@@ -64,7 +64,7 @@ Environment=PYTHONPATH=${REPO_DIR}
 Environment=FACTORY_LAB_TOKEN_FILE=%h/.config/lab-loop/lab.token
 Environment=FACTORY_LAB_BLOB_CACHE=%h/.local/state/lab-loop/blobs
 Environment=FACTORY_LAB_HTTP_TIMEOUT=300
-ExecStart=/usr/bin/sg docker -c '${PYTHON_BIN} -u -m jiuwenswarm.factory.lab_agent --mailbox http://${BIND_IP}:${PORT} --lab ${TARGET_ID} --profile spark-gb10 --state %h/.local/state/lab-loop/agent serve --adapter command --interval 3 --command "${PYTHON_BIN} ${ADAPTER_SCRIPT} {package} {output} {payloads}"'
+ExecStart=/usr/bin/sg docker -c '${PYTHON_BIN} -u -m jiuwenswarm.factory.lab_agent --mailbox http://${BIND_IP}:${PORT} --lab ${TARGET_ID} --profile spark-gb10 --state %h/.local/state/lab-loop/agent serve --adapter command --interval 3 --command "${PYTHON_BIN} ${ADAPTER_SCRIPT} {package} {output} {payloads}" --recover-command "${PYTHON_BIN} ${ADAPTER_SCRIPT} --recover {request_id}"'
 Restart=on-failure
 RestartSec=3
 

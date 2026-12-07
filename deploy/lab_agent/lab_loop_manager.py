@@ -61,60 +61,77 @@ SHARED_VOCABULARY = {
     "decode": {
         "unified_term": "decode_rate",
         "default_unit": "tokens/s",
+        "default_timing_source": "client_stream_tokens",
         "default_boundary": "client_stream_first_to_last_token",
         "default_memory_pool": None,
     },
     "decode_rate": {
         "unified_term": "decode_rate",
         "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.predicted_per_second",
         "default_boundary": "server_decode_after_first_token",
         "default_memory_pool": None,
     },
     "decode_tokens_per_second": {
         "unified_term": "decode_rate",
         "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.predicted_per_second",
         "default_boundary": "server_decode_after_first_token",
         "default_memory_pool": None,
     },
     "prefill": {
         "unified_term": "prefill_rate",
         "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.prompt_per_second",
         "default_boundary": "server_prompt_eval",
         "default_memory_pool": None,
     },
     "prefill_rate": {
         "unified_term": "prefill_rate",
         "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.prompt_per_second",
         "default_boundary": "server_prompt_eval",
         "default_memory_pool": None,
     },
     "prefill_tokens_per_second": {
         "unified_term": "prefill_rate",
         "default_unit": "tokens/s",
+        "default_timing_source": "server_timings.prompt_per_second",
         "default_boundary": "server_prompt_eval",
         "default_memory_pool": None,
     },
     "ttft": {
         "unified_term": "ttft",
         "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
         "default_boundary": "server_prompt_eval_ms",
         "default_memory_pool": None,
     },
     "ttft_ms": {
         "unified_term": "ttft",
         "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
         "default_boundary": "server_prompt_eval_ms",
         "default_memory_pool": None,
     },
     "client_ttft_ms": {
         "unified_term": "ttft",
         "default_unit": "ms",
+        "default_timing_source": "client_stream_first_token",
         "default_boundary": "client_request_to_first_token",
+        "default_memory_pool": None,
+    },
+    "whole_request_latency": {
+        "unified_term": "whole_request_latency",
+        "default_unit": "ms",
+        "default_timing_source": "client_whole_request_fallback",
+        "default_boundary": "client_whole_request_elapsed_ms",
         "default_memory_pool": None,
     },
     "peak_memory": {
         "unified_term": "peak_memory",
         "default_unit": "bytes",
+        "default_timing_source": "container_cgroup_v2",
         "default_boundary": "container_cgroup_memory_peak",
         "default_memory_pool": None,
     },
@@ -148,15 +165,23 @@ class MeasurementIndex:
 
     def _init_schema(self):
         with self._lock, self._connect() as db:
+            cols = {row[1]: row for row in db.execute("PRAGMA table_info(measurements)").fetchall()}
+            required_cols = {"timing_source", "aggregation", "sample_count", "measurement_status"}
+            if cols and (not required_cols.issubset(cols) or cols.get("value", (None, None, None, 0))[3] == 1):
+                db.execute("DROP TABLE measurements")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS measurements (
                     id TEXT PRIMARY KEY,
                     unified_metric TEXT NOT NULL,
                     original_metric TEXT NOT NULL,
-                    value REAL NOT NULL,
+                    value REAL,
                     unit TEXT NOT NULL,
+                    timing_source TEXT,
                     boundary TEXT,
                     memory_pool TEXT,
+                    aggregation TEXT,
+                    sample_count INTEGER,
+                    measurement_status TEXT NOT NULL DEFAULT 'measured',
                     arm TEXT NOT NULL,
                     test_id TEXT NOT NULL,
                     workload TEXT,
@@ -185,6 +210,7 @@ class MeasurementIndex:
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_unified ON measurements(unified_metric, workload, model, hardware)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_req ON measurements(request_id, factory_run_id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_pool ON measurements(unified_metric, memory_pool, boundary)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_meas_status ON measurements(unified_metric, measurement_status, boundary)")
 
     def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
         report_aid = f"{request_id}:report.json"
@@ -222,6 +248,7 @@ class MeasurementIndex:
 
         supporting_files = []
         telemetry = {}
+        measurement_record = {}
         with sqlite3.connect(self.factory_home / "factory.sqlite") as fdb:
             frows = fdb.execute(
                 "SELECT artifact_id, sha256, size, media_type, location FROM artifacts WHERE task_id=? AND artifact_id LIKE ?",
@@ -235,59 +262,143 @@ class MeasurementIndex:
                     telemetry = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
                 except Exception:
                     telemetry = {}
+            elif fname == "measurement-record.json":
+                try:
+                    rec_doc = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
+                    if isinstance(rec_doc, dict) and rec_doc.get("schema") == "factory.lab-measurement-record/1":
+                        measurement_record = rec_doc
+                except Exception:
+                    measurement_record = {}
 
         semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
         exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
-        model = telemetry.get("model") or exec_info.get("pack_dir_mounted") or ((contract_doc.get("subject") or {}).get("model") or {}).get("name")
+        run_ctx = measurement_record.get("run_context") if isinstance(measurement_record.get("run_context"), dict) else {}
+        model = run_ctx.get("model") or telemetry.get("model") or exec_info.get("pack_dir_mounted") or ((contract_doc.get("subject") or {}).get("model") or {}).get("name")
         env_parts = [exec_info.get("execution_mode"), telemetry.get("host"), exec_info.get("image_id", "")[:19] if exec_info.get("image_id") else None]
-        environment = "|".join([p for p in env_parts if p]) or ((body.get("setup") or {}).get("runner")) or None
+        environment = run_ctx.get("environment") or "|".join([p for p in env_parts if p]) or ((body.get("setup") or {}).get("runner")) or None
+        if run_ctx.get("baseline") is not None:
+            baseline = run_ctx.get("baseline")
         workload_tool = ((contract_doc.get("workload") or {}).get("tool")) or ""
 
         count = 0
         recorded_at = envelope.get("at") or utc_now()
-        for idx, row in enumerate(body.get("results") or []):
+        supporting_files_json = json.dumps(supporting_files, sort_keys=True)
+        body_results = body.get("results") or []
+
+        def _upsert_row(
+            row_id: str, unified: str, orig_metric: str, val: float | None, unit: str,
+            timing_source: str | None, boundary: str | None, memory_pool: str | None,
+            aggregation: str | None, sample_count: int, measurement_status: str,
+            arm: str, test_id: str, workload: str | None, pointer: str, samples_obj,
+        ):
+            db.execute(
+                """
+                INSERT OR REPLACE INTO measurements (
+                    id, unified_metric, original_metric, value, unit, timing_source, boundary, memory_pool,
+                    aggregation, sample_count, measurement_status,
+                    arm, test_id, workload, model, hardware, target_id, target_profile,
+                    environment, protocol, baseline, engine_revision, release_digest,
+                    admitted_release_digest, launch_digest, outcome, factory_run_id,
+                    task_id, request_id, report_sha256, report_pointer,
+                    supporting_files_json, samples_json, recorded_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
+                    aggregation, sample_count, measurement_status,
+                    arm, test_id, workload, model, hardware,
+                    target_id, target_profile, environment, protocol, baseline, engine_rev,
+                    release_digest, admitted_release_digest, launch_digest, body.get("outcome"),
+                    f_run_id, task_id, request_id, report_sha, pointer,
+                    supporting_files_json,
+                    json.dumps(samples_obj) if samples_obj is not None else None,
+                    recorded_at,
+                ),
+            )
+
+        rec_entries = measurement_record.get("measurements")
+        if isinstance(rec_entries, list) and rec_entries:
+            for rec in rec_entries:
+                if not isinstance(rec, dict) or not rec.get("original_metric"):
+                    continue
+                orig_metric = str(rec["original_metric"])
+                vocab = SHARED_VOCABULARY.get(orig_metric, {})
+                unified = str(rec.get("unified_metric") or vocab.get("unified_term") or orig_metric)
+                unit = str(rec.get("unit") or vocab.get("default_unit") or "unit")
+                m_status = str(rec.get("measurement_status") or "measured")
+                raw_val = rec.get("value")
+                val = float(raw_val) if (m_status == "measured" and isinstance(raw_val, (int, float))) else None
+                timing_source = rec.get("timing_source")
+                boundary = rec.get("boundary")
+                memory_pool = rec.get("memory_pool") if "memory_pool" in rec else vocab.get("default_memory_pool")
+                aggregation = rec.get("aggregation")
+                sample_count = int(rec.get("sample_count") or 0)
+                arm = str(rec.get("arm") or "")
+                test_id = str(rec.get("test_id") or "")
+                workload = rec.get("workload")
+                pointer = str(rec.get("report_pointer") or "")
+                samples_obj = None
+                if pointer.startswith("/body/results/"):
+                    try:
+                        r_idx = int(pointer.rsplit("/", 1)[-1])
+                        if 0 <= r_idx < len(body_results) and isinstance(body_results[r_idx], dict):
+                            samples_obj = body_results[r_idx].get("samples")
+                    except (ValueError, IndexError):
+                        samples_obj = None
+                    row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
+                else:
+                    row_id = hashlib.sha256(
+                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
+                    ).hexdigest()[:32]
+                _upsert_row(
+                    row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
+                    aggregation, sample_count, m_status, arm, test_id, workload, pointer, samples_obj,
+                )
+                count += 1
+            return count
+
+        is_legacy_sim = exec_info.get("execution_mode") == "simulated_failure"
+        for idx, row in enumerate(body_results):
             if not isinstance(row, dict) or "metric" not in row:
                 continue
             orig_metric = str(row["metric"])
-            val = row.get("value")
-            if val is None and isinstance(row.get("samples"), list) and row["samples"]:
-                val = row["samples"][0]
-            if not isinstance(val, (int, float)):
+            raw_val = row.get("value")
+            if raw_val is None and isinstance(row.get("samples"), list) and row["samples"]:
+                raw_val = row["samples"][0]
+            if not is_legacy_sim and not isinstance(raw_val, (int, float)):
                 continue
 
             sem = semantics_map.get(orig_metric) if isinstance(semantics_map.get(orig_metric), dict) else {}
             vocab = SHARED_VOCABULARY.get(orig_metric, {})
             unified = sem.get("unified_term") or vocab.get("unified_term") or orig_metric
             unit = str(row.get("unit") or sem.get("unit") or vocab.get("default_unit") or "unit")
-            boundary = sem.get("boundary") or vocab.get("default_boundary")
             memory_pool = sem.get("memory_pool") if "memory_pool" in sem else vocab.get("default_memory_pool")
+            samples_list = row.get("samples") if isinstance(row.get("samples"), list) else None
+
+            if is_legacy_sim:
+                m_status = "simulated"
+                val = None
+                timing_source = None
+                boundary = None
+                aggregation = None
+                sample_count = 0
+                samples_list = None
+            else:
+                m_status = "measured"
+                val = float(raw_val)
+                timing_source = sem.get("timing_source") or vocab.get("default_timing_source")
+                boundary = sem.get("boundary") or vocab.get("default_boundary")
+                sample_count = len(samples_list) if samples_list is not None else 1
+                aggregation = row.get("statistic") or ("max" if orig_metric == "peak_memory" else ("single" if sample_count == 1 else "median"))
 
             req_tag = row.get("request") or ""
             workload = f"{workload_tool}:{req_tag}" if workload_tool and req_tag else (req_tag or workload_tool or None)
             pointer = f"/body/results/{idx}"
             row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
-
-            db.execute(
-                """
-                INSERT OR REPLACE INTO measurements (
-                    id, unified_metric, original_metric, value, unit, boundary, memory_pool,
-                    arm, test_id, workload, model, hardware, target_id, target_profile,
-                    environment, protocol, baseline, engine_revision, release_digest,
-                    admitted_release_digest, launch_digest, outcome, factory_run_id,
-                    task_id, request_id, report_sha256, report_pointer,
-                    supporting_files_json, samples_json, recorded_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    row_id, unified, orig_metric, float(val), unit, boundary, memory_pool,
-                    str(row.get("arm") or ""), str(row.get("test_id") or ""), workload, model, hardware,
-                    target_id, target_profile, environment, protocol, baseline, engine_rev,
-                    release_digest, admitted_release_digest, launch_digest, body.get("outcome"),
-                    f_run_id, task_id, request_id, report_sha, pointer,
-                    json.dumps(supporting_files, sort_keys=True),
-                    json.dumps(row["samples"]) if "samples" in row else None,
-                    recorded_at,
-                ),
+            _upsert_row(
+                row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
+                aggregation, sample_count, m_status,
+                str(row.get("arm") or ""), str(row.get("test_id") or ""), workload, pointer, samples_list,
             )
             count += 1
         return count
@@ -334,7 +445,15 @@ class MeasurementIndex:
         if metric:
             clauses.append("(unified_metric = ? OR original_metric = ?)")
             args.extend([metric, metric])
-        for col in ("boundary", "memory_pool", "workload", "model", "hardware", "target_id", "target_profile", "protocol", "baseline", "outcome", "request_id", "task_id"):
+        m_status = params.get("measurement_status") or params.get("status")
+        if m_status:
+            clauses.append("measurement_status = ?")
+            args.append(m_status)
+        for col in (
+            "timing_source", "boundary", "memory_pool", "aggregation", "arm", "workload",
+            "model", "hardware", "target_id", "target_profile", "protocol", "baseline",
+            "outcome", "request_id", "task_id", "release_digest",
+        ):
             if col in params and params[col] != "":
                 clauses.append(f"{col} = ?")
                 args.append(params[col])
