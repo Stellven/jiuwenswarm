@@ -38,7 +38,7 @@ def make_plan(root, label, conflicting_limits):
     ir = {'format':'factory.plan-ir/1', 'preflight':[], 'steps':[
         dict(id='build_candidate',kind='build',objective='Build the pinned image.',depends_on=[]), deliver]}
     if conflicting_limits:
-        deliver['limits'] = {'turns':4}
+        deliver['limits'] = {'turns':3 if label == 'transfer' else 4}
         ir['limits'] = {'deliver':{'turns':8}}
 
     async def invoke(prompt, system):
@@ -91,8 +91,8 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     monkeypatch.setenv('FACTORY_PLANNER_RELEASES', str(releases))
     planner_versions.initialize(releases)
     cases = {}
-    for role in ('defect', 'control'):
-        folder = make_plan(tmp_path/'plans',role,role=='defect')
+    for role in ('defect', 'transfer', 'control'):
+        folder = make_plan(tmp_path/'plans',role,role!='control')
         home = tmp_path/role
         handoff = scheduler_handoff.ingest_graph_for_scheduler(folder/'graph.json',home,mode='rehearse')
         cases[role] = dict(home=str(home), planner_root=str(folder.parent), run_id=handoff['run_id'])
@@ -117,18 +117,22 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     git('add', '--', planner_versions.SOURCE_PATH)
     git('-c', 'user.name=Trial', '-c', 'user.email=trial@localhost', 'commit', '--quiet', '-m', 'Test candidate')
     settings = dict(cases, python=sys.executable,
-                    limits=dict(per_case=1, per_day=1, timeout_ms=60000, context_bytes=240000))
+                    limits=dict(per_case=1, per_day=None, timeout_ms=60000, context_bytes=240000))
+    assert trial['run'](dict(cases, expected_identity=parent['identity'], attempt_id='noop'),
+                        'compare', source.encode())['status'] == 'rejected'
+    install_recorded_proposer(tmp_path, monkeypatch, source, candidate.decode())
     if proposal == 'pinned_commit':
         settings.update(candidate_checkout=str(checkout), candidate_revision=git('rev-parse','HEAD'))
     else:
         settings['limits'].update(per_case=None, per_day=None)
-        first_edit = source.replace(old, old + '  # Retain the declared limit.')
-        install_recorded_proposer(tmp_path, monkeypatch, source, first_edit)
+        first_edit = source.replace(old, '                    values[field] = max(5, min(values.get(field, value), value))')
+        install_recorded_proposer(tmp_path, monkeypatch, source, first_edit, revise=True)
         rejected, _ = service_tick(settings, tmp_path/'journal')
-        assert rejected['status'] == 'rejected'
+        assert rejected['status'] == 'rejected', rejected
+        assert rejected['feedback'] == 'Honor tighter explicit ceilings.'
         paused, _ = service_tick(settings, tmp_path/'journal', decision={'limit': 1})
         assert paused['status'] == 'no_attempt'
-        install_recorded_proposer(tmp_path, monkeypatch, first_edit, candidate.decode())
+        install_recorded_proposer(tmp_path, monkeypatch, first_edit, candidate.decode(), check_feedback=True)
     decision = {'limit': None} if proposal == 'recorded_model_reply' else None
     result, events = service_tick(settings, tmp_path/'journal', decision=decision)
     assert result['status'] == 'admitted', result
@@ -153,7 +157,7 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     assert planner_versions.source_for(releases,graph['compiler_version'])==candidate
 
 
-def install_recorded_proposer(directory, monkeypatch, source, candidate):
+def install_recorded_proposer(directory, monkeypatch, source, candidate, revise=False, check_feedback=False):
     path = planner_versions.SOURCE_PATH
     patch = ''.join(difflib.unified_diff(source.splitlines(True), candidate.splitlines(True),
                                          fromfile='a/'+path, tofile='b/'+path))
@@ -161,14 +165,35 @@ def install_recorded_proposer(directory, monkeypatch, source, candidate):
                     prediction='Select the tighter declared ceiling.',
                     disproved_if='The corrected graph still permits eight turns.',
                     patch=f'diff --git a/{path} b/{path}\n'+patch)
-    reply = dict(type='item.completed', item=dict(type='agent_message', text=json.dumps(proposal)))
-    usage = dict(type='turn.completed', usage=dict(input_tokens=10, cached_input_tokens=0, output_tokens=5))
+    if check_feedback:
+        before, = (line for line in source.splitlines() if 'values[field] = max(5,' in line)
+        after, = (line for line in candidate.splitlines() if 'values[field] = min(values.get(' in line)
+        proposal.pop('patch')
+        proposal['edits'] = [dict(before=before, after=after)]
+    review = dict(decision='revise' if revise else 'admit', case='transfer', node='deliver',
+                  field='node_limits', cause='The independent delivery contract changes its turn ceiling.',
+                  feedback='Honor tighter explicit ceilings.')
     executable = directory/'recorded-codex'
-    executable.write_text(
-        '#!'+sys.executable+'\nimport json, sys\n'
-        "if sys.argv[1:] == ['login', 'status']:\n    print('Logged in using ChatGPT')\n"
-        "else:\n    prompt = json.load(sys.stdin)\n    assert prompt['planning_inputs']['ir']\n"
-        '    print('+repr(json.dumps(reply))+')\n    print('+repr(json.dumps(usage))+')\n')
+    program = f"""#!{sys.executable}
+import json, sys
+if sys.argv[1:] == ['login', 'status']:
+    print('Logged in using ChatGPT')
+else:
+    prompt = json.load(sys.stdin)
+    if prompt.get('role') == 'independent_planner_admission':
+        cases = prompt['evidence']['cases']
+        assert 'node_limits' in cases['transfer']['changes']['deliver']
+        assert cases['control']['changes'] == {{}}
+        reply = {review!r}
+    else:
+        assert prompt['planning_inputs']['ir']
+        if {check_feedback!r}:
+            assert any(item.get('feedback') == 'Honor tighter explicit ceilings.' for item in prompt['previous_attempts'])
+        reply = {proposal!r}
+    print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', text=json.dumps(reply)))))
+    print(json.dumps(dict(type='turn.completed', usage=dict(input_tokens=10, cached_input_tokens=0, output_tokens=5))))
+"""
+    executable.write_text(program)
     executable.chmod(0o700)
     monkeypatch.setenv('RSI_CODEX_BIN', str(executable))
 

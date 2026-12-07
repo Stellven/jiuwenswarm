@@ -96,7 +96,7 @@ Rules:
 - **A Planner that keeps adding bad workflows is the target.** When at least 3 workflows the Planner added fail the Verifier within their first 5 uses (`proposed`), the opportunity is on the Planner's CC, not on the entries one by one.
 - **One change per session** still holds: the Planner's CC, the plan policy, or one library workflow.
 
-For a defect observable in the generated task graph, use local planner admission v1. The Factory's accepted input and scheduler correction freeze the expected change. Run the parent and candidate compiler on the same model-produced Plan IR, TaskInput, catalog and selection. The host performs the normal static checks and TLC proof. The candidate must correct the specified node and preserve the other node contracts and a distinct control graph. A passing local receipt authorizes the Factory to activate that compiler for new planning runs. This is evidence of graph correctness. Claims about engine performance still require a Factory experiment.
+A single applied correction can motivate a general compiler change. Give the proposer the original planning inputs, the reason for the correction and feedback from previous edits. Freeze the active compiler and at least one independent TaskInput before proposal. An archived workload or a prospective scenario with recorded provenance can supply the independent input. Run both compilers on the same inputs for each case. An independent admission agent examines the implementation and concrete graph changes. Any meaningful improvement on an independent task qualifies if the tested graphs pass static checks and TLC and the other cases show no material regression. Equivalent wording, alternate valid DAGs and harmless changes are acceptable.
 
 ### Observation points
 

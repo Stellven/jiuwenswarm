@@ -88,7 +88,7 @@ Beyond the key features, a child that helps one workload may hurt another. Each 
 
 ## Admission
 
-For the scoped planner compiler in local planner admission v1, the passing comparison in section 5 is sufficient for admission and activation. The Factory atomically records the compiler digest, parent, evidence receipt and active generation. A concurrent parent change invalidates the proposal. Existing runs retain their selected compiler. Rollback records a new generation selecting the previous compiler. This local route replaces the hidden component and fresh-engine stages below for graph correctness.
+For the local planner compiler, a passing cross-run comparison and an independent admission decision authorize activation. The reviewer cites the changed node and field on an independent task and explains its benefit. When revision is needed, RSI retains the candidate, cause and actionable feedback for the next edit. Factory atomically records the compiler digest, parent, evidence and generation. A concurrent change to the active compiler invalidates the proposal. New plans select the admitted version. Existing runs retain their pins. The same review can authorize restoring a prior compiler.
 
 RSI admits. When a session ends `QUALIFIED` with the referee's signed evidence, the critic review passed and no guard is crossed, RSI writes the admission for the child itself. This holds for all three factory targets: a CC version, a verifier (check bundle) version and a Planner version, which includes a library workflow version. No owner sign-off sits between qualification and admission, with one exception: a verifier change that loosens the Verifier is admitted only after a human approves it (section 5). RSI's own skills and code follow section 8.
 
