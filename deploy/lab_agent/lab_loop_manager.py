@@ -30,6 +30,7 @@ import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import math
 import os
@@ -50,8 +51,20 @@ from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for
-from jiuwenswarm.factory.lab_manager import LabManager
+from jiuwenswarm.factory.lab_manager import LabManager, package_run_id
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
+
+
+def _derive_request_id(task_id: str, package_id: str, idem_key: str, run_id: str | None = None) -> str:
+    """Derive request_id compatible with both M2 and run-aware PR #83 request_id_for()."""
+    if run_id is not None:
+        try:
+            params = inspect.signature(request_id_for).parameters
+            if "run_id" in params:
+                return request_id_for(task_id, package_id, idem_key, run_id=run_id)
+        except (TypeError, ValueError):
+            pass
+    return request_id_for(task_id, package_id, idem_key)
 
 
 class TargetConfigError(ValueError):
@@ -438,13 +451,16 @@ def _resolve_physical_device_id(
     body: dict,
     target_id: str,
     target_profile: str,
-) -> str:
-    """Resolve one stable physical-device ID matching the report attachment while keeping Lab routing in target_id."""
+) -> str | None:
+    """Resolve one stable physical-device ID without falling back to routing names (target_id/target_profile)."""
+    setup_text = str((body.get("sections") or {}).get("setup") or "")
+    m_phys = re.search(r"\bphysical_device_id=([^\s,;]+)", setup_text)
     for candidate in (
         run_ctx.get("physical_device_id"),
         run_ctx.get("hardware"),
         telemetry.get("physical_device_id"),
         telemetry.get("hardware"),
+        m_phys.group(1) if m_phys else None,
     ):
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
@@ -454,16 +470,12 @@ def _resolve_physical_device_id(
         host_clean = host.strip()
         return f"{host_clean}/{target_profile}" if target_profile else host_clean
 
-    setup_text = str((body.get("sections") or {}).get("setup") or "")
-    m_phys = re.search(r"\bphysical_device_id=([^\s,;]+)", setup_text)
-    if m_phys:
-        return m_phys.group(1).strip()
     m_host = re.search(r"\bhost=([^\s,;]+)", setup_text)
     if m_host:
         host_clean = m_host.group(1).strip()
         return f"{host_clean}/{target_profile}" if target_profile else host_clean
 
-    return f"{target_id}/{target_profile}" if target_id and target_profile else (target_id or target_profile)
+    return None
 
 
 def utc_now() -> str:
@@ -686,7 +698,7 @@ class MeasurementIndex:
                     row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
                 else:
                     row_id = hashlib.sha256(
-                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
+                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{test_id}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
                     ).hexdigest()[:32]
                 _upsert_row(
                     row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
@@ -1400,14 +1412,9 @@ class NSparkLabManager:
             normalized.append({"id": diag_id, "params": merged_params})
         return normalized
 
-    def list_experiments(self, *, include_completed: bool = False) -> dict:
+    def list_experiments(self, *, include_completed: bool = False, include_deliveries: bool = False) -> dict:
         with self._lock:
             all_runs = [self.run(run_id) for run_id in self.runs]
-            active_deliveries = []
-            for tid, view in self.delivery_views.items():
-                for row in view.get("pending") or []:
-                    if row.get("state") not in TERMINAL:
-                        active_deliveries.append(dict(row, target_id=tid))
         active_runs = sorted(
             [r for r in all_runs if r and r.get("state") not in TERMINAL],
             key=lambda r: (r.get("created_at") or "", r.get("run_id") or ""),
@@ -1416,10 +1423,17 @@ class NSparkLabManager:
             "schema": "lab-loop.experiments/1",
             "active_experiments": active_runs,
             "active_count": len(active_runs),
-            "active_deliveries": active_deliveries,
+            "active_deliveries_authorized": bool(include_deliveries),
             "optional_diagnostics": self.list_optional_diagnostics(),
             "submit_endpoint": "POST /v1/experiments",
         }
+        if include_deliveries:
+            queue_snapshot = self.list_delivery_queue()
+            result["active_deliveries"] = [
+                row for row in queue_snapshot.get("deliveries") or []
+                if row.get("state") not in TERMINAL
+            ]
+            result["unavailable_targets"] = list(queue_snapshot.get("unavailable_targets") or [])
         if include_completed:
             completed_runs = sorted(
                 [r for r in all_runs if r and r.get("state") in TERMINAL],
@@ -1663,8 +1677,10 @@ class NSparkLabManager:
         )
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
+        composed_pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + package_id).decode("utf-8"))
+        pkg_run_id = package_run_id(composed_pkg)
 
-        request_id = request_id_for(task_id, package_id, record["idem_key"])
+        request_id = _derive_request_id(task_id, package_id, record["idem_key"], pkg_run_id)
         with self._changed:
             self.req_to_target[request_id] = target_id
             self._update_run(record["run_id"], package_id=package_id, release_digest=release_digest,
@@ -1677,10 +1693,17 @@ class NSparkLabManager:
             if not record.get("package_id"):
                 self._prepare(record, store, mgr)
                 record = self.run(run_id)
-            mgr.send(task_id, record["package_id"], record["idem_key"])
-        # Even if Spark ran fast enough to report during publication, leave result
-        # collection to the independent collector.
-        self._update_run(run_id, state="requested", error=None)
+            sent = mgr.send(task_id, record["package_id"], record["idem_key"])
+        published_request_id = (sent or {}).get("request_id") or record.get("request_id")
+        with self._changed:
+            prior_req_id = record.get("request_id")
+            if published_request_id:
+                if prior_req_id and prior_req_id != published_request_id and self.req_to_target.get(prior_req_id) == target_id:
+                    self.req_to_target.pop(prior_req_id, None)
+                self.req_to_target[published_request_id] = target_id
+            # Even if Spark ran fast enough to report during publication, leave result
+            # collection to the independent collector.
+            self._update_run(run_id, request_id=published_request_id, state="requested", error=None)
 
     def _collect_experiment(self, record):
         run_id, task_id, target_id, request_id = (
@@ -2103,7 +2126,11 @@ def make_handler(manager: NSparkLabManager):
                     if path == "/v1/experiments":
                         qs = urllib.parse.parse_qs(parsed.query)
                         inc = (qs.get("include_completed", ["false"])[-1] or "").lower() in ("1", "true", "yes")
-                        self._send_json(200, manager.list_experiments(include_completed=inc))
+                        role = manager.auth_role(self.headers.get("Authorization", ""))
+                        self._send_json(200, manager.list_experiments(
+                            include_completed=inc,
+                            include_deliveries=(role == "factory"),
+                        ))
                         return
                     if path == "/v1/diagnostics":
                         self._send_json(200, {

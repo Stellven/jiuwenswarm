@@ -53,18 +53,24 @@ def resolve_physical_device_id(target_profile: str) -> str:
     return f"{host}/{target_profile}" if target_profile else host
 
 
-def _resolve_stream_flag(contract_doc: dict, loop_ext: dict) -> bool:
-    """Honor stream: true from factory.lab-loop extension, workload request params, or measurement protocol."""
+_DEFAULT_PROMPTS = [
+    "Explain in two concise sentences what KV cache does in LLM inference.",
+    "What is 17 * 23? Answer with the number and a short verification.",
+    "List three primary bottlenecks during autoregressive token decoding on GPU.",
+]
+
+MAX_ERROR_BODY_BYTES = 8 * 1024
+MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
+MAX_SSE_LINE_BYTES = 256 * 1024
+MAX_SSE_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_RETAINED_CONTENT_CHARS = 65536
+
+
+def _resolve_stream_default(contract_doc: dict, loop_ext: dict) -> bool:
+    """Resolve workload/extension-level default stream setting (extension -> workload defaults -> protocol)."""
     if "stream" in loop_ext:
         return bool(loop_ext["stream"])
     workload = contract_doc.get("workload") if isinstance(contract_doc.get("workload"), dict) else {}
-    for req in workload.get("requests") or []:
-        if isinstance(req, dict):
-            params = req.get("params") if isinstance(req.get("params"), dict) else {}
-            if "stream" in params:
-                return bool(params["stream"])
-            if "stream" in req:
-                return bool(req["stream"])
     w_params = workload.get("params") if isinstance(workload.get("params"), dict) else {}
     if "stream" in w_params:
         return bool(w_params["stream"])
@@ -74,45 +80,124 @@ def _resolve_stream_flag(contract_doc: dict, loop_ext: dict) -> bool:
     return False
 
 
-def _resolve_n_predict(contract_doc: dict, loop_ext: dict) -> int:
+def _resolve_n_predict_default(contract_doc: dict, loop_ext: dict) -> int:
+    """Resolve workload/extension-level default n_predict (extension -> workload defaults -> 32)."""
     if loop_ext.get("n_predict") is not None:
         return int(loop_ext["n_predict"])
     workload = contract_doc.get("workload") if isinstance(contract_doc.get("workload"), dict) else {}
-    for req in workload.get("requests") or []:
-        if isinstance(req, dict):
-            params = req.get("params") if isinstance(req.get("params"), dict) else {}
-            for key in ("n_predict", "max_new_tokens"):
-                if params.get(key) is not None:
-                    return int(params[key])
-                if req.get(key) is not None:
-                    return int(req[key])
+    w_params = workload.get("params") if isinstance(workload.get("params"), dict) else {}
+    for key in ("n_predict", "max_new_tokens"):
+        if w_params.get(key) is not None:
+            return int(w_params[key])
     return 32
 
 
-def _resolve_prompts(contract_doc: dict, loop_ext: dict) -> list[str]:
+def _resolve_request_prompts(req: dict | None, req_id: str | None, loop_ext: dict) -> list[str]:
+    by_req = loop_ext.get("prompts_by_request")
+    if req_id and isinstance(by_req, dict) and req_id in by_req:
+        val = by_req[req_id]
+        if isinstance(val, list) and val:
+            return [str(p) for p in val]
+        if isinstance(val, str) and val.strip():
+            return [val]
+    if isinstance(req, dict):
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        if isinstance(params.get("prompts"), list) and params["prompts"]:
+            return [str(p) for p in params["prompts"]]
+        if isinstance(params.get("prompt"), str) and params["prompt"].strip():
+            return [params["prompt"]]
+        if isinstance(req.get("prompt"), str) and req["prompt"].strip():
+            return [req["prompt"]]
     if isinstance(loop_ext.get("prompts"), list) and loop_ext["prompts"]:
         return [str(p) for p in loop_ext["prompts"]]
     if isinstance(loop_ext.get("prompt"), str) and loop_ext["prompt"].strip():
         return [loop_ext["prompt"]]
+    return list(_DEFAULT_PROMPTS)
+
+
+def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -> list[dict]:
+    """Resolve per-request execution plans: extension override -> request params -> workload defaults."""
+    stream_default = _resolve_stream_default(contract_doc, loop_ext)
+    n_predict_default = _resolve_n_predict_default(contract_doc, loop_ext)
+    has_ext_stream = "stream" in loop_ext
+    has_ext_n_predict = loop_ext.get("n_predict") is not None
+
     workload = contract_doc.get("workload") if isinstance(contract_doc.get("workload"), dict) else {}
-    found: list[str] = []
-    for req in workload.get("requests") or []:
-        if not isinstance(req, dict):
+    raw_requests = [r for r in (workload.get("requests") or []) if isinstance(r, dict)]
+    req_by_id: dict[str, dict] = {}
+    ordered_ids: list[str] = []
+    for idx, req in enumerate(raw_requests):
+        rid = str(req.get("id") or f"req-{idx}")
+        req_by_id[rid] = req
+        if rid not in ordered_ids:
+            ordered_ids.append(rid)
+
+    for test in (lab_task.get("tests") or []):
+        if not isinstance(test, dict):
             continue
-        params = req.get("params") if isinstance(req.get("params"), dict) else {}
-        if isinstance(params.get("prompts"), list) and params["prompts"]:
-            found.extend(str(p) for p in params["prompts"])
-        elif isinstance(params.get("prompt"), str) and params["prompt"].strip():
-            found.append(params["prompt"])
-        elif isinstance(req.get("prompt"), str) and req["prompt"].strip():
-            found.append(req["prompt"])
-    if found:
-        return found
-    return [
-        "Explain in two concise sentences what KV cache does in LLM inference.",
-        "What is 17 * 23? Answer with the number and a short verification.",
-        "List three primary bottlenecks during autoregressive token decoding on GPU.",
-    ]
+        for rid in (test.get("requests") or []):
+            if rid is not None and str(rid) not in ordered_ids:
+                ordered_ids.append(str(rid))
+
+    if not ordered_ids:
+        return [{
+            "request_id": None,
+            "prompts": _resolve_request_prompts(None, None, loop_ext),
+            "stream": stream_default,
+            "n_predict": n_predict_default,
+        }]
+
+    plans: list[dict] = []
+    for rid in ordered_ids:
+        req = req_by_id.get(rid)
+        params = req.get("params") if isinstance(req, dict) and isinstance(req.get("params"), dict) else {}
+        if has_ext_stream:
+            req_stream = bool(loop_ext["stream"])
+        elif "stream" in params:
+            req_stream = bool(params["stream"])
+        elif isinstance(req, dict) and "stream" in req:
+            req_stream = bool(req["stream"])
+        else:
+            req_stream = stream_default
+
+        req_n_predict = n_predict_default
+        if has_ext_n_predict:
+            req_n_predict = int(loop_ext["n_predict"])
+        else:
+            for key in ("n_predict", "max_new_tokens"):
+                if params.get(key) is not None:
+                    req_n_predict = int(params[key])
+                    break
+                if isinstance(req, dict) and req.get(key) is not None:
+                    req_n_predict = int(req[key])
+                    break
+
+        plans.append({
+            "request_id": rid,
+            "prompts": _resolve_request_prompts(req, rid, loop_ext),
+            "stream": req_stream,
+            "n_predict": req_n_predict,
+        })
+    return plans
+
+
+def _resolve_stream_flag(contract_doc: dict, loop_ext: dict) -> bool:
+    """Return True if extension/defaults or any workload request enables streaming."""
+    plans = _resolve_request_plans(contract_doc, {}, loop_ext)
+    return any(p["stream"] for p in plans)
+
+
+def _resolve_n_predict(contract_doc: dict, loop_ext: dict) -> int:
+    plans = _resolve_request_plans(contract_doc, {}, loop_ext)
+    return int(plans[0]["n_predict"]) if plans else 32
+
+
+def _resolve_prompts(contract_doc: dict, loop_ext: dict) -> list[str]:
+    plans = _resolve_request_plans(contract_doc, {}, loop_ext)
+    found: list[str] = []
+    for plan in plans:
+        found.extend(plan["prompts"])
+    return found or list(_DEFAULT_PROMPTS)
 
 
 def _normalize_diagnostic_specs(loop_ext: dict) -> list[dict]:
@@ -147,6 +232,58 @@ def _make_synthetic_prompt(target_words: int) -> str:
     return f"Summarize the key performance bottleneck described below in one concise sentence.\n\n{body}\n\nSummary:"
 
 
+def _apply_remaining_deadline(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse | None, deadline: float, label: str) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"{label} exceeded total request deadline")
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.settimeout(remaining)
+        except OSError:
+            pass
+    if resp is not None:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        rsock = getattr(raw, "_sock", None)
+        if rsock is not None and rsock is not sock:
+            try:
+                rsock.settimeout(remaining)
+            except OSError:
+                pass
+
+
+def _read_bounded_body(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    deadline: float,
+    max_bytes: int,
+    label: str,
+    *,
+    allow_truncate: bool = False,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        _apply_remaining_deadline(conn, resp, deadline, label)
+        to_read = min(65536, max_bytes - total + (0 if allow_truncate else 1))
+        if to_read <= 0:
+            if allow_truncate:
+                break
+            raise RuntimeError(f"{label} exceeded maximum size ({max_bytes} bytes)")
+        part = resp.read(to_read)
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+        if total > max_bytes:
+            if allow_truncate:
+                break
+            raise RuntimeError(f"{label} exceeded maximum size ({max_bytes} bytes)")
+    data = b"".join(chunks)
+    return data[:max_bytes] if allow_truncate else data
+
+
 def _run_completion_request(
     port: int,
     prompt: str,
@@ -154,8 +291,12 @@ def _run_completion_request(
     *,
     stream: bool = False,
     timeout: float = 120.0,
+    max_json_bytes: int = MAX_JSON_BODY_BYTES,
+    max_sse_line_bytes: int = MAX_SSE_LINE_BYTES,
+    max_sse_total_bytes: int = MAX_SSE_TOTAL_BYTES,
+    max_content_chars: int = MAX_RETAINED_CONTENT_CHARS,
 ) -> dict:
-    """Execute one /completion call, honoring stream: true with distinct monotonic timestamps."""
+    """Execute one /completion call with bounded reads, full SSE framing, and a total monotonic deadline."""
     payload = {
         "prompt": prompt,
         "n_predict": int(n_predict),
@@ -165,17 +306,69 @@ def _run_completion_request(
         "stream": bool(stream),
     }
     raw_body = json.dumps(payload).encode("utf-8")
+    t_start = time.monotonic()
+    deadline = t_start + float(timeout)
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     t_first_token: float | None = None
     first_nonempty_idx: int | None = None
     chunk_count = 0
     content_parts: list[str] = []
+    retained_chars = 0
+    total_content_chars = 0
     timings: dict = {}
     tokens_predicted = None
     used_sse = False
+    terminated = False
+    done_received = False
+
+    def _append_content(piece: str) -> None:
+        nonlocal retained_chars, total_content_chars
+        total_content_chars += len(piece)
+        if retained_chars < max_content_chars:
+            keep = piece[: max_content_chars - retained_chars]
+            content_parts.append(keep)
+            retained_chars += len(keep)
+
+    def _dispatch_sse_event(data_lines: list[str]) -> None:
+        nonlocal t_first_token, first_nonempty_idx, chunk_count, timings, tokens_predicted, terminated, done_received
+        if not data_lines:
+            return
+        data_str = "\n".join(data_lines)
+        if not data_str.strip():
+            return
+        if data_str.strip() == "[DONE]":
+            terminated = True
+            done_received = True
+            return
+        try:
+            chunk = json.loads(data_str)
+        except ValueError as exc:
+            raise RuntimeError(f"Malformed JSON in SSE event: {exc}") from None
+        if not isinstance(chunk, dict):
+            raise RuntimeError("Malformed SSE event: expected JSON object")
+        piece = chunk.get("content")
+        finish_reason = None
+        if isinstance(chunk.get("choices"), list) and chunk["choices"]:
+            c0 = chunk["choices"][0]
+            if isinstance(c0, dict):
+                finish_reason = c0.get("finish_reason")
+                if piece is None:
+                    delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
+                    piece = delta.get("content") if delta.get("content") is not None else c0.get("text")
+        if isinstance(piece, str):
+            if t_first_token is None and len(piece) > 0:
+                t_first_token = time.monotonic()
+                first_nonempty_idx = chunk_count
+            _append_content(piece)
+        if isinstance(chunk.get("timings"), dict):
+            timings = chunk["timings"]
+        if chunk.get("tokens_predicted") is not None:
+            tokens_predicted = chunk.get("tokens_predicted")
+        if chunk.get("stop") is True or finish_reason is not None:
+            terminated = True
+        chunk_count += 1
 
     try:
-        t_start = time.monotonic()
         conn.request(
             "POST",
             "/completion",
@@ -185,56 +378,62 @@ def _run_completion_request(
                 "Accept": "text/event-stream, application/json" if stream else "application/json",
             },
         )
+        _apply_remaining_deadline(conn, None, deadline, "POST /completion response headers")
         resp = conn.getresponse()
         if resp.status != 200:
-            err_body = resp.read().decode("utf-8", errors="replace")[:300]
+            err_bytes = _read_bounded_body(
+                conn, resp, deadline, MAX_ERROR_BODY_BYTES, "POST /completion error body", allow_truncate=True
+            )
+            err_body = err_bytes.decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"POST /completion returned HTTP {resp.status}: {err_body}")
 
         ctype = (resp.getheader("Content-Type") or "").lower()
         if stream and "text/event-stream" in ctype:
             used_sse = True
+            event_data_lines: list[str] = []
+            sse_bytes_read = 0
             while True:
-                raw_line = resp.readline()
+                _apply_remaining_deadline(conn, resp, deadline, "POST /completion SSE stream")
+                raw_line = resp.readline(max_sse_line_bytes + 1)
                 if not raw_line:
+                    if event_data_lines:
+                        _dispatch_sse_event(event_data_lines)
+                        event_data_lines.clear()
                     break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":"):
+                if len(raw_line) > max_sse_line_bytes and not raw_line.endswith(b"\n"):
+                    raise RuntimeError(f"SSE line exceeded maximum size ({max_sse_line_bytes} bytes)")
+                sse_bytes_read += len(raw_line)
+                if sse_bytes_read > max_sse_total_bytes:
+                    raise RuntimeError(f"SSE response exceeded maximum total size ({max_sse_total_bytes} bytes)")
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    _dispatch_sse_event(event_data_lines)
+                    event_data_lines.clear()
+                    if done_received:
+                        break
+                    continue
+                if line.startswith(":"):
                     continue
                 if line.startswith("data:"):
-                    data_str = line[5:].strip()
-                else:
-                    continue
-                if not data_str or data_str == "[DONE]":
-                    continue
-                try:
-                    chunk = json.loads(data_str)
-                except ValueError:
-                    continue
-                if not isinstance(chunk, dict):
-                    continue
-                piece = chunk.get("content")
-                if piece is None and isinstance(chunk.get("choices"), list) and chunk["choices"]:
-                    c0 = chunk["choices"][0]
-                    if isinstance(c0, dict):
-                        delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
-                        piece = delta.get("content") if delta.get("content") is not None else c0.get("text")
-                if isinstance(piece, str):
-                    if t_first_token is None and len(piece) > 0:
-                        t_first_token = time.monotonic()
-                        first_nonempty_idx = chunk_count
-                    content_parts.append(piece)
-                if isinstance(chunk.get("timings"), dict):
-                    timings = chunk["timings"]
-                if chunk.get("tokens_predicted") is not None:
-                    tokens_predicted = chunk.get("tokens_predicted")
-                chunk_count += 1
+                    field_val = line[5:]
+                    if field_val.startswith(" "):
+                        field_val = field_val[1:]
+                    event_data_lines.append(field_val)
+            if not terminated:
+                raise RuntimeError("Incomplete SSE stream: premature EOF before stop:true or [DONE]")
             t_end = time.monotonic()
             content = "".join(content_parts)
         else:
-            body_bytes = resp.read()
+            body_bytes = _read_bounded_body(
+                conn, resp, deadline, max_json_bytes, "POST /completion JSON body", allow_truncate=False
+            )
             t_end = time.monotonic()
             res = json.loads(body_bytes.decode("utf-8"))
-            content = res.get("content") or ""
+            if not isinstance(res, dict):
+                raise RuntimeError("POST /completion returned non-object JSON payload")
+            raw_content = res.get("content") or ""
+            _append_content(str(raw_content))
+            content = "".join(content_parts)
             timings = res.get("timings") if isinstance(res.get("timings"), dict) else {}
             tokens_predicted = res.get("tokens_predicted")
     finally:
@@ -251,8 +450,10 @@ def _run_completion_request(
         "stream_requested": bool(stream),
         "stream_sse_received": used_sse,
         "stream_chunks": chunk_count,
+        "stream_terminated": terminated if used_sse else None,
         "first_nonempty_chunk_index": first_nonempty_idx,
         "content": content,
+        "content_chars": total_content_chars,
         "tokens_predicted": tokens_predicted,
         "timings": timings,
         "decode_tps": float(d_tps) if isinstance(d_tps, (int, float)) and d_tps > 0 else None,
@@ -267,16 +468,16 @@ def _summarize_samples(samples: list[float]) -> dict:
     if not samples:
         return {"count": 0, "median": None, "mean": None, "stdev": None, "min": None, "max": None, "cv_pct": None}
     mean_v = statistics.mean(samples)
-    stdev_v = statistics.stdev(samples) if len(samples) > 1 else 0.0
-    cv_pct = (stdev_v / mean_v * 100.0) if mean_v > 0 else 0.0
+    stdev_v = statistics.stdev(samples) if len(samples) >= 2 else None
+    cv_pct = (stdev_v / mean_v * 100.0) if (stdev_v is not None and mean_v > 0) else None
     return {
         "count": len(samples),
         "median": round(float(statistics.median(samples)), 4),
         "mean": round(float(mean_v), 4),
-        "stdev": round(float(stdev_v), 4),
+        "stdev": round(float(stdev_v), 4) if stdev_v is not None else None,
         "min": round(float(min(samples)), 4),
         "max": round(float(max(samples)), 4),
-        "cv_pct": round(float(cv_pct), 4),
+        "cv_pct": round(float(cv_pct), 4) if cv_pct is not None else None,
         "samples": [round(float(x), 4) for x in samples],
     }
 
@@ -290,237 +491,271 @@ def _run_server_diagnostics(
     diagnostic_tests: list[dict],
     context: int,
 ) -> dict[str, dict]:
-    """Execute optional server-backed diagnostic tests on the live running server."""
+    """Execute optional server-backed diagnostic tests on the live running server, isolated per probe."""
     out: dict[str, dict] = {}
     for spec in diagnostic_tests:
         diag_id = spec["id"]
         params = spec.get("params") or {}
-        if diag_id == "repeat_variance":
-            repeats = max(2, min(int(params.get("repeats", 5)), 20))
-            diag_n_predict = max(1, min(int(params.get("n_predict", n_predict)), 512))
-            prompt = str(params.get("prompt") or prompts[0])
-            runs = []
-            decodes, client_ttfts, server_prompts, totals = [], [], [], []
-            for idx in range(repeats):
-                sample = _run_completion_request(port, prompt, diag_n_predict, stream=stream, timeout=120.0)
-                if sample["decode_tps"] is not None:
-                    decodes.append(sample["decode_tps"])
-                if sample["client_ttft_ms"] is not None:
-                    client_ttfts.append(sample["client_ttft_ms"])
-                if sample["server_prompt_eval_ms"] is not None:
-                    server_prompts.append(sample["server_prompt_eval_ms"])
-                totals.append(sample["total_request_duration_ms"])
-                runs.append({
-                    "repeat": idx,
-                    "decode_tps": sample["decode_tps"],
-                    "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
-                    "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
-                    "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
-                })
-            dec_stats = _summarize_samples(decodes)
-            c_ttft_stats = _summarize_samples(client_ttfts)
-            s_prompt_stats = _summarize_samples(server_prompts)
-            tot_stats = _summarize_samples(totals)
-            metrics = {}
-            if dec_stats["cv_pct"] is not None:
-                metrics["decode_rate_cv_pct"] = {
-                    "unified_metric": "decode_rate_cv_pct",
-                    "value": dec_stats["cv_pct"],
-                    "unit": "%",
-                    "timing_source": "server_timings.predicted_per_second",
-                    "boundary": "repeat_variance_cv_pct",
-                    "aggregation": "cv_pct",
-                    "sample_count": dec_stats["count"],
-                    "samples": dec_stats["samples"],
+        try:
+            if diag_id == "repeat_variance":
+                repeats = max(2, min(int(params.get("repeats", 5)), 20))
+                diag_n_predict = max(1, min(int(params.get("n_predict", n_predict)), 512))
+                prompt = str(params.get("prompt") or prompts[0])
+                runs = []
+                decodes, client_ttfts, server_prompts, totals = [], [], [], []
+                for idx in range(repeats):
+                    sample = _run_completion_request(port, prompt, diag_n_predict, stream=stream, timeout=120.0)
+                    if sample["decode_tps"] is not None:
+                        decodes.append(sample["decode_tps"])
+                    if sample["client_ttft_ms"] is not None:
+                        client_ttfts.append(sample["client_ttft_ms"])
+                    if sample["server_prompt_eval_ms"] is not None:
+                        server_prompts.append(sample["server_prompt_eval_ms"])
+                    totals.append(sample["total_request_duration_ms"])
+                    runs.append({
+                        "repeat": idx,
+                        "decode_tps": sample["decode_tps"],
+                        "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
+                        "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
+                        "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
+                    })
+                dec_stats = _summarize_samples(decodes)
+                c_ttft_stats = _summarize_samples(client_ttfts)
+                s_prompt_stats = _summarize_samples(server_prompts)
+                tot_stats = _summarize_samples(totals)
+                metrics = {}
+                if dec_stats["cv_pct"] is not None:
+                    metrics["decode_rate_cv_pct"] = {
+                        "unified_metric": "decode_rate_cv_pct",
+                        "value": dec_stats["cv_pct"],
+                        "unit": "%",
+                        "timing_source": "server_timings.predicted_per_second",
+                        "boundary": "repeat_variance_cv_pct",
+                        "aggregation": "cv_pct",
+                        "sample_count": dec_stats["count"],
+                        "samples": dec_stats["samples"],
+                    }
+                if c_ttft_stats["cv_pct"] is not None:
+                    metrics["client_ttft_cv_pct"] = {
+                        "unified_metric": "client_ttft_cv_pct",
+                        "value": c_ttft_stats["cv_pct"],
+                        "unit": "%",
+                        "timing_source": "client_stream_first_token",
+                        "boundary": "repeat_variance_cv_pct",
+                        "aggregation": "cv_pct",
+                        "sample_count": c_ttft_stats["count"],
+                        "samples": c_ttft_stats["samples"],
+                    }
+                elif not stream and s_prompt_stats["cv_pct"] is not None:
+                    metrics["ttft_cv_pct"] = {
+                        "unified_metric": "ttft_cv_pct",
+                        "value": s_prompt_stats["cv_pct"],
+                        "unit": "%",
+                        "timing_source": "server_timings.prompt_ms",
+                        "boundary": "repeat_variance_cv_pct",
+                        "aggregation": "cv_pct",
+                        "sample_count": s_prompt_stats["count"],
+                        "samples": s_prompt_stats["samples"],
+                    }
+                if tot_stats["cv_pct"] is not None:
+                    metrics["total_request_duration_cv_pct"] = {
+                        "unified_metric": "total_request_duration_cv_pct",
+                        "value": tot_stats["cv_pct"],
+                        "unit": "%",
+                        "timing_source": "client_request_wall_clock",
+                        "boundary": "repeat_variance_cv_pct",
+                        "aggregation": "cv_pct",
+                        "sample_count": tot_stats["count"],
+                        "samples": tot_stats["samples"],
+                    }
+                out[diag_id] = {
+                    "id": diag_id,
+                    "status": "completed",
+                    "params": {"repeats": repeats, "n_predict": diag_n_predict, "stream": bool(stream)},
+                    "stats": {
+                        "decode_tokens_per_second": dec_stats,
+                        "client_ttft_ms": c_ttft_stats,
+                        "server_prompt_eval_ms": s_prompt_stats,
+                        "total_request_duration_ms": tot_stats,
+                    },
+                    "runs": runs,
+                    "metrics": metrics,
                 }
-            if c_ttft_stats["cv_pct"] is not None:
-                metrics["client_ttft_cv_pct"] = {
-                    "unified_metric": "client_ttft_cv_pct",
-                    "value": c_ttft_stats["cv_pct"],
-                    "unit": "%",
-                    "timing_source": "client_stream_first_token",
-                    "boundary": "repeat_variance_cv_pct",
-                    "aggregation": "cv_pct",
-                    "sample_count": c_ttft_stats["count"],
-                    "samples": c_ttft_stats["samples"],
-                }
-            elif s_prompt_stats["cv_pct"] is not None:
-                metrics["ttft_cv_pct"] = {
-                    "unified_metric": "ttft_cv_pct",
-                    "value": s_prompt_stats["cv_pct"],
-                    "unit": "%",
-                    "timing_source": "server_timings.prompt_ms",
-                    "boundary": "repeat_variance_cv_pct",
-                    "aggregation": "cv_pct",
-                    "sample_count": s_prompt_stats["count"],
-                    "samples": s_prompt_stats["samples"],
-                }
-            if tot_stats["cv_pct"] is not None:
-                metrics["total_request_duration_cv_pct"] = {
-                    "unified_metric": "total_request_duration_cv_pct",
-                    "value": tot_stats["cv_pct"],
-                    "unit": "%",
-                    "timing_source": "client_request_wall_clock",
-                    "boundary": "repeat_variance_cv_pct",
-                    "aggregation": "cv_pct",
-                    "sample_count": tot_stats["count"],
-                    "samples": tot_stats["samples"],
-                }
-            out[diag_id] = {
-                "id": diag_id,
-                "status": "completed",
-                "params": {"repeats": repeats, "n_predict": diag_n_predict, "stream": bool(stream)},
-                "stats": {
-                    "decode_tokens_per_second": dec_stats,
-                    "client_ttft_ms": c_ttft_stats,
-                    "server_prompt_eval_ms": s_prompt_stats,
-                    "total_request_duration_ms": tot_stats,
-                },
-                "runs": runs,
-                "metrics": metrics,
-            }
-        elif diag_id == "long_context_probe":
-            max_safe_words = max(64, int(context * 0.6))
-            target_words = max(64, min(int(params.get("target_prompt_words", 512)), max_safe_words, 8192))
-            diag_n_predict = max(1, min(int(params.get("n_predict", n_predict)), 256))
-            prompt = _make_synthetic_prompt(target_words)
-            sample = _run_completion_request(port, prompt, diag_n_predict, stream=stream, timeout=180.0)
-            metrics = {}
-            if sample["prefill_tps"] is not None:
-                metrics["long_context_prefill_tokens_per_second"] = {
-                    "unified_metric": "prefill_rate",
-                    "value": round(sample["prefill_tps"], 4),
-                    "unit": "tokens/s",
-                    "timing_source": "server_timings.prompt_per_second",
-                    "boundary": "server_prompt_eval",
-                    "aggregation": "single",
-                    "sample_count": 1,
-                    "samples": [round(sample["prefill_tps"], 4)],
-                }
-            if sample["decode_tps"] is not None:
-                metrics["long_context_decode_tokens_per_second"] = {
-                    "unified_metric": "decode_rate",
-                    "value": round(sample["decode_tps"], 4),
-                    "unit": "tokens/s",
-                    "timing_source": "server_timings.predicted_per_second",
-                    "boundary": "server_decode_after_first_token",
-                    "aggregation": "single",
-                    "sample_count": 1,
-                    "samples": [round(sample["decode_tps"], 4)],
-                }
-            if sample["client_ttft_ms"] is not None:
-                metrics["long_context_client_ttft_ms"] = {
-                    "unified_metric": "ttft",
-                    "value": round(sample["client_ttft_ms"], 4),
-                    "unit": "ms",
-                    "timing_source": "client_stream_first_token",
-                    "boundary": "client_request_to_first_token",
-                    "aggregation": "single",
-                    "sample_count": 1,
-                    "samples": [round(sample["client_ttft_ms"], 4)],
-                }
-            if sample["server_prompt_eval_ms"] is not None:
-                metrics["long_context_server_prompt_eval_ms"] = {
-                    "unified_metric": "server_prompt_eval_time",
-                    "value": round(sample["server_prompt_eval_ms"], 4),
-                    "unit": "ms",
-                    "timing_source": "server_timings.prompt_ms",
-                    "boundary": "server_prompt_eval_ms",
-                    "aggregation": "single",
-                    "sample_count": 1,
-                    "samples": [round(sample["server_prompt_eval_ms"], 4)],
-                }
-            metrics["long_context_total_request_duration_ms"] = {
-                "unified_metric": "whole_request_latency",
-                "value": round(sample["total_request_duration_ms"], 4),
-                "unit": "ms",
-                "timing_source": "client_request_wall_clock",
-                "boundary": "client_request_start_to_response_complete",
-                "aggregation": "single",
-                "sample_count": 1,
-                "samples": [round(sample["total_request_duration_ms"], 4)],
-            }
-            out[diag_id] = {
-                "id": diag_id,
-                "status": "completed",
-                "params": {"target_prompt_words": target_words, "n_predict": diag_n_predict, "stream": bool(stream)},
-                "result": {
-                    "prompt_words": len(prompt.split()),
-                    "prefill_tps": sample["prefill_tps"],
-                    "decode_tps": sample["decode_tps"],
-                    "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
-                    "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
-                    "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
-                },
-                "metrics": metrics,
-            }
-        elif diag_id == "prefill_sweep":
-            raw_lengths = params.get("prompt_word_lengths") or [64, 256, 512]
-            max_safe_words = max(64, int(context * 0.6))
-            lengths = []
-            for item in raw_lengths[:8]:
-                val = max(16, min(int(item), max_safe_words, 4096))
-                if val not in lengths:
-                    lengths.append(val)
-            if not lengths:
-                lengths = [64, 256]
-            diag_n_predict = max(1, min(int(params.get("n_predict", 8)), 64))
-            points = []
-            prefills, ttfts = [], []
-            for words in lengths:
-                prompt = _make_synthetic_prompt(words)
+            elif diag_id == "long_context_probe":
+                max_safe_words = max(64, int(context * 0.6))
+                target_words = max(64, min(int(params.get("target_prompt_words", 512)), max_safe_words, 8192))
+                diag_n_predict = max(1, min(int(params.get("n_predict", n_predict)), 256))
+                prompt = _make_synthetic_prompt(target_words)
                 sample = _run_completion_request(port, prompt, diag_n_predict, stream=stream, timeout=180.0)
+                metrics = {}
                 if sample["prefill_tps"] is not None:
-                    prefills.append(sample["prefill_tps"])
-                t_val = sample["client_ttft_ms"] if (stream and sample["client_ttft_ms"] is not None) else sample["server_prompt_eval_ms"]
-                if t_val is not None:
-                    ttfts.append(t_val)
-                points.append({
-                    "prompt_words": words,
-                    "prefill_tps": sample["prefill_tps"],
-                    "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
-                    "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
-                    "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
-                })
-            metrics = {}
-            if prefills:
-                metrics["prefill_sweep_min_tps"] = {
-                    "unified_metric": "prefill_rate",
-                    "value": round(min(prefills), 4),
-                    "unit": "tokens/s",
-                    "timing_source": "server_timings.prompt_per_second",
-                    "boundary": "server_prompt_eval",
-                    "aggregation": "min",
-                    "sample_count": len(prefills),
-                    "samples": [round(x, 4) for x in prefills],
-                }
-                metrics["prefill_sweep_max_tps"] = {
-                    "unified_metric": "prefill_rate",
-                    "value": round(max(prefills), 4),
-                    "unit": "tokens/s",
-                    "timing_source": "server_timings.prompt_per_second",
-                    "boundary": "server_prompt_eval",
-                    "aggregation": "max",
-                    "sample_count": len(prefills),
-                    "samples": [round(x, 4) for x in prefills],
-                }
-            if ttfts:
-                metrics["prefill_sweep_max_ttft_ms"] = {
-                    "unified_metric": "ttft" if stream else "server_prompt_eval_time",
-                    "value": round(max(ttfts), 4),
+                    metrics["long_context_prefill_tokens_per_second"] = {
+                        "unified_metric": "prefill_rate",
+                        "value": round(sample["prefill_tps"], 4),
+                        "unit": "tokens/s",
+                        "timing_source": "server_timings.prompt_per_second",
+                        "boundary": "server_prompt_eval",
+                        "aggregation": "single",
+                        "sample_count": 1,
+                        "samples": [round(sample["prefill_tps"], 4)],
+                    }
+                if sample["decode_tps"] is not None:
+                    metrics["long_context_decode_tokens_per_second"] = {
+                        "unified_metric": "decode_rate",
+                        "value": round(sample["decode_tps"], 4),
+                        "unit": "tokens/s",
+                        "timing_source": "server_timings.predicted_per_second",
+                        "boundary": "server_decode_after_first_token",
+                        "aggregation": "single",
+                        "sample_count": 1,
+                        "samples": [round(sample["decode_tps"], 4)],
+                    }
+                if sample["client_ttft_ms"] is not None:
+                    metrics["long_context_client_ttft_ms"] = {
+                        "unified_metric": "ttft",
+                        "value": round(sample["client_ttft_ms"], 4),
+                        "unit": "ms",
+                        "timing_source": "client_stream_first_token",
+                        "boundary": "client_request_to_first_token",
+                        "aggregation": "single",
+                        "sample_count": 1,
+                        "samples": [round(sample["client_ttft_ms"], 4)],
+                    }
+                if sample["server_prompt_eval_ms"] is not None:
+                    metrics["long_context_server_prompt_eval_ms"] = {
+                        "unified_metric": "server_prompt_eval_time",
+                        "value": round(sample["server_prompt_eval_ms"], 4),
+                        "unit": "ms",
+                        "timing_source": "server_timings.prompt_ms",
+                        "boundary": "server_prompt_eval_ms",
+                        "aggregation": "single",
+                        "sample_count": 1,
+                        "samples": [round(sample["server_prompt_eval_ms"], 4)],
+                    }
+                metrics["long_context_total_request_duration_ms"] = {
+                    "unified_metric": "whole_request_latency",
+                    "value": round(sample["total_request_duration_ms"], 4),
                     "unit": "ms",
-                    "timing_source": "client_stream_first_token" if stream else "server_timings.prompt_ms",
-                    "boundary": "client_request_to_first_token" if stream else "server_prompt_eval_ms",
-                    "aggregation": "max",
-                    "sample_count": len(ttfts),
-                    "samples": [round(x, 4) for x in ttfts],
+                    "timing_source": "client_request_wall_clock",
+                    "boundary": "client_request_start_to_response_complete",
+                    "aggregation": "single",
+                    "sample_count": 1,
+                    "samples": [round(sample["total_request_duration_ms"], 4)],
                 }
+                out[diag_id] = {
+                    "id": diag_id,
+                    "status": "completed",
+                    "params": {"target_prompt_words": target_words, "n_predict": diag_n_predict, "stream": bool(stream)},
+                    "result": {
+                        "prompt_words": len(prompt.split()),
+                        "prefill_tps": sample["prefill_tps"],
+                        "decode_tps": sample["decode_tps"],
+                        "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
+                        "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
+                        "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
+                    },
+                    "metrics": metrics,
+                }
+            elif diag_id == "prefill_sweep":
+                raw_lengths = params.get("prompt_word_lengths") or [64, 256, 512]
+                max_safe_words = max(64, int(context * 0.6))
+                lengths = []
+                for item in raw_lengths[:8]:
+                    val = max(16, min(int(item), max_safe_words, 4096))
+                    if val not in lengths:
+                        lengths.append(val)
+                if not lengths:
+                    lengths = [64, 256]
+                diag_n_predict = max(1, min(int(params.get("n_predict", 8)), 64))
+                points = []
+                prefills: list[float] = []
+                client_ttfts: list[float] = []
+                server_prompts: list[float] = []
+                for words in lengths:
+                    prompt = _make_synthetic_prompt(words)
+                    sample = _run_completion_request(port, prompt, diag_n_predict, stream=stream, timeout=180.0)
+                    if sample["prefill_tps"] is not None:
+                        prefills.append(sample["prefill_tps"])
+                    # Aggregate client TTFT and server prompt time independently — never fall back server prompt_ms into client TTFT.
+                    if stream and sample["client_ttft_ms"] is not None:
+                        client_ttfts.append(sample["client_ttft_ms"])
+                    if sample["server_prompt_eval_ms"] is not None:
+                        server_prompts.append(sample["server_prompt_eval_ms"])
+                    points.append({
+                        "prompt_words": words,
+                        "prefill_tps": sample["prefill_tps"],
+                        "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
+                        "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
+                        "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
+                    })
+                metrics = {}
+                if prefills:
+                    metrics["prefill_sweep_min_tps"] = {
+                        "unified_metric": "prefill_rate",
+                        "value": round(min(prefills), 4),
+                        "unit": "tokens/s",
+                        "timing_source": "server_timings.prompt_per_second",
+                        "boundary": "server_prompt_eval",
+                        "aggregation": "min",
+                        "sample_count": len(prefills),
+                        "samples": [round(x, 4) for x in prefills],
+                    }
+                    metrics["prefill_sweep_max_tps"] = {
+                        "unified_metric": "prefill_rate",
+                        "value": round(max(prefills), 4),
+                        "unit": "tokens/s",
+                        "timing_source": "server_timings.prompt_per_second",
+                        "boundary": "server_prompt_eval",
+                        "aggregation": "max",
+                        "sample_count": len(prefills),
+                        "samples": [round(x, 4) for x in prefills],
+                    }
+                if stream and client_ttfts:
+                    metrics["prefill_sweep_max_ttft_ms"] = {
+                        "unified_metric": "ttft",
+                        "value": round(max(client_ttfts), 4),
+                        "unit": "ms",
+                        "timing_source": "client_stream_first_token",
+                        "boundary": "client_request_to_first_token",
+                        "aggregation": "max",
+                        "sample_count": len(client_ttfts),
+                        "samples": [round(x, 4) for x in client_ttfts],
+                    }
+                if server_prompts:
+                    metrics["prefill_sweep_max_server_prompt_eval_ms"] = {
+                        "unified_metric": "server_prompt_eval_time",
+                        "value": round(max(server_prompts), 4),
+                        "unit": "ms",
+                        "timing_source": "server_timings.prompt_ms",
+                        "boundary": "server_prompt_eval_ms",
+                        "aggregation": "max",
+                        "sample_count": len(server_prompts),
+                        "samples": [round(x, 4) for x in server_prompts],
+                    }
+                    if not stream:
+                        metrics["prefill_sweep_max_ttft_ms"] = {
+                            "unified_metric": "server_prompt_eval_time",
+                            "value": round(max(server_prompts), 4),
+                            "unit": "ms",
+                            "timing_source": "server_timings.prompt_ms",
+                            "boundary": "server_prompt_eval_ms",
+                            "aggregation": "max",
+                            "sample_count": len(server_prompts),
+                            "samples": [round(x, 4) for x in server_prompts],
+                        }
+                out[diag_id] = {
+                    "id": diag_id,
+                    "status": "completed",
+                    "params": {"prompt_word_lengths": lengths, "n_predict": diag_n_predict, "stream": bool(stream)},
+                    "points": points,
+                    "metrics": metrics,
+                }
+        except Exception as exc:
             out[diag_id] = {
                 "id": diag_id,
-                "status": "completed",
-                "params": {"prompt_word_lengths": lengths, "n_predict": diag_n_predict, "stream": bool(stream)},
-                "points": points,
-                "metrics": metrics,
+                "status": "failed",
+                "reason": str(exc),
+                "metrics": {},
             }
     return out
 
@@ -580,8 +815,12 @@ def _run_nsys_profile_diagnostic(
         "1",
         *extra,
     ]
+    probe_n_predict = max(1, min(int(n_predict), 256))
     log_fp = nsys_log.open("w", encoding="utf-8")
     proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT, env=env)
+    killed = False
+    probe_error: str | None = None
+    sample: dict | None = None
     try:
         deadline = time.monotonic() + 180.0
         ready = False
@@ -597,30 +836,63 @@ def _run_nsys_profile_diagnostic(
                 time.sleep(0.5)
         if not ready:
             raise RuntimeError("nsys-profiled llama-server did not become healthy within 180s")
-        sample = _run_completion_request(port, prompt, min(n_predict, 32), stream=stream, timeout=120.0)
+        sample = _run_completion_request(port, prompt, probe_n_predict, stream=stream, timeout=120.0)
     except Exception as exc:
-        return {
-            "id": "nsys_profile",
-            "status": "failed",
-            "reason": str(exc),
-            "log_file": nsys_log.name,
-            "metrics": {},
-        }
+        probe_error = str(exc)
     finally:
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=15)
+                proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
+                killed = True
                 proc.kill()
                 proc.wait(timeout=5)
         log_fp.close()
 
+    capture_exts = {".nsys-rep", ".qdrep", ".sqlite"}
+    capture_files = [
+        p for p in sorted(files_dir.glob("nsys-profile*"))
+        if p.is_file() and p.name != nsys_log.name and p.suffix.lower() in capture_exts and p.stat().st_size > 0
+    ]
+    if probe_error is not None:
+        return {
+            "id": "nsys_profile",
+            "status": "failed",
+            "reason": probe_error,
+            "log_file": nsys_log.name,
+            "report_files": [p.name for p in capture_files],
+            "params": {"n_predict": probe_n_predict, "stream": bool(stream)},
+            "metrics": {},
+        }
+    if killed:
+        return {
+            "id": "nsys_profile",
+            "status": "failed",
+            "reason": "nsys profiler did not finalize cleanly on shutdown and was killed",
+            "log_file": nsys_log.name,
+            "report_files": [p.name for p in capture_files],
+            "params": {"n_predict": probe_n_predict, "stream": bool(stream)},
+            "metrics": {},
+        }
+    if not capture_files:
+        return {
+            "id": "nsys_profile",
+            "status": "failed",
+            "reason": f"nsys exited (code={proc.returncode}) without producing a nonempty capture artifact",
+            "log_file": nsys_log.name,
+            "report_files": [],
+            "params": {"n_predict": probe_n_predict, "stream": bool(stream)},
+            "metrics": {},
+        }
+
+    assert sample is not None
     return {
         "id": "nsys_profile",
         "status": "completed",
         "log_file": nsys_log.name,
-        "report_files": [p.name for p in sorted(files_dir.glob("nsys-profile*")) if p.is_file()],
+        "report_files": [p.name for p in capture_files],
+        "params": {"n_predict": probe_n_predict, "stream": bool(stream)},
         "probe": {
             "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
             "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
@@ -746,6 +1018,8 @@ def benchmark_server(
     stream: bool = False,
     diagnostic_tests: list[dict] | None = None,
     context: int = 2048,
+    request_plans: list[dict] | None = None,
+    snapshot_baseline_memory=None,
 ) -> dict:
     deadline = time.monotonic() + 180.0
     ready = False
@@ -761,6 +1035,17 @@ def benchmark_server(
     if not ready:
         raise RuntimeError("llama-server did not become healthy within 180s")
 
+    effective_plans = (
+        list(request_plans)
+        if request_plans
+        else [{
+            "request_id": None,
+            "prompts": list(prompts),
+            "stream": bool(stream),
+            "n_predict": int(n_predict),
+        }]
+    )
+
     decode_tps: list[float] = []
     prefill_tps: list[float] = []
     ttft_ms: list[float] = []
@@ -769,52 +1054,100 @@ def benchmark_server(
     total_request_duration_ms: list[float] = []
     server_prompt_eval_ms: list[float] = []
     completions = []
-    for idx, prompt in enumerate(prompts):
-        sample = _run_completion_request(port, prompt, n_predict, stream=stream, timeout=120.0)
-        if sample["decode_tps"] is not None:
-            decode_tps.append(sample["decode_tps"])
-        if sample["prefill_tps"] is not None:
-            prefill_tps.append(sample["prefill_tps"])
-        total_request_duration_ms.append(sample["total_request_duration_ms"])
-        if sample["server_prompt_eval_ms"] is not None:
-            server_prompt_eval_ms.append(sample["server_prompt_eval_ms"])
-        if sample["client_ttft_ms"] is not None:
-            client_ttft_ms.append(sample["client_ttft_ms"])
+    by_request: dict[str, dict] = {}
+    comp_idx = 0
 
-        if stream:
-            # Honor stream: true — never conflate server prompt_ms into ttft_ms on a streaming run.
-            if sample["client_ttft_ms"] is not None:
-                ttft_ms.append(sample["client_ttft_ms"])
-                ttft_sources.append("client_stream_first_token")
-        else:
+    for plan in effective_plans:
+        req_id = plan.get("request_id")
+        req_stream = bool(plan.get("stream", stream))
+        req_n_predict = int(plan.get("n_predict", n_predict))
+        req_prompts = list(plan.get("prompts") or prompts)
+
+        bucket = {
+            "request_id": req_id,
+            "stream": req_stream,
+            "n_predict": req_n_predict,
+            "decode_tokens_per_second": [],
+            "prefill_tokens_per_second": [],
+            "ttft_ms": [],
+            "ttft_sources": [],
+            "client_ttft_ms": [],
+            "total_request_duration_ms": [],
+            "server_prompt_eval_ms": [],
+        }
+
+        for prompt in req_prompts:
+            sample = _run_completion_request(port, prompt, req_n_predict, stream=req_stream, timeout=120.0)
+            if sample["decode_tps"] is not None:
+                decode_tps.append(sample["decode_tps"])
+                bucket["decode_tokens_per_second"].append(sample["decode_tps"])
+            if sample["prefill_tps"] is not None:
+                prefill_tps.append(sample["prefill_tps"])
+                bucket["prefill_tokens_per_second"].append(sample["prefill_tps"])
+            total_request_duration_ms.append(sample["total_request_duration_ms"])
+            bucket["total_request_duration_ms"].append(sample["total_request_duration_ms"])
             if sample["server_prompt_eval_ms"] is not None:
-                ttft_ms.append(sample["server_prompt_eval_ms"])
-                ttft_sources.append("server_timings.prompt_ms")
+                server_prompt_eval_ms.append(sample["server_prompt_eval_ms"])
+                bucket["server_prompt_eval_ms"].append(sample["server_prompt_eval_ms"])
+            if sample["client_ttft_ms"] is not None:
+                client_ttft_ms.append(sample["client_ttft_ms"])
+                bucket["client_ttft_ms"].append(sample["client_ttft_ms"])
+
+            if req_stream:
+                # Honor stream: true — never conflate server prompt_ms into ttft_ms on a streaming request.
+                if sample["client_ttft_ms"] is not None:
+                    ttft_ms.append(sample["client_ttft_ms"])
+                    ttft_sources.append("client_stream_first_token")
+                    bucket["ttft_ms"].append(sample["client_ttft_ms"])
+                    bucket["ttft_sources"].append("client_stream_first_token")
             else:
-                ttft_ms.append(sample["total_request_duration_ms"])
-                ttft_sources.append("client_whole_request_fallback")
+                if sample["server_prompt_eval_ms"] is not None:
+                    ttft_ms.append(sample["server_prompt_eval_ms"])
+                    ttft_sources.append("server_timings.prompt_ms")
+                    bucket["ttft_ms"].append(sample["server_prompt_eval_ms"])
+                    bucket["ttft_sources"].append("server_timings.prompt_ms")
+                else:
+                    ttft_ms.append(sample["total_request_duration_ms"])
+                    ttft_sources.append("client_whole_request_fallback")
+                    bucket["ttft_ms"].append(sample["total_request_duration_ms"])
+                    bucket["ttft_sources"].append("client_whole_request_fallback")
 
-        completions.append({
-            "index": idx,
-            "prompt": prompt[:80],
-            "content": (sample["content"] or "")[:200],
-            "tokens_predicted": sample["tokens_predicted"],
-            "stream_requested": sample["stream_requested"],
-            "stream_sse_received": sample["stream_sse_received"],
-            "stream_chunks": sample["stream_chunks"],
-            "first_nonempty_chunk_index": sample["first_nonempty_chunk_index"],
-            "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
-            "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
-            "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
-            "timings": sample["timings"],
-        })
+            completions.append({
+                "index": comp_idx,
+                "request_id": req_id,
+                "n_predict": req_n_predict,
+                "prompt": prompt[:80],
+                "content": (sample["content"] or "")[:200],
+                "tokens_predicted": sample["tokens_predicted"],
+                "stream_requested": sample["stream_requested"],
+                "stream_sse_received": sample["stream_sse_received"],
+                "stream_chunks": sample["stream_chunks"],
+                "first_nonempty_chunk_index": sample["first_nonempty_chunk_index"],
+                "client_ttft_ms": round(sample["client_ttft_ms"], 4) if sample["client_ttft_ms"] is not None else None,
+                "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
+                "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
+                "timings": sample["timings"],
+            })
+            comp_idx += 1
 
+        if req_id is not None:
+            by_request[str(req_id)] = bucket
+
+    # Snapshot baseline peak memory immediately after baseline requests and BEFORE optional probes run.
+    baseline_peak_bytes: int | None = None
+    baseline_peak_boundary = "unavailable"
+    if callable(snapshot_baseline_memory):
+        baseline_peak_bytes, baseline_peak_boundary = snapshot_baseline_memory()
+
+    diag_prompts = effective_plans[0]["prompts"] if effective_plans else prompts
+    diag_stream = any(bool(p.get("stream")) for p in effective_plans)
+    diag_n_predict = int(effective_plans[0].get("n_predict", n_predict)) if effective_plans else int(n_predict)
     diagnostics = (
         _run_server_diagnostics(
             port,
-            prompts,
-            n_predict,
-            stream=stream,
+            diag_prompts,
+            diag_n_predict,
+            stream=diag_stream,
             diagnostic_tests=diagnostic_tests,
             context=context,
         )
@@ -822,7 +1155,7 @@ def benchmark_server(
         else {}
     )
 
-    return {
+    result = {
         "decode_tokens_per_second": decode_tps,
         "prefill_tokens_per_second": prefill_tps,
         "ttft_ms": ttft_ms,
@@ -830,11 +1163,16 @@ def benchmark_server(
         "client_ttft_ms": client_ttft_ms,
         "total_request_duration_ms": total_request_duration_ms,
         "server_prompt_eval_ms": server_prompt_eval_ms,
-        "stream": bool(stream),
+        "by_request": by_request,
+        "stream": bool(diag_stream),
         "completions": completions,
         "diagnostics": diagnostics,
         "port": port,
+        "peak_memory_boundary": baseline_peak_boundary,
     }
+    if baseline_peak_bytes is not None:
+        result["peak_memory"] = [baseline_peak_bytes]
+    return result
 
 
 def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
@@ -1011,6 +1349,7 @@ def run_docker_oci_engine(
     stream: bool = False,
     diagnostic_tests: list[dict] | None = None,
     context: int = 2048,
+    request_plans: list[dict] | None = None,
 ) -> tuple[dict, dict]:
     port = free_port()
     mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(release_doc, model_path, ngl, port)
@@ -1055,10 +1394,11 @@ def run_docker_oci_engine(
             stream=stream,
             diagnostic_tests=diagnostic_tests,
             context=context,
+            request_plans=request_plans,
+            snapshot_baseline_memory=lambda: _read_container_cgroup_peak_memory(container_id),
         )
-        peak_mem_bytes, peak_mem_boundary = _read_container_cgroup_peak_memory(container_id)
-        if peak_mem_bytes is not None:
-            live["peak_memory"] = [peak_mem_bytes]
+        peak_mem_bytes = live["peak_memory"][0] if live.get("peak_memory") else None
+        peak_mem_boundary = live.get("peak_memory_boundary") or "unavailable"
         live["model"] = launch_meta["pack_dir_mounted"] or str(model_path)
         live["image_id"] = image_ref
         live["container_name"] = cname
@@ -1095,6 +1435,7 @@ def run_local_llama_server(
     env=None,
     stream: bool = False,
     diagnostic_tests: list[dict] | None = None,
+    request_plans: list[dict] | None = None,
 ) -> dict:
     port = free_port()
     prefix = [sys.executable, str(llama_bin)] if llama_bin.suffix == ".py" else [str(llama_bin)]
@@ -1121,11 +1462,9 @@ def run_local_llama_server(
             stream=stream,
             diagnostic_tests=diagnostic_tests,
             context=context,
+            request_plans=request_plans,
+            snapshot_baseline_memory=lambda: _read_proc_vmhwm(proc.pid),
         )
-        peak_mem_bytes, peak_mem_boundary = _read_proc_vmhwm(proc.pid)
-        if peak_mem_bytes is not None:
-            live["peak_memory"] = [peak_mem_bytes]
-        live["peak_memory_boundary"] = peak_mem_boundary
         live["model"] = str(model_path)
         live["binary"] = str(llama_bin)
         return live
@@ -1238,16 +1577,18 @@ def main() -> int:
     model_name = None
     target_profile = (os.environ.get("FACTORY_LAB_PROFILE") or (lab_task.get("constraints") or {}).get("lab_profile")
                       or (contract_doc.get("target") or {}).get("profile") or "spark-gb10")
-    n_predict = _resolve_n_predict(contract_doc, loop_ext)
+    request_plans = _resolve_request_plans(contract_doc, lab_task, loop_ext)
+    n_predict = int(request_plans[0]["n_predict"]) if request_plans else _resolve_n_predict_default(contract_doc, loop_ext)
     ngl = int(loop_ext.get("ngl", 99))
     context = int(loop_ext.get("context", 2048)) if not isinstance(loop_ext.get("context"), bool) and isinstance(loop_ext.get("context", 2048), (int, str)) and str(loop_ext.get("context", 2048)).lstrip("-").isdigit() else 2048
-    stream = _resolve_stream_flag(contract_doc, loop_ext)
+    stream = any(bool(p.get("stream")) for p in request_plans)
     min_decode_tps = loop_ext.get("min_decode_tps")
     simulate_failure = bool(loop_ext.get("simulate_failure", False))
-    prompts = _resolve_prompts(contract_doc, loop_ext)
+    prompts = [p for plan in request_plans for p in plan["prompts"]] or list(_DEFAULT_PROMPTS)
     diagnostic_tests = _normalize_diagnostic_specs(loop_ext)
     server_diagnostics = [d for d in diagnostic_tests if d["id"] != "nsys_profile"]
-    want_nsys = any(d["id"] == "nsys_profile" for d in diagnostic_tests)
+    nsys_spec = next((d for d in diagnostic_tests if d["id"] == "nsys_profile"), None)
+    want_nsys = nsys_spec is not None
 
     release_env = os.environ.get("FACTORY_LAB_RELEASE")
     release_wrapper = json.loads(Path(release_env).read_text(encoding="utf-8")) if release_env and Path(release_env).is_file() else None
@@ -1342,6 +1683,7 @@ def main() -> int:
                 env=env,
                 stream=stream,
                 diagnostic_tests=server_diagnostics,
+                request_plans=request_plans,
             )
             model_name = model.model_id
             exec_meta["model"] = str(model.path)
@@ -1377,6 +1719,7 @@ def main() -> int:
                     stream=stream,
                     diagnostic_tests=server_diagnostics,
                     context=context,
+                    request_plans=request_plans,
                 )
                 exec_meta["release_digest"] = release_wrapper.get("digest")
                 exec_meta["stream"] = stream
@@ -1394,6 +1737,7 @@ def main() -> int:
                     context=context,
                     stream=stream,
                     diagnostic_tests=server_diagnostics,
+                    request_plans=request_plans,
                 )
             if not any((c.get("content") or "").strip() for c in live_data["completions"]):
                 failure_reasons.append("Empty completion output from llama-server")
@@ -1403,18 +1747,22 @@ def main() -> int:
             failure_reasons.append(f"Engine execution failed: {exc}")
 
     diagnostics_results: dict[str, dict] = dict(live_data.get("diagnostics") or {})
-    if want_nsys and not simulate_failure and not failure_reasons:
+    if want_nsys and nsys_spec is not None and not simulate_failure and not failure_reasons:
+        nsys_params = nsys_spec.get("params") if isinstance(nsys_spec.get("params"), dict) else {}
+        nsys_n_predict = max(1, min(int(nsys_params.get("n_predict", 16)), 256))
+        nsys_prompt = str(nsys_params.get("prompt") or prompts[0])
+        nsys_stream = bool(nsys_params["stream"]) if "stream" in nsys_params else stream
         diagnostics_results["nsys_profile"] = _run_nsys_profile_diagnostic(
             llama_bin=active_llama_bin,
             model_path=active_model_path,
-            prompt=prompts[0],
-            n_predict=n_predict,
+            prompt=nsys_prompt,
+            n_predict=nsys_n_predict,
             ngl=ngl,
             context=context,
             extra=active_extra,
             env=active_env,
             files_dir=files_dir,
-            stream=stream,
+            stream=nsys_stream,
         )
     if diagnostics_results:
         live_data["diagnostics"] = diagnostics_results
@@ -1441,28 +1789,48 @@ def main() -> int:
         "container_cgroup_docker_stats": "docker_stats",
         "host_process_vmhwm": "proc_status_vmhwm",
     }.get(peak_boundary)
-    ttft_sources = live_data.get("ttft_sources") or []
-    if ttft_sources and all(s == "client_stream_first_token" for s in ttft_sources):
-        ttft_unified = "ttft"
-        ttft_source = "client_stream_first_token"
-        ttft_boundary = "client_request_to_first_token"
-    elif ttft_sources and all(s == "server_timings.prompt_ms" for s in ttft_sources):
-        ttft_unified = "ttft"
-        ttft_source = "server_timings.prompt_ms"
-        ttft_boundary = "server_prompt_eval_ms"
-    elif ttft_sources and all(s == "client_whole_request_fallback" for s in ttft_sources):
-        ttft_unified = "whole_request_latency"
-        ttft_source = "client_whole_request_fallback"
-        ttft_boundary = "client_whole_request_elapsed_ms"
-    elif ttft_sources:
-        ttft_unified = "whole_request_latency"
-        ttft_source = "mixed_server_prompt_and_client_whole_request"
-        ttft_boundary = "mixed_server_prompt_and_client_whole_request_ms"
-    else:
-        ttft_unified = "ttft"
-        ttft_source = "client_stream_first_token" if stream else None
-        ttft_boundary = "client_request_to_first_token" if stream else "server_prompt_eval_ms"
+    def _ttft_semantics_for(sources: list[str], req_stream: bool) -> dict:
+        if sources and all(s == "client_stream_first_token" for s in sources):
+            return {
+                "unified_term": "ttft",
+                "unit": "ms",
+                "timing_source": "client_stream_first_token",
+                "boundary": "client_request_to_first_token",
+                "memory_pool": None,
+            }
+        if sources and all(s == "server_timings.prompt_ms" for s in sources):
+            return {
+                "unified_term": "ttft",
+                "unit": "ms",
+                "timing_source": "server_timings.prompt_ms",
+                "boundary": "server_prompt_eval_ms",
+                "memory_pool": None,
+            }
+        if sources and all(s == "client_whole_request_fallback" for s in sources):
+            return {
+                "unified_term": "whole_request_latency",
+                "unit": "ms",
+                "timing_source": "client_whole_request_fallback",
+                "boundary": "client_whole_request_elapsed_ms",
+                "memory_pool": None,
+            }
+        if sources:
+            return {
+                "unified_term": "whole_request_latency",
+                "unit": "ms",
+                "timing_source": "mixed_server_prompt_and_client_whole_request",
+                "boundary": "mixed_server_prompt_and_client_whole_request_ms",
+                "memory_pool": None,
+            }
+        return {
+            "unified_term": "ttft",
+            "unit": "ms",
+            "timing_source": "client_stream_first_token" if req_stream else None,
+            "boundary": "client_request_to_first_token" if req_stream else "server_prompt_eval_ms",
+            "memory_pool": None,
+        }
 
+    ttft_sem_global = _ttft_semantics_for(live_data.get("ttft_sources") or [], stream)
     measurement_semantics = {
         "decode_tokens_per_second": {
             "unified_term": "decode_rate",
@@ -1485,13 +1853,7 @@ def main() -> int:
             "boundary": "server_prompt_eval",
             "memory_pool": None,
         },
-        "ttft_ms": {
-            "unified_term": ttft_unified,
-            "unit": "ms",
-            "timing_source": ttft_source,
-            "boundary": ttft_boundary,
-            "memory_pool": None,
-        },
+        "ttft_ms": ttft_sem_global,
         "client_ttft_ms": {
             "unified_term": "ttft",
             "unit": "ms",
@@ -1522,6 +1884,17 @@ def main() -> int:
         },
     }
 
+    by_request_live = live_data.get("by_request") if isinstance(live_data.get("by_request"), dict) else {}
+    plan_by_id = {str(p["request_id"]): p for p in request_plans if p.get("request_id") is not None}
+
+    def _bucket_for_request(req_id: str | None) -> tuple[dict, bool]:
+        if req_id is not None and str(req_id) in by_request_live:
+            b = by_request_live[str(req_id)]
+            return b, bool(b.get("stream", False))
+        if req_id is not None and str(req_id) in plan_by_id:
+            return {}, bool(plan_by_id[str(req_id)].get("stream", False))
+        return live_data, stream
+
     workload_tool = ((contract_doc.get("workload") or {}).get("tool")) or ""
     measurement_records = []
     emitted_timing_sources: set[tuple[str, str, str | None, str | None]] = set()
@@ -1544,26 +1917,35 @@ def main() -> int:
                     "verdict": check_verdict,
                 })
         for metric in test.get("measure", []):
-            samples = live_data.get(metric) or (live_data.get("decode_tokens_per_second") if metric == "decode_rate" else [])
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None
             unit = (m_info.get("unit") if isinstance(m_info, dict) else None) or default_units.get(metric, "unit")
-            sem = measurement_semantics.get(metric) or {}
-            unified_metric = sem.get("unified_term") or metric
-            if not samples:
-                m_status = "simulated" if simulate_failure else "missing"
-                nr_idx = next((i for i, nr in enumerate(not_run) if nr["test_id"] == test_id), None)
-                if nr_idx is None:
-                    if native_checks_skipped and failure_reasons:
-                        reason = failure_reasons[0]
-                    elif simulate_failure:
-                        reason = "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
+            for arm in arms:
+                for req_id in requests:
+                    req_bucket, req_stream = _bucket_for_request(req_id)
+                    if metric == "peak_memory":
+                        samples = live_data.get("peak_memory") or []
                     else:
-                        reason = f"No samples captured for {metric}"
-                    not_run.append({"test_id": test_id, "reason": reason})
-                    nr_idx = len(not_run) - 1
-                for arm in arms:
-                    for req_id in requests:
-                        wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+                        samples = req_bucket.get(metric) or (
+                            req_bucket.get("decode_tokens_per_second") if metric == "decode_rate" else []
+                        )
+                    if metric == "ttft_ms":
+                        sem = _ttft_semantics_for(req_bucket.get("ttft_sources") or [], req_stream)
+                    else:
+                        sem = measurement_semantics.get(metric) or {}
+                    unified_metric = sem.get("unified_term") or metric
+                    wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+                    if not samples:
+                        m_status = "simulated" if simulate_failure else "missing"
+                        nr_idx = next((i for i, nr in enumerate(not_run) if nr["test_id"] == test_id), None)
+                        if nr_idx is None:
+                            if native_checks_skipped and failure_reasons:
+                                reason = failure_reasons[0]
+                            elif simulate_failure:
+                                reason = "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
+                            else:
+                                reason = f"No samples captured for {metric}"
+                            not_run.append({"test_id": test_id, "reason": reason})
+                            nr_idx = len(not_run) - 1
                         measurement_records.append({
                             "test_id": test_id,
                             "arm": arm,
@@ -1580,12 +1962,10 @@ def main() -> int:
                             "measurement_status": m_status,
                             "report_pointer": f"/body/not_run/{nr_idx}",
                         })
-                continue
-            aggregation = "max" if metric == "peak_memory" else ("single" if len(samples) == 1 else "median")
-            val = int(max(samples)) if metric == "peak_memory" else round(float(statistics.median(samples)), 4)
-            rounded_samples = [int(x) if metric == "peak_memory" else round(float(x), 4) for x in samples]
-            for arm in arms:
-                for req_id in requests:
+                        continue
+                    aggregation = "max" if metric == "peak_memory" else ("single" if len(samples) == 1 else "median")
+                    val = int(max(samples)) if metric == "peak_memory" else round(float(statistics.median(samples)), 4)
+                    rounded_samples = [int(x) if metric == "peak_memory" else round(float(x), 4) for x in samples]
                     row = {
                         "test_id": test_id,
                         "arm": arm,
@@ -1599,7 +1979,6 @@ def main() -> int:
                         row["request"] = req_id
                     results.append(row)
                     res_idx = len(results) - 1
-                    wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
                     emitted_timing_sources.add((test_id, arm, wl, sem.get("timing_source")))
                     measurement_records.append({
                         "test_id": test_id,
@@ -1620,29 +1999,35 @@ def main() -> int:
                     })
 
         # Publish client TTFT, total request duration, and server prompt-evaluation time as distinct
-        # measurements in measurement-record.json (and SQLite index) even when the sealed lab_task only asks for ttft_ms.
+        # per-request measurements in measurement-record.json (and SQLite index) even when lab_task only asks for ttft_ms.
         if test.get("measure") and not simulate_failure and live_data.get("completions"):
-            companion_metrics = [
-                ("client_ttft_ms", live_data.get("client_ttft_ms") or []),
-                ("total_request_duration_ms", live_data.get("total_request_duration_ms") or []),
-                ("server_prompt_eval_ms", live_data.get("server_prompt_eval_ms") or []),
-            ]
-            for comp_metric, comp_samples in companion_metrics:
-                if comp_metric == "client_ttft_ms" and not stream:
-                    continue
-                if not comp_samples:
-                    continue
-                sem = measurement_semantics[comp_metric]
-                comp_agg = "single" if len(comp_samples) == 1 else "median"
-                comp_val = round(float(statistics.median(comp_samples)), 4)
-                comp_rounded = [round(float(x), 4) for x in comp_samples]
-                for arm in arms:
-                    for req_id in requests:
-                        wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+            for arm in arms:
+                for req_id in requests:
+                    req_bucket, req_stream = _bucket_for_request(req_id)
+                    wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+                    companion_metrics = [
+                        ("client_ttft_ms", req_bucket.get("client_ttft_ms") or []),
+                        ("total_request_duration_ms", req_bucket.get("total_request_duration_ms") or []),
+                        ("server_prompt_eval_ms", req_bucket.get("server_prompt_eval_ms") or []),
+                    ]
+                    for comp_metric, comp_samples in companion_metrics:
+                        if comp_metric == "client_ttft_ms" and not req_stream:
+                            continue
+                        if not comp_samples:
+                            continue
+                        sem = measurement_semantics[comp_metric]
                         key = (test_id, arm, wl, sem.get("timing_source"))
                         if key in emitted_timing_sources:
                             continue
                         emitted_timing_sources.add(key)
+                        comp_agg = "single" if len(comp_samples) == 1 else "median"
+                        comp_val = round(float(statistics.median(comp_samples)), 4)
+                        comp_rounded = [round(float(x), 4) for x in comp_samples]
+                        pointer = (
+                            f"/files/summary.json#/live/by_request/{req_id}/{comp_metric}"
+                            if req_id is not None and str(req_id) in by_request_live
+                            else f"/files/summary.json#/live/{comp_metric}"
+                        )
                         measurement_records.append({
                             "test_id": test_id,
                             "arm": arm,
@@ -1658,7 +2043,7 @@ def main() -> int:
                             "sample_count": len(comp_samples),
                             "samples": comp_rounded,
                             "measurement_status": "measured",
-                            "report_pointer": f"/files/summary.json#/live/{comp_metric}",
+                            "report_pointer": pointer,
                         })
 
     # Publish optional diagnostic test measurements and write files/diagnostics.json when requested.

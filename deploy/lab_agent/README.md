@@ -227,13 +227,15 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
 - `GET /v1/dictionary` returns the shared metric vocabulary and timing/accounting
   boundaries (`decode_rate`, `prefill_rate`, `ttft`, `server_prompt_eval_time`,
   `whole_request_latency`, `peak_memory`, etc.).
-- `GET /v1/experiments` returns active (non-terminal) experiments, pending
-  deliveries, and the catalog of optional diagnostic tests (all off by default:
-  `repeat_variance`, `long_context_probe`, `prefill_sweep`, `nsys_profile`);
-  `GET /v1/diagnostics` returns the optional diagnostic catalog directly. RSI
-  can trigger a standalone diagnostic run via `POST /v1/experiments` with
-  `diagnostic_tests` (and optional `diagnostic_params`) without modifying
-  Factory's standard contracts.
+- `GET /v1/experiments` returns active (non-terminal) experiments and the
+  catalog of optional diagnostic tests (all off by default: `repeat_variance`,
+  `long_context_probe`, `prefill_sweep`, `nsys_profile`); when authenticated
+  with a Factory bearer token, it also returns refreshed `active_deliveries`
+  (preserving `/v1/queue` offline `stale: true` fallback and
+  `unavailable_targets`). `GET /v1/diagnostics` returns the optional diagnostic
+  catalog directly. RSI can trigger a standalone diagnostic run via
+  `POST /v1/experiments` with `diagnostic_tests` (and optional
+  `diagnostic_params`) without modifying Factory's standard contracts.
 - `GET /v1/measurements` queries cross-run measurements by `metric`,
   `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
   `boundary`, `aggregation`, `hardware` (or alias `physical_device_id`),

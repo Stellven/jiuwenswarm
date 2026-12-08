@@ -123,9 +123,11 @@ if __name__ == "__main__":
 """
 
 
-def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
+def _http_json(url: str, method: str = "GET", body: dict | None = None, token: str | None = None) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -272,27 +274,98 @@ def test_streaming_honors_stream_true_and_separates_client_ttft_total_and_server
     assert by_source_sql["server_timings.prompt_ms"]["unified_metric"] == "server_prompt_eval_time"
     assert by_source_sql["client_request_wall_clock"]["unified_metric"] == "whole_request_latency"
 
-    # Part B: Contract with legacy ttft_ms metric in lab_task + stream: true in workload.requests[0].params
-    s2 = gateway.submit_experiment(
-        dict(
-            wait=False,
-            idem_key="STREAM-12TOK-LEGACY-CONTRACT",
-            n_predict=12,
-            prompts=["One prompt twelve token test."],
-            llama_server=str(mock_server),
-            model_path=str(fake_model),
-            auto_request_diagnosis=False,
+    # Part B: Contract with legacy ttft_ms metric in lab_task + stream: true sealed in workload.requests[0].params BEFORE publication
+    from jiuwenswarm.factory.contract_v2 import file_sha256
+    from jiuwenswarm.factory.lab_manager import LabManager
+    from jiuwenswarm.factory.store import Store
+
+    legacy_contract_id = "legacy-stream-ttft-v1"
+    legacy_contract_path = gateway.contracts_dir / f"{legacy_contract_id}.json"
+    legacy_contract_doc = {
+        "schema": "factory.contract/2",
+        "contract_id": legacy_contract_id,
+        "version": 1,
+        "title": "Legacy ttft_ms streaming contract",
+        "purpose": "Verify sealed workload.requests[0].params.stream=true separates all three timing sources.",
+        "scope": {"covers": ["Legacy ttft_ms streaming fixture"], "excludes": []},
+        "target": {"profile": "spark-gb10"},
+        "subject": {"engine": {"name": "llama-server-spark-gb10", "revision": "target-local-build"}},
+        "workload": {
+            "tool": "lab_command_adapter",
+            "argv": ["--live"],
+            "requests": [
+                {"id": "short-12", "params": {"n_predict": 12, "stream": True, "prompt": "One prompt twelve token test."}},
+            ],
+        },
+        "arms": [{"id": "candidate", "role": "candidate", "summary": "Candidate engine"}],
+        "measurement": {
+            "primary": "decode_tokens_per_second",
+            "metrics": {
+                "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Decode rate"},
+                "ttft_ms": {"unit": "ms", "better": "lower", "how": "Legacy TTFT metric"},
+            },
+            "protocol": {"repeats": 1, "order": "sequential"},
+        },
+        "correctness": {
+            "equivalence": "approximate",
+            "checks": [{"id": "smoke", "does": "Smoke check", "applies_to": ["candidate"]}],
+        },
+        "execution": {"by": "lab_agent"},
+        "extensions": {
+            "factory.lab-loop": {
+                "llama_server": str(mock_server),
+                "model_path": str(fake_model),
+            }
+        },
+    }
+    legacy_contract_path.write_text(json.dumps(legacy_contract_doc, indent=2) + "\n", encoding="utf-8")
+    legacy_contract_sha = file_sha256(legacy_contract_path)
+
+    legacy_task_id = "task-legacy-stream-sealed"
+    with Store(gateway.factory_home) as store:
+        store.create_task(dict(
+            task_id=legacy_task_id,
+            objective="Sealed legacy streaming ttft_ms test",
+            contract_id=str(legacy_contract_path),
+            constraints={"contract_sha256": legacy_contract_sha},
+        ))
+        lm = LabManager(store, gateway._mailbox("tpc-spark-001", "factory"), route="mailbox")
+        subjects = {"engine_candidate": {"kind": "stock", "identity": {"name": "llama-server-spark-gb10", "revision": "target-local-build"}}}
+        draft = lm.draft_task(
+            legacy_task_id,
+            arm_subjects={"candidate": "engine_candidate"},
+            subjects=subjects,
+            contract_id=legacy_contract_id,
+            lab_task_id="legacy-stream-lab",
+            purpose="Verify sealed legacy streaming ttft_ms contract",
         )
+        composed = lm.compose(legacy_task_id, draft["lab_task"], contract_id=legacy_contract_id)
+        sent_legacy = lm.send(legacy_task_id, composed["package_id"], "STREAM-12TOK-LEGACY-SEALED")
+    legacy_req_id = sent_legacy["request_id"]
+    legacy_run_id = "labrun-legacy-stream-sealed"
+    gateway.req_to_target[legacy_req_id] = "tpc-spark-001"
+    gateway.runs[legacy_run_id] = dict(
+        run_id=legacy_run_id,
+        task_id=legacy_task_id,
+        contract_id=legacy_contract_id,
+        factory_run_id="frun-legacy-stream-sealed",
+        target_id="tpc-spark-001",
+        team_id="team-b",
+        purpose="fast_screening",
+        idem_key="STREAM-12TOK-LEGACY-SEALED",
+        request_id=legacy_req_id,
+        package_id=composed["package_id"],
+        state="requested",
+        _instructions={"auto_request_diagnosis": False},
     )
-    gateway._publish_experiment(gateway.runs[s2["run_id"]])
-    s2 = gateway.run(s2["run_id"])
-    agent.accept(s2["request_id"])
-    pkg2 = agent.mailbox.package(s2["request_id"])
-    # Simulate an external stored contract carrying stream: true inside workload.requests[0].params
-    pkg2["contract"]["document"]["workload"]["requests"][0]["params"]["stream"] = True
+
+    agent.accept(legacy_req_id)
+    pkg2 = agent.mailbox.package(legacy_req_id)
+    # Sealed BEFORE publication — no post-publication mutation!
+    assert pkg2["contract"]["document"]["workload"]["requests"][0]["params"]["stream"] is True
     rep2, rec2, out2 = _run_adapter_subprocess(
         tmp_path,
-        s2["request_id"],
+        legacy_req_id,
         pkg2,
         env_extra={"FACTORY_LAB_PHYSICAL_DEVICE_ID": "gn100-730a"},
     )
@@ -311,18 +384,24 @@ def test_streaming_honors_stream_true_and_separates_client_ttft_total_and_server
     assert by_src2["client_request_wall_clock"]["value"] > by_src2["client_stream_first_token"]["value"] + 40.0
 
     files2 = {p.name: str(p) for p in (out2 / "files").iterdir() if p.is_file()}
-    agent.report(s2["request_id"], rep2, files=files2)
-    gateway._collect_experiment(gateway.runs[s2["run_id"]])
-    col2 = gateway.run(s2["run_id"])
+    agent.report(legacy_req_id, rep2, files=files2)
+    gateway._collect_experiment(gateway.runs[legacy_run_id])
+    col2 = gateway.run(legacy_run_id)
     assert col2["report_valid"] is True
 
-    sql2 = gateway.index.query({"request_id": s2["request_id"], "measurement_status": "measured"})
-    sql2_by_src = {r["timing_source"]: r for r in sql2["measurements"]}
-    assert set(sql2_by_src.keys()) >= {
-        "client_stream_first_token",
-        "client_request_wall_clock",
-        "server_timings.prompt_ms",
-    }
+    for phase in ("initial", "rebuilt"):
+        if phase == "rebuilt":
+            gateway.index.rebuild_from_store()
+        sql2 = gateway.index.query({"request_id": legacy_req_id, "measurement_status": "measured"})
+        sql2_by_src = {r["timing_source"]: r for r in sql2["measurements"]}
+        assert set(sql2_by_src.keys()) >= {
+            "client_stream_first_token",
+            "client_request_wall_clock",
+            "server_timings.prompt_ms",
+        }, f"Missing timing sources on {phase}: {sql2_by_src.keys()}"
+        assert abs(sql2_by_src["server_timings.prompt_ms"]["value"] - 17.966) < 0.001
+        assert sql2_by_src["client_stream_first_token"]["value"] >= 55.0
+        assert sql2_by_src["client_request_wall_clock"]["value"] > sql2_by_src["client_stream_first_token"]["value"] + 40.0
 
 
 def test_consistent_physical_device_id_across_attachment_and_sqlite_index(tmp_path, server):
@@ -529,3 +608,544 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_p0_1_mixed_workload_preserves_per_request_settings_and_samples(tmp_path):
+    """P0-1: mixed streaming + non-streaming requests keep distinct n_predict, stream, and timing samples per request ID."""
+    mock_server = _write_mock_llama_server(tmp_path)
+    fake_model = tmp_path / "qwen-mixed.gguf"
+    fake_model.write_bytes(b"gguf-placeholder")
+
+    package = {
+        "package_id": "labpkg-mixed-01",
+        "contract": {
+            "id": "mixed-workload-v1",
+            "sha256": "a" * 64,
+            "document": {
+                "schema": "factory.contract/2",
+                "contract_id": "mixed-workload-v1",
+                "target": {"profile": "spark-gb10"},
+                "workload": {
+                    "tool": "lab_command_adapter",
+                    "requests": [
+                        {"id": "req_stream", "params": {"stream": True, "n_predict": 10, "prompt": "Stream ten tokens."}},
+                        {"id": "req_batch", "params": {"stream": False, "n_predict": 4, "prompt": "Batch four tokens."}},
+                    ],
+                },
+                "arms": [{"id": "candidate", "role": "candidate"}],
+                "measurement": {
+                    "primary": "decode_tokens_per_second",
+                    "metrics": {
+                        "decode_tokens_per_second": {"unit": "tokens/s"},
+                        "ttft_ms": {"unit": "ms"},
+                    },
+                },
+                "extensions": {
+                    "factory.lab-loop": {
+                        "llama_server": str(mock_server),
+                        "model_path": str(fake_model),
+                    }
+                },
+            },
+        },
+        "lab_task": {
+            "lab_task_id": "mixed-lab-task",
+            "tests": [
+                {"id": "t_stream", "arms": ["candidate"], "requests": ["req_stream"], "measure": ["decode_tokens_per_second", "ttft_ms"]},
+                {"id": "t_batch", "arms": ["candidate"], "requests": ["req_batch"], "measure": ["decode_tokens_per_second", "ttft_ms"]},
+            ],
+        },
+    }
+
+    rep, rec, out_dir = _run_adapter_subprocess(
+        tmp_path,
+        "labreq-mixed0000000000000001",
+        package,
+        env_extra={"FACTORY_LAB_PHYSICAL_DEVICE_ID": "gn100-730a"},
+    )
+    summary = json.loads((out_dir / "files" / "summary.json").read_text(encoding="utf-8"))
+    comps = {c["request_id"]: c for c in summary["live"]["completions"]}
+    assert comps["req_stream"]["stream_requested"] is True
+    assert comps["req_stream"]["n_predict"] == 10
+    assert comps["req_stream"]["tokens_predicted"] == 10
+    assert comps["req_batch"]["stream_requested"] is False
+    assert comps["req_batch"]["n_predict"] == 4
+    assert comps["req_batch"]["tokens_predicted"] == 4
+
+    # ttft_ms rows must NOT pool samples across request IDs.
+    ttft_by_req = {r["request"]: r for r in rep["results"] if r["metric"] == "ttft_ms"}
+    assert len(ttft_by_req["req_stream"]["samples"]) == 1
+    assert len(ttft_by_req["req_batch"]["samples"]) == 1
+    assert ttft_by_req["req_stream"]["value"] >= 55.0
+    assert abs(ttft_by_req["req_batch"]["value"] - 17.966) < 0.001
+
+    # Measurement record keeps per-request timing sources distinct and does not emit client_ttft_ms for req_batch.
+    meas_stream = [m for m in rec["measurements"] if m["test_id"] == "t_stream" and m["measurement_status"] == "measured"]
+    meas_batch = [m for m in rec["measurements"] if m["test_id"] == "t_batch" and m["measurement_status"] == "measured"]
+    assert {m["timing_source"] for m in meas_stream} >= {"client_stream_first_token", "client_request_wall_clock", "server_timings.prompt_ms"}
+    assert "client_stream_first_token" not in {m["timing_source"] for m in meas_batch}
+    assert "server_timings.prompt_ms" in {m["timing_source"] for m in meas_batch}
+
+
+def test_p0_2_companion_sqlite_rows_preserve_distinct_test_ids_across_rebuild(tmp_path, server):
+    """P0-2: two measure tests on the same arm & workload both survive initial SQLite indexing and rebuild."""
+    url, mailbox = server
+    gateway = _make_gateway(tmp_path, url)
+    submitted = gateway.submit_experiment(dict(wait=False, idem_key="P02-TWOTESTS", auto_request_diagnosis=False))
+    gateway._publish_experiment(gateway.runs[submitted["run_id"]])
+    submitted = gateway.run(submitted["run_id"])
+
+    agent = LabAgent(Mailbox(mailbox), "tpc-spark-001", "command")
+    agent.accept(submitted["request_id"])
+
+    rec_path = tmp_path / "measurement-record.json"
+    rec_path.write_text(json.dumps({
+        "schema": "factory.lab-measurement-record/1",
+        "run_context": {
+            "model": "qwen-test",
+            "hardware": "gn100-730a/spark-gb10",
+            "physical_device_id": "gn100-730a/spark-gb10",
+            "target_profile": "spark-gb10",
+            "outcome": "completed",
+        },
+        "measurements": [
+            {
+                "test_id": "measure_a",
+                "arm": "candidate",
+                "workload": "lab_command_adapter:short-32",
+                "original_metric": "client_ttft_ms",
+                "unified_metric": "ttft",
+                "value": 61.5,
+                "unit": "ms",
+                "timing_source": "client_stream_first_token",
+                "boundary": "client_request_to_first_token",
+                "aggregation": "single",
+                "sample_count": 1,
+                "samples": [61.5],
+                "measurement_status": "measured",
+                "report_pointer": "/files/summary.json#/live/client_ttft_ms",
+            },
+            {
+                "test_id": "measure_b",
+                "arm": "candidate",
+                "workload": "lab_command_adapter:short-32",
+                "original_metric": "client_ttft_ms",
+                "unified_metric": "ttft",
+                "value": 82.0,
+                "unit": "ms",
+                "timing_source": "client_stream_first_token",
+                "boundary": "client_request_to_first_token",
+                "aggregation": "single",
+                "sample_count": 1,
+                "samples": [82.0],
+                "measurement_status": "measured",
+                "report_pointer": "/files/summary.json#/live/client_ttft_ms",
+            },
+        ],
+    }), encoding="utf-8")
+
+    agent.report(
+        submitted["request_id"],
+        dict(
+            outcome="completed",
+            summary="Two companion tests on same arm and workload",
+            checks=[dict(test_id="smoke", check="smoke", arm="candidate", verdict="pass")],
+            results=[
+                dict(test_id="measure", arm="candidate", metric="decode_tokens_per_second", unit="tokens/s", request="short-32", value=100.0, samples=[100.0]),
+                dict(test_id="measure", arm="candidate", metric="prefill_tokens_per_second", unit="tokens/s", request="short-32", value=200.0, samples=[200.0]),
+                dict(test_id="measure", arm="candidate", metric="ttft_ms", unit="ms", request="short-32", value=61.5, samples=[61.5]),
+                dict(test_id="measure", arm="candidate", metric="peak_memory", unit="bytes", request="short-32", value=1024, samples=[1024]),
+            ],
+            sections=dict(setup="physical_device_id=gn100-730a/spark-gb10", results="ok", deviations="None"),
+        ),
+        files={"measurement-record.json": str(rec_path)},
+    )
+    gateway._collect_experiment(gateway.runs[submitted["run_id"]])
+    for phase in ("initial", "rebuilt"):
+        if phase == "rebuilt":
+            gateway.index.rebuild_from_store()
+        rows = gateway.index.query({"request_id": submitted["request_id"], "metric": "ttft"})["measurements"]
+        by_tid = {r["test_id"]: r["value"] for r in rows}
+        assert by_tid == {"measure_a": 61.5, "measure_b": 82.0}, f"Overwrite detected on {phase}: {by_tid}"
+
+
+def test_p1_1_and_p1_2_sse_framing_termination_bounds_and_deadline():
+    """P1-1 & P1-2: multiline SSE data, [DONE] termination, premature EOF, malformed JSON, size caps, and total deadline."""
+    from http.server import BaseHTTPRequestHandler
+    import time
+    import pytest
+    from deploy.lab_agent import spark_command_adapter as sca
+
+    mode = {"case": "multiline_done"}
+
+    class CustomHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *a):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            c = mode["case"]
+            if c == "multiline_done":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                # Multiline data: event forming one JSON object, followed by [DONE] and trailing garbage that must be ignored.
+                self.wfile.write(b'data: {"content": "hello ",\n')
+                self.wfile.write(b'data: "stop": false}\n\n')
+                self.wfile.write(b'data: {"content": "world", "timings": {"prompt_ms": 11.5, "predicted_per_second": 50.0}, "tokens_predicted": 2}\n\n')
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.write(b'data: {MALFORMED_AFTER_DONE\n\n')
+                self.wfile.flush()
+                self.close_connection = True
+            elif c == "premature_eof":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'data: {"content": "partial", "stop": false}\n\n')
+                self.wfile.flush()
+                self.close_connection = True
+            elif c == "malformed_json":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'data: {not-valid-json\n\n')
+                self.wfile.flush()
+                self.close_connection = True
+            elif c == "trickle_deadline":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for _ in range(12):
+                    try:
+                        self.wfile.write(b': keepalive\n')
+                        self.wfile.flush()
+                        time.sleep(0.08)
+                    except OSError:
+                        break
+                self.close_connection = True
+            elif c == "oversize_json":
+                body = json.dumps({"content": "x" * 2048}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif c == "huge_error":
+                body = b"E" * 20000
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), CustomHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_port
+
+        # 1. Multiline SSE + [DONE] stops cleanly before post-[DONE] garbage and retains timings.
+        mode["case"] = "multiline_done"
+        res = sca._run_completion_request(port, "hi", 4, stream=True, timeout=5.0)
+        assert res["content"] == "hello world"
+        assert res["stream_terminated"] is True
+        assert abs(res["server_prompt_eval_ms"] - 11.5) < 0.001
+
+        # 2. Premature EOF raises instead of returning partial output as success.
+        mode["case"] = "premature_eof"
+        with pytest.raises(RuntimeError, match="premature EOF"):
+            sca._run_completion_request(port, "hi", 4, stream=True, timeout=5.0)
+
+        # 3. Malformed JSON SSE event raises.
+        mode["case"] = "malformed_json"
+        with pytest.raises(RuntimeError, match="Malformed JSON"):
+            sca._run_completion_request(port, "hi", 4, stream=True, timeout=5.0)
+
+        # 4. Trickling SSE stream cannot outlive total monotonic deadline.
+        mode["case"] = "trickle_deadline"
+        t0 = time.monotonic()
+        with pytest.raises((TimeoutError, OSError)):
+            sca._run_completion_request(port, "hi", 4, stream=True, timeout=0.25)
+        assert time.monotonic() - t0 < 1.5
+
+        # 5. Oversize non-streaming JSON body is rejected by max_json_bytes.
+        mode["case"] = "oversize_json"
+        with pytest.raises(RuntimeError, match="maximum size"):
+            sca._run_completion_request(port, "hi", 4, stream=False, timeout=5.0, max_json_bytes=512)
+
+        # 6. Oversize HTTP error body is bounded cleanly.
+        mode["case"] = "huge_error"
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            sca._run_completion_request(port, "hi", 4, stream=False, timeout=5.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_p1_3_p1_4_p1_5_p2_2_diagnostics_isolation_sweep_memory_and_variance(monkeypatch):
+    """P1-3 (sweep client TTFT vs server prompt), P1-4 (probe isolation), P1-5 (baseline peak memory before probes), P2-2 (variance >=2)."""
+    from deploy.lab_agent import spark_command_adapter as sca
+
+    # P2-2: single sample and zero-mean return None for stdev / cv_pct
+    s1 = sca._summarize_samples([42.0])
+    assert s1["stdev"] is None and s1["cv_pct"] is None
+    s_zero = sca._summarize_samples([0.0, 0.0])
+    assert s_zero["stdev"] == 0.0 and s_zero["cv_pct"] is None
+    s2 = sca._summarize_samples([10.0, 20.0])
+    assert s2["stdev"] is not None and s2["cv_pct"] is not None
+
+    # P1-3 + P1-4 + P1-5: mock server calls in benchmark_server
+    events = []
+    mem_state = {"bytes": 100_000_000}
+
+    monkeypatch.setattr(sca, "http_json", lambda url, timeout=2.0: (200, {"status": "ok"}))
+
+    def fake_completion(port, prompt, n_predict, *, stream=False, timeout=120.0):
+        events.append(("req", prompt[:20], n_predict, stream))
+        if "Summarize" in prompt and len(prompt.split()) > 100:
+            # Simulate long_context_probe raising and spiking memory AFTER baseline
+            mem_state["bytes"] = 999_000_000
+            raise RuntimeError("simulated long-context OOM")
+        if "Summarize" in prompt:
+            # Simulate prefill_sweep point producing NO nonempty streamed token (client_ttft_ms=None)
+            mem_state["bytes"] = 500_000_000
+            return {
+                "stream_requested": stream,
+                "stream_sse_received": stream,
+                "stream_chunks": 1,
+                "first_nonempty_chunk_index": None,
+                "content": "",
+                "tokens_predicted": 0,
+                "timings": {"prompt_ms": 44.0, "prompt_per_second": 250.0},
+                "decode_tps": None,
+                "prefill_tps": 250.0,
+                "client_ttft_ms": None,
+                "total_request_duration_ms": 60.0,
+                "server_prompt_eval_ms": 44.0,
+            }
+        # Baseline request
+        return {
+            "stream_requested": stream,
+            "stream_sse_received": stream,
+            "stream_chunks": 4,
+            "first_nonempty_chunk_index": 0,
+            "content": "ok baseline",
+            "tokens_predicted": n_predict,
+            "timings": {"prompt_ms": 15.0, "prompt_per_second": 300.0, "predicted_per_second": 80.0},
+            "decode_tps": 80.0,
+            "prefill_tps": 300.0,
+            "client_ttft_ms": 55.0 if stream else None,
+            "total_request_duration_ms": 120.0,
+            "server_prompt_eval_ms": 15.0,
+        }
+
+    monkeypatch.setattr(sca, "_run_completion_request", fake_completion)
+
+    def snap_mem():
+        events.append(("snap_mem", mem_state["bytes"]))
+        return mem_state["bytes"], "container_cgroup_memory_peak"
+
+    live = sca.benchmark_server(
+        port=12345,
+        prompts=["baseline prompt"],
+        n_predict=8,
+        check_alive=lambda: None,
+        stream=True,
+        diagnostic_tests=[
+            {"id": "long_context_probe", "params": {"target_prompt_words": 200, "n_predict": 4}},
+            {"id": "prefill_sweep", "params": {"prompt_word_lengths": [32, 64], "n_predict": 4}},
+        ],
+        context=2048,
+        snapshot_baseline_memory=snap_mem,
+    )
+
+    # P1-5: baseline memory was captured BEFORE probes spiked memory to 999MB.
+    assert live["peak_memory"] == [100_000_000]
+    assert events[0][0] == "req" and events[1] == ("snap_mem", 100_000_000)
+
+    # P1-4: baseline results preserved AND prefill_sweep still completed despite long_context_probe failure!
+    assert live["decode_tokens_per_second"] == [80.0]
+    assert live["diagnostics"]["long_context_probe"]["status"] == "failed"
+    assert "OOM" in live["diagnostics"]["long_context_probe"]["reason"]
+    assert live["diagnostics"]["prefill_sweep"]["status"] == "completed"
+
+    # P1-3: streaming prefill_sweep with no nonempty tokens must NOT publish server prompt_ms as client_stream_first_token!
+    ps_metrics = live["diagnostics"]["prefill_sweep"]["metrics"]
+    assert "prefill_sweep_max_ttft_ms" not in ps_metrics
+    assert "prefill_sweep_max_server_prompt_eval_ms" in ps_metrics
+    assert ps_metrics["prefill_sweep_max_server_prompt_eval_ms"]["timing_source"] == "server_timings.prompt_ms"
+    assert abs(ps_metrics["prefill_sweep_max_server_prompt_eval_ms"]["value"] - 44.0) < 0.001
+
+
+def test_p1_6_and_p2_1_nsys_requires_clean_capture_and_honors_budget(tmp_path, monkeypatch):
+    """P1-6 & P2-1: nsys_profile fails when killed or lacking a nonempty capture file, succeeds with .nsys-rep, and honors n_predict."""
+    from deploy.lab_agent import spark_command_adapter as sca
+
+    fake_bin = tmp_path / "llama-server"
+    fake_model = tmp_path / "m.gguf"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_model.write_bytes(b"gguf")
+    monkeypatch.setattr(sca.shutil, "which", lambda name: "/usr/bin/nsys" if name == "nsys" else None)
+    monkeypatch.setattr(sca, "http_json", lambda url, timeout=2.0: (200, {"status": "ok"}))
+
+    seen_n_predict = []
+
+    def fake_req(port, prompt, n_predict, *, stream=False, timeout=120.0):
+        seen_n_predict.append(n_predict)
+        return {"total_request_duration_ms": 99.0, "client_ttft_ms": 40.0, "server_prompt_eval_ms": 12.0}
+
+    monkeypatch.setattr(sca, "_run_completion_request", fake_req)
+
+    # Case A: nsys exits without writing any .nsys-rep capture (only log exists) -> MUST fail!
+    class FakeProc:
+        def __init__(self, *, timeout_on_wait=False, write_rep=False, rep_path=None):
+            self.returncode = None
+            self._timeout = timeout_on_wait
+            self._write_rep = write_rep
+            self._rep_path = rep_path
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            if not self._timeout:
+                if self._write_rep and self._rep_path is not None:
+                    self._rep_path.write_bytes(b"NSYS-CAPTURE-DATA")
+                self.returncode = 0
+
+        def wait(self, timeout=None):
+            if self._timeout and self.returncode is None:
+                raise subprocess.TimeoutExpired("nsys", timeout or 1)
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    files_a = tmp_path / "nsys-a"
+    files_a.mkdir()
+    monkeypatch.setattr(sca.subprocess, "Popen", lambda *a, **kw: FakeProc(write_rep=False))
+    res_no_cap = sca._run_nsys_profile_diagnostic(
+        llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=48,
+        ngl=99, context=2048, extra=(), env=None, files_dir=files_a, stream=True,
+    )
+    assert res_no_cap["status"] == "failed"
+    assert seen_n_predict[-1] == 48  # P2-1: explicit budget honored (not clamped to 32 or baseline)
+
+    # Case B: nsys hangs on terminate and must be killed -> MUST fail even if partial file exists!
+    files_b = tmp_path / "nsys-b"
+    files_b.mkdir()
+    monkeypatch.setattr(sca.subprocess, "Popen", lambda *a, **kw: FakeProc(timeout_on_wait=True))
+    res_killed = sca._run_nsys_profile_diagnostic(
+        llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=16,
+        ngl=99, context=2048, extra=(), env=None, files_dir=files_b, stream=True,
+    )
+    assert res_killed["status"] == "failed"
+    assert "killed" in res_killed["reason"].lower()
+
+    # Case C: nsys finalizes cleanly and produces nonempty .nsys-rep -> completed, log excluded from report_files!
+    files_c = tmp_path / "nsys-c"
+    files_c.mkdir()
+    rep_file = files_c / "nsys-profile.nsys-rep"
+    monkeypatch.setattr(sca.subprocess, "Popen", lambda *a, **kw: FakeProc(write_rep=True, rep_path=rep_file))
+    res_ok = sca._run_nsys_profile_diagnostic(
+        llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=24,
+        ngl=99, context=2048, extra=(), env=None, files_dir=files_c, stream=True,
+    )
+    assert res_ok["status"] == "completed"
+    assert res_ok["report_files"] == ["nsys-profile.nsys-rep"]
+    assert res_ok["params"]["n_predict"] == 24
+
+
+def test_p1_7_p1_8_and_pr83_device_id_experiments_auth_and_run_aware_request_id(tmp_path, server, monkeypatch):
+    """P1-7 (device ID precedence & None fallback), P1-8 (/v1/experiments queue auth & stale refresh), Cross-PR #83 (authoritative send() request_id)."""
+    from deploy.lab_agent import lab_loop_manager as llm
+
+    # P1-7: explicit physical_device_id in sections.setup beats telemetry.host; missing device/host returns None (never routing target_id).
+    dev_explicit = llm._resolve_physical_device_id(
+        run_ctx={},
+        telemetry={"host": "generic-host"},
+        body={"sections": {"setup": "host=generic-host, physical_device_id=gn100-730a/spark-gb10, mode=docker_oci"}},
+        target_id="tpc-spark-001",
+        target_profile="spark-gb10",
+    )
+    assert dev_explicit == "gn100-730a/spark-gb10"
+
+    dev_unknown = llm._resolve_physical_device_id(
+        run_ctx={},
+        telemetry={},
+        body={"sections": {"setup": "Fixture"}},
+        target_id="tpc-spark-001",
+        target_profile="spark-gb10",
+    )
+    assert dev_unknown is None
+
+    # P1-8: GET /v1/experiments hides active_deliveries without Factory token, and refreshes/preserves stale with Factory token.
+    url, mailbox = server
+    gateway = _make_gateway(tmp_path, url)
+    gateway.delivery_views["tpc-spark-001"] = {
+        "pending": [{"request_id": "labreq-cached000000000001", "state": "requested", "receipt_sequence": 1}],
+        "through_sequence": 1,
+    }
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        st_unauth, unauth = _http_json(f"{base}/v1/experiments")
+        assert st_unauth == 200
+        assert unauth["active_deliveries_authorized"] is False
+        assert "active_deliveries" not in unauth
+
+        # With Factory bearer token, /v1/experiments refreshes via list_delivery_queue() (preserving stale fallback if offline).
+        st_auth, auth_view = _http_json(f"{base}/v1/experiments", token=FACTORY)
+        assert st_auth == 200
+        assert auth_view["active_deliveries_authorized"] is True
+        assert isinstance(auth_view["active_deliveries"], list)
+        assert "unavailable_targets" in auth_view
+        # Live mailbox is empty, so stale cached delivery from pre-populated delivery_views was refreshed away!
+        assert auth_view["active_deliveries"] == []
+
+        # When the upstream mailbox is offline, authorized /v1/experiments preserves stale cached deliveries + unavailable_targets.
+        gateway.delivery_views["tpc-spark-001"] = {
+            "pending": [{"request_id": "labreq-offline000000000001", "state": "requested", "receipt_sequence": 2}],
+            "through_sequence": 2,
+        }
+        orig_mb_url = gateway.targets_cfg["tpc-spark-001"]["mailbox_url"]
+        gateway.targets_cfg["tpc-spark-001"]["mailbox_url"] = "http://127.0.0.1:1"
+        try:
+            st_stale, stale_view = _http_json(f"{base}/v1/experiments", token=FACTORY)
+            assert st_stale == 200
+            assert stale_view["active_deliveries_authorized"] is True
+            assert len(stale_view["active_deliveries"]) == 1
+            assert stale_view["active_deliveries"][0]["request_id"] == "labreq-offline000000000001"
+            assert stale_view["active_deliveries"][0]["stale"] is True
+            assert "tpc-spark-001" in stale_view["unavailable_targets"]
+        finally:
+            gateway.targets_cfg["tpc-spark-001"]["mailbox_url"] = orig_mb_url
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Cross-PR #83: _publish_experiment adopts authoritative request_id returned by LabManager.send().
+    from jiuwenswarm.factory.lab_manager import LabManager
+
+    orig_send = LabManager.send
+    sentinel_req_id = "labreq-runaware000000000001"
+
+    def run_aware_send(self, task_id, package_id, idem_key, **kw):
+        res = orig_send(self, task_id, package_id, idem_key, **kw)
+        return dict(res, request_id=sentinel_req_id)
+
+    monkeypatch.setattr(LabManager, "send", run_aware_send)
+    sub = gateway.submit_experiment(dict(wait=False, idem_key="PR83-SYNC", auto_request_diagnosis=False))
+    gateway._publish_experiment(gateway.runs[sub["run_id"]])
+    updated = gateway.run(sub["run_id"])
+    assert updated["request_id"] == sentinel_req_id
+    assert gateway.req_to_target[sentinel_req_id] == "tpc-spark-001"
