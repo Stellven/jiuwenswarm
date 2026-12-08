@@ -234,6 +234,20 @@ def recommend_four_variant_campaign(
         ),
     ]
 
+    from .perf_predictor import latest_calibration, predict_candidate
+    cal = latest_calibration(store)
+    for v in variants:
+        spec_k = 4 if 'spec' in v['key'] else 1
+        spec_al = 2.6 if 'spec' in v['key'] else 1.0
+        v['prediction'] = predict_candidate(
+            v['pack'],
+            full_gpu=True,
+            cuda_graph=True,
+            speculative_k=spec_k,
+            speculative_al=spec_al,
+            calibration=cal,
+        )
+
     nodes = []
     for v in variants:
         code_id = f"integrate_{v['key']}"
@@ -347,7 +361,10 @@ def preflight_four_variant_campaign(
         scheduler_calls.append(node_id)
         return 0
 
+    from .tactics_ledger import lock_campaign_goal, render_tactics_markdown
+    goal_path = lock_campaign_goal(home, intent, overwrite=True)
     with Store(home) as store:
+        tactics_path = render_tactics_markdown(store)
         store.create_task(campaign['task_spec'])
         # Validate production node specs first (including real CC verify checker tools).
         for n in campaign['nodes']:
@@ -447,7 +464,11 @@ def preflight_four_variant_campaign(
     return dict(
         ok=True,
         task_id=task_id,
-        variants=[dict(key=v['key'], pack=v['pack']['label'], cc=v['cc'], env_gate=v['env_gate']) for v in campaign['variants']],
+        variants=[dict(key=v['key'], pack=v['pack']['label'], cc=v['cc'], env_gate=v['env_gate'],
+                       predicted_decode_tok_s=v['prediction']['predicted_decode_tok_s'],
+                       predicted_ttft_s=v['prediction']['predicted_ttft_s']) for v in campaign['variants']],
+        goal_path=str(goal_path),
+        tactics_path=str(tactics_path),
         scheduler_model_turns=len(scheduler_calls),
         deliver_actor_turns=0,
         auto_finalized_integrate=admitted_stage1,

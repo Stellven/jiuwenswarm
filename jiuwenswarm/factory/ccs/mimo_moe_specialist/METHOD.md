@@ -21,3 +21,10 @@ Use this specialist capsule when optimizing MiMo-V2.6-Flash MOPD decode performa
 ## Mandatory Opt-In Gate & Activation Marker
 - Guard all candidate changes behind LLAMA_MIMO_MOE_OPT=1 (default-off parity when unset).
 - Emit an explicit LLAMA_LOG_INFO("mimo_moe_specialist: active ...") startup/first-call marker visible at -lv 3 so Lab benchmarks can verify the new path actually executed.
+
+## Speculative Decode & Host-Free Pipeline Guidance (DGX Spark GB10)
+
+- **Amortize 273 GB/s bandwidth via atch=2..8 verification:** Single-token decode is strictly memory-bandwidth-bound on GB10. Prioritize draftless 
+gram-cache / MTP speculative verification (K=3..4) where mmq-few MUL_MAT_ID merges overlapping top-k expert weight reads across tokens.
+- **Host-free decode loop:** Avoid per-step CPU/GPU synchronization during MoE routing so CUDA Graph replay covers drafting + verification + sampling end-to-end.
+- **Anti-gaming check:** Never trade away TTFT (e.g. via host KV offload) to inflate decode ITL; keep TTFT within +10% of matched stock.

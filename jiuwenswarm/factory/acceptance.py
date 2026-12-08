@@ -175,7 +175,17 @@ def validate_broad_campaign(store, task_id):
 SCREENING_ONLY_SCOPES = {'smoke', 'screening', 'custody', 'delivered', 'version_smoke', 'diagnostic'}
 
 
-def validate_promotion(store, task_id, *, acceptance_attempt_id=None, report_obs_id=None):
+def validate_promotion(
+    store,
+    task_id,
+    *,
+    acceptance_attempt_id=None,
+    report_obs_id=None,
+    baseline_ttft_s=None,
+    max_ttft_regression_pct=None,
+    require_activation_markers=False,
+    require_parity_probe=False,
+):
     """VE-01 & VE-02: Separate screening/smoke/custody from independent engine promotion.
 
     Refuses promoting a candidate from smoke, screening, or Factory custody (`delivered`)
@@ -229,6 +239,26 @@ def validate_promotion(store, task_id, *, acceptance_attempt_id=None, report_obs
         has_checks = bool(report.get('checks'))
         if not (has_metrics or has_checks):
             raise ValueError('Promotion requires matched benchmark and correctness evidence in the Lab report')
+        # uSmith Sec. 7 anti-gaming gates: prevent ITL-only TTFT gaming, unactivated stock passes, and numerical drift.
+        metrics = report.get('metrics') or {}
+        if baseline_ttft_s is not None and max_ttft_regression_pct is not None:
+            cand_ttft = metrics.get('ttft_s') or metrics.get('median_ttft_s')
+            if cand_ttft is None:
+                raise ValueError('Promotion TTFT gate enabled but Lab report omitted ttft_s / median_ttft_s')
+            max_allowed = float(baseline_ttft_s) * (1.0 + float(max_ttft_regression_pct) / 100.0)
+            if float(cand_ttft) > max_allowed:
+                raise ValueError(
+                    f'Promotion rejected by TTFT anti-gaming gate: candidate TTFT {cand_ttft}s exceeds '
+                    f'allowed {max_allowed:.3f}s (+{max_ttft_regression_pct}% over baseline {baseline_ttft_s}s)'
+                )
+        if require_activation_markers:
+            markers = report.get('engine_markers') or values.get('engine_markers') or []
+            if not markers:
+                raise ValueError('Promotion rejected: opt-in activation marker required but engine_markers is empty (candidate may have executed stock path)')
+        if require_parity_probe:
+            parity = report.get('parity_probe') or values.get('parity_probe')
+            if not isinstance(parity, dict) or parity.get('passed') is not True:
+                raise ValueError('Promotion rejected: passing 3-prompt greedy/logit parity_probe is required')
         return dict(promoted=True, obs_id=selected['obs_id'], request_id=values.get('request_id'),
                     attempt_id=report_attempt, verdict=report.get('verdict'))
 
