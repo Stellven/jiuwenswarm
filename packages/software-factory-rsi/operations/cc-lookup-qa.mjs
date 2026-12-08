@@ -81,13 +81,17 @@ function waiting(c,task,status,message,inventory,additional={}) {
   progress(c,task,status,message,{inventory_sha256:inventory.inventory_sha256,next_at:c.now()+probeInterval,...additional});
 }
 
+function citesDigest(ids,expected) {
+  return ids.includes(expected) || ids.includes('sha256:'+expected);
+}
+
 function selected(intent,result,inventory,task,route) {
   const ids=result.evidence_ids;
-  if (!Array.isArray(ids) || !ids.includes(task.ref.sha256) || !isId(result.cc) ||
+  if (!Array.isArray(ids) || !citesDigest(ids,task.ref.sha256) || !isId(result.cc) ||
       typeof result.reason!=='string' || !result.reason.trim()) return null;
   if (intent.mode==='new') {
     const operation=inventory.query.operation;
-    if (!ids.includes(inventory.inventory_sha256) || inventory.truncated || inventory.query.cc ||
+    if ((intent.cc && intent.cc!==result.cc) || !citesDigest(ids,inventory.inventory_sha256) || inventory.truncated || inventory.query.cc ||
         (operation ? inventory.total!==0 : inventory.candidates.some(r=>r.operations_truncated)) ||
         inventory.candidates.some(r=>r.cc===result.cc)) return null;
     return {cc:result.cc,parent_release:null,evidence_id:inventory.inventory_sha256};
@@ -116,7 +120,7 @@ async function runModel(c,task,intent,finding,inventory,route,services,inspected
   const count=attempt?.inventory_sha256===evidenceHash?attempt.attempt:0;
   const key='cc-lookup/'+digest([task.key,evidenceHash,count]);
   const context={finding_sha256:task.ref.sha256,finding:finding.summary,...(inspected && {inspected_capsule:inspected}),request:{mode:intent.mode,why:intent.why,
-    target_hint:intent.target_hint??intent.cc??null,operation:intent.operation??intent.operation_hint??null,capability:intent.capability??null,
+    requested_cc:intent.cc??null,target_hint:intent.target_hint??null,operation:intent.operation??intent.operation_hint??null,capability:intent.capability??null,
     ...(intent.mode==='direct' && {enrolled_cc:route.direct?.cc??null})},
     destination:{run_id:route.run_id,task_id:route.task_id,node_id:route.node_id},inventory};
   const input=JSON.stringify({instructions:mission,...context});

@@ -191,7 +191,7 @@ test('new request can inspect an existing ID, then establish global operation ab
   };
   options.qaModel=async({input})=>{
     const {inventory:i,inspected_capsule}=JSON.parse(input);seen.push(i.query);
-    const reply=i.query.operation ? {status:'resolved',cc:'factory.all_batches',reason:'No matching operation; proposed name is fresh.',evidence_ids:[ref.sha256,i.inventory_sha256]}
+    const reply=i.query.operation ? {status:'resolved',cc:'factory.all_batches',reason:'No matching operation; proposed name is fresh.',evidence_ids:['sha256:'+ref.sha256,'sha256:'+i.inventory_sha256]}
       : i.query.cc ? {status:'inspect',operation:'all_batches',reason:'Check globally for this operation.'}
       : {status:'inspect',cc:candidate.cc,reason:'Check the existing candidate.'};
     if(i.query.operation)assert.equal(inspected_capsule.candidates[0].cc,candidate.cc);
