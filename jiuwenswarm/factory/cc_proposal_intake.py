@@ -67,11 +67,13 @@ def run(store, task_id, request_id, *, runner=factory._jiuwen_turn):
         raise ValueError('Generated intake must be bound to the admitted RSI proposal')
     components, seconds = factory._task_controls(store, task_id)
     finding = store.read(task_id, proposal['finding_id'])
+    if not isinstance(finding.get('values'), dict):
+        raise ValueError('The Factory finding must be an observation with structured values')
     requirements = dict(cc=proposal['cc'], capability=proposal['capability'], why=proposal['why'],
                         operation=proposal.get('rsi_resolution_operation'), finding_id=proposal['finding_id'],
                         finding=finding['values'])
     source = dict(kind='rsi_proposal', proposal_id=proposal['proposal_id'], sha256=factory._digest(requirements),
-                  finding_ref=proposal['rsi_finding_ref'])
+                  finding_ref=proposal.get('rsi_finding_ref'))
     enrollment = dict(source=source, targets=components, previous_release=None, component_map=components,
                       intake_sha256=None, negative_control_pins={})
 
@@ -84,7 +86,7 @@ def run(store, task_id, request_id, *, runner=factory._jiuwen_turn):
                        expression_interface=program.PROGRAM_SPEC)
         for attempt in range(2):
             try:
-                output, author_id = factory._author(store, task_id, job, proposal['cc'], 'intake_author', payload, runner)
+                output, author_id = factory._author(store, task_id, job, None, 'intake_author', payload, runner)
             except TimeoutError:
                 raise
             except (RuntimeError, TypeError, ImportError) as exc:
@@ -96,13 +98,13 @@ def run(store, task_id, request_id, *, runner=factory._jiuwen_turn):
                 break
             except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
                 reason = str(exc)[:400]
-                factory._save(store, task_id, factory.STAGE, dict(job_id=job['job_id'], request_id=request_id,
-                              stage='intake_validation', status='rejected', target=proposal['cc'],
+                factory._save(store, task_id, factory.STAGE, dict(task_id=task_id, job_id=job['job_id'], request_id=request_id,
+                              stage='intake_validation', status='rejected', target=None,
                               details=dict(author_id=author_id, reason=reason)))
                 if attempt:
                     raise ValueError('Generated intake validation failed: ' + reason) from exc
                 payload = dict(payload, previous_reply=output, validation_error=reason)
-        intake = factory._save(store, task_id, INTAKE, dict(job_id=job['job_id'], request_id=request_id,
+        intake = factory._save(store, task_id, INTAKE, dict(task_id=task_id, job_id=job['job_id'], request_id=request_id,
                       proposal_id=proposal['proposal_id'], author_id=author_id, source=source,
                       target=spec, intake_sha256=factory._digest(dict(source=source, targets=[spec]))))
         candidate = factory._build_candidate(store, task_id, job, spec, source, source_text, runner)

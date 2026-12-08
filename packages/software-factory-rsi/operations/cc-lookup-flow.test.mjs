@@ -23,7 +23,7 @@ async function scenario(t,action,enrollment={},finding='The startup probe missed
   const options={ccRoutes:[route],refresh:async()=>({stores:1}),
     model:async()=>({usage,text:JSON.stringify({finding,
       next_check:'Resolve capsule ownership.',cc_request:action})}),
-    ccDeliver:async(run,p)=>{deliveries.push(p);return {proposal_id:'proposal-'+p.cc,mode:p.mode,task_id:'task',node_id:'node'};}};
+    ccDeliver:async(run,p,route_pin)=>{deliveries.push(p);return {proposal_id:'proposal-'+p.cc,mode:p.mode,task_id:'task',node_id:'node',route_pin};}};
   const diagnosis=await tick(c,'3',options);
   assert.equal(diagnosis.state,'Diagnosis recorded.');
   const queued=c.store.events({type:'rsi_cc_lookup_requested'});

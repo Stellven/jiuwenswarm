@@ -68,9 +68,9 @@ test('enrolled autonomous diagnosis hands off once on restart with host-bound ev
     return {text:JSON.stringify({finding:'Confirmed fault',next_check:'Reproduce independently',
       cc_request:{mode:'indirect',cc:'sample',why:'Reject invalid outputs'}}),
       usage:{input_tokens:30,cached_input_tokens:0,output_tokens:10}};
-  },ccDeliver:async(run_id,p)=>acceptPacket([route],{run_id,proposal:p},async (trusted,packet)=>{
+  },ccDeliver:async(run_id,p,route_pin)=>acceptPacket([route],{run_id,proposal:p,route_pin},async (trusted,packet)=>{
     received=packet;
-    return {mode:p.mode,task_id:trusted.task_id,node_id:trusted.node_id,proposal_id:'factory-receipt'};
+    return {mode:p.mode,task_id:trusted.task_id,node_id:trusted.node_id,proposal_id:'factory-receipt',route_pin:packet.route_pin};
   })};
   assert.equal((await tick(c,'3',settings)).state,'Diagnosis recorded.');
   const restarted=open();
@@ -79,6 +79,9 @@ test('enrolled autonomous diagnosis hands off once on restart with host-bound ev
   assert.equal(restarted.store.resolve(received.rsi_finding_ref).payload.content.cc_request.mode,'indirect');
   assert.equal((await tick(restarted,'3',settings)).state,'Watching for diagnosis requests');
   assert.equal(restarted.store.events({type:'rsi_cc_submitted'}).length,1);
+  assert.equal(restarted.store.events({type:'rsi_cc_submitted'})[0].payload.route_pin,digest(route));
+  await assert.rejects(acceptPacket([{...route,home:route.home+'-other'}],
+    {run_id:item.run_id,route_pin:digest(route),proposal:received},()=>assert.fail('stale route imported')),/outside/);
   await assert.rejects(acceptPacket([route],{run_id:item.run_id,proposal:{...received,finding_id:'other'}}),/outside/);
   assert.equal(ccAction({mode:'direct',cc:'sample',why:'fault',patch:'diff'},route),null);
 });

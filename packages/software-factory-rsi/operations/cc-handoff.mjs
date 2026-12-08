@@ -25,6 +25,9 @@ export function routesFromFile(file) {
     if (route.direct && !(Object.keys(route.direct).length===3 && id(route.direct.cc) &&
         sha(route.direct.parent_release) && id(route.direct.check_profile)))
       throw Error('A direct CC route must pin the capsule, parent and qualification profile');
+    if (route.patch_evidence && (!route.direct || typeof route.patch_evidence.path!=='string' ||
+        !path.isAbsolute(route.patch_evidence.path) || !sha(route.patch_evidence.sha256)))
+      throw Error('Markdown patch evidence requires an absolute file path and SHA-256');
     runs.add(route.run_id);
   }
   return routes;
@@ -38,7 +41,7 @@ export function ccPrompt(route) {
     ...(route.direct && {direct:route.direct})}};
 }
 
-export function ccAction(output,route) {
+export function ccAction(output,route,patchRef) {
   if (!route || !output || typeof output!=='object') return null;
   const allowed=['mode','cc','why','target_hint','operation',...(output.mode==='new'?['capability']:[]),...(output.mode==='direct'?['patch']:[])];
   if (Object.keys(output).some(key=>!allowed.includes(key)) || !['new','indirect','direct'].includes(output.mode) ||
@@ -48,12 +51,13 @@ export function ccAction(output,route) {
   const known=id(output.cc) && output.cc.length<=160 && !['unknown','unspecified','unidentified','none','tbd','null'].includes(output.cc);
   if (output.cc!=null && typeof output.cc!=='string') return null;
   if (output.mode==='direct' && (!route.direct || (known && output.cc!==route.direct.cc) ||
-      typeof output.patch!=='string' || !output.patch.length || Buffer.byteLength(output.patch)>maxPatch)) return null;
+      (patchRef ? Object.hasOwn(output,'patch') :
+        typeof output.patch!=='string' || !output.patch.length || Buffer.byteLength(output.patch)>maxPatch))) return null;
   return {mode:output.mode,cc:known?output.cc:null,why:output.why,...(output.mode==='new'&&{capability:output.capability}),
     ...(!known && nonempty(output.target_hint??output.cc) && {target_hint:output.target_hint??output.cc}),
     ...(!known && output.operation && (id(output.operation) && output.operation.length<=160
       ? {operation:output.operation} : {operation_hint:output.operation})),
-    ...(output.mode==='direct'&&{patch:output.patch}),route_pin:digest(route)};
+    ...(output.mode==='direct'&&(patchRef?{patch_ref:patchRef}:{patch:output.patch})),route_pin:digest(route)};
 }
 
 const endpoint=()=>process.env.RSI_CC_SOCKET || path.join(process.env.XDG_RUNTIME_DIR??'/run/user/'+process.getuid(),'rsi-cc-submit','submit.sock');
@@ -81,7 +85,7 @@ function exchange(packet) {
   });
 }
 
-const hostDelivery=(run_id,proposal)=>exchange({run_id,proposal});
+const hostDelivery=(run_id,proposal,route_pin)=>exchange({run_id,proposal,route_pin});
 export const lookupCCs=(run_id,query={})=>exchange({run_id,lookup:query});
 
 function readCatalog(route,query) {
@@ -126,8 +130,21 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,author
         request.resolution_ref=resolution_ref;
         if (proof.parent_release) request.parent_release=proof.parent_release;
       }
-      result=await submitCCRequest(c,route,{...request,finding_ref:ref,finding_id:route.finding_id},
-        action.patch===undefined?undefined:Buffer.from(action.patch,'utf8'),(_target,packet)=>deliver(run_id,packet));
+      let patch=action.patch===undefined?undefined:Buffer.from(action.patch,'utf8');
+      if (action.mode==='direct' && record.payload.content.markdown_ref) {
+        const markdown=c.store.resolve(record.payload.content.markdown_ref);
+        const original=markdown.payload.content.patch_ref;
+        if (!original || !action.patch_ref || digest(original)!==digest(action.patch_ref) ||
+            !markdown.refs.some(link=>digest(link)===digest(original))) throw Error('No original Markdown patch evidence');
+        const artifact=c.store.resolve(original);
+        const content=artifact.payload.content;
+        patch=Buffer.from(content.base64,'base64');
+        if (artifact.factory_id!==c.factoryId || artifact.payload.artifact_type!=='rsi_cc_original_diff' ||
+            content.sha256!==route.patch_evidence?.sha256 || digest(patch)!==content.sha256)
+          throw Error('Original patch bytes differ from their evidence pin');
+      }
+      result=await submitCCRequest(c,route,{...request,finding_ref:ref,finding_id:route.finding_id},patch,
+        (_target,packet)=>deliver(run_id,packet,action.route_pin));
     } catch(error) {
       if (resolution_ref && error.message.includes('Stale CC lookup evidence')) {
         invalidateCCLookup(c,ref,'Capsule evidence changed before handoff. Queued a fresh QA lookup.');
@@ -166,11 +183,13 @@ export async function acceptPacket(routes,request,submit=factorySubmit,lookup=re
     return {...result,inventory_sha256:digest(result)};
   }
   const p=request?.proposal;
-  if (!route || !p || !p.rsi_finding_ref || p.finding_id!==route.finding_id ||
+  if (!route || request.route_pin!==digest(route) || !p || Object.hasOwn(p,'route_pin') || !p.rsi_finding_ref || p.finding_id!==route.finding_id ||
       !['new','indirect','direct'].includes(p.mode)) throw Error('CC submission is outside the enrolled run');
   if (p.mode==='direct' && (!route.direct || Object.keys(route.direct).some(k=>p[k]!==route.direct[k])))
     throw Error('Direct repair differs from the enrolled capsule or profile');
-  return submit(route,p);
+  const receipt=await submit(route,{...p,route_pin:request.route_pin});
+  if (receipt?.route_pin!==request.route_pin) throw Error('Factory receipt differs from enrolled route');
+  return receipt;
 }
 
 async function main() {

@@ -195,6 +195,10 @@ Factory enrolls the direct check under `constraints.cc_factory.patch_profiles` w
 
 `ccv2-image` uses the capsule's existing digest-pinned image. `ccv2-fixture` supports the bounded Factory expression runtime. An indirect fix through the built-in generator needs an enrolled intake and prior Factory fixture qualification for the parent on that host. Other generation routes use the configured CC Factory provider.
 
+For an operation that reports a defect as a CCv2 error, use `"parent_error": {"code": "INVALID_FIXTURE"}` in place of `parent_outputs` in the regression case. Factory requires a schema-valid error from the parent process and complete successful outputs from the repaired child on both checks.
+
+For a Lab Markdown handoff, attach the original `.diff` or `.patch` file to the report and include `"patch_evidence": {"path": "/absolute/path/to/repair.diff", "sha256": "<attachment digest>"}` alongside `direct` on the enrolled route. The orchestrator must be able to read this file. Before diagnosis it checks the file against the report attachment and saves the exact bytes. A Markdown action can select that saved patch by returning `{"action":"direct","cc":"...","why":"..."}`. If the attachment or matching file is unavailable, the handoff can still request an indirect repair.
+
 Set `RSI_CC_ROUTES` in the operations `runtime.env` to an absolute path visible to the orchestrator and the host importer. Enroll only diagnosis runs with a receiving Factory node and evidence. The socket receiver independently reads the host-owned enrollment. The model never chooses a filesystem path or executable.
 
 ```json

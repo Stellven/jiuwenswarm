@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from jiuwenswarm.ccv2.ccv2 import Host, IGNORED, load
+from jiuwenswarm.ccv2.roles import read_audience_roles
 
 from . import cc_factory as factory
 from .store import NotFound, PersistenceFailed, encoded
@@ -38,11 +39,15 @@ def profile_for(store, task_id, source):
     if profile['route'] not in ('ccv2-fixture', 'ccv2-image'):
         raise ValueError('Unsupported exact patch qualification route')
     regression, happy = profile['regression'], profile['happy']
-    factory._fields(regression, 'inputs parent_outputs expected_outputs')
+    error_case = isinstance(regression, dict) and 'parent_error' in regression
+    factory._fields(regression, 'inputs parent_error expected_outputs' if error_case else 'inputs parent_outputs expected_outputs')
     factory._fields(happy, 'inputs expected_outputs')
     if any(not isinstance(value, dict) for case in (regression, happy) for value in case.values()):
         raise ValueError('Patch profile checks need CCv2 input and output objects')
-    if encoded(regression['parent_outputs']) == encoded(regression['expected_outputs']):
+    if error_case:
+        factory._fields(regression['parent_error'], 'code')
+        factory._text(regression['parent_error']['code'], 160)
+    elif encoded(regression['parent_outputs']) == encoded(regression['expected_outputs']):
         raise ValueError('Regression must distinguish the expected defect from the repaired behavior')
     return profile
 
@@ -122,16 +127,21 @@ def _route(declaration, bundle, profile, allowed_effects):
 
 def _cases(profile, parent, child):
     regression, happy = profile['regression'], profile['happy']
-    return (('parent_regression', parent, regression['inputs'], regression['parent_outputs']),
-            ('child_regression', child, regression['inputs'], regression['expected_outputs']),
-            ('child_happy', child, happy['inputs'], happy['expected_outputs']))
+    return (('parent_regression', parent, regression['inputs'], regression.get('parent_outputs'), regression.get('parent_error')),
+            ('child_regression', child, regression['inputs'], regression['expected_outputs'], None),
+            ('child_happy', child, happy['inputs'], happy['expected_outputs'], None))
 
 
-def _check_receipt(row, release, operation, inputs, outputs, grants):
+def _check_receipt(row, release, operation, inputs, outputs, grants, error=None):
     if (not row or row['release'] != release or row['capability'] != operation or
-            row['state'] != 'succeeded' or row['completeness'] != 'complete' or
             encoded(row['provenance'].get('inputs')) != encoded(inputs) or
-            row['effects']['granted'] != grants or encoded(row['outputs']) != encoded(outputs)):
+            row['effects']['granted'] != grants):
+        raise ValueError('Exact patch native operation did not match its enrolled call')
+    if error:
+        if (row['state'] != 'failed' or row['reason'] != error['code'] or
+                row['provenance'].get('operation_error') != error['code'] or len(row['diagnostics']) != 1):
+            raise ValueError('Parent did not report the enrolled operation error')
+    elif row['state'] != 'succeeded' or row['completeness'] != 'complete' or encoded(row['outputs']) != encoded(outputs):
         raise ValueError('Exact patch native operation did not return the enrolled outcome')
 
 
@@ -160,14 +170,16 @@ def build(store, task_id, job, candidate):
             raise ValueError('An exact fix must increase the capsule version')
         if dict(child, version=parent['version']) != parent:
             raise ValueError('An implementation fix must preserve the declared capsule interface and bindings')
+        if read_audience_roles(child, bundle) != read_audience_roles(parent, original):
+            raise ValueError('An implementation fix must preserve material and operation audience roles')
         _route(child, bundle, profile, effects)
         release = host.prepare(bundle)
     candidate['release'] = release
     calls = {}
-    for name, digest, inputs, outputs in _cases(profile, previous, release):
+    for name, digest, inputs, outputs, error in _cases(profile, previous, release):
         receipt = host.call(digest, profile['operation'], inputs, grants=grants,
                             timeout=min(30, factory._remaining(job['deadline'])))
-        _check_receipt(receipt, digest, profile['operation'], inputs, outputs, grants)
+        _check_receipt(receipt, digest, profile['operation'], inputs, outputs, grants, error)
         calls[name] = receipt['key']
     proof = factory._save(store, task_id, factory.QUALIFICATION, dict(
         task_id=task_id, request_id=job['request_id'], job_id=job['job_id'], cc=source['cc'], target=source['cc'],
@@ -192,8 +204,8 @@ def verify(store, task_id, request_id, proof, refs, job, request):
     host = Host(store.home / 'ccstore')
     declaration, bundle = host.release(proof['release'])
     grants = _route(declaration, bundle, profile, store.get_task(task_id)['allowed_effects'])
-    for name, digest, inputs, outputs in _cases(profile, proof['previous_release'], proof['release']):
-        _check_receipt(host.status(proof['calls'][name]), digest, proof['operation'], inputs, outputs, grants)
+    for name, digest, inputs, outputs, error in _cases(profile, proof['previous_release'], proof['release']):
+        _check_receipt(host.status(proof['calls'][name]), digest, proof['operation'], inputs, outputs, grants, error)
     return dict(policy_id=factory.PATCH_POLICY, verification_ids=refs, verdict='eligible', reasons=[],
                 identity=dict(package_id=declaration['id'], release=proof['release'], version=declaration['version']),
                 capabilities=[profile['operation']], runtime_qualified=False, scientific_benefit='not_evaluated',

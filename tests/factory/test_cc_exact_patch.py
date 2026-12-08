@@ -51,7 +51,7 @@ def _patch(bundle, *, image=False, repair=True):
     return ''.join(diffs).encode()
 
 
-def _enroll(store, bundle, data, *, image=False, deadline=None, parent_outputs=None):
+def _enroll(store, bundle, data, *, image=False, deadline=None, parent_outputs=None, parent_error=None):
     host = Host(store.home / 'ccstore')
     parent = host.prepare(bundle)
     route = 'ccv2-image' if image else 'ccv2-fixture'
@@ -59,6 +59,9 @@ def _enroll(store, bundle, data, *, image=False, deadline=None, parent_outputs=N
         regression=dict(inputs={'argument': -1}, parent_outputs=parent_outputs or {'result': -1},
                         expected_outputs={'result': 0}),
         happy=dict(inputs={'argument': 10}, expected_outputs={'result': 10}))
+    if parent_error:
+        del profile['regression']['parent_outputs']
+        profile['regression']['parent_error'] = {'code': parent_error}
     store.create_task(dict(task_id='task', objective='Repair an existing capability',
                            constraints={'cc_factory': {'patch_profiles': {'checks': profile}}},
                            allowed_effects=['process.exec']))
@@ -102,7 +105,7 @@ def test_exact_patch_is_qualified_and_consumed(tmp_path, image):
 
 
 @pytest.mark.parametrize('failure', ['bad_child', 'outside_bundle', 'expired', 'incorrect_parent_outcome',
-                                      'changed_runtime', 'corrupt_artifact'])
+                                      'changed_runtime', 'changed_roles', 'corrupt_artifact'])
 def test_exact_patch_failure_keeps_parent(tmp_path, failure):
     bundle = tmp_path / 'original'
     _bundle(bundle, None)
@@ -112,6 +115,13 @@ def test_exact_patch_failure_keeps_parent(tmp_path, failure):
     elif failure == 'changed_runtime':
         data += b'--- a/fixture_program.py\n+++ b/fixture_program.py\n@@ -1 +1 @@\n-' + (
             (bundle / 'fixture_program.py').read_bytes().splitlines()[0]) + b'\n+# changed runtime\n'
+    elif failure == 'changed_roles':
+        original = (bundle / 'roles.json').read_text()
+        roles = json.loads(original)
+        roles['capabilities']['reserve']['for'] = 'both'
+        modified = json.dumps(roles) + '\n'
+        data += ''.join(difflib.unified_diff(original.splitlines(True), modified.splitlines(True),
+                                             fromfile='a/roles.json', tofile='b/roles.json')).encode()
     with Store(tmp_path / 'store') as store:
         host, parent, request = _enroll(store, bundle, data,
             deadline=time.time() - 1 if failure == 'expired' else None,
@@ -123,3 +133,14 @@ def test_exact_patch_failure_keeps_parent(tmp_path, failure):
         assert outcome['outcome'] == ('timed_out' if failure == 'expired' else 'repair_rejected'), outcome
         assert cc_selection.resolve(store, 'task', request) is None
         assert host.release(parent)[0]['version'] == '1.0.0'
+
+
+def test_exact_patch_repairs_enrolled_operation_error(tmp_path):
+    bundle = tmp_path / 'original'
+    _bundle(bundle, None)
+    (bundle / 'TOOLS.json').write_text(json.dumps({'reserve': {'get': ['amount']}}) + '\n')
+    with Store(tmp_path / 'store') as store:
+        _, _, request = _enroll(store, bundle, _patch(bundle), parent_error='INVALID_FIXTURE')
+        outcome = cc_factory.run_patch_request(store, 'task', request)
+        assert outcome['outcome'] == 'experimental_admitted', outcome
+        assert cc_selection.resolve(store, 'task', request)['capabilities'] == ['reserve']

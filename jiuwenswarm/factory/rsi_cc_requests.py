@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from jiuwenswarm.ccv2.ccv2 import ID
@@ -39,7 +40,7 @@ def submit(store, task_id, node_id, proposal):
     mode = proposal.get('mode')
     if mode not in ('new', 'direct', 'indirect'):
         raise ValueError('Expected new, direct or indirect capsule change')
-    fields = {'mode', 'cc', 'finding_id', 'why', 'capability', 'rsi_finding_ref', 'rsi_resolution_ref'}
+    fields = {'mode', 'cc', 'finding_id', 'why', 'capability', 'rsi_finding_ref', 'rsi_resolution_ref', 'route_pin'}
     if mode == 'new' and 'rsi_resolution_ref' in proposal:
         fields.add('rsi_resolution_operation')
     if mode != 'new':
@@ -48,6 +49,8 @@ def submit(store, task_id, node_id, proposal):
         fields.update(('patch_base64', 'patch_sha256', 'check_profile'))
     if set(proposal) - fields:
         raise ValueError('Unexpected fields for this capsule change mode')
+    if 'route_pin' in proposal and not (_text(proposal['route_pin'], 64) and SHA256.fullmatch(proposal['route_pin'])):
+        raise ValueError('Invalid socket enrollment digest')
     cc = proposal.get('cc')
     if not _text(cc, 160) or not ID.fullmatch(cc):
         raise ValueError('Invalid target capsule ID')
@@ -69,7 +72,9 @@ def submit(store, task_id, node_id, proposal):
         operation = proposal['rsi_resolution_operation']
         if not _text(operation, 160) or not ID.fullmatch(operation):
             raise ValueError('Invalid RSI resolution operation')
-    store.read(task_id, proposal['finding_id'])
+    finding = store.read(task_id, proposal['finding_id'])
+    if not isinstance(finding.get('values'), dict):
+        raise ValueError('The Factory finding must be an observation with structured values')
     values = {key: value for key, value in proposal.items() if key != 'patch_base64'}
     values['node_id'] = node_id
     if mode == 'direct':
@@ -87,9 +92,10 @@ def submit(store, task_id, node_id, proposal):
         if len(patch) > MAX_PATCH or digest != proposal.get('patch_sha256'):
             raise ValueError('Patch exceeds limit or differs from the submitted digest')
         values['patch_artifact_id'] = 'rsi-cc-diff:' + digest
-        store.put_artifact(task_id, values['patch_artifact_id'], patch, 'text/x-diff', None)
     proposal_id = 'rsi-cc:' + hashlib.sha256(encoded(values).encode()).hexdigest()
-    with store._transaction():
+    staging = (store.stage_artifact(task_id, values['patch_artifact_id'], patch, 'text/x-diff', None)
+               if mode == 'direct' else nullcontext())
+    with staging as register_patch, store._transaction():
         try:
             record = store.read(task_id, proposal_id)
         except NotFound:
@@ -108,13 +114,16 @@ def submit(store, task_id, node_id, proposal):
             current = next((n for n in _graph(store, task_id)['nodes'] if n['node_id'] == node_id), None)
             if current is None or current['state'] in {'done', 'cancelled', 'superseded'}:
                 raise ValueError('A new capsule proposal requires an active node')
+            if register_patch:
+                register_patch()
             store._insert('observations', dict(obs_id=proposal_id, task_id=task_id, kind=KIND, values=values,
                 source_artifacts=[values['patch_artifact_id']] if mode == 'direct' else [], error={}, host_run=ORIGIN,
                 confidence=None, limitations='RSI proposed a change for Scheduler admission.', created=time.time()))
         else:
             if record.get('host_run') != ORIGIN or record.get('kind') != KIND or record['values'] != values:
                 raise ValueError('Existing capsule proposal has inconsistent provenance or content')
-    return dict(task_id=task_id, node_id=node_id, proposal_id=proposal_id, mode=mode)
+    return dict(task_id=task_id, node_id=node_id, proposal_id=proposal_id, mode=mode,
+                **({'route_pin': values['route_pin']} if 'route_pin' in values else {}))
 
 
 def matching_proposal(store, task_id, node_id, request):
@@ -136,8 +145,8 @@ def matching_proposal(store, task_id, node_id, request):
     return proposal
 
 
-def patch_proposal(store, task_id, request):
-    """Resolve the exact patch an admitted request cites, including its pinned parent."""
+def admitted_proposal(store, task_id, request):
+    """Resolve and check the immutable proposal for an admitted request."""
     if not request.get('rsi_proposal_id'):
         return None
     proposal = matching_proposal(store, task_id, request['node_id'], request)
@@ -145,7 +154,12 @@ def patch_proposal(store, task_id, request):
         raise ValueError('Admitted request lost its RSI proposal')
     if proposal.get('parent_release') and proposal['parent_release'] != request.get('target_release'):
         raise ValueError('RSI capsule proposal names a different parent release')
-    return proposal if proposal['mode'] == 'direct' else None
+    return proposal
+
+
+def patch_proposal(store, task_id, request):
+    proposal = admitted_proposal(store, task_id, request)
+    return proposal if proposal and proposal['mode'] == 'direct' else None
 
 
 def pending(store, task_id, node_id):

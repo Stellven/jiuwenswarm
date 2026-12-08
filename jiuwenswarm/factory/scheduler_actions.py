@@ -893,22 +893,26 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
             except ValueError as exc:
                 found.append(str(exc))
         if proposal:
-            previous = next((ref for ref, row, _ in _records(host, task_id, CC_REQUEST_KIND)
+            previous = next(((ref, row) for ref, row, _ in _records(host, task_id, CC_REQUEST_KIND)
                              if row.get('rsi_proposal_id') == proposal['proposal_id']), None)
             if previous:
                 # Returning the existing receipt requires a real token for the same node.
                 # Its own admitted hold changed the brief, so freshness is only required for a new action.
                 issued = _authenticated_turn(host, task_id, turn) if turn is not None else None
                 if turn is None or (issued and issued[0]['node_id'] == node_id):
-                    return dict(admitted=True, outcome='cc_requested', node_id=node_id,
-                                request_id=previous, reused=True)
+                    ref, admitted = previous
+                    immutable = ('kind', 'target', 'capability', 'evidence_ids', 'why')
+                    if all(request.get(key) == admitted.get(key) for key in immutable):
+                        return dict(admitted=True, outcome='cc_requested', node_id=node_id,
+                                    request_id=ref, reused=True)
+                    found.append('RSI proposal replay conflicts with the admitted request')
             if node.get('hold'):
                 found.append('The node already has an active hold')
         known = catalog()
         selected = selected_capsules(host, task_id, node_id)
         available = known.keys() | selected.keys()
         if isinstance(cc, str):
-            if kind in ('fix', 'revise') and cc not in available:
+            if kind in ('fix', 'revise') and cc not in available and not (proposal and proposal['mode'] == 'direct'):
                 found.append('a fix or revise names a target {cc, version?} from the capsule catalog')
             elif kind == 'new' and cc in available:
                 found.append('a new capsule request names a target {cc} absent from the catalog')
@@ -918,7 +922,18 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
         version, release = None, None
         if not owner and not stale and not found and kind in ('fix', 'revise'):
             version, release = _repair_target(host, task, graph, node, contracts, cc, known, selected)
-            if not release:
+            if not release and proposal and proposal['mode'] == 'direct':
+                from jiuwenswarm.ccv2.ccv2 import Host
+                from . import cc_exact_patch
+                try:
+                    cc_exact_patch.profile_for(host, task_id, proposal)
+                    parent, _ = Host(host.home / 'ccstore').release(proposal['parent_release'])
+                    if parent['id'] != cc:
+                        raise ValueError('Enrolled parent belongs to a different capsule')
+                    version, release = parent['version'], proposal['parent_release']
+                except (ValueError, OSError) as exc:
+                    found.append(f'Cannot resolve the enrolled direct parent: {exc}')
+            elif not release:
                 raise ValueError(f'Cannot record the current release digest of capsule {cc}')
             if proposal and proposal.get('parent_release') and proposal['parent_release'] != release:
                 found.append('RSI proposal parent differs from the current capsule release')

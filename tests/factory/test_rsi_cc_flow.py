@@ -15,8 +15,10 @@ import pytest
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import api, cc_factory, cc_selection, node_contract, rsi_cc_requests, scheduler, scheduler_actions
 from jiuwenswarm.factory import cc_proposal_intake
+from jiuwenswarm.factory.node_finalize import draft_final
+from jiuwenswarm.factory.node_worker import actor_catalog
 from jiuwenswarm.factory.store import Store
-from jiuwenswarm.factory.taskgraph import seed_plan
+from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 from test_cc_exact_patch import CC as PATCH_CC, _bundle, _patch
 from test_cc_factory import ARGUMENT, CC, TARGET, case, intake, request, role_runner
 from test_cc_selection import SOURCE
@@ -126,6 +128,8 @@ def test_admitted_proposal_creates_and_qualifies_one_operation_without_intake(tm
         host = Host(store.home / 'ccstore', session_grants=['process.exec'])
         actual = host.call(binding['release'], op, {'argument': {'tokens': -7}}, grants=['process.exec'])
         assert actual['outputs'] == {'result': 0}
+        trace = TRACE['trace_run'](store.home, TRACE['factory_run_id'](str(store.home), 'task'), str(store.home), True)
+        assert any(row['registration']['values']['cc'] == name for row in trace['cc_requests'])
 
 
 @pytest.mark.parametrize('mode', ['new', 'indirect', 'direct'])
@@ -169,7 +173,7 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
             original = cc_factory.run(store, 'task', intake, request(store), runner=role_runner(reserve=ARGUMENT))
             parent = original['candidates'][0]['release']
             bundle = host.release(parent)[1]
-        if parent:
+        if mode == 'indirect':
             catalog = scheduler.catalog()
             catalog[cc] = dict(version='1.0.0', folder=str(bundle))
             monkeypatch.setattr(scheduler, 'catalog', lambda: catalog)
@@ -215,7 +219,18 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
         binding = scheduler_actions.selected_capsules(store, 'task', 'inspect')[cc]
         assert binding['release'] == child['release'] and 'reserve' in binding['capabilities']
         arg = -3 if mode == 'direct' else {'tokens': -3}
-        actual = host.call(binding['release'], 'reserve', {'argument': arg}, grants=['process.exec'])
+        task = store.get_task('task')
+        current = next(n for n in plan_get(store, 'task')['nodes'] if n['node_id'] == 'inspect')
+        final = draft_final(scheduler.preliminary_for(task, current, node_contract.for_task(task)))
+        final['ccs'] = [dict(cc=cc, outputs=['result'], checker={'tools': []})]
+        final['work'] = {'capability': cc + '.reserve'}
+        admitted = scheduler.finalize(store, 'task', 'inspect', final, 'Run the qualified reserve operation')
+        assert admitted['admitted'], admitted
+        current = next(n for n in plan_get(store, 'task')['nodes'] if n['node_id'] == 'inspect')
+        dispatch = scheduler.bind_dispatch(store, 'task', current)
+        assert dispatch['releases'][cc]['release'] == child['release']
+        actor = actor_catalog([SOURCE.parent], home / 'ccstore', ['process.exec'], tmp_path, home, 'task', 'inspect')
+        actual = actor.host.call(actor.release_for(cc), 'reserve', {'argument': arg}, grants=['process.exec'])
         assert actual['state'] == 'succeeded' and actual['outputs'] == {'result': 0}, actual
         trace = TRACE['trace_run'](home, TRACE['factory_run_id'](str(home), 'task'), str(home), True)
         chosen = next(row for row in trace['cc_requests'] if row['request_id'] == sent['request_id'])

@@ -59,7 +59,7 @@ def source_receipt(value):
         return None
     require(isinstance(value, dict), 'Invalid CC Factory source receipt')
     receipt = {key: item for key, item in fields(value, 'kind locator revision license file symbol component '
-                                                  'cc parent_release patch_artifact_id patch_sha256 check_profile').items()
+                                                  'cc parent_release patch_artifact_id patch_sha256 check_profile proposal_id').items()
                if isinstance(item, str)}
     receipt['sha256'] = value['sha256'] if is_digest(value.get('sha256')) else None
     return receipt
@@ -228,7 +228,13 @@ class Trace:
             if kind in CC_REQUEST_KINDS:
                 require(host.get('module') == SCHEDULER and host.get('by'), f'Wrong CC scheduler provenance: {ref}')
             elif kind in CC_FACTORY_KINDS:
-                require(host == CC_FACTORY and value.get('task_id') == self.task, f'Wrong CC Factory scope: {ref}')
+                # Older rejected intake drafts omitted the redundant task ID in values.
+                # Their immutable row, request, proposal, capsule and job are checked here and below.
+                legacy_validation = (kind == 'cc_factory_stage' and value.get('stage') == 'intake_validation'
+                                     and value.get('status') == 'rejected' and 'task_id' not in value
+                                     and value.get('target') is not None)
+                require(host == CC_FACTORY and row['task_id'] == self.task
+                        and (value.get('task_id') == self.task or legacy_validation), f'Wrong CC Factory scope: {ref}')
             if kind == 'cc_request':
                 cc = (value.get('target') or {}).get('cc')
                 release = value.get('target_release')
@@ -252,7 +258,7 @@ class Trace:
                     require(proposal_id in evidence_ids and proposal_row and json.loads(proposal_row['host_run'])
                             == {'by': 'rsi', 'module': 'rsi_cc_requests'}, f'Invalid RSI proposal: {proposal_id}')
                     proposal = cited(proposal_row, 'node_id cc mode finding_id rsi_finding_ref parent_release '
-                                                   'patch_artifact_id patch_sha256 check_profile')
+                                                   'patch_artifact_id patch_sha256 check_profile route_pin rsi_resolution_operation')
                     subject = proposal['values']
                     require(subject['node_id'] == value['node_id'] and subject['cc'] == cc
                             and subject['mode'] in ('new', 'indirect', 'direct')
@@ -360,7 +366,14 @@ class Trace:
                     continue
                 require(job is not None and value.get('request_id') == job['values'].get('request_id'),
                         f'Wrong or missing CC job: {ref}')
-                if kind in ('cc_factory_stage', 'cc_factory_qualification'):
+                if kind == 'cc_factory_stage' and value['stage'] in ('intake_author', 'intake_validation'):
+                    proposal = (request or {}).get('rsi_proposal') or {}
+                    source = job['values'].get('source') or {}
+                    require(source.get('kind') == 'rsi_proposal' and proposal.get('values', {}).get('mode') == 'new'
+                            and source.get('proposal_id') == proposal['observation_id']
+                            and value.get('target') in (None, proposal['values']['cc']),
+                            f'Invalid request-scoped intake stage: {ref}')
+                elif kind in ('cc_factory_stage', 'cc_factory_qualification'):
                     require(value['target'] in job['values']['targets'], f'Unknown CC Factory target: {ref}')
                 if kind == 'cc_factory_stage':
                     stage = cited(row, 'job_id request_id target stage session_id status details started_at finished_at at')

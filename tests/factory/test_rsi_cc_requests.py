@@ -51,6 +51,9 @@ def test_rsi_request_requires_scheduler_and_replays_once(planned, tmp_path, monk
     monkeypatch.setattr(scheduler, 'catalog', lambda: changed_catalog)
     replay = api.dispatch(planned.scoped('pf'), 'pf', 'scheduler.cc_request', packet)['result']
     assert replay['request_id'] == result['request_id'] and replay['reused']
+    mutated = {'inputs': dict(packet['inputs'], why='A different rationale')}
+    conflict = api.dispatch(planned.scoped('pf'), 'pf', 'scheduler.cc_request', mutated)['result']
+    assert not conflict['admitted'] and 'conflict' in ' '.join(conflict['problems'])
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['turn_id'] + '.forged')
     invalid = api.dispatch(planned.scoped('pf'), 'pf', 'scheduler.cc_request', packet)['result']
     assert not invalid['admitted']
@@ -94,3 +97,15 @@ def test_restart_delivers_pending_rsi_request_to_operator(planned, tmp_path, mon
         scheduler_actions.poll_cc_requests(restarted, 'pf')
         scheduler_actions.poll_cc_requests(restarted, 'pf')
     assert (planned.home / 'CC_REQUESTS.md').read_text().count(admitted['request_id']) == 1
+
+
+def test_rejected_patch_does_not_publish_artifact_evidence(planned, tmp_path):
+    change = proposal(planned, 'direct', tmp_path)
+    change.update(parent_release='a' * 64, rsi_resolution_ref={'id': 'qa', 'sha256': 'b' * 64})
+    with pytest.raises(ValueError, match='Stale CC lookup'):
+        rsi_cc_requests.submit(planned, 'pf', 'integrate', change)
+    with pytest.raises(NotFound):
+        planned.read_artifact('pf', 'rsi-cc-diff:' + change['patch_sha256'])
+    source = planned.put_artifact('pf', 'raw-finding', b'bytes', 'text/plain', None)
+    with pytest.raises(ValueError, match='structured values'):
+        rsi_cc_requests.submit(planned, 'pf', 'integrate', dict(change, finding_id=source['artifact_id']))

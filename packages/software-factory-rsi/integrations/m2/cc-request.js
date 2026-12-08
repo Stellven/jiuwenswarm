@@ -86,7 +86,8 @@ export async function submitCCRequest(c, target, proposal, patch, deliver=factor
   if (!nonempty(target.task_id) || !nonempty(target.node_id) || !path.isAbsolute(target.home))
     throw Error('Factory home, task and node are required');
   const packet=proposalPacket(c,proposal,patch);
-  const key=digest([c.factoryId,target.home,target.task_id,target.node_id,packet]);
+  const routePin=target.run_id ? digest(target) : undefined;
+  const key=digest([c.factoryId,target.home,target.task_id,target.node_id,packet,...(routePin?[routePin]:[])]);
   const event=(id)=>c.store.db.prepare('SELECT payload FROM events WHERE id=?').get(id);
   const intentId='rsi-cc-proposal/'+key, ackId='rsi-cc-submitted/'+key;
   const intent=c.store.transaction(()=>{
@@ -103,8 +104,10 @@ export async function submitCCRequest(c, target, proposal, patch, deliver=factor
   if (submitted) return JSON.parse(submitted.payload);
   const receipt=await deliver(target,packet);
   if (!receipt || !nonempty(receipt.proposal_id) || receipt.task_id!==target.task_id ||
-      receipt.node_id!==target.node_id || receipt.mode!==packet.mode) throw Error('CC proposal receipt differs from its request');
-  const result={...intent,proposal_id:receipt.proposal_id,task_id:target.task_id,node_id:target.node_id,mode:packet.mode};
+      receipt.node_id!==target.node_id || receipt.mode!==packet.mode || routePin!==receipt.route_pin)
+    throw Error('CC proposal receipt differs from its request');
+  const result={...intent,proposal_id:receipt.proposal_id,task_id:target.task_id,node_id:target.node_id,mode:packet.mode,
+    ...(routePin && {route_pin:routePin})};
   return c.store.transaction(()=>{
     const prior=event(ackId);
     if (prior) {
