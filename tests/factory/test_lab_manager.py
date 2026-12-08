@@ -1,5 +1,6 @@
 """Contract format 2, the lab mailbox, the lab manager and the stand-in lab agents."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -11,10 +12,11 @@ from jiuwenswarm.factory import contract, contract_v2
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, QueueAdapter, serve
 from jiuwenswarm.factory.lab_http import RemoteError
-from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
-from jiuwenswarm.factory.lab_manager import LabManager, report_problems
+from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError, canonical, request_id_for
+from jiuwenswarm.factory.lab_manager import DELIVERY_ORIGIN, LabManager, package_run_id, report_problems
 from jiuwenswarm.factory.manager import Manager
-from jiuwenswarm.factory.store import ScopeDenied
+from jiuwenswarm.factory.scheduler_handoff import compute_run_id
+from jiuwenswarm.factory.store import NotFound, ScopeDenied, Store
 
 from test_lab import IMAGE, lab  # noqa: F401  (fixture)
 
@@ -131,6 +133,98 @@ def good_report():
                          dict(test_id='ttft', arm='C3', request='p512', metric='client_ttft_ms', unit='ms', samples=[23.0, 24.0])],
                 checks=[dict(test_id='parity', check='gate_unset_parity', arm='C3', verdict='pass')],
                 limits=['Two repeats in this test.'])
+
+
+def test_same_task_and_idempotency_key_in_distinct_factory_runs(tmp_path, monkeypatch):
+    box = Mailbox(tmp_path / 'mailbox')
+    task_id, key = 'same-task', 'same-key'
+    homes = [tmp_path / 'run-a', tmp_path / 'run-b']
+    subjects = {name: dict(kind='stock', identity=dict(name=name)) for name in ('stock', 'cache')}
+    deliveries = []
+    for home in homes:
+        with Store(home) as store:
+            store.create_task(dict(task_id=task_id, objective='Compare the build', contract_id='star-deepseek-v2'))
+            manager = LabManager(store, mailbox=box, route='mailbox')
+            package_id = manager.compose(task_id, lab_task(subjects), node_id='deliver')['package_id']
+            request_id = manager.send(task_id, package_id, key)['request_id']
+            run_id = compute_run_id(home, task_id)
+            assert package_run_id(box.package(request_id)) == run_id
+            assert store.read(task_id, request_id + ':request')['values']['run_id'] == run_id
+            deliveries.append((package_id, request_id))
+    assert len({package_id for package_id, _ in deliveries}) == 2
+    assert len({request_id for _, request_id in deliveries}) == 2
+    assert len(box.delivery_queue()) == 2
+
+    agent = LabAgent(box, 'spark-lab', 'operator', 'spark-gb10')
+    sample = tmp_path / 'samples'
+    sample.write_text('[1]')
+    package_a, request_a = deliveries[0]
+    package_b, request_b = deliveries[1]
+    for request_id in (request_b, request_a):
+        agent.accept(request_id)
+        report = good_report()
+        if request_id == request_b:
+            report['checks'][0]['verdict'] = 'fail'
+        agent.report(request_id, report, {'samples': sample})
+
+    with Store(homes[0]) as first, Store(homes[1]) as second:
+        manager_a = LabManager(first, mailbox=box, route='mailbox')
+        manager_b = LabManager(second, mailbox=box, route='mailbox')
+        assert manager_a.compose(task_id, lab_task(subjects), node_id='deliver')['package_id'] == package_a
+        assert manager_a.send(task_id, package_a, key)['request_id'] == request_a
+        foreign_artifact = 'lab-package:' + package_a
+        second.put_artifact(task_id, foreign_artifact, first.artifact_bytes(task_id, foreign_artifact),
+                            'application/json', None)
+        with pytest.raises(ScopeDenied, match='sealed by another Factory run'):
+            manager_b.send(task_id, package_a, 'new-key')
+        assert len(box.delivery_queue()) == 2
+        for manager, other in ((manager_a, request_b), (manager_b, request_a)):
+            with pytest.raises(ScopeDenied, match='no stored delivery receipt'):
+                manager.report(task_id, other)
+            with pytest.raises(NotFound):
+                manager.store.read(task_id, other + ':report')
+
+        get = first._get
+
+        def swapped_run(table, task, record_id):
+            record = get(table, task, record_id)
+            if table == 'observations' and record_id == request_a + ':request':
+                return dict(record, values=dict(record['values'], run_id=package_run_id(box.package(request_b))))
+            return record
+
+        with monkeypatch.context() as patch:
+            patch.setattr(first, '_get', swapped_run)
+            with pytest.raises(ScopeDenied, match='differs from its stored delivery receipt'):
+                manager_a.report(task_id, request_a)
+            with pytest.raises(NotFound):
+                first.read(task_id, request_a + ':report')
+        saved_b = manager_b.report(task_id, request_b)
+        saved_a = manager_a.report(task_id, request_a)
+        assert (saved_a['report']['package_id'], saved_a['report']['verdict']) == (package_a, 'pass')
+        assert (saved_b['report']['package_id'], saved_b['report']['verdict']) == (package_b, 'fail')
+        assert manager_b.report(task_id, request_b) == saved_b
+
+
+def test_legacy_sealed_package_can_still_send_and_collect(setup, tmp_path):
+    manager, agent, subjects = setup
+    newer_id = manager.compose('lt', lab_task(subjects))['package_id']
+    legacy = json.loads(manager.store.artifact_bytes('lt', 'lab-package:' + newer_id))
+    legacy.pop('package_id')
+    assert set(legacy['lab_task'].pop('extensions')) == {DELIVERY_ORIGIN}
+    old_id = 'labpkg-' + hashlib.sha256(canonical(legacy).encode()).hexdigest()[:32]
+    legacy['package_id'] = old_id
+    manager.store.put_artifact('lt', 'lab-package:' + old_id, (canonical(legacy) + '\n').encode(),
+                               'application/json', None)
+    request_id = request_id_for('lt', old_id, 'legacy-key')
+    assert manager.send('lt', old_id, 'legacy-key')['request_id'] == request_id
+    assert 'run_id' not in manager.store.read('lt', request_id + ':request')['values']
+    agent.accept(request_id)
+    sample = tmp_path / 'samples'
+    sample.write_text('[1]')
+    agent.report(request_id, good_report(), {'samples': sample})
+    assert manager.send('lt', old_id, 'legacy-key')['request_id'] == request_id
+    received = manager.report('lt', request_id)
+    assert received['valid'] and received['report']['package_id'] == old_id
 
 
 def test_draft_compose_send_report_and_ask(setup, tmp_path):

@@ -33,7 +33,7 @@ from .cockpit_schema import (
     parse_timestamp,
 )
 from .cockpit_slots import SlotRegistry, default_slot_registry
-from .lab_manager import LabManager
+from .lab_manager import LabManager, package_run_id
 from .redact import sanitize
 from .store import FactoryError, NotFound, Store
 from .telemetry import home_path
@@ -164,6 +164,29 @@ def _bound_terminal_state(request_id, receipt, terminal):
     return None
 
 
+def _bound_mailbox_thread(request_id, package, messages, invalid):
+    """Fold only reports addressed to this request and its package."""
+    publication = next((m for m in messages if m['sender'] == 'factory' and m['type'] == 'request'), None)
+    published_package_id = (publication or {}).get('body', {}).get('package_id')
+    matched, problems = [], list(invalid)
+    for message in messages:
+        if message['type'] == 'report':
+            try:
+                if not isinstance(package, dict) or not package.get('package_id'):
+                    raise lab_mailbox.MailboxError('No Lab package available to bind this report')
+                if published_package_id is not None and published_package_id != package['package_id']:
+                    raise lab_mailbox.MailboxError('Lab package differs from the published delivery')
+                if (message.get('request_id') != request_id or message.get('sender') != 'lab'
+                        or not isinstance(message.get('body'), dict)):
+                    raise lab_mailbox.MailboxError('Report envelope differs from the originating delivery')
+                lab_mailbox.check_report_destination(request_id, package, message['body'])
+            except lab_mailbox.MailboxError as exc:
+                problems.append(dict(id=message.get('id'), reason=str(exc)))
+                continue
+        matched.append(message)
+    return lab_mailbox.fold(request_id, matched, problems)
+
+
 def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
@@ -286,6 +309,7 @@ class FactoryLoopAdapter:
                 node_id = (rq.get('delivery') or {}).get('node_id') or rp.get('node_id')
                 rel_digest = rq.get('release_digest') or rp.get('release_digest')
                 candidate_id = None
+                delivery_run_id = run_id
                 terminal_state = None
                 terminal_entry = terminal_obs.get(rid)
                 if package_id:
@@ -296,6 +320,10 @@ class FactoryLoopAdapter:
                         sealed = {}
                     origin = sealed.get('origin') or {}
                     if sealed.get('package_id') == package_id and origin.get('task_id') == task_id:
+                        if sealed_run_id := package_run_id(sealed):
+                            if rq and rq.get('run_id') != sealed_run_id:
+                                continue
+                            delivery_run_id = sealed_run_id
                         node_id = node_id or origin.get('node_id')
                         rel_digest = rel_digest or (sealed.get('release') or {}).get('digest')
                         candidate_id = _source_candidate(sealed)
@@ -316,7 +344,7 @@ class FactoryLoopAdapter:
                 stored_lab.append({
                     'request_id': rid,
                     'task_id': task_id,
-                    'run_id': run_id,
+                    'run_id': delivery_run_id,
                     'source_plan_id': meta.get('source_plan_id'),
                     'source_intent_id': meta.get('source_intent_id'),
                     'package_id': package_id,
@@ -339,13 +367,14 @@ class FactoryLoopAdapter:
             if all_rids:
                 for item in stored_lab:
                     node_id = item['node_id'] or 'deliver'
+                    delivery_run_id = item['run_id']
                     deliveries.append(
                         build_delivery_record(
-                            delivery_id=f'{run_id}:{node_id}:{item["request_id"]}',
+                            delivery_id=f'{delivery_run_id}:{node_id}:{item["request_id"]}',
                             node_id=node_id,
                             candidate_id=item['candidate_id'],
                             task_id=task_id,
-                            run_id=run_id,
+                            run_id=delivery_run_id,
                             plan_id=meta.get('source_plan_id'),
                             intent_run_id=meta.get('source_intent_id'),
                             delivered_at=(req_obs.get(item['request_id']) or {}).get('created'),
@@ -541,20 +570,18 @@ class LabBridgeAdapter:
         self,
         req_id: str,
         package: dict[str, Any] | None,
-        messages: list[dict[str, Any]],
-        invalid: list[Any],
+        thread: dict[str, Any],
         diagnoses: list[dict[str, Any]],
         *,
         source: str,
         custody_available: bool = False,
     ) -> dict[str, Any]:
-        thread = lab_mailbox.fold(req_id, messages, invalid)
+        messages = thread['messages']
         pkg = package if isinstance(package, dict) else {}
         origin = pkg.get('origin') if isinstance(pkg.get('origin'), dict) else {}
         release = pkg.get('release') if isinstance(pkg.get('release'), dict) else {}
-        ignored = {m['id'] for m in thread['ignored']}
-        report_msg = next((m for m in messages if m.get('type') == 'report' and m['id'] not in ignored), None)
-        report_body = report_msg.get('body') if isinstance(report_msg, dict) and isinstance(report_msg.get('body'), dict) else None
+        report_msg = lab_mailbox.diagnosis_report(thread)
+        report_body = report_msg['body'] if report_msg else None
         report_sha256 = (
             hashlib.sha256(lab_mailbox.canonical(report_body).encode('utf-8')).hexdigest()
             if report_body is not None else None
@@ -575,7 +602,7 @@ class LabBridgeAdapter:
         return {
             'request_id': req_id,
             'task_id': origin.get('task_id'),
-            'run_id': origin.get('run_id'),
+            'run_id': package_run_id(pkg) or origin.get('run_id'),
             'node_id': origin.get('node_id'),
             'candidate_id': _source_candidate(pkg),
             'package_id': pkg.get('package_id'),
@@ -628,7 +655,8 @@ class LabBridgeAdapter:
                     diags = list(dbody.get('messages') or dbody.get('diagnoses') or [])
             except Exception:  # noqa: BLE001
                 pass
-            items.append(self._summarize_thread(req_id, pkg, msgs, inv, diags, source='lab_http'))
+            thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
+            items.append(self._summarize_thread(req_id, pkg, thread, diags, source='lab_http'))
         return health if isinstance(health, dict) else {}, items
 
     def _scan_local_mailbox(self, mailbox_dir: Path) -> list[dict[str, Any]]:
@@ -643,9 +671,9 @@ class LabBridgeAdapter:
                 msgs, inv = mb.messages(req_id)
             except Exception:  # noqa: BLE001
                 msgs, inv = [], []
-            thread = lab_mailbox.fold(req_id, msgs, inv)
+            thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
             diags = list((lab_mailbox.diagnosis_inbox(thread, 0) or {}).get('messages') or [])
-            items.append(self._summarize_thread(req_id, pkg, msgs, inv, diags, source='local_mailbox'))
+            items.append(self._summarize_thread(req_id, pkg, thread, diags, source='local_mailbox'))
         return items
 
     def collect(self, *, stored_lab_requests: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -801,6 +829,7 @@ class LabBridgeAdapter:
                         if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
                                 and sent.get('request_id', req_id) == req_id
                                 and sent.get('package_id', package_id) == package_id
+                                and (not sent or sent.get('run_id') == package_run_id(sealed))
                                 and env['body'].get('request_id', req_id) == req_id
                                 and env['body'].get('package_id', package_id) == package_id):
                             receipt = received
@@ -821,7 +850,8 @@ class LabBridgeAdapter:
                             if terminal := _bound_terminal_state(req_id, sent, blocker):
                                 package_id = sent['values']['package_id']
                                 sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
-                                if sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id:
+                                if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
+                                        and sent['values'].get('run_id') == package_run_id(sealed)):
                                     terminal_state = terminal
                                     terminal_at = parse_timestamp(blocker['created'])
                                     if package and package.get('package_id') != package_id:
@@ -836,8 +866,9 @@ class LabBridgeAdapter:
         if package is None and not messages and stored_report is None:
             return None
 
+        thread = _bound_mailbox_thread(req_id, package, messages, invalid)
         summary = self._summarize_thread(
-            req_id, package, messages, invalid, diagnoses,
+            req_id, package, thread, diagnoses,
             source=source, custody_available=receipt is not None,
         )
         report_body = stored_report
@@ -848,8 +879,7 @@ class LabBridgeAdapter:
             summary.update(state=terminal_state, valid=None, verdict=None, report_sha256=None, metrics={},
                            updated_at=terminal_at, updated_at_iso=iso_utc(terminal_at))
         elif summary['state'] == 'reported':
-            ignored = {m['id'] for m in lab_mailbox.fold(req_id, messages, invalid)['ignored']}
-            report_body = next(m['body'] for m in messages if m['type'] == 'report' and m['id'] not in ignored)
+            report_body = lab_mailbox.diagnosis_report(thread)['body']
         admission = report_body.get('admission') if isinstance(report_body, dict) else None
 
         report_markdown = None
@@ -874,8 +904,8 @@ class LabBridgeAdapter:
                 } if isinstance(pkg_obj.get('contract'), dict) else None,
                 'lab_task': pkg_obj.get('lab_task'),
             } if pkg_obj else None,
-            'messages': messages,
-            'invalid_messages': invalid,
+            'messages': thread['messages'],
+            'invalid_messages': thread['invalid'],
             'diagnoses': diagnoses,
             'report': report_body,
             'report_markdown': report_markdown,

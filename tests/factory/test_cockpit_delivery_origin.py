@@ -118,6 +118,38 @@ def test_request_detail_uses_the_received_envelope_and_verdict(tmp_path):
     assert adapter.get_request_detail(rid, factory_adapter=owner)['valid'] is None
 
 
+def test_cockpit_ignores_a_sibling_report_in_a_legacy_mailbox(tmp_path):
+    mailbox = lab_mailbox.Mailbox(tmp_path)
+    pending_id, completed_id = 'labreq-' + 'a' * 24, 'labreq-' + 'b' * 24
+    for rid, package_id in ((pending_id, 'package-a'), (completed_id, 'package-b')):
+        mailbox.open_request(rid, dict(package_id=package_id, origin=dict(task_id='task-A')))
+        mailbox.post(rid, 'factory', 'request', dict(package_id=package_id))
+        mailbox.post(rid, 'lab', 'accepted')
+    report = mailbox.post(completed_id, 'lab', 'report', dict(request_id=completed_id, package_id='package-b',
+                                                              outcome='completed', summary='Sibling output'))
+    # Simulate a mailbox written by an older receiver that did not validate the report binding.
+    wrong_file = tmp_path / 'requests' / pending_id / 'messages' / (report['id'] + '.json')
+    wrong_file.write_text(json.dumps(dict(report, request_id=pending_id)))
+
+    adapter = LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path)
+    rows = {row['request_id']: row for row in adapter.collect()['requests']}
+    assert rows[pending_id]['state'] == 'accepted' and rows[pending_id]['report_sha256'] is None
+    assert rows[completed_id]['state'] == 'reported'
+    pending = adapter.get_request_detail(pending_id)
+    assert pending['report'] is None and pending['verdict'] is None
+    assert all(message['type'] != 'report' for message in pending['messages'])
+    assert pending['invalid_messages'] == [dict(id=report['id'],
+                                                 reason='Report request_id differs from the originating delivery')]
+    assert adapter.get_request_detail(completed_id)['report'] == report['body']
+
+    # A matching-looking report still cannot override the package named by the publication.
+    wrong_file.write_text(json.dumps(dict(report, request_id=pending_id, body=dict(report['body'], request_id=pending_id))))
+    (wrong_file.parent.parent / 'package.json').write_text(json.dumps(mailbox.package(completed_id)))
+    pending = adapter.get_request_detail(pending_id)
+    assert pending['state'] == 'accepted' and pending['report'] is None
+    assert pending['invalid_messages'] == [dict(id=report['id'], reason='Lab package differs from the published delivery')]
+
+
 def test_offline_cockpit_uses_only_bound_terminal_outcomes(tmp_path):
     task_id, other_task = 'task-A', 'task-B'
     factory_home = tmp_path / 'factory'
@@ -162,6 +194,7 @@ def test_offline_cockpit_uses_only_bound_terminal_outcomes(tmp_path):
     assert states == {failed_id: 'failed', pending_id: 'requested', foreign_id: 'requested'}
     failed = next(row for row in deliveries_a if row['lab_request_id'] == failed_id)
     assert failed['node_id'] == 'deliver-a1' and failed['delivered_at'] == failed_receipt['created']
+    assert failed['run_id'] == failed_receipt['values']['run_id']
     assert failed['verdict'] is None and failed['valid'] is None
 
     adapter = LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'offline')
@@ -169,6 +202,7 @@ def test_offline_cockpit_uses_only_bound_terminal_outcomes(tmp_path):
     assert view['summary']['failed_count'] == 1 and view['summary']['queue_depth'] == 2
     detail = adapter.get_request_detail(failed_id, factory_adapter=factory)
     assert detail['state'] == 'failed' and detail['source'] == 'factory_sqlite'
+    assert detail['run_id'] == failed_receipt['values']['run_id']
     assert detail['package_id'] == failed_receipt['values']['package_id']
     assert detail['report'] is None and not detail['custody_available']
     assert adapter.get_request_detail(pending_id, factory_adapter=factory) is None
