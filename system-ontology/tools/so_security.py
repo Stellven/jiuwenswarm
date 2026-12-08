@@ -4,6 +4,7 @@ Pure Python standard library; zero third-party dependencies.
 """
 from __future__ import annotations
 
+import functools
 import getpass
 import hashlib
 import ipaddress
@@ -43,16 +44,50 @@ HOST_PATH_RE = re.compile(
 
 _RELATIVE_PATH_RE = re.compile(r"^(?:\.\.?[/\\]|/|\\|[A-Za-z]:)")
 
-_SECRET_PATTERNS = (
-    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{16,}"),
-    re.compile(r"(?<![A-Za-z0-9])(?:sk-|ghp_|gho_|github_pat_|glpat-)[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?i)(?:https?|ssh|git)://[^/\s:@]+:[^/\s@]+@"),
-    re.compile(r"(?i)https?://[^/\s:@]+@"),
-    re.compile(
-        r"""(?ix)(?:access_token|refresh_token|id_token|api_key|password|secret|token)["']?\s*[:=]\s*["']?[A-Za-z0-9_./+-]{12,}"""
+_TOKEN_PREFIXES = ("sk-", "ghp_", "gho_", "github_pat_", "glpat-")
+_TOKEN_PREFIX_ALT = "|".join(re.escape(p) for p in _TOKEN_PREFIXES)
+
+
+def _redact_url_creds(match: re.Match[str]) -> str:
+    return match.group(0).split("://", 1)[0] + "://<redacted>@"
+
+
+# Necessary substring guards paired with each pattern; rules apply sequentially.
+_SECRET_RULES: tuple[tuple[re.Pattern[str], Any, Any], ...] = (
+    (
+        re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+        "<redacted>",
+        lambda s: "eyJ" in s,
+    ),
+    (
+        re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{16,}"),
+        "<redacted>",
+        lambda s: ("b" in s or "B" in s) and "bearer" in s.lower(),
+    ),
+    (
+        re.compile(rf"(?<![A-Za-z0-9])(?:{_TOKEN_PREFIX_ALT})[A-Za-z0-9_-]{{16,}}"),
+        "<redacted>",
+        lambda s: any(p in s for p in _TOKEN_PREFIXES),
+    ),
+    (
+        re.compile(r"(?i)(?:https?|ssh|git)://[^/\s:@]+:[^/\s@]+@"),
+        _redact_url_creds,
+        lambda s: "@" in s and "://" in s,
+    ),
+    (
+        re.compile(r"(?i)https?://[^/\s:@]+@"),
+        _redact_url_creds,
+        lambda s: "@" in s and "://" in s,
+    ),
+    (
+        re.compile(
+            r"""(?ix)(?:access_token|refresh_token|id_token|api_key|password|secret|token)["']?\s*[:=]\s*["']?[A-Za-z0-9_./+-]{12,}"""
+        ),
+        "<redacted>",
+        lambda s: ":" in s or "=" in s,
     ),
 )
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = tuple(pat for pat, _, _ in _SECRET_RULES)
 
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:^|_|-)(?:api_?keys?|secrets?|passwords?|passwds?|private_?keys?|access_?keys?|"
@@ -76,7 +111,7 @@ _PROTECTED_VALUE_KEYS = frozenset({
     "pool", "default_pool", "pool_kind", "profile", "mode", "freedom", "safety_bar",
     "unit", "unit_basis", "memory_candidate", "memory_limit", "context_length",
     "status", "resolution", "provenance_class", "source_ref", "repository", "engine_repo",
-    "revision", "sha256", "plan_sha256", "target_sha256", "task_input_sha256", "config_name",
+    "revision", "sha256", "plan_sha256", "target_sha256", "task_input_sha256", "overlay_sha256", "config_name",
     "format", "recommended_option_id", "advisor_strategy", "harness_conflict", "quantity",
     "equivalence", "family", "verdict", "outcome", "checkpoint", "compiled_intent_id",
 })
@@ -257,7 +292,8 @@ def contains_host_path(value: Any) -> bool:
     return False
 
 
-def _runtime_identity_tokens() -> tuple[str, ...]:
+def runtime_identity_tokens() -> tuple[str, ...]:
+    """Return deduplicated live OS username and hostname tokens eligible for scrubbing."""
     tokens: list[str] = []
     candidates = [os.environ.get("USERNAME", ""), os.environ.get("USER", "")]
     try:
@@ -271,33 +307,60 @@ def _runtime_identity_tokens() -> tuple[str, ...]:
     seen: set[str] = set()
     for raw in candidates:
         tok = (raw or "").strip()
-        low = tok.lower()
-        if len(tok) >= 4 and low not in _GENERIC_IDENTITY_NAMES and low not in seen:
-            seen.add(low)
+        if len(tok) < 4 or tok.lower() in _GENERIC_IDENTITY_NAMES:
+            continue
+        dedup_key = tok.lower() if tok.isascii() else tok
+        if dedup_key not in seen:
+            seen.add(dedup_key)
             tokens.append(tok)
     return tuple(tokens)
 
 
+@functools.lru_cache(maxsize=64)
+def _compile_identity_re(tokens: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?<![A-Za-z0-9_./-])(?:{'|'.join(re.escape(t) for t in tokens)})(?![A-Za-z0-9_./-])",
+        re.IGNORECASE,
+    )
+
+
+def _build_scrub_context(
+    extra_tokens: tuple[str, ...] = (),
+    scrub_identity: bool = True,
+) -> re.Pattern[str] | None:
+    """Resolve live identity tokens once and return a cached compiled alternation regex."""
+    raw_tokens: list[str] = list(extra_tokens)
+    if scrub_identity:
+        raw_tokens.extend(runtime_identity_tokens())
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for raw in raw_tokens:
+        if raw and len(raw) >= 4:
+            dedup_key = raw.lower() if raw.isascii() else raw
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                uniq.append(raw)
+    if not uniq:
+        return None
+    uniq.sort(key=lambda t: (-len(t), t))
+    return _compile_identity_re(tuple(uniq))
+
+
+def _scrub_text_with_re(text: str, identity_re: re.Pattern[str] | None) -> str:
+    if not text:
+        return text
+    out = HOST_PATH_RE.sub("<local-path>", text) if ("/" in text or "\\" in text) else text
+    for pat, repl, guard in _SECRET_RULES:
+        if guard(out):
+            out = pat.sub(repl, out)
+    if identity_re is not None:
+        out = identity_re.sub("<host-id>", out)
+    return out
+
+
 def scrub_text(text: str, *, extra_tokens: tuple[str, ...] = (), scrub_identity: bool = True) -> str:
     """Scrub host filesystem paths, secrets, and standalone OS username/hostname tokens from ``text``."""
-    out = HOST_PATH_RE.sub("<local-path>", text)
-    for pat in _SECRET_PATTERNS:
-        if "://" in pat.pattern:
-            out = pat.sub(lambda m: m.group(0).split("://", 1)[0] + "://<redacted>@", out)
-        else:
-            out = pat.sub("<redacted>", out)
-    tokens = list(extra_tokens)
-    if scrub_identity:
-        tokens.extend(_runtime_identity_tokens())
-    for tok in tokens:
-        if tok and len(tok) >= 4:
-            out = re.sub(
-                rf"(?<![A-Za-z0-9_./-]){re.escape(tok)}(?![A-Za-z0-9_./-])",
-                "<host-id>",
-                out,
-                flags=re.IGNORECASE,
-            )
-    return out
+    return _scrub_text_with_re(text, _build_scrub_context(extra_tokens, scrub_identity))
 
 
 def _is_nonempty_secret_value(v: Any) -> bool:
@@ -313,34 +376,30 @@ def _is_nonempty_secret_value(v: Any) -> bool:
 def _scrub_node(
     value: Any,
     *,
-    extra_tokens: tuple[str, ...],
-    scrub_identity: bool,
+    identity_re: re.Pattern[str] | None,
     in_protected: bool,
 ) -> Any:
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for k, v in value.items():
-            clean_k = scrub_text(k, scrub_identity=False) if isinstance(k, str) else k
+            clean_k = _scrub_text_with_re(k, None) if isinstance(k, str) else k
             if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k):
                 out[clean_k] = "<redacted>" if _is_nonempty_secret_value(v) else v
                 continue
             child_protected = in_protected or (isinstance(k, str) and k in _PROTECTED_VALUE_KEYS)
             out[clean_k] = _scrub_node(
                 v,
-                extra_tokens=extra_tokens,
-                scrub_identity=scrub_identity,
+                identity_re=identity_re,
                 in_protected=child_protected,
             )
         return out
     if isinstance(value, (list, tuple)):
         return [
-            _scrub_node(v, extra_tokens=extra_tokens, scrub_identity=scrub_identity, in_protected=in_protected)
+            _scrub_node(v, identity_re=identity_re, in_protected=in_protected)
             for v in value
         ]
     if isinstance(value, str):
-        if in_protected:
-            return scrub_text(value, scrub_identity=False)
-        return scrub_text(value, extra_tokens=extra_tokens, scrub_identity=scrub_identity)
+        return _scrub_text_with_re(value, None if in_protected else identity_re)
     return value
 
 
@@ -349,4 +408,5 @@ def scrub_host_info(value: Any, *, extra_tokens: tuple[str, ...] = (), scrub_ide
 
     Preserves dictionary schema keys and canonical ontology identifiers/enums (e.g. ``hw/dgx-spark``).
     """
-    return _scrub_node(value, extra_tokens=extra_tokens, scrub_identity=scrub_identity, in_protected=False)
+    identity_re = _build_scrub_context(extra_tokens, scrub_identity)
+    return _scrub_node(value, identity_re=identity_re, in_protected=False)

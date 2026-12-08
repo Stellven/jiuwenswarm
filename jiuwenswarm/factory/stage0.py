@@ -27,7 +27,7 @@ MAX_TOML_BYTES = 1 * 1024 * 1024
 MAX_RAW_TEXT_BYTES = 256 * 1024
 MAX_DOCS_COUNT = 32
 _DOC_EXTS = frozenset({".md", ".txt", ".pdf"})
-_GATE_CODES = frozenset({"confirmation_gate_blocked", "overlay_blocking_issues"})
+_GATE_CODES = frozenset({"confirmation_gate_blocked", "overlay_blocking_issues", "overlay_integrity_error"})
 _TOOLS_LOCK = threading.RLock()
 _CANONICAL_TOOLS: tuple[Any, Any, Any] | None = None
 
@@ -176,6 +176,79 @@ def _read_json_safe(path: Path, *, missing_error: type[Exception] = Stage0NotFou
     if not isinstance(doc, dict):
         raise Stage0Error("Corrupted Stage-0 session record")
     return doc
+
+
+def _is_link(path: Path) -> bool:
+    """Return True for symlinks and Windows NTFS junctions."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _verify_locked_overlay(
+    locked_dir: Path,
+    onto: Path,
+    spec_id: str,
+    digests: dict[str, Any],
+    so_stage0: Any,
+) -> Path | None:
+    """Fail-closed integrity check for reusing an already-materialized ``locked/overlay``.
+
+    Returns the resolved immutable overlay path when present and verified (including full-tree
+    ``overlay_sha256``), returns ``None`` when ``locked/overlay`` is absent or when a legacy
+    ``digests.json`` omits ``overlay_sha256`` (signaling clean re-materialization from ``onto``),
+    and raises ``Stage0GateError`` on any symlink/junction, path escape, missing required dir/file,
+    or SHA-256 digest mismatch.
+    """
+    if _is_link(locked_dir):
+        raise Stage0GateError("Locked directory must not be a symlink or junction")
+    raw_ov = locked_dir / "overlay"
+    if _is_link(raw_ov):
+        raise Stage0GateError("Locked overlay must not be a symlink or junction")
+    if not raw_ov.exists():
+        return None
+    locked_root = locked_dir.resolve()
+    ov = raw_ov.resolve()
+    if ov != locked_root / "overlay" or not ov.is_dir():
+        raise Stage0GateError("Locked overlay directory is invalid")
+    if ov == onto or ov.is_relative_to(onto) or onto.is_relative_to(ov):
+        raise Stage0GateError("Locked overlay overlaps base ontology directory")
+    for sub in so_stage0.OVERLAY_REQUIRED_SUBDIRS:
+        if (onto / sub).is_dir():
+            ov_sub = ov / sub
+            if _is_link(ov_sub) or not ov_sub.is_dir():
+                raise Stage0GateError(f"Locked overlay is missing required directory '{sub}'")
+            if not ov_sub.resolve().is_relative_to(ov):
+                raise Stage0GateError(f"Locked overlay directory '{sub}' escapes overlay directory")
+    for req_rel in (("ontology", "schema.yaml"), ("compiler", "intent_compile.py")):
+        if onto.joinpath(*req_rel).is_file():
+            ov_file = ov.joinpath(*req_rel)
+            if _is_link(ov_file) or not ov_file.is_file():
+                raise Stage0GateError(f"Locked overlay is missing required file '{'/'.join(req_rel)}'")
+            if not ov_file.resolve().is_relative_to(ov):
+                raise Stage0GateError(f"Locked overlay file '{'/'.join(req_rel)}' escapes overlay directory")
+    ov_target = so_stage0.overlay_target_path(ov, spec_id)
+    if _is_link(ov_target):
+        raise Stage0GateError("Locked overlay target spec must not be a symlink or junction")
+    ov_target_resolved = ov_target.resolve()
+    if not ov_target_resolved.is_relative_to(ov):
+        raise Stage0GateError("Locked overlay target spec escapes overlay directory")
+    ov_target_text = intent_compiler.read_run_text(ov_target_resolved)
+    if ov_target_text is None:
+        raise Stage0GateError("Locked overlay target spec is missing")
+    if so_stage0.lf_sha256_text(ov_target_text) != digests.get("target_sha256"):
+        raise Stage0GateError("Locked overlay target.yaml SHA-256 digest mismatch")
+    if "overlay_sha256" not in digests:
+        return None
+    expected_overlay_sha = digests.get("overlay_sha256")
+    if not isinstance(expected_overlay_sha, str) or not expected_overlay_sha:
+        raise Stage0GateError("Locked overlay_sha256 digest is invalid")
+    try:
+        actual_overlay_sha = so_stage0.compute_overlay_tree_sha256(ov)
+    except so_stage0.Stage0ValidationError as exc:
+        msg = str(scrub_public(str(getattr(exc, "message", exc)), ontology_dir=onto))
+        raise Stage0GateError(f"Locked overlay integrity check failed: {msg}") from None
+    if actual_overlay_sha != expected_overlay_sha:
+        raise Stage0GateError("Locked overlay SHA-256 tree digest mismatch")
+    return ov
 
 
 def _raise_stage0_exc(exc: Any, ontology_dir: Path) -> None:
@@ -380,12 +453,14 @@ class Stage0SessionStore:
 
             stored_req = self._public({k: v for k, v in parsed.items() if k != "answers"})
             pub_plan = self._public(plan)
-            record = self._public({
-                "id": session_id, "created": created, "updated": now,
+            created_val = created if isinstance(created, (int, float)) else self._public(created)
+            # pub_plan was just produced by self._public; sibling fields contain no unscrubbed strings.
+            record = {
+                "id": session_id, "created": created_val, "updated": now,
                 "locked": False, "compiled_intent_id": None, "state": pub_plan["state"],
                 "stage0_plan": pub_plan, "target_yaml": None, "task_input": None,
                 "overlay_check": None, "digests": None,
-            })
+            }
             if is_new_dir:
                 sdir.mkdir(parents=True, exist_ok=False)
             try:
@@ -446,11 +521,13 @@ class Stage0SessionStore:
                     updated_req["raw_text"] = new_txt
 
             try:
+                catalog = so_stage0.build_catalog_index(onto)
                 plan = so_stage0.build_stage0_plan(
                     updated_req["raw_text"], onto_dir=onto, slug=updated_req.get("slug"),
                     hints=updated_req.get("hints"), docs=updated_req.get("docs"),
                     harness_toml=updated_req.get("harness_toml"), answers=merged,
                     plan_id=session_id, llm_extractor=self.llm_extractor, advisor_invoke=self.advisor_invoke,
+                    catalog=catalog,
                 )
             except (so_stage0.Stage0ValidationError, so_probe_harness.HarnessProbeError) as exc:
                 _raise_stage0_exc(exc, onto)
@@ -471,7 +548,7 @@ class Stage0SessionStore:
                     )
                 locked_dir = sdir / "locked"
                 try:
-                    mat = so_stage0.lock_and_materialize(plan, locked_dir, onto_dir=onto)
+                    mat = so_stage0.lock_and_materialize(plan, locked_dir, onto_dir=onto, ws=catalog["workspace"])
                 except so_stage0.Stage0ValidationError as exc:
                     shutil.rmtree(locked_dir, ignore_errors=True)
                     _raise_stage0_exc(exc, onto)
@@ -485,30 +562,35 @@ class Stage0SessionStore:
                     )
                 locked_flag = True
                 plan = self._public(mat["plan"])
-                target_yaml = mat["target_yaml"]
+                target_yaml = self._public(mat["target_yaml"])
                 task_input = self._public(mat["task_input"])
                 overlay_check = self._public(mat["overlay_check"])
-                digests = dict(mat["digests"])
+                digests = self._public(dict(mat["digests"]))
                 # Recompute plan_sha256 if redact.sanitize altered any string, keeping digests.json exact.
                 digests["plan_sha256"] = so_stage0.compute_plan_sha256(plan)
-                plan["digests"] = digests
+                plan["digests"] = dict(digests)
                 _write_json(locked_dir / "stage0_plan.json", plan, so_stage0)
                 _write_json(locked_dir / "digests.json", digests, so_stage0)
 
             now = time.time()
-            record = self._public({
-                "id": session_id, "created": prev.get("created", now), "updated": now,
-                "locked": locked_flag, "compiled_intent_id": prev.get("compiled_intent_id"),
+            created_val = prev.get("created", now)
+            if not isinstance(created_val, (int, float)):
+                created_val = self._public(created_val)
+            compiled_id = self._public(prev.get("compiled_intent_id"))
+            # Every nested object in record was just produced by self._public; avoid re-walking the tree.
+            record = {
+                "id": session_id, "created": created_val, "updated": now,
+                "locked": locked_flag, "compiled_intent_id": compiled_id,
                 "state": plan["state"], "stage0_plan": plan, "target_yaml": target_yaml,
                 "task_input": task_input, "overlay_check": overlay_check, "digests": digests,
-            })
+            }
             _write_json(sdir / "request.json", self._public(updated_req), so_stage0)
             _write_json(sdir / "stage0_plan.json", plan, so_stage0)
             _write_json(sdir / "session.json", record, so_stage0)
             return record
 
     def prepare_compile_handoff(self, session_id: str, run_dir: Path) -> dict[str, Any]:
-        """Verify locked SHA-256 digests and materialize a fresh overlay inside ``run_dir / 'stage0'``."""
+        """Verify locked SHA-256 digests and reuse the verified ``locked/overlay``, or re-materialize into ``run_dir / 'stage0'`` when absent or legacy."""
         onto, so_stage0, _, _ = _load_tools(self.ontology_dir)
         sdir = self._dir(session_id)
         with self._lock_for(session_id):
@@ -542,17 +624,28 @@ class Stage0SessionStore:
                 task_input = json.loads(task_text)
             except (so_stage0.Stage0ValidationError, ValueError) as exc:
                 _raise_stage0_exc(exc, onto)
+            if not isinstance(target_spec, dict) or not isinstance(target_spec.get("id"), str) or target_spec["id"] != digests.get("spec_id"):
+                raise Stage0GateError("Locked target.yaml spec_id does not match digests.json")
             eng = (task_input.get("anchors") or {}).get("engine") or {}
             repo = validate_repo_or_raise(str(eng.get("repository") or ""), ontology_dir=onto)
             rev = str(eng.get("revision") or "")
 
             stage0_run = Path(run_dir).resolve() / "stage0"
-            overlay_dir = stage0_run / "overlay"
             stage0_run.mkdir(parents=True, exist_ok=True)
-            try:
-                so_stage0.materialize_overlay(onto, overlay_dir, target_spec)
-            except so_stage0.Stage0ValidationError as exc:
-                _raise_stage0_exc(exc, onto)
+            # Reuse verified read-only locked/overlay directly; re-materialize when absent or legacy.
+            reused_overlay = _verify_locked_overlay(
+                locked_dir, onto, target_spec["id"], digests, so_stage0,
+            )
+            if reused_overlay is not None:
+                overlay_dir = reused_overlay
+            else:
+                overlay_dir = stage0_run / "overlay"
+                try:
+                    so_stage0.materialize_overlay(
+                        onto, overlay_dir, target_spec, ws=so_stage0.get_cached_workspace(onto),
+                    )
+                except so_stage0.Stage0ValidationError as exc:
+                    _raise_stage0_exc(exc, onto)
             for fname in ("stage0_plan.json", "target.yaml", "task.json", "digests.json"):
                 src = locked_dir / fname
                 if src.is_file():

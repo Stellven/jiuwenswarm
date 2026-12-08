@@ -1,11 +1,14 @@
 """Stage-0 strict YAML/unit validation, non-mutating ``so_check`` JSON wrapper, and local catalog index."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import math
+import os
 import pathlib
 import re
 import sys
+import threading
 from typing import Any
 
 import yaml
@@ -50,6 +53,15 @@ STRICT_DECIMAL_MAP = {f"dec{u}": u for u in so_check.BINARY_OF}
 V061_TO_IEC = dict(so_check.BINARY_OF)
 V061_TO_DEC = {u: f"dec{u}" for u in so_check.BINARY_OF}
 CANONICAL_BYTE_UNITS = STRICT_BINARY_UNITS | frozenset(STRICT_DECIMAL_MAP.keys())
+
+# Shared byte-unit regex groups reused identically across so_extract and so_advisor.
+IEC_UNIT_GROUP = "KiB|MiB|GiB|TiB"
+DEC_UNIT_GROUP = "decKB|decMB|decGB|decTB"
+BARE_UNIT_GROUP = "KB|MB|GB|TB"
+
+_CATALOG_CACHE_MAX = 8
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 _STRICT_MEM_RE = re.compile(r"^\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$")
 _MODEL_LIKE_RE = re.compile(
@@ -371,6 +383,77 @@ def _extract_aliases(obj_id: str, *, checkpoint: str = "", include_hardware_toke
     return aliases
 
 
+def _scan_yaml_stats(root: pathlib.Path) -> tuple[tuple[str, int, int], ...]:
+    """Return sorted ``(rel_posix, st_mtime_ns, st_size)`` matching ``so_check.Workspace`` reads plus ``ontology/``."""
+    entries: list[tuple[str, int, int]] = []
+    stack: list[tuple[str, str, bool]] = [(str(root), "", False)]
+    while stack:
+        cur_dir, rel_prefix, in_ontology = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    try:
+                        is_top_onto = (not rel_prefix) and name == "ontology"
+                        if de.is_dir(follow_symlinks=is_top_onto):
+                            if in_ontology or is_top_onto:
+                                stack.append((de.path, rel, True))
+                            elif name not in ("validation", "compiler", "_parts", "__pycache__"):
+                                stack.append((de.path, rel, False))
+                        elif name.lower().endswith(".yaml") and de.is_file(follow_symlinks=True):
+                            if in_ontology or not name.startswith("_"):
+                                st = de.stat(follow_symlinks=True)
+                                entries.append((rel, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        entries.append((rel, -1, -1))
+        except OSError:
+            entries.append((rel_prefix or ".", -1, -1))
+    entries.sort()
+    return tuple(entries)
+
+
+def _scan_harness_stats(onto_dir: pathlib.Path) -> tuple[str | None, tuple[tuple[str, int, int], ...]]:
+    """Return ``(cfg_dir_str, sorted (name, st_mtime_ns, st_size))`` for IFBench ``.toml`` configs."""
+    candidates = (
+        onto_dir / "benchmarks" / "ifbench" / "configs",
+        onto_dir.parent / "benchmarks" / "ifbench" / "configs",
+    )
+    cfg_dir = next((d for d in candidates if d.is_dir()), None)
+    if cfg_dir is None:
+        return (None, ())
+    items: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(cfg_dir) as it:
+            for de in it:
+                if de.name.lower().endswith(".toml") and de.is_file(follow_symlinks=True):
+                    try:
+                        st = de.stat(follow_symlinks=True)
+                        items.append((de.name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        items.append((de.name, -1, -1))
+    except OSError:
+        return (str(cfg_dir), ((".", -1, -1),))
+    items.sort()
+    return (str(cfg_dir), tuple(items))
+
+
+def get_cached_workspace(onto_dir: pathlib.Path) -> so_check.Workspace | None:
+    """Return a deep-copied cached ``Workspace`` if ``onto_dir``'s live YAML fingerprint is cached."""
+    resolved = pathlib.Path(onto_dir).resolve()
+    root_key = str(resolved)
+    yaml_fp = _scan_yaml_stats(resolved)
+    with _CATALOG_CACHE_LOCK:
+        for key, entry in reversed(_CATALOG_CACHE.items()):
+            if key[0] == root_key and key[1] == yaml_fp:
+                _CATALOG_CACHE.move_to_end(key)
+                ws = entry["workspace"]
+                break
+        else:
+            return None
+    return copy.deepcopy(ws)
+
+
 def build_catalog_index(
     onto_dir: pathlib.Path,
     *,
@@ -379,6 +462,20 @@ def build_catalog_index(
 ) -> dict[str, Any]:
     """Index local catalog targets, models, hardware, environments, and IFBench configs with one Workspace load."""
     onto_dir = pathlib.Path(onto_dir).resolve()
+    cache_key: tuple[Any, ...] | None = None
+    if ws is None and harnesses is None:
+        cache_key = (
+            str(onto_dir),
+            _scan_yaml_stats(onto_dir),
+            _scan_harness_stats(onto_dir),
+            so_security.runtime_identity_tokens(),
+        )
+        with _CATALOG_CACHE_LOCK:
+            cached = _CATALOG_CACHE.get(cache_key)
+            if cached is not None:
+                _CATALOG_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
     workspace = ws if ws is not None else so_check.Workspace(onto_dir)
     h_list = harnesses if harnesses is not None else so_probe_harness.discover_ifbench_configs(onto_dir)
 
@@ -472,12 +569,20 @@ def build_catalog_index(
             "doc": sp, "diag": diag,
         })
 
-    return {
+    result = {
         "targets": targets, "targets_by_id": {t["id"]: t for t in targets},
         "models": models, "hardwares": hardwares,
         "harnesses": {h["config_name"]: h for h in h_list},
         "workspace": workspace,
     }
+    if cache_key is not None:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE[cache_key] = result
+            _CATALOG_CACHE.move_to_end(cache_key)
+            while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX:
+                _CATALOG_CACHE.popitem(last=False)
+        return copy.deepcopy(result)
+    return result
 
 
 def list_public_targets(onto_dir: pathlib.Path, *, catalog: dict[str, Any] | None = None) -> list[dict[str, Any]]:

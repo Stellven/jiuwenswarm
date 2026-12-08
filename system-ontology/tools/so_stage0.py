@@ -54,6 +54,7 @@ from so_catalog import (  # noqa: E402, F401
     default_ontology_root,
     detect_harness_conflicts,
     dump_yaml,
+    get_cached_workspace,
     list_public_targets,
     load_yaml_strict,
     parse_strict_byte_quantity,
@@ -62,7 +63,14 @@ from so_catalog import (  # noqa: E402, F401
     validate_no_status_required,
 )
 from so_extract import extract_and_gate  # noqa: E402
-from so_lower import build_task_input, build_v061_target, materialize_overlay  # noqa: E402
+from so_lower import (  # noqa: E402, F401
+    OVERLAY_REQUIRED_SUBDIRS,
+    build_task_input,
+    build_v061_target,
+    compute_overlay_tree_sha256,
+    materialize_overlay,
+    overlay_target_path,
+)
 from so_security import lf_sha256_text  # noqa: E402
 
 _TRUE_STRS = frozenset({"true", "yes", "1", "on"})
@@ -557,6 +565,7 @@ def build_stage0_plan(
     plan_id: str | None = None,
     llm_extractor: Callable[[str, list[dict[str, str]]], list[dict[str, Any]]] | None = None,
     advisor_invoke: Callable[[str, str], Any] | None = None,
+    catalog: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Produce the single lightweight ``stage0_plan.json`` (``schema: stage0.plan/1``)."""
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -579,7 +588,7 @@ def build_stage0_plan(
     if not ok_rev:
         raise Stage0ValidationError(rev_reason, path="hints.engine_revision", code="invalid_revision")
 
-    catalog = build_catalog_index(base_onto)
+    catalog = catalog if catalog is not None else build_catalog_index(base_onto)
     chosen_target, target_candidates, unknown_tokens = so_catalog.resolve_target(raw_text, hints, clean_answers, catalog)
     harness_req = so_extract.pick_item(items, "harness_requested")
     harness = _select_harness(harness_toml, hints, catalog, harness_req, chosen_target)
@@ -814,16 +823,16 @@ def lock_and_materialize(
     out_dir = pathlib.Path(out_dir).resolve()
     ov_dir = pathlib.Path(overlay_dir).resolve() if overlay_dir else (out_dir / "overlay")
 
-    spec = build_v061_target(locked_plan, base_onto, ws=ws)
+    base_ws = ws if ws is not None else (get_cached_workspace(base_onto) or so_check.Workspace(base_onto))
+    spec = build_v061_target(locked_plan, base_onto, ws=base_ws)
     target_yaml = dump_yaml(spec)
     task_input = build_task_input(locked_plan, spec["id"], base_onto)
     task_json_text = json.dumps(task_input, indent=2, ensure_ascii=False) + "\n"
 
-    materialize_overlay(base_onto, ov_dir, spec)
+    materialize_overlay(base_onto, ov_dir, spec, ws=base_ws)
     diag = check_spec_json(ov_dir, spec["id"])
 
     locked_plan["state_history"].extend(["LOCKED", "LOWER_TO_V061_OVERLAY", "CHECK_OVERLAY"])
-    locked_plan["overlay_check"] = diag
     if diag["ok"]:
         locked_plan["state"] = "HANDOFF_TO_STAGE1_COMPILER"
         locked_plan["state_history"].append("HANDOFF_TO_STAGE1_COMPILER")
@@ -831,14 +840,17 @@ def lock_and_materialize(
         locked_plan["state"] = "LOCKED"
         locked_plan["blocked_reason"] = "overlay_blocking_issues"
 
+    # Scrub caller-supplied plan once; attach diag directly (already scrubbed by check_spec_json).
     locked_plan = so_security.scrub_host_info(locked_plan)
+    locked_plan["overlay_check"] = copy.deepcopy(diag)
     digests = {
         "spec_id": spec["id"],
         "plan_sha256": compute_plan_sha256(locked_plan),
         "target_sha256": lf_sha256_text(target_yaml),
         "task_input_sha256": lf_sha256_text(task_json_text),
+        "overlay_sha256": compute_overlay_tree_sha256(ov_dir),
     }
-    locked_plan["digests"] = digests
+    locked_plan["digests"] = dict(digests)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out_dir / "target.yaml", target_yaml)
@@ -900,7 +912,8 @@ def main(argv: list[str] | None = None) -> int:
         answers = json.loads(pathlib.Path(args.answers).read_text(encoding="utf-8")) if args.answers else {}
         if not isinstance(answers, dict):
             raise Stage0ValidationError("--answers JSON must be an object", path="answers", code="invalid_answer")
-        plan = build_stage0_plan(args.text, onto_dir=pathlib.Path(args.ontology), slug=args.slug, hints=hints, harness_toml=harness_toml, answers=answers)
+        onto_path = pathlib.Path(args.ontology)
+        plan = build_stage0_plan(args.text, onto_dir=onto_path, slug=args.slug, hints=hints, harness_toml=harness_toml, answers=answers)
         if args.cmd == "plan":
             txt = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
             if args.out:
@@ -909,7 +922,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(txt)
             return 0
         locked = lock_and_materialize(
-            plan, pathlib.Path(args.out_dir), onto_dir=pathlib.Path(args.ontology),
+            plan, pathlib.Path(args.out_dir), onto_dir=onto_path,
             overlay_dir=pathlib.Path(args.overlay_dir) if args.overlay_dir else None,
         )
         sys.stdout.write(json.dumps({"spec_id": locked["spec_id"], "state": locked["plan"]["state"], "overlay_ok": locked["overlay_check"]["ok"], "digests": locked["digests"]}, indent=2) + "\n")

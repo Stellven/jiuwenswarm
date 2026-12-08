@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
 import pathlib
 import shutil
+import stat
 import sys
 from typing import Any
 
@@ -34,6 +37,105 @@ MODE_TO_KIND_HINT: dict[str, str] = {
     "build_smoke": "deliver",
     "investigate": "characterize",
 }
+OVERLAY_COPY_SUBDIRS: tuple[str, ...] = ("ontology", "tools", "validation", "examples")
+OVERLAY_REQUIRED_SUBDIRS: tuple[str, ...] = (*OVERLAY_COPY_SUBDIRS, "compiler")
+
+
+def _is_link(path: pathlib.Path) -> bool:
+    """Return True for symlinks and Windows NTFS junctions."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
+    """Compute canonical SHA-256 over all regular files in ``overlay_dir``, rejecting links and escapes."""
+    raw_root = pathlib.Path(overlay_dir)
+    if _is_link(raw_root):
+        raise so_catalog.Stage0ValidationError(
+            "overlay directory must not be a symlink or junction",
+            path="overlay_dir", code="overlay_integrity_error",
+        )
+    try:
+        root_st = os.lstat(raw_root)
+    except OSError as exc:
+        raise so_catalog.Stage0ValidationError(
+            f"cannot stat overlay directory: {exc}",
+            path="overlay_dir", code="overlay_integrity_error",
+        ) from None
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise so_catalog.Stage0ValidationError(
+            "overlay path is not a directory",
+            path="overlay_dir", code="overlay_integrity_error",
+        )
+    resolved_overlay = raw_root.resolve()
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise so_catalog.Stage0ValidationError(
+            f"cannot walk overlay directory: {exc}",
+            path="overlay_dir", code="overlay_integrity_error",
+        ) from None
+
+    entries: list[tuple[str, str]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(
+            resolved_overlay, topdown=True, onerror=_on_walk_error, followlinks=False
+        ):
+            cur_dir = pathlib.Path(dirpath)
+            if _is_link(cur_dir) or not cur_dir.resolve().is_relative_to(resolved_overlay):
+                raise so_catalog.Stage0ValidationError(
+                    "overlay contains a symlink, junction, or escaping directory",
+                    path="overlay_dir", code="overlay_integrity_error",
+                )
+            dirnames.sort()
+            filenames.sort()
+            for dname in dirnames:
+                dpath = cur_dir / dname
+                rel_d = dpath.relative_to(resolved_overlay).as_posix()
+                if _is_link(dpath):
+                    raise so_catalog.Stage0ValidationError(
+                        f"overlay subdirectory must not be a symlink or junction: {rel_d}",
+                        path="overlay_dir", code="overlay_integrity_error",
+                    )
+                dst = os.lstat(dpath)
+                if not stat.S_ISDIR(dst.st_mode) or not dpath.resolve().is_relative_to(resolved_overlay):
+                    raise so_catalog.Stage0ValidationError(
+                        f"overlay subdirectory is invalid or escapes overlay: {rel_d}",
+                        path="overlay_dir", code="overlay_integrity_error",
+                    )
+            for fname in filenames:
+                fpath = cur_dir / fname
+                rel_f = fpath.relative_to(resolved_overlay).as_posix()
+                if _is_link(fpath):
+                    raise so_catalog.Stage0ValidationError(
+                        f"overlay file must not be a symlink or junction: {rel_f}",
+                        path="overlay_dir", code="overlay_integrity_error",
+                    )
+                fst = os.lstat(fpath)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise so_catalog.Stage0ValidationError(
+                        f"overlay contains non-regular file: {rel_f}",
+                        path="overlay_dir", code="overlay_integrity_error",
+                    )
+                if not fpath.resolve().is_relative_to(resolved_overlay):
+                    raise so_catalog.Stage0ValidationError(
+                        f"overlay file escapes overlay directory: {rel_f}",
+                        path="overlay_dir", code="overlay_integrity_error",
+                    )
+                h_file = hashlib.sha256()
+                with fpath.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        h_file.update(chunk)
+                entries.append((rel_f, h_file.hexdigest()))
+    except OSError as exc:
+        raise so_catalog.Stage0ValidationError(
+            f"failed reading overlay entry: {exc}",
+            path="overlay_dir", code="overlay_integrity_error",
+        ) from None
+
+    entries.sort()
+    tree_hash = hashlib.sha256()
+    for rel_f, digest in entries:
+        tree_hash.update(f"{rel_f}\t{digest}\n".encode("utf-8"))
+    return tree_hash.hexdigest()
 
 
 def _base_req(base_spec: dict[str, Any], quantity: str) -> dict[str, Any] | None:
@@ -256,27 +358,81 @@ def build_task_input(plan: dict[str, Any], spec_id: str, base_onto: pathlib.Path
     return so_security.scrub_host_info(doc)
 
 
-def _strip_conflicting_spec_id(examples_dir: pathlib.Path, target_id: str) -> None:
-    """Remove any existing doc with ``id == target_id`` (including inside multi-document YAML files)."""
+def overlay_target_path(overlay_dir: pathlib.Path, spec_id: str) -> pathlib.Path:
+    """Return the canonical overlay path where ``materialize_overlay`` writes ``spec_id``."""
+    slug = so_catalog.slugify(spec_id.removeprefix("spec/").removesuffix("/target"))
+    return pathlib.Path(overlay_dir) / "examples" / "specs" / f"{slug}.target.yaml"
+
+
+def _strip_spec_id_from_file(existing: pathlib.Path, target_id: str) -> None:
+    """Remove any YAML document with ``id == target_id`` from ``existing`` (multi-doc safe)."""
+    if not existing.is_file():
+        return
+    try:
+        docs = list(yaml.load_all(existing.read_text(encoding="utf-8"), Loader=so_check._BASE_LOADER))
+    except (yaml.YAMLError, OSError):
+        return
+    if not any(isinstance(d, dict) and d.get("id") == target_id for d in docs):
+        return
+    remaining = [d for d in docs if d is not None and not (isinstance(d, dict) and d.get("id") == target_id)]
+    if not remaining:
+        existing.unlink()
+    else:
+        existing.write_text(
+            yaml.safe_dump_all(remaining, sort_keys=False, allow_unicode=True, width=4096),
+            encoding="utf-8", newline="\n",
+        )
+
+
+def _strip_conflicting_spec_id(
+    examples_dir: pathlib.Path,
+    target_id: str,
+    *,
+    base_onto: pathlib.Path | None = None,
+    ws: so_check.Workspace | None = None,
+) -> None:
+    """Remove any existing doc with ``id == target_id`` (including inside multi-document YAML files).
+
+    When an error-free ``ws`` loaded from ``base_onto`` is supplied, uses ``ws.files`` to target
+    any known colliding file directly and falls back to ``yaml.load_all`` only for files absent
+    from ``ws.files`` (e.g. non-description tables, ``_parts``/``_*.yaml``, or newly added files).
+    """
+    if (
+        ws is not None
+        and base_onto is not None
+        and not ws.load_errors
+        and pathlib.Path(ws.root).resolve() == base_onto
+    ):
+        base_examples = base_onto / "examples"
+        tracked_rels: set[str] = set()
+        for src_p in set(ws.files.values()):
+            resolved_src = pathlib.Path(src_p).resolve()
+            if resolved_src.is_relative_to(base_examples):
+                tracked_rels.add(resolved_src.relative_to(base_examples).as_posix())
+        candidates: list[pathlib.Path] = []
+        hit_src = ws.files.get(target_id)
+        if hit_src is not None:
+            resolved_hit = pathlib.Path(hit_src).resolve()
+            if resolved_hit.is_relative_to(base_examples):
+                candidates.append(examples_dir / resolved_hit.relative_to(base_examples))
+        for existing in sorted(examples_dir.rglob("*.yaml")):
+            if existing.relative_to(examples_dir).as_posix() not in tracked_rels:
+                candidates.append(existing)
+        for cand in candidates:
+            _strip_spec_id_from_file(cand, target_id)
+        return
+
     for existing in sorted(examples_dir.rglob("*.yaml")):
-        try:
-            docs = list(yaml.load_all(existing.read_text(encoding="utf-8"), Loader=so_check._BASE_LOADER))
-        except (yaml.YAMLError, OSError):
-            continue
-        matched = any(isinstance(d, dict) and d.get("id") == target_id for d in docs)
-        if not matched:
-            continue
-        remaining = [d for d in docs if d is not None and not (isinstance(d, dict) and d.get("id") == target_id)]
-        if not remaining:
-            existing.unlink()
-        else:
-            existing.write_text(
-                yaml.safe_dump_all(remaining, sort_keys=False, allow_unicode=True, width=4096),
-                encoding="utf-8", newline="\n",
-            )
+        _strip_spec_id_from_file(existing, target_id)
 
 
-def materialize_overlay(base_onto: pathlib.Path, overlay_dir: pathlib.Path, spec: dict[str, Any]) -> pathlib.Path:
+def materialize_overlay(
+    base_onto: pathlib.Path,
+    overlay_dir: pathlib.Path,
+    spec: dict[str, Any],
+    *,
+    ws: so_check.Workspace | None = None,
+) -> pathlib.Path:
     """Create a self-contained run-scoped ephemeral ``v0.6.1`` overlay with zero mutation to ``base_onto``."""
     base_onto = base_onto.resolve()
     overlay_dir = overlay_dir.resolve()
@@ -296,7 +452,7 @@ def materialize_overlay(base_onto: pathlib.Path, overlay_dir: pathlib.Path, spec
 
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
     # Keep validation/ because ground_core/check_core read pinned engine inventories there; skip runs/.
-    for sub in ("ontology", "tools", "validation", "examples"):
+    for sub in OVERLAY_COPY_SUBDIRS:
         src = base_onto / sub
         if src.exists():
             shutil.copytree(src, overlay_dir / sub, dirs_exist_ok=True, ignore=ignore)
@@ -314,10 +470,9 @@ def materialize_overlay(base_onto: pathlib.Path, overlay_dir: pathlib.Path, spec
 
     examples_dir = overlay_dir / "examples"
     if examples_dir.is_dir():
-        _strip_conflicting_spec_id(examples_dir, spec["id"])
+        _strip_conflicting_spec_id(examples_dir, spec["id"], base_onto=base_onto, ws=ws)
 
-    slug = so_catalog.slugify(spec["id"].removeprefix("spec/").removesuffix("/target"))
-    tpath = examples_dir / "specs" / f"{slug}.target.yaml"
+    tpath = overlay_target_path(overlay_dir, spec["id"])
     tpath.parent.mkdir(parents=True, exist_ok=True)
     tpath.write_text(so_catalog.dump_yaml(spec), encoding="utf-8", newline="\n")
     return tpath

@@ -31,7 +31,7 @@ _REQUIRED_CARD_KEYS = frozenset({
 })
 # ASCII lookarounds (not Unicode \b) catch CJK-adjacent mentions like "需要512GB内存" and "1,108 GiB".
 _BYTE_MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9_.,])(\d+(?:,\d{3})*(?:\.\d+)?)\s*(decKB|decMB|decGB|decTB|KiB|MiB|GiB|TiB|KB|MB|GB|TB)(?![A-Za-z0-9_])",
+    rf"(?<![A-Za-z0-9_.,])(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*({so_catalog.DEC_UNIT_GROUP}|{so_catalog.IEC_UNIT_GROUP}|{so_catalog.BARE_UNIT_GROUP})(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _FACT_ID_RE = re.compile(r"^F[0-9]+$")

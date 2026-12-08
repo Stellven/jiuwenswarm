@@ -25,9 +25,9 @@ ALLOWED_EXTRACTOR_FIELDS = frozenset({
 _NUMERIC_BOUNDARY_FIELDS = frozenset({"memory_strict", "bare_byte_unit", "context_length"})
 
 # ASCII token lookarounds (not Unicode \b) match CJK-adjacent mentions like "内存限制在108GB以内".
-_IEC_MEM_RE = re.compile(r"(?<![A-Za-z0-9_.,])(\d+(?:\.\d+)?)\s*(KiB|MiB|GiB|TiB)(?![A-Za-z0-9_])")
-_DEC_MEM_RE = re.compile(r"(?<![A-Za-z0-9_.,])(\d+(?:\.\d+)?)\s*(decKB|decMB|decGB|decTB)(?![A-Za-z0-9_])")
-_BARE_MEM_RE = re.compile(r"(?<![A-Za-z0-9_.,])(\d+(?:\.\d+)?)\s*(KB|MB|GB|TB)(?![A-Za-z0-9_])(?!\s*/\s*s)", re.IGNORECASE)
+_IEC_MEM_RE = re.compile(rf"(?<![A-Za-z0-9_.,])(\d+(?:\.\d+)?)\s*({so_catalog.IEC_UNIT_GROUP})(?![A-Za-z0-9_])")
+_DEC_MEM_RE = re.compile(rf"(?<![A-Za-z0-9_.,])(\d+(?:\.\d+)?)\s*({so_catalog.DEC_UNIT_GROUP})(?![A-Za-z0-9_])")
+_BARE_MEM_RE = re.compile(rf"(?<![A-Za-z0-9_.,])(\d+(?:\.\d+)?)\s*({so_catalog.BARE_UNIT_GROUP})(?![A-Za-z0-9_])(?!\s*/\s*s)", re.IGNORECASE)
 _CAP_PREFIX_RE = re.compile(
     r"(?:under|within|cap(?:ped)?(?:\s+at)?|limit(?:ed)?(?:\s+to)?|budget(?:\s+of)?|max(?:imum)?|at\s+most|<=|"
     r"cgroup|peak|probe|不超过|限制在|控制在|以内|上限(?:为|是)?|预算(?:为|是)?)\s*$",
