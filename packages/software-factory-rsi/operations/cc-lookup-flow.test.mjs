@@ -179,3 +179,24 @@ test('QA can name a direct repair only at its enrolled parent and preserves the 
   assert.equal(deliveries[0].check_profile,direct.check_profile);
   assert.deepEqual(Buffer.from(deliveries[0].patch_base64,'base64'),Buffer.from(patch));
 });
+
+test('new request can inspect an existing ID, then establish global operation absence before submission',async t=>{
+  const {c,options,inventory,ref,deliveries}=await scenario(t,{mode:'new',why:'Need all batches',capability:'Include remainder'});
+  const seen=[];
+  options.ccLookup=async(run,query)=>{
+    if(query.cc==='factory.all_batches'||query.operation)return inventory(query,[]);
+    if(query.cc)return inventory(query,[candidate]);
+    return inventory(query,[],{total:1,truncated:true,cc_ids:[candidate.cc]});
+  };
+  options.qaModel=async({input})=>{
+    const {inventory:i,inspected_capsule}=JSON.parse(input);seen.push(i.query);
+    const reply=i.query.operation ? {status:'resolved',cc:'factory.all_batches',reason:'No matching operation; proposed name is fresh.',evidence_ids:[ref.sha256,i.inventory_sha256]}
+      : i.query.cc ? {status:'inspect',operation:'all_batches',reason:'Check globally for this operation.'}
+      : {status:'inspect',cc:candidate.cc,reason:'Check the existing candidate.'};
+    if(i.query.operation)assert.equal(inspected_capsule.candidates[0].cc,candidate.cc);
+    return {usage,text:JSON.stringify(reply)};
+  };
+  for(let i=0;i<6 && !deliveries.length;i++)await cycle(c,options);
+  assert.deepEqual(seen,[{},{cc:candidate.cc},{operation:'all_batches'}]);
+  assert.deepEqual(deliveries.map(x=>x.cc),['factory.all_batches']);
+});
