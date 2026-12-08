@@ -21,6 +21,8 @@ resume after a broken connection, and verification on both sides.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -96,6 +98,30 @@ class BlobStore:
         with self._guard:
             return self._locks.setdefault(sha256, threading.Lock())
 
+    @contextmanager
+    def download_lock(self, sha256):
+        """Serialize a partial download across clients that share this cache."""
+        lock = self.root / 'download-locks' / check_digest(sha256)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the file in place so waiting and arriving processes lock the same inode.
+        with lock.open('a+b') as handle:
+            if os.name == 'nt':
+                import msvcrt
+
+                while True:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                            raise
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
     def size(self, sha256):
         """Size of a verified blob, or None."""
         path = self.path(sha256)
@@ -134,6 +160,21 @@ class BlobStore:
         _fsync_dir(target.parent)
         return target
 
+    def install_complete_partial(self, sha256, size):
+        """Recover bytes left on disk by a downloader interrupted before promotion."""
+        partial = self._partial(sha256)
+        try:
+            actual = hash_file(partial)
+        except FileNotFoundError:
+            return False
+        with self._guard:
+            self._hashers.pop(sha256, None)
+        if actual == (sha256, size):
+            self._promote(partial, sha256)
+            return True
+        partial.unlink()
+        return False
+
     def receive(self, sha256, size, offset, stream, length):
         """Append ``length`` bytes at ``offset`` of blob ``sha256``; install it once complete.
 
@@ -150,6 +191,10 @@ class BlobStore:
         have = partial.stat().st_size if partial.is_file() else 0
         if offset != have or length < 0 or offset + length > size:
             raise BlobError(f'Offset {offset} does not continue the {have} bytes staged')
+        if have == size and partial.is_file():
+            if self.install_complete_partial(sha256, size):
+                return size
+            raise BlobError(f'Content does not match its digest {sha256[:16]}; discarded')
         with self._guard:
             known = self._hashers.get(sha256)
         if known is None or known[0] != have:

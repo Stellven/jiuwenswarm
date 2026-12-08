@@ -12,8 +12,17 @@ export { capsuleHref, nodeHref, recordHref, runFilesHref, runHref };
 
 export type PlannerTab = 'live' | 'ablation';
 export type FactoryStage = 'intent' | 'planner' | 'scheduler';
+export type CockpitLoop = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi';
+
+const VALID_COCKPIT_LOOPS = new Set<CockpitLoop>(['overview', 'benchmark', 'factory', 'lab', 'rsi']);
 
 export type FactoryEntry =
+  | {
+      view: 'cockpit';
+      loop: CockpitLoop;
+      sub?: string;
+      trace?: string;
+    }
   | {
       view: 'softwareFactory';
       stage: FactoryStage;
@@ -35,6 +44,24 @@ export function navigationSection(entry?: FactoryEntry) {
 
 export function capsuleSwarmHref(runId?: string): string {
   return runId ? `#capsule-swarm/${encodeURIComponent(runId)}` : '#capsule-swarm';
+}
+
+export function cockpitHref(
+  loop: CockpitLoop = 'overview',
+  options?: { sub?: string; trace?: string },
+): string {
+  const params = new URLSearchParams();
+  if (loop && loop !== 'overview') {
+    params.set('loop', loop);
+  }
+  if (options?.sub) {
+    params.set('sub', options.sub);
+  }
+  if (options?.trace) {
+    params.set('trace', options.trace);
+  }
+  const qs = params.toString();
+  return qs ? `#factory/cockpit?${qs}` : '#factory/cockpit';
 }
 
 export function factoryHref(stage?: FactoryStage, id?: string): string {
@@ -59,6 +86,27 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
     try {
       const swarmRunId = swarmMatch[1] ? decodeURIComponent(swarmMatch[1]) : undefined;
       return !swarmRunId || SAFE_ID.test(swarmRunId) ? { view: 'capsuleSwarm', swarmRunId } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  const cockpitMatch = /^#\/?(?:(?:software-)?factory\/)?cockpit\/?(?:\?([^#]*))?$/.exec(hash);
+  if (cockpitMatch) {
+    try {
+      const query = new URLSearchParams(cockpitMatch[1]);
+      const rawLoop = (query.get('loop') ?? 'overview') as CockpitLoop;
+      const loop: CockpitLoop = VALID_COCKPIT_LOOPS.has(rawLoop) ? rawLoop : 'overview';
+      const rawSub = query.get('sub') ?? undefined;
+      const rawTrace = query.get('trace') ?? undefined;
+      if (rawSub && !SAFE_ID.test(rawSub)) return undefined;
+      if (rawTrace && !/^[A-Za-z0-9_.:-]{1,200}$/.test(rawTrace)) return undefined;
+      return {
+        view: 'cockpit',
+        loop,
+        ...(rawSub ? { sub: rawSub } : {}),
+        ...(rawTrace ? { trace: rawTrace } : {}),
+      };
     } catch {
       return undefined;
     }

@@ -54,7 +54,7 @@ from .node_contract import (SCHEMA, V1_CONVERSION_REQUIRED, cc_problems,
                             checker_tools, retained_checks)
 
 PRELIMINARY, FINAL = 'preliminary', 'final'
-IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to')
+IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to', 'branch')
 DIRECTIONS = ('inside', 'lower', 'higher')
 WORKSPACE_RANK = {'none': 0, 'read': 1, 'write': 2}
 SLOT_KINDS = ('range', 'number', 'integer', 'text', 'ccs', 'criteria')

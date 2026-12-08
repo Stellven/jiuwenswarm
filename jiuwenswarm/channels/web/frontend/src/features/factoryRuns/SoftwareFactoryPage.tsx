@@ -19,12 +19,14 @@ import { FactoryRunsPage } from './FactoryRunsPage';
 import { capsuleApi, type CapsuleCard } from './cc/capsuleApi';
 import {
   capsuleHref,
+  cockpitHref,
   factoryHref,
   plannerHref,
   runHref,
   type FactoryEntry,
   type FactoryStage,
 } from './softwareFactoryNav';
+import { CockpitShell } from './cockpit/CockpitShell';
 import { AblationTab } from './planner/AblationTab';
 import { PlannerPage } from './planner/PlannerPage';
 import { plannerApi, type PlanDetail, type PlanSummary } from './planner/plannerApi';
@@ -264,6 +266,75 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
     [handleSendToScheduler],
   );
 
+  const renderEmbeddedStage = useCallback(
+    (stage: 'intent' | 'planner' | 'scheduler') => {
+      if (stage === 'intent') {
+        return (
+          <IntentCompilerStage
+            selectedId={handoffIntentId}
+            autoChain={autoChain}
+            onEnableAutoChain={() => updateAutoChain(true)}
+            onContinueToPlanner={handleIntentContinue}
+          />
+        );
+      }
+      if (stage === 'planner') {
+        return (
+          <PlannerPage
+            embedded
+            plan={handoffPlanId}
+            upstreamIntentId={handoffIntentId}
+            upstreamContractYaml={handoffContractYaml}
+            autoLaunchedPlanId={autoLaunchedPlanId}
+            onPlanStarted={(id) => {
+              setHandoffPlanId(id);
+              setAutoLaunchedPlanId(id);
+              setHandoffPlanSucceeded(false);
+            }}
+            onPlanSucceeded={handlePlanSucceeded}
+            onSendToScheduler={(id, detail) =>
+              void handleSendToScheduler(id, detail, {
+                mode: 'live',
+                autoStartController: autoChainRef.current,
+              })
+            }
+          />
+        );
+      }
+      return (
+        <SchedulerStage
+          selectedRunId={undefined}
+          incomingPlanId={handoffPlanId}
+          incomingIntentId={handoffIntentId}
+          handoffNotice={schedulerHandoffNotice}
+        />
+      );
+    },
+    [
+      autoChain,
+      autoLaunchedPlanId,
+      handleIntentContinue,
+      handlePlanSucceeded,
+      handleSendToScheduler,
+      handoffContractYaml,
+      handoffIntentId,
+      handoffPlanId,
+      schedulerHandoffNotice,
+      updateAutoChain,
+    ],
+  );
+
+  if (entry?.view === 'cockpit') {
+    return (
+      <CockpitShell
+        initialLoop={entry.loop}
+        initialSub={entry.sub}
+        initialTrace={entry.trace}
+        renderFactoryStage={renderEmbeddedStage}
+      />
+    );
+  }
+
   return (
     <div
       className="sf-studio"
@@ -339,6 +410,13 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
             <span>{t('softwareFactory.autoChain')}</span>
           </label>
 
+          <a
+            href={cockpitHref('overview')}
+            className="sf-util-btn"
+            data-testid="sf-util-cockpit"
+          >
+            {t('softwareFactory.views.cockpit')}
+          </a>
           <a
             href={plannerHref(handoffPlanId, 'ablation')}
             className={`sf-util-btn ${activeUtility === 'ablation' ? 'is-active' : ''}`}

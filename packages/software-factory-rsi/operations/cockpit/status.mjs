@@ -1,3 +1,5 @@
+import {plannerFailure} from '../planner-failure.mjs';
+
 const roleNames = new Map([
   ['iterate', 'Iteration'],
   ['reproduce', 'Reproduction'],
@@ -79,6 +81,40 @@ export function safeMessage(message, values) {
   return excerpt;
 }
 
+function plannerEvents(worker, operator, privateValues) {
+  const label = v => typeof v === 'string' && /^[\w.-]{1,160}$/.test(v) ? v : null;
+  return list(worker?.plannerActivity).flatMap(row=>{
+    const rollback = row.type === 'planner_factory_activation' && row.action === 'rollback';
+    const version = rollback && row.version === 'builtin' ? 'builtin' : sha(row.version);
+    const candidate = version?.slice(0,12);
+    const name = label(row.workload) || label(row.run);
+    const subject = [name,candidate].filter(Boolean).join(' / ');
+    let stage, level, summary, detail;
+    if (row.type === 'planner_change_proposed') {
+      stage='Change'; level='PROPOSAL'; summary='Planner edit proposed'; detail=row.hypothesis;
+    } else if (row.type === 'planner_trial_finished') {
+      stage='Critic'; level=row.status === 'error' ? 'ERROR' : 'REJECTED';
+      summary=row.status === 'error' ? 'Planner trial failed' : 'Planner edit rejected'; detail=row.reason;
+    } else if (row.type === 'planner_factory_activation') {
+      stage='Promote'; level=row.action === 'rollback' ? 'ROLLBACK' : 'ADMITTED';
+      summary=row.action === 'rollback' ? 'Previous planner restored' : 'New planner admitted'; detail=row.benefit;
+    } else return [];
+    const message = summary + (subject ? ' · '+subject : '') +
+      (row.type === 'planner_change_proposed' && label(row.node) ? ' · '+row.node : '') +
+      (row.type === 'planner_trial_finished' ? ' · '+plannerFailure(row) : '') +
+      (row.trialStart ? ' (trial start time)' : '');
+    const agent = 'RSI planner';
+    const comment = operator && safeMessage(detail,privateValues);
+    const receipt = rollback
+      ? typeof row.receipt === 'string' && /^rollback-(?:[1-9]\d{0,18}|[a-f0-9]{64})$/.test(row.receipt)
+      : sha(row.receipt);
+    return [{id:'planner/'+row.seq, at:iso(row.at), stage, level, agent, message,
+      ...(operator && {comments:comment ? [{agent,text:comment}] : [],
+        details:[{label:'Factory run',value:label(row.run)}, {label:rollback ? 'Restored compiler' : 'Compiler SHA-256',value:version}].filter(pair=>pair.value),
+        refs:receipt ? [{label:rollback ? 'Rollback receipt' : 'Admission receipt',value:row.receipt}] : []})}];
+  });
+}
+
 function operatorEvents(view, worker, privateValues) {
   const events = [];
   const fields = entries => entries.filter(([,value]) => value !== undefined && value !== null && value !== '')
@@ -124,7 +160,7 @@ function operatorEvents(view, worker, privateValues) {
         ['Factory run',id(row.run_id)],['Lab request',id(row.request_id)],['Lab report SHA-256',sha(row.report_sha256)]]),
       refs:fields([['Request key',id(row.key)],['Record SHA-256',sha(row.ref?.sha256)],['Factory map SHA-256',sha(row.map?.sha256)]])});
   }
-  return events.sort((a,b) => (b.at ?? '').localeCompare(a.at ?? ''));
+  return events.concat(plannerEvents(worker,true,privateValues)).sort((a,b) => (b.at ?? '').localeCompare(a.at ?? ''));
 }
 
 function orchestrationState(state) {
@@ -318,9 +354,18 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot, intak
     if (!summary) return [];
     const message = operator ? safeMessage(entry.message, privateValues) || summary : summary;
     return [{ at: iso(entry.at), message }];
-  });
+  }).concat(plannerEvents(worker,false,privateValues));
   return {
     operator,
+    plannerAdmissions:list(worker?.plannerAdmissions).map(admission=>{
+      const runs = new Map();
+      const admissionRuns = new Set(admission.tests.map(test=>test.run));
+      for (const studio of studios) for (const check of list(studio.planner_checks)) {
+        if (check.version === admission.version && !admissionRuns.has(check.run) && /^[a-f0-9]{24}$/.test(check.run))
+          runs.set(check.run,check);
+      }
+      return {...admission,future:[...runs.values()].sort((a,b)=>b.finished-a.finished)};
+    }),
     labDiagnosis:worker?.labDiagnosis ? {requested:count(worker.labDiagnosis.requested),completed:count(worker.labDiagnosis.completed)} : null,
     observe: observeStatus(view?.local_observer, intake, worker, operator, privateValues),
     at: iso(view?.at),
