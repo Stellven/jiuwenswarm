@@ -5,7 +5,7 @@
   "description": "What is tested, on what, how it is measured and when a result counts. A contract names files by logical name and digest; where they lie on a machine is the lab's business. Unknown data goes under extensions.<namespace>.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "contract_id", "version", "title", "purpose", "scope", "target", "subject", "workload", "arms", "measurement", "correctness", "execution"],
+  "required": ["schema", "contract_id", "version", "target", "subject"],
   "properties": {
     "schema": {"const": "factory.contract/2"},
     "contract_id": {"$ref": "#/$defs/id"},
@@ -30,7 +30,7 @@
       "type": "object", "additionalProperties": false, "required": ["engine"],
       "properties": {
         "engine": {
-          "type": "object", "additionalProperties": false, "required": ["name", "revision"],
+          "type": "object", "additionalProperties": false, "required": ["name"],
           "properties": {
             "name": {"$ref": "#/$defs/text"},
             "source": {"$ref": "#/$defs/text"},
@@ -82,7 +82,7 @@
       }
     },
     "arms": {
-      "type": "array", "minItems": 1,
+      "type": "array",
       "items": {
         "type": "object", "additionalProperties": false, "required": ["id", "role", "summary"],
         "properties": {
