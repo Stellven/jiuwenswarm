@@ -18,6 +18,21 @@ SCHEMA_SNAPSHOT = 'factory.cockpit-snapshot/1'
 SCHEMA_LINEAGE = 'factory.cockpit-lineage/1'
 SCHEMA_SLOTS = 'factory.cockpit-slots/1'
 SCHEMA_SLOT_RESULT = 'factory.cockpit-slot-result/1'
+SCHEMA_LIVE_BENCHMARK = 'factory.cockpit-live-benchmark/1'
+
+DEFAULT_ROOFLINE = {
+    'score_pct': 100.0,
+    'label': 'Hardware & Product Theoretical Roofline',
+    'hardware_profile': 'hw/dgx-spark',
+    'hardware_label': 'NVIDIA DGX Spark GB10 (arm64 · Blackwell · CUDA 13.0 · 127.25 GiB Unified RAM)',
+    'dimension_ceilings': {
+        'decode': {'label': 'Decode Throughput', 'unit': 'tok/s', 'ceiling': 54.8, 'higher_better': True},
+        'ttft': {'label': 'Prefill / TTFT', 'unit': 'ms', 'ceiling': 102.0, 'higher_better': False},
+        'mem': {'label': 'Memory Efficiency', 'unit': 'GiB', 'ceiling': 108.0, 'higher_better': False},
+        'quality': {'label': 'Quality & Exactness', 'unit': '%', 'ceiling': 100.0, 'higher_better': True},
+        'p99': {'label': 'P99 & Stability', 'unit': 'ms', 'ceiling': 14.5, 'higher_better': False},
+    },
+}
 
 
 class CapabilityStatus(str, Enum):
@@ -353,6 +368,455 @@ def build_connections(
     ]
 
 
+def _coerce_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        token = text.split()[0].rstrip('%')
+        try:
+            fval = float(token)
+            return fval if math.isfinite(fval) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _pick_metric(metrics: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    if not isinstance(metrics, dict):
+        return None
+    for key in keys:
+        if key in metrics and metrics[key] is not None:
+            return metrics[key]
+    lowered = {str(k).lower(): v for k, v in metrics.items() if v is not None}
+    for key in keys:
+        if key.lower() in lowered:
+            return lowered[key.lower()]
+    return None
+
+
+def _unmeasured_dim() -> dict[str, Any]:
+    return {
+        'pct': None,
+        'raw_value': None,
+        'raw_display': 'N/A (unmeasured)',
+        'delta': None,
+        'measured': False,
+        'guard_failed': False,
+    }
+
+
+def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Normalize available M2 Lab report metrics to 0..100% of theoretical Roofline.
+
+    Unmeasured dimensions remain explicitly unmeasured (``measured=False``, ``pct=None``);
+    nothing is fabricated when a contract does not collect a dimension.
+    """
+    dims: dict[str, dict[str, Any]] = {}
+
+    # 1. Decode throughput (tok/s, higher is better, Roofline = 54.8 tok/s)
+    raw_decode = _coerce_float(
+        _pick_metric(
+            metrics,
+            (
+                'candidate:decode_tokens_per_second',
+                'candidate:decode',
+                'decode_tokens_per_second',
+                'decode',
+                'decode_tok_s',
+                'tokens_per_second',
+            ),
+        )
+    )
+    if raw_decode is not None and raw_decode > 0:
+        pct = round(max(0.0, min(100.0, (raw_decode / 54.8) * 100.0)), 1)
+        dims['decode'] = {
+            'pct': pct,
+            'raw_value': round(raw_decode, 2),
+            'raw_display': f'{raw_decode:.1f} tok/s',
+            'delta': None,
+            'measured': True,
+            'guard_failed': False,
+        }
+    else:
+        dims['decode'] = _unmeasured_dim()
+
+    # 2. Prefill / TTFT (ms, lower is better, Roofline floor = 102.0 ms)
+    raw_ttft = _coerce_float(
+        _pick_metric(
+            metrics,
+            (
+                'candidate:client_ttft_ms',
+                'candidate:ttft_ms',
+                'client_ttft_ms',
+                'ttft_ms',
+                'prefill_ttft_ms',
+                'ttft',
+            ),
+        )
+    )
+    if raw_ttft is not None and raw_ttft > 0:
+        pct = round(max(0.0, min(100.0, (102.0 / raw_ttft) * 100.0)), 1)
+        dims['ttft'] = {
+            'pct': pct,
+            'raw_value': round(raw_ttft, 2),
+            'raw_display': f'{raw_ttft:.0f} ms',
+            'delta': None,
+            'measured': True,
+            'guard_failed': False,
+        }
+    else:
+        dims['ttft'] = _unmeasured_dim()
+
+    # 3. Memory Efficiency (cgroup peak GiB, lower is better, hard guard <= 108.0 GiB)
+    raw_mem = _coerce_float(
+        _pick_metric(
+            metrics,
+            (
+                'candidate:sampled_peak_memory_bytes',
+                'candidate:peak_memory_bytes',
+                'candidate:cgroup_peak_memory_bytes',
+                'sampled_peak_memory_bytes',
+                'peak_memory_bytes',
+                'cgroup_peak_memory_bytes',
+                'candidate:sampled_peak_memory_gib',
+                'sampled_peak_memory_gib',
+                'peak_memory_gib',
+            ),
+        )
+    )
+    if raw_mem is not None and raw_mem > 0:
+        mem_gib = raw_mem / float(1024 ** 3) if raw_mem > 1024 * 1024 else raw_mem
+        guard_failed = mem_gib > 108.0
+        if not guard_failed:
+            pct = round(max(0.0, min(100.0, 100.0 - max(0.0, (mem_gib - 96.0) * 2.0))), 1)
+        else:
+            pct = round(max(10.0, min(49.0, 50.0 - (mem_gib - 108.0) * 1.5)), 1)
+        dims['mem'] = {
+            'pct': pct,
+            'raw_value': round(mem_gib, 2),
+            'raw_display': f'{mem_gib:.1f} GiB' + (' (OVER 108G)' if guard_failed else ''),
+            'delta': 'OVER 108G' if guard_failed else '<= 108 GiB',
+            'measured': True,
+            'guard_failed': guard_failed,
+        }
+    else:
+        dims['mem'] = _unmeasured_dim()
+
+    # 4. Quality & Exactness (bit-exact parity or quality score %)
+    raw_qual = _pick_metric(
+        metrics,
+        (
+            'candidate:bit_exact_parity',
+            'bit_exact_parity',
+            'candidate:parity',
+            'parity',
+            'candidate:quality_pct',
+            'quality_pct',
+            'quality_score',
+        ),
+    )
+    if raw_qual is not None:
+        if isinstance(raw_qual, bool):
+            pct = 100.0 if raw_qual else 0.0
+            dims['quality'] = {
+                'pct': pct,
+                'raw_value': raw_qual,
+                'raw_display': 'Bit-Exact' if raw_qual else 'Mismatch',
+                'delta': 'parity ok' if raw_qual else 'parity fail',
+                'measured': True,
+                'guard_failed': not raw_qual,
+            }
+        elif isinstance(raw_qual, str) and raw_qual.strip().lower() in {
+            'bit-exact', 'bit_exact', 'exact', 'pass', 'passed', 'true', 'ok', 'reference',
+        }:
+            dims['quality'] = {
+                'pct': 100.0,
+                'raw_value': raw_qual,
+                'raw_display': 'Bit-Exact',
+                'delta': 'parity ok',
+                'measured': True,
+                'guard_failed': False,
+            }
+        elif isinstance(raw_qual, str) and raw_qual.strip().lower() in {'fail', 'failed', 'false', 'mismatch'}:
+            dims['quality'] = {
+                'pct': 0.0,
+                'raw_value': raw_qual,
+                'raw_display': 'Mismatch',
+                'delta': 'parity fail',
+                'measured': True,
+                'guard_failed': True,
+            }
+        else:
+            qnum = _coerce_float(raw_qual)
+            if qnum is not None:
+                pct = round(max(0.0, min(100.0, qnum * 100.0 if 0.0 <= qnum <= 1.0 else qnum)), 1)
+                dims['quality'] = {
+                    'pct': pct,
+                    'raw_value': round(qnum, 3),
+                    'raw_display': f'{pct:.1f}%',
+                    'delta': None,
+                    'measured': True,
+                    'guard_failed': pct < 99.0,
+                }
+            else:
+                dims['quality'] = _unmeasured_dim()
+    else:
+        dims['quality'] = _unmeasured_dim()
+
+    # 5. Stability & P99 Tail Latency (ms, lower is better, Roofline floor = 14.5 ms)
+    raw_p99 = _coerce_float(
+        _pick_metric(
+            metrics,
+            (
+                'candidate:p99_tail_latency_ms',
+                'candidate:p99_latency_ms',
+                'candidate:p99_ms',
+                'p99_tail_latency_ms',
+                'p99_latency_ms',
+                'p99_ms',
+                'client_p99_ms',
+                'candidate:decode_ms_per_token',
+                'decode_ms_per_token',
+            ),
+        )
+    )
+    if raw_p99 is not None and raw_p99 > 0:
+        pct = round(max(0.0, min(100.0, (14.5 / raw_p99) * 100.0)), 1)
+        dims['p99'] = {
+            'pct': pct,
+            'raw_value': round(raw_p99, 2),
+            'raw_display': f'{raw_p99:.1f} ms',
+            'delta': None,
+            'measured': True,
+            'guard_failed': False,
+        }
+    else:
+        dims['p99'] = _unmeasured_dim()
+
+    return dims
+
+
+def build_live_benchmark_series(
+    *,
+    deliveries: list[dict[str, Any]],
+    lab_requests: list[dict[str, Any]] | None = None,
+    rsi_diagnoses: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the ``live_benchmark`` Roofline series directly from real Lab reports & deliveries.
+
+    Reuses Loop 2 Lab ``factory.lab-report/1`` metrics with zero duplication and strict honesty:
+    unmeasured dimensions stay ``measured=False`` and in-flight runs without Lab reports stay
+    ``status='running'`` (``measured=False``) so no synthetic scores are ever invented.
+    """
+    lab_by_id = {
+        str(r['request_id']): r
+        for r in (lab_requests or [])
+        if isinstance(r, dict) and r.get('request_id')
+    }
+    diag_by_ref: dict[str, dict[str, Any]] = {}
+    for dg in rsi_diagnoses or []:
+        if not isinstance(dg, dict):
+            continue
+        for key in ('request_id', 'report_sha256', 'run_id'):
+            val = dg.get(key)
+            if isinstance(val, str) and val:
+                diag_by_ref[val] = dg
+
+    ordered = sorted(
+        [d for d in deliveries if isinstance(d, dict)],
+        key=lambda d: (
+            parse_timestamp(d.get('delivered_at')) or 0.0,
+            str(d.get('delivery_id') or d.get('lab_request_id') or ''),
+        ),
+    )[-30:]
+
+    series: list[dict[str, Any]] = []
+    baseline_dims: dict[str, float] = {}
+    prev_composite: float | None = None
+    prev_had_diag = False
+    measured_count = 0
+    in_flight_count = 0
+
+    for idx, d in enumerate(ordered, start=1):
+        lrid = d.get('lab_request_id')
+        lr = lab_by_id.get(str(lrid)) if lrid else None
+        merged_metrics: dict[str, Any] = {}
+        if lr and isinstance(lr.get('metrics'), dict):
+            merged_metrics.update(lr['metrics'])
+        if isinstance(d.get('metrics'), dict):
+            merged_metrics.update(d['metrics'])
+
+        dims = _normalize_benchmark_dimensions(merged_metrics)
+        measured_pcts = [dim['pct'] for dim in dims.values() if dim['measured'] and dim['pct'] is not None]
+        lab_state = str(d.get('lab_state') or (lr or {}).get('state') or '').strip().lower()
+        verdict = str(d.get('verdict') or (lr or {}).get('verdict') or '').strip().lower()
+        valid_flag = d.get('valid') if d.get('valid') is not None else (lr or {}).get('valid')
+        has_report = bool(d.get('report_sha256') or (lr or {}).get('report_sha256') or lab_state in {'reported', 'blocked', 'failed'})
+
+        any_guard_fail = any(dim['guard_failed'] for dim in dims.values())
+        guard_passed = (
+            not any_guard_fail
+            and valid_flag is not False
+            and verdict not in {'fail', 'failed', 'blocked', 'guard_fail', 'rejected', 'error'}
+        )
+
+        is_measured = bool(has_report and measured_pcts)
+        composite_pct: float | None = None
+        headroom_pct: float | None = None
+        delta_pct: float | None = None
+        direction = 'flat'
+
+        # Annotate per-dimension delta vs baseline when numeric
+        if is_measured:
+            measured_count += 1
+            composite_pct = round(sum(measured_pcts) / len(measured_pcts), 1)
+            headroom_pct = round(max(0.0, 100.0 - composite_pct), 1)
+            for dim_key, dim_val in dims.items():
+                if not dim_val['measured'] or not isinstance(dim_val['raw_value'], (int, float)):
+                    continue
+                cur_num = float(dim_val['raw_value'])
+                if dim_key not in baseline_dims:
+                    baseline_dims[dim_key] = cur_num
+                    if dim_val['delta'] is None:
+                        dim_val['delta'] = 'baseline'
+                else:
+                    base_num = baseline_dims[dim_key]
+                    if dim_key == 'mem':
+                        diff_gib = cur_num - base_num
+                        if not dim_val['guard_failed']:
+                            dim_val['delta'] = f'{diff_gib:+.1f} GiB'
+                    elif base_num > 0:
+                        rel_pct = ((cur_num - base_num) / base_num) * 100.0
+                        dim_val['delta'] = f'{rel_pct:+.1f}%'
+
+            if prev_composite is not None:
+                delta_pct = round(composite_pct - prev_composite, 1)
+                if delta_pct > 0.05:
+                    direction = 'up'
+                elif delta_pct < -0.05:
+                    direction = 'down'
+        else:
+            in_flight_count += 1
+
+        # Match RSI diagnosis driver if present
+        matched_diag = None
+        for ref in (lrid, d.get('report_sha256'), d.get('run_id')):
+            if ref and str(ref) in diag_by_ref:
+                matched_diag = diag_by_ref[str(ref)]
+                break
+
+        rsi_driver = None
+        if matched_diag:
+            dkey = str(matched_diag.get('diagnosis_key') or matched_diag.get('key') or matched_diag.get('id') or 'rsi-diag')
+            summary = str(matched_diag.get('summary') or matched_diag.get('finding') or matched_diag.get('status') or 'Lab diagnosis linked')
+            rsi_driver = {'diagnosis_key': dkey, 'summary': summary}
+
+        if not is_measured:
+            status = 'running'
+            tag = 'In Flight'
+            driver = {'loop': 'factory', 'label': f'Awaiting Lab ({lab_state or "queued"})'}
+        elif not guard_passed:
+            status = 'guard_blocked'
+            tag = 'Lab Blocked Dip'
+            diff_str = f' ({delta_pct:+.1f}pt)' if delta_pct is not None else ''
+            driver = {'loop': 'lab', 'label': f'Lab Guard Blocked{diff_str}'}
+        elif measured_count == 1:
+            status = 'baseline'
+            tag = 'Baseline'
+            driver = {'loop': 'factory', 'label': 'Baseline Sealed'}
+        elif delta_pct is not None and delta_pct < 0:
+            status = 'regression_dip'
+            tag = 'Regression Dip'
+            driver = {'loop': 'lab', 'label': f'Regression ({delta_pct:+.1f}pt)'}
+        elif prev_had_diag and delta_pct is not None and delta_pct > 0:
+            status = 'certified'
+            tag = 'RSI-Guided Rebound'
+            driver = {'loop': 'rsi', 'label': f'RSI Diagnosis -> Rebound (+{delta_pct:.1f}pt)'}
+        else:
+            status = 'certified'
+            tag = 'Factory Opt'
+            diff_str = f' +{delta_pct:.1f}pt' if delta_pct is not None and delta_pct > 0 else ''
+            driver = {'loop': 'factory', 'label': f'Factory Certified{diff_str}'}
+
+        ts = parse_timestamp(d.get('delivered_at'))
+        series.append({
+            'cycle': idx,
+            'generation_label': f'Gen #{idx:02d}',
+            'tag': tag,
+            'delivery_id': d.get('delivery_id'),
+            'task_id': d.get('task_id'),
+            'run_id': d.get('run_id'),
+            'plan_id': d.get('plan_id'),
+            'intent_run_id': d.get('intent_run_id'),
+            'release_digest': d.get('release_digest'),
+            'lab_request_id': lrid,
+            'report_sha256': d.get('report_sha256') or (lr or {}).get('report_sha256'),
+            'timestamp': ts,
+            'timestamp_iso': iso_utc(ts),
+            'composite_pct': composite_pct,
+            'headroom_pct': headroom_pct,
+            'delta_pct': delta_pct,
+            'direction': direction,
+            'guard_passed': guard_passed,
+            'measured': is_measured,
+            'status': status,
+            'dimensions': dims,
+            'driver': driver,
+            'rsi_driver': rsi_driver,
+        })
+
+        if is_measured and composite_pct is not None:
+            prev_composite = composite_pct
+            prev_had_diag = bool(rsi_driver or not guard_passed)
+
+    # Mark the best certified passing point as live_peak when > 1 measured cycle
+    passing_measured = [pt for pt in series if pt['measured'] and pt['guard_passed'] and pt['composite_pct'] is not None]
+    if len(passing_measured) >= 2:
+        best_score = max(float(pt['composite_pct']) for pt in passing_measured)
+        for pt in reversed(passing_measured):
+            if float(pt['composite_pct']) == best_score and pt['status'] != 'baseline':
+                pt['status'] = 'live_peak'
+                pt['tag'] = 'LIVE Peak'
+                pt['driver'] = {
+                    'loop': 'lab',
+                    'label': f"All-Metric Peak · {pt['headroom_pct']:.1f}% gap",
+                }
+                break
+
+    measured_points = [pt for pt in series if pt['measured']]
+    latest = measured_points[-1] if measured_points else None
+    latest_scorecard = {
+        'cycle': latest['cycle'] if latest else None,
+        'generation_label': latest['generation_label'] if latest else None,
+        'composite_pct': latest['composite_pct'] if latest else None,
+        'headroom_pct': latest['headroom_pct'] if latest else None,
+        'delta_pct': latest['delta_pct'] if latest else None,
+        'measured_dimension_count': (
+            sum(1 for dim in latest['dimensions'].values() if dim['measured'])
+            if latest else 0
+        ),
+        'dimensions': latest['dimensions'] if latest else {
+            k: _unmeasured_dim() for k in ('decode', 'ttft', 'mem', 'quality', 'p99')
+        },
+    }
+
+    return {
+        'schema': SCHEMA_LIVE_BENCHMARK,
+        'source': 'lab_reports',
+        'roofline': DEFAULT_ROOFLINE,
+        'latest_scorecard': latest_scorecard,
+        'series': series,
+        'measured_count': measured_count,
+        'in_flight_count': in_flight_count,
+    }
+
+
 def build_cockpit_snapshot(
     *,
     factory_loop: dict[str, Any],
@@ -377,6 +841,12 @@ def build_cockpit_snapshot(
         deliveries=deliveries,
         slots=slots,
     )
+    live_benchmark = build_live_benchmark_series(
+        deliveries=deliveries,
+        lab_requests=lab_loop.get('requests') or [],
+        rsi_diagnoses=rsi_loop.get('diagnoses') or [],
+    )
+    sealed_release_count = sum(1 for d in deliveries if isinstance(d, dict) and d.get('release_digest'))
 
     return {
         'schema': SCHEMA_SNAPSHOT,
@@ -390,6 +860,8 @@ def build_cockpit_snapshot(
                 'active_plans': int(f_sum.get('active_plans') or 0),
                 'active_schedulers': int(f_sum.get('active_schedulers') or 0),
                 'total_runs': int(f_sum.get('total_scheduler_runs') or 0),
+                'delivery_count': int(f_sum.get('delivery_count') or len(deliveries)),
+                'sealed_release_count': int(f_sum.get('sealed_release_count') or sealed_release_count),
                 'tlc_pass_rate': f_sum.get('tlc_pass_rate'),
             },
             'lab': {
@@ -409,6 +881,7 @@ def build_cockpit_snapshot(
                 'diagnosis_count': int(r_sum.get('diagnosis_count') or 0),
             },
         },
+        'live_benchmark': live_benchmark,
         'loops': {
             'factory': factory_loop,
             'lab': lab_loop,

@@ -5276,6 +5276,7 @@
     "subtitle": "End-to-End Formal Pipeline · Intent Compiler → TaskGraph Planner → Staged Scheduler",
     "autoChain": "One-Click E2E Auto-Run",
     "views": {
+      "cockpit": "3-Loop Cockpit",
       "pipeline": "Pipeline Studio",
       "capsuleSwarm": "CC Factory",
       "capsules": "CC Library",

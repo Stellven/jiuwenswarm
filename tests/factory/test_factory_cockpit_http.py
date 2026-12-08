@@ -29,14 +29,18 @@ from jiuwenswarm.factory import lab_mailbox
 from jiuwenswarm.factory.cockpit_adapters import (
     LabBridgeAdapter,
     RsiBridgeAdapter,
+    _extract_metrics_from_report,
 )
 from jiuwenswarm.factory.cockpit_schema import (
     CapabilityStatus,
     SCHEMA_LINEAGE,
+    SCHEMA_LIVE_BENCHMARK,
     SCHEMA_SLOTS,
     SCHEMA_SLOT_RESULT,
     SCHEMA_SNAPSHOT,
+    build_cockpit_snapshot,
     build_delivery_record,
+    build_live_benchmark_series,
     compute_ie_per_hour,
 )
 from jiuwenswarm.factory.cockpit_slots import SlotRegistry
@@ -816,3 +820,171 @@ def test_web_channel_app_mounts_cockpit_routes():
     }
     assert expected <= paths
     assert isinstance(app.state.factory_cockpit_service, FactoryCockpitService)
+
+
+def test_live_benchmark_series_roofline_guard_block_rebound_and_honest_unmeasured():
+    now = time.time()
+    d1 = build_delivery_record(
+        delivery_id='run-1:deliver',
+        task_id='mimo-mxfp4-spark',
+        run_id='run-1',
+        plan_id='plan-1',
+        intent_run_id='intent-1',
+        delivered_at=now - 3600,
+        release_digest='sha256:' + 'a' * 64,
+        lab_request_id='labreq-0001',
+        lab_state='reported',
+        report_sha256='1' * 64,
+        verdict='pass',
+        valid=True,
+        metrics={
+            'decode_tokens_per_second': 33.4,
+            'client_ttft_ms': 210.0,
+            'sampled_peak_memory_bytes': int(106.1 * (1024 ** 3)),
+            'bit_exact_parity': 'Bit-Exact',
+            'p99_tail_latency_ms': 31.2,
+        },
+    )
+    d2 = build_delivery_record(
+        delivery_id='run-2:deliver',
+        task_id='mimo-mxfp4-spark',
+        run_id='run-2',
+        plan_id='plan-2',
+        intent_run_id='intent-2',
+        delivered_at=now - 2400,
+        release_digest='sha256:' + 'b' * 64,
+        lab_request_id='labreq-0002',
+        lab_state='reported',
+        report_sha256='2' * 64,
+        verdict='blocked',
+        valid=False,
+        metrics={
+            'decode_tokens_per_second': 42.2,
+            'client_ttft_ms': 188.0,
+            'cgroup_peak_memory_bytes': int(114.2 * (1024 ** 3)),
+            'bit_exact_parity': True,
+            'p99_tail_latency_ms': 34.5,
+        },
+    )
+    d3 = build_delivery_record(
+        delivery_id='run-3:deliver',
+        task_id='mimo-mxfp4-spark',
+        run_id='run-3',
+        plan_id='plan-3',
+        intent_run_id='intent-3',
+        delivered_at=now - 1200,
+        release_digest='sha256:' + 'c' * 64,
+        lab_request_id='labreq-0003',
+        lab_state='reported',
+        report_sha256='3' * 64,
+        verdict='pass',
+        valid=True,
+        metrics={
+            'decode_tokens_per_second': 48.2,
+            'client_ttft_ms': 123.0,
+            'sampled_peak_memory_gib': 101.4,
+            'bit_exact_parity': 'Bit-Exact',
+            'p99_tail_latency_ms': 18.4,
+        },
+    )
+    # In-flight delivery awaiting Lab hardware verdict (zero fabricated scores)
+    d4 = build_delivery_record(
+        delivery_id='run-4:deliver',
+        task_id='mimo-mxfp4-spark',
+        run_id='run-4',
+        plan_id='plan-4',
+        intent_run_id='intent-4',
+        delivered_at=now - 60,
+        release_digest='sha256:' + 'd' * 64,
+        lab_request_id='labreq-0004',
+        lab_state='running',
+        metrics={},
+    )
+
+    bench = build_live_benchmark_series(
+        deliveries=[d3, d1, d4, d2],  # intentionally unsorted to verify chronological sorting
+        lab_requests=[],
+        rsi_diagnoses=[{'diagnosis_key': 'diag-001', 'request_id': 'labreq-0002', 'summary': 'Prefetch thrashing'}],
+    )
+
+    assert bench['schema'] == SCHEMA_LIVE_BENCHMARK
+    assert bench['roofline']['score_pct'] == 100.0
+    assert bench['measured_count'] == 3
+    assert bench['in_flight_count'] == 1
+    assert len(bench['series']) == 4
+
+    s1, s2, s3, s4 = bench['series']
+    assert s1['generation_label'] == 'Gen #01'
+    assert s1['status'] == 'baseline'
+    assert s1['measured'] is True
+    assert s1['guard_passed'] is True
+    assert 0 < s1['composite_pct'] < 100
+
+    assert s2['generation_label'] == 'Gen #02'
+    assert s2['status'] == 'guard_blocked'
+    assert s2['guard_passed'] is False
+    assert s2['dimensions']['mem']['guard_failed'] is True
+    assert s2['rsi_driver']['diagnosis_key'] == 'diag-001'
+
+    assert s3['generation_label'] == 'Gen #03'
+    assert s3['status'] == 'live_peak'
+    assert s3['direction'] == 'up'
+    assert s3['composite_pct'] > s1['composite_pct']
+    assert s3['headroom_pct'] == round(100.0 - s3['composite_pct'], 1)
+
+    assert s4['generation_label'] == 'Gen #04'
+    assert s4['measured'] is False
+    assert s4['status'] == 'running'
+    assert s4['composite_pct'] is None
+    assert s4['dimensions']['decode']['measured'] is False
+    assert s4['dimensions']['decode']['raw_display'] == 'N/A (unmeasured)'
+
+    # Latest scorecard reflects latest measured point (s3), not unmeasured in-flight s4
+    assert bench['latest_scorecard']['generation_label'] == 'Gen #03'
+    assert bench['latest_scorecard']['composite_pct'] == s3['composite_pct']
+    assert bench['latest_scorecard']['measured_dimension_count'] == 5
+
+    # Partial metrics remain honestly unmeasured rather than fabricated
+    partial = build_delivery_record(
+        delivery_id='run-partial:deliver',
+        lab_request_id='labreq-partial',
+        lab_state='reported',
+        report_sha256='9' * 64,
+        valid=True,
+        metrics={'decode_tokens_per_second': 41.1},
+    )
+    partial_bench = build_live_benchmark_series(deliveries=[partial])
+    pt = partial_bench['series'][0]
+    assert pt['measured'] is True
+    assert pt['dimensions']['decode']['measured'] is True
+    assert pt['dimensions']['ttft']['measured'] is False
+    assert pt['dimensions']['mem']['measured'] is False
+    assert partial_bench['latest_scorecard']['measured_dimension_count'] == 1
+
+    # Verify _extract_metrics_from_report prefers candidate arm & extracts cgroup_peak_memory_bytes
+    extracted = _extract_metrics_from_report({
+        'cgroup_peak_memory_bytes': 1024 ** 3 * 100,
+        'results': [
+            {'arm': 'reference', 'metric': 'decode_tokens_per_second', 'value': 33.4},
+            {'arm': 'candidate', 'metric': 'decode_tokens_per_second', 'value': 48.2},
+        ],
+    })
+    assert extracted['reference:decode_tokens_per_second'] == 33.4
+    assert extracted['candidate:decode_tokens_per_second'] == 48.2
+    assert extracted['decode_tokens_per_second'] == 48.2
+    assert extracted['cgroup_peak_memory_bytes'] == 1024 ** 3 * 100
+
+    # Verify snapshot exposes kpi.factory.delivery_count, sealed_release_count, and live_benchmark
+    snap = build_cockpit_snapshot(
+        factory_loop={'status': 'live', 'summary': {}},
+        lab_loop={'status': 'live', 'summary': {}, 'requests': []},
+        rsi_loop={'status': 'live', 'summary': {}, 'diagnoses': []},
+        deliveries=[d1, d2, d3, d4],
+        lineages=[],
+        slots=[],
+        now_ts=now,
+    )
+    assert snap['kpi']['factory']['delivery_count'] == 4
+    assert snap['kpi']['factory']['sealed_release_count'] == 4
+    assert snap['live_benchmark']['measured_count'] == 3
+    assert snap['live_benchmark']['in_flight_count'] == 1

@@ -133,6 +133,34 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
         return metrics
+
+    raw_map = report_body.get('metrics')
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            if v is not None:
+                metrics[str(k)] = v
+
+    for mem_key in ('cgroup_peak_memory_bytes', 'peak_memory_bytes', 'sampled_peak_memory_bytes'):
+        if report_body.get(mem_key) is not None and mem_key not in metrics:
+            metrics[mem_key] = report_body[mem_key]
+
+    checks = report_body.get('checks')
+    if isinstance(checks, dict):
+        for k, v in checks.items():
+            if v is not None and str(k) not in metrics:
+                metrics[str(k)] = v
+    elif isinstance(checks, list):
+        for item in checks:
+            if not isinstance(item, dict):
+                continue
+            cname = item.get('name') or item.get('check') or item.get('id')
+            if cname and str(cname) not in metrics:
+                if 'passed' in item:
+                    metrics[str(cname)] = bool(item['passed'])
+                elif 'value' in item:
+                    metrics[str(cname)] = item['value']
+
+    candidate_arms = {'candidate', 'patched', 'new', 'experiment', 'target'}
     for row in report_body.get('results') or []:
         if not isinstance(row, dict):
             continue
@@ -140,10 +168,12 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
         if not name:
             continue
         arm = row.get('arm')
+        val = row.get('value')
         key = f'{arm}:{name}' if arm else str(name)
-        metrics[key] = row.get('value')
-        if str(name) not in metrics:
-            metrics[str(name)] = row.get('value')
+        metrics[key] = val
+        arm_l = str(arm or '').strip().lower()
+        if arm_l in candidate_arms or str(name) not in metrics:
+            metrics[str(name)] = val
     return metrics
 
 
@@ -417,6 +447,7 @@ class FactoryLoopAdapter:
                 'active_schedulers': active_schedulers,
                 'total_scheduler_runs': len(scheduler_runs),
                 'delivery_count': len(deliveries),
+                'sealed_release_count': sum(1 for d in deliveries if isinstance(d, dict) and d.get('release_digest')),
                 'tlc_pass_rate': tlc_pass_rate,
             },
             'intents': intents[:30],
