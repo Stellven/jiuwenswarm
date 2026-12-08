@@ -16,9 +16,12 @@ from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import ScopeDenied, Store
 
-from test_lab_build import repo, run_app  # noqa: F401 - shared source checkout fixture
+import test_lab_build
+from test_lab_build import run_app
 from test_lab_http import FACTORY, LAB, remote
 from test_lab_manager import good_report, lab_task, v2
+
+repo = test_lab_build.repo
 
 
 @contextmanager

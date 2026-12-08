@@ -10,6 +10,7 @@ import pytest
 from jiuwenswarm.factory import contract, contract_v2
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, QueueAdapter, serve
+from jiuwenswarm.factory.lab_http import RemoteError
 from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager, report_problems
 from jiuwenswarm.factory.manager import Manager
@@ -374,6 +375,62 @@ def test_worker_can_still_read_a_legacy_mailbox(setup, tmp_path, monkeypatch):
     monkeypatch.setattr(command.mailbox, 'delivery_queue', unsupported)
     serve(command, CommandAdapter('unused', tmp_path / 'work'), once=True)
     assert manager.status('lt', request)['state'] == 'accepted'
+
+
+@pytest.mark.parametrize('poll, status', [('delivery_queue', 503), ('requests', None)])
+def test_command_worker_resumes_when_remote_mailbox_returns(setup, tmp_path, monkeypatch, poll, status):
+    manager, agent, subjects = setup
+    package = manager.compose('lt', lab_task(subjects))['package_id']
+    first = manager.send('lt', package, 'first')['request_id']
+    second = manager.send('lt', package, 'second')['request_id']
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    original_poll = getattr(agent.mailbox, poll)
+    restarted = False
+
+    def poll_mailbox():
+        if not restarted:
+            if status is None:
+                raise RemoteError('mailbox connection refused') from ConnectionRefusedError()
+            raise RemoteError('mailbox is restarting', status=status)
+        return original_poll()
+
+    def legacy_queue():
+        raise NotImplementedError
+
+    if poll == 'requests':
+        monkeypatch.setattr(agent.mailbox, 'delivery_queue', legacy_queue)
+    monkeypatch.setattr(agent.mailbox, poll, poll_mailbox)
+    monkeypatch.setattr(adapter, 'step', lambda agent, rid, package, thread:
+                        agent.accept(rid) if thread['state'] == 'requested' else None)
+
+    def retry(delay):
+        nonlocal restarted
+        assert delay == 0.1
+        with adapter.target_slot(agent.name) as available:
+            assert available, 'the worker holds its slot during mailbox backoff'
+        if restarted:
+            raise StopIteration
+        assert all(agent.mailbox.thread(rid)['state'] == 'requested' for rid in (first, second))
+        restarted = True
+
+    monkeypatch.setattr(time, 'sleep', retry)
+    messages = []
+    with pytest.raises(StopIteration):
+        serve(agent, adapter, interval_s=0.1, log=messages.append)
+    assert [agent.mailbox.thread(rid)['state'] for rid in (first, second)] == ['accepted', 'requested']
+    assert sum('mailbox poll failed' in message for message in messages) == 1
+
+
+@pytest.mark.parametrize('once, status', [(True, 503), (False, 403), (False, None)])
+def test_command_worker_surfaces_single_poll_and_permanent_errors(setup, tmp_path, monkeypatch, once, status):
+    _, agent, _ = setup
+
+    def fail():
+        raise RemoteError('mailbox refused the poll', status=status)
+
+    monkeypatch.setattr(agent.mailbox, 'delivery_queue', fail)
+    with pytest.raises(RemoteError, match='refused the poll'):
+        serve(agent, CommandAdapter('unused', tmp_path / 'work'), once=once)
 
 
 def test_factory_judges_against_its_sealed_package(setup, tmp_path):

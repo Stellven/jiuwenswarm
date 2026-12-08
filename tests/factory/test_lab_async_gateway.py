@@ -1,4 +1,5 @@
 """Exercise the deployed gateway against the native HTTP mailbox."""
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 import json
 import threading
@@ -6,10 +7,28 @@ import threading
 import pytest
 
 from deploy.lab_agent.lab_loop_manager import NSparkLabManager, make_handler
-from jiuwenswarm.factory.lab_agent import LabAgent
+from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox
 from jiuwenswarm.factory.lab_mailbox import Mailbox
-from test_lab_http import FACTORY, LAB, server  # noqa: F401
+from jiuwenswarm.factory.lab_manager import LabManager
+from test_lab_delivery_queue import receiver
+import test_lab_http
+from test_lab_http import FACTORY, LAB, remote
+from test_lab_manager import lab_task, v2
+
+server = test_lab_http.server
+
+
+@contextmanager
+def gateway_http(gateway):
+    with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(gateway)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.02))
+        worker.start()
+        try:
+            yield f'http://127.0.0.1:{httpd.server_port}'
+        finally:
+            httpd.shutdown()
+            worker.join()
 
 
 def test_experiments_resume_and_queue_while_spark_is_busy(tmp_path, server):
@@ -38,23 +57,17 @@ def test_experiments_resume_and_queue_while_spark_is_busy(tmp_path, server):
     assert agent.mailbox.thread(second['request_id'])['state'] == 'requested'
     gateway = NSparkLabManager(config)
     agent.mailbox.set_delivery_readiness(second['request_id'], False, 'waiting for input')
-    with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(gateway)) as httpd:
-        worker = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.02))
-        worker.start()
-        try:
-            remote = RemoteMailbox(f'http://127.0.0.1:{httpd.server_port}', token=FACTORY)
-            queue = remote.delivery_queue()
-            assert [row['request_id'] for row in queue] == [first['request_id'], second['request_id']]
-            assert [row['state'] for row in queue] == ['accepted', 'requested']
-            assert [row['target_id'] for row in queue] == ['spark', 'spark']
-            assert queue[1]['readiness'] == 'waiting_prep'
-            assert queue[1]['reason'] == 'waiting for input'
-            assert remote._call('GET', '/v1/queue?target_id=spark') == dict(deliveries=queue, unavailable_targets=[])
-            with pytest.raises(RemoteError, match='Unknown or disabled target'):
-                remote._call('GET', '/v1/queue?target_id=unknown')
-        finally:
-            httpd.shutdown()
-            worker.join()
+    with gateway_http(gateway) as gateway_url:
+        factory = RemoteMailbox(gateway_url, token=FACTORY)
+        queue = factory.delivery_queue()
+        assert [row['request_id'] for row in queue] == [first['request_id'], second['request_id']]
+        assert [row['state'] for row in queue] == ['accepted', 'requested']
+        assert [row['target_id'] for row in queue] == ['spark', 'spark']
+        assert queue[1]['readiness'] == 'waiting_prep'
+        assert queue[1]['reason'] == 'waiting for input'
+        assert factory._call('GET', '/v1/queue?target_id=spark') == dict(deliveries=queue, unavailable_targets=[])
+        with pytest.raises(RemoteError, match='Unknown or disabled target'):
+            factory._call('GET', '/v1/queue?target_id=unknown')
     agent.mailbox.set_delivery_readiness(second['request_id'], True)
     assert gateway.submit_experiment(dict(a1, wait=True, timeout_s=0))['run_id'] == first['run_id']
     with pytest.raises(ValueError, match='different inputs'):
@@ -85,3 +98,52 @@ def test_experiments_resume_and_queue_while_spark_is_busy(tmp_path, server):
     assert second['state'] == 'reported' and second['report_valid'] and second['outcome'] == 'completed'
     assert gateway.submit_experiment(dict(a1, wait=True)) == first
     assert len(agent.mailbox.requests()) == 2
+
+
+def test_factory_delivery_reaches_the_worker_for_its_sealed_profile(tmp_path, server, store):
+    default_url, default_root = server
+    factory_token = tmp_path / 'factory.token'
+    factory_token.write_text(FACTORY)
+    config = tmp_path / 'sparks.json'
+
+    def target(target_id, profile, url):
+        return dict(target_id=target_id, team_id='team-b', profile=profile, enabled=True,
+                    mailbox_url=url, factory_token_file=str(factory_token))
+
+    def create_delivery(manager, task_id, profile):
+        contract = v2()
+        contract['target']['profile'] = profile
+        contract['extensions']['factory.lab-control'] = {'target_affinity': 'default'}
+        contract_path = tmp_path / f'{task_id}.json'
+        contract_path.write_text(json.dumps(contract))
+        store.create_task(dict(task_id=task_id, objective='Route a delivery', contract_id=str(contract_path)))
+        subjects = {name: dict(kind='stock', identity=dict(name=name)) for name in ('stock', 'cache')}
+        delivery = lab_task(subjects)
+        delivery.setdefault('constraints', {})['lab_profile'] = profile
+        return manager.compose(task_id, delivery)['package_id']
+
+    matched_root = tmp_path / 'other-profile'
+    with receiver(matched_root) as port:
+        config.write_text(json.dumps(dict(factory_home=str(tmp_path / 'gateway-state' / 'factory'),
+            factory_token_file=str(factory_token), rsi_token_file=str(factory_token), targets=[
+                target('default', 'spark-gb10', default_url),
+                target('matched', 'other-profile', f'http://127.0.0.1:{port}'),
+            ])))
+        with gateway_http(NSparkLabManager(config)) as url:
+            factory = remote(url, FACTORY, tmp_path, 'via-gateway')
+            manager = LabManager(store, factory)
+            package_id = create_delivery(manager, 'compatible', 'other-profile')
+            request_id = manager.send('compatible', package_id, 'routed')['request_id']
+            assert manager.send('compatible', package_id, 'routed')['request_id'] == request_id
+            queued, = factory.delivery_queue()
+            assert (queued['request_id'], queued['target_id'], queued['state']) == (request_id, 'matched', 'requested')
+            assert Mailbox(default_root).requests() == []
+            agent = LabAgent(Mailbox(matched_root), 'matched-worker', 'command', 'other-profile')
+            serve(agent, CommandAdapter('unused', tmp_path / 'worker'), once=True)
+            assert manager.status('compatible', request_id)['state'] == 'accepted'
+
+            unsupported = create_delivery(manager, 'incompatible', 'unconfigured-profile')
+            with pytest.raises(RemoteError, match='No enabled Spark target supports Lab profile'):
+                manager.send('incompatible', unsupported, 'unsupported')
+            assert Mailbox(default_root).requests() == []
+            assert agent.mailbox.requests() == [request_id]

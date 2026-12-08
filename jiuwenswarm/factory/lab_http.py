@@ -59,7 +59,7 @@ import threading
 import time
 import urllib.parse
 
-from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxError, _stamp, canonical,
+from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxError, canonical,
                           check_reference, diagnosis_inbox, fold, sha256_file)
 
 CHUNK = 64 << 20            # upload chunk: one broken connection loses at most this much

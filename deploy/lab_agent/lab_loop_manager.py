@@ -41,7 +41,7 @@ import urllib.request
 import uuid
 
 from jiuwenswarm.factory.contract_v2 import file_sha256
-from jiuwenswarm.factory.lab_agent import LabAgent
+from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox, read_token
@@ -565,21 +565,23 @@ class NSparkLabManager:
         return RemoteMailbox(cfg["mailbox_url"], token=token, cache=cache_dir)
 
     def _select_target_for_package(self, package: dict) -> str:
-        """Pick an enabled Spark target matching profile/affinity/team, preferring ready targets."""
-        contract_doc = (package.get("contract") or {}).get("document") or {}
-        req_profile = ((contract_doc.get("target") or {}).get("profile")) or None
+        contract_doc = package["contract"]["document"]
         ext = (contract_doc.get("extensions") or {}).get("factory.lab-control") or {}
-        affinity = ext.get("target_affinity")
-        team_id = ext.get("team_id")
+        return self._select_target(profile=lab_profile(package), affinity=ext.get("target_affinity"),
+                                   team_id=ext.get("team_id"))
 
+    def _select_target(self, *, profile: str | None = None, affinity: str | None = None,
+                       team_id: str | None = None) -> str:
+        """Keep requested profiles mandatory and prefer affinity, team and readiness within them."""
         with self._lock:
-            enabled = self.enabled_target_ids()
-            if affinity and affinity in enabled:
-                return affinity
             candidates = [
-                tid for tid in enabled
-                if not req_profile or self.targets_cfg[tid].get("profile") == req_profile
-            ] or enabled
+                tid for tid in self.enabled_target_ids()
+                if profile is None or self.targets_cfg[tid].get("profile", "spark-gb10") == profile
+            ]
+            if not candidates:
+                raise ValueError(f"No enabled Spark target supports Lab profile {profile!r}")
+            if affinity in candidates:
+                return affinity
             if team_id:
                 team_matches = [tid for tid in candidates if self.targets_cfg[tid].get("team_id") == team_id]
                 if team_matches:
@@ -805,9 +807,7 @@ class NSparkLabManager:
                 contract_id = payload.get("contract_id") or task_id
                 if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
                     raise ValueError("The experiment task or contract id is already in use")
-                target_id = self._select_target_for_package({"contract": {"document": {"extensions": {
-                    "factory.lab-control": {"target_affinity": payload.get("target_affinity"), "team_id": team_id}
-                }}}})
+                target_id = self._select_target(affinity=payload.get("target_affinity"), team_id=team_id)
                 self.runs[run_id] = dict(run_id=run_id, task_id=task_id, contract_id=contract_id,
                     factory_run_id=factory_run_id(str(self.factory_home), task_id),
                     target_id=target_id, team_id=team_id, purpose=purpose, idem_key=idem_key,
@@ -905,7 +905,7 @@ class NSparkLabManager:
             if not record.get("package_id"):
                 self._prepare(record, store, mgr)
                 record = self.run(run_id)
-            sent = mgr.send(task_id, record["package_id"], record["idem_key"])
+            mgr.send(task_id, record["package_id"], record["idem_key"])
         # Even if Spark ran fast enough to report during publication, leave result
         # collection to the independent collector.
         self._update_run(run_id, state="requested", error=None)

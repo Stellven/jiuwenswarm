@@ -42,6 +42,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import errno
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -798,10 +799,22 @@ def _serve_once(agent, adapter, log):
 
 
 def serve(agent, adapter, once=False, interval_s=10.0, log=print):
+    from .lab_http import RemoteError
+
     while True:
         slot = adapter.target_slot(agent.name) if isinstance(adapter, CommandAdapter) else nullcontext(True)
-        with slot as available:
-            progressed = available and _serve_once(agent, adapter, log)
+        try:
+            with slot as available:
+                progressed = available and _serve_once(agent, adapter, log)
+        except RemoteError as exc:
+            # A remote mailbox can restart while the worker is between jobs.
+            cause = exc.__cause__ or exc.__context__
+            transient = (exc.status in {408, 425, 429, 500, 502, 503, 504}
+                         or exc.status is None and isinstance(cause, (OSError, HTTPException)))
+            if once or not transient:
+                raise
+            log(f'{now()} mailbox poll failed; retrying')
+            progressed = False
         if once:
             return
         if not progressed:
