@@ -2,6 +2,7 @@
 from collections import Counter
 import hashlib
 import json
+import math
 
 from . import node_check, parallel, run_pause, scheduler, scheduler_actions, taskgraph
 from .contract_v2 import schema_errors
@@ -416,3 +417,335 @@ def run_record(store, task_id):
     if sanitize(document) != document:
         raise ValueError('Run record contains credential material and cannot be exported')
     return document
+
+
+def _num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _tokens_of(value):
+    if _num(value):
+        return int(value)
+    if isinstance(value, dict):
+        if _num(value.get('total_tokens')):
+            return int(value['total_tokens'])
+        return sum(int(value[k]) for k in ('input_tokens', 'output_tokens') if _num(value.get(k)))
+    return 0
+
+
+def _is_lab_kind(kind):
+    if not isinstance(kind, str):
+        return False
+    low = kind.strip().lower()
+    return low in {'lab', 'lab_run', 'lab_ab', 'ab', 'spark', 'spark_eval', 'capped_run', 'native_result', 'measure'} or low.startswith(('lab', 'spark'))
+
+
+def compute_run_metrics(snapshot):
+    """Pure, deterministic KPI summary computed from a run snapshot.
+
+    Accepts a run-record snapshot (or partial dict) with ``nodes``, ``attempts``,
+    ``decisions``, ``pause_history``, and ``actions``.
+    """
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    nodes = list(snapshot.get('nodes') or [])
+    attempts = list(snapshot.get('attempts') or [])
+    decisions = list(snapshot.get('decisions') or [])
+    pause_history = list(snapshot.get('pause_history') or [])
+    actions = list(snapshot.get('actions') or [])
+
+    timestamps = []
+
+    def _note_ts(val):
+        if _num(val):
+            timestamps.append(float(val))
+
+    first_custody_ts = None
+    first_inference_ts = None
+
+    def _note_custody(val):
+        nonlocal first_custody_ts
+        if _num(val) and (first_custody_ts is None or float(val) < first_custody_ts):
+            first_custody_ts = float(val)
+
+    def _note_inference(val):
+        nonlocal first_inference_ts
+        if _num(val) and (first_inference_ts is None or float(val) < first_inference_ts):
+            first_inference_ts = float(val)
+
+    accepted_deliveries = set()
+    accepted_improvements = set()
+    spark_s = 0.0
+
+    reviewer_by_role = {}
+    reviewer_total = 0
+    reviewer_passed = 0
+    reviewer_failed = 0
+    reviewer_errors = 0
+    reviewer_duration_ms = 0.0
+    seen_reviewer_ids = set()
+
+    def _tally_reviewer(role, verdict, passed, duration_ms=None, error_kind=None):
+        nonlocal reviewer_total, reviewer_passed, reviewer_failed, reviewer_errors, reviewer_duration_ms
+        reviewer_total += 1
+        reviewer_by_role[role] = reviewer_by_role.get(role, 0) + 1
+        if verdict == 'error' or bool(error_kind):
+            reviewer_errors += 1
+        elif passed is True or verdict in {'pass', 'ok'}:
+            reviewer_passed += 1
+        elif passed is False or verdict == 'fail':
+            reviewer_failed += 1
+        if _num(duration_ms):
+            reviewer_duration_ms += float(duration_ms)
+
+    scheduler_turns = 0
+    actor_turns = 0
+    total_tokens = 0
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        node_id = node.get('node_id')
+        for t in (node.get('turns') or []):
+            scheduler_turns += 1
+            if isinstance(t, dict):
+                _note_ts(t.get('issued'))
+                _note_ts(t.get('created'))
+                total_tokens += _tokens_of(t.get('tokens'))
+        for o in (node.get('turn_outcomes') or []):
+            if isinstance(o, dict):
+                _note_ts(o.get('ended'))
+                _note_ts(o.get('created'))
+        for at in (node.get('actor_turns') or []):
+            actor_turns += 1
+            if isinstance(at, dict):
+                _note_ts(at.get('created') or at.get('start') or at.get('ts'))
+                total_tokens += _tokens_of(at.get('tokens'))
+        for signoff in (node.get('cc_signoffs') or []):
+            if not isinstance(signoff, dict):
+                continue
+            _note_ts(signoff.get('created'))
+            if signoff.get('obs_id'):
+                seen_reviewer_ids.add(('obs_id', signoff['obs_id']))
+            if signoff.get('session'):
+                seen_reviewer_ids.add(('session', signoff['session']))
+            _tally_reviewer(
+                'checker', signoff.get('verdict'), signoff.get('passed'),
+                signoff.get('duration_ms'), signoff.get('error_kind'),
+            )
+            total_tokens += _tokens_of(signoff.get('tokens'))
+        for verdict in (node.get('node_verdicts') or []):
+            if not isinstance(verdict, dict):
+                continue
+            created = verdict.get('created')
+            _note_ts(created)
+            if verdict.get('obs_id'):
+                seen_reviewer_ids.add(('obs_id', verdict['obs_id']))
+            if verdict.get('session'):
+                seen_reviewer_ids.add(('session', verdict['session']))
+            _tally_reviewer(
+                'node_verifier', verdict.get('verdict'), verdict.get('passed'),
+                verdict.get('duration_ms'), verdict.get('error_kind'),
+            )
+            total_tokens += _tokens_of(verdict.get('tokens'))
+            is_deliver = isinstance(node_id, str) and (node_id == 'deliver' or 'deliver' in node_id)
+            if is_deliver and (verdict.get('passed') is True or verdict.get('verdict') == 'pass'):
+                accepted_deliveries.add(('deliver', verdict.get('obs_id') or node_id))
+                _note_custody(created)
+
+    excused_attempts = set(str(x) for x in (snapshot.get('excused_attempts') or []))
+    failed_lab_ids = set()
+    reuse_counts = dict(receipts_reused=0, inflight_linked=0, stable_failures_skipped=0)
+
+    for idx, action in enumerate(actions):
+        if not isinstance(action, dict):
+            continue
+        kind = action.get('kind')
+        values = action.get('values') if isinstance(action.get('values'), dict) else {}
+        created = action.get('created', values.get('at', values.get('created')))
+        _note_ts(created)
+        if kind == 'attempt_excused':
+            if values.get('attempt_id'):
+                excused_attempts.add(str(values['attempt_id']))
+        elif kind in {'reuse_decision', 'reuse.decision'}:
+            act = values.get('action')
+            if act == 'reuse_receipt':
+                reuse_counts['receipts_reused'] += 1
+            elif act == 'link_inflight':
+                reuse_counts['inflight_linked'] += 1
+            elif act == 'skip_stable_failure':
+                reuse_counts['stable_failures_skipped'] += 1
+        elif kind in {'actor_turn', 'agent_turn', 'agent.turn'}:
+            actor_turns += 1
+            total_tokens += _tokens_of(values.get('tokens'))
+        elif kind in {'scheduler_turn', 'scheduler.turn'}:
+            scheduler_turns += 1
+            total_tokens += _tokens_of(values.get('tokens'))
+        elif kind in {'reviewer_call', 'reviewer.call'}:
+            oid = action.get('obs_id') or values.get('record_id')
+            sid = values.get('session_id') or values.get('session')
+            if (oid and ('obs_id', oid) in seen_reviewer_ids) or (sid and ('session', sid) in seen_reviewer_ids):
+                continue
+            _tally_reviewer(
+                values.get('role') or 'reviewer',
+                values.get('outcome') or values.get('verdict'),
+                values.get('passed'),
+                values.get('duration_ms'),
+                values.get('error_kind'),
+            )
+            total_tokens += _tokens_of(values.get('tokens'))
+        elif kind in {'lab_report', 'lab.report'}:
+            _note_inference(created)
+            verdict = values.get('verdict')
+            passed = values.get('passed')
+            if passed is None:
+                passed = bool(
+                    values.get('valid') is not False
+                    and (verdict in {'pass', 'passed', 'accept', 'accepted', 'improved'}
+                         or values.get('outcome') in {'pass', 'passed', 'ok', 'accepted'})
+                )
+            req_key = values.get('request_id') or action.get('obs_id') or idx
+            if passed:
+                accepted_deliveries.add(('lab_report', req_key))
+                _note_custody(created)
+                ratio = values.get('ratio')
+                if values.get('improved') is True or verdict == 'improved' or (_num(ratio) and float(ratio) > 1.0):
+                    accepted_improvements.add(('lab_report', req_key))
+            elif values.get('valid') is False or verdict in {'fail', 'failed', 'invalid', 'error'} or passed is False:
+                failed_lab_ids.add(str(values.get('attempt_id') or req_key))
+            for field in ('spark_s', 'lease_s', 'eval_s', 'wall_s', 'wall_seconds'):
+                if _num(values.get(field)) and float(values[field]) > 0:
+                    spark_s += float(values[field])
+                    break
+        elif kind in {'lab_custody', 'lab.custody'}:
+            if values.get('accepted') is True or values.get('passed') is True or values.get('outcome') in {'ok', 'pass', 'accepted'}:
+                req_key = values.get('request_id') or action.get('obs_id') or idx
+                accepted_deliveries.add(('lab_custody', req_key))
+                _note_custody(created)
+        elif kind in {'lab_result', 'ab_result', 'capped_run'}:
+            if values.get('outcome') in {'ok', 'pass', 'passed'} or values.get('passed') is True or kind in {'lab_result', 'ab_result'}:
+                _note_inference(created)
+            ratio = values.get('ratio')
+            if (values.get('improved') is True or (_num(ratio) and float(ratio) > 1.0)) and values.get('gate') != 'fail':
+                accepted_improvements.add((kind, action.get('obs_id') or idx))
+            for field in ('spark_s', 'lease_s', 'eval_s', 'wall_s', 'wall_seconds'):
+                if _num(values.get(field)) and float(values[field]) > 0:
+                    spark_s += float(values[field])
+                    break
+
+    for idx, att in enumerate(attempts):
+        if not isinstance(att, dict):
+            continue
+        _note_ts(att.get('started'))
+        _note_ts(att.get('ended'))
+        for h in (att.get('history') or []):
+            if isinstance(h, dict):
+                _note_ts(h.get('created'))
+        kind = att.get('kind')
+        if _is_lab_kind(kind):
+            if att.get('state') == 'succeeded':
+                _note_inference(att.get('ended') if _num(att.get('ended')) else att.get('started'))
+            if att.get('state') == 'failed':
+                failed_lab_ids.add(str(att.get('attempt_id') or idx))
+            res = att.get('resources') if isinstance(att.get('resources'), dict) else {}
+            if _num(res.get('spark_s')) and float(res['spark_s']) > 0:
+                spark_s += float(res['spark_s'])
+            elif _num(att.get('started')) and _num(att.get('ended')) and float(att['ended']) > float(att['started']):
+                spark_s += float(att['ended']) - float(att['started'])
+
+    for idx, dec in enumerate(decisions):
+        if not isinstance(dec, dict):
+            continue
+        _note_ts(dec.get('created'))
+        act = dec.get('action') if isinstance(dec.get('action'), dict) else {}
+        if act.get('type') == 'accept':
+            if not accepted_deliveries:
+                accepted_deliveries.add(('decision', dec.get('rev') or dec.get('decision_id') or idx))
+                _note_custody(dec.get('created'))
+            ratio = act.get('ratio')
+            if act.get('improved') is True or (_num(ratio) and float(ratio) > 1.0):
+                accepted_improvements.add(('decision', dec.get('rev') or dec.get('decision_id') or idx))
+
+    sorted_pauses = sorted(
+        enumerate(p for p in pause_history if isinstance(p, dict)),
+        key=lambda pair: (float(pair[1]['at']) if _num(pair[1].get('at')) else 0.0, pair[0]),
+    )
+    open_pauses = {}
+    rescue_incidents = 0
+    rescue_total_s = 0.0
+    for idx, rec in sorted_pauses:
+        at = float(rec['at']) if _num(rec.get('at')) else None
+        _note_ts(at)
+        act = rec.get('action')
+        if act == 'pause':
+            rescue_incidents += 1
+            pid = rec.get('obs_id') or f'_pause_{idx}'
+            if at is not None:
+                open_pauses[pid] = at
+        elif act == 'resume':
+            ref = rec.get('pause')
+            start_ts = open_pauses.pop(ref, None) if ref and ref in open_pauses else (
+                open_pauses.pop(next(iter(open_pauses))) if open_pauses else None
+            )
+            if start_ts is not None and at is not None:
+                rescue_total_s += max(0.0, at - start_ts)
+    open_pause_since = next(iter(open_pauses.values())) if open_pauses else None
+
+    t0 = min(timestamps) if timestamps else None
+    wall_span_s = (max(timestamps) - t0) if len(timestamps) >= 2 and t0 is not None else 0.0
+    candidates_accepted = len(accepted_deliveries)
+    verified_improvements = len(accepted_improvements)
+    excused_count = sum(1 for aid in failed_lab_ids if aid in excused_attempts)
+    failed_total = len(failed_lab_ids)
+
+    return dict(
+        candidates_accepted=candidates_accepted,
+        candidates_per_factory_hour=(candidates_accepted / (wall_span_s / 3600.0)) if wall_span_s > 0 else None,
+        verified_improvements=verified_improvements,
+        verified_improvements_per_spark_hour=(verified_improvements / (spark_s / 3600.0)) if spark_s > 0 else None,
+        time_to_first_custody_s=(max(0.0, first_custody_ts - t0) if (t0 is not None and first_custody_ts is not None) else None),
+        time_to_first_inference_s=(max(0.0, first_inference_ts - t0) if (t0 is not None and first_inference_ts is not None) else None),
+        reviewer_calls=dict(
+            total=reviewer_total,
+            by_role=reviewer_by_role,
+            passed=reviewer_passed,
+            failed=reviewer_failed,
+            errors=reviewer_errors,
+            duration_ms=reviewer_duration_ms,
+        ),
+        model_turns=dict(
+            actor_turns=actor_turns,
+            scheduler_turns=scheduler_turns,
+            reviewer_calls=reviewer_total,
+            total_turns=actor_turns + scheduler_turns + reviewer_total,
+            total_tokens=total_tokens,
+        ),
+        failed_lab_attempts=dict(
+            total=failed_total,
+            excused=excused_count,
+            unexcused=failed_total - excused_count,
+        ),
+        operator_rescue=dict(
+            incidents=rescue_incidents,
+            total_s=rescue_total_s,
+            open_pause_since=open_pause_since,
+        ),
+        reuse=reuse_counts,
+    )
+
+
+def run_metrics(store, task_id):
+    """Compute deterministic KPI metrics for a task from its validated run record plus attempts/excused/reuse records."""
+    host = taskgraph._host(store, task_id)
+    document = run_record(host, task_id)
+    attempts = [host._decode('attempts', row) for row in host._db.execute(
+        'SELECT * FROM attempts WHERE task_id=? ORDER BY rowid', (task_id,))]
+    extra_kinds = ('attempt_excused', 'reuse_decision', 'lab_report', 'capped_run', 'lab_result', 'ab_result')
+    extra_rows = host._db.execute(
+        f'SELECT * FROM observations WHERE task_id=? AND kind IN ({",".join("?" for _ in extra_kinds)}) ORDER BY rowid',
+        (task_id, *extra_kinds),
+    ).fetchall()
+    extra_actions = [
+        dict(kind=obs['kind'], obs_id=obs['obs_id'], created=obs['created'], values=obs['values'])
+        for obs in (host._decode('observations', row) for row in extra_rows)
+    ]
+    return compute_run_metrics(dict(document, attempts=attempts, actions=[*document['actions'], *extra_actions]))
