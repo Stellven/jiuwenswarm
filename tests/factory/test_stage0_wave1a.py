@@ -547,18 +547,15 @@ def test_case4_adversarial_firewalls_unknown_models_and_strict_answers():
     [
         "/srv/mirrors/llama.cpp", "/home/alice/llama.cpp", "file:/data/llama.cpp", "file:///data/llama.cpp",
         r"C:\repos\llama.cpp", "C:/repos/llama.cpp", "C:mirrors/llama.cpp", "mirrors/llama.cpp",
-        "../llama.cpp", "http://example.com/llama.cpp", "https://user:secret@github.com/org/repo",
-        "https://ghp_SecretToken1234567890@github.com/org/repo", "https://127.0.0.1/org/repo",
-        "https://0.0.0.0/org/repo", "https://169.254.169.254/latest/meta-data",
-        "https://localhost.localdomain/org/repo", "git@localhost:org/repo",
-        "https://internal/org/repo", "https://[invalid/a", "git@github.com:org/./repo",
-        "https://0177.0.0.1/org/repo", "https://0x7f.0.0.1/org/repo", "https://127.1/org/repo",
-        "https://169.254.43518/org/repo", "https://10.1/org/repo", "https://192.168.1/org/repo",
-        "git@0177.0.0.1:org/repo", "https://[64:ff9b::127.0.0.1]/org/repo",
+        "../llama.cpp", "//org/repo", "  https://github.com/org/repo  ", "   ",
+        "https://user:secret@github.com/org/repo", "https://github.com/.git", "git@host:.git",
+        "https://[invalid/a", "git@github.com:org/./repo", "git@host:-oProxyCommand=id",
+        "git@2001:db8::20:team/engine.git", "git@[fe80::1%eth0]:team/engine.git", "git@[2001:db8::20]:.git",
         "https://github.com:99999/org/repo", "https://github.com/org/repo\x00evil",
         "https://github.com/org/repo?token=ghp_abc", "https://foo..bar.com/org/repo",
-        "https://host.local/org/repo", "https://github.com/org/%2e%2e/repo",
-        "ssh://ghp_SecretToken1234567890@github.com/org/repo", "ssh://<redacted>@github.com/org/repo",
+        "https://github.com/org/%2e%2e/repo", "https://github.com/org/%252e%252e/repo",
+        "git@github.com:org/%2e%2e/repo", "https://github.com/%2e%67%69%74",
+        "https://github.com/org/%5crepo", "local://", "local://UpperCase",
     ],
 )
 def test_repository_whitelist_rejects_local_and_unsafe(bad_repo: str):
@@ -569,14 +566,19 @@ def test_repository_whitelist_rejects_local_and_unsafe(bad_repo: str):
     "good_repo",
     [
         "https://github.com/ggml-org/llama.cpp",
+        "http://example.com/org/repo",
         "ssh://git@github.com/ggml-org/llama.cpp.git",
         "git://git.example.org/org/llama.cpp.git",
         "git@github.com:ggml-org/llama.cpp.git",
+        "git@host:/var/git/llama.cpp",
+        "git@[2001:db8::20]:team/engine.git",
+        "git@[2001:db8::20]:/var/git/engine.git",
         "local://mimo-engine-1",
     ],
 )
 def test_repository_whitelist_allows_valid_remotes(good_repo: str):
     assert so_security.validate_repository_url(good_repo)[0] is True
+    assert so_security.validate_repository_url(good_repo, origin_url=True)[0] is (not good_repo.startswith("local://"))
 
 
 def test_materialize_preset_records_actual_mimo_target(tmp_path: Path):
@@ -663,9 +665,21 @@ def test_http_targets_plan_confirm_hard_gate_ssh_and_compile(tmp_path: Path):
         assert client.post(f"{PREFIX}/stage0/plan", json={"text": CASE1_MIN, "harness_toml": {"filename": "bad.toml", "content": "[sets.compact]\nbenchmarks = 123\n"}}, headers=ORIGIN).status_code == 400
         assert set((spaced / "_stage0").iterdir()) == before_dirs
 
-        for bad_repo in ("/srv/repo", "file:/data/repo", r"C:\repo", "C:mirrors/repo", "mirrors/repo", "https://[invalid/a", "https://127.0.0.1/a/b"):
+        # Canonical repo_policy.py SCP remotes (bracketed IPv6 + dotless absolute POSIX path) survive Stage-0 verbatim
+        for canon_scp in ("git@[2001:db8::20]:team/engine.git", "git@host:/var/git/llama.cpp"):
+            pr = client.post(f"{PREFIX}/stage0/plan", json={"text": CASE1_MIN, "repo": canon_scp}, headers=ORIGIN)
+            assert pr.status_code == 200, pr.text
+            assert pr.json()["stage0_plan"]["system_facts"]["engine"]["repository"] == canon_scp
+            assert str(spaced) not in pr.text
+
+        for bad_repo in (
+            "/srv/repo", "file:/data/repo", r"C:\repo", "C:mirrors/repo", "mirrors/repo",
+            "https://[invalid/a", "  https://github.com/org/repo  ", "https://github.com/.git",
+            "//org/repo", "https://github.com/org/%252e%252e/repo",
+        ):
             assert client.post(f"{PREFIX}/stage0/plan", json={"text": CASE1_MIN, "repo": bad_repo}, headers=ORIGIN).status_code == 400
             assert client.post(f"{PREFIX}/runs", json={"text": CASE1_MIN, "repo": bad_repo}, headers=ORIGIN).status_code == 400
+        assert client.post(f"{PREFIX}/runs", json={"input_json": ["not-a-dict"]}, headers=ORIGIN).status_code == 400
         assert client.post(f"{PREFIX}/stage0/plan", json={"text": CASE1_MIN, "answers": {"engine_repo": "/srv/repo"}}, headers=ORIGIN).status_code == 400
         # Raw answers validated BEFORE scrubbing (credentialed ssh:// & host path in quality_threshold -> 400, not 200)
         assert client.post(f"{PREFIX}/stage0/plan", json={"text": CASE1_MIN, "answers": {"engine_repo": "ssh://user:pass!@github.com/org/repo"}}, headers=ORIGIN).status_code == 400

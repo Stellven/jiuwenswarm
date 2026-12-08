@@ -41,7 +41,7 @@ OVERLAY_COPY_SUBDIRS: tuple[str, ...] = ("ontology", "tools", "validation", "exa
 OVERLAY_REQUIRED_SUBDIRS: tuple[str, ...] = (*OVERLAY_COPY_SUBDIRS, "compiler")
 
 
-def _is_link(path: pathlib.Path) -> bool:
+def is_link(path: pathlib.Path) -> bool:
     """Return True for symlinks and Windows NTFS junctions."""
     return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
@@ -49,7 +49,7 @@ def _is_link(path: pathlib.Path) -> bool:
 def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
     """Compute canonical SHA-256 over all regular files in ``overlay_dir``, rejecting links and escapes."""
     raw_root = pathlib.Path(overlay_dir)
-    if _is_link(raw_root):
+    if is_link(raw_root):
         raise so_catalog.Stage0ValidationError(
             "overlay directory must not be a symlink or junction",
             path="overlay_dir", code="overlay_integrity_error",
@@ -80,7 +80,7 @@ def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
             resolved_overlay, topdown=True, onerror=_on_walk_error, followlinks=False
         ):
             cur_dir = pathlib.Path(dirpath)
-            if _is_link(cur_dir) or not cur_dir.resolve().is_relative_to(resolved_overlay):
+            if is_link(cur_dir) or not cur_dir.resolve().is_relative_to(resolved_overlay):
                 raise so_catalog.Stage0ValidationError(
                     "overlay contains a symlink, junction, or escaping directory",
                     path="overlay_dir", code="overlay_integrity_error",
@@ -90,7 +90,7 @@ def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
             for dname in dirnames:
                 dpath = cur_dir / dname
                 rel_d = dpath.relative_to(resolved_overlay).as_posix()
-                if _is_link(dpath):
+                if is_link(dpath):
                     raise so_catalog.Stage0ValidationError(
                         f"overlay subdirectory must not be a symlink or junction: {rel_d}",
                         path="overlay_dir", code="overlay_integrity_error",
@@ -104,7 +104,7 @@ def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
             for fname in filenames:
                 fpath = cur_dir / fname
                 rel_f = fpath.relative_to(resolved_overlay).as_posix()
-                if _is_link(fpath):
+                if is_link(fpath):
                     raise so_catalog.Stage0ValidationError(
                         f"overlay file must not be a symlink or junction: {rel_f}",
                         path="overlay_dir", code="overlay_integrity_error",
@@ -134,7 +134,7 @@ def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
     entries.sort()
     tree_hash = hashlib.sha256()
     for rel_f, digest in entries:
-        tree_hash.update(f"{rel_f}\t{digest}\n".encode("utf-8"))
+        tree_hash.update(f"{rel_f}\0{digest}\0".encode("utf-8"))
     return tree_hash.hexdigest()
 
 

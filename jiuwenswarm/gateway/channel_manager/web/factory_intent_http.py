@@ -173,15 +173,16 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _stage0_guard(fn):
+def _stage0_guard(fn, scrub=None):
+    clean = (lambda msg: str(scrub(msg))) if scrub is not None else str
     try:
         return fn()
     except stage0.Stage0NotFoundError as exc:
-        raise HTTPException(404, str(exc)) from None
+        raise HTTPException(404, clean(str(exc))) from None
     except stage0.Stage0GateError as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise HTTPException(409, clean(str(exc))) from None
     except stage0.Stage0Error as exc:
-        raise HTTPException(400, str(exc)) from None
+        raise HTTPException(400, clean(str(exc))) from None
 
 
 def _parse_code_dir_and_uploads(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, list[Upload]]:
@@ -228,6 +229,7 @@ class FactoryIntentService:
         self.stage0_store = stage0.Stage0SessionStore(
             self.root,
             ontology_dir=self.ontology_dir,
+            roots=self._roots,
             advisor_invoke=advisor_invoke,
             llm_extractor=llm_extractor,
         )
@@ -277,16 +279,16 @@ class FactoryIntentService:
         return self.public({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
 
     def targets(self) -> dict[str, Any]:
-        return stage0.list_targets(ontology_dir=self.ontology_dir)
+        return stage0.list_targets(ontology_dir=self.ontology_dir, scrubber=self._scrub)
 
     def stage0_plan(self, payload: Any) -> dict[str, Any]:
-        return _stage0_guard(lambda: self.stage0_store.create_plan(payload))
+        return _stage0_guard(lambda: self.stage0_store.create_plan(payload), self._scrub)
 
     def stage0_detail(self, session_id: str) -> dict[str, Any]:
-        return _stage0_guard(lambda: self.stage0_store.get(session_id))
+        return _stage0_guard(lambda: self.stage0_store.get(session_id), self._scrub)
 
     def stage0_confirm(self, session_id: str, payload: Any) -> dict[str, Any]:
-        return _stage0_guard(lambda: self.stage0_store.confirm(session_id, payload))
+        return _stage0_guard(lambda: self.stage0_store.confirm(session_id, payload), self._scrub)
 
     def _launch_compile(
         self,
@@ -351,7 +353,7 @@ class FactoryIntentService:
                 return {}, {}
             directory.mkdir(parents=True, exist_ok=False)
             try:
-                handoff = _stage0_guard(lambda: self.stage0_store.prepare_compile_handoff(session_id, directory))
+                handoff = _stage0_guard(lambda: self.stage0_store.prepare_compile_handoff(session_id, directory), self._scrub)
                 if cancelled.is_set():
                     shutil.rmtree(directory, ignore_errors=True)
                     return {}, {}
@@ -383,7 +385,7 @@ class FactoryIntentService:
                 ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
             )
             launched = True
-            return {'id': intent_id, 'stage0_session_id': session_id, 'spec_id': handoff['target_id']}
+            return self.public({'id': intent_id, 'stage0_session_id': session_id, 'spec_id': handoff['target_id']})
         finally:
             if not launched:
                 cancelled.set()

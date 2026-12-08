@@ -68,6 +68,7 @@ from so_lower import (  # noqa: E402, F401
     build_task_input,
     build_v061_target,
     compute_overlay_tree_sha256,
+    is_link,
     materialize_overlay,
     overlay_target_path,
 )
@@ -139,11 +140,10 @@ def validate_answers(raw_answers: dict[str, Any]) -> dict[str, Any]:
             continue
         key = str(k)
         if key in ("engine_repo", "repository"):
-            s = v.strip() if isinstance(v, str) else ""
-            ok, reason = so_security.validate_repository_url(s)
+            ok, reason = so_security.validate_repository_url(v)
             if not ok:
                 raise Stage0ValidationError(reason, path=f"answers.{key}", code="invalid_repository")
-            clean[key] = s
+            clean[key] = v
         elif key == "mode":
             if not isinstance(v, str) or v not in so_catalog.VALID_MODES:
                 raise Stage0ValidationError(f"invalid mode answer {v!r}", path="answers.mode", code="invalid_answer")
@@ -579,7 +579,8 @@ def build_stage0_plan(
 
     items, rejected, host_paths = extract_and_gate(raw_text, docs, llm_extractor=llm_extractor)
 
-    eff_repo = str(clean_answers.get("engine_repo") or clean_answers.get("repository") or hints.get("engine_repo") or DEFAULT_ENGINE_REPO).strip()
+    raw_eff_repo = clean_answers.get("engine_repo") or clean_answers.get("repository") or hints.get("engine_repo")
+    eff_repo = DEFAULT_ENGINE_REPO if raw_eff_repo is None or raw_eff_repo == "" else raw_eff_repo
     ok_repo, repo_reason = so_security.validate_repository_url(eff_repo)
     if not ok_repo:
         raise Stage0ValidationError(repo_reason, path="hints.engine_repo", code="invalid_repository")

@@ -9,6 +9,7 @@ ephemeral ``v0.6.1 target.yaml`` overlay plus standard ``intent.task-input/1``.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 import contextlib
 import json
 from pathlib import Path, PureWindowsPath
@@ -73,7 +74,7 @@ def _mask_git_ssh(value: Any, so_security: Any, tokens: dict[str, str], nonce: s
         return [_mask_git_ssh(v, so_security, tokens, nonce) for v in value]
     if isinstance(value, str) and so_security.is_safe_git_ssh_url(value):
         key = f"__S0_SSH_{nonce}_{len(tokens)}__"
-        tokens[key] = value.strip()
+        tokens[key] = value
         return key
     return value
 
@@ -90,23 +91,30 @@ def _unmask_git_ssh(value: Any, tokens: dict[str, str]) -> Any:
     return value
 
 
-def scrub_public(value: Any, *, ontology_dir: Path | None = None) -> Any:
-    """Apply factory secret redaction and Stage-0 host-path/identity scrubbing without corrupting safe git SSH URLs."""
+def scrub_public(
+    value: Any,
+    *,
+    ontology_dir: Path | None = None,
+    roots: Iterable[str | Path | None] = (),
+    scrubber: Callable[[Any], Any] | None = None,
+) -> Any:
+    """Apply factory root/secret redaction and Stage-0 host-path/identity scrubbing without corrupting safe git SSH URLs."""
     _, _, _, so_security = _load_tools(ontology_dir)
     saved: dict[str, str] = {}
     nonce = uuid.uuid4().hex
     masked = _mask_git_ssh(value, so_security, saved, nonce)
-    scrubbed = so_security.scrub_host_info(intent_compiler.public_value(masked))
+    base_scrub = scrubber if scrubber is not None else intent_compiler.make_scrubber(roots, ontology_dir=ontology_dir)
+    scrubbed = so_security.scrub_host_info(base_scrub(masked))
     return _unmask_git_ssh(scrubbed, saved)
 
 
 def validate_repo_or_raise(repo: str, *, ontology_dir: Path | None = None) -> str:
-    """Enforce the positive remote repository URL whitelist (plus ``local://<id>``)."""
+    """Enforce the canonical repository URL whitelist (plus ``local://<id>``) from ``repo_policy.py``."""
     _, _, _, so_security = _load_tools(ontology_dir)
     ok, reason = so_security.validate_repository_url(repo)
     if not ok:
         raise Stage0Error(f"Invalid repository URL: {reason}")
-    return repo.strip()
+    return repo
 
 
 def _validate_filename(raw: Any, field: str, *, allowed_exts: frozenset[str], ext_error: str) -> str:
@@ -126,7 +134,12 @@ def _validate_filename(raw: Any, field: str, *, allowed_exts: frozenset[str], ex
     return name
 
 
-def list_targets(*, ontology_dir: Path | None = None) -> dict[str, Any]:
+def list_targets(
+    *,
+    ontology_dir: Path | None = None,
+    roots: Iterable[str | Path | None] = (),
+    scrubber: Callable[[Any], Any] | None = None,
+) -> dict[str, Any]:
     """List local catalog ``v0.6.1`` targets and discovered IFBench ``.toml`` harnesses."""
     onto, so_stage0, so_probe_harness, _ = _load_tools(ontology_dir)
     catalog = so_stage0.build_catalog_index(onto)
@@ -145,7 +158,7 @@ def list_targets(*, ontology_dir: Path | None = None) -> dict[str, Any]:
         "harnesses": harnesses,
         "planner_supported_profiles": sorted(planner_targets.PROFILES),
         "external_model_policy": so_stage0.EXTERNAL_MODEL_POLICY_QUESTION,
-    }, ontology_dir=onto)
+    }, ontology_dir=onto, roots=roots, scrubber=scrubber)
 
 
 def _new_session_id() -> str:
@@ -178,17 +191,14 @@ def _read_json_safe(path: Path, *, missing_error: type[Exception] = Stage0NotFou
     return doc
 
 
-def _is_link(path: Path) -> bool:
-    """Return True for symlinks and Windows NTFS junctions."""
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
-
-
 def _verify_locked_overlay(
     locked_dir: Path,
     onto: Path,
     spec_id: str,
     digests: dict[str, Any],
     so_stage0: Any,
+    *,
+    scrubber: Callable[[Any], Any] | None = None,
 ) -> Path | None:
     """Fail-closed integrity check for reusing an already-materialized ``locked/overlay``.
 
@@ -198,10 +208,11 @@ def _verify_locked_overlay(
     and raises ``Stage0GateError`` on any symlink/junction, path escape, missing required dir/file,
     or SHA-256 digest mismatch.
     """
-    if _is_link(locked_dir):
+    is_link = so_stage0.is_link
+    if is_link(locked_dir):
         raise Stage0GateError("Locked directory must not be a symlink or junction")
     raw_ov = locked_dir / "overlay"
-    if _is_link(raw_ov):
+    if is_link(raw_ov):
         raise Stage0GateError("Locked overlay must not be a symlink or junction")
     if not raw_ov.exists():
         return None
@@ -214,19 +225,19 @@ def _verify_locked_overlay(
     for sub in so_stage0.OVERLAY_REQUIRED_SUBDIRS:
         if (onto / sub).is_dir():
             ov_sub = ov / sub
-            if _is_link(ov_sub) or not ov_sub.is_dir():
+            if is_link(ov_sub) or not ov_sub.is_dir():
                 raise Stage0GateError(f"Locked overlay is missing required directory '{sub}'")
             if not ov_sub.resolve().is_relative_to(ov):
                 raise Stage0GateError(f"Locked overlay directory '{sub}' escapes overlay directory")
     for req_rel in (("ontology", "schema.yaml"), ("compiler", "intent_compile.py")):
         if onto.joinpath(*req_rel).is_file():
             ov_file = ov.joinpath(*req_rel)
-            if _is_link(ov_file) or not ov_file.is_file():
+            if is_link(ov_file) or not ov_file.is_file():
                 raise Stage0GateError(f"Locked overlay is missing required file '{'/'.join(req_rel)}'")
             if not ov_file.resolve().is_relative_to(ov):
                 raise Stage0GateError(f"Locked overlay file '{'/'.join(req_rel)}' escapes overlay directory")
     ov_target = so_stage0.overlay_target_path(ov, spec_id)
-    if _is_link(ov_target):
+    if is_link(ov_target):
         raise Stage0GateError("Locked overlay target spec must not be a symlink or junction")
     ov_target_resolved = ov_target.resolve()
     if not ov_target_resolved.is_relative_to(ov):
@@ -244,16 +255,21 @@ def _verify_locked_overlay(
     try:
         actual_overlay_sha = so_stage0.compute_overlay_tree_sha256(ov)
     except so_stage0.Stage0ValidationError as exc:
-        msg = str(scrub_public(str(getattr(exc, "message", exc)), ontology_dir=onto))
+        msg = str(scrub_public(str(getattr(exc, "message", exc)), ontology_dir=onto, scrubber=scrubber))
         raise Stage0GateError(f"Locked overlay integrity check failed: {msg}") from None
     if actual_overlay_sha != expected_overlay_sha:
         raise Stage0GateError("Locked overlay SHA-256 tree digest mismatch")
     return ov
 
 
-def _raise_stage0_exc(exc: Any, ontology_dir: Path) -> None:
+def _raise_stage0_exc(
+    exc: Any,
+    ontology_dir: Path,
+    *,
+    scrubber: Callable[[Any], Any] | None = None,
+) -> None:
     raw_msg = str(getattr(exc, "message", str(exc)))
-    msg = str(scrub_public(raw_msg, ontology_dir=ontology_dir))
+    msg = str(scrub_public(raw_msg, ontology_dir=ontology_dir, scrubber=scrubber))
     if getattr(exc, "code", None) in _GATE_CODES:
         raise Stage0GateError(msg) from None
     raise Stage0Error(msg) from None
@@ -297,7 +313,12 @@ def _parse_docs(raw_docs: Any, so_security: Any) -> list[dict[str, Any]]:
     return docs
 
 
-def _parse_request(payload: dict[str, Any], *, ontology_dir: Path) -> dict[str, Any]:
+def _parse_request(
+    payload: dict[str, Any],
+    *,
+    ontology_dir: Path,
+    scrubber: Callable[[Any], Any] | None = None,
+) -> dict[str, Any]:
     _, so_stage0, _, so_security = _load_tools(ontology_dir)
     raw_text = payload.get("text") if payload.get("text") is not None else payload.get("raw_text")
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -310,9 +331,12 @@ def _parse_request(payload: dict[str, Any], *, ontology_dir: Path) -> dict[str, 
         )
 
     raw_repo = payload["repo"] if payload.get("repo") is not None else payload.get("engine_repo")
-    repo = _opt_str(raw_repo, "repo")
-    if repo is not None:
-        repo = validate_repo_or_raise(repo, ontology_dir=ontology_dir)
+    if raw_repo is None or raw_repo == "":
+        repo = None
+    elif not isinstance(raw_repo, str):
+        raise Stage0Error("Expected string for 'repo'")
+    else:
+        repo = validate_repo_or_raise(raw_repo, ontology_dir=ontology_dir)
 
     raw_slug = payload["slug"] if payload.get("slug") is not None else payload.get("id")
     slug = _opt_str(raw_slug, "slug")
@@ -363,8 +387,8 @@ def _parse_request(payload: dict[str, Any], *, ontology_dir: Path) -> dict[str, 
         try:
             validated = so_stage0.validate_answers(raw_answers)
         except so_stage0.Stage0ValidationError as exc:
-            _raise_stage0_exc(exc, ontology_dir)
-        answers_clean = scrub_public(validated, ontology_dir=ontology_dir)
+            _raise_stage0_exc(exc, ontology_dir, scrubber=scrubber)
+        answers_clean = scrub_public(validated, ontology_dir=ontology_dir, scrubber=scrubber)
     else:
         raise Stage0Error("answers must be a JSON object")
 
@@ -382,12 +406,17 @@ class Stage0SessionStore:
         root: Path,
         *,
         ontology_dir: Path | None = None,
+        roots: Iterable[str | Path | None] = (),
         advisor_invoke: Callable[[str, str], Any] | None = None,
         llm_extractor: Callable[[str, list[dict[str, str]]], list[dict[str, Any]]] | None = None,
     ):
-        self.root = Path(root).resolve()
+        raw_root = Path(root).expanduser()
+        raw_onto = Path(ontology_dir).expanduser() if ontology_dir else intent_compiler.ontology_root()
+        self.root = raw_root.resolve()
         self.base_dir = self.root / "_stage0"
-        self.ontology_dir = intent_compiler.ontology_root(ontology_dir)
+        self.ontology_dir = raw_onto.resolve()
+        self._roots = (self.root, raw_root, self.ontology_dir, raw_onto, *roots)
+        self._scrub = intent_compiler.make_scrubber(self._roots, ontology_dir=self.ontology_dir)
         self.advisor_invoke = advisor_invoke
         self.llm_extractor = llm_extractor
         self._locks_guard = threading.Lock()
@@ -410,13 +439,13 @@ class Stage0SessionStore:
         return d
 
     def _public(self, data: Any) -> Any:
-        return scrub_public(data, ontology_dir=self.ontology_dir)
+        return scrub_public(data, ontology_dir=self.ontology_dir, scrubber=self._scrub)
 
     def create_plan(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise Stage0Error("Expected JSON object")
         onto, so_stage0, so_probe_harness, _ = _load_tools(self.ontology_dir)
-        parsed = _parse_request(payload, ontology_dir=onto)
+        parsed = _parse_request(payload, ontology_dir=onto, scrubber=self._scrub)
         now = time.time()
         raw_sid = _opt_str(payload.get("session_id"), "session_id")
         # Validate raw_sid BEFORE allocating a lock; never serialize unrelated brand-new sessions.
@@ -449,7 +478,7 @@ class Stage0SessionStore:
                     llm_extractor=self.llm_extractor, advisor_invoke=self.advisor_invoke,
                 )
             except (so_stage0.Stage0ValidationError, so_probe_harness.HarnessProbeError) as exc:
-                _raise_stage0_exc(exc, onto)
+                _raise_stage0_exc(exc, onto, scrubber=self._scrub)
 
             stored_req = self._public({k: v for k, v in parsed.items() if k != "answers"})
             pub_plan = self._public(plan)
@@ -506,7 +535,7 @@ class Stage0SessionStore:
             try:
                 merged = self._public(so_stage0.validate_answers(merged))
             except so_stage0.Stage0ValidationError as exc:
-                _raise_stage0_exc(exc, onto)
+                _raise_stage0_exc(exc, onto, scrubber=self._scrub)
 
             updated_req = dict(stored_req)
             if payload.get("text") is not None:
@@ -530,7 +559,7 @@ class Stage0SessionStore:
                     catalog=catalog,
                 )
             except (so_stage0.Stage0ValidationError, so_probe_harness.HarnessProbeError) as exc:
-                _raise_stage0_exc(exc, onto)
+                _raise_stage0_exc(exc, onto, scrubber=self._scrub)
 
             plan = self._public(plan)
             want_lock = bool(payload.get("lock", False))
@@ -551,7 +580,7 @@ class Stage0SessionStore:
                     mat = so_stage0.lock_and_materialize(plan, locked_dir, onto_dir=onto, ws=catalog["workspace"])
                 except so_stage0.Stage0ValidationError as exc:
                     shutil.rmtree(locked_dir, ignore_errors=True)
-                    _raise_stage0_exc(exc, onto)
+                    _raise_stage0_exc(exc, onto, scrubber=self._scrub)
                 if not mat["overlay_check"]["ok"]:
                     shutil.rmtree(locked_dir, ignore_errors=True)
                     summary_issues = "; ".join(
@@ -623,7 +652,7 @@ class Stage0SessionStore:
                 target_spec = so_stage0.load_yaml_strict(target_text, label="target.yaml")
                 task_input = json.loads(task_text)
             except (so_stage0.Stage0ValidationError, ValueError) as exc:
-                _raise_stage0_exc(exc, onto)
+                _raise_stage0_exc(exc, onto, scrubber=self._scrub)
             if not isinstance(target_spec, dict) or not isinstance(target_spec.get("id"), str) or target_spec["id"] != digests.get("spec_id"):
                 raise Stage0GateError("Locked target.yaml spec_id does not match digests.json")
             eng = (task_input.get("anchors") or {}).get("engine") or {}
@@ -634,7 +663,7 @@ class Stage0SessionStore:
             stage0_run.mkdir(parents=True, exist_ok=True)
             # Reuse verified read-only locked/overlay directly; re-materialize when absent or legacy.
             reused_overlay = _verify_locked_overlay(
-                locked_dir, onto, target_spec["id"], digests, so_stage0,
+                locked_dir, onto, target_spec["id"], digests, so_stage0, scrubber=self._scrub,
             )
             if reused_overlay is not None:
                 overlay_dir = reused_overlay
@@ -645,7 +674,7 @@ class Stage0SessionStore:
                         onto, overlay_dir, target_spec, ws=so_stage0.get_cached_workspace(onto),
                     )
                 except so_stage0.Stage0ValidationError as exc:
-                    _raise_stage0_exc(exc, onto)
+                    _raise_stage0_exc(exc, onto, scrubber=self._scrub)
             for fname in ("stage0_plan.json", "target.yaml", "task.json", "digests.json"):
                 src = locked_dir / fname
                 if src.is_file():

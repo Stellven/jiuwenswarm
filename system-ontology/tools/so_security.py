@@ -7,27 +7,17 @@ from __future__ import annotations
 import functools
 import getpass
 import hashlib
-import ipaddress
+import importlib.util
 import os
+import pathlib
 import re
 import socket
+import threading
 from typing import Any
-from urllib.parse import unquote, urlparse
 
-# Positive whitelist for remote git repositories + logical local://<id> identifiers.
-_LOCAL_LOGICAL_RE = re.compile(r"^local://([a-z0-9][a-z0-9-]*)$")
-_SCP_GIT_RE = re.compile(
-    r"^(?:git|ssh)@([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)$"
-)
-_ALLOWED_SCHEMES = frozenset({"https", "ssh", "git"})
-_ALLOWED_SSH_USERS = frozenset({"git", "ssh"})
-_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_DNS_TLD_RE = re.compile(r"^(?:[a-z]{2,}|xn--[a-z0-9-]+)$")
-_FORBIDDEN_TLDS = frozenset({"localhost", "localdomain", "local", "internal"})
-_NAT64_NETS = (
-    ipaddress.ip_network("64:ff9b::/96"),
-    ipaddress.ip_network("64:ff9b:1::/48"),
-)
+# Canonical repository URL whitelist lives in compiler/scripts/repo_policy.py.
+_REPO_POLICY_LOCK = threading.Lock()
+_REPO_POLICY: Any = None
 _REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{6,127}$")
 
 # Detects case-insensitive file: URIs, absolute POSIX roots, home-relative ~/, Windows drive paths,
@@ -41,8 +31,6 @@ HOST_PATH_RE = re.compile(
     r"""|\\\\(?:(?:\?\\UNC\\)?[\w.-]+)\\[^\s"'\x60<>|]+"""
     r""")"""
 )
-
-_RELATIVE_PATH_RE = re.compile(r"^(?:\.\.?[/\\]|/|\\|[A-Za-z]:)")
 
 _TOKEN_PREFIXES = ("sk-", "ghp_", "gho_", "github_pat_", "glpat-")
 _TOKEN_PREFIX_ALT = "|".join(re.escape(p) for p in _TOKEN_PREFIXES)
@@ -140,111 +128,42 @@ def _has_control_char(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
 
-def _validate_remote_host(host: str) -> tuple[bool, str]:
-    low = host.strip().lower().rstrip(".")
-    if not low:
-        return False, "repository URL has an empty host"
-    if low == "localhost":
-        return False, "localhost repository URLs are forbidden; use a remote git URL or local://<id>"
+def _get_repo_policy() -> Any:
+    """Lazily load sibling ``compiler/scripts/repo_policy.py`` without touching ``sys.path`` or ``sys.modules``."""
+    global _REPO_POLICY
+    if _REPO_POLICY is not None:
+        return _REPO_POLICY
+    with _REPO_POLICY_LOCK:
+        if _REPO_POLICY is not None:
+            return _REPO_POLICY
+        policy_path = pathlib.Path(__file__).resolve().parent.parent / "compiler" / "scripts" / "repo_policy.py"
+        spec = importlib.util.spec_from_file_location("_so_security_repo_policy", policy_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load repo_policy.py from {policy_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _REPO_POLICY = mod
+        return mod
+
+
+def validate_repository_url(
+    value: Any,
+    *,
+    allow_local_id: bool = True,
+    origin_url: bool = False,
+    field: str = "repository",
+) -> tuple[bool, str]:
+    """Return ``(ok, reason)`` delegating strictly to canonical ``compiler/scripts/repo_policy.py``."""
+    if not isinstance(value, str) or not value:
+        return False, f"{field} must be a non-empty string"
+    policy = _get_repo_policy()
     try:
-        ip = ipaddress.ip_address(low)
-    except ValueError:
-        ip = None
-    if ip is not None:
-        if (
-            not ip.is_global or ip.is_loopback or ip.is_private
-            or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-        ):
-            return False, "non-global, loopback, private, or link-local IP repository hosts are forbidden"
-        if isinstance(ip, ipaddress.IPv6Address) and any(ip in net for net in _NAT64_NETS):
-            return False, "NAT64 IPv6 repository hosts are forbidden"
-        return True, ""
-
-    # Strict DNS label check + alphabetic/punycode TLD blocks alternate IPv4 encodings
-    # (octal 0177.0.0.1, hex 0x7f.0.0.1, shorthand 127.1 / 169.254.43518) and empty labels (a..b.com).
-    labels = low.split(".")
-    if len(labels) < 2 or len(low) > 253:
-        return False, "repository URL host must be a fully qualified remote domain name"
-    if any(not _DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
-        return False, "repository URL host contains an invalid DNS label"
-    tld = labels[-1]
-    if tld in _FORBIDDEN_TLDS:
-        return False, f"local/internal domain '.{tld}' is forbidden in repository URLs"
-    if not _DNS_TLD_RE.fullmatch(tld):
-        return False, "repository URL host must end with a valid alphabetic or punycode TLD"
-    return True, ""
-
-
-def _has_bad_segments(path: str) -> bool:
-    decoded = unquote(unquote(path))
-    if "\\" in decoded or _has_control_char(decoded):
-        return True
-    segments = [seg for seg in decoded.split("/") if seg]
-    return not segments or any(seg in (".", "..") for seg in segments)
-
-
-def validate_repository_url(url: str) -> tuple[bool, str]:
-    """Return ``(ok, reason)`` checking ``url`` against the positive remote URL whitelist.
-
-    Allows ``https://``, ``ssh://`` (passwordless ``git``/``ssh`` user only), ``git://``,
-    SCP-style ``git@host:owner/repo``, and logical ``local://<slug>`` identifiers.
-    Rejects local/relative paths, control characters, query/fragment strings, invalid ports,
-    percent-encoded traversal, embedded tokens/passwords, alternate IPv4 encodings, NAT64,
-    and loopback/private/link-local hosts.
-    """
-    if not isinstance(url, str) or not url.strip():
-        return False, "repository must be a non-empty string"
-    if _has_control_char(url):
-        return False, "repository URL must not contain control characters"
-    cleaned = url.strip()
-    if any(ch.isspace() for ch in cleaned):
-        return False, "repository URL must not contain whitespace"
-    if "\\" in cleaned:
-        return False, "repository URL must not contain backslashes or local Windows paths"
-    if cleaned.lower().startswith("file:"):
-        return False, "file: URIs are forbidden in repository fields; use a remote git URL or local://<id>"
-
-    if _LOCAL_LOGICAL_RE.fullmatch(cleaned):
-        return True, ""
-
-    m_scp = _SCP_GIT_RE.fullmatch(cleaned)
-    if m_scp:
-        ok_host, host_reason = _validate_remote_host(m_scp.group(1))
-        if not ok_host:
-            return False, host_reason
-        if _has_bad_segments(m_scp.group(2)):
-            return False, "repository path must not contain '.' or '..' traversal segments"
-        return True, ""
-
-    if _RELATIVE_PATH_RE.match(cleaned) or "://" not in cleaned:
-        return False, (
-            "local or relative repository paths are forbidden; expected https://, ssh://, git://, "
-            "git@host:owner/repo, or local://<id>"
-        )
-
-    try:
-        parsed = urlparse(cleaned)
-        host = parsed.hostname or ""
-        _ = parsed.port
-    except ValueError:
-        return False, "malformed repository URL or invalid port"
-
-    scheme = parsed.scheme.lower()
-    if scheme not in _ALLOWED_SCHEMES:
-        return False, f"unsupported repository scheme '{parsed.scheme}'; allowed: https, ssh, git, local://<id>"
-    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
-        return False, "repository URL must not contain query strings or fragments"
-    if parsed.password is not None:
-        return False, "repository URL must not contain embedded credentials"
-    if scheme in ("https", "git") and parsed.username is not None:
-        return False, "repository URL must not contain embedded username or token credentials"
-    if scheme == "ssh" and parsed.username is not None and parsed.username not in _ALLOWED_SSH_USERS:
-        return False, "ssh:// repository URLs only allow passwordless 'git' or 'ssh' username"
-    ok_host, host_reason = _validate_remote_host(host)
-    if not ok_host:
-        return False, host_reason
-    if _has_bad_segments(parsed.path):
-        return False, "repository URL must contain a clean non-empty path without '.' or '..'"
+        if origin_url:
+            policy.check_origin_url(field, value)
+        else:
+            policy.check_repository_value(field, value, allow_local_id=allow_local_id)
+    except ValueError as exc:
+        return False, str(exc)
     return True, ""
 
 
@@ -263,22 +182,43 @@ def validate_revision(rev: str) -> tuple[bool, str]:
 
 
 def is_safe_git_ssh_url(text: str) -> bool:
-    """Return True when ``text`` is a whitelisted, secret-free passwordless ``git@`` or ``ssh://`` URL."""
-    if not isinstance(text, str):
+    """Return True when ``text`` is a whitelisted, secret-free passwordless SCP or ``ssh://`` URL."""
+    if not isinstance(text, str) or not text:
         return False
-    s = text.strip()
-    if not (s.startswith("git@") or s.startswith("ssh@") or s.lower().startswith("ssh://")):
-        return False
-    if has_secret_pattern(s):
-        return False
-    return validate_repository_url(s)[0]
+    policy = _get_repo_policy()
+    is_ssh = policy.is_scp_repository(text) or (
+        text.lower().startswith("ssh://") and policy.is_valid_repository(text, allow_local_id=False)
+    )
+    return is_ssh and not has_secret_pattern(text)
+
+
+def _split_non_scp_segments(text: str) -> list[tuple[bool, str]]:
+    """Split ``text`` into ``(is_scp, chunk)`` pairs so valid SCP specs survive host-path scanning."""
+    if "@" not in text:
+        return [(False, text)]
+    policy = _get_repo_policy()
+    out: list[tuple[bool, str]] = []
+    pos = 0
+    for match in policy.SCP_TOKEN_RE.finditer(text):
+        if policy.is_scp_repository(match.group(0)):
+            if match.start() > pos:
+                out.append((False, text[pos:match.start()]))
+            out.append((True, match.group(0)))
+            pos = match.end()
+    if pos < len(text):
+        out.append((False, text[pos:]))
+    return out
 
 
 def find_host_paths(text: str) -> list[str]:
-    """Return all host path spans matched in ``text``."""
+    """Return all host path spans matched in ``text``, ignoring valid SCP repository tokens."""
     if not isinstance(text, str) or not text:
         return []
-    return [m.group(0) for m in HOST_PATH_RE.finditer(text)]
+    found: list[str] = []
+    for is_scp, chunk in _split_non_scp_segments(text):
+        if not is_scp:
+            found.extend(m.group(0) for m in HOST_PATH_RE.finditer(chunk))
+    return found
 
 
 def contains_host_path(value: Any) -> bool:
@@ -349,7 +289,13 @@ def _build_scrub_context(
 def _scrub_text_with_re(text: str, identity_re: re.Pattern[str] | None) -> str:
     if not text:
         return text
-    out = HOST_PATH_RE.sub("<local-path>", text) if ("/" in text or "\\" in text) else text
+    if "/" in text or "\\" in text:
+        out = "".join(
+            chunk if is_scp else HOST_PATH_RE.sub("<local-path>", chunk)
+            for is_scp, chunk in _split_non_scp_segments(text)
+        )
+    else:
+        out = text
     for pat, repl, guard in _SECRET_RULES:
         if guard(out):
             out = pat.sub(repl, out)

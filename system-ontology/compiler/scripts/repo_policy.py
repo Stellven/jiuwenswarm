@@ -1,7 +1,7 @@
 """Pure-stdlib repository URL / SCP / local-id whitelist policy for intent-compiler."""
 import ipaddress
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 RES_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]*\Z')
 REPOSITORY_FIELD_PATHS = (
@@ -50,7 +50,11 @@ def _valid_repo_path(repo_path):
     cleaned = strip_git_suffix(repo_path) if repo_path else ''
     if not repo_path or repo_path.startswith('//') or not cleaned.strip('/'):
         return False
-    return not any(seg in ('.', '..') for seg in (*repo_path.split('/'), *cleaned.split('/')))
+    decoded = unquote(unquote(repo_path))
+    decoded_clean = strip_git_suffix(decoded)
+    if '\\' in decoded or _CTRL_RE.search(decoded) or not decoded_clean.strip('/'):
+        return False
+    return not any(seg in ('.', '..') for seg in (*repo_path.split('/'), *cleaned.split('/'), *decoded.split('/'), *decoded_clean.split('/')))
 
 
 def is_scp_repository(value):
