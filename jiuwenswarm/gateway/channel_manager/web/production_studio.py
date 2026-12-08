@@ -36,6 +36,13 @@ def _in_service():
                for line in Path('/proc/self/cgroup').read_text().splitlines())
 
 
+def require_production_service(config=None):
+    """Also usable by a legacy ASGI launcher before it loads its older checkout."""
+    config = settings() if config is None else config
+    if config is not None and not _in_service():
+        raise RuntimeError(f"Use the production Studio at {config['socket']} to submit campaigns")
+
+
 def attach(app):
     config = settings()
     if config is None or hasattr(app.state, 'production_studio_lock'):
@@ -43,8 +50,7 @@ def attach(app):
     import fcntl
     message = f"Use the production Studio at {config['socket']} to submit campaigns"
     # A manual launcher must not become production when the service is offline.
-    if not _in_service():
-        raise RuntimeError(message)
+    require_production_service(config)
     lock_dir = Path(os.environ['XDG_RUNTIME_DIR']) / 'factory-production-studio'
     lock_dir.mkdir(mode=0o700, exist_ok=True)
     handle = (lock_dir / 'server.lock').open('a')

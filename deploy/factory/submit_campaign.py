@@ -14,7 +14,8 @@ def request(socket, path, payload=None):
     command = ['curl', '--silent', '--show-error', '--fail-with-body', '--max-time', '180',
                '--unix-socket', socket, 'http://localhost/api/factory/' + path]
     if payload is not None:
-        command.extend(['--header', 'Content-Type: application/json', '--data-binary', '@-'])
+        command.extend(['--header', 'Origin: http://localhost',
+                        '--header', 'Content-Type: application/json', '--data-binary', '@-'])
     result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
                             text=True, capture_output=True)
     if result.returncode:

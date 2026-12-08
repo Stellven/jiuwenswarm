@@ -35,3 +35,10 @@ processes that own active runs until those runs finish. Older checkouts that
 predate the startup guard can still serve their own workspaces. Where operators
 can launch arbitrary checkouts, reserve the production workspace and service
 credentials for a dedicated OS account and give clients access through the API.
+
+When retiring a listener that RSI still polls, run `history_endpoint:app` from
+`deploy/factory` on a private Unix socket with the original scheduler root.
+Register that socket in RSI's Studio inventory and retain its observer records.
+The historical endpoint serves only `GET /api/factory/scheduler/environment`.
+In legacy ASGI launch scripts, call `require_production_service()` from the
+deployed policy module before loading the historical checkout.
