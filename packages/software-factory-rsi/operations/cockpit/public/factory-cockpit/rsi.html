@@ -19,6 +19,7 @@
       <div class="toolbar">
         <button type="button" data-testid="rsi-start" id="start" disabled>Start RSI</button>
         <a href="#evidence" id="recorded-review">Recorded review</a>
+        <a href="#planner-improvements">Planner improvements</a>
         <button type="button" data-testid="rsi-settings" id="settings">Settings</button>
       </div>
     </header>
@@ -99,6 +100,11 @@
         <div id="output-body" hidden><p id="output-empty">Waiting for published status.</p><pre id="output-content" hidden tabindex="0"></pre></div>
       </section>
       <footer class="authority"><span><b>Human</b> sets budget</span><span><b>Lab</b> returns independent verdicts</span><span><b>Critic</b> can veto</span><span><b>Referee</b> scores child vs parent</span></footer>
+      <section class="panel" id="planner-improvements" aria-labelledby="improvements-title">
+        <div class="section-heading"><h2 id="improvements-title">Planner improvements</h2></div>
+        <label for="admission-choice">Admission</label> <select id="admission-choice"></select>
+        <div id="admission-results"></div>
+      </section>
       <section class="panel usage-panel" id="usage" aria-labelledby="usage-title">
             <header><h2 id="usage-title">Usage and agents</h2></header>
             <div id="live-evidence">

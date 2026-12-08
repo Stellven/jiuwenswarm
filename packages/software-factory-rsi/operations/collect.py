@@ -263,7 +263,39 @@ def run_failure(home, run, task):
                 at=datetime.fromtimestamp(at, timezone.utc).isoformat())
 
 
-def scheduler_runs(root, origin):
+@lru_cache(maxsize=512)
+def completed_planner_check(home, task, run, version, receipt, outcome, finished, stamps):
+    graph_bytes = (home / "planner_handoff/graph.json").read_bytes()
+    with database_snapshot(home / "factory.sqlite") as db:
+        row = db.execute('SELECT "values" FROM observations WHERE task_id=? AND obs_id=? AND kind=?',
+                         (task, receipt, "release_contract")).fetchone()
+        handoff = json.loads(row[0]).get("planner_handoff", {}) if row else {}
+        if (handoff.get("run_id") != run or handoff.get("outputs", {}).get("graph.json") != hashlib.sha256(graph_bytes).hexdigest()
+                or json.loads(graph_bytes).get("compiler_version") != version):
+            return None
+        revisions = db.execute('''SELECT count(DISTINCT json_extract("values",'$.request_id')) FROM observations
+            WHERE task_id=? AND kind='replan_result' AND json_extract("values",'$.outcome')='revised' ''', (task,)).fetchone()[0]
+    return dict(run=run, version=version, outcome=outcome, finished=finished, revisions=revisions)
+
+
+def later_planner_check(home, meta, run, task):
+    version = meta.get("compiler_version")
+    if (meta.get("mode") != "live" or meta.get("run_id") != run or not SHA256.fullmatch(str(version))
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", task)):
+        return None
+    state_file = home / "sessions" / (task + ".state.json")
+    graph = home / "planner_handoff/graph.json"
+    if any(not p.is_file() or not p.resolve().is_relative_to(home) for p in (state_file, graph)):
+        return None
+    state = read_json(state_file)
+    if state.get("outcome") not in ("accept", "end_run", "reject", "abandon", "report_inconclusive") or not isinstance(state.get("finished"), (int, float)):
+        return None
+    stamps = tuple(database_file_stamp(p) for p in (graph, home/"factory.sqlite", home/"factory.sqlite-wal"))
+    return completed_planner_check(home, task, run, version, meta.get("planner_handoff_receipt"),
+                                   state["outcome"], state["finished"], stamps)
+
+
+def scheduler_runs(root, origin, planner_checks=None):
     runs, failures = [], []
     # A clean scheduler may have been initialized without any run homes.
     for home in root.iterdir():
@@ -271,16 +303,21 @@ def scheduler_runs(root, origin):
         if home.is_symlink() or not home.is_dir() or not file.is_file() or file.is_symlink():
             continue
         metadata_path = home / "planner_handoff" / "metadata.json"
-        if metadata_path.is_file() and metadata_path.resolve().is_relative_to(home):
-            task = read_json(metadata_path).get("task_id")
-        else:
-            task = None
+        meta = read_json(metadata_path) if metadata_path.is_file() and metadata_path.resolve().is_relative_to(home) else {}
+        task = meta.get("task_id")
         if not task:
             task = scheduler_task(file, database_file_stamp(file),
                                   database_file_stamp(file.with_name("factory.sqlite-wal")))
         if isinstance(task, str) and task:
             run = run_id(origin / home.name, task)
             runs.append(run)
+            if planner_checks is not None:
+                try:
+                    check = later_planner_check(home, meta, run, task)
+                    if check:
+                        planner_checks.append(check)
+                except UNAVAILABLE:
+                    pass  # An incomplete receipt cannot supply a future-run result.
             failure = run_failure(home, run, task)
             if failure:
                 failures.append(failure)
@@ -302,7 +339,8 @@ def studio_status(item):
         row["error"] = "Studio scheduler endpoint unavailable"
         return row
     try:
-        row["runs"], row["failed_runs"] = scheduler_runs(root, origin)
+        row["planner_checks"] = []
+        row["runs"], row["failed_runs"] = scheduler_runs(root, origin, row["planner_checks"])
     except UNAVAILABLE:
         row["error"] = "Studio scheduler store unreadable or incomplete"
     return row

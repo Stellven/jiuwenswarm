@@ -1,3 +1,5 @@
+import {plannerFailure} from '../planner-failure.mjs';
+
 const roleNames = new Map([
   ['iterate', 'Iteration'],
   ['reproduce', 'Reproduction'],
@@ -77,21 +79,6 @@ export function safeMessage(message, values) {
   }
   for (const pattern of redact) excerpt = excerpt.replace(pattern, '[redacted]');
   return excerpt;
-}
-
-function plannerFailure(row) {
-  const reason = typeof row.reason === 'string' ? row.reason : '';
-  if (/resolve input need .* before dispatch/i.test(reason)) return 'Graph generation stopped on an unresolved input before dispatch.';
-  if (/no observable effect on the independent tasks/i.test(reason)) return 'The edit produced no graph change on an independent workload.';
-  if (/hardcod|overfit|case.specific/i.test(reason)) return 'The reviewer found the rule specific to one workload.';
-  if (/unnecessary blocker|unnecessary prerequisite/i.test(reason)) return 'The reviewer found an unnecessary prerequisite in the graph.';
-  if (/material regression/i.test(reason)) return 'The reviewer found a regression on another workload.';
-  if (/differs from the recorded correction/i.test(reason)) return 'The graph differed from the historical correction under the earlier admission policy.';
-  if (/patch (does not apply|failed)/i.test(reason)) return 'The proposed patch could not be applied to the compiler.';
-  if (/Codex subprocess failed/i.test(reason)) return 'The model call failed before comparison.';
-  if (/compiler sandbox|isolated planner compil/i.test(reason)) return 'The isolated compiler could not complete the comparison.';
-  if (['ir','static','tlc'].includes(row.layer)) return 'The candidate failed the ' + row.layer.toUpperCase() + ' graph check.';
-  return row.status === 'error' ? 'The trial ended before an admission decision.' : 'The admission check requested a revision.';
 }
 
 function plannerEvents(worker, operator, privateValues) {
@@ -370,6 +357,15 @@ export function projectStatus(view, worker, map, operator, deviceSnapshot, intak
   }).concat(plannerEvents(worker,false,privateValues));
   return {
     operator,
+    plannerAdmissions:list(worker?.plannerAdmissions).map(admission=>{
+      const runs = new Map();
+      const admissionRuns = new Set(admission.tests.map(test=>test.run));
+      for (const studio of studios) for (const check of list(studio.planner_checks)) {
+        if (check.version === admission.version && !admissionRuns.has(check.run) && /^[a-f0-9]{24}$/.test(check.run))
+          runs.set(check.run,check);
+      }
+      return {...admission,future:[...runs.values()].sort((a,b)=>b.finished-a.finished)};
+    }),
     labDiagnosis:worker?.labDiagnosis ? {requested:count(worker.labDiagnosis.requested),completed:count(worker.labDiagnosis.completed)} : null,
     observe: observeStatus(view?.local_observer, intake, worker, operator, privateValues),
     at: iso(view?.at),
