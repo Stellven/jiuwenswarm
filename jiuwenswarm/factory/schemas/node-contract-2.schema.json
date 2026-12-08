@@ -294,6 +294,10 @@
           "pattern": "^([a-z][a-z0-9_]{0,31}|lab_manager)$",
           "description": "The node that uses this node's outputs next, or lab_manager for the delivery node."
         },
+        "branch": {
+          "$ref": "#/$defs/id",
+          "description": "Optional worktree/variant branch identifier for isolated concurrent editing (emits checkout:<branch> exclusive lock; omit for shared checkout)."
+        },
         "briefing": {
           "type": "object",
           "additionalProperties": false,

@@ -200,6 +200,7 @@ def _build_node_spec_record(node: dict, out_kinds: dict[tuple[str, str], str]) -
         },
         'evidence_obligations': list(node.get('evidence_obligations', [])),
         'hands_to': node.get('hands_to', 'lab_manager'),
+        'branch': str(node.get('branch') or ''),
     }
 
 
@@ -302,8 +303,10 @@ DependencyOrder == \A n \in Nodes :
     st[n] \in {"active", "done"} => \A p \in Preds[n] : st[p] = "done"
 
 ExclusiveResources == \A m, n \in Active : m # n =>
-    LET rm == Exclusive[m] \cup (IF NodeSpec[m].authority.workspace = "write" THEN {"checkout"} ELSE {}) \cup (IF NodeSpec[m].kind = "build" THEN {"builder"} ELSE {})
-        rn == Exclusive[n] \cup (IF NodeSpec[n].authority.workspace = "write" THEN {"checkout"} ELSE {}) \cup (IF NodeSpec[n].kind = "build" THEN {"builder"} ELSE {})
+    LET wm == IF NodeSpec[m].authority.workspace = "write" THEN (IF NodeSpec[m].branch # "" THEN {"checkout:" \o NodeSpec[m].branch} ELSE {"checkout"}) ELSE {}
+        wn == IF NodeSpec[n].authority.workspace = "write" THEN (IF NodeSpec[n].branch # "" THEN {"checkout:" \o NodeSpec[n].branch} ELSE {"checkout"}) ELSE {}
+        rm == Exclusive[m] \cup wm \cup (IF NodeSpec[m].kind = "build" THEN {"builder"} ELSE {})
+        rn == Exclusive[n] \cup wn \cup (IF NodeSpec[n].kind = "build" THEN {"builder"} ELSE {})
     IN rm \cap rn = {}
 
 ParallelBound == Cardinality(Active) <= MaxParallel
@@ -750,6 +753,8 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
                                  for slot in spec['slots']]
         if spec.get('briefing'):
             nc_entry['briefing'] = {'summary': spec['briefing']}
+        if spec.get('branch'):
+            nc_entry['branch'] = spec['branch']
         nc_nodes.append(nc_entry)
         plan_nodes.append({
             'node_id': nid,

@@ -44,7 +44,7 @@ STEP_KINDS = {
 }
 STEP_FIELDS = {
     'id', 'kind', 'objective', 'depends_on', 'capsules',
-    'parts', 'needs', 'feature',
+    'parts', 'needs', 'feature', 'branch',
     'limits', 'criteria', 'outputs', 'workspace',
 }
 OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
@@ -237,6 +237,7 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
         ),
     }
     gaps = {g['part']: g for g in (cc_res.get('gaps') or [])}
+    optional_gaps = {g['part']: g for g in (cc_res.get('optional_gaps') or [])}
     candidates = selection.get('candidates') or []
     by_cap = {c['capsule']: c for c in candidates}
     open_means_pool = [
@@ -267,6 +268,13 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
                 f'steps/{sid}/parts: missing CC Library capability for {part!r}; '
                 f'emit missing_capabilities instead'
             )
+        elif part in optional_gaps:
+            has_other_resolved = any(isinstance(p, str) and p in part_to_cap for p in raw_parts)
+            if not has_other_resolved and skind in {'integrate', 'build'}:
+                errors.append(
+                    f'steps/{sid}/parts: optional part {part!r} has no available CC and was skipped by selection; '
+                    f'remove step {sid!r} or omit {part!r} instead of emitting missing_capabilities'
+                )
         elif part in unchanged_parts:
             if skind in {'integrate', 'build'}:
                 errors.append(
@@ -409,6 +417,7 @@ def resolve_ir(ir, selection, catalog=None):
             step_bindings.append({
                 'step_id': sid,
                 'kind': skind,
+                **({'branch': step['branch']} if isinstance(step.get('branch'), str) and step['branch'] else {}),
                 'requested_parts': list(step['parts']) if isinstance(step.get('parts'), list) else [],
                 'requested_needs': list(step['needs']) if isinstance(step.get('needs'), list) else [],
                 'requested_feature': step.get('feature'),
@@ -649,6 +658,10 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
                         found.append(f'steps/{sid}/outputs: invalid output spec {o!r}')
         if 'workspace' in step and step['workspace'] not in {'none', 'read', 'write'}:
             found.append(f'steps/{sid}/workspace: must be none, read, or write')
+        if 'branch' in step:
+            bval = step['branch']
+            if not isinstance(bval, str) or not ID.fullmatch(bval):
+                found.append(f'steps/{sid}/branch: must match {ID.pattern}')
         valid_steps.append(step)
 
     if len(valid_steps) != len(steps_raw):
@@ -694,12 +707,13 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
         found.extend(cyc)
 
     delivers = [s for s in valid_steps if s.get('kind') == 'deliver']
-    if len(delivers) != 1:
-        found.append('steps: must contain exactly one deliver step')
+    if not delivers:
+        found.append('steps: must contain at least one deliver step')
     else:
-        did = delivers[0]['id']
-        if any(isinstance(s.get('depends_on'), list) and did in s['depends_on'] for s in valid_steps):
-            found.append(f'steps/{did}: deliver step must be the terminal leaf with no downstream steps')
+        for dstep in delivers:
+            did = dstep['id']
+            if any(isinstance(s.get('depends_on'), list) and did in s['depends_on'] for s in valid_steps):
+                found.append(f'steps/{did}: deliver step must be a terminal leaf with no downstream steps')
 
     bound_caps = {
         c
@@ -711,6 +725,42 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
     missing_selected = [c for c in selected if c not in bound_caps]
     if missing_selected:
         found.append(f'steps: selected_capsules {missing_selected} are not bound to any step')
+
+
+def _has_shared_diff_sink(steps_raw) -> bool:
+    """True when at least two unrelated diff-producing steps converge on a shared build/deliver sink."""
+    if not isinstance(steps_raw, list) or not steps_raw:
+        return True
+    valid = [s for s in steps_raw if isinstance(s, dict) and isinstance(s.get('id'), str)]
+    ids = {s['id'] for s in valid}
+    children: dict[str, list[str]] = {sid: [] for sid in ids}
+    for s in valid:
+        for dep in (s.get('depends_on') or []):
+            if isinstance(dep, str) and dep in children:
+                children[dep].append(s['id'])
+    below: dict[str, set[str]] = {}
+    for sid in ids:
+        seen: set[str] = set()
+        stack = list(children[sid])
+        while stack:
+            nxt = stack.pop()
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.extend(children[nxt])
+        below[sid] = seen
+    diff_steps = sorted(
+        s['id'] for s in valid
+        if s.get('kind') in {'integrate', 'tune'}
+        or any(isinstance(o, dict) and o.get('kind') == 'diff' for o in (s.get('outputs') or []))
+    )
+    sinks = {s['id'] for s in valid if s.get('kind') in {'build', 'deliver'}}
+    for idx, u in enumerate(diff_steps):
+        for v in diff_steps[idx + 1:]:
+            if v in below[u] or u in below[v]:
+                continue
+            if (below[u] & below[v]) & sinks:
+                return True
+    return False
 
 
 def problems(ir, selection, catalog=None):
@@ -833,7 +883,9 @@ def problems(ir, selection, catalog=None):
         found.append(f'preflight {unit}: decide whether to add a preflight step for its hardware risk, and why')
 
     diffs = diff_units(units)
-    if len(diffs) >= 2:
+    steps_raw = norm_ir.get('steps')
+    needs_merge = len(diffs) >= 2 and _has_shared_diff_sink(steps_raw)
+    if needs_merge:
         merge = norm_ir.get('merge')
         offered_merges = options_for(units, selection, catalog=catalog)
         if not isinstance(merge, dict) or set(merge) != {'option', 'why'} or not isinstance(merge.get('option'), str) or not _text(merge.get('why')):
@@ -842,7 +894,16 @@ def problems(ir, selection, catalog=None):
             found.append(f'merge option {merge["option"]} is not offered for these units; '
                          f'offered: {sorted(offered_merges)}')
     elif 'merge' in norm_ir:
-        found.append('merge: fewer than two code-diff units are selected, so there is nothing to merge')
+        if len(diffs) < 2:
+            found.append('merge: fewer than two code-diff units are selected, so there is nothing to merge')
+        else:
+            merge = norm_ir.get('merge')
+            offered_merges = options_for(units, selection, catalog=catalog)
+            if not isinstance(merge, dict) or set(merge) != {'option', 'why'} or not isinstance(merge.get('option'), str) or not _text(merge.get('why')):
+                found.append('merge must be {"option": ..., "why": ...}')
+            elif merge['option'] not in offered_merges:
+                found.append(f'merge option {merge["option"]} is not offered for these units; '
+                             f'offered: {sorted(offered_merges)}')
 
     prio = norm_ir.get('priority', [])
     if not isinstance(prio, list):
@@ -868,7 +929,6 @@ def problems(ir, selection, catalog=None):
             for key, limits in limits_map.items():
                 _validate_step_limits(key, limits, found)
 
-    steps_raw = norm_ir.get('steps')
     _validate_steps(steps_raw, catalog_capsules, selected, found, require_capsules=not decoupled)
     if no_code_change and isinstance(steps_raw, list):
         for step in steps_raw:
@@ -901,8 +961,8 @@ def problems(ir, selection, catalog=None):
                 found.append(
                     f'preflight/{unit}: add=true requires an applicability inspect/investigate step (e.g. preflight_{unit}) in steps'
                 )
-        if len(diffs) >= 2 and isinstance(norm_ir.get('merge'), dict):
+        if needs_merge and isinstance(norm_ir.get('merge'), dict):
             has_merge_step = any(s['kind'] == 'merge' or s['id'] in {'combine', 'merge_1'} for s in steps_raw)
             if not has_merge_step:
-                found.append('steps: >=2 diff units require merge step(s) (e.g. kind="merge" / id="combine") before build')
+                found.append('steps: >=2 converging diff units require merge step(s) (e.g. kind="merge" / id="combine") before build/deliver')
     return found

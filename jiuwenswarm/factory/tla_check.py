@@ -87,7 +87,8 @@ def execution_model(document, *, max_parallel=None, attempts=None):
         limits[node['node_id']] = node_limits['build_attempts'] if node['kind'] == 'build' and 'build_attempts' in node_limits else attempts
         held = set()
         if (node.get('authority_ceiling') or {}).get('workspace') == 'write':
-            held.add('checkout')
+            branch = str(node.get('branch') or '').strip()
+            held.add(f'checkout:{branch}' if branch else 'checkout')
         if node['kind'] == 'build':
             held.add('builder')
         exclusive[node['node_id']] = sorted(held)

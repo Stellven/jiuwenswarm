@@ -567,6 +567,17 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
     derive('cc_resolution', 'task_driven_selection',
            f"mode={cc_resolution['selection_mode']}, resolved={[r['part'] + '->' + r['capsule'] for r in cc_resolution['part_resolutions']]}")
+    for opt_gap in (cc_resolution.get('optional_gaps') or []):
+        derive(
+            'cc_resolution',
+            'optional_gap_skipped',
+            f"part={opt_gap.get('part')!r}, feature={opt_gap.get('requested_feature')!r} (skipped optional missing CC)",
+        )
+    step_branches = {
+        s['id']: s['branch']
+        for s in ordered_steps
+        if isinstance(s.get('branch'), str) and s['branch']
+    }
     derive('steps', 'autonomous_topology', f'{len(ordered_steps)} steps: ' + ' -> '.join(s['id'] for s in ordered_steps))
     derive(
         'intent_seam',
@@ -658,6 +669,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             entry.pop('predecessors')
         if not entry['requirement_ids']:
             entry.pop('requirement_ids')
+        branch_id = step_branches.get(key)
+        if branch_id:
+            entry['branch'] = branch_id
+            derive(key, 'worktree_branch', f'branch={branch_id} (Option B lock checkout:{branch_id})')
         nodes.append(entry)
         derive(key, 'requirements', f'{entry.get("requirement_ids", [])}')
         return entry
@@ -1439,27 +1454,71 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             continue
 
         if skind == 'deliver':
-            # Rank all source_bundle / image producers so candidate engine packaging beats tool packs & reference builds
+            # Strictly scope artifact lookup to THIS deliver's upstream branch (never pull sibling branches)
+            branch_scope = ancestors.get(sid, set()) | set(preds)
+            branch_order = [p for p in node_by_id.keys() if p in branch_scope]
+            branch_consumed_diffs = {
+                i['from'].partition('.')[0]
+                for p in branch_order
+                for i in node_by_id[p].get('inputs', [])
+                if '.' in str(i.get('from', '')) and not str(i.get('from', '')).startswith(('task:', 'contract:'))
+                and any(
+                    o['name'] == i['from'].partition('.')[2] and o['kind'] == 'diff'
+                    for o in (node_by_id.get(i['from'].partition('.')[0]) or {}).get('outputs', [])
+                )
+            }
+
+            # Per-branch primary deliverable priority:
+            # Tier 5: branch candidate_engine_builds with diff ancestor (packaged_build)
+            # Tier 4: branch candidate_engine_builds without diff ancestor (pure_build packaged_build)
+            # Tier 3: branch-terminal diff from integrate/merge/tune (source_diff_direct, no build_candidate)
+            # Tier 2: branch tool_builds producing source_bundle/image or verified weight-pack evidence
+            # Tier 1: other branch producer of source_bundle/image or non-inspect verified evidence
             scored_shippers: list[tuple[int, int, int, str, str, str]] = []
-            node_order = list(node_by_id.keys())
-            for idx, p in enumerate(node_order):
+            for idx, p in enumerate(branch_order):
                 pnode = node_by_id[p]
-                out = next(
+                in_preds = 1 if p in preds else 0
+                ship_out = next(
                     (o for o in pnode.get('outputs', []) if o['kind'] in {'source_bundle', 'image'} and o.get('required', True)),
                     None,
                 )
-                if not out:
+                if ship_out:
+                    if p in candidate_engine_builds and _step_has_diff_ancestor(p):
+                        tier = 5
+                    elif p in candidate_engine_builds:
+                        tier = 4
+                    elif p in tool_builds:
+                        tier = 2
+                    else:
+                        tier = 1
+                    scored_shippers.append((tier, in_preds, idx, p, ship_out['name'], ship_out['kind']))
                     continue
-                if p in candidate_engine_builds and _step_has_diff_ancestor(p):
-                    tier = 4
-                elif p in candidate_engine_builds:
-                    tier = 3
-                elif p in tool_builds:
-                    tier = 2
-                else:
-                    tier = 1
-                in_preds = 1 if p in preds else 0
-                scored_shippers.append((tier, in_preds, idx, p, out['name'], out['kind']))
+
+                diff_out = next(
+                    (o for o in pnode.get('outputs', []) if o['kind'] == 'diff' and o.get('required', True)),
+                    None,
+                )
+                if diff_out and p not in branch_consumed_diffs:
+                    scored_shippers.append((3, in_preds, idx, p, diff_out['name'], 'diff'))
+                    continue
+
+                if p in tool_builds or pnode.get('kind') != 'inspect':
+                    verified_ports = {
+                        out_name
+                        for entry_cc in pnode.get('ccs', [])
+                        for row in ((entry_cc.get('checker') or {}).get('tools') or [])
+                        for out_name in (row.get('outputs') or [])
+                    }
+                    pack_out = next(
+                        (
+                            o for o in pnode.get('outputs', [])
+                            if o['kind'] == 'evidence' and o.get('required', True) and o['name'] in verified_ports
+                        ),
+                        None,
+                    )
+                    if pack_out:
+                        tier = 2 if p in tool_builds else 1
+                        scored_shippers.append((tier, in_preds, idx, p, pack_out['name'], 'evidence'))
 
             if scored_shippers:
                 scored_shippers.sort(reverse=True)
@@ -1471,12 +1530,20 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 src_port = 'image' if pure_build else 'sources'
                 src_kind = 'image' if pure_build else 'source_bundle'
 
-            primary_in_name = 'image' if src_kind == 'image' else 'sources'
+            deliver_mode = 'source_diff_direct' if src_kind == 'diff' else 'packaged_build'
+            derive(sid, 'deliver_mode', f'{deliver_mode} ({src_node}.{src_port}:{src_kind})')
+
+            if src_kind == 'image':
+                primary_in_name = 'image'
+            elif src_kind == 'source_bundle':
+                primary_in_name = 'sources'
+            else:
+                primary_in_name = src_port
             deliver_inputs: list[dict] = [dict(name=primary_in_name, **{'from': f'{src_node}.{src_port}'})]
             seen_in = {primary_in_name}
             seen_refs = {f'{src_node}.{src_port}'}
 
-            # Retain all distinct deliverable outputs (source_bundle, image, evidence) from deliver's predecessors
+            # Retain all distinct deliverable outputs (diff, source_bundle, image, evidence) from deliver's predecessors
             for p in list(preds):
                 pnode = node_by_id.get(p)
                 if not pnode:
@@ -1493,36 +1560,83 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     deliver_inputs.append(dict(name=in_name, **{'from': ref}))
                     seen_refs.add(ref)
 
-            # Also ensure no upstream compiled_pack / candidate build deliverable is orphaned across the DAG
-            already_consumed_refs = {
+            # Ensure no unconsumed candidate/tool/weight-pack deliverable within THIS branch_scope is dropped
+            branch_consumed_refs = {
                 i['from']
-                for n in node_by_id.values()
-                for i in n.get('inputs', [])
+                for p in branch_order
+                for i in node_by_id[p].get('inputs', [])
             } | seen_refs
-            for p in [*candidate_engine_builds, *tool_builds]:
+            for p in branch_order:
+                is_branch_build = p in candidate_engine_builds or p in tool_builds
+                if not is_branch_build and deliver_mode != 'source_diff_direct':
+                    continue
                 pnode = node_by_id.get(p)
                 if not pnode or len(deliver_inputs) >= MAX_NODE_INPUTS:
                     continue
                 for out in pnode.get('outputs', []):
                     if not out.get('required', True) or out['kind'] not in plan_checks.ACCEPTS['deliver']:
                         continue
+                    if not is_branch_build:
+                        if out['kind'] != 'evidence' or ('pack' not in out['name'] and 'weight' not in out['name']):
+                            continue
                     ref = f"{p}.{out['name']}"
-                    if ref in already_consumed_refs:
+                    if ref in branch_consumed_refs:
                         continue
                     if p not in preds:
                         preds.append(p)
                     in_name = _unique_in_name(out['name'], seen_in, p)
                     deliver_inputs.append(dict(name=in_name, **{'from': ref}))
                     seen_refs.add(ref)
-                    already_consumed_refs.add(ref)
+                    branch_consumed_refs.add(ref)
                     if len(deliver_inputs) >= MAX_NODE_INPUTS:
                         break
 
+            # For direct source-diff delivery (no build_candidate), carry branch-local pinned base inspect context
+            if deliver_mode == 'source_diff_direct' and len(deliver_inputs) < MAX_NODE_INPUTS:
+                for p in branch_order:
+                    pnode = node_by_id[p]
+                    if pnode.get('kind') != 'inspect':
+                        continue
+                    emap = next(
+                        (o for o in pnode.get('outputs', []) if o['name'] == 'engine_map' and o.get('required', True)),
+                        None,
+                    )
+                    if not emap:
+                        continue
+                    ref = f'{p}.{emap["name"]}'
+                    if ref in seen_refs:
+                        break
+                    if p not in preds:
+                        preds.append(p)
+                    in_name = _unique_in_name(emap['name'], seen_in, p)
+                    deliver_inputs.append(dict(name=in_name, **{'from': ref}))
+                    seen_refs.add(ref)
+                    break
+
             arm_names = [a.get('id') for a in meas['arms'] if a.get('id')]
-            deliver_priority = [
-                _clip(step['objective']),
-                f'Delivers verified artifact ({src_node}.{src_port}) against pinned commit {revision} on {target_profile} across arms [{", ".join(arm_names)}].',
+            pack_refs = [
+                inp['from']
+                for inp in deliver_inputs
+                if inp['from'] != f'{src_node}.{src_port}'
+                and ('pack' in inp['name'] or 'pack' in inp['from'])
             ]
+            if deliver_mode == 'source_diff_direct':
+                base_repo = engine_meta.get('repository') or engine_meta.get('name') or 'engine'
+                full_rev = str(engine_meta.get('revision') or revision)
+                pack_note = f' plus weight-pack ref(s) [{", ".join(pack_refs)}]' if pack_refs else ''
+                deliver_priority = [
+                    _clip(step['objective']),
+                    (
+                        f'Delivers source diff ({src_node}.{src_port}) against pinned base {base_repo}@{full_rev}'
+                        f'{pack_note} on {target_profile} across arms [{", ".join(arm_names)}]; '
+                        f'Lab builds the candidate image.'
+                    ),
+                ]
+            else:
+                deliver_priority = [
+                    _clip(step['objective']),
+                    f'Delivers verified artifact ({src_node}.{src_port}) against pinned commit {revision} on {target_profile} across arms [{", ".join(arm_names)}].',
+                ]
             deliver_detail: list[str] = []
             for item in obligations:
                 oid = str(item['id'])
@@ -1608,10 +1722,11 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         )
         node_by_id[sid] = entry
 
-    for entry in nodes[:-1]:
-        entry['hands_to'] = next((n['node_id'] for n in nodes if entry['node_id'] in n.get('predecessors', [])), '')
-    if nodes and nodes[-1]['kind'] == 'deliver':
-        nodes[-1]['hands_to'] = 'lab_manager'
+    for entry in nodes:
+        if entry['kind'] == 'deliver':
+            entry['hands_to'] = 'lab_manager'
+        else:
+            entry['hands_to'] = next((n['node_id'] for n in nodes if entry['node_id'] in n.get('predecessors', [])), '')
 
     known = {n['node_id']: n for n in nodes}
     for key in set(norm_ir.get('criteria') or {}) | set(norm_ir.get('limits') or {}):
