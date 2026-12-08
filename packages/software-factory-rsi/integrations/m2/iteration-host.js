@@ -52,6 +52,7 @@ export async function approveIteration({controller,config,approval}) {
   return {session_id:session.id,status:session.status,plan_ref:planRef,factory_checkout:config.factoryPath};
 }
 
+import {factoryContext} from '../../rsi/skills/factory-context.js';
 const payload = (controller, ref) => controller.store.resolve(ref).payload.content;
 function phaseRef(attempt, phase) {
   return attempt.history.find(event => event.to === phase)?.result.ref;
@@ -66,7 +67,7 @@ function pinnedSkill(controller, session, name) {
 // The independent Lab keeps its report; neither actor can write or score it.
 function developmentContext(controller, session, plan, role) {
   const proof = controller.readOpportunityReproduction(plan.reproduction_ref).payload;
-  return {object:session.objectId,symptom:session.symptom,revision:plan.base_revision,
+  return {factory:factoryContext,object:session.objectId,symptom:session.symptom,revision:plan.base_revision,
     metric:proof.measurement.metric.quantity,unit:proof.measurement.metric.unit,
     reproduced_value:proof.measurement.metric.value,baseline_value:proof.baseline.metric.value,
     memory:controller.memoryContext(role,{targetName:session.objectId}),

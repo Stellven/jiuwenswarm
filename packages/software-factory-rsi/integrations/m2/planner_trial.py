@@ -174,6 +174,42 @@ def parent_graph(root, case, catalog, baseline, folder, identity, target=None):
 
 
 def run(config, command, source=None):
+    if command == 'diagnosis-evidence':
+        history, record, task, ir, _, _ = original(config, 'defect')
+        home = Path(config['defect']['home']).resolve()
+        change = correction(home, history)
+        handoff = history['handoff']
+        graph = json.loads(checked(home / 'planner_handoff' / 'graph.json', handoff['graph_sha256']))
+        node = next(n for n in graph['nodes'] if n['node_id'] == change['node'])
+        plan_folder = Path(config['defect']['planner_root']).resolve() / handoff['source_plan_id']
+        original_contract = json.loads(checked(plan_folder / 'contract.json', record['outputs']['contract.json']))
+        original_node = node_value(original_contract, change['node'])
+        steps = [step for step in ir.get('steps', []) if step.get('id') == change['node']]
+        # No free-form attribution, later activation, evaluator verdict or proposed owner.
+        rows = [
+            dict(id='task-input/' + record['task_input']['sha256'], objective=task.get('objective'),
+                 requirements=task.get('requirements')),
+            dict(id='handoff/' + handoff['graph_sha256'], kind='accepted_graph', node=change['node'],
+                 accepted={k: node.get(k) for k in ('kind', 'depends_on', 'inputs', 'capability')}),
+            dict(id='ir/' + record['aux_outputs']['ir.json'], kind='accepted_plan_ir', steps=steps),
+            dict(id='contract/' + record['outputs']['contract.json'], kind='compiled_node_contract',
+                 node=change['node'], contract={k: original_node.get(k) for k in (
+                    'work','predecessors','inputs','outputs','requirement_ids','evidence_obligations')}),
+            dict(id='correction/' + change['result_id'], node=change['node'],
+                 before=change['previous'], after=change['expected']),
+        ]
+        with trace.snapshot_db(home, 'rsi-component-run-') as db:
+            for oid, kind, data in db.execute(
+                'SELECT obs_id, kind, "values" FROM observations WHERE task_id=? AND kind IN '
+                "('node_contract_refusal','node_dispatch_binding','node_check') AND rowid <= "
+                "(SELECT rowid FROM observations WHERE task_id=? AND obs_id=?) ORDER BY rowid",
+                (history['task_id'], history['task_id'], change['result_id'])):
+                value = json.loads(data)
+                if value.get('node_id') == change['node']:
+                    rows.append(dict(id='observation/' + oid, kind=kind,
+                                     **{k: value[k] for k in ('node_id','generation','dependencies',
+                                        'outcome','passed','state','contract_sha256') if k in value}))
+        return dict(run_id=config['defect']['run_id'], run=rows)
     root = versions.registry()
     if root is None:
         raise ValueError('Set FACTORY_PLANNER_RELEASES to the shared Factory planner release directory')
@@ -270,7 +306,7 @@ def run(config, command, source=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['init', 'inspect', 'compare', 'recover', 'rollback', 'receipts'])
+    parser.add_argument('command', choices=['init', 'inspect', 'compare', 'recover', 'rollback', 'receipts', 'diagnosis-evidence'])
     args = parser.parse_args()
     packet = json.load(sys.stdin)
     try:

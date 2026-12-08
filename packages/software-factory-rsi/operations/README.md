@@ -121,6 +121,16 @@ The orchestrator uses a private Codex home so the CLI can refresh its subscripti
 
 Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s operations -p 'test_*.py'` from the package to exercise the local implementation.
 
+## Component diagnosis from a scheduler correction
+
+Give the RSI workspace its normal Factory map and A1 diagnosis allowance. In `planner-scope.json`, add a `component_sources` object keyed by the enrolled development run ID. Each entry contains that same `run_id`, the full Factory Git `revision` recorded for the run, and `files`, a mapping from approved repository-relative Python paths to SHA-256 digests from the original deployment. Include the planner, scheduler/dispatch, and capsule execution boundaries. The workspace Factory checkout must contain the commit. A missing binding or differing source bytes leaves attribution unresolved.
+
+Run `node operations/planner-admission.mjs diagnose RUN_ID` with the operations directory and subscription configured. The host verifies the original planning inputs, compiled node contract, applied correction and scoped run records. The run and repository investigators operate on separate read-only evidence. The repository investigator can request a bounded follow-up search within the pinned files. The lead cites both investigators and names an owner or missing evidence. The controller journals each invocation and its usage. Replaying identical inputs reuses completed calls. An uncertain invocation requires reconciliation.
+
+The cockpit can dispatch this investigation for an enrolled run after its normal diagnosis approval. A scheduler correction can produce a planner patch proposal only after attribution to the planner and the independent parent-reproduction check. Scheduler and CC findings are retained as diagnoses. The existing component change authority still applies.
+
+For PC acceptance, use a separate operations journal and the archived development case. Run `node integrations/m2/test-support/component-replay.mjs` there for the archived correction and controlled counterexamples. Add `--single-pass` for the same-input single-call comparison. The evaluator retains expected answers outside model contexts.
+
 ## Local planner admission
 
 The timer scans scheduler handoffs, links applied changes to their recorded reason and evidence, and compares the parent and candidate on archived planning inputs. The supported target is `jiuwenswarm/factory/plan_compile.py`. An applied node contract revision or a single-node scheduler dependency update supplies the expected graph. The service replays both graph revisions for a dependency update. Node additions, cancellations and changes to the model prompt require a different evaluator.

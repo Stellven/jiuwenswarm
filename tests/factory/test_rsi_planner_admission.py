@@ -110,15 +110,27 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     checkout = tmp_path/'checkout'
     target = checkout/planner_versions.SOURCE_PATH
     target.parent.mkdir(parents=True)
-    target.write_bytes(candidate)
+    target.write_text(source)
     def git(*args):
         return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
     git('init', '--quiet')
     git('add', '--', planner_versions.SOURCE_PATH)
-    git('-c', 'user.name=Trial', '-c', 'user.email=trial@localhost', 'commit', '--quiet', '-m', 'Test candidate')
-    settings = dict(cases, python=sys.executable,
+    commit = ('-c','user.name=Trial','-c','user.email=trial@localhost','commit','--quiet','-m')
+    git(*commit, 'Archived compiler')
+    run_id = cases['defect']['run_id']
+    binding = dict(run_id=run_id, revision=git('rev-parse','HEAD'),
+                   files={planner_versions.SOURCE_PATH: planner_versions.sha(target.read_bytes())})
+    target.write_bytes(candidate)
+    git('add', '--', planner_versions.SOURCE_PATH)
+    git(*commit, 'Test candidate')
+    settings = dict(cases, python=sys.executable, factory_path=str(checkout), component_sources={run_id: binding},
                     limits=dict(per_case=1, per_day=1, timeout_ms=60000, context_bytes=240000))
     if proposal == 'pinned_commit':
+        install_recorded_proposer(tmp_path, monkeypatch, source, candidate.decode(), owner='scheduler')
+        declined, events = service_tick(settings, tmp_path/'different-owner')
+        assert declined['status'] == 'no_attempt' and declined['unavailable'][0]['owner'] == 'scheduler'
+        assert 'planner_trial_reserved' not in events and 'planner_change_proposed' not in events
+        install_recorded_proposer(tmp_path, monkeypatch, source, candidate.decode())
         settings.update(candidate_checkout=str(checkout), candidate_revision=git('rev-parse','HEAD'))
     else:
         settings['limits'].update(per_case=None, per_day=None)
@@ -153,7 +165,7 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     assert planner_versions.source_for(releases,graph['compiler_version'])==candidate
 
 
-def install_recorded_proposer(directory, monkeypatch, source, candidate):
+def install_recorded_proposer(directory, monkeypatch, source, candidate, owner='planner'):
     path = planner_versions.SOURCE_PATH
     patch = ''.join(difflib.unified_diff(source.splitlines(True), candidate.splitlines(True),
                                          fromfile='a/'+path, tofile='b/'+path))
@@ -167,8 +179,15 @@ def install_recorded_proposer(directory, monkeypatch, source, candidate):
     executable.write_text(
         '#!'+sys.executable+'\nimport json, sys\n'
         "if sys.argv[1:] == ['login', 'status']:\n    print('Logged in using ChatGPT')\n"
-        "else:\n    prompt = json.load(sys.stdin)\n    assert prompt['planning_inputs']['ir']\n"
-        '    print('+repr(json.dumps(reply))+')\n    print('+repr(json.dumps(usage))+')\n')
+        "else:\n    prompt = json.load(sys.stdin)\n"
+        "    if 'role' in prompt:\n"
+        "        ids = [r['id'] for r in prompt['evidence']]\n"
+        "        result = dict(finding='Limit compiled incorrectly', citations=ids[:1], gap='')\n"
+        f"        if prompt['role']=='lead': result.update(owner={owner!r}, alternative='Dispatch used the compiled limit.',"
+        " next_check='Replay limits.', citations=[ids[0],ids[-1]])\n"
+        "        print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text=json.dumps(result)))))\n"
+        "    else:\n        assert prompt['planning_inputs']['ir'] and prompt['diagnosis']['owner']=='planner'\n"
+        '        print('+repr(json.dumps(reply))+')\n    print('+repr(json.dumps(usage))+')\n')
     executable.chmod(0o700)
     monkeypatch.setenv('RSI_CODEX_BIN', str(executable))
 
@@ -178,6 +197,10 @@ def service_tick(settings, workspace, decision=None):
     script = """
         import {Store} from './rsi/store/index.js';
         import {tick} from './operations/planner-admission.mjs';
+        import {Controller} from './rsi/core/index.js';
+        import {createRecord} from './rsi/records/index.js';
+        import {loadProfile} from './rsi/profiles/index.js';
+        import {grantAllowance} from './operations/set_allowance.mjs';
         import {setPlannerIterationLimit} from './operations/orchestrator.mjs';
         import {readFileSync} from 'node:fs';
         const store = new Store(process.argv[1]);
@@ -188,7 +211,15 @@ def service_tick(settings, workspace, decision=None):
             setPlannerIterationLimit({store,factoryId:'factory',now:Date.now},
               {key,reason:'Exercise the per-case orchestration decision',...decision});
           }
-          const result = await tick(settings, store, 'factory');
+          const config={profile:loadProfile(),factoryPath:settings.factory_path,skillRelease:'3'};
+          const controller=new Controller({store,factoryId:'factory',profile:config.profile});
+          if (!controller.status().budget) grantAllowance(controller,{tokens:150000,days:1,expected:null},{startDiagnosis:true});
+          if (!store.events({type:'map_published'}).length) {
+            const ref=store.put(createRecord({kind:'factory_map_snapshot',factory_id:'factory',
+              payload:{sources:[],findings:[],readiness:[],mapping:[],gaps:[]}}));
+            store.appendEvent('map_published',{ref});
+          }
+          const result = await tick(settings, store, 'factory',{controller,config});
           console.log(JSON.stringify([result, store.events().map(e=>e.type)]));
         } finally {store.close();}
     """
