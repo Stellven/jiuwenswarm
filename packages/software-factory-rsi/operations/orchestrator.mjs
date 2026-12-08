@@ -10,7 +10,8 @@ import {diagnosisRequestKey,guidance,reviewedCandidates} from './observer_triage
 import {grantAllowance} from './set_allowance.mjs';
 import {ReportHandoff} from './report-handoff.mjs';
 import {LabDiagnosisInbox,currentLabRequest} from './lab-diagnosis.mjs';
-import {ccAction,ccPrompt,routesFromFile,sendDiagnosisProposal} from './cc-handoff.mjs';
+import {ccAction,ccPrompt,lookupCCs,routesFromFile,sendDiagnosisProposal} from './cc-handoff.mjs';
+import {notifyCCLookup,startCCLookup} from './cc-lookup-qa.mjs';
 import {openWorkspace,operationsDirectory,publishFile} from './workspace.mjs';
 
 const modes = ['Manual','Autonomous'];
@@ -220,6 +221,21 @@ async function inEmptyDirectory(run) {
 const checkAccount = ()=>inEmptyDirectory(cwd=>checkSubscription({cwd,timeout:5000,maxBuffer:8192}));
 const ask = args=>inEmptyDirectory(cwd=>readOnlyCodex({...args,cwd,verifiedLogin:true}));
 
+const deliveries=new WeakMap();
+// A temporarily unavailable host must not hold up diagnosis or receipt intake.
+async function pollCCDelivery(c,routes,deliver,authorized) {
+  let job=deliveries.get(c);
+  if (!job) {
+    job=sendDiagnosisProposal(c,routes,deliver,authorized).then(result=>({result}),error=>({error}));
+    deliveries.set(c,job);
+  }
+  const completed=await Promise.race([job,new Promise(resolve=>setImmediate(resolve))]);
+  if (!completed) return;
+  deliveries.delete(c);
+  if (completed.error) throw completed.error;
+  return completed.result;
+}
+
 const budgetCost = tokens=>({tokens,model_calls:0,spark_time_h:0,hidden_loop_queries:0});
 
 function finish(c,request,call,activeSkills) {
@@ -230,7 +246,8 @@ function finish(c,request,call,activeSkills) {
   if (eventExists(c,id)) return 'Diagnosis recorded.';
   const finding = c.store.resolve(ref).payload.content;
   c.store.appendEvent(origin+'_diagnosis_handled',{factory_id:c.factoryId,key:request.key,decision_ref:ref},{id});
-  if (finding.cc_request) c.store.appendEvent('rsi_cc_diagnosis_ready',
+  if (finding.cc_request && !finding.cc_request.cc) notifyCCLookup(c,request.run_id,ref,finding.cc_request);
+  else if (finding.cc_request) c.store.appendEvent('rsi_cc_diagnosis_ready',
     {factory_id:c.factoryId,run_id:request.run_id,ref},{id:'cc-diagnosis-ready/'+ref.sha256});
   log(c,'result',finding.summary,{key:request.key,ref,...(origin==='lab' && {run_id:request.run_id,request_id:request.request_id,
     trigger:request.trigger,report_sha256:request.report_sha256})});
@@ -257,6 +274,8 @@ async function review(c,request,guide,{model,authenticate,directory,ccRoutes}) {
     if (!available(c) || !warmed(c,state.start) || !pendingRequests(c).some(candidate=>candidate.key===request.key)) {
       return {state:'Waiting for an active allowance or request.'};
     }
+    if (Object.values(current.modelInvocations??{}).some(call=>call.status==='intent'||call.status==='outcome_unknown'))
+      return {state:'Waiting for the outstanding model usage receipt.'};
     if (directory) verifiedStores(c,state,directory);
     const candidate = currentRequest(c,request,guide);
     if (!candidate) return {state:'Request superseded by newer evidence or policy.'};
@@ -347,7 +366,8 @@ async function review(c,request,guide,{model,authenticate,directory,ccRoutes}) {
   }
 }
 
-export async function tick(c,release,{directory,refresh,handoff,labInbox,config,ccRoutes=[],ccDeliver,model=ask,authenticate=model===ask?checkAccount:null}={}) {
+export async function tick(c,release,{directory,refresh,handoff,labInbox,config,ccRoutes=[],ccDeliver,ccLookup=lookupCCs,
+  model=ask,qaModel=model,authenticate=model===ask?checkAccount:null}={}) {
   try {
     c.refresh();
     const start = settings(c);
@@ -383,8 +403,14 @@ export async function tick(c,release,{directory,refresh,handoff,labInbox,config,
     if (fix) return {state:'Review the proposed fix in Logs',pending:fix};
     let first;
     if (settings(c).mode==='Autonomous' && c.status().level!=='A0') {
+      const authorized=()=>{
+          const current=c.refresh(),s=settings(c);
+          return s.mode==='Autonomous' && s.start===state.start && warmed(c,s.start) && available(c) &&
+            current.level!=='A0' && current.budget.autonomy_level_ceiling!=='A0' && current.readiness.read_runs?.status==='verified';
+      };
+      startCCLookup(c,ccRoutes,{lookup:ccLookup,model:qaModel,authenticate,authorized});
       try {
-        const sent=await sendDiagnosisProposal(c,ccRoutes,ccDeliver);
+        const sent=await pollCCDelivery(c,ccRoutes,ccDeliver,authorized);
         if (sent) return {state:'Submitted CC proposal to Scheduler',proposal_id:sent.proposal_id};
       } catch (error) {
         first={state:'CC proposal awaiting host handoff: '+error.message.slice(0,200)};

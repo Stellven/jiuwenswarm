@@ -36,4 +36,4 @@ The CLI pins release 3 of the nine loop skills in new workspaces. Release 3 uses
 
 The three policy drafts `propose-contract-change`, `amend-policy`, and `improve-rsi` are included as reference material. The nine-skill loader does not dispatch them.
 
-The [request-cc skill](request-cc.v1.md) guides the enrolled M2 capsule-request operation. Its digest is recorded with the proposal and its text is included in autonomous diagnosis only for an enrolled Factory run. It has its own revision independent of the nine loop skills.
+The [request-cc skill](request-cc.v2.md) guides the enrolled M2 capsule-request operation, including QA lookup when the capsule ID is unknown. The proposal records the skill digest. Autonomous diagnosis receives its text for an enrolled Factory run. Earlier proposals retain their [version 1](request-cc.v1.md) reference.

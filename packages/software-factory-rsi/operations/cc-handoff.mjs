@@ -1,8 +1,10 @@
 import {connect} from 'node:net';
+import {execFile} from 'node:child_process';
 import path from 'node:path';
 import {readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {digest} from '../rsi/records/index.js';
+import {currentCCResolution,invalidateCCLookup} from './cc-lookup-qa.mjs';
 import {ccRequestSkill,factorySubmit,submitCCRequest} from '../integrations/m2/cc-request.js';
 
 const maxPacket=1500000;
@@ -31,32 +33,39 @@ export function routesFromFile(file) {
 export function ccPrompt(route) {
   if (!route) return {};
   return {cc_request_skill:ccRequestSkill,cc_request_output:{
-    instruction:'When the finding justifies a CC change, add optional cc_request with mode, cc, why and capability (new only). For a direct fix include the exact UTF-8 unified diff in patch. Omit cc_request when evidence is insufficient. This only submits a proposal to Scheduler.',
+    instruction:'When evidence justifies a CC change, return cc_request with mode, why and capability (new only). Supply the CC ID only if established. For a missing identity set cc to null and describe the intended target in target_hint. Include the exact operation name in operation when known. A separate QA agent will check Factory evidence. A direct fix requires the original exact UTF-8 unified diff in patch. Leave out the request if there is no justified change.',
     modes:route.direct?['new','indirect','direct']:['new','indirect'],
     ...(route.direct && {direct:route.direct})}};
 }
 
 export function ccAction(output,route) {
   if (!route || !output || typeof output!=='object') return null;
-  const allowed=['mode','cc','why',...(output.mode==='new'?['capability']:[]),...(output.mode==='direct'?['patch']:[])];
+  const allowed=['mode','cc','why','target_hint','operation',...(output.mode==='new'?['capability']:[]),...(output.mode==='direct'?['patch']:[])];
   if (Object.keys(output).some(key=>!allowed.includes(key)) || !['new','indirect','direct'].includes(output.mode) ||
-      !id(output.cc) || !nonempty(output.why) || output.mode==='new' && !nonempty(output.capability)) return null;
-  if (output.mode==='direct' && (!route.direct || output.cc!==route.direct.cc ||
+      !nonempty(output.why) || output.mode==='new' && !nonempty(output.capability) ||
+      output.target_hint!==undefined && !nonempty(output.target_hint) ||
+      output.operation!==undefined && !nonempty(output.operation)) return null;
+  const known=id(output.cc) && output.cc.length<=160 && !['unknown','unspecified','unidentified','none','tbd','null'].includes(output.cc);
+  if (output.cc!=null && typeof output.cc!=='string') return null;
+  if (output.mode==='direct' && (!route.direct || (known && output.cc!==route.direct.cc) ||
       typeof output.patch!=='string' || !output.patch.length || Buffer.byteLength(output.patch)>maxPatch)) return null;
-  return {mode:output.mode,cc:output.cc,why:output.why,...(output.mode==='new'&&{capability:output.capability}),
+  return {mode:output.mode,cc:known?output.cc:null,why:output.why,...(output.mode==='new'&&{capability:output.capability}),
+    ...(!known && nonempty(output.target_hint??output.cc) && {target_hint:output.target_hint??output.cc}),
+    ...(!known && output.operation && (id(output.operation) && output.operation.length<=160
+      ? {operation:output.operation} : {operation_hint:output.operation})),
     ...(output.mode==='direct'&&{patch:output.patch}),route_pin:digest(route)};
 }
 
 const endpoint=()=>process.env.RSI_CC_SOCKET || path.join(process.env.XDG_RUNTIME_DIR??'/run/user/'+process.getuid(),'rsi-cc-submit','submit.sock');
 
-function hostDelivery(runId,packet) {
+function exchange(packet) {
   return new Promise((resolve,reject)=>{
     const socket=connect(endpoint());
     const chunks=[];
     let size=0;
     socket.setTimeout(32000,()=>socket.destroy(Error('CC submission socket timed out')));
     socket.once('error',reject);
-    socket.once('connect',()=>socket.end(JSON.stringify({run_id:runId,proposal:packet})));
+    socket.once('connect',()=>socket.end(JSON.stringify(packet)));
     socket.on('data',bytes=>{
       size+=bytes.length;
       if(size>65536) socket.destroy(Error('CC submission receipt exceeds bounds'));
@@ -72,24 +81,66 @@ function hostDelivery(runId,packet) {
   });
 }
 
+const hostDelivery=(run_id,proposal)=>exchange({run_id,proposal});
+export const lookupCCs=(run_id,query={})=>exchange({run_id,lookup:query});
+
+function readCatalog(route,query) {
+  return new Promise((resolve,reject)=>{
+    const child=execFile(route.python??'python3',['-B','-m','jiuwenswarm.factory.rsi_cc_lookup',
+      route.home,route.task_id,route.node_id,route.finding_id],{cwd:route.factoryPath,timeout:30000,
+        maxBuffer:65536,windowsHide:true},(error,stdout)=>{
+      if (error) return reject(Error('Factory capsule lookup unavailable on this route'));
+      try {resolve(JSON.parse(stdout));} catch {reject(Error('Invalid Factory capsule lookup response'));}
+    });
+    child.stdin.on('error',error=>{if(error.code!=='EPIPE')reject(Error('Factory capsule lookup unavailable'));});
+    child.stdin.end(JSON.stringify(query));
+  });
+}
+
 // Each completed diagnosis and its exact destination are durable before contacting the host.
-export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery) {
+export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,authorized=()=>true) {
   if (!routes.length) return;
   const pending=c.store.db.prepare(`SELECT payload FROM events e WHERE type='rsi_cc_diagnosis_ready'
     AND json_extract(payload,'$.factory_id')=?
     AND NOT EXISTS (SELECT 1 FROM events WHERE id='cc-diagnosis-sent/'||json_extract(e.payload,'$.ref.sha256')) ORDER BY seq`);
   for (const row of pending.all(c.factoryId)) {
-    const {factory_id,ref,run_id}=JSON.parse(row.payload);
+    if (!authorized()) return;
+    const {factory_id,ref,run_id,resolution_ref}=JSON.parse(row.payload);
     const done='cc-diagnosis-sent/'+ref.sha256;
     const route=routes.find(item=>item.run_id===run_id);
     const record=c.store.resolve(ref);
     const action=record.payload.content.cc_request;
     if (!route || !action || action.route_pin!==digest(route)) continue;
-    const request={mode:action.mode,cc:action.cc,why:action.why};
-    if (action.capability!==undefined) request.capability=action.capability;
-    if (request.mode==='direct') Object.assign(request,route.direct);
-    const result=await submitCCRequest(c,route,{...request,finding_ref:ref,finding_id:route.finding_id},
-      action.patch===undefined?undefined:Buffer.from(action.patch,'utf8'),(_target,packet)=>deliver(run_id,packet));
+    if (resolution_ref && !currentCCResolution(c,ref,resolution_ref)) continue;
+    const lastTry=c.store.db.prepare("SELECT payload FROM events WHERE type='rsi_cc_delivery_retry' AND json_extract(payload,'$.ref.sha256')=? ORDER BY seq DESC LIMIT 1").get(ref.sha256);
+    const retry=lastTry?JSON.parse(lastTry.payload):null;
+    if (retry?.next_at>c.now()) continue;
+    let result;
+    try {
+      const request={mode:action.mode,cc:action.cc,why:action.why};
+      if (action.capability!==undefined) request.capability=action.capability;
+      if (request.mode==='direct') Object.assign(request,route.direct);
+      if (resolution_ref) {
+        const proof=c.store.resolve(resolution_ref).payload.content;
+        request.cc=proof.cc;
+        request.resolution_ref=resolution_ref;
+        if (proof.parent_release) request.parent_release=proof.parent_release;
+      }
+      result=await submitCCRequest(c,route,{...request,finding_ref:ref,finding_id:route.finding_id},
+        action.patch===undefined?undefined:Buffer.from(action.patch,'utf8'),(_target,packet)=>deliver(run_id,packet));
+    } catch(error) {
+      if (resolution_ref && error.message.includes('Stale CC lookup evidence')) {
+        invalidateCCLookup(c,ref,'Capsule evidence changed before handoff. Queued a fresh QA lookup.');
+        continue;
+      }
+      const attempts=Math.min(8,(retry?.attempts??0)+1);
+      const message='Capsule proposal awaits Factory handoff: '+error.message.slice(0,160);
+      const at=c.now();
+      const data={factory_id,run_id,ref,attempts,message,at:new Date(at).toISOString(),next_at:at+Math.min(300000,6000*2**(attempts-1))};
+      c.store.appendEvent('rsi_cc_delivery_retry',data);
+      if (retry?.message!==message) c.store.appendEvent('orchestration_cc_delivery',data);
+      continue;
+    }
     c.store.transaction(()=>{
       if (!c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(done))
         c.store.appendEvent('rsi_cc_diagnosis_submitted',{factory_id,run_id,ref,proposal_id:result.proposal_id},{id:done});
@@ -98,8 +149,22 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery) {
   }
 }
 
-export async function acceptPacket(routes,request,submit=factorySubmit) {
+export async function acceptPacket(routes,request,submit=factorySubmit,lookup=readCatalog) {
   const route=routes.find(item=>item.run_id===request?.run_id);
+  if (route && Object.hasOwn(request,'lookup')) {
+    const query=request.lookup;
+    if (Object.keys(request).some(key=>!['run_id','lookup'].includes(key)) ||
+        !query || Array.isArray(query) || typeof query!=='object' ||
+        Object.keys(query).some(key=>!['cc','operation','offset'].includes(key)) ||
+        ['cc','operation'].some(key=>Object.hasOwn(query,key) && (!id(query[key]) || query[key].length>160)) ||
+        Object.hasOwn(query,'offset') && (!Number.isSafeInteger(query.offset) || query.offset<0 || query.offset>100000))
+      throw Error('Invalid route-scoped Factory capsule lookup');
+    const snapshot=await lookup(route,query);
+    if (snapshot.task_id!==route.task_id || snapshot.node_id!==route.node_id || snapshot.finding_id!==route.finding_id ||
+        digest(snapshot.query)!==digest(query)) throw Error('Factory capsule lookup destination differs');
+    const result={...snapshot,run_id:route.run_id,route_pin:digest(route)};
+    return {...result,inventory_sha256:digest(result)};
+  }
   const p=request?.proposal;
   if (!route || !p || !p.rsi_finding_ref || p.finding_id!==route.finding_id ||
       !['new','indirect','direct'].includes(p.mode)) throw Error('CC submission is outside the enrolled run');

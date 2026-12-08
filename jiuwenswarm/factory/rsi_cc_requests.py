@@ -39,7 +39,9 @@ def submit(store, task_id, node_id, proposal):
     mode = proposal.get('mode')
     if mode not in ('new', 'direct', 'indirect'):
         raise ValueError('Expected new, direct or indirect capsule change')
-    fields = {'mode', 'cc', 'finding_id', 'why', 'capability', 'rsi_finding_ref'}
+    fields = {'mode', 'cc', 'finding_id', 'why', 'capability', 'rsi_finding_ref', 'rsi_resolution_ref'}
+    if mode == 'new' and 'rsi_resolution_ref' in proposal:
+        fields.add('rsi_resolution_operation')
     if mode != 'new':
         fields.add('parent_release')
     if mode == 'direct':
@@ -53,14 +55,20 @@ def submit(store, task_id, node_id, proposal):
         raise ValueError('A proposal requires a finding ID and a rationale')
     if ('capability' in proposal or mode == 'new') and not _text(proposal.get('capability'), 4000):
         raise ValueError('A named capability must describe the requested behavior')
-    if mode == 'direct' or 'parent_release' in proposal:
+    if mode == 'direct' or 'parent_release' in proposal or (mode == 'indirect' and 'rsi_resolution_ref' in proposal):
         if not _text(proposal.get('parent_release'), 64) or not SHA256.fullmatch(proposal['parent_release']):
             raise ValueError('Expected a pinned parent release digest')
-    if 'rsi_finding_ref' in proposal:
-        ref = proposal['rsi_finding_ref']
+    for key in ('rsi_finding_ref', 'rsi_resolution_ref'):
+        if key not in proposal:
+            continue
+        ref = proposal[key]
         if (not isinstance(ref, dict) or set(ref) != {'id', 'sha256'} or not _text(ref.get('id'), 512)
                 or not _text(ref.get('sha256'), 64) or not SHA256.fullmatch(ref['sha256'])):
-            raise ValueError('Invalid immutable RSI finding reference')
+            raise ValueError('Invalid immutable RSI evidence reference')
+    if 'rsi_resolution_operation' in proposal:
+        operation = proposal['rsi_resolution_operation']
+        if not _text(operation, 160) or not ID.fullmatch(operation):
+            raise ValueError('Invalid RSI resolution operation')
     store.read(task_id, proposal['finding_id'])
     values = {key: value for key, value in proposal.items() if key != 'patch_base64'}
     values['node_id'] = node_id
@@ -85,7 +93,20 @@ def submit(store, task_id, node_id, proposal):
         try:
             record = store.read(task_id, proposal_id)
         except NotFound:
-            if node['state'] in {'done', 'cancelled', 'superseded'}:
+            if 'rsi_resolution_ref' in values:
+                from .rsi_cc_lookup import lookup
+                # Check against the current node only on first import. A lost acknowledgement
+                # for an immutable proposal still resolves after the catalog or node changes.
+                found = lookup(store, task_id, node_id, values['finding_id'], {'cc': cc})['candidates']
+                if mode == 'new':
+                    if found or ('rsi_resolution_operation' in values and
+                            lookup(store, task_id, node_id, values['finding_id'],
+                                   {'operation': values['rsi_resolution_operation']})['total']):
+                        raise ValueError('Stale CC lookup evidence: capsule or operation already exists')
+                elif not found or found[0]['release'] != values['parent_release']:
+                    raise ValueError('Stale CC lookup evidence: capsule parent changed')
+            current = next((n for n in _graph(store, task_id)['nodes'] if n['node_id'] == node_id), None)
+            if current is None or current['state'] in {'done', 'cancelled', 'superseded'}:
                 raise ValueError('A new capsule proposal requires an active node')
             store._insert('observations', dict(obs_id=proposal_id, task_id=task_id, kind=KIND, values=values,
                 source_artifacts=[values['patch_artifact_id']] if mode == 'direct' else [], error={}, host_run=ORIGIN,

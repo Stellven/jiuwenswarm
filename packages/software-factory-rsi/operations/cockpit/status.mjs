@@ -34,6 +34,7 @@ const logMessages = new Map([
   ['result', 'Diagnosis result recorded.'],
   ['fix', 'A fix recommendation was recorded.'],
   ['fix_decision', 'Fix recommendation decision recorded.'],
+  ['cc_lookup', 'RSI recorded a capsule lookup update.'],
 ]);
 const knownMetrics = new Map([
   ['ttft', 'Time to first token'],
@@ -118,7 +119,8 @@ function operatorEvents(view, worker, privateValues) {
     const agent = ['start','reply','mode'].includes(row.type) ? 'Operator' : 'RSI orchestrator';
     const message = safeMessage(row.message,privateValues);
     events.push({id:['log',row.type,row.at,row.key ?? ''].join('/'),at:iso(row.at),level:row.type.toUpperCase(),agent,
-      stage:({dispatch:'Diagnose',result:'Diagnose',proposal:'Diagnose',fix:'Change',fix_decision:'Change'})[row.type] ?? 'Orchestrator',
+      stage:({dispatch:'Diagnose',result:'Diagnose',proposal:'Diagnose',fix:'Change',fix_decision:'Change',
+        cc_lookup:'Capsule lookup'})[row.type] ?? 'Orchestrator',
       message:message || summary,comments:message ? [{agent,text:message}] : [],
       details:fields([['Event',row.type],['Mode',row.mode],['Decision',row.decision],['Estimated tokens',count(row.estimated_tokens)],
         ['Factory run',id(row.run_id)],['Lab request',id(row.request_id)],['Lab report SHA-256',sha(row.report_sha256)]]),

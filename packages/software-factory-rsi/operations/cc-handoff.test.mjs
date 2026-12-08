@@ -64,7 +64,7 @@ test('enrolled autonomous diagnosis hands off once on restart with host-bound ev
     task_id:'task',node_id:'node',finding_id:'factory-finding'};
   let received;
   const settings={ccRoutes:[route],refresh:async()=>({stores:1}),model:async({input})=>{
-    assert.match(JSON.parse(input).cc_request_skill,/Version: 1/);
+    assert.match(JSON.parse(input).cc_request_skill,/Version: 2/);
     return {text:JSON.stringify({finding:'Confirmed fault',next_check:'Reproduce independently',
       cc_request:{mode:'indirect',cc:'sample',why:'Reject invalid outputs'}}),
       usage:{input_tokens:30,cached_input_tokens:0,output_tokens:10}};

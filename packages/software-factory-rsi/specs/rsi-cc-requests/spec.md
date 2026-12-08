@@ -4,3 +4,4 @@
 2. Scheduler can admit the proposal using its existing role and turn. New and indirect requests use the configured generation path. A direct request binds the submitted bytes, sealed parent and enrolled check profile.
 3. The direct repair preserves the capsule interface, passes the regression and happy-path checks on the supported route and produces one request-scoped registration. Stale parents, incorrect results, expired requests and modified patch bytes cannot obtain a registration.
 4. RSI can trace the source finding, patch, qualification and selected release. A subsequent invocation of the selected capability returns the corrected result.
+5. An enrolled diagnosis may omit the capsule ID. RSI retains the finding, asks QA for evidence from the receiving node, and resumes the original request once its target is verified. Pending lookups survive restart, retry transient failures, and allow independent submissions to proceed.

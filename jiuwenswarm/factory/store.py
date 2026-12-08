@@ -111,7 +111,27 @@ class Store:
                     self._db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_{operation.lower()} BEFORE {operation} ON {table} BEGIN SELECT RAISE(ABORT, 'immutable record'); END")
             from .taskgraph import initialize
             initialize(self._db)
+        self._load_json_columns()
+
+    def _load_json_columns(self):
         self._json_columns = {table: {row['name'] for row in self._db.execute(f'PRAGMA table_info({table})') if row['type'] == 'JSON'} for table in TABLES}
+
+    @classmethod
+    def open_readonly(cls, home):
+        """Read one consistent snapshot of an existing Factory without opening its write/initialization path."""
+        result = cls.__new__(cls)
+        result.home = Path(home).expanduser().resolve()
+        result.fault = None
+        result._db = sqlite3.connect((result.home / 'factory.sqlite').as_uri() + '?mode=ro', uri=True)
+        try:
+            result._db.row_factory = sqlite3.Row
+            result._db.execute('PRAGMA query_only=ON')
+            result._db.execute('BEGIN')
+            result._load_json_columns()
+        except Exception:
+            result.close()
+            raise
+        return result
 
     def close(self):
         self._db.close()

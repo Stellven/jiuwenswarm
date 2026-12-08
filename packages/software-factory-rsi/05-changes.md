@@ -49,6 +49,8 @@ RSI may submit three forms of capsule proposal. Each cites a development finding
 | `indirect` | Name the existing CC and describe its observed and expected behavior. Factory authors the candidate. |
 | `direct` | Supply the exact diff against a sealed parent, including the version increase. Name the Factory-owned check profile for that parent and operation. Factory checks the patch and qualifies the resulting child independently. |
 
+When diagnosis identifies the operation but lacks its capsule ID, the orchestrator retains the finding and asks a read-only QA agent to resolve the name against the receiving Factory catalog and the releases selected for the node. For an existing CC, QA must cite evidence linking the operation to the capsule. For a new CC, the name is a proposal and the host checks its availability. Ambiguity leaves the lookup pending. A temporary host failure schedules a retry. Other findings continue during lookup and retry. Scheduler checks the resolved request against its own current state at admission.
+
 Submitting a proposal leaves admission to Scheduler. A qualified release is eligible for the requesting task's next eligible dispatch. Existing dispatch pins and historical verdicts retain their meaning. A default for future tasks follows the separate promotion policy. The proposing agent cannot authorize tests, choose test commands or establish qualification by reporting its own success.
 
 | Part | Typical change | Triggered by |

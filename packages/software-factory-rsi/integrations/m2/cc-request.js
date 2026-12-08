@@ -7,12 +7,12 @@ import {createRecord, digest, validateReference} from '../../rsi/records/index.j
 const hash = /^[0-9a-f]{64}$/;
 const ccId = /^[a-z][a-z0-9._-]*$/;
 const maxPatch = 1024 * 1024;
-export const ccRequestSkill=readFileSync(new URL('../../rsi/skills/request-cc.v1.md',import.meta.url),'utf8');
+export const ccRequestSkill=readFileSync(new URL('../../rsi/skills/request-cc.v2.md',import.meta.url),'utf8');
 const nonempty = value => typeof value === 'string' && value.trim() && value.length <= 4000;
 
 function proposalPacket(c, proposal, patch) {
   const {mode,cc,why,capability,parent_release,check_profile,finding_id,finding_ref} = proposal;
-  const permitted = ['mode','cc','why','capability','finding_id','finding_ref',
+  const permitted = ['mode','cc','why','capability','finding_id','finding_ref','resolution_ref',
     ...(mode!=='new' ? ['parent_release'] : []), ...(mode==='direct' ? ['check_profile'] : [])];
   if (Object.keys(proposal).some(k=>!permitted.includes(k)) ||
       !['new','indirect','direct'].includes(mode) || typeof cc!=='string' || !ccId.test(cc) ||
@@ -29,6 +29,17 @@ function proposalPacket(c, proposal, patch) {
     throw Error('A current development finding or RSI diagnosis for this Factory is required');
   }
   const packet = {mode,cc,why,finding_id,rsi_finding_ref:{id:finding_ref.id,sha256:finding_ref.sha256}};
+  if (proposal.resolution_ref) {
+    const record=c.store.resolve(proposal.resolution_ref);
+    const proof=record.payload?.content;
+    if (record.factory_id!==c.factoryId || record.visibility!=='development' || record.kind!=='artifact' ||
+        record.payload.artifact_type!=='rsi_cc_lookup_resolution' || record.producer.role!=='orchestrator' ||
+        proof?.status!=='resolved' || proof.cc!==cc || proof.mode!==mode || proof.finding_sha256!==finding_ref.sha256 ||
+        proof.parent_release!==(parent_release??null) || !record.refs.some(ref=>ref.id===finding_ref.id && ref.sha256===finding_ref.sha256))
+      throw Error('CC lookup resolution differs from this proposal');
+    packet.rsi_resolution_ref=proposal.resolution_ref;
+    if (mode==='new' && proof.operation) packet.rsi_resolution_operation=proof.operation;
+  }
   if (capability!==undefined) packet.capability=capability;
   if (parent_release!==undefined) packet.parent_release=parent_release;
   if (mode==='direct') {
@@ -81,7 +92,7 @@ export async function submitCCRequest(c, target, proposal, patch, deliver=factor
   const intent=c.store.transaction(()=>{
     const prior=event(intentId);
     if (prior) return JSON.parse(prior.payload);
-    const ref=c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',refs:[proposal.finding_ref],
+    const ref=c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',refs:[proposal.finding_ref,...(proposal.resolution_ref?[proposal.resolution_ref]:[])],
       producer:{role:'proposer',skills:[digest(ccRequestSkill)],models:[]},
       payload:{artifact_type:'rsi_cc_proposal',content:{task_id:target.task_id,node_id:target.node_id,proposal:packet}}}));
     const record={factory_id:c.factoryId,key,ref};
