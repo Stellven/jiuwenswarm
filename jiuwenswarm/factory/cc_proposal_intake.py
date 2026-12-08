@@ -84,9 +84,10 @@ def run(store, task_id, request_id, *, runner=factory._jiuwen_turn):
             raise
         except (RuntimeError, TypeError, ImportError, KeyError, ArithmeticError) as exc:
             raise ValueError('Intake author failed: ' + type(exc).__name__) from exc
-        factory._save(store, task_id, INTAKE, dict(job_id=job['job_id'], request_id=request_id,
+        intake = factory._save(store, task_id, INTAKE, dict(job_id=job['job_id'], request_id=request_id,
                       proposal_id=proposal['proposal_id'], author_id=author_id, source=source,
                       target=spec, intake_sha256=factory._digest(dict(source=source, targets=[spec]))))
-        candidates.append(factory._build_candidate(store, task_id, job, spec, source, source_text, runner))
+        candidate = factory._build_candidate(store, task_id, job, spec, source, source_text, runner)
+        candidates.append(dict(candidate, intake_id=intake['obs_id'], intake_sha256=intake['intake_sha256']))
 
     return factory._run_enrolled(store, task_id, request_id, request, seconds, enrollment, factory.POLICY, build)
