@@ -19,6 +19,28 @@ const modelName = 'codex-cli-default';
 const events = (c,type)=>c.store.events({type}).filter(event=>event.payload.factory_id===c.factoryId);
 const eventExists = (c,id)=>!!c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(id);
 
+function containsFindingText(value) {
+  if (typeof value==='string') return !!value.trim();
+  return value!==null && typeof value==='object' && Object.values(value).some(containsFindingText);
+}
+
+export function parseDiagnosisResponse(text,{labRequested,route}) {
+  try {
+    const output=JSON.parse(text);
+    const finding=output?.finding;
+    if (Array.isArray(finding) || !containsFindingText(finding) ||
+        typeof output.next_check!=='string' || !output.next_check.trim()) return null;
+    const description=typeof finding==='string' ? finding : JSON.stringify(finding);
+    const advisory={summary:(description+' Next check: '+output.next_check).slice(0,2000),
+      proposed_fix:!labRequested && typeof output.proposed_fix==='string' ? output.proposed_fix.trim().slice(0,900) : null};
+    const action=ccAction(output.cc_request,route);
+    if (action) advisory.cc_request=action;
+    return advisory;
+  } catch {
+    return null;
+  }
+}
+
 function log(c,type,message,data={},id) {
   c.store.appendEvent('orchestration_'+type,{factory_id:c.factoryId,at:new Date(c.now()).toISOString(),message,...data},id?{id}:{});
 }
@@ -332,16 +354,7 @@ async function review(c,request,guide,{model,authenticate,directory,ccRoutes}) {
   if (action.state) return action;
   try {
     const {usage,text} = await model(action);
-    let finding;
-    try {
-      const output = JSON.parse(text);
-      if (typeof output?.finding==='string' && output.finding.trim() && typeof output.next_check==='string' && output.next_check.trim()) {
-        finding = {summary:(output.finding+' Next check: '+output.next_check).slice(0,2000),
-          proposed_fix:request.trigger!=='lab_requested' && typeof output.proposed_fix==='string'?output.proposed_fix.trim().slice(0,900):null};
-        const actionRequest=ccAction(output.cc_request,action.ccRoute);
-        if (actionRequest) finding.cc_request=actionRequest;
-      }
-    } catch { /* The measured receipt is still retained when model output is invalid. */ }
+    const finding=parseDiagnosisResponse(text,{labRequested:request.trigger==='lab_requested',route:action.ccRoute});
     return c.store.transaction(()=>{
       c.refresh();
       const overEstimate = usage?.input_tokens+usage?.output_tokens>action.tokenEstimate;

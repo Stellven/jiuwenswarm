@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fixture} from '../integrations/m2/test-support/iteration.mjs';
 import {createRecord,digest} from '../rsi/records/index.js';
-import {tick,control} from './orchestrator.mjs';
+import {tick,control,parseDiagnosisResponse} from './orchestrator.mjs';
 import {guidance,triage} from './observer_triage.mjs';
 import {pendingCCLookup} from './cc-lookup-qa.mjs';
 
@@ -11,7 +11,7 @@ const usage={input_tokens:80,cached_input_tokens:0,output_tokens:20};
 const candidate={cc:'factory.startup_probe',version:'1.0.0',release:'a'.repeat(64),
   source:'catalog',evidence_id:'b'.repeat(64),operations:[{name:'probe',description:'Check process startup'}]};
 
-async function scenario(t,action,enrollment={}) {
+async function scenario(t,action,enrollment={},finding='The startup probe missed a valid result.') {
   const f=await fixture(t),c=f.controller;
   control(c,{action:'start',mode:'Autonomous',modeVersion:'initial',tokens:400000,days:7,expected:c.status().budget.id});
   const guide=await guidance(c,'3'),item=triage(c,guide,()=>null).candidates[0];
@@ -20,7 +20,7 @@ async function scenario(t,action,enrollment={}) {
     task_id:'task',node_id:'node',finding_id:'factory-observation',...enrollment};
   const deliveries=[];
   const options={ccRoutes:[route],refresh:async()=>({stores:1}),
-    model:async()=>({usage,text:JSON.stringify({finding:'The startup probe missed a valid result.',
+    model:async()=>({usage,text:JSON.stringify({finding,
       next_check:'Resolve capsule ownership.',cc_request:action})}),
     ccDeliver:async(run,p)=>{deliveries.push(p);return {proposal_id:'proposal-'+p.cc,mode:p.mode,task_id:'task',node_id:'node'};}};
   const diagnosis=await tick(c,'3',options);
@@ -112,8 +112,11 @@ test('QA can inspect a capsule listed beyond the first catalog page',async t=>{
   assert.deepEqual(deliveries.map(p=>p.cc),[candidate.cc]);
 });
 
-test('a nameless repair is retained, resolved against the enrolled release, and submitted once after restart',async t=>{
-  const {c,open,ref,options,inventory,deliveries}=await scenario(t,{mode:'indirect',why:'Fix the startup probe'});
+test('a structured finding queues a nameless repair and submits it once after restart',async t=>{
+  const finding={cause_class:'implementation',verified:'The startup probe missed a valid result.',
+    evidence:{receipts:['startup-check']}};
+  const {c,open,ref,options,inventory,deliveries}=await scenario(t,{mode:'indirect',why:'Fix the startup probe'},{},finding);
+  assert.equal(c.store.resolve(ref).payload.content.summary,JSON.stringify(finding)+' Next check: Resolve capsule ownership.');
   options.ccLookup=async(run,query)=>inventory(query);
   let calls=0;
   options.qaModel=async()=>{calls++;return {usage,text:JSON.stringify({status:'resolved',cc:candidate.cc,
@@ -127,6 +130,14 @@ test('a nameless repair is retained, resolved against the enrolled release, and 
   assert.equal(resumed.store.events({type:'rsi_cc_submitted'}).length,1);
   await cycle(resumed,options);
   assert.equal(deliveries.length,1);
+});
+
+test('diagnosis requires finding text and a nonblank next check',()=>{
+  const parse=(finding,next_check)=>parseDiagnosisResponse(JSON.stringify({finding,next_check}),{labRequested:true});
+  for (const finding of [undefined,null,false,0,' ',[],['text'],{}, {verified:[' ',null]}]) {
+    assert.equal(parse(finding,'Repeat the call.'),null);
+  }
+  assert.equal(parse({verified:'Measured twice.'},' '),null);
 });
 
 test('a QA call can remain in flight while an unrelated capsule request proceeds',async t=>{
