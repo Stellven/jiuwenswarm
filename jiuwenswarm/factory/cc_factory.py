@@ -188,8 +188,9 @@ def _cases(spec):
         arguments.add(key)
         program.canonical(case['expected'])
     operations = spec['operations']
-    if not isinstance(operations, dict) or not 2 <= len(operations) <= 4:
-        raise ValueError('A CC must address two to four operations for one component')
+    minimum = 1 if spec.get('primary_operation') else 2
+    if not isinstance(operations, dict) or not minimum <= len(operations) <= 4:
+        raise ValueError(f'A CC must address {minimum} to 4 operations for one component')
     for operation, description in operations.items():
         _name(operation)
         if operation == 'replay_fixture':
@@ -886,10 +887,25 @@ def verify_selection(store, task_id, request_id, refs, *, policy_id=POLICY):
                    'qualifier': _digest({'programs': proof['programs']})}:
         raise ValueError('Sealed material or fixture program differs from its independent session')
     coverage = dict(operations=operations, training=_read_json(bundle, 'TRAINING.json'), held_out=proof['held_out'])
+    primary = None
     if policy_id == POLICY:
         coverage['mutants'] = proof.get('mutants')
         expected = _digest([coverage['held_out'], coverage['mutants']])
-        if (job.get('negative_control_pins') or {}).get(proof['target']) != expected:
+        pinned = (job.get('negative_control_pins') or {}).get(proof['target'])
+        if job['source'].get('kind') == 'rsi_proposal':
+            from .cc_proposal_intake import INTAKE
+            intake = _latest(store, task_id, INTAKE, 'job_id', job['job_id'])
+            if (not intake or intake['request_id'] != request_id or intake['source'] != job['source']
+                    or intake['proposal_id'] != request.get('rsi_proposal_id')):
+                raise ValueError('Generated intake is detached from its request')
+            spec = intake['target']
+            primary = spec['primary_operation']
+            if (spec['cc'] != proof['cc'] or spec['target'] != proof['target'] or primary not in operations
+                    or intake['intake_sha256'] != _digest(dict(source=intake['source'], targets=[spec]))):
+                raise ValueError('Qualification differs from the generated intake')
+            coverage['primary_operation'] = primary
+            pinned = _digest([spec['held_out'], spec.get('mutants', [])])
+        if pinned != expected:
             raise ValueError('Factory negative controls differ from the enrolled job')
 
     def verify_call(role, key, capability, inputs, expected):
@@ -924,7 +940,8 @@ def verify_selection(store, task_id, request_id, refs, *, policy_id=POLICY):
     return dict(policy_id=policy_id, verification_ids=refs, verdict='eligible', reasons=[],
                 identity={'package_id': declaration['id'], 'release': proof['release'],
                           'version': declaration['version']},
-                capabilities=sorted(operations), runtime_qualified=False, scientific_benefit='not_evaluated',
+                capabilities=sorted(operations), **({'primary_operation': primary} if primary else {}),
+                runtime_qualified=False, scientific_benefit='not_evaluated',
                 execution_authorized=False, promotion_authorized=False, status='experimental',
                 claim_scope='Deterministic native fixtures under this task request')
 
@@ -1088,6 +1105,13 @@ def launch_patch_request(store, task_id, request_id):
     from . import cc_exact_patch
     cc_exact_patch.proposal(store, task_id, _request(store, task_id, request_id))
     _launch(store, request_id, lambda connection: run_patch_request(connection, task_id, request_id))
+
+
+def launch_proposal_request(store, task_id, request_id):
+    from . import cc_proposal_intake
+    if not cc_proposal_intake.enabled(store, task_id, _request(store, task_id, request_id)):
+        raise ValueError('No build intake for this capsule request')
+    _launch(store, request_id, lambda connection: cc_proposal_intake.run(connection, task_id, request_id))
 
 
 def _launch(store, request_id, run_job):

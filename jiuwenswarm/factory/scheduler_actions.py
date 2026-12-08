@@ -859,7 +859,7 @@ def _repair_target(host, task, graph, node, contracts, cc_id, known, selected):
 def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=None):
     """Record a capsule fix/revise/new request, hold the node awaiting it and hand it to the CC factory seam."""
     from jiuwenswarm.ccv2.ccv2 import ID
-    from . import cc_factory, rsi_cc_requests
+    from . import cc_factory, cc_proposal_intake, rsi_cc_requests
     from .scheduler import _authenticated_turn, _refuse, catalog
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
@@ -944,7 +944,8 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
             direct = proposal['mode'] == 'direct'
             sent = dict(to='cc_factory', target='cc_factory', request_id=row['obs_id'], node_id=node_id,
                         capsule=cc, queued=True, deadline=row['deadline'])
-            if direct or (not os.environ.get('FACTORY_CC_FACTORY', '').strip() and cc_factory.request_intake(host, task_id, cc)):
+            if direct or (not os.environ.get('FACTORY_CC_FACTORY', '').strip() and
+                          (cc_factory.request_intake(host, task_id, cc) or cc_proposal_intake.enabled(host, task_id, row))):
                 seconds = cc_factory.patch_launch_budget(host, task_id) if direct else cc_factory.launch_budget(host, task_id)
                 sent['deadline'] = min(row['deadline'], now + seconds)
             else:
@@ -1129,8 +1130,10 @@ def poll_cc_requests(store, task_id):
                     from .rsi_cc_requests import patch_proposal
                     if patch_proposal(host, task_id, request):
                         cc_factory.launch_patch_request(host, task_id, request_id)
+                    elif entry := cc_factory.request_intake(host, task_id, cc):
+                        cc_factory.launch_request(host, task_id, request_id, entry)
                     else:
-                        cc_factory.launch_request(host, task_id, request_id, cc_factory.request_intake(host, task_id, cc))
+                        cc_factory.launch_proposal_request(host, task_id, request_id)
                 except (ValueError, TypeError, OSError) as exc:
                     reason = f'CC Factory intake error for request {request_id}: {exc}'
                     host_record(host, task_id, 'cc_request_dispatch', dict(dispatch, queued=False,

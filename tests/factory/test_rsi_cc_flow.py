@@ -14,6 +14,7 @@ import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import api, cc_factory, cc_selection, node_contract, rsi_cc_requests, scheduler, scheduler_actions
+from jiuwenswarm.factory import cc_proposal_intake
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import seed_plan
 from test_cc_exact_patch import CC as PATCH_CC, _bundle, _patch
@@ -56,6 +57,58 @@ def contract_file(tmp_path):
     path = tmp_path / 'contract.json'
     path.write_text(json.dumps(doc))
     return path
+
+
+def test_admitted_proposal_creates_and_qualifies_one_operation_without_intake(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
+    name, op = 'fixture.proposed_count', 'count'
+    with Store(tmp_path / 'factory') as store:
+        store.create_task(dict(task_id='task', objective='Report a nonnegative count',
+            contract_id=str(contract_file(tmp_path)), constraints={'cc_factory': {'component_map': [TARGET]}},
+            allowed_effects=['process.exec']))
+        seed_plan(store, store.get_task('task'))
+        observation = store.append_observation('task', dict(kind='count', values={'tokens': -1}))
+        proposal = dict(mode='new', cc=name, why='Preserve nonnegative counts', capability='Clamp count at zero',
+            finding_id=observation['obs_id'], rsi_finding_ref={'id': 'finding/count', 'sha256': 'a' * 64})
+        rsi_cc_requests.submit(store, 'task', 'inspect', proposal)
+        hint, = rsi_cc_requests.pending(store, 'task', 'inspect')
+        turn = scheduler.issue_turn(store, 'task', 'inspect', 1, deadline_s=120)
+        monkeypatch.setenv('FACTORY_AGENT_ROLE', 'scheduler')
+        monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
+        sent = api.dispatch(store, 'task', 'scheduler.cc_request',
+                            {'inputs': dict(node_id='inspect', **hint['request'])})['result']
+        assert sent['admitted'] and not sent['sent'].get('forward_pending')
+        calls = []
+        expression = {'max': [{'get': ['tokens']}, {'value': 0}]}
+
+        async def runner(role, session_id, payload, timeout):
+            calls.append(role)
+            if role == 'intake_author':
+                assert payload['requirements']['finding_id'] == observation['obs_id']
+                return dict(target=TARGET, operation=op, description='Clamp tokens at zero', preserves='Positive counts',
+                    stock_fixture='Integer tokens field, integer result.', reference_program=expression,
+                    training=[case('negative', op, -1, 0), case('positive', op, 3, 3)],
+                    held_out=[case('other', op, -4, 0), case('zero', op, 0, 0)])
+            assert 'held_out' not in payload
+            if role == 'checker_author':
+                return await role_runner()(role, session_id, payload, timeout)
+            if role == 'actor_author':
+                return dict(skill='Return the greater of tokens and zero.', operations={op: 'Clamp tokens at zero'},
+                            tools={op: expression})
+            return dict(programs={op: expression})
+
+        rid = sent['request_id']
+        for _ in range(2):
+            result = cc_proposal_intake.run(store, 'task', rid, runner=runner)
+            assert result['outcome'] == 'experimental_admitted', result
+        assert calls == ['intake_author', 'checker_author', 'actor_author', 'qualifier']
+        selection = cc_selection.resolve(store, 'task', rid)
+        assert selection['qualification']['primary_operation'] == op
+        assert scheduler_actions.poll_cc_requests(store, 'task')
+        binding = scheduler_actions.selected_capsules(store, 'task', 'inspect')[name]
+        host = Host(store.home / 'ccstore', session_grants=['process.exec'])
+        actual = host.call(binding['release'], op, {'argument': {'tokens': -7}}, grants=['process.exec'])
+        assert actual['outputs'] == {'result': 0}
 
 
 @pytest.mark.parametrize('mode', ['new', 'indirect', 'direct'])
