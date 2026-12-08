@@ -139,17 +139,31 @@ def list_tactics(
     category: str | None = None,
     include_defaults: bool = True,
     limit: int = 20,
+    allowed_tasks: set[str] | list[str] | None = None,
 ) -> list[dict]:
     """Return recorded tactics (newest first) followed by seeded GB10/uSmith negative lessons."""
     rows: list[dict] = []
     if store is not None:
         host = getattr(store, '_store', store)
         try:
-            for row in host._db.execute(
-                'SELECT task_id, obs_id, "values", created FROM observations '
-                'WHERE kind = ? ORDER BY created DESC, rowid DESC LIMIT ?',
-                (TACTIC_KIND, max(limit * 3, 40)),
-            ).fetchall():
+            if allowed_tasks is not None:
+                ordered_allowed = sorted({str(t) for t in allowed_tasks if t})
+                if ordered_allowed:
+                    ph = ','.join('?' for _ in ordered_allowed)
+                    db_rows = host._db.execute(
+                        f'SELECT task_id, obs_id, "values", created FROM observations '
+                        f'WHERE kind = ? AND task_id IN ({ph}) ORDER BY created DESC, rowid DESC LIMIT ?',
+                        (TACTIC_KIND, *ordered_allowed, max(limit * 3, 40)),
+                    ).fetchall()
+                else:
+                    db_rows = []
+            else:
+                db_rows = host._db.execute(
+                    'SELECT task_id, obs_id, "values", created FROM observations '
+                    'WHERE kind = ? ORDER BY created DESC, rowid DESC LIMIT ?',
+                    (TACTIC_KIND, max(limit * 3, 40)),
+                ).fetchall()
+            for row in db_rows:
                 vals = json.loads(row['values']) if row['values'] else {}
                 vals.setdefault('task_id', row['task_id'])
                 vals.setdefault('obs_id', row['obs_id'])

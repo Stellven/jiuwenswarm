@@ -424,6 +424,7 @@ def build_past_run_context(
     base_revision: str | None = None,
     pinned_baseline: dict[str, Any] | None = None,
     delivery_count: int | None = None,
+    allowed_tasks: set[str] | list[str] | None = None,
 ) -> str:
     """Format past-run tactics, stacked parent run info, and pinned baseline for Stage 1 Intent Compiler."""
     from .tactics_ledger import list_tactics
@@ -438,7 +439,7 @@ def build_past_run_context(
             '- **Pinned Baseline (reuse, do NOT re-run stock unless target/workload changes):** '
             + json.dumps(pinned_baseline, sort_keys=True)
         )
-    tactics = list_tactics(store, limit=6)
+    tactics = list_tactics(store, limit=6, allowed_tasks=allowed_tasks)
     if tactics:
         lines.append('- **Prior Tactics & Negative Lessons (from TACTICS ledger):**')
         for t in tactics:

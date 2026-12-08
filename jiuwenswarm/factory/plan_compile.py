@@ -1703,6 +1703,11 @@ def expand_multi_deliver_ir(ir: dict, delivery_count: int = 4, *, branch_labels:
                 cloned['objective'] = f"[{tag}] {cloned['objective']}"[:300]
             new_steps.append(cloned)
 
+    if len(new_steps) > 16:
+        raise ValueError(
+            f'expand_multi_deliver_ir produced {len(new_steps)} steps (> 16-step TLC bound); '
+            'consolidate per-branch steps or lower delivery_count'
+        )
     out = copy.deepcopy(ir)
     out['steps'] = new_steps
     for map_key in ('criteria', 'limits'):

@@ -45,7 +45,7 @@ def compact_text_payload(text: str, *, max_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_
             'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'error', 'reason',
             'summary', 'problems', 'findings', 'node_id', 'task_id', 'request_id',
             'package_id', 'attempt_id', 'evidence_id', 'evidence_ids', 'receipt_path',
-            'actor_kits', 'eligible_ccs', 'missing', 'failures', 'objective', 'node', 'brief', 'preliminary', 'criteria', 'outputs', 'inputs',
+            'actor_kits', 'eligible_ccs', 'missing', 'failures', 'objective', 'node', 'brief', 'preliminary', 'criteria', 'outputs', 'inputs', 'diagnostics', 'result', 'release_digest', 'contract',
         )
         for k in priority_keys:
             if k in obj:
@@ -113,7 +113,14 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
             inputs = getattr(ctx, 'inputs', None)
             msgs = getattr(inputs, 'messages', None) if inputs is not None else None
             if isinstance(msgs, list):
-                msgs.append({'role': 'system', 'content': nudge})
+                if msgs and not isinstance(msgs[0], dict):
+                    try:
+                        from openjiuwen.core.foundation.llm.schema.message import SystemMessage
+                        msgs.append(SystemMessage(content=nudge))
+                    except Exception:
+                        msgs.append({'role': 'system', 'content': nudge})
+                else:
+                    msgs.append({'role': 'system', 'content': nudge})
 
 
 def build_openai_model(
