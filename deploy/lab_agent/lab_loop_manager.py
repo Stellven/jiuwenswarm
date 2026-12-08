@@ -664,6 +664,22 @@ class NSparkLabManager:
             self._save_state()
         return {"requests": merged}
 
+    def list_delivery_queue(self, target_id: str | None = None) -> dict:
+        targets = self.enabled_target_ids()
+        if target_id is not None:
+            if target_id not in targets:
+                raise ValueError(f"Unknown or disabled target {target_id!r}")
+            targets = [target_id]
+        deliveries, unavailable = [], []
+        for tid in targets:
+            try:
+                mailbox = self._mailbox(tid, "factory")
+                mailbox.timeout_s, mailbox.retries = 3.0, 1
+                deliveries.extend(dict(row, target_id=tid) for row in mailbox.delivery_queue())
+            except (OSError, ValueError, MailboxError, NotImplementedError):
+                unavailable.append(tid)
+        return dict(deliveries=deliveries, unavailable_targets=unavailable)
+
     def probe_target(self, target_id: str) -> dict:
         cfg = self.targets_cfg[target_id]
         info = {
@@ -1138,6 +1154,15 @@ def make_handler(manager: NSparkLabManager):
                         self._send_json(401, {"error": "A valid bearer token is required"})
                         return
                     self._send_json(200, manager.list_all_requests(role))
+                    return
+
+                if path == "/v1/queue" and method == "GET":
+                    role = manager.auth_role(self.headers.get("Authorization", ""))
+                    if role != "factory":
+                        self._send_json(401 if role is None else 403, {"error": "A Factory bearer token is required"})
+                        return
+                    target_id = urllib.parse.parse_qs(parsed.query).get("target_id", [None])[-1]
+                    self._send_json(200, manager.list_delivery_queue(target_id))
                     return
 
                 m = M2_REQ_ROUTE.fullmatch(path)

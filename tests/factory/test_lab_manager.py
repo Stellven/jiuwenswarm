@@ -408,8 +408,14 @@ def test_queue_lab_agent_rejects_what_it_cannot_run(setup, tmp_path):
     assert status['state'] == 'rejected' and 'format-1 contracts only' in status['messages'][-1]['note']
 
 
-def test_command_queue_recovers_the_active_request_before_claiming_another(setup, tmp_path):
+@pytest.mark.parametrize('legacy_queue', [False, True])
+def test_command_queue_recovers_the_active_request_before_claiming_another(setup, tmp_path, monkeypatch, legacy_queue):
     manager, agent, subjects = setup
+    if legacy_queue:
+        def unavailable():
+            raise NotImplementedError
+
+        monkeypatch.setattr(agent.mailbox, 'delivery_queue', unavailable)
     package = manager.compose('lt', lab_task(subjects))['package_id']
     first = manager.send('lt', package, 'first')['request_id']
     second = manager.send('lt', package, 'second')['request_id']

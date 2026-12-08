@@ -141,6 +141,9 @@ gateway configuration and role-token files. The gateway publishes
 `POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
 `wait: false` returns a persisted run ID immediately. Poll `GET /v1/runs/<run_id>`
 for progress and results. Reuse the same `idem_key` and inputs when retrying.
+With the Factory token, `GET /v1/queue` shows the published entries in each
+Spark mailbox's receipt order. Use `?target_id=<target_id>` to inspect one
+mailbox. The response identifies targets whose queues could not be read.
 
 On Spark, run the command Lab Agent with `spark_command_adapter.py {package}
 {output} {payloads}` and set `--recover-command "python spark_command_adapter.py

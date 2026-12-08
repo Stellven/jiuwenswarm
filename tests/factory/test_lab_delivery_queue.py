@@ -10,6 +10,7 @@ import time
 import pytest
 
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, build_summary, serve
+from jiuwenswarm.factory.lab_collect import collect_pending
 from jiuwenswarm.factory.lab_http import MailboxServer
 from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager
@@ -63,7 +64,8 @@ if delivery == 'incumbent':
 (output / 'report.json').write_bytes((root / 'fixture-report.json').read_bytes())
 ''')
     argv = [sys.executable, str(script), str(tmp_path), '{package}', '{output}', '{payloads}']
-    return CommandAdapter(shlex.join(argv), tmp_path / 'work', timeout_s=20)
+    return CommandAdapter(shlex.join(argv), tmp_path / 'work', timeout_s=20, build_sources=True,
+                          build_cache=tmp_path / 'build')
 
 
 @pytest.mark.parametrize('blocked', ['prep', 'target'])
@@ -226,6 +228,9 @@ def test_reports_return_to_original_deliveries_out_of_order(tmp_path, repo, monk
                 for task_id, cursor in cursors.items():
                     assert store.get_task(task_id)['evidence_cursor'] == cursor
 
+            collected = []
+            collect_pending(store, manager, collected.append)
+            assert collected == [dict(task_id=task, request_id=request, state='reported')]
             receipt = manager.report(task, request)
             reports[name] = receipt
             assert receipt['valid'], receipt['problems']
@@ -239,6 +244,9 @@ def test_reports_return_to_original_deliveries_out_of_order(tmp_path, repo, monk
             if name == 'b1':
                 assert agent.report(request, draft, {'samples': sample}) == message
                 assert manager.report(task, request) == receipt
+                collected.clear()
+                collect_pending(store, manager, collected.append)
+                assert collected == []
 
         assert [reports[name]['report']['verdict'] for _, name, _ in cases] == ['pass', 'fail', 'pass']
         for task, name, _ in cases:
