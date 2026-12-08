@@ -205,16 +205,16 @@ class FactorySchedulerService:
             if not pid:
                 raise HTTPException(409, 'Submit a campaign through the production planner first')
             try:
-                active = production_studio.admitted_version(policy)
+                active = production_studio.active_version(policy)
             except (OSError, ValueError, sqlite3.Error) as exc:
-                raise HTTPException(503, 'Production planner admission is unavailable') from exc
+                raise HTTPException(503, 'Production planner registry is unavailable') from exc
             try:
                 record = json.loads((plan_dir / 'plan-record.json').read_text(encoding='utf-8'))
                 graph = json.loads(gpath.read_text(encoding='utf-8'))
             except (OSError, ValueError) as exc:
                 raise HTTPException(409, 'A completed production plan is required') from exc
             if not all(isinstance(doc, dict) and doc.get('compiler_version') == active for doc in (record, graph)):
-                raise HTTPException(409, 'Create a new plan with the currently admitted production planner')
+                raise HTTPException(409, 'Create a new plan with the active production planner')
         home_dir = self.root / _new_home_name()
         try:
             result = scheduler_handoff.ingest_graph_for_scheduler(

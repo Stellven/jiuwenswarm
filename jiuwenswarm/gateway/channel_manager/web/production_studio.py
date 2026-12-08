@@ -19,14 +19,12 @@ def settings():
     return None
 
 
-def admitted_version(config):
+def active_version(config):
     from jiuwenswarm.factory import planner_versions
     root = Path(config['registry']).resolve()
     if planner_versions.registry() != root:
         raise ValueError('Production Studio is not using its configured RSI planner registry')
     _, version = planner_versions.head(root)
-    if version == planner_versions.BUILTIN:
-        raise ValueError('Production Studio needs an active RSI-admitted planner')
     planner_versions.source_for(root, version)
     return version
 
@@ -56,7 +54,7 @@ def attach(app):
     handle = (lock_dir / 'server.lock').open('a')
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        admitted_version(config)
+        active_version(config)
     except BlockingIOError as exc:
         handle.close()
         raise RuntimeError(message) from exc

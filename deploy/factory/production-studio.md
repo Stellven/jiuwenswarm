@@ -16,8 +16,11 @@ paths for the deployment.
 
 The service must bind the configured Unix socket and have a private
 `XDG_RUNTIME_DIR`. Its route registration checks the unit, takes an exclusive
-lock and verifies the current admission. Each new plan reads the registry
-again. A new scheduler handoff requires a stored plan whose graph and acceptance
+lock and verifies the active compiler in the initialized registry. Studio uses
+the built-in compiler before the first admission and after a rollback to
+`builtin`. Each new plan reads the registry and picks up an admitted compiler
+without a Studio restart. A missing or incompatible registry or corrupt admitted
+compiler produces an error. A new scheduler handoff requires a stored plan whose graph and acceptance
 record name the current compiler. Existing runs keep their handoffs.
 
 The supplied systemd user unit uses `%t/factory-production-studio/studio.sock`.

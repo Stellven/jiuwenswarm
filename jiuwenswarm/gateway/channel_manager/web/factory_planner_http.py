@@ -531,9 +531,9 @@ class FactoryPlannerService:
         pin = {}
         if policy is not None:
             try:
-                pin['compiler_version'] = production_studio.admitted_version(policy)
+                pin['compiler_version'] = production_studio.active_version(policy)
             except (OSError, ValueError, sqlite3.Error) as exc:
-                raise HTTPException(503, 'Production planner admission is unavailable') from exc
+                raise HTTPException(503, 'Production planner registry is unavailable') from exc
         plan_id = ai_planner.new_plan_id()
         directory = self.root / plan_id
         directory.mkdir(parents=True, exist_ok=False)
