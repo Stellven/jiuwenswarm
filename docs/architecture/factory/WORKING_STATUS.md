@@ -33,3 +33,25 @@
   - Cut list tied to exact diff + final PR `#83` ready for review.
 
 - **Host-direct 0-LLM execution (`scheduler_direct.py`) & `agent_context` enrichment:** wired into `parallel_run.py` (`127/127` Wave C Scheduler tests passed).
+
+## Autonomous Dual-Run E2E Campaign (2026-12-07 â€” 12 Distinct CCs, 6 Engines Delivered)
+
+### Factory Throughput & Reliability Fixes Landed on PR #83
+- `5ec526d02`: Fixed `scheduler.auto_finalize_ready` call signature (`preliminary_for(task, node, contracts)`).
+- `55c541f6f`: Fixed `scheduler_agent.turn` `NameError` (`tokens` dict initialization before telemetry emit).
+- `ae138773c` + `4217e2ead`: Enforced single total serialized character budget (`MAX_TOOL_RESULT_CHARS = 32_000`) across multipart MCP tool responses in `agent_runtime.py` (+ `10 Ã— 24K` regression test).
+- `308d589aa`: Raised default `ACTOR_ITERATIONS` from `20` to `40` (env-overridable via `FACTORY_ACTOR_ITERATIONS`).
+- `eeada87ab` + `4217e2ead`: Admission-enforced `verifier.review == false` + no extra CCs on `exploratory_source_delivery` nodes (`node_contract.py`, `node_finalize.py`, `scheduler.py` + unit tests).
+- `8e10c6828`: Preserved passing CC sign-offs when reserving deterministic host node checks (`node_check.py`, `19/19` passed).
+- `4217e2ead`: Parallelized `_finalize_pending()` (`controller.py`) across ready nodes when `constraints.parallel.max_nodes > 1`.
+
+### Live Timed Autonomous E2E Results (Default `gpt-6.2-sol` Scheduler + Live `gpt-6.2-sol` Actors + Lab Loop Manager `127.0.0.1:19220` -> `tpc-spark-001`)
+
+| Run | Task ID | Wall Clock | Parallel `node.start` Offsets | CCs Used | Deliveries & Sealed Reports (`valid=True`) | Touched `llama.cpp` Files (`9048bad`) |
+|---|---|---:|---|---|---|---|
+| **Run 1** | `mimo-run1-moe-cuda-cache-20261207T234741Z` | **1,356.8s (22m 37s)** | `+247.9s, +280.7s, +289.0s` | **6 CCs:** `mimo.moe_specialist`, `backend.build_quantized_matmul_kernel`, `engine.build_expert_weight_cache`, `engine.build_expert_fill`, `factory.source_workbench`, `factory.lab_manager` | 3/3 (`labreq-ca9adbea...`, `labreq-d1e3c0c4...`, `labreq-98e7f3a2...`) | `src/llama-graph.cpp` (27L); `ggml/src/ggml-cuda/{ggml-cuda.cu,mmvq.cu,qmm-switch.cuh}` (301L); `src/llama-context.cpp` (48L) |
+| **Run 2** | `mimo-run2-repack-pred-kv-20261208T001302Z` | **1,681.6s (28m 02s)** | `+258.5s, +308.9s, +338.1s` | **8 CCs (6 new):** `backend.build_cpu_weight_repack`, `placement.build_weight_placement_planner`, `routing.build_expert_demand_predictor`, `engine.build_expert_residency_preloader`, `memory.build_prefix_state_cache`, `engine.build_batch_layout_mapper`, `factory.source_workbench`, `factory.lab_manager` | 3/3 (`labreq-340fb163...`, `labreq-f90fb6a8...`, `labreq-a548e529...`) | `ggml/src/ggml-cpu/{arch/arm/repack.cpp,repack.cpp}` (64L); `src/{llama-context.cpp,llama-moe-cache.h}` (27L); `src/llama-batch.cpp`, `tools/server/server-context.cpp` (112L) |
+
+- **Total Distinct CCs Exercised:** **12** across 2 runs (**6/6** inference engines delivered autonomously, **6/6** sealed Spark Lab reports validated with `valid=True, problems=[]`).
+- **Cross-Run Diff Disjointness:** **9 of 10** unique `llama.cpp` files touched across all 6 engines are completely disjoint (`src/llama-context.cpp` is the only shared file between Run 1C and Run 2B).
+- **Spark Host Prerequisite Noted:** `tpc-spark-001`'s `spark-agent.service` returned clean, valid sealed reports with `outcome=failed` because `FACTORY_LAB_MIMO_MODEL` is not yet configured in that systemd unit's environment.
