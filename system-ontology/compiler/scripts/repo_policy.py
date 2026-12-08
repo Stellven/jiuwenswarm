@@ -15,9 +15,9 @@ ORIGIN_URL_FIELD_PATH = ('workspace_resources', 'code_dir', 'origin_url')
 _REMOTE_REPO_SCHEMES = frozenset({'http', 'https', 'ssh', 'git'})
 _CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
 _SAFE_HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z')
-_SCP_REPO_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._-]*@([^:\s]+):([^\s\\:?#]+)\Z')
+_SCP_REPO_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._-]*@(\[[^\s\[\]]+\]|[^:\s\[\]]+):([^\s\\:?#]+)\Z')
 SCP_TOKEN_RE = re.compile(
-    r"""(?<![\w./+\\-])[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:(?![A-Za-z]:[/\\])[^\s"'\x60<>|\\,;)\]}:?#=([{]+"""
+    r"""(?<![\w./+\\-])[A-Za-z0-9_][A-Za-z0-9._-]*@(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?![A-Za-z]:[/\\])[^\s"'\x60<>|\\,;)\]}:?#=([{]+"""
 )
 _REPO_ERR = (
     '{field} must be a remote repository URL (https://, http://, ssh://, git://, or user@host:path) '
@@ -61,7 +61,17 @@ def is_scp_repository(value):
     if not match:
         return False
     host, repo_path = match.group(1), match.group(2)
-    return _valid_host(host) and not repo_path.startswith(('~', '-')) and _valid_repo_path(repo_path)
+    if host.startswith('[') and host.endswith(']'):
+        inner = host[1:-1]
+        if '%' in inner:
+            return False
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+    elif not _valid_host(host, host):
+        return False
+    return not repo_path.startswith(('~', '-')) and _valid_repo_path(repo_path)
 
 
 def is_valid_repository(value, *, allow_local_id=True):

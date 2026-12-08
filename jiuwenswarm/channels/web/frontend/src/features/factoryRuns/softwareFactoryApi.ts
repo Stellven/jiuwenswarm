@@ -137,7 +137,7 @@ export type IntentDetail = {
   contract_summary: Partial<RequirementsEntry> | null;
   planner_problems: string[];
   planner_compatible: boolean;
-  record: JsonRecord | null;
+  record: (JsonRecord & { source?: string | null }) | null;
 };
 
 export type NextWorkToFinalizeItem =

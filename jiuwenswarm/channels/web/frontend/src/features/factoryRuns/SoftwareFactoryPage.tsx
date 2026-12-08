@@ -772,6 +772,11 @@ function IntentCompilerStage({
     !busy.length &&
     !starting &&
     (mode === 'preset' ? Boolean(chosenPreset) : Boolean(requestText.trim() || taskBundleDir));
+  const isSchemaOnly = Boolean(
+    detail &&
+      (detail.status.verification === 'schema_only' ||
+        (!detail.status.verification && detail.record?.source === 'shipped_contract')),
+  );
 
   return (
     <div className="sf-stage-layout" data-testid="sf-intent-stage">
@@ -1053,13 +1058,13 @@ function IntentCompilerStage({
                     {detail.status.state}
                     {detail.status.phase ? ` · ${detail.status.phase}` : ''}
                   </span>
-                  {detail.status.state === 'succeeded' && detail.status.verification !== 'schema_only' && (
+                  {detail.status.state === 'succeeded' && !isSchemaOnly && (
                     <span className="planner-badge is-good" data-testid="sf-intent-zero-findings">
                       <CheckCircle2 size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} aria-hidden />
                       {t('softwareFactory.intent.zeroFindings')}
                     </span>
                   )}
-                  {detail.status.state === 'succeeded' && detail.status.verification === 'schema_only' && (
+                  {detail.status.state === 'succeeded' && isSchemaOnly && (
                     <span className="planner-badge is-warn" data-testid="sf-intent-schema-only">
                       <AlertTriangle size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} aria-hidden />
                       {t('softwareFactory.intent.schemaOnly')}
@@ -1096,13 +1101,13 @@ function IntentCompilerStage({
               <div className="sf-banner-good" data-testid="sf-intent-handoff-banner">
                 <div>
                   <strong>
-                    {detail.status.verification === 'schema_only'
+                    {isSchemaOnly
                       ? t('softwareFactory.intent.handoffSchemaOnlyTitle')
                       : t('softwareFactory.intent.handoffVerifiedTitle')}
                   </strong>
                   <p className="factory-muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
                     {detail.contract_summary?.objective ?? (
-                      detail.status.verification === 'schema_only'
+                      isSchemaOnly
                         ? t('softwareFactory.intent.handoffSchemaOnlySubtitle')
                         : t('softwareFactory.intent.handoffVerifiedSubtitle')
                     )}

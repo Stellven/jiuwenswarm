@@ -68,6 +68,16 @@ REJECTED_REPOS = (
     'git@host:org/repo?ref=main',
     'git@host:org/repo#frag',
     'git@host:C:/mirrors/llama.cpp',
+    'git@2001:db8::20:team/engine.git',
+    'git@[not-ipv6]:team/engine.git',
+    'git@[127.0.0.1]:team/engine.git',
+    'git@[example.com]:team/engine.git',
+    'git@[::1/64]:team/engine.git',
+    'git@[fe80::1%eth0]:team/engine.git',
+    'git@[]:team/engine.git',
+    'git@[2001:db8::20]:C:/mirrors/engine.git',
+    'git@[2001:db8::20]:team/engine.git?ref=main',
+    'git@[2001:db8::20]:.git',
     'https://github.com/.git',
     'git@host:.git',
     'git@foo..bar:org/repo',
@@ -90,6 +100,10 @@ ACCEPTED_REMOTE_REPOS = (
     'git://example.com/org/repo.git',
     'git@host:org/repo.git',
     'git@host:/var/git/llama.cpp',
+    'git@[2001:db8::20]:team/engine.git',
+    'git@[2001:db8::20]:/var/git/engine.git',
+    'git@[::1]:team/engine.git',
+    'git@[::ffff:192.0.2.1]:team/engine.git',
 )
 
 MALFORMED_INPUT_JSON = (
@@ -931,6 +945,148 @@ def test_shipped_preset_marks_schema_only_verification(tmp_path: Path):
     assert shipped, 'Expected at least one shipped_contract preset'
     status = compiler.materialize_preset(shipped[0], tmp_path / 'intent-20261207T121212Z-010203', ontology_dir=ONTO)
     assert status.get('verification') == 'schema_only'
+
+
+def test_legacy_pre_53_shipped_contract_run_normalizes_to_schema_only_readonly(tmp_path: Path):
+    root = tmp_path / 'intent-runs'
+    shipped = next(p for p in compiler.presets(ontology_dir=ONTO) if p['id'] == '6-compose-ttft-features')
+    contract_yaml = shipped['contract_yaml']
+
+    def _seed(run_id: str, status_doc: dict, record_doc: dict | None) -> Path:
+        run_dir = root / run_id
+        run_dir.mkdir(parents=True)
+        (run_dir / 'status.json').write_text(json.dumps(status_doc, sort_keys=True) + '\n', encoding='utf-8')
+        (run_dir / 'contract.yaml').write_text(contract_yaml, encoding='utf-8')
+        if record_doc is not None:
+            (run_dir / 'intent-record.json').write_text(json.dumps(record_doc), encoding='utf-8')
+        return run_dir
+
+    legacy_id = 'intent-20261201T100000Z-aaaa01'
+    legacy_null_id = 'intent-20261201T100001Z-aaaa02'
+    legacy_empty_id = 'intent-20261201T100002Z-aaaa03'
+    example_id = 'intent-20261201T100003Z-bbbb01'
+    custom_id = 'intent-20261201T100004Z-bbbb02'
+    no_rec_id = 'intent-20261201T100005Z-bbbb03'
+    explicit_id = 'intent-20261201T100006Z-cccc01'
+
+    legacy_dir = _seed(
+        legacy_id,
+        {'state': 'succeeded', 'preset_id': '6-compose-ttft-features', 'planner_compatible': True},
+        {'format': 'factory.intent-record/1', 'preset_id': '6-compose-ttft-features', 'source': 'shipped_contract'},
+    )
+    raw_before = (legacy_dir / 'status.json').read_bytes()
+    _seed(legacy_null_id, {'state': 'succeeded', 'planner_compatible': True, 'verification': None}, {'source': 'shipped_contract'})
+    _seed(legacy_empty_id, {'state': 'succeeded', 'planner_compatible': True, 'verification': ''}, {'source': 'shipped_contract'})
+    _seed(example_id, {'state': 'succeeded', 'planner_compatible': True}, {'source': 'ontology_example'})
+    _seed(custom_id, {'state': 'succeeded', 'planner_compatible': True}, {'source': 'custom'})
+    _seed(no_rec_id, {'state': 'succeeded', 'planner_compatible': True}, None)
+    _seed(explicit_id, {'state': 'succeeded', 'planner_compatible': True, 'verification': 'full'}, {'source': 'shipped_contract'})
+
+    app = FastAPI()
+    attach_intent_routes(app, FactoryIntentService(root=root, ontology_dir=ONTO))
+    with TestClient(app) as client:
+        for rid in (legacy_id, legacy_null_id, legacy_empty_id):
+            det = client.get(f'/api/factory/intent/runs/{rid}')
+            assert det.status_code == 200, det.text
+            assert det.json()['status'].get('verification') == 'schema_only', rid
+        for rid in (example_id, custom_id, no_rec_id):
+            det = client.get(f'/api/factory/intent/runs/{rid}')
+            assert det.status_code == 200, det.text
+            assert 'verification' not in det.json()['status'], rid
+        det_full = client.get(f'/api/factory/intent/runs/{explicit_id}')
+        assert det_full.status_code == 200, det_full.text
+        assert det_full.json()['status'].get('verification') == 'full'
+
+        listing = client.get('/api/factory/intent/runs')
+        assert listing.status_code == 200, listing.text
+        by_id = {item['id']: item for item in listing.json()['runs']}
+        for rid in (legacy_id, legacy_null_id, legacy_empty_id):
+            assert by_id[rid].get('verification') == 'schema_only', rid
+        for rid in (example_id, custom_id, no_rec_id):
+            assert 'verification' not in by_id[rid], rid
+        assert by_id[explicit_id].get('verification') == 'full'
+
+    assert (legacy_dir / 'status.json').read_bytes() == raw_before
+
+
+def test_bracketed_ipv6_scp_ground_check_core_and_redaction(tmp_path: Path):
+    policy = compiler._repo_policy(ONTO)
+    ipv6_rel = 'git@[2001:db8::20]:team/engine.git'
+    ipv6_abs = 'git@[2001:db8::20]:/var/git/engine.git'
+    ipv6_v4map = 'git@[::ffff:192.0.2.1]:team/engine.git'
+    for good in (ipv6_rel, ipv6_abs, 'git@[::1]:team/engine.git', ipv6_v4map):
+        assert policy.is_scp_repository(good) is True, good
+        assert policy.is_valid_repository(good) is True, good
+    for bad in (
+        'git@2001:db8::20:team/engine.git',
+        'git@[not-ipv6]:team/engine.git',
+        'git@[127.0.0.1]:team/engine.git',
+        'git@[example.com]:team/engine.git',
+        'git@[::1/64]:team/engine.git',
+        'git@[fe80::1%eth0]:team/engine.git',
+        'git@[]:team/engine.git',
+        'git@[2001:db8::20]:C:/mirrors/engine.git',
+        'git@[2001:db8::20]:team/engine.git?ref=main',
+        'git@[2001:db8::20]:.git',
+    ):
+        assert policy.is_scp_repository(bad) is False, bad
+        assert policy.is_valid_repository(bad) is False, bad
+
+    # Real CLI ground regression with bracketed IPv6 SCP remote + pinned revision
+    work = tmp_path / 'ipv6-scp-ground'
+    proc = _run_cli(
+        'ground',
+        '--target', MIMO_TARGET,
+        '--text', 'Improve MiMo-V2.6-Flash-MOPD MXFP4 inference on one DGX Spark.',
+        '--repo', ipv6_rel,
+        '--revision', PINNED_REV,
+        '--id', 'ipv6-scp-cli',
+        '--out-dir', str(work),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads((work / 'request.json').read_text(encoding='utf-8'))['source']['repository'] == ipv6_rel
+
+    # check_core accepts relative, /var/git absolute, and IPv4-mapped bracketed IPv6 SCP remotes
+    base_req = json.loads((PRELOAD / 'request.json').read_text(encoding='utf-8'))
+    base_con = yaml.safe_load((PRELOAD / 'contract.yaml').read_text(encoding='utf-8'))
+    for idx, repo in enumerate((ipv6_rel, ipv6_abs, ipv6_v4map)):
+        cd_entry = {
+            'id': 'engine-ipv6',
+            'role': 'patched_engine',
+            'is_git': True,
+            'head_commit': base_req['source']['revision'],
+            'branch': 'main',
+            'origin_url': repo,
+            'dirty': False,
+            'changed_files_count': 0,
+            'tree_or_diff_sha256': '0' * 64,
+        }
+        good_req = dict(base_req, source=dict(base_req['source'], repository=repo), workspace_resources={'code_dir': cd_entry})
+        good_con = yaml.safe_load(yaml.safe_dump(base_con))
+        good_con['subject']['engine']['repository'] = repo
+        good_con['subject']['engine']['local_workspace'] = {'resource_id': 'engine-ipv6', 'dirty': False, 'changed_files_count': 0}
+        good_con['workspace_resources'] = {'code_dir': cd_entry}
+        req_p, con_p, chk_p = tmp_path / f'r{idx}.json', tmp_path / f'c{idx}.yaml', tmp_path / f'k{idx}.txt'
+        req_p.write_text(json.dumps(good_req), encoding='utf-8')
+        con_p.write_text(yaml.safe_dump(good_con, sort_keys=False), encoding='utf-8')
+        res = _run_check_core(req_p, con_p, chk_p)
+        chk_out = chk_p.read_text(encoding='utf-8') if chk_p.is_file() else (res.stdout + res.stderr)
+        assert '[FORBIDDEN]' not in chk_out, (repo, chk_out)
+
+    # public_value preserves valid bracketed IPv6 SCP tokens and scrubs adjacent host paths
+    assert compiler.public_value(ipv6_rel) == ipv6_rel
+    assert compiler.public_value(ipv6_abs) == ipv6_abs
+    assert compiler.public_value(f'{ipv6_abs}:12') == f'{ipv6_abs}:12'
+    assert compiler.public_value(f'{ipv6_rel}:/var/secret') == f'{ipv6_rel}:<local-path>'
+    assert compiler.public_value(r'git@[2001:db8::20]:C:\Users\alice\secret') == 'git@[2001:db8::20]:<local-path>'
+    paren = compiler.public_value(f'{ipv6_rel}(/home/alice/x)')
+    assert paren.startswith(f'{ipv6_rel}(<local-path>')
+    assert '/home/alice/x' not in paren
+    assert (
+        compiler.public_value('git@[2001:db8::20]:/var/git/repo?next=/home/alice/x')
+        == 'git@[2001:db8::20]:/var/git/repo?next=<local-path>'
+    )
+    assert compiler.public_value('git@[not-ipv6]:/var/secret') == 'git@[not-ipv6]:<local-path>'
 
 
 def test_scp_token_redaction_stops_before_adjacent_host_paths_and_preserves_lineno():

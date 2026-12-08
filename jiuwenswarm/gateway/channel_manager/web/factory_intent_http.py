@@ -151,6 +151,17 @@ def _workspace_summary(resources: dict) -> dict:
 _read_text = intent_compiler.read_run_text
 
 
+def _normalize_verification(status: dict[str, Any], record: Any) -> dict[str, Any]:
+    if (
+        status.get('state') == 'succeeded'
+        and not status.get('verification')
+        and isinstance(record, dict)
+        and record.get('source') == 'shipped_contract'
+    ):
+        return dict(status, verification='schema_only')
+    return status
+
+
 def _read_json(path: Path) -> Any:
     text = _read_text(path)
     if text is None:
@@ -219,10 +230,13 @@ class FactoryIntentService:
         return self.public({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
 
     def listing(self) -> dict[str, Any]:
-        return self.public({
-            'runs': [self._status(r['id'], r) | {'id': r['id']} for r in intent_compiler.runs(self.root)],
-            'busy': sorted(self.active),
-        })
+        runs = []
+        for r in intent_compiler.runs(self.root):
+            st = self._status(r['id'], r)
+            if st.get('state') == 'succeeded' and not st.get('verification'):
+                st = _normalize_verification(st, _read_json(self.root / r['id'] / 'intent-record.json'))
+            runs.append(st | {'id': r['id']})
+        return self.public({'runs': runs, 'busy': sorted(self.active)})
 
     def detail(self, intent_id: str) -> dict[str, Any]:
         directory = self._directory(intent_id)
@@ -258,6 +272,7 @@ class FactoryIntentService:
                 planner_problems = [f'Invalid YAML: {exc}']
 
         record = _read_json(directory / 'intent-record.json') or {}
+        status = _normalize_verification(status, record)
         ground_yaml = _read_text(directory / 'ground.yaml')
         if ground_yaml and not resources:
             try:
