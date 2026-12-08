@@ -27,6 +27,13 @@ import jsonschema
 import yaml
 
 from check_core import host_path_pattern
+import repo_policy as _repo_policy
+from repo_policy import (
+    REPOSITORY_FIELD_PATHS,
+    RES_ID_RE,
+    is_valid_repository,
+    strip_git_suffix as _strip_git_suffix,
+)
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
@@ -76,9 +83,7 @@ HINT_STOPWORDS = {
     'verification', 'constraint', 'planning', 'capture', 'proposal', 'encoding', 'communication',
     'interpretation', 'routing',
 }
-RES_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]*\Z')
 NEED_ID_RE = re.compile(r'^N-[a-z0-9-]+\Z')
-SAFE_REMOTE_URL_RE = re.compile(r'^(?:https?://|ssh://|git@)\S+$')
 
 
 BoilerplateTail = collections.namedtuple('BoilerplateTail', 'start title')
@@ -732,7 +737,13 @@ def _inspect_code_dir(cd_spec, base_dir):
 
         orig_proc = _run_git(p, 'remote', 'get-url', 'origin')
         raw_origin = orig_proc.stdout.strip() if orig_proc.returncode == 0 else ''
-        safe_origin = raw_origin if raw_origin and SAFE_REMOTE_URL_RE.match(raw_origin) else None
+        safe_origin = (
+            raw_origin
+            if raw_origin
+            and is_valid_repository(raw_origin, allow_local_id=False)
+            and is_valid_repository(_strip_git_suffix(raw_origin), allow_local_id=False)
+            else None
+        )
 
         st_proc = _run_git(p, '-c', 'core.quotepath=false', 'status', '--porcelain')
         if st_proc.returncode != 0:
@@ -1064,16 +1075,36 @@ def parse_so_check(text):
     return concl, findings, mechs
 
 
-def _strip_git_suffix(url):
-    return re.sub(r'\.git$', '', str(url).rstrip('/'))
-
-
 def code_dir_unverified(code_dir):
     return bool(code_dir and (not code_dir.get('is_git') or code_dir.get('dirty')))
 
 
+def check_repository_value(field, value, *, allow_local_id=True):
+    _repo_policy.check_repository_value(field, value, allow_local_id=allow_local_id, error_cls=PreflightError)
+
+
+def validate_request_repositories(raw=None, *, repo=None, repo_field='repo'):
+    _repo_policy.validate_request_repositories(raw, repo=repo, repo_field=repo_field, error_cls=PreflightError)
+
+
+def _origin_repository(code_dir):
+    if not code_dir:
+        return None
+    return _repo_policy.check_origin_url(
+        'workspace_resources.code_dir.origin_url',
+        code_dir.get('origin_url'),
+        error_cls=PreflightError,
+    )
+
+
+def _expect_dict(value, field):
+    if value is not None and not isinstance(value, dict):
+        raise PreflightError(f'{field} must be a JSON object.')
+    return value
+
+
 def check_request_prose(raw):
-    """Reject local paths in prose before reading resources. Resource path bindings are allowed."""
+    """Reject local paths in prose and invalid repository fields before reading resources."""
     def check(field, value):
         if isinstance(value, list):
             for index, item in enumerate(value):
@@ -1089,18 +1120,35 @@ def check_request_prose(raw):
     if isinstance(raw, str):
         check('description', raw)
         return
+    if not isinstance(raw, dict):
+        raise PreflightError('request input must be a JSON object or text string.')
     for key in ('description', 'objective', 'notes', 'desired_outcomes'):
         check(key, raw.get(key))
-    intent = raw.get('intent') or {}
-    check('intent.goal', intent.get('goal'))
-    check('intent.desired_outcomes', intent.get('desired_outcomes'))
-    check('execution_constraints.notes', (raw.get('execution_constraints') or {}).get('notes'))
+    intent = _expect_dict(raw.get('intent'), 'intent')
+    if intent is not None:
+        check('intent.goal', intent.get('goal'))
+        check('intent.desired_outcomes', intent.get('desired_outcomes'))
+    exec_constraints = _expect_dict(raw.get('execution_constraints'), 'execution_constraints')
+    if exec_constraints is not None:
+        check('execution_constraints.notes', exec_constraints.get('notes'))
+    validate_request_repositories(raw)
     for key in ('resources', 'workspace_resources'):
-        resources = raw.get(key) or {}
+        resources = _expect_dict(raw.get(key), key)
+        if resources is None:
+            continue
         for group in ('documents', 'datasets'):
-            for index, item in enumerate(resources.get(group) or []):
+            items = resources.get(group)
+            if items is None:
+                continue
+            if not isinstance(items, list):
+                raise PreflightError(f'{key}.{group} must be a list.')
+            for index, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise PreflightError(f'{key}.{group}[{index}] must be a JSON object.')
                 check(f'{key}.{group}[{index}].note', item.get('note'))
-        check(f'{key}.code_dir.note', (resources.get('code_dir') or {}).get('note'))
+        code_dir_node = _expect_dict(resources.get('code_dir'), f'{key}.code_dir')
+        if code_dir_node is not None:
+            check(f'{key}.code_dir.note', code_dir_node.get('note'))
 
 
 def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engine_rev=None, origin=None, workspace_resources=None):
@@ -1110,7 +1158,9 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
     hw_obj = ws.objects[target['given']['hardware']]
     default_model_name = model_obj.get('title', target['given']['model']).split('(')[0].strip()
     default_hw_name = hw_obj.get('title', target['given']['hardware']).split('(')[0].strip()
-    code_dir = (workspace_resources or {}).get('code_dir') if isinstance(workspace_resources, dict) else None
+    code_dir = _expect_dict(workspace_resources.get('code_dir'), 'workspace_resources.code_dir') if isinstance(workspace_resources, dict) else None
+    validate_request_repositories(raw if isinstance(raw, dict) else None, repo=engine_repo, repo_field='repository')
+    origin_repo = _origin_repository(code_dir)
 
     def resolve_revision(declared=None):
         explicit = engine_rev or declared
@@ -1122,10 +1172,8 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         return explicit or head or 'local-unversioned'
 
     if isinstance(raw, str):
-        eff_repo = engine_repo
+        eff_repo = engine_repo or origin_repo
         eff_rev = resolve_revision()
-        if code_dir and not eff_repo and code_dir.get('origin_url'):
-            eff_repo = _strip_git_suffix(code_dir['origin_url'])
         norm = {
             'origin': origin or 'direct natural-language request',
             'description': raw.strip(),
@@ -1150,7 +1198,7 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
 
         if code_dir:
             if not eff_repo:
-                eff_repo = _strip_git_suffix(code_dir['origin_url']) if code_dir.get('origin_url') else f'local://{code_dir["id"]}'
+                eff_repo = origin_repo or f'local://{code_dir["id"]}'
         else:
             if not eff_rev:
                 raise PreflightError(
@@ -1199,10 +1247,8 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         eng = subj.get('engine') or {}
         mdl = subj.get('model') or {}
         tgt = raw.get('target') or {}
-        eff_repo = engine_repo or eng.get('source') or eng.get('repository')
+        eff_repo = engine_repo or eng.get('source') or eng.get('repository') or origin_repo
         eff_rev = resolve_revision(eng.get('revision'))
-        if code_dir and not eff_repo and code_dir.get('origin_url'):
-            eff_repo = _strip_git_suffix(code_dir['origin_url'])
         norm = {
             'origin': origin or f'normalized from {raw.get("format", "task-input")} (requirements_id: {raw.get("requirements_id", "unknown")})',
             'description': raw['objective'],
@@ -1230,14 +1276,16 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
 
     norm = dict(raw)
     if workspace_resources is None:
-        resources = norm.get('workspace_resources') or {}
-        code_dir = resources.get('code_dir')
+        resources = _expect_dict(norm.get('workspace_resources'), 'workspace_resources') or {}
+        code_dir = _expect_dict(resources.get('code_dir'), 'workspace_resources.code_dir')
+        origin_repo = _origin_repository(code_dir)
         for dataset in resources.get('datasets', []):
             check_dataset_binding(dataset)
     if engine_repo:
         norm.setdefault('source', {})['repository'] = engine_repo
-    elif code_dir and not (norm.get('source') or {}).get('repository') and code_dir.get('origin_url'):
-        norm.setdefault('source', {})['repository'] = _strip_git_suffix(code_dir['origin_url'])
+    elif origin_repo and not (norm.get('source') or {}).get('repository'):
+        norm.setdefault('source', {})['repository'] = origin_repo
+    check_repository_value('source.repository', (norm.get('source') or {}).get('repository'))
     if engine_rev or code_dir:
         norm.setdefault('source', {})['revision'] = resolve_revision(norm.get('source', {}).get('revision'))
     if workspace_resources:

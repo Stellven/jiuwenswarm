@@ -13,10 +13,12 @@ Executes the real 4-step System Ontology compilation pipeline with zero mocked g
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterable
 import hashlib
+import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import shutil
 import subprocess
@@ -73,16 +75,20 @@ _ALWAYS_INCLUDE_TYPES = (
 )
 
 
-def ontology_root(override: str | Path | None = None) -> Path:
-    if override:
-        return Path(override).expanduser().resolve()
-    if os.environ.get('FACTORY_ONTOLOGY_DIR'):
-        return Path(os.environ['FACTORY_ONTOLOGY_DIR']).expanduser().resolve()
+def _bundled_ontology_root() -> Path:
     repo_root = Path(__file__).resolve().parents[2]
     cand = repo_root / 'system-ontology'
     if cand.is_dir():
         return cand.resolve()
     return (Path(__file__).resolve().parent / 'system_ontology').resolve()
+
+
+def ontology_root(override: str | Path | None = None) -> Path:
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.environ.get('FACTORY_ONTOLOGY_DIR'):
+        return Path(os.environ['FACTORY_ONTOLOGY_DIR']).expanduser().resolve()
+    return _bundled_ontology_root()
 
 
 def compiler_cli(onto: Path | None = None) -> Path:
@@ -111,6 +117,41 @@ class ModelReplyError(RuntimeError):
 
 _REPLACE_ATTEMPTS = 150
 _RUN_FILE_LOCK = threading.RLock()
+_SCRIPT_IMPORT_LOCK = threading.Lock()
+_REPO_POLICY_CACHE: dict[Path, Any] = {}
+
+
+def _repo_policy(ontology_dir: str | Path | None = None):
+    rel = Path('compiler') / 'scripts' / 'repo_policy.py'
+    candidates = (
+        *((ontology_root(ontology_dir) / rel,) if ontology_dir else ()),
+        ontology_root() / rel,
+        Path(__file__).resolve().parents[2] / 'system-ontology' / rel,
+        Path(__file__).resolve().parent / 'system_ontology' / rel,
+    )
+    path = next((cand.resolve() for cand in candidates if cand.is_file()), (_bundled_ontology_root() / rel).resolve())
+    with _SCRIPT_IMPORT_LOCK:
+        mod = _REPO_POLICY_CACHE.get(path)
+        if mod is not None:
+            return mod
+        key = f'_factory_repo_policy_{hashlib.sha256(str(path).encode()).hexdigest()[:12]}'
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f'Unable to load repo_policy.py from {path}')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _REPO_POLICY_CACHE[path] = mod
+        return mod
+
+
+def validate_repositories(
+    raw: dict[str, Any] | None = None,
+    *,
+    repo: Any = None,
+    repo_field: str = 'repo',
+    ontology_dir: str | Path | None = None,
+) -> None:
+    _repo_policy(ontology_dir).validate_request_repositories(raw, repo=repo, repo_field=repo_field)
 
 
 def _write(path: Path, value: Any) -> None:
@@ -454,10 +495,19 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
 
 
 class IntentRun:
-    """Persistent state tracker for one Intent Compiler run directory."""
+    """Persistent state tracker and redaction helper for status, footage, record, round-result, and diagnostic writes."""
 
-    def __init__(self, directory: str | Path):
-        self.directory = Path(directory)
+    def __init__(
+        self,
+        directory: str | Path,
+        *,
+        roots: Iterable[str | Path | None] = (),
+        ontology_dir: str | Path | None = None,
+    ):
+        raw_dir = Path(directory).expanduser()
+        self.directory = raw_dir.resolve()
+        self.intent_id = self.directory.name
+        self._scrub = make_scrubber((self.directory, raw_dir, *roots), ontology_dir=ontology_dir)
         self.status: dict[str, Any] = {
             'state': 'pending',
             'round': 0,
@@ -465,10 +515,50 @@ class IntentRun:
             'created': time.time(),
         }
 
+    def scrub(self, value: Any) -> Any:
+        return self._scrub(value)
+
     def update(self, **changes: Any) -> dict[str, Any]:
-        self.status.update(changes, updated=time.time())
+        self.status.update(self.scrub(changes), updated=time.time())
         _write(self.directory / 'status.json', self.status)
         return self.status
+
+    def emit(self, event: str, **fields: Any) -> None:
+        footage.append_event(
+            self.directory,
+            'intent',
+            event,
+            **self.scrub({'intent_run_id': self.intent_id, **fields}),
+        )
+
+    def save_record(self, record: dict[str, Any]) -> None:
+        _write(self.directory / 'intent-record.json', self.scrub(record))
+
+    def save_round_result(self, number: int, result: dict[str, Any]) -> None:
+        _write(self.round_dir(number) / 'result.json', self.scrub(result))
+
+    def write_text(self, rel_path: str | Path, text: str) -> None:
+        _write(self.directory / rel_path, self.scrub(text))
+
+    def fail(
+        self,
+        error: str,
+        *,
+        state: str = 'failed',
+        phase: str | None = None,
+        task_id: str | None = None,
+        round_num: int | None = None,
+        outcome: str | None = None,
+    ) -> dict[str, Any]:
+        event_fields: dict[str, Any] = {'task_id': task_id, 'error': error}
+        if phase is not None:
+            event_fields['phase'] = phase
+        if round_num is not None:
+            event_fields['round_num'] = round_num
+        if outcome is not None:
+            event_fields['outcome'] = outcome
+        self.emit('intent.failed', **event_fields)
+        return self.update(state=state, phase=None, error=error, finished=time.time())
 
     def round_dir(self, number: int) -> Path:
         return self.directory / 'rounds' / str(number)
@@ -487,26 +577,24 @@ def materialize_preset(
     directory: str | Path,
     *,
     ontology_dir: str | Path | None = None,
+    roots: Iterable[str | Path | None] = (),
 ) -> dict[str, Any]:
     """Materialize a verified compiler example or shipped contract into an IntentRun directory."""
     onto = ontology_root(ontology_dir)
-    run = IntentRun(directory)
+    run = IntentRun(directory, roots=(onto, ontology_dir, *roots), ontology_dir=onto)
     run.directory.mkdir(parents=True, exist_ok=True)
-    intent_id = run.directory.name
+    intent_id = run.intent_id
     example_dir = onto / 'compiler' / 'examples' / preset_id
 
     if example_dir.is_dir() and (example_dir / 'decision.yaml').is_file():
         run.update(state='running', phase='verify', request_id=preset_id, preset_id=preset_id, started=time.time())
-        footage.append_event(
-            run.directory,
-            'intent',
+        run.emit(
             'intent.request',
-            intent_run_id=intent_id,
             task_id=preset_id,
             mode='preset',
             preset_id=preset_id,
             source='ontology_example',
-            ontology_dir=str(onto),
+            ontology_dir=onto.name,
         )
         for fname in ('request.json', 'ground.yaml', 'decision.yaml', 'meta.json'):
             src = example_dir / fname
@@ -519,21 +607,16 @@ def materialize_preset(
         _write(meta_path, meta)
 
         proc = _run_cli(['verify', '--work-dir', str(run.directory), '--ontology', str(onto)], onto=onto, timeout=90)
+        chk_p = run.directory / 'check.txt'
+        if chk_p.is_file():
+            run.write_text('check.txt', chk_p.read_text(encoding='utf-8'))
         con_p = run.directory / 'contract.yaml'
         if proc.returncode != 0 or not con_p.is_file():
+            con_p.unlink(missing_ok=True)
             raw_err = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()
-            _write(run.directory / 'verify-error.txt', raw_err + '\n')
-            err = failure_excerpt(raw_err)
-            footage.append_event(
-                run.directory,
-                'intent',
-                'intent.failed',
-                intent_run_id=intent_id,
-                task_id=preset_id,
-                phase='verify',
-                error=f'Preset verify failed: {err}',
-            )
-            return run.update(state='failed', phase=None, error=f'Preset verify failed: {err}', finished=time.time())
+            run.write_text('verify-error.txt', raw_err + '\n')
+            err = failure_excerpt(run.scrub(raw_err))
+            return run.fail(f'Preset verify failed: {err}', phase='verify', task_id=preset_id)
 
         doc = req.load(con_p)
         probs = req.problems(doc)
@@ -543,7 +626,7 @@ def materialize_preset(
             for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
             if (run.directory / name).is_file()
         }
-        _write(run.directory / 'intent-record.json', {
+        run.save_record({
             'format': 'factory.intent-record/1',
             'intent_run_id': intent_id,
             'preset_id': preset_id,
@@ -553,11 +636,8 @@ def materialize_preset(
             'planner_intake': {'accepted': not probs, 'problems': probs},
             'outputs': outputs,
         })
-        footage.append_event(
-            run.directory,
-            'intent',
+        run.emit(
             'intent.completed',
-            intent_run_id=intent_id,
             task_id=cid,
             outcome='accepted',
             preset_id=preset_id,
@@ -584,16 +664,13 @@ def materialize_preset(
     if preset_id in shipped_map:
         doc, raw_yaml, _ = shipped_map[preset_id]
         cid = req.input_id(doc)
-        footage.append_event(
-            run.directory,
-            'intent',
+        run.emit(
             'intent.request',
-            intent_run_id=intent_id,
             task_id=cid,
             mode='preset',
             preset_id=preset_id,
             source='shipped_contract',
-            ontology_dir=str(onto),
+            ontology_dir=onto.name,
         )
         con_p = run.directory / 'contract.yaml'
         _write(con_p, raw_yaml if raw_yaml.endswith('\n') else raw_yaml + '\n')
@@ -639,7 +716,7 @@ def materialize_preset(
         else:
             check_text = (f'{preset_id}: shipped contract.yaml matches compiler/references/contract.schema.json; '
                           'the 16 checks were not re-run because no source request is stored with it')
-        _write(run.directory / 'check.txt', check_text + '\n')
+        run.write_text('check.txt', check_text + '\n')
         probs = req.problems(doc)
         eng = req.engine_info(doc)
         _write(run.directory / 'request.json', {
@@ -657,7 +734,7 @@ def materialize_preset(
             for name in ('contract.yaml', 'check.txt', 'sheet.txt')
             if (run.directory / name).is_file()
         }
-        _write(run.directory / 'intent-record.json', {
+        run.save_record({
             'format': 'factory.intent-record/1',
             'intent_run_id': intent_id,
             'preset_id': preset_id,
@@ -669,11 +746,8 @@ def materialize_preset(
             'planner_intake': {'accepted': not probs, 'problems': probs},
             'outputs': outputs,
         })
-        footage.append_event(
-            run.directory,
-            'intent',
+        run.emit(
             'intent.completed' if not schema_findings else 'intent.failed',
-            intent_run_id=intent_id,
             task_id=cid,
             outcome='accepted' if not schema_findings else 'failed',
             preset_id=preset_id,
@@ -716,17 +790,114 @@ _HOST_PATH = re.compile(
 )
 
 
-def public_value(value: Any) -> Any:
-    def strip_paths(item):
+def _normalize_roots(roots: Iterable[str | Path | None]) -> tuple[Path, ...]:
+    seen: dict[str, Path] = {}
+    for root in roots:
+        if not root:
+            continue
+        raw = Path(root).expanduser()
+        candidates: tuple[Path, ...] = (Path(os.path.abspath(raw)),)
+        try:
+            candidates = (raw.resolve(), *candidates)
+        except OSError:
+            pass
+        for cand in candidates:
+            if len(cand.parts) < 2:
+                continue
+            key = str(cand).casefold() if os.name == 'nt' else str(cand)
+            seen.setdefault(key, cand)
+    return tuple(sorted(seen.values(), key=lambda p: len(str(p)), reverse=True))
+
+
+def _root_pattern(root: PurePath) -> re.Pattern[str]:
+    sep = r'(?:/|\\+)'
+    if root.drive.startswith('\\\\'):
+        unc = [seg for seg in root.drive.split('\\') if seg]
+        prefix = r'(?://|\\{2,})' + sep.join(re.escape(seg) for seg in unc) + sep
+    elif root.drive:
+        prefix = re.escape(root.drive.rstrip('/\\')) + sep
+    else:
+        prefix = sep
+    body = sep.join(
+        r'(?:[ \t]|%20)+'.join(re.escape(chunk) for chunk in re.split(r'[ \t]+', seg))
+        for seg in root.parts[1:]
+    )
+    flags = re.I if os.name == 'nt' else 0
+    return re.compile(rf'(?<![\w./+-])(?:file:///?)?{prefix}{body}(?![\w.-])(?:{sep}[^\s"\'\x60<>|]*)?', flags)
+
+
+def _scrub_host_paths(text: str, policy: Any = None) -> str:
+    if '@' not in text:
+        return _HOST_PATH.sub('<local-path>', text)
+    if policy is None:
+        policy = _repo_policy()
+    parts: list[str] = []
+    pos = 0
+    for match in policy.SCP_TOKEN_RE.finditer(text):
+        if policy.is_scp_repository(match.group(0)):
+            parts.append(_HOST_PATH.sub('<local-path>', text[pos:match.start()]))
+            parts.append(match.group(0))
+            pos = match.end()
+    parts.append(_HOST_PATH.sub('<local-path>', text[pos:]))
+    return ''.join(parts)
+
+
+def _scrub_with_patterns(value: Any, patterns: tuple[re.Pattern[str], ...], *, policy: Any = None) -> Any:
+    def strip_paths(item: Any) -> Any:
         if isinstance(item, dict):
             return {strip_paths(k): strip_paths(v) for k, v in item.items()}
-        if isinstance(item, list):
+        if isinstance(item, (list, tuple)):
             return [strip_paths(v) for v in item]
         if isinstance(item, str):
-            return _HOST_PATH.sub('<local-path>', item)
+            text = item
+            for pat in patterns:
+                text = pat.sub('<local-path>', text)
+            return _scrub_host_paths(text, policy)
         return item
 
-    return strip_paths(sanitize(value))
+    return sanitize(strip_paths(value))
+
+
+def make_scrubber(
+    roots: Iterable[str | Path | None] = (),
+    *,
+    ontology_dir: str | Path | None = None,
+) -> Callable[[Any], Any]:
+    patterns = tuple(_root_pattern(root) for root in _normalize_roots(roots))
+    policy = _repo_policy(ontology_dir)
+    return lambda value: _scrub_with_patterns(value, patterns, policy=policy)
+
+
+def public_value(
+    value: Any,
+    *,
+    roots: Iterable[str | Path | None] = (),
+    ontology_dir: str | Path | None = None,
+) -> Any:
+    return make_scrubber(roots, ontology_dir=ontology_dir)(value)
+
+
+def _resource_roots(
+    items: Iterable[str | Path | dict[str, Any]],
+    *,
+    include_parent: bool = False,
+) -> list[Path]:
+    found: list[Path] = []
+    for item in items:
+        raw: str | Path | None = None
+        if isinstance(item, Path):
+            raw = item
+        elif isinstance(item, str):
+            lhs, sep_eq, rhs = item.partition('=')
+            raw = rhs if (sep_eq and lhs and ':' in lhs and '/' not in lhs and '\\' not in lhs) else item
+        elif isinstance(item, dict) and isinstance(item.get('path'), (str, Path)):
+            raw = item['path']
+        if raw and str(raw).strip():
+            path = Path(raw)
+            found.append(path)
+            if include_parent:
+                found.append(path.parent)
+    return found
 
 
 def resource_id(value: str, fallback: str) -> str:
@@ -771,9 +942,12 @@ def _tool_action(reply: str) -> tuple[str, Any, Any] | None:
     return None
 
 
-def _tool_result(kind, summary, ok, output):
-    call = public_value({'kind': kind, 'args_summary': summary, 'ok': ok, 'output_preview': output[:800]})
-    return call, output
+def _tool_result(kind, summary, ok, output, *, scrub: Callable[[Any], Any] = public_value):
+    clean_out = output if ok else scrub(output)
+    preview = (scrub(output) if ok else clean_out)[:800]
+    call = scrub({'kind': kind, 'args_summary': summary, 'ok': ok})
+    call['output_preview'] = preview
+    return call, clean_out
 
 
 def _append_tool_context(context, message):
@@ -786,23 +960,37 @@ def _append_tool_context(context, message):
         context.pop(evict_idx)
 
 
-def _run_tool(action, run_dir: Path, folder: Path, onto: Path, menu: set[str], call_index: int, inspected=()):
+def _run_tool(
+    action,
+    run_dir: Path,
+    folder: Path,
+    onto: Path,
+    menu: set[str],
+    call_index: int,
+    inspected=(),
+    *,
+    scrub: Callable[[Any], Any] = public_value,
+):
     kind, value, strict = action
+
+    def result(summary, ok, output):
+        return _tool_result(kind, summary, ok, output, scrub=scrub)
+
     values = value if isinstance(value, list) else [value]
     if not 1 <= len(values) <= 32:
-        return [_tool_result(kind, kind, False, 'Expected between 1 and 32 items')]
+        return [result(kind, False, 'Expected between 1 and 32 items')]
     if kind == 'inspect_types':
         if not all(isinstance(v, str) and v in menu for v in values):
-            return [_tool_result(kind, kind, False, 'Choose type IDs from node_types_menu')]
+            return [result(kind, False, 'Choose type IDs from node_types_menu')]
         new_ids = [tid for tid in dict.fromkeys(values) if tid not in inspected]
         if not new_ids:
-            call, _ = _tool_result(kind, ', '.join(values), True, 'Definitions already in prompt')
+            call, _ = result(', '.join(values), True, 'Definitions already in prompt')
             return [(call, '')]
         proc = _run_cli(['type', *new_ids, '--ontology', str(onto)], onto=onto)
-        return [_tool_result(kind, ', '.join(values), proc.returncode == 0, proc.stdout + proc.stderr)]
+        return [result(', '.join(values), proc.returncode == 0, proc.stdout + proc.stderr)]
     if kind == 'check_digest':
         if not all(isinstance(v, dict) for v in values) or not isinstance(strict, bool):
-            return [_tool_result(kind, kind, False, 'Expected digest mappings and a boolean strict flag')]
+            return [result(kind, False, 'Expected digest mappings and a boolean strict flag')]
         files = []
         for i, digest in enumerate(values, start=call_index * 32):
             path = folder / 'digests' / f'digest-{i}.yaml'
@@ -811,14 +999,14 @@ def _run_tool(action, run_dir: Path, folder: Path, onto: Path, menu: set[str], c
         args = ['check-digest', '--work-dir', str(run_dir), '--digest', *files]
         proc = _run_cli(args + (['--strict'] if strict else []), onto=onto)
         summary = ', '.join(str(v.get('doc_id', '?')) for v in values)
-        return [_tool_result(kind, summary, proc.returncode == 0, proc.stdout + proc.stderr)]
+        return [result(summary, proc.returncode == 0, proc.stdout + proc.stderr)]
 
     results = []
     for read in values:
         read = {'doc_id': read} if isinstance(read, str) else read
         rid = read.get('doc_id') if isinstance(read, dict) else None
         if not isinstance(rid, str) or not RESOURCE_ID.fullmatch(rid):
-            results.append(_tool_result(kind, kind, False, 'Expected a logical doc_id'))
+            results.append(result(kind, False, 'Expected a logical doc_id'))
             continue
         args = [rid]
         for key in ('chunk', 'offset', 'limit'):
@@ -828,7 +1016,7 @@ def _run_tool(action, run_dir: Path, folder: Path, onto: Path, menu: set[str], c
             if argument is not None:
                 args.append(f'--{key}={argument}')
         proc = _run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto)
-        results.append(_tool_result(kind, ' '.join(args), proc.returncode == 0, proc.stdout + proc.stderr))
+        results.append(result(' '.join(args), proc.returncode == 0, proc.stdout + proc.stderr))
     return results
 
 
@@ -847,21 +1035,40 @@ async def compile_intent(
     docs: list[str | dict[str, Any]] | None = None,
     datasets: list[str | dict[str, Any]] | None = None,
     code_dir: str | Path | dict[str, Any] | None = None,
+    roots: Iterable[str | Path | None] = (),
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     onto = ontology_root(ontology_dir)
     if directory is None:
         raise TypeError('compile_intent requires directory')
     invoke = invoke or default_model_invoke()
-    run = IntentRun(Path(directory).resolve())
+    run = IntentRun(
+        directory,
+        roots=(
+            onto,
+            ontology_dir,
+            task_dir,
+            *_resource_roots(docs or [], include_parent=True),
+            *_resource_roots(datasets or [], include_parent=True),
+            *_resource_roots([code_dir] if code_dir is not None else ()),
+            *roots,
+        ),
+        ontology_dir=onto,
+    )
     run.directory.mkdir(parents=True, exist_ok=True)
-    intent_id = run.directory.name
     run.update(state='running', phase='grounding', rounds=rounds, started=time.time())
-    footage.append_event(
-        run.directory,
-        'intent',
+
+    try:
+        validate_repositories(
+            text_or_input if isinstance(text_or_input, dict) else None,
+            repo=repo,
+            ontology_dir=onto,
+        )
+    except ValueError as exc:
+        return run.fail(f'Grounding failed: {exc}', phase='grounding', task_id=slug)
+
+    run.emit(
         'intent.request',
-        intent_run_id=intent_id,
         task_id=slug,
         mode='compile',
         raw_request=text_or_input,
@@ -869,21 +1076,16 @@ async def compile_intent(
         target=target,
         repo=repo,
         revision=revision,
-        ontology_dir=str(onto),
+        ontology_dir=onto.name,
         max_rounds=rounds,
     )
 
     doc_check = await asyncio.to_thread(doctor, ontology_dir=onto, target=target or DEFAULT_TARGET)
     if not doc_check['ready']:
-        err_msg = 'Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or '')
-        footage.append_event(
-            run.directory, 'intent', 'intent.failed', intent_run_id=intent_id, task_id=slug, phase='doctor', error=err_msg,
-        )
-        return run.update(
-            state='failed',
-            phase=None,
-            error=err_msg,
-            finished=time.time(),
+        return run.fail(
+            'Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or ''),
+            phase='doctor',
+            task_id=slug,
         )
 
     ground_args = ['ground', '--out-dir', str(run.directory), '--ontology', str(onto)]
@@ -898,17 +1100,13 @@ async def compile_intent(
     elif isinstance(text_or_input, str) and text_or_input.strip():
         ground_args.extend(['--text', text_or_input.strip()])
     else:
-        footage.append_event(
-            run.directory,
-            'intent',
-            'intent.failed',
-            intent_run_id=intent_id,
-            task_id=slug,
+        return run.fail(
+            'Intent request text must be non-empty',
+            state='rejected',
             phase='input_validation',
+            task_id=slug,
             outcome='rejected',
-            error='Intent request text must be non-empty',
         )
-        return run.update(state='rejected', phase=None, error='Intent request text must be non-empty', finished=time.time())
 
     if slug:
         ground_args.extend(['--id', slug])
@@ -930,29 +1128,18 @@ async def compile_intent(
                     if hit:
                         field = 'code_dir' if kind == 'code-dir' else f'{kind}s[{index}]'
                         raise ValueError(f'{field}.note contains host path "{hit.group()}". Use its logical resource ID.')
-                    notes[_resource_id(kind, item)] = public_value(note)
+                    notes[_resource_id(kind, item)] = run.scrub(note)
     except ValueError as exc:
-        footage.append_event(run.directory, 'intent', 'intent.failed', intent_run_id=intent_id,
-                             task_id=slug, phase='grounding', error=str(exc))
-        return run.update(state='failed', phase=None, error=str(exc), finished=time.time())
+        return run.fail(str(exc), phase='grounding', task_id=slug)
 
     ground_proc = await asyncio.to_thread(_run_cli, ground_args, onto=onto, timeout=90)
     ground_path = run.directory / 'ground.yaml'
     meta_path = run.directory / 'meta.json'
     if ground_proc.returncode != 0 or not ground_path.is_file():
         raw_err = ((ground_proc.stderr or '') + '\n' + (ground_proc.stdout or '')).strip()
-        _write(run.directory / 'ground-error.txt', raw_err + '\n')
-        err = failure_excerpt(raw_err)
-        footage.append_event(
-            run.directory,
-            'intent',
-            'intent.failed',
-            intent_run_id=intent_id,
-            task_id=slug,
-            phase='grounding',
-            error=f'Grounding failed: {err}',
-        )
-        return run.update(state='failed', phase=None, error=f'Grounding failed: {err}', finished=time.time())
+        run.write_text('ground-error.txt', raw_err + '\n')
+        err = failure_excerpt(run.scrub(raw_err))
+        return run.fail(f'Grounding failed: {err}', phase='grounding', task_id=slug)
 
     meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
     target = meta.get('target') or target or DEFAULT_TARGET
@@ -960,11 +1147,8 @@ async def compile_intent(
     ground_text = ground_path.read_text(encoding='utf-8')
     ground_doc = yaml.safe_load(ground_text) or {}
     ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
-    footage.append_event(
-        run.directory,
-        'intent',
+    run.emit(
         'intent.grounded',
-        intent_run_id=intent_id,
         task_id=request_id,
         request_id=request_id,
         ground_sha256=_sha(ground_text),
@@ -977,11 +1161,8 @@ async def compile_intent(
     candidate_types = select_candidate_types(ground_doc)
     inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
     _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
-    footage.append_event(
-        run.directory,
-        'intent',
+    run.emit(
         'intent.types_inspected',
-        intent_run_id=intent_id,
         task_id=request_id,
         reason='initial_selection',
         inspected_types=list(candidate_types),
@@ -992,12 +1173,12 @@ async def compile_intent(
         'format': 'factory.intent-record/1',
         'request_id': request_id,
         'target': target,
-        'ontology_dir': str(onto),
+        'ontology_dir': onto.name,
         'inspected_types': list(candidate_types),
         'rounds': [],
         'tool_calls': [],
     }
-    _write(run.directory / 'intent-record.json', record)
+    run.save_record(record)
     run.update(request_id=request_id)
 
     feedback: dict[str, Any] | None = None
@@ -1035,9 +1216,11 @@ async def compile_intent(
                     dec_yaml, dec_doc, parse_err = None, None, 'Tool turn limit reached. Return a decision.'
                     break
                 try:
-                    results = await asyncio.to_thread(_run_tool, action, run.directory, folder, onto, menu, turn, candidate_types)
+                    results = await asyncio.to_thread(
+                        _run_tool, action, run.directory, folder, onto, menu, turn, candidate_types, scrub=run.scrub,
+                    )
                 except (OSError, subprocess.TimeoutExpired) as exc:
-                    results = [_tool_result(action[0], action[0], False, public_value(str(exc)))]
+                    results = [_tool_result(action[0], action[0], False, str(exc), scrub=run.scrub)]
                 for call, output in results:
                     call['round'] = number
                     round_calls.append(call)
@@ -1048,25 +1231,21 @@ async def compile_intent(
                     else:
                         note_body = output.strip() or str(call.get('output_preview') or '')
                         _append_tool_context(tool_context, f"## Tool result — {call['kind']} ({call['args_summary']})\n{note_body}")
-                    footage.append_event(run.directory, 'intent', events[call['kind']], intent_run_id=intent_id,
-                                         task_id=request_id, round_num=number, **call)
+                    run.emit(events[call['kind']], task_id=request_id, round_num=number, **call)
                 if action[0] == 'inspect_types' and results[0][0]['ok']:
                     ids = action[1] if isinstance(action[1], list) else [action[1]]
                     candidate_types = list(dict.fromkeys([*candidate_types, *ids]))
                     record['inspected_types'] = candidate_types
-                _write(run.directory / 'intent-record.json', record)
+                run.save_record(record)
         except Exception as exc:
-            err = str(exc) or type(exc).__name__
-            _write(folder / 'result.json', {
+            err = run.scrub(str(exc) or type(exc).__name__)
+            run.save_round_result(number, {
                 'round': number, 'phase': 'model', 'passed': False, 'error': err, 'tool_calls': round_calls,
             })
             record['rounds'].append({'round': number, 'phase': 'model', 'error': err})
-            _write(run.directory / 'intent-record.json', record)
-            footage.append_event(
-                run.directory,
-                'intent',
+            run.save_record(record)
+            run.emit(
                 'intent.round_evaluated',
-                intent_run_id=intent_id,
                 task_id=request_id,
                 round_num=number,
                 prompt_sha256=_sha(prompt),
@@ -1074,37 +1253,24 @@ async def compile_intent(
                 passed=False,
                 error=err,
             )
-            footage.append_event(
-                run.directory,
-                'intent',
-                'intent.failed',
-                intent_run_id=intent_id,
-                task_id=request_id,
-                round_num=number,
-                outcome='failed',
-                error=err,
-            )
-            return run.update(state='failed', phase=None, error=err, finished=time.time())
+            return run.fail(err, task_id=request_id, round_num=number, outcome='failed')
 
         if parse_err or not dec_yaml or not dec_doc:
-            msg = parse_err or 'failed to parse decision.yaml'
-            _write(folder / 'result.json', {
+            msg = run.scrub(parse_err or 'failed to parse decision.yaml')
+            run.save_round_result(number, {
                 'round': number, 'layer': 'parse', 'passed': False, 'errors': msg, 'tool_calls': round_calls,
             })
             record['rounds'].append({'round': number, 'layer': 'parse', 'passed': False, 'errors': msg})
-            _write(run.directory / 'intent-record.json', record)
-            footage.append_event(
-                run.directory,
-                'intent',
+            run.save_record(record)
+            run.emit(
                 'intent.round_evaluated',
-                intent_run_id=intent_id,
                 task_id=request_id,
                 round_num=number,
                 prompt_sha256=_sha(prompt),
                 reply_sha256=_sha(reply_text),
                 layer='parse',
                 passed=False,
-                raw_reply=reply_text[:8000],
+                raw_reply=run.scrub(reply_text)[:8000],
                 findings=msg,
             )
             feedback = {'errors': msg, 'previous_yaml': reply_text}
@@ -1137,11 +1303,8 @@ async def compile_intent(
             inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
             _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
             record['inspected_types'] = list(candidate_types)
-            footage.append_event(
-                run.directory,
-                'intent',
+            run.emit(
                 'intent.types_inspected',
-                intent_run_id=intent_id,
                 task_id=request_id,
                 round_num=number,
                 reason='auto_scope_parts',
@@ -1163,23 +1326,25 @@ async def compile_intent(
         )
         chk_text = chk_p.read_text(encoding='utf-8') if chk_p.is_file() else ''
         if chk_text:
-            _write(folder / 'check.txt', chk_text)
+            run.write_text('check.txt', chk_text)
+            run.write_text(f'rounds/{number}/check.txt', chk_text)
 
         stdout = (ver_proc.stdout or '').strip()
         outputs = [stdout, (ver_proc.stderr or '').strip()]
         if chk_text.strip() and chk_text.strip() not in stdout:
             outputs.append(chk_text.strip())
         combined_out = '\n'.join(filter(None, outputs))
+        clean_out = run.scrub(combined_out)
         if ver_proc.returncode != 0 or not con_p.is_file():
             con_p.unlink(missing_ok=True)
             sht_p.unlink(missing_ok=True)
-            _write(folder / 'result.json', {
+            run.save_round_result(number, {
                 'round': number,
                 'tool_calls': round_calls,
                 'layer': 'verify_16_checks',
                 'passed': False,
                 'returncode': ver_proc.returncode,
-                'errors': combined_out[:8000],
+                'errors': clean_out[:8000],
             })
             record['rounds'].append({
                 'round': number,
@@ -1187,12 +1352,9 @@ async def compile_intent(
                 'passed': False,
                 'returncode': ver_proc.returncode,
             })
-            _write(run.directory / 'intent-record.json', record)
-            footage.append_event(
-                run.directory,
-                'intent',
+            run.save_record(record)
+            run.emit(
                 'intent.round_evaluated',
-                intent_run_id=intent_id,
                 task_id=request_id,
                 round_num=number,
                 prompt_sha256=_sha(prompt),
@@ -1202,10 +1364,10 @@ async def compile_intent(
                 decision_yaml=dec_yaml,
                 decision_doc=dec_doc,
                 returncode=ver_proc.returncode,
-                findings=combined_out[:8000],
+                findings=clean_out[:8000],
             )
-            feedback = {'errors': combined_out, 'previous_yaml': dec_yaml}
-            run.update(last_error=failure_excerpt(combined_out))
+            feedback = {'errors': clean_out, 'previous_yaml': dec_yaml}
+            run.update(last_error=failure_excerpt(clean_out))
             continue
 
         # The compiler's own checks decide whether the contract is valid. Planner intake is a
@@ -1215,7 +1377,7 @@ async def compile_intent(
         record['planner_intake'] = {'round': number, 'accepted': not planner_probs, 'problems': planner_probs}
 
         contract_sha256 = _sha(con_p.read_bytes())
-        _write(folder / 'result.json', {
+        run.save_round_result(number, {
             'round': number,
             'returncode': ver_proc.returncode,
             'tool_calls': round_calls,
@@ -1231,13 +1393,10 @@ async def compile_intent(
             for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
             if (run.directory / name).is_file()
         }
-        _write(run.directory / 'intent-record.json', record)
+        run.save_record(record)
         cid = req.input_id(contract_doc)
-        footage.append_event(
-            run.directory,
-            'intent',
+        run.emit(
             'intent.round_evaluated',
-            intent_run_id=intent_id,
             task_id=cid,
             round_num=number,
             prompt_sha256=_sha(prompt),
@@ -1249,11 +1408,8 @@ async def compile_intent(
             findings=chk_text,
             contract_sha256=contract_sha256,
         )
-        footage.append_event(
-            run.directory,
-            'intent',
+        run.emit(
             'intent.completed',
-            intent_run_id=intent_id,
             task_id=cid,
             round_num=number,
             outcome='accepted',
@@ -1278,23 +1434,12 @@ async def compile_intent(
         )
 
     record['outcome'] = 'failed'
-    _write(run.directory / 'intent-record.json', record)
-    fail_err = f'Intent compilation did not pass all 16 checks in {rounds} rounds'
-    footage.append_event(
-        run.directory,
-        'intent',
-        'intent.failed',
-        intent_run_id=intent_id,
+    run.save_record(record)
+    return run.fail(
+        f'Intent compilation did not pass all 16 checks in {rounds} rounds',
         task_id=request_id,
         round_num=rounds,
         outcome='failed',
-        error=fail_err,
-    )
-    return run.update(
-        state='failed',
-        phase=None,
-        error=fail_err,
-        finished=time.time(),
     )
 
 

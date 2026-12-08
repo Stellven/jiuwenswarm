@@ -18,10 +18,14 @@ import sys
 import jsonschema
 import yaml
 
-_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
-
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REFS_DIR = SCRIPT_DIR.parent / 'references'
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from repo_policy import is_scp_repository
+
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 
 def host_path_pattern(rules):
@@ -1028,17 +1032,26 @@ def main():
     repository = re.escape(c['subject']['engine']['repository'])
     repo_reference = re.compile(r'(?<![\w/.-])' + repository + r'(?![\w/#?-]|\.\w)')
     engine_reference = re.compile(r'(?<![\w./-])' + re.escape(engine_name) + r'(?![\w-])')
+    scp_repo_pointers = frozenset({'/subject/engine/repository', '/workspace_resources/code_dir/origin_url'})
     for path, text in strings(c, include_keys=True):
-        hit = host_path.search(text)
-        if hit:
-            bad('FORBIDDEN', path, f'holds a host path: "{hit.group()}"')
+        is_scp_field = path in scp_repo_pointers and is_scp_repository(text)
+        if not is_scp_field:
+            hit = host_path.search(text)
+            if hit:
+                bad('FORBIDDEN', path, f'holds a host path: "{hit.group()}"')
         if verbatim.fullmatch(path):
             continue
         without_repo = repo_reference.sub('', text)
         if (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
             continue
         for rule in checks['forbidden_in_a_contract']:
-            if rule['id'] == 'host_path' or (rule['id'] == 'link' and path == '/workspace_resources/code_dir/origin_url'):
+            if (
+                rule['id'] == 'host_path'
+                or (
+                    path == '/workspace_resources/code_dir/origin_url'
+                    and (rule['id'] == 'link' or (rule['id'] == 'source_file' and is_scp_field))
+                )
+            ):
                 continue
             value = text
             if rule['id'] == 'link':

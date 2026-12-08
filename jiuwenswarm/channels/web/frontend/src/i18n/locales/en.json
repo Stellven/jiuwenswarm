@@ -5441,7 +5441,13 @@
       "history": "Compiled Intent Runs",
       "empty": "No intent compilations yet. Choose a preset or enter a request to compile.",
       "zeroFindings": "check_core.py · 0 findings",
+      "schemaOnly": "Schema check only · 16 checks not re-run",
+      "handoffVerifiedTitle": "schema: intent.contract/2 · Verified & Ready for Stage 2 Formal Planner",
+      "handoffVerifiedSubtitle": "16/16 ontology & contract checks passed with zero findings.",
+      "handoffSchemaOnlyTitle": "schema: intent.contract/2 · Schema-checked only (ready for Stage 2 Formal Planner)",
+      "handoffSchemaOnlySubtitle": "Matches contract.schema.json; 16 ontology & contract checks were not re-run.",
       "plannerReady": "Planner Intake · Valid intent.contract/2",
+      "plannerIncompatible": "Planner Incompatible",
       "continueToPlanner": "Continue to Planner →",
       "downloadYaml": "Download contract.yaml",
       "tabs": {
