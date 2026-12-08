@@ -35,16 +35,18 @@ offer the same methods.
 """
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import threading
 
-from .blobstore import BlobError, BlobStore
+from .blobstore import BlobError, BlobStore, _fsync_dir
 
 FORMAT = 'factory.lab-mailbox/1'
 MESSAGE = 'factory.lab-message/1'
@@ -69,6 +71,10 @@ BLOCK = 1 << 20
 
 class MailboxError(ValueError):
     pass
+
+
+class QueueClaimError(MailboxError):
+    """Another consumer or a preparation hold prevented this claim."""
 
 
 def now():
@@ -164,6 +170,15 @@ def fold(request_id, messages, invalid=()):
 def request_published(thread):
     """The sender posts this message after transferring the sealed payload."""
     return any(m['sender'] == 'factory' and m['type'] == 'request' for m in thread['messages'])
+
+
+def check_report_destination(request_id, package, body):
+    """Reject a report explicitly addressed to another delivery before consuming this one's slot."""
+    expected = {'request_id': request_id, 'package_id': package.get('package_id'),
+                'lab_task_id': (package.get('lab_task') or {}).get('lab_task_id')}
+    for key, value in expected.items():
+        if key in body and body[key] != value:
+            raise MailboxError(f'Report {key} differs from the originating delivery')
 
 
 def check_message(sender, kind, body, thread):
@@ -284,6 +299,121 @@ class Mailbox:
             found.append((posted['at'], mtime_ns, request_id))
         found.sort()
         return [request_id for _, _, request_id in found]
+
+    @contextmanager
+    def _queue_transaction(self):
+        # This database belongs to the receiving mailbox. Its transaction serializes
+        # publication/claim decisions across processes as well as HTTP threads.
+        self.root.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.root / 'delivery-queue.sqlite', timeout=30)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('PRAGMA user_version').fetchone()[0] == 0:
+                db.execute("""CREATE TABLE deliveries (
+                    receipt_sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL,
+                    package_id TEXT, origin TEXT NOT NULL,
+                    readiness TEXT NOT NULL DEFAULT 'ready', reason TEXT NOT NULL DEFAULT '')""")
+                db.execute('CREATE TABLE publishing (request_id TEXT PRIMARY KEY)')
+                self._recover_deliveries(db, scan=True)
+                db.execute('PRAGMA user_version=1')
+            yield db
+
+    def _record_delivery(self, db, request_id):
+        # A damaged legacy package remains visible for inspection via the normal
+        # request interface; missing metadata must not poison other deliveries.
+        package_id, origin = None, '{}'
+        try:
+            package = self.package(request_id)
+            if isinstance(package, dict):
+                if isinstance(package.get('package_id'), str):
+                    package_id = package['package_id'].encode('utf-8').decode('utf-8')
+                if isinstance(package.get('origin'), dict):
+                    origin = json.dumps(package['origin'], allow_nan=False)
+        except (OSError, ValueError):
+            pass  # Missing or malformed metadata does not prevent the other rows being read.
+        db.execute('INSERT INTO deliveries(request_id, package_id, origin) VALUES (?, ?, ?)',
+                   (request_id, package_id, origin))
+        db.execute('DELETE FROM publishing WHERE request_id = ?', (request_id,))
+
+    def _recover_deliveries(self, db, *, scan=False):
+        # A committed publication intent precedes message installation, so a crash
+        # before the queue transaction commits is recoverable without scanning the
+        # entire mailbox on each send. Directory sync imports are discovered on poll.
+        if scan:
+            known = {row[0] for row in db.execute('SELECT request_id FROM deliveries')}
+            directory = self.root / 'requests'
+            paths = directory.iterdir() if directory.is_dir() else ()
+            candidates = (p.name for p in paths if REQUEST_ID.fullmatch(p.name) and p.name not in known)
+        else:
+            candidates = (row[0] for row in db.execute('SELECT request_id FROM publishing'))
+        missing = []
+        for request_id in candidates:
+            try:
+                if not (self._dir(request_id) / 'package.json').is_file():
+                    continue
+                message = self.latest(request_id, 'request')
+            except (OSError, ValueError, TypeError):
+                continue  # One unreadable directory must not block unrelated work.
+            if message:
+                missing.append((message['at'], request_id))
+        # Only historical directory-only messages lack a receiver-issued sequence.
+        for _, request_id in sorted(missing):
+            self._record_delivery(db, request_id)
+
+    @staticmethod
+    def _delivery_row(row, thread):
+        delivery = dict(dict(row), origin=json.loads(row['origin']), state=thread['state'],
+                        open_questions=thread['open_questions'])
+        body = next(m['body'] for m in thread['messages'] if m['type'] == 'request')
+        if 'lab_profile' in body and (body['lab_profile'] is None or isinstance(body['lab_profile'], str)):
+            delivery['lab_profile'] = body['lab_profile']
+        return delivery
+
+    def delivery_receipt(self, request_id):
+        """Read the committed queue receipt for an acknowledged publication."""
+        with self._queue_transaction() as db:
+            row = db.execute('SELECT * FROM deliveries WHERE request_id = ?', (request_id,)).fetchone()
+        if row is not None:
+            thread = self.thread(request_id)
+            if request_published(thread):
+                return self._delivery_row(row, thread)
+        return None
+
+    def delivery_queue(self):
+        """Published deliveries in durable receiver order, with their current thread state."""
+        with self._queue_transaction() as db:
+            self._recover_deliveries(db, scan=True)
+            rows = list(db.execute('SELECT * FROM deliveries ORDER BY receipt_sequence'))
+        result = []
+        for row in rows:
+            try:
+                thread = self.thread(row['request_id'])
+            except (OSError, ValueError, TypeError):
+                continue
+            if request_published(thread):
+                result.append(self._delivery_row(row, thread))
+        return result
+
+    def set_delivery_readiness(self, request_id, ready, reason=''):
+        """Hold or release a published delivery before an Agent claims it."""
+        self._dir(request_id)
+        if type(ready) is not bool or not isinstance(reason, str) or len(reason) > 500:
+            raise MailboxError('Readiness needs a boolean ready and a reason of at most 500 characters')
+        if not ready and not reason.strip():
+            raise MailboxError('A preparation hold requires a reason')
+        with self._queue_transaction() as db:
+            thread = self.thread(request_id)
+            if not request_published(thread) or thread['state'] != 'requested':
+                raise MailboxError('Only a published, unclaimed request can change preparation readiness')
+            row = db.execute('SELECT * FROM deliveries WHERE request_id = ?', (request_id,)).fetchone()
+            if row is None:
+                self._recover_deliveries(db, scan=True)
+            db.execute('UPDATE deliveries SET readiness = ?, reason = ? WHERE request_id = ?',
+                       ('ready' if ready else 'waiting_prep', reason, request_id))
+            row = db.execute('SELECT * FROM deliveries WHERE request_id = ?', (request_id,)).fetchone()
+            if row is None:
+                raise MailboxError('Unknown lab request')
+            return self._delivery_row(row, thread)
 
     # ---- writing ----------------------------------------------------------------------
     def open_request(self, request_id, package):
@@ -525,11 +655,49 @@ class Mailbox:
 
     def post(self, request_id, sender, kind, body=None, files=()):
         """Append one message and return it. Checks the sender, the state and the files first."""
-        check_message(sender, kind, body, self.thread(request_id))
+        directory = self._dir(request_id)
+        files = tuple(files)
+        publication = sender == 'factory' and kind == 'request'
+        if publication and (directory / 'package.json').is_file():
+            with self._queue_transaction() as db:
+                # Leave recovery intents only for an admissible, fully staged send.
+                check_message(sender, kind, body, self.thread(request_id))
+                self._check_post_files(request_id, files)
+                canonical(dict(body=body, files=files)).encode('utf-8')
+                db.execute('''INSERT OR IGNORE INTO publishing(request_id)
+                              SELECT ? WHERE NOT EXISTS (SELECT 1 FROM deliveries WHERE request_id = ?)''',
+                           (request_id, request_id))
+        with self._queue_transaction() as db:
+            thread = self.thread(request_id)
+            if sender == 'lab' and kind == 'accepted' and request_published(thread):
+                prior_claim = any(m['type'] == 'accepted' for m in thread['messages'])
+                if prior_claim or thread['state'] not in LAB_TRANSITIONS['accepted'][0]:
+                    raise QueueClaimError(f"A lab cannot send accepted while the request is {thread['state']}")
+                row = db.execute('SELECT readiness FROM deliveries WHERE request_id = ?', (request_id,)).fetchone()
+                if row is not None and row['readiness'] == 'waiting_prep':
+                    raise QueueClaimError('Delivery is waiting for preparation')
+            check_message(sender, kind, body, thread)
+            if kind == 'report' and body and body.keys() & {'request_id', 'package_id', 'lab_task_id'}:
+                check_report_destination(request_id, self.package(request_id), body)
+            if publication:
+                self._recover_deliveries(db)
+            message = self._append(request_id, sender, kind, body, files)
+            if publication and (directory / 'package.json').is_file():
+                # Persist the new message link and its directory entries before
+                # acknowledging the receiver's SQLite receipt.
+                for parent in (directory / 'messages', directory, directory.parent, self.root):
+                    _fsync_dir(parent)
+                self._record_delivery(db, request_id)
+            return message
+
+    def _check_post_files(self, request_id, files):
         for reference in files:
             check_reference(reference)
             if self.file_size(request_id, reference['sha256']) != reference['size']:
                 raise MailboxError(f'File {reference["name"]!r} is not uploaded to this request')
+
+    def _append(self, request_id, sender, kind, body, files):
+        self._check_post_files(request_id, files)
         directory = self._dir(request_id) / 'messages'
         for _ in range(1000):
             seq = 1 + max((int(m.group(2)) for m in map(NAME.match, os.listdir(directory))
@@ -567,10 +735,11 @@ class Mailbox:
             try:
                 message = json.loads((directory / name).read_text(encoding='utf-8'))
                 sender, seq = match.group(1), int(match.group(2))
-                if (message.get('schema') != MESSAGE or message.get('request_id') != request_id
+                if (not isinstance(message, dict) or not isinstance(message.get('at'), str)
+                        or message.get('schema') != MESSAGE or message.get('request_id') != request_id
                         or message.get('sender') != sender or message.get('seq') != seq
                         or message.get('id') != f'{sender}-{seq:06d}'
-                        or message.get('type') not in SENDERS[sender]
+                        or not isinstance(message.get('type'), str) or message['type'] not in SENDERS[sender]
                         or not isinstance(message.get('body'), dict) or not isinstance(message.get('files'), list)):
                     raise ValueError('fields do not match the file name or the message format')
                 good.append(message)

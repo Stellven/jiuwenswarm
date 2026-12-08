@@ -73,6 +73,22 @@ The mailbox (`lab_mailbox.py`) is a directory, by default `$FACTORY_HOME/lab-mai
 - **Each side only creates its own files** (`factory-000001.json`, `lab-000001.json`) and never rewrites one. A message appears only when complete. So the directory can be synced both ways between machines with `rsync` or `scp` without conflicts. A lab off the factory machine needs only the directory.
 - **Malformed files and out-of-order messages are listed and ignored**, never folded into the state.
 
+### Waiting deliveries
+
+The receiving mailbox assigns a receipt sequence when the Factory publishes a request. Uploading a package or some of its files does not reserve a place. Retrying the same published request keeps its original place. The queue spans Factory tasks in that mailbox and retains the request ID, package ID and Factory origin. A delivery can be waiting here while the Spark runs another command. The separate Lab `accepted` message identifies the worker that claimed it.
+
+```bash
+jiuwenswarm-factory lab-agent queue
+jiuwenswarm-factory lab-agent hold <request-id> --reason "Waiting for the staged weights"
+jiuwenswarm-factory lab-agent release <request-id>
+```
+
+`queue` lists pending deliveries in receipt order and shows the reason for a prep hold. The hold and its position survive a mailbox restart. A command worker finishes its active claim and then takes the oldest ready request compatible with its configured `--profile`. Releasing a hold keeps the original receipt sequence. Concurrent command pollers for one target must share its Lab name and work directory. The HTTP equivalents are `GET /v1/queue` for the ledger and the Lab-authenticated `PUT /v1/requests/<request-id>/readiness` for hold or release. Use the original request ID for status, cancellation, reports and follow-up questions.
+
+Keep `delivery-queue.sqlite` with the receiving mailbox and include it in mailbox backups. If mirroring request directories, sync the immutable request files and keep the queue database local to its receiver. On its first read, the receiver imports previously published requests using their recorded publication times and breaks ties by request ID. New publications receive a sequence directly from the receiver.
+
+A Spark worker started with an operator binding follows only the request named in that binding. It waits through a preparation hold and resumes that request after release. A place in the queue grants no additional execution permissions.
+
 ### Over HTTP
 
 For a lab on another machine, serve the mailbox (`lab_http.py`):
@@ -186,6 +202,10 @@ The workload supervisor can run the following inside the approved private runtim
 ### Retrieve the complete technical report
 
 On the Manager host, use the existing Factory home, task ID and Lab request ID. Give the exporter a new directory under an existing parent.
+
+Keep the request ID returned by each `send`, including when one task sends several candidate patches. To collect a result, call `LabManager.report(task_id, request_id)` in the originating Factory store. The publication receipt identifies the sealed package for that request. For a source candidate, the package records the exact Git tree under its source subject. Reports can arrive in a different order from publication. Recollecting the same return reuses its stored observation.
+
+The `<request-id>:request` observation records publication and survives a failed evaluation. The separate `<request-id>:report` observation records Manager validation and the experimental verdict. For example, a valid report can establish that the candidate failed its required test.
 
 ```bash
 python -m jiuwenswarm.factory.lab_report_custody \

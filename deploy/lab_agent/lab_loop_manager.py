@@ -7,6 +7,7 @@ Provides BOTH:
    transparently across N DGX Sparks defined in sparks.json:
      GET  /v1/health
      GET  /v1/requests
+     GET  /v1/queue
      GET/PUT  /v1/requests/<id>/package
      GET/POST /v1/requests/<id>/messages
      HEAD/GET/PUT /v1/requests/<id>/files/<sha256>
@@ -40,11 +41,12 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from jiuwenswarm.factory.blobstore import _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
-from jiuwenswarm.factory.lab_agent import LabAgent
+from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
-from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox, read_token
+from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, request_id_for
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
@@ -521,6 +523,7 @@ class NSparkLabManager:
 
         self.runs: dict[str, dict] = {}
         self.req_to_target: dict[str, str] = {}
+        self.delivery_views: dict[str, dict] = {}
         self._load_state()
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
@@ -530,14 +533,17 @@ class NSparkLabManager:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
             self.runs = data.get("runs", {})
             self.req_to_target = data.get("req_to_target", {})
+            self.delivery_views = data.get("delivery_views", {})
 
     def _save_state(self):
         tmp = self.state_file.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as output:
-            json.dump({"runs": self.runs, "req_to_target": self.req_to_target}, output)
+            json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
+                       "delivery_views": self.delivery_views}, output)
             output.flush()
             os.fsync(output.fileno())
         tmp.replace(self.state_file)
+        _fsync_dir(self.state_file.parent)
 
     def enabled_target_ids(self) -> list[str]:
         return [tid for tid, cfg in self.targets_cfg.items() if cfg.get("enabled")]
@@ -565,21 +571,23 @@ class NSparkLabManager:
         return RemoteMailbox(cfg["mailbox_url"], token=token, cache=cache_dir)
 
     def _select_target_for_package(self, package: dict) -> str:
-        """Pick an enabled Spark target matching profile/affinity/team, preferring ready targets."""
-        contract_doc = (package.get("contract") or {}).get("document") or {}
-        req_profile = ((contract_doc.get("target") or {}).get("profile")) or None
+        contract_doc = package["contract"]["document"]
         ext = (contract_doc.get("extensions") or {}).get("factory.lab-control") or {}
-        affinity = ext.get("target_affinity")
-        team_id = ext.get("team_id")
+        return self._select_target(profile=lab_profile(package), affinity=ext.get("target_affinity"),
+                                   team_id=ext.get("team_id"))
 
+    def _select_target(self, *, profile: str | None = None, affinity: str | None = None,
+                       team_id: str | None = None) -> str:
+        """Keep requested profiles mandatory and prefer affinity, team and readiness within them."""
         with self._lock:
-            enabled = self.enabled_target_ids()
-            if affinity and affinity in enabled:
-                return affinity
             candidates = [
-                tid for tid in enabled
-                if not req_profile or self.targets_cfg[tid].get("profile") == req_profile
-            ] or enabled
+                tid for tid in self.enabled_target_ids()
+                if profile is None or self.targets_cfg[tid].get("profile", "spark-gb10") == profile
+            ]
+            if not candidates:
+                raise ValueError(f"No enabled Spark target supports Lab profile {profile!r}")
+            if affinity in candidates:
+                return affinity
             if team_id:
                 team_matches = [tid for tid in candidates if self.targets_cfg[tid].get("team_id") == team_id]
                 if team_matches:
@@ -663,6 +671,73 @@ class NSparkLabManager:
         with self._lock:
             self._save_state()
         return {"requests": merged}
+
+    def _remember_deliveries(self, target_id: str, rows: list[dict], through: int):
+        """Persist pending rows while holding the gateway state lock."""
+        view = dict(pending=[row for row in rows if row["state"] not in TERMINAL], through=through)
+        previous = self.delivery_views.get(target_id)
+        if view == previous:
+            return
+        self.delivery_views[target_id] = view
+        try:
+            self._save_state()
+        except OSError:
+            if previous is None:
+                self.delivery_views.pop(target_id, None)
+            else:
+                self.delivery_views[target_id] = previous
+            raise
+
+    def _remember_publication(self, target_id: str, request_id: str, header: str):
+        try:
+            row = json.loads(header)
+        except ValueError:
+            return
+        if (not isinstance(row, dict) or row.get("request_id") != request_id
+                or type(row.get("receipt_sequence")) is not int or not isinstance(row.get("state"), str)):
+            return
+        with self._lock:
+            view = self.delivery_views.get(target_id, {})
+            rows, through = view.get("pending", []), view.get("through", 0)
+            # A live poll may already have observed this publication finish before its acknowledgement arrived.
+            if row["receipt_sequence"] > through and all(current["request_id"] != request_id for current in rows):
+                ordered = sorted([*rows, row], key=lambda item: item["receipt_sequence"])
+                self._remember_deliveries(target_id, ordered, through)
+
+    def list_delivery_queue(self, target_id: str | None = None) -> dict:
+        enabled = self.enabled_target_ids()
+        with self._lock:
+            targets = [tid for tid in self.targets_cfg
+                       if tid in enabled or self.delivery_views.get(tid, {}).get("pending")]
+        if target_id is not None:
+            if target_id not in targets:
+                raise ValueError(f"Unknown or disabled target {target_id!r}")
+            targets = [target_id]
+        deliveries, unavailable = [], []
+        for tid in targets:
+            with self._lock:
+                previous = self.delivery_views.get(tid)
+            rows = None
+            try:
+                if tid in enabled:
+                    mailbox = self._mailbox(tid, "factory")
+                    mailbox.timeout_s, mailbox.retries = 3.0, 1
+                    rows = mailbox.delivery_queue()
+            except (OSError, ValueError, MailboxError, NotImplementedError):
+                pass
+            if rows is None:
+                unavailable.append(tid)
+                with self._lock:
+                    deliveries.extend(dict(row, target_id=tid, stale=True)
+                                      for row in self.delivery_views.get(tid, {}).get("pending", []))
+            else:
+                with self._lock:
+                    # A successful publication or newer poll may have updated the view in flight.
+                    if self.delivery_views.get(tid) is previous:
+                        through = max((row["receipt_sequence"] for row in rows), default=0)
+                        self._remember_deliveries(tid, rows, through)
+                deliveries.extend(dict(row, target_id=tid) for row in rows)
+        return dict(deliveries=deliveries, unavailable_targets=unavailable)
 
     def probe_target(self, target_id: str) -> dict:
         cfg = self.targets_cfg[target_id]
@@ -789,9 +864,7 @@ class NSparkLabManager:
                 contract_id = payload.get("contract_id") or task_id
                 if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
                     raise ValueError("The experiment task or contract id is already in use")
-                target_id = self._select_target_for_package({"contract": {"document": {"extensions": {
-                    "factory.lab-control": {"target_affinity": payload.get("target_affinity"), "team_id": team_id}
-                }}}})
+                target_id = self._select_target(affinity=payload.get("target_affinity"), team_id=team_id)
                 self.runs[run_id] = dict(run_id=run_id, task_id=task_id, contract_id=contract_id,
                     factory_run_id=factory_run_id(str(self.factory_home), task_id),
                     target_id=target_id, team_id=team_id, purpose=purpose, idem_key=idem_key,
@@ -889,7 +962,7 @@ class NSparkLabManager:
             if not record.get("package_id"):
                 self._prepare(record, store, mgr)
                 record = self.run(run_id)
-            sent = mgr.send(task_id, record["package_id"], record["idem_key"])
+            mgr.send(task_id, record["package_id"], record["idem_key"])
         # Even if Spark ran fast enough to report during publication, leave result
         # collection to the independent collector.
         self._update_run(run_id, state="requested", error=None)
@@ -1025,7 +1098,8 @@ def make_handler(manager: NSparkLabManager):
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
 
-        def _proxy_stream(self, target_id: str, role: str, method: str, path_and_query: str, preloaded_body: bytes | None = None):
+        def _proxy_stream(self, target_id: str, role: str, method: str, path_and_query: str,
+                          preloaded_body: bytes | None = None, receipt_request_id: str | None = None):
             conn, base = manager._upstream_connection(target_id)
             try:
                 tok = manager._target_token(target_id, role)
@@ -1058,6 +1132,10 @@ def make_handler(manager: NSparkLabManager):
                         conn.request(method, base + path_and_query, headers=fwd_headers)
 
                 resp = conn.getresponse()
+                if receipt_request_id is not None and resp.status == 201:
+                    receipt = resp.getheader(DELIVERY_RECEIPT_HEADER)
+                    if receipt is not None:
+                        manager._remember_publication(target_id, receipt_request_id, receipt)
                 self.send_response(resp.status)
                 for h in ("Content-Type", "Content-Length", "Accept-Ranges", "Content-Range", "X-Partial-Size"):
                     val = resp.getheader(h)
@@ -1106,7 +1184,8 @@ def make_handler(manager: NSparkLabManager):
             if not tid:
                 self._send_json(404, {"error": f"Unknown request {request_id}"})
                 return
-            self._proxy_stream(tid, role, method, path_and_query)
+            receipt_request_id = request_id if role == "factory" and method == "POST" and what == "messages" else None
+            self._proxy_stream(tid, role, method, path_and_query, receipt_request_id=receipt_request_id)
 
         def _dispatch(self, method: str):
             parsed = urllib.parse.urlsplit(self.path)
@@ -1138,6 +1217,15 @@ def make_handler(manager: NSparkLabManager):
                         self._send_json(401, {"error": "A valid bearer token is required"})
                         return
                     self._send_json(200, manager.list_all_requests(role))
+                    return
+
+                if path == "/v1/queue" and method == "GET":
+                    role = manager.auth_role(self.headers.get("Authorization", ""))
+                    if role != "factory":
+                        self._send_json(401 if role is None else 403, {"error": "A Factory bearer token is required"})
+                        return
+                    target_id = urllib.parse.parse_qs(parsed.query).get("target_id", [None])[-1]
+                    self._send_json(200, manager.list_delivery_queue(target_id))
                     return
 
                 m = M2_REQ_ROUTE.fullmatch(path)

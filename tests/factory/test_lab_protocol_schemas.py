@@ -1,5 +1,6 @@
 """Validate sealed lab packages and messages produced by the protocol clients."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -66,9 +67,12 @@ def test_lab_protocol_schemas(store, tmp_path, validators):
     samples.write_text('[50.0, 49.0]', encoding='utf-8')
     agent.answer(request, question, 'Samples attached.', data=dict(repeats=2), files={'samples': samples})
     assert manager.reply('lt', request, question)['state'] == 'answered'
-    agent.report(request, good_report(), files={'samples': samples})
+    report_message = agent.report(request, good_report(), files={'samples': samples})
     recorded = manager.report('lt', request)
     assert recorded['valid'], recorded['problems']
+    report_bytes = store.artifact_bytes('lt', recorded['report_artifact_id'])
+    diagnosis = agent.request_diagnosis(request, 'a' * 24, hashlib.sha256(report_bytes).hexdigest(),
+                                        'What explains the observed latency?')
 
     agent.reject(send('reject'), 'Lab unavailable.')
     agent.fail(send('fail'), 'Measurement failed.', problems=['Device unavailable.'])
@@ -99,3 +103,10 @@ def test_lab_protocol_schemas(store, tmp_path, validators):
     del broken_message['body']['question']
     with pytest.raises(ValidationError):
         message_validator.validate(broken_message)
+
+    for field, value in (('run_id', 'invalid'), ('report_sha256', 'not-a-digest'),
+                         ('question', '  '), ('question', 'x' * 601)):
+        with pytest.raises(ValidationError):
+            message_validator.validate(dict(diagnosis, body=dict(diagnosis['body'], **{field: value})))
+    with pytest.raises(ValidationError):
+        message_validator.validate(dict(diagnosis, files=report_message['files']))

@@ -20,6 +20,11 @@ def _stored_receipt(manager, task, rid):
         if status.get('report') is None:
             return status, None
         observation = store.read(task, status['evidence_id'])
+    return read_received_report(store, task, rid, observation)
+
+
+def read_received_report(store, task, rid, observation):
+    """Read the verified stored envelope linked by this Manager observation."""
     aid = rid + ':report.json'
     values = observation['values']
     if observation['kind'] != 'lab_report' or values['request_id'] != rid or aid not in observation['source_artifacts']:

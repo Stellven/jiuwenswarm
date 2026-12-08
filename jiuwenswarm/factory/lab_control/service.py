@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import wraps
+import json
 import sqlite3
 import subprocess
 from threading import RLock
 
 from ..lab_mailbox import MailboxError, TERMINAL
-from ..store import FactoryError, PersistenceFailed
+from ..lab_manager import delivery_report_message
+from ..store import FactoryError, PersistenceFailed, ScopeDenied
 from .history import canonical, compatibility_problems, digest, record_ingest
 from .interfaces import CandidateLifecycleSignal, CodeReadySignal, ControlError, LabFeedback, LoopTestRequest, identifier
 from .lifecycle import LifecycleController, emit_directive
@@ -362,11 +364,16 @@ class LabControl:
                         state=_cleanup_state(run), problems=run.get('verification_problems', []))
         manager = self.managers[run['target_id']]
         thread = manager.mailbox.thread(run['request_id'])
+        if thread.get('request_id') != run['request_id']:
+            raise ScopeDenied('Mailbox returned a thread for another delivery')
         if thread['state'] != 'reported':
             raise ControlError('REPORT_NOT_READY', 'No final report; retain lease until a report or explicit failure cleanup')
+        # Enter collection only for this run's published candidate. Once it
+        # starts, an interrupted evidence transfer keeps the lease collecting.
+        package = manager._package_for(run['task_id'], run['request_id'], delivered=True)
+        delivery_report_message(run['request_id'], package, thread)
         target = self.registry.snapshot(run['target_id'])
-        owns_lease = target['run_id'] == run_id
-        if owns_lease:
+        if target['run_id'] == run_id:
             state = target['state']
             if state == 'admitting_building':
                 self.registry.transition(run['target_id'], run_id, 'running')
@@ -380,8 +387,8 @@ class LabControl:
                                                 version_id=run['version_id'], request=run['request'],
                                                 plan=run['lab_task']['extensions']['factory.lab-control'],
                                                 expected_image_digest=self.lifecycle.current_image(run['version_id']))
-            except (OSError, MailboxError, PersistenceFailed):
-                raise  # Keep the lease and allow collection to retry an interrupted transfer or write.
+            except (OSError, MailboxError, PersistenceFailed, ScopeDenied):
+                raise  # Keep the lease for the original report or a retried transfer.
             except sqlite3.OperationalError as exc:
                 raise ControlError('COLLECTION_UNAVAILABLE', str(exc)) from exc
             except Exception as exc:
@@ -396,9 +403,8 @@ class LabControl:
                 self.verifier.last_problems = [reason]
             run['verification_problems'] = list(self.verifier.last_problems)
         run['feedback'], run['failure_class'] = feedback, feedback['failure_class']
-        report = next((m['body'] for m in thread['messages']
-                       if m['type'] == 'report' and m['id'] not in {row['id'] for row in thread['ignored']}), {})
         if feedback['report_validity'] == 'valid':
+            report = json.loads(manager.store.artifact_bytes(run['task_id'], run['request_id'] + ':report.json'))['body']
             image_digest = reported_candidate_image(report)
             if image_digest:
                 self.lifecycle.register_candidate(run['version_id'], run['target_id'], image_digest)
