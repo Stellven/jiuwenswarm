@@ -1,0 +1,13 @@
+[Unit]
+Description=Accept enrolled RSI capsule proposals
+
+[Socket]
+ListenStream=%t/rsi-cc-submit/submit.sock
+Accept=yes
+DirectoryMode=0700
+SocketMode=0600
+RemoveOnStop=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

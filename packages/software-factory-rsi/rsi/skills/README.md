@@ -35,3 +35,5 @@ The first three lines are fixed, because the loader checks them. Everything afte
 The CLI pins release 3 of the nine loop skills in new workspaces. Release 3 uses [observe v3](observe.v3.md) for comparable development measurements and the five opportunity-opening conditions. The other eight skills use their v2 files. Previously initialized workspaces retain their recorded release. Workspaces created before release tracking use release 1. Sessions retain exact references to their skill content. Library callers can request releases 1, 2 or 3 with `loadSkills({version})`. The library default is release 1.
 
 The three policy drafts `propose-contract-change`, `amend-policy`, and `improve-rsi` are included as reference material. The nine-skill loader does not dispatch them.
+
+The [request-cc skill](request-cc.v1.md) guides the enrolled M2 capsule-request operation. Its digest is recorded with the proposal and its text is included in autonomous diagnosis only for an enrolled Factory run. It has its own revision independent of the nine loop skills.

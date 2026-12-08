@@ -1,9 +1,9 @@
 {
-  "01-scope.md": "72fd3a691745d1be79f7ecbdd3c5baf0e65b3f7168ac254aebdfa590bfcd3fd0",
+  "01-scope.md": "4f1458ea0d43e4bf0a08cf56be160ba54c539adc7139f616f1513f64911044b0",
   "02-evidence-and-triggers.md": "9636ac9c5994d2b67d420a7e6b08a96832d007c4a76dd333567e6f6945dad1b6",
   "03-diagnosis.md": "c579e9df9c9916a7bf0206a56e88937ef67735f74514e1f52de0198b1ecdd3d7",
   "04-experiments.md": "0809a2aa9ba8cd71712f52fad3158c850b7386eb821ba1aac181c00283baf0f8",
-  "05-changes.md": "da6e703bff8abc2a0c950b709217a96eb7815813d6b8e7f737b03349f10025ab",
+  "05-changes.md": "2b8ee5aa647962d4efa0a661e411df4e44593bd5cc6a9bf3483917c15a8488ff",
   "06-qualification-and-promotion.md": "4a597cfaf8007b01ce7ca9cb5629cee9650ca78fb33bd866e41cd4bfdd330e5c",
   "07-onboarding.md": "1e066e77564695b63dfa4f1bcce00ab1ca63395cf825723c32d26bdcd92eb703",
   "08-improving-rsi.md": "dffdb43f25f8e34e4234e6711bc28b07a5cef2a10e7aa1f38c06749522a96a55",
@@ -31,5 +31,6 @@
   "rsi/skills/observe.v3.md": "ba9beb48a4420d3a719ee09a21cf009c013a101b9790bfc13e94b641c5c018ea",
   "rsi/skills/propose-contract-change.v1.md": "a513086d7d3bb149650ef91860c36328ea132bace115b2356114d822a45854d2",
   "rsi/skills/record.v1.md": "c42d11e382bf5cb559d4788aa1898a1c19ed7befca208cfa6b2e2a72b0072cf7",
-  "rsi/skills/record.v2.md": "2e32c846a61e1e4e3def59cacf9129f558ce76b6a43fda05ea182947174d8ffb"
+  "rsi/skills/record.v2.md": "2e32c846a61e1e4e3def59cacf9129f558ce76b6a43fda05ea182947174d8ffb",
+  "rsi/skills/request-cc.v1.md": "8d0a1a65bb52b602ac50b7c4c5bdde44b4b94d0a344d7140f98d308635770fa0"
 }

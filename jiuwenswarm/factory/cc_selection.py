@@ -63,6 +63,10 @@ def admit_policy(store: Store, task_id, request_id, release, capabilities, requi
 
 def _candidate(store, task_id, request_id, request, policy_id, verification_ids):
     from . import cc_factory
+    if request.get('rsi_proposal_id'):
+        from .rsi_cc_requests import patch_proposal
+        if patch_proposal(store, task_id, request) and policy_id != cc_factory.PATCH_POLICY:
+            raise ValueError('This request requires qualification of the exact RSI patch')
     if policy_id in cc_factory.POLICIES:
         proof = cc_factory.verify_selection(store, task_id, request_id, verification_ids, policy_id=policy_id)
     else:
@@ -119,7 +123,7 @@ def _register(store: Store, task_id, request_id, policy_id, verification_ids, *,
             raise ValueError(f'{request_id}: capsule registration already pins another qualification')
     else:
         created = time.time()
-        if policy_id == cc_factory.POLICY and (deadline is None or created >= deadline):
+        if policy_id in cc_factory.POLICIES and (deadline is None or created >= deadline):
             raise TimeoutError('Factory job exceeded its deadline before registration')
         record = store._insert('observations', dict(
             obs_id=f'cc-registration:{request_id}', task_id=task_id, kind=KIND,

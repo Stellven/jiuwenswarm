@@ -398,6 +398,30 @@ def test_repair_reproduces_defect_and_preserves_prior_cases(intake, tmp_path):
         assert cc_selection.resolve(store, 'task', not_a_defect) is None
 
 
+def test_indirect_repair_accepts_an_admitted_parent_from_an_earlier_task(intake, tmp_path):
+    with Store(tmp_path / 'factory') as store:
+        store.create_task(dict(task_id='origin', objective='Build the original release',
+                               constraints={'cc_factory': {'component_map': [TARGET]}},
+                               allowed_effects=['process.exec']))
+        original = cc_factory.run(store, 'origin', intake, runner=role_runner(reserve=ARGUMENT))
+        assert original['outcome'] == 'experimental_admitted'
+        parent = original['candidates'][0]['release']
+        create_task(store)
+        repair = copy.deepcopy(intake)
+        spec = repair['targets'][0]
+        spec.update(version='1.0.1', defect_case='negative-reservation')
+        spec['held_out'].append(case('negative-reservation', 'reserve', -9, 0))
+        request_id = request(store, parent)
+        candidate = cc_factory.run(store, 'task', repair, request_id, runner=role_runner())
+        assert candidate['outcome'] == 'experimental_admitted', candidate
+        assert cc_selection.resolve(store, 'task', request_id)['version'] == '1.0.1'
+
+        spec['held_out'] = [row for row in spec['held_out'] if row['id'] != 'reserve-held']
+        incomplete = cc_factory.run(store, 'task', repair, request(store, parent), runner=role_runner())
+        assert incomplete['outcome'] == 'repair_rejected'
+        assert 'retain all previous fixture expectations' in incomplete['candidates'][0]['reasons'][0]
+
+
 def test_scheduler_waits_until_registration_and_preserves_rsi_claim(intake, tmp_path, monkeypatch):
     from test_cc_selection import SOURCE
 

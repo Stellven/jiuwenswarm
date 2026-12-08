@@ -36,7 +36,8 @@ CC_FACTORY = {'by': 'cc_factory', 'module': 'jiuwenswarm.factory.cc_factory'}
 CC_REGISTRATION = {'by': 'cc_factory', 'module': 'cc_selection'}
 CC_FACTORY_KINDS = ('cc_factory_job', 'cc_factory_stage', 'cc_factory_result',
                     'cc_factory_qualification', 'cc_factory_wait')
-CC_FACTORY_POLICIES = {'cc-factory-fixture/1', 'cc-factory-fixture/2'}
+PATCH_POLICY = 'cc-factory-exact-patch/1'
+CC_FACTORY_POLICIES = {'cc-factory-fixture/1', 'cc-factory-fixture/2', PATCH_POLICY}
 CC_QUALIFICATION_KINDS = ('cc_unit_verification', 'cc_admission_assessment')
 CC_REQUEST_KINDS = ('cc_request', 'cc_request_dispatch', 'cc_request_expired', 'cc_request_resolved')
 
@@ -57,7 +58,8 @@ def source_receipt(value):
     if value is None:
         return None
     require(isinstance(value, dict), 'Invalid CC Factory source receipt')
-    receipt = {key: item for key, item in fields(value, 'kind locator revision license file symbol component').items()
+    receipt = {key: item for key, item in fields(value, 'kind locator revision license file symbol component '
+                                                  'cc parent_release patch_artifact_id patch_sha256 check_profile').items()
                if isinstance(item, str)}
     receipt['sha256'] = value['sha256'] if is_digest(value.get('sha256')) else None
     return receipt
@@ -235,13 +237,29 @@ class Trace:
                 evidence_ids = value.get('evidence_ids', [])
                 require(isinstance(evidence_ids, list) and all(isinstance(aid, str) for aid in evidence_ids),
                         f'Invalid CC request evidence: {ref}')
-                request = cited(row, 'node_id kind capability why target target_version at deadline turn_id evidence_ids')
+                request = cited(row, 'node_id kind capability why target target_version at deadline turn_id evidence_ids '
+                                     'rsi_proposal_id')
                 for aid in evidence_ids:
                     evidence = self.db.execute('SELECT type FROM evidence WHERE task_id=? AND id=? ORDER BY cursor LIMIT 1',
                                                (self.task, aid)).fetchone()
                     require(evidence, f'Missing task-scoped CC evidence: {aid}')
                     if evidence[0] == 'artifact' and not any(item['artifact_id'] == aid for item in request['evidence']):
                         request['evidence'].append(self.artifact(aid)[0])
+                if proposal_id := value.get('rsi_proposal_id'):
+                    proposal_row = self.db.execute(
+                        'SELECT * FROM observations WHERE task_id=? AND obs_id=? AND kind=?',
+                        (self.task, proposal_id, 'rsi_cc_proposal')).fetchone()
+                    require(proposal_id in evidence_ids and proposal_row and json.loads(proposal_row['host_run'])
+                            == {'by': 'rsi', 'module': 'rsi_cc_requests'}, f'Invalid RSI proposal: {proposal_id}')
+                    proposal = cited(proposal_row, 'node_id cc mode finding_id rsi_finding_ref parent_release '
+                                                   'patch_artifact_id patch_sha256 check_profile')
+                    subject = proposal['values']
+                    require(subject['node_id'] == value['node_id'] and subject['cc'] == cc
+                            and subject['mode'] in ('new', 'indirect', 'direct')
+                            and value['kind'] == ('new' if subject['mode'] == 'new' else 'fix')
+                            and (not subject.get('parent_release') or subject['parent_release'] == release),
+                            f'RSI proposal differs from the admitted request: {proposal_id}')
+                    request['rsi_proposal'] = proposal
                 current = self.capsule_release(release, cc)
                 if current and current['manifest'] and value.get('target_version'):
                     require(current['manifest']['version'] == value['target_version'], f'Wrong current CC version: {ref}')
@@ -320,7 +338,8 @@ class Trace:
                 for unit in proof['verification_ids']:
                     if proof['policy_id'] in CC_FACTORY_POLICIES:
                         verification = lookup(unit, 'cc_factory_qualification')
-                        require(verification['request_id'] == request['request_id'] and verification['verdict'] == 'passed'
+                        require(verification.get('policy_id', 'cc-factory-fixture/1') == proof['policy_id']
+                                and verification['request_id'] == request['request_id'] and verification['verdict'] == 'passed'
                                 and verification['cc'] == value['cc'] and verification['release'] == value['release'],
                                 f'Wrong CC Factory registration receipt: {unit}')
                     else:
@@ -360,13 +379,30 @@ class Trace:
                 elif kind == 'cc_factory_wait':
                     job['waits'].append(cited(row, 'job_id request_id owner session_id status deadline at'))
                 elif kind == 'cc_factory_qualification':
-                    require(value['scope'] == 'bounded_native_fixture' and value['verdict'] in ('passed', 'failed')
-                            and all(value[key] for key in ('checker_id', 'actor_id', 'qualifier_id'))
-                            and value['release'] and value.get('previous_release') == job['values'].get('previous_release'),
+                    require(value['verdict'] in ('passed', 'failed') and value['release']
+                            and value.get('previous_release') == job['values'].get('previous_release'),
                             f'Invalid CC qualification identity: {ref}')
+                    if value.get('policy_id') == PATCH_POLICY:
+                        proposal = (request or {}).get('rsi_proposal', {}).get('values', {})
+                        require(proposal.get('mode') == 'direct' and value.get('operation') and value.get('route')
+                                and value.get('scope') == 'exact_patch_operation'
+                                and is_digest(value.get('profile_sha256')),
+                                f'Missing patch verification profile: {ref}')
+                        source = value['source']
+                        patch = self.artifact(source['patch_artifact_id'])[0]
+                        require(patch['sha256'] == source.get('patch_sha256') == source.get('sha256')
+                                and all(source.get(k) == proposal.get(k) for k in
+                                        ('cc', 'parent_release', 'patch_artifact_id', 'patch_sha256', 'check_profile'))
+                                and source.get('parent_release') == value['previous_release'],
+                                f'Patch or parent differs from the qualification: {ref}')
+                    else:
+                        require(value['scope'] == 'bounded_native_fixture'
+                                and all(value[key] for key in ('checker_id', 'actor_id', 'qualifier_id')),
+                                f'Invalid fixture qualification: {ref}')
                     check_stage_links(value)
                     qualification = cited(row, 'job_id request_id target cc release previous_release defect_id '
-                                          'checker_id actor_id qualifier_id verdict checks scope source started_at finished_at at')
+                                          'checker_id actor_id qualifier_id verdict checks scope source started_at finished_at at '
+                                          'policy_id operation route profile_sha256 calls')
                     qualification['values']['source'] = source_receipt(value.get('source'))
                     require(qualification['values']['source'] == job['values']['source']
                             and is_digest((qualification['values']['source'] or {}).get('sha256')),
