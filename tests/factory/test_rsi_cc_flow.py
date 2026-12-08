@@ -100,8 +100,10 @@ def test_admitted_proposal_creates_and_qualifies_one_operation_without_intake(tm
             calls.append(role)
             if role == 'intake_author':
                 assert payload['requirements']['finding_id'] == observation['obs_id']
-                return dict(target=TARGET, operation=op, description='Clamp tokens at zero', preserves='Positive counts',
-                    stock_fixture='Integer tokens field, integer result.', reference_program=expression,
+                if 'validation_error' not in payload:
+                    return {'description': 'incomplete draft'}
+                return dict(target=TARGET, operation=op, description='Clamp tokens at zero', preserves=['Positive counts'],
+                    stock_fixture={'argument': {'tokens': 'integer'}, 'result': 'integer'}, reference_program=expression,
                     training=[case('negative', op, -1, 0), case('positive', op, 3, 3)],
                     held_out=[case('other', op, -4, 0), case('zero', op, 0, 0)])
             assert 'held_out' not in payload
@@ -116,7 +118,7 @@ def test_admitted_proposal_creates_and_qualifies_one_operation_without_intake(tm
         for _ in range(2):
             result = cc_proposal_intake.run(store, 'task', rid, runner=runner)
             assert result['outcome'] == 'experimental_admitted', result
-        assert calls == ['intake_author', 'checker_author', 'actor_author', 'qualifier']
+        assert calls == ['intake_author', 'intake_author', 'checker_author', 'actor_author', 'qualifier']
         selection = cc_selection.resolve(store, 'task', rid)
         assert selection['qualification']['primary_operation'] == op
         assert scheduler_actions.poll_cc_requests(store, 'task')

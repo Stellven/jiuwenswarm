@@ -12,9 +12,10 @@ INSTRUCTION = (
     'Select one of the allowed components. Define only the requested operation, using the '
     'verified operation ID when supplied. Return one JSON object with target (component ID), '
     'operation (operation ID), description, preserves, stock_fixture (argument and result schema), '
-    'reference_program (one bounded expression), training and held_out. Each suite must contain '
+    'reference_program (one bounded expression), training and held_out. Describe preserves as '
+    'text or a list of invariants; stock_fixture may be text or an argument/result schema. Each suite must contain '
     '2 to 16 cases, each with exactly id, operation, argument, expected. Case IDs and inputs must '
-    'be distinct across both suites. Include a distinguishing boundary case. Use small, '
+    'be distinct across both suites. Use fresh inputs outside the cited examples for held_out. Include a distinguishing boundary case. Use small, '
     'independently calculated expected outputs. The build agents will not receive held_out. '
     'If the evidence cannot support a bounded implementation, return {"unsupported":"reason"}.'
 )
@@ -29,8 +30,6 @@ def enabled(store, task_id, request):
 
 
 def _target(output, proposal, components):
-    if isinstance(output, dict) and set(output) == {'unsupported'}:
-        raise ValueError(factory._text(output['unsupported']))
     factory._fields(output, 'target operation description preserves stock_fixture reference_program training held_out')
     component, operation = factory._name(output['target']), factory._name(output['operation'])
     if component not in components:
@@ -38,9 +37,15 @@ def _target(output, proposal, components):
     expected_operation = proposal.get('rsi_resolution_operation')
     if expected_operation and operation != expected_operation:
         raise ValueError('Generated operation differs from the verified RSI operation')
+    preserves = output['preserves']
+    if isinstance(preserves, list):
+        preserves = '\n'.join(factory._text(item) for item in preserves)
+    fixture = output['stock_fixture']
+    if isinstance(fixture, dict) and fixture:
+        fixture = encoded(fixture)
     target = dict(target=component, cc=proposal['cc'], version='1.0.0', scope='mapped',
-                  symbol=proposal['cc'], changes=proposal['capability'], preserves=factory._text(output['preserves']),
-                  stock_fixture=factory._text(output['stock_fixture']), primary_operation=operation,
+                  symbol=proposal['cc'], changes=proposal['capability'], preserves=factory._text(preserves),
+                  stock_fixture=factory._text(fixture), primary_operation=operation,
                   operations={operation: factory._text(output['description'])},
                   reference_programs={operation: output['reference_program']},
                   training=output['training'], held_out=output['held_out'])
@@ -77,13 +82,26 @@ def run(store, task_id, request_id, *, runner=factory._jiuwen_turn):
             raise ValueError('Proposal evidence exceeds the bounded intake context')
         payload = dict(instruction=INSTRUCTION, requirements=requirements, components=components,
                        expression_interface=program.PROGRAM_SPEC)
-        try:
-            output, author_id = factory._author(store, task_id, job, proposal['cc'], 'intake_author', payload, runner)
-            spec = _target(output, proposal, components)
-        except TimeoutError:
-            raise
-        except (RuntimeError, TypeError, ImportError, KeyError, ArithmeticError) as exc:
-            raise ValueError('Intake author failed: ' + type(exc).__name__) from exc
+        for attempt in range(2):
+            try:
+                output, author_id = factory._author(store, task_id, job, proposal['cc'], 'intake_author', payload, runner)
+            except TimeoutError:
+                raise
+            except (RuntimeError, TypeError, ImportError) as exc:
+                raise ValueError('Intake author failed: ' + type(exc).__name__) from exc
+            if isinstance(output, dict) and set(output) == {'unsupported'}:
+                raise ValueError(factory._text(output['unsupported']))
+            try:
+                spec = _target(output, proposal, components)
+                break
+            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                reason = str(exc)[:400]
+                factory._save(store, task_id, factory.STAGE, dict(job_id=job['job_id'], request_id=request_id,
+                              stage='intake_validation', status='rejected', target=proposal['cc'],
+                              details=dict(author_id=author_id, reason=reason)))
+                if attempt:
+                    raise ValueError('Generated intake validation failed: ' + reason) from exc
+                payload = dict(payload, previous_reply=output, validation_error=reason)
         intake = factory._save(store, task_id, INTAKE, dict(job_id=job['job_id'], request_id=request_id,
                       proposal_id=proposal['proposal_id'], author_id=author_id, source=source,
                       target=spec, intake_sha256=factory._digest(dict(source=source, targets=[spec]))))
