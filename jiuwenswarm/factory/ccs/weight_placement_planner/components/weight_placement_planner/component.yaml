@@ -23,7 +23,7 @@ change:
     - scripts/placement_budget.py
     - scripts/tests/test_placement_budget.py
 supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  host: {name: dgx-spark-gb10, arch: aarch64, cuda_arch: sm_121}
   models: Qwen and Granite inventories with resolved stock buffer types
   dtype: any
 configuration:

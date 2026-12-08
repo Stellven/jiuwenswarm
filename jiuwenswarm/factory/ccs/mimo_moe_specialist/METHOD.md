@@ -17,3 +17,7 @@ Use this specialist capsule when optimizing MiMo-V2.6-Flash MOPD decode performa
    - Ensure every touched C++/CUDA file compiles cleanly for both CPU and CUDA `sm_121` without undefined identifiers or missing headers.
 4. **Self-check before handoff**:
    Run `mimo.moe_specialist.local_patch_check` (and `source_workbench.verify_change` if available) inside your actor session to verify non-empty diff, patch applicability against `HEAD`, UTF-8 integrity, conflict-marker absence, and balanced syntax.
+
+## Mandatory Opt-In Gate & Activation Marker
+- Guard all candidate changes behind LLAMA_MIMO_MOE_OPT=1 (default-off parity when unset).
+- Emit an explicit LLAMA_LOG_INFO("mimo_moe_specialist: active ...") startup/first-call marker visible at -lv 3 so Lab benchmarks can verify the new path actually executed.

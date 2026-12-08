@@ -170,15 +170,32 @@ def _route(store, task_id, capability, packet, inputs):
         if os.environ.get('FACTORY_AGENT_ROLE') != 'scheduler':
             raise ScopeDenied('Only the scheduler agent proposes final node contracts')
         fields(inputs, {'node_id', 'final', 'rationale'}, {'node_id', 'final', 'rationale'})
+        proposal = inputs['final']
+        if isinstance(proposal, dict):
+            try:
+                from .scheduler import _contracts, preliminary_for
+                from .taskgraph import plan_get
+                _host = getattr(store, '_store', store)
+                _task = _host.get_task(task_id)
+                _node = next((n for n in plan_get(_host, task_id)['nodes'] if n['node_id'] == inputs['node_id']), None)
+                _prelim = preliminary_for(_task, _node, _contracts(_host, _task)) if _node else None
+                if isinstance(_prelim, dict):
+                    proposal = dict(proposal)
+                    _obj = proposal.get('objective')
+                    if _prelim.get('objective') and (not isinstance(_obj, str) or not _obj.strip() or len(_obj) > 300):
+                        proposal['objective'] = _prelim['objective']
+                    proposal.setdefault('stage', 'final')
+            except Exception:
+                pass
         if os.environ.get('FACTORY_SCHEDULER_PREVIEW') == '1':
             from .scheduler import preview_proposal
-            return {'result': preview_proposal(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'])}
+            return {'result': preview_proposal(store, task_id, inputs['node_id'], proposal, inputs['rationale'])}
         # The controller issues one token per scheduler turn (scheduler.issue_turn); admission rechecks it, so a
         # proposal is bound to its task, node, brief revision and deadline. No token, no proposal.
         turn = os.environ.get('FACTORY_SCHEDULER_TURN', '').strip()
         if not turn:
             raise ScopeDenied('A scheduler proposal needs the host-issued turn token (FACTORY_SCHEDULER_TURN)')
-        return {'result': finalize(store, task_id, inputs['node_id'], inputs['final'], inputs['rationale'],
+        return {'result': finalize(store, task_id, inputs['node_id'], proposal, inputs['rationale'],
                                    by='scheduler-agent', turn=turn)}
     if capability == 'evidence.plan_next':
         fields(inputs, set())

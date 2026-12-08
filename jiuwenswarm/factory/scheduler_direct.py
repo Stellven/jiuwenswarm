@@ -193,7 +193,7 @@ def build_agent_context(host, task, node, final=None):
             prior_lessons.append(dict(
                 kind=row['kind'], task_id=row['task_id'], node_id=row['node_id'],
                 state=row['state'],
-                reason=meta.get('reason') or meta.get('summary'),
+                reason=meta.get('reason') or meta.get('summary') or meta.get('cause') or meta.get('error'),
                 owner=meta.get('owner'),
             ))
     except Exception:

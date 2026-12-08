@@ -79,6 +79,10 @@ _GGML_TYPE_NAMES: dict[int, str] = {
     34: "TQ1_0",
     35: "TQ2_0",
     39: "MXFP4",
+    40: "NVFP4",
+    41: "Q1_0",
+    42: "Q2_0",
+    43: "F8_E4M3",
 }
 
 # GGUF metadata value type scalar sizes (bytes).
@@ -215,7 +219,7 @@ def locate_symbols(
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        ["git", "-C", str(root), *args],
+        ["git", "--no-optional-locks", "-C", str(root), *args],
         capture_output=True,
         check=False,
     )
@@ -438,6 +442,66 @@ def local_patch_check(
             brace_warn = _check_brace_balance(text)
             if brace_warn:
                 warnings.append(f"{rel}: {brace_warn}")
+
+    # Fast (<20ms) diff-level C++ defect guards (catches Run 2B unimplemented header overloads
+    # and Run 2C LOG_*V missing integer verbosity argument without running full CMake).
+    _logv_re = re.compile(r'\bLOG_(?:INF|WRN|ERR|DBG)V\s*\(\s*"')
+    _hdr_decl_re = re.compile(
+        r'^\s*(?:virtual\s+)?(?:static\s+)?(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<>&*\s]+\s+'
+        r'([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;{}]*)\)\s*(?:const\s*)?(?:noexcept\s*)?;\s*$'
+    )
+    _current_file = None
+    _added_hdr_decls: list[tuple[str, str]] = []
+    _added_impl_text: list[str] = []
+    _diff_str = _git(root, 'diff', '--unified=0', base).stdout.decode('utf-8', errors='replace')
+    for raw_line in _diff_str.splitlines():
+        if raw_line.startswith('+++ b/'):
+            _current_file = raw_line[6:].strip()
+            continue
+        if not raw_line.startswith('+') or raw_line.startswith('+++') or not _current_file:
+            continue
+        code_line = raw_line[1:]
+        csuf = Path(_current_file).suffix.lower()
+        if csuf in C_LIKE_SUFFIXES:
+            if _logv_re.search(code_line):
+                issues.append(
+                    f"{_current_file}: LOG_*V macro requires a leading integer verbosity argument before the format string"
+                )
+            if csuf in {'.h', '.hpp', '.cuh'}:
+                stripped = code_line.strip()
+                if (not stripped.startswith('//') and 'inline ' not in stripped
+                        and '= 0;' not in stripped and '= default;' not in stripped and '= delete;' not in stripped
+                        and not stripped.startswith('return ') and not stripped.startswith('typedef ')
+                        and not stripped.startswith('using ') and not stripped.startswith('friend ')):
+                    m_decl = _hdr_decl_re.match(code_line)
+                    if m_decl:
+                        sym = m_decl.group(1)
+                        if sym not in {'if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof'}:
+                            _added_hdr_decls.append((_current_file, sym))
+            elif csuf in {'.c', '.cc', '.cpp', '.cu'}:
+                _added_impl_text.append(code_line)
+
+    if _added_hdr_decls:
+        impl_corpus = '\n'.join(_added_impl_text)
+        for hdr_file, sym in _added_hdr_decls:
+            def_pat = re.compile(rf'\b{re.escape(sym)}\s*\([^;{{}}]*\)[^{{;]*\{{')
+            if def_pat.search(impl_corpus):
+                continue
+            sibling_found = False
+            for ext in ('.cpp', '.cc', '.cu', '.c'):
+                sib = root / Path(hdr_file).with_suffix(ext)
+                if sib.is_file():
+                    try:
+                        sib_text = sib.read_text(encoding='utf-8', errors='replace')
+                    except OSError:
+                        sib_text = ''
+                    if def_pat.search(sib_text):
+                        sibling_found = True
+                        break
+            if not sibling_found:
+                issues.append(
+                    f"{hdr_file}: declared '{sym}(...)' in header without a matching definition in modified/sibling .cpp"
+                )
 
     return {
         "passed": len(issues) == 0,

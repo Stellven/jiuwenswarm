@@ -16,7 +16,7 @@ DEFAULT_MIMO_SYMBOLS = (
     'LLM_ARCH_MIMO',
     'ggml_mul_mat_id',
     'ggml_cuda_mul_mat_id',
-    'GGML_TYPE_IQ2_XS',
+    'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'GGML_TYPE_IQ2_XXS',
     'get_mmvq_mmid_max_batch',
     'mmq_x_best',
     'ggml_cuda_op_mul_mat_vec_q',

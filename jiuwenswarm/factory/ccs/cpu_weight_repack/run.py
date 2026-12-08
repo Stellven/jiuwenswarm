@@ -329,7 +329,7 @@ DOMAIN_HOOK_PATTERNS = (
     'ggml_backend_cpu_repack',
     'repack',
     'supports_op',
-    'GGML_TYPE_IQ2_XXS',
+    'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'ggml_vec_dot_iq2_xs_q8_K', 'ggml_vec_dot_mxfp4_q8_0',
     'GGML_TYPE_Q8_K',
     'ggml_vec_dot_iq2_xxs_q8_K',
     'ggml_mul_mat_id',

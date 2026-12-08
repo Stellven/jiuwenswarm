@@ -332,7 +332,7 @@ DOMAIN_HOOK_PATTERNS = (
     'ggml_mul_mat_id',
     'mmvq',
     'mmq',
-    'GGML_TYPE_IQ2_XXS',
+    'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'get_mmvq_mmid_max_batch',
     'GGML_TYPE_Q2_K',
     'sm_121',
     'LLAMA_QMM_SWITCH',
