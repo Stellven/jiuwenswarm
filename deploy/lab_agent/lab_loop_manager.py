@@ -46,6 +46,7 @@ from jiuwenswarm.factory.contract_v2 import file_sha256
 from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
+from jiuwenswarm.factory.lab_discord import DiscordReportNotifier, DiscordWebhookConfig
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for
 from jiuwenswarm.factory.lab_manager import LabManager
@@ -722,6 +723,24 @@ class NSparkLabManager:
         self._load_state()
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
+
+        raw_discord = self.config.get("discord")
+        discord_block = dict(raw_discord) if isinstance(raw_discord, dict) else {}
+        for key in ("webhook_url_file", "webhook_file"):
+            raw_path = discord_block.get(key)
+            if raw_path:
+                expanded = Path(raw_path).expanduser()
+                if not expanded.is_absolute():
+                    expanded = (self.config_path.parent / expanded).resolve()
+                discord_block[key] = str(expanded)
+        discord_cfg = DiscordWebhookConfig.from_sources(
+            config_block=discord_block,
+            allow_local=bool(discord_block.get("allow_local", False)),
+        )
+        self.discord = DiscordReportNotifier(
+            discord_cfg,
+            state_file=self.factory_home.parent / "discord-notifications.json",
+        )
 
     def _load_state(self):
         if self.state_file.exists():
@@ -1453,11 +1472,24 @@ class NSparkLabManager:
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)
                 except (ValueError, MailboxError, OSError) as exc:
                     print(f"{run_id}: diagnosis unavailable: {exc}", file=sys.stderr)
+            discord_receipt = record.get("discord_notification")
+            if self.discord.enabled:
+                discord_receipt = self.discord.notify_report(
+                    collected,
+                    task_id=task_id,
+                    store=store,
+                    target_id=target_id,
+                    factory_run_id=record.get("factory_run_id"),
+                    run_id=run_id,
+                    report_sha256=report_sha,
+                )
+                if discord_receipt.get("status") == "failed":
+                    print(f"{run_id}: discord notification failed: {discord_receipt.get('error')}", file=sys.stderr)
             self._update_run(run_id, state="reported", outcome=body.get("outcome"), summary=summary,
                              report_valid=valid, report_sha256=report_sha, problems=collected["problems"],
                              results=body.get("results", []), checks=body.get("checks", []),
                              files=body.get("files", []), indexed_measurements=indexed,
-                             diagnosis_request=diagnosis, error=None)
+                             diagnosis_request=diagnosis, discord_notification=discord_receipt, error=None)
 
     def _work_experiments(self, publish):
         while not self._stop.is_set():
@@ -1788,6 +1820,7 @@ def make_handler(manager: NSparkLabManager):
                             "enabled_targets": manager.enabled_target_ids(),
                             "targets_readiness": readiness_map,
                             "all_targets_ready": all_ready,
+                            "discord_notifications": manager.discord.status_summary(),
                         })
                     else:
                         self._send_json(200, {
@@ -1798,6 +1831,7 @@ def make_handler(manager: NSparkLabManager):
                             "total_targets": len(manager.targets_cfg),
                             "targets_readiness": readiness_map,
                             "all_targets_ready": all_ready,
+                            "discord_notifications": manager.discord.status_summary(),
                         })
                     return
 

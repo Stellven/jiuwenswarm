@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
+from .lab_discord import DiscordReportNotifier, DiscordWebhookConfig, NOTIFY_MODES
 from .lab_mailbox import MailboxError, TERMINAL
 from .lab_manager import LabManager
 from .store import FactoryError, Store
@@ -22,7 +23,7 @@ def record_terminal(manager, task_id, receipt, result):
         limitations='Lab ended this request without a report.'))
 
 
-def collect_pending(store, manager=None, log=print):
+def collect_pending(store, manager=None, log=print, notifier=None):
     manager = manager or LabManager(store)
     pending = store._db.execute("""
         SELECT request.task_id, request."values"
@@ -46,9 +47,23 @@ def collect_pending(store, manager=None, log=print):
             result = manager.report(task_id, request_id)
             if result['state'] not in TERMINAL:
                 continue
+            entry = dict(task_id=task_id, request_id=request_id, state=result['state'])
             if result['state'] != 'reported':
                 record_terminal(manager, task_id, values, result)
-            log(dict(task_id=task_id, request_id=request_id, state=result['state']))
+            elif notifier is not None and notifier.enabled:
+                report_sha = result.get('report_sha256')
+                if not report_sha and result.get('report_artifact_id'):
+                    report_sha = store.read_artifact(task_id, result['report_artifact_id'])['sha256']
+                receipt = notifier.notify_report(
+                    result,
+                    task_id=task_id,
+                    store=store,
+                    report_sha256=report_sha,
+                )
+                entry['discord'] = receipt.get('status')
+                if receipt.get('error'):
+                    entry['discord_error'] = receipt['error']
+            log(entry)
         except (FactoryError, MailboxError, OSError, ValueError, sqlite3.Error) as exc:
             log(dict(task_id=task_id, request_id=request_id, error=str(exc)))
 
@@ -60,9 +75,17 @@ def main(argv=None):
     scope.add_argument('--scheduler-root', type=Path)
     parser.add_argument('--interval', type=float, default=2)
     parser.add_argument('--once', action='store_true')
+    parser.add_argument('--discord-webhook-file', type=Path, help='Private file containing a Discord webhook URL')
+    parser.add_argument('--discord-notify-on', choices=NOTIFY_MODES, default=None)
+    parser.add_argument('--no-discord-attach-markdown', action='store_true')
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error('--interval must be positive')
+    discord_cfg = DiscordWebhookConfig.from_sources(
+        webhook_file=args.discord_webhook_file,
+        notify_on=args.discord_notify_on,
+        attach_markdown=not args.no_discord_attach_markdown,
+    )
     while True:
         homes = [args.home] if args.home else sorted(args.scheduler_root.glob('*/factory.sqlite'))
         for path in homes:
@@ -70,7 +93,11 @@ def main(argv=None):
             if (args.home or not home.is_symlink()) and (home / 'factory.sqlite').is_file():
                 try:
                     with Store(home) as store:
-                        collect_pending(store)
+                        notifier = (
+                            DiscordReportNotifier(discord_cfg, state_file=home / 'discord-notifications.json')
+                            if discord_cfg.enabled else None
+                        )
+                        collect_pending(store, notifier=notifier)
                 except (OSError, sqlite3.Error) as exc:
                     print(dict(home=str(home), error=str(exc)), flush=True)
         if args.once:
