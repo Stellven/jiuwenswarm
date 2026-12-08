@@ -373,7 +373,8 @@ class LabControl:
         package = manager._package_for(run['task_id'], run['request_id'], delivered=True)
         delivery_report_message(run['request_id'], package, thread)
         target = self.registry.snapshot(run['target_id'])
-        if target['run_id'] == run_id:
+        owns_lease = target['run_id'] == run_id
+        if owns_lease:
             state = target['state']
             if state == 'admitting_building':
                 self.registry.transition(run['target_id'], run_id, 'running')

@@ -521,7 +521,7 @@ class LabManager:
             sent = receipt['values']
             package_id = sent.get('package_id')
             if (receipt['kind'] != 'lab_request' or sent.get('request_id') != request_id
-                    or request_id_for(task_id, package_id, sent.get('idem_key')) != request_id
+                    or request_id_for(task_id, package_id, sent.get('idem_key'), run_id=package_run_id(package)) != request_id
                     or sent.get('run_id') != package_run_id(package)
                     or 'lab-package:' + str(package_id) not in receipt['source_artifacts']):
                 raise ScopeDenied('Lab request differs from its stored delivery receipt')
@@ -1025,7 +1025,7 @@ class LabManager:
             wait_s = float(os.environ.get('FACTORY_LAB_REPORT_WAIT_S', '5'))
             if not math.isfinite(wait_s) or wait_s < 0:
                 raise ValueError('FACTORY_LAB_REPORT_WAIT_S must be a finite nonnegative duration')
-        request_id = request_id_for(task_id, package_id, idem_key)
+        request_id = request_id_for(task_id, package_id, idem_key, run_id=package_run_id(package))
         # The remote message log and Factory store cannot commit in one transaction.
         # Serialize callers sharing this Factory home; the durable intent also survives a crash.
         lock_dir = self.store.home / 'lab-send-locks'

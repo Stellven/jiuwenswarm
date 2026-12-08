@@ -596,8 +596,9 @@ def test_stateful_delivery_boundary_fakes_lost_ack_transient_error_out_of_order_
 
         idem_a = f'deliver_a:{rev_a[:12]}'
         idem_b = f'deliver_b:{rev_b[:12]}'
-        req_id_a = request_id_for('t-deliv', idem_key=idem_a)
-        req_id_b = request_id_for('t-deliv', idem_key=idem_b)
+        run_id = manager._factory_run_id('t-deliv')
+        req_id_a = request_id_for('t-deliv', idem_key=idem_a, run_id=run_id)
+        req_id_b = request_id_for('t-deliv', idem_key=idem_b, run_id=run_id)
 
         # Inject transient error on open_request AND lost acknowledgement after write for deliver_a!
         faulty_mb.transient_open_failures[req_id_a] = 1

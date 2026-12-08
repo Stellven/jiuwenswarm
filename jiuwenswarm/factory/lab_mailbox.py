@@ -81,13 +81,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def request_id_for(task_id, package_id=None, idem_key=None):
-    """The mailbox identity of a particular Factory send, derived strictly from (task_id, idem_key)."""
+def request_id_for(task_id, package_id=None, idem_key=None, *, run_id=None):
+    """The mailbox identity of a particular Factory send, derived from (task_id, [run_id,] idem_key)."""
     if idem_key is None:
         idem_key = package_id
     if not isinstance(task_id, str) or not task_id or not isinstance(idem_key, str) or not idem_key:
         raise ValueError('task_id and idem_key are required')
-    return 'labreq-' + hashlib.sha256(f'{task_id}\0{idem_key}'.encode()).hexdigest()[:24]
+    seed = f'{task_id}\0{run_id}\0{idem_key}' if run_id else f'{task_id}\0{idem_key}'
+    return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 
 def default_root(home=None):
