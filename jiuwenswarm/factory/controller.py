@@ -781,10 +781,13 @@ class Controller:
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
                 if stuck:
-                    state['stop_reason'] = self._stuck_reason(state)
                     self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
                                                        kind='reject', node_id=n) for n in stuck])
-                    return self._finish(task_id, state, 'paused')
+                    ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
+                                 if item['node_id'] not in state.get('parallel_stuck', {})]
+                    if not ready_now:
+                        state['stop_reason'] = self._stuck_reason(state)
+                        return self._finish(task_id, state, 'paused')
                 self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
@@ -799,8 +802,11 @@ class Controller:
                 if await self._wait_for_cc(task_id, state, remaining['wall_clock_s']):
                     continue
                 if state.get('parallel_stuck'):
-                    state['stop_reason'] = self._stuck_reason(state)
-                    return self._finish(task_id, state, 'paused')
+                    ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
+                                 if item['node_id'] not in state.get('parallel_stuck', {})]
+                    if not ready_now:
+                        state['stop_reason'] = self._stuck_reason(state)
+                        return self._finish(task_id, state, 'paused')
                 paused = self._paused_at(task_id)
                 if paused:
                     # Nothing can run and the frontier is held or failed: stop without spending turns.
@@ -831,7 +837,12 @@ class Controller:
                 if blocked and not work['runnable']:
                     await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
                     continue
-                if failures(self.store, task_id, include_running=True):
+                stuck_nodes = set(state.get('parallel_stuck', ()))
+                active_failures = [f for f in failures(self.store, task_id, include_running=True)
+                                   if f['node_id'] not in stuck_nodes]
+                failed_ids = {f['node_id'] for f in active_failures} | stuck_nodes
+                work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in failed_ids]
+                if active_failures and not work['runnable']:
                     # A review can settle after the Scheduler scan and remove the node from runnable work.
                     continue
                 if work['runnable']:
@@ -1114,9 +1125,11 @@ class Controller:
         from concurrent.futures import ThreadPoolExecutor
         from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
-        if self.scheduler is None:
+        task = self.store.get_task(task_id)
+        if self.scheduler is None or (task.get('constraints') or {}).get('auto_finalize'):
             sched.auto_finalize_ready(self.store, task_id)
-        pending = sched.next_work(self.store, task_id)['to_finalize']
+        pending = [i for i in sched.next_work(self.store, task_id)['to_finalize']
+                   if i['node_id'] not in state.get('parallel_stuck', {})]
         max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
         if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:
             with ThreadPoolExecutor(max_workers=min(len(pending), max_nodes)) as pool:

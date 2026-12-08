@@ -70,51 +70,258 @@ def model_api_settings(role, model=None):
 MAX_TOOL_RESULT_CHARS = 32000
 
 
-def _bound_tool_payload(payload, limit=MAX_TOOL_RESULT_CHARS):
-    """Enforce one total serialized character budget across an entire MCP tool response."""
+def _serialized_len(obj):
+    """Worst-case JSON wire length (ensure_ascii=True covers both ASCII and UTF-8 serializers)."""
+    return len(json.dumps(obj, ensure_ascii=True, default=str))
+
+
+def _fit_prefix(text, build, limit):
+    """Binary-search the longest prefix of text such that _serialized_len(build(prefix, omitted)) <= limit."""
+    total = len(text)
+    if _serialized_len(build('', total)) > limit:
+        return None
+    lo, hi = 0, total
+    best = build('', total)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = build(text[:mid], total - mid)
+        if _serialized_len(candidate) <= limit:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _extract_receipt_meta(payload):
+    """Collect receipt identifiers from top-level dicts, FastMCP {'result': ...} wrappers, or JSON text items."""
+    meta = {}
+    keys = ('call', 'key', 'state', 'status', 'reason', 'error')
+
+    def absorb(mapping):
+        if not isinstance(mapping, dict):
+            return
+        for k in keys:
+            if k not in meta and k in mapping and mapping[k] is not None:
+                meta[k] = mapping[k]
+
+    if isinstance(payload, dict):
+        absorb(payload)
+        absorb(payload.get('result'))
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                absorb(item)
+                text = item.get('text')
+                if isinstance(text, str) and text.lstrip().startswith('{'):
+                    try:
+                        parsed = json.loads(text)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        absorb(parsed)
+                        absorb(parsed.get('result'))
+    return meta
+
+
+def _receipt_hint(meta, receipt_path=None, receipt_id=None):
+    parts = []
+    if meta.get('call'):
+        parts.append(f"call={meta['call']}")
+    if meta.get('key'):
+        parts.append(f"key={meta['key']}")
+    if receipt_path:
+        parts.append(f'full receipt at {receipt_path}')
+    elif receipt_id:
+        parts.append(f'receipt_id={receipt_id}; full receipt in session log/ccstore')
+    else:
+        parts.append('full receipt in ccstore')
+    return '; '.join(parts)
+
+
+def _persist_tool_receipt(receipt_dir, receipt_id, payload):
+    """Persist the exact untruncated tool payload so callers/operators can retrieve the full receipt."""
+    if not receipt_dir or not receipt_id:
+        return None
+    try:
+        root = Path(receipt_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r'[^A-Za-z0-9_.-]', '_', str(receipt_id))[:128] or uuid.uuid4().hex
+        target = root / f'{safe_id}.json'
+        tmp = root / f'.{safe_id}.{uuid.uuid4().hex}.tmp'
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding='utf-8')
+        os.replace(tmp, target)
+        return str(target)
+    except OSError:
+        return None
+
+
+def read_tool_receipt(receipt_path, *, offset=0, limit=MAX_TOOL_RESULT_CHARS):
+    """Read an exact slice of a persisted tool receipt (or full text when it fits within limit)."""
+    text = Path(receipt_path).read_text(encoding='utf-8')
+    start = max(int(offset), 0)
+    end = start + max(int(limit), 0)
+    return dict(
+        path=str(receipt_path),
+        offset=start,
+        total_chars=len(text),
+        truncated=end < len(text),
+        content=text[start:end],
+    )
+
+
+def _bound_field_value(value, max_chars):
+    """Bound an arbitrary copied dict field (e.g. long error or reason) to fit within max_chars serialized."""
+    if max_chars <= 0:
+        return None
+    if _serialized_len(value) <= max_chars:
+        return value
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=True, default=str)
+    fitted = _fit_prefix(text, lambda prefix, omitted: f'{prefix}... [truncated {omitted} chars]', max_chars)
+    if fitted is not None:
+        return fitted
+    fitted = _fit_prefix(text, lambda prefix, _omitted: prefix, max_chars)
+    return fitted if fitted is not None else ''
+
+
+def _bound_tool_payload(payload, limit=MAX_TOOL_RESULT_CHARS, *, receipt_path=None, receipt_id=None):
+    """Enforce one strict serialized character budget across an entire MCP tool response.
+
+    Guarantees len(json.dumps(result, ensure_ascii=True, default=str)) <= limit (and therefore
+    also <= limit under ensure_ascii=False) across strings, multipart lists, dicts, escaping,
+    truncation notices, and long copied error fields while preserving receipt identifiers/path.
+    """
+    limit = max(int(limit), 16)
+    if _serialized_len(payload) <= limit:
+        return payload
+
+    meta = _extract_receipt_meta(payload)
+    hint = _receipt_hint(meta, receipt_path=receipt_path, receipt_id=receipt_id)
+
     if isinstance(payload, str):
-        if len(payload) > limit:
-            return payload[:limit] + f'\n... [truncated {len(payload) - limit} chars; full receipt in ccstore]'
-        return payload
-    raw_all = json.dumps(payload, ensure_ascii=False, default=str)
-    if len(raw_all) <= limit:
-        return payload
+        fitted = _fit_prefix(
+            payload,
+            lambda prefix, omitted: f'{prefix}\n... [truncated {omitted} chars; {hint}]',
+            limit,
+        )
+        if fitted is not None:
+            return fitted
+        fitted = _fit_prefix(payload, lambda prefix, omitted: f'{prefix}...[+{omitted}]', limit)
+        if fitted is not None:
+            return fitted
+        return _fit_prefix(payload, lambda prefix, _omitted: prefix, limit) or ''
+
+    raw_all = json.dumps(payload, ensure_ascii=True, default=str)
+
     if isinstance(payload, list):
+        def make_notice(dropped_count):
+            return {
+                'type': 'text',
+                'text': (
+                    f'[truncated {dropped_count} remaining response item(s); '
+                    f'total {len(raw_all)} serialized chars exceeded {limit} budget; {hint}]'
+                ),
+            }
+
         out = []
-        remaining = limit
         dropped = 0
         for idx, item in enumerate(payload):
-            item_raw = json.dumps(item, ensure_ascii=False, default=str)
-            if len(item_raw) <= remaining:
+            remaining_after = len(payload) - idx - 1
+            probe = out + [item] + ([make_notice(remaining_after)] if remaining_after > 0 else [])
+            if _serialized_len(probe) <= limit:
                 out.append(item)
-                remaining -= len(item_raw)
                 continue
-            if remaining > 256 and isinstance(item, dict) and isinstance(item.get('text'), str):
-                trimmed = dict(item)
-                t = item['text']
-                keep = max(remaining - 160, 0)
-                trimmed['text'] = t[:keep] + f'\n... [truncated {len(t) - keep} chars; full receipt in ccstore]'
-                out.append(trimmed)
-                remaining = 0
-                dropped = len(payload) - idx - 1
-                break
+            if isinstance(item, dict) and isinstance(item.get('text'), str):
+                tail = [make_notice(remaining_after)] if remaining_after > 0 else []
+                # Preserve non-text metadata only if it leaves room; otherwise keep minimal {'type', 'text'}.
+                base_item = {k: v for k, v in item.items() if k != 'text'}
+                if _serialized_len(out + [{**base_item, 'text': ''}] + tail) > limit:
+                    base_item = {'type': item.get('type', 'text')}
+                fitted_list = _fit_prefix(
+                    item['text'],
+                    lambda prefix, omitted: out + [
+                        {**base_item, 'text': f'{prefix}\n... [truncated {omitted} chars; {hint}]'}
+                    ] + tail,
+                    limit,
+                )
+                if fitted_list is not None:
+                    return fitted_list
             dropped = len(payload) - idx
             break
+
         if dropped > 0:
-            out.append({'type': 'text', 'text': f'[truncated {dropped} remaining response item(s); total {len(raw_all)} chars exceeded {limit} budget; full receipt in ccstore]'})
+            notice = make_notice(dropped)
+            if _serialized_len(out + [notice]) <= limit:
+                out.append(notice)
+                return out
+            # Shrink notice text to fit remaining budget; if needed, drop trailing items so notice fits.
+            while out and _serialized_len(out + [{'type': 'text', 'text': '[truncated]'}]) > limit:
+                out.pop()
+                dropped += 1
+            short_notice_text = f'[truncated {dropped} item(s); {hint}]'
+            fitted_notice = _fit_prefix(
+                short_notice_text,
+                lambda prefix, _omitted: out + [{'type': 'text', 'text': prefix}],
+                limit,
+            )
+            if fitted_notice is not None:
+                return fitted_notice
+            if out and _serialized_len(out) <= limit:
+                return out
+            return []
         return out
+
     if isinstance(payload, dict):
         summary = {'truncated': True, 'original_chars': len(raw_all)}
-        for k in ('call', 'key', 'state', 'reason', 'status', 'error'):
-            if k in payload:
-                summary[k] = payload[k]
-        budget = max(limit - len(json.dumps(summary, ensure_ascii=False, default=str)) - 32, 256)
-        summary['preview'] = raw_all[:budget]
-        return summary
-    return raw_all[:limit] + f'\n... [truncated {len(raw_all) - limit} chars]'
+        if receipt_id and _serialized_len({**summary, 'receipt_id': receipt_id}) <= limit:
+            summary['receipt_id'] = receipt_id
+        if receipt_path and _serialized_len({**summary, 'receipt_path': receipt_path}) <= limit:
+            summary['receipt_path'] = receipt_path
+
+        # Copy compact identifiers first so huge error/reason fields cannot crowd out receipt identity.
+        id_keys = ('call', 'key', 'state', 'status')
+        text_keys = ('reason', 'error')
+        for k in id_keys:
+            if k in meta:
+                rem = limit - _serialized_len(summary) - len(json.dumps(k)) - 8
+                bounded_val = _bound_field_value(meta[k], rem)
+                if bounded_val is not None and _serialized_len({**summary, k: bounded_val}) <= limit:
+                    summary[k] = bounded_val
+
+        present_text_keys = [k for k in text_keys if k in meta]
+        for idx, k in enumerate(present_text_keys):
+            rem = limit - _serialized_len(summary) - len(json.dumps(k)) - 8
+            # Split remaining budget fairly across multiple long text fields (e.g. reason + error).
+            slots_left = len(present_text_keys) - idx
+            share = rem if slots_left <= 1 else max(rem // slots_left, 32)
+            bounded_val = _bound_field_value(meta[k], share)
+            if bounded_val is not None and _serialized_len({**summary, k: bounded_val}) <= limit:
+                summary[k] = bounded_val
+
+        if _serialized_len({**summary, 'preview': ''}) < limit:
+            fitted_summary = _fit_prefix(
+                raw_all,
+                lambda prefix, _omitted: {**summary, 'preview': prefix},
+                limit,
+            )
+            if fitted_summary is not None and fitted_summary.get('preview'):
+                return fitted_summary
+        if _serialized_len(summary) <= limit:
+            return summary
+        minimal = {'truncated': True}
+        return minimal if _serialized_len(minimal) <= limit else {}
+
+    fitted = _fit_prefix(
+        raw_all,
+        lambda prefix, omitted: f'{prefix}\n... [truncated {omitted} chars; {hint}]',
+        limit,
+    )
+    if fitted is not None:
+        return fitted
+    return _fit_prefix(raw_all, lambda prefix, _omitted: prefix, limit) or ''
 
 
-def _tool(client, definition, events, timeout, agent_id, authorize=None):
+def _tool(client, definition, events, timeout, agent_id, authorize=None, *, receipt_dir=None):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
     name = definition.name
@@ -130,7 +337,7 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
                 payload = {'error': 'The handoff permits only checks of the retained candidate for this node.'}
                 events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                        tool_name=f'cc.{name}', result=payload))
-                return payload
+                return _bound_tool_payload(payload)
             result = await asyncio.wait_for(client.call_tool(name, arguments), timeout)
             content = [item.model_dump(mode='json') for item in result.content]
             if result.isError:
@@ -147,7 +354,10 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
             receipt = payload
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
-        return _bound_tool_payload(payload)
+        receipt_path = None
+        if _serialized_len(payload) > MAX_TOOL_RESULT_CHARS:
+            receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt)
+        return _bound_tool_payload(payload, receipt_path=receipt_path, receipt_id=call_id)
 
     return LocalFunction(ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
                                  input_params=definition.inputSchema), call)
@@ -218,7 +428,7 @@ async def _has_working_diff(checkout):
 
 
 async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
-                        authorize=None):
+                        authorize=None, *, receipt_dir=None):
     from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 
     api_key, base_url, model = settings
@@ -231,7 +441,7 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
     registered = []
     try:
         for definition in definitions:
-            tool = _tool(client, definition, events, timeout, agent.card.id, authorize)
+            tool = _tool(client, definition, events, timeout, agent.card.id, authorize, receipt_dir=receipt_dir)
             if not agent.ability_manager.add_ability(tool.card, tool).added:
                 raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
             registered.append(definition.name)
@@ -293,10 +503,16 @@ async def _run(request, mcp_path, role, events, settings):
                 instructions += (' If a repair supplies a retained Source Workbench input, inspect its origin '
                                  'and destination and use cc_source_apply_input with its artifact ID, SHA256 '
                                  'and path. On a stale preimage, inspect and reconcile the existing edits.')
+            receipt_dir = (
+                env.get('FACTORY_RECEIPT_DIR')
+                or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
+                or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
+            )
             handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
             result = await _invoke_agent(settings, role, instructions,
                                          iterations,
-                                         client, page.tools, query, request.request_id, events, timeout)
+                                         client, page.tools, query, request.request_id, events, timeout,
+                                         receipt_dir=receipt_dir)
             if (handoff_tools and result.get('result_type') == 'error'
                     and result.get('output') == ITERATIONS_EXHAUSTED
                     and await _has_working_diff(packet['checkout'])):
@@ -304,7 +520,8 @@ async def _run(request, mcp_path, role, events, settings):
                                        reason='iteration budget reached; retained diff awaiting checks'))
                 result = await _invoke_agent(settings, role, HANDOFF_INSTRUCTIONS, HANDOFF_ITERATIONS,
                                              client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
-                                             events, timeout, authorize=lambda args: _handoff_allows(packet, args))
+                                             events, timeout, authorize=lambda args: _handoff_allows(packet, args),
+                                             receipt_dir=receipt_dir)
     if result.get('result_type') != 'answer':
         raise RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
     events.put_nowait(dict(event_type='chat.final', content=result.get('output', '')))

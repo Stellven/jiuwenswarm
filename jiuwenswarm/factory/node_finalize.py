@@ -646,7 +646,7 @@ def draft_final(prelim):
     return final
 
 
-def deterministic_final(host, task, graph, node, prelim, known):
+def deterministic_final(host, task, graph, node, prelim, known, *, contracts=None):
     """SC-05: Deterministically finalize a ready node with zero LLM turns when unambiguous.
 
     Returns a validated final node contract dict, or None to defer to the LLM scheduler
@@ -663,11 +663,24 @@ def deterministic_final(host, task, graph, node, prelim, known):
         return None
 
     from . import cc_roster
-    from .scheduler import _resolve, proposal_problems
+    from .contract import load_for_task
+    from .node_contract import dispatched_catalog
+    from .scheduler import (
+        _contracts,
+        _resolve,
+        capsule_roots,
+        planner_binding_advice,
+        proposal_problems,
+        selected_catalog,
+    )
 
     resolved_inputs = _resolve(host, task, prelim, graph.get('nodes', []), node)
     if any(isinstance(v, dict) and v.get('pending') for v in resolved_inputs.values()):
         return None
+
+    selected = selected_catalog(host, task['task_id'], node['node_id'])
+    node_known = dict(known)
+    node_known.update({cc: dict(pin, purpose='Qualified capsule returned for this node') for cc, pin in selected.items()})
 
     final = draft_final(prelim)
     constraints = task.get('constraints') or {}
@@ -676,7 +689,7 @@ def deterministic_final(host, task, graph, node, prelim, known):
         or constraints.get('exploratory_source_delivery')
         or constraints.get('actor_only_source_delivery')
     )
-    if exploratory and not (prelim.get('verifier') or {}).get('required'):
+    if exploratory and (prelim.get('verifier') or {}).get('review') is not True:
         final['verifier'] = dict(final.get('verifier') or {}, review=False)
 
     if not final.get('ccs'):
@@ -685,10 +698,10 @@ def deterministic_final(host, task, graph, node, prelim, known):
         cap = work.get('capability')
         if isinstance(cap, str) and '.' in cap:
             cc_prefix = cap.rpartition('.')[0]
-            if cc_prefix in known:
+            if cc_prefix in node_known:
                 candidates.append(cc_prefix)
         if not candidates:
-            eligible = [c for c in (work.get('eligible_ccs') or []) if c in known]
+            eligible = [c for c in (work.get('eligible_ccs') or []) if c in node_known]
             if len(eligible) == 1:
                 candidates = eligible
             elif len(eligible) > 1:
@@ -696,7 +709,7 @@ def deterministic_final(host, task, graph, node, prelim, known):
                 if len(filtered) == 1:
                     candidates = filtered
         if not candidates:
-            defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in known]
+            defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in node_known]
             if len(defaults) == 1:
                 candidates = defaults
         if not candidates:
@@ -709,11 +722,25 @@ def deterministic_final(host, task, graph, node, prelim, known):
         final['ccs'] = [dict(cc=cc_id, outputs=outputs, checker=dict(tools=[])) for cc_id in candidates]
 
     # Ensure every bound CC is present in known catalog.
-    if any(entry.get('cc') not in known for entry in (final.get('ccs') or [])):
+    if any(entry.get('cc') not in node_known for entry in (final.get('ccs') or [])):
         return None
 
+    doc = contracts if contracts is not None else _contracts(host, task)
     try:
-        problems = proposal_problems(host, task['task_id'], node['node_id'], final, known=known)
+        contract = load_for_task(task, task['contract_id']) if doc and task.get('contract_id') else None
+        with dispatched_catalog(host, task['task_id'], capsule_roots(selected),
+                                candidate=(prelim['node_id'], selected) if selected else None):
+            if shape_problems(final):
+                return None
+            problems = proposal_problems(
+                contract,
+                doc,
+                prelim,
+                final,
+                node_known,
+                task,
+                planner_advice=planner_binding_advice(host, task, prelim),
+            )
     except Exception:
         return None
     if problems:

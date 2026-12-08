@@ -579,7 +579,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             if state.get('idle_turns', 0) >= STALL_TURNS:
                 state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without a decision or job'
                 return finish('partial')
-            if actions.failures(host, task_id, include_running=True):
+            if any(f['node_id'] not in stuck for f in actions.failures(host, task_id, include_running=True)) and (
+                    host.get_task(task_id).get('current_decision_rev', 0) > 0):
                 continue  # A background review settled after this iteration's Scheduler scan.
             inflight[('task', TASK_SESSION)] = asyncio.create_task(task_turn(remaining['wall_clock_s']))
             await drain(None)

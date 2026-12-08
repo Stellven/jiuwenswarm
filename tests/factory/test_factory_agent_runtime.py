@@ -302,8 +302,8 @@ def test_bound_tool_payload_enforces_total_budget_across_multipart_list():
     # Reproduce 10 x 24,000-char text items (~240 KB total) where each item is under the cap.
     multipart = [{'type': 'text', 'text': f'chunk-{i}-' + ('x' * 24000)} for i in range(10)]
     bounded = _bound_tool_payload(multipart)
-    serialized = json.dumps(bounded, ensure_ascii=False)
-    assert len(serialized) <= MAX_TOOL_RESULT_CHARS + 512
+    assert len(json.dumps(bounded, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    assert len(json.dumps(bounded, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS
     assert any('truncated' in str(item.get('text', '')) for item in bounded if isinstance(item, dict))
 
     # Dict payload preserves receipt identity fields while enforcing total budget.
@@ -312,4 +312,5 @@ def test_bound_tool_payload_enforces_total_budget_across_multipart_list():
     assert bounded_dict['truncated'] is True
     assert bounded_dict['call'] == 'call-123'
     assert bounded_dict['key'] == 'key-456'
-    assert len(json.dumps(bounded_dict, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS + 512
+    assert len(json.dumps(bounded_dict, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    assert len(json.dumps(bounded_dict, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS

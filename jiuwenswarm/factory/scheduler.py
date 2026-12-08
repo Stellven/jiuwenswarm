@@ -1309,14 +1309,15 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
         prelim = preliminary_for(task, node, contracts)
         if not prelim:
             continue
-        proposed = deterministic_final(host, task, graph, node, prelim, known)
+        proposed = deterministic_final(host, task, graph, node, prelim, known, contracts=contracts)
         if proposed is None:
             continue
         try:
-            finalize(host, task_id, key, proposed,
-                     rationale='Deterministic ready-node binding (SC-05, zero model turns)',
-                     by='scheduler-deterministic', turn=None)
-            finalized.append(key)
+            res = finalize(host, task_id, key, proposed,
+                           rationale='Deterministic ready-node binding (SC-05, zero model turns)',
+                           by='scheduler-deterministic', turn=None)
+            if isinstance(res, dict) and res.get('admitted'):
+                finalized.append(key)
         except Exception:
             continue
     return finalized
