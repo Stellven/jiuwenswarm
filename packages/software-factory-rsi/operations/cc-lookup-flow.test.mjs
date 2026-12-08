@@ -5,6 +5,7 @@ import {fixture} from '../integrations/m2/test-support/iteration.mjs';
 import {createRecord,digest} from '../rsi/records/index.js';
 import {tick,control,parseDiagnosisResponse} from './orchestrator.mjs';
 import {guidance,triage} from './observer_triage.mjs';
+import {resumeMarkdownAction} from './markdown-action.mjs';
 import {pendingCCLookup} from './cc-lookup-qa.mjs';
 
 const usage={input_tokens:80,cached_input_tokens:0,output_tokens:20};
@@ -199,4 +200,33 @@ test('new request can inspect an existing ID, then establish global operation ab
   for(let i=0;i<6 && !deliveries.length;i++)await cycle(c,options);
   assert.deepEqual(seen,[{},{cc:candidate.cc},{operation:'all_batches'}]);
   assert.deepEqual(deliveries.map(x=>x.cc),['factory.all_batches']);
+});
+
+test('a malformed action retries from the saved Markdown and verified reuse survives restart',async t=>{
+  const {controller:c,open}=await fixture(t);
+  control(c,{action:'start',mode:'Autonomous',modeVersion:'initial',tokens:150000,days:7,expected:c.status().budget.id});
+  const route={run_id:'run',task_id:'task',node_id:'node',finding_id:'obs'};
+  const markdown='The consumer needs the existing startup probe.';
+  const ref=c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',producer:{role:'orchestrator',skills:[],models:[]},
+    payload:{artifact_type:'rsi_diagnosis_advisory',content:{format:'text/markdown',markdown,summary:markdown,route_pin:digest(route)}}}));
+  c.store.appendEvent('markdown_action_requested',{factory_id:c.factoryId,ref,route_pin:digest(route)});
+  let calls=0;
+  const services={authorized:()=>true,lookup:async(run,query)=>{
+    const snap={...route,route_pin:digest(route),query,total:1,truncated:false,candidates:[candidate]};
+    return {...snap,inventory_sha256:digest(snap)};
+  },model:async({input})=>{
+    const handoff=JSON.parse(input);
+    assert.equal(handoff.markdown,markdown);calls++;
+    if(calls===2)assert.match(handoff.validation_error,/why/);
+    return {usage,text:JSON.stringify(calls===1?{}:{action:'reuse',cc:candidate.cc,operation:'probe',why:'The existing release fits.'})};
+  }};
+  await resumeMarkdownAction(c,[route],services);
+  const resumed=open();
+  await resumeMarkdownAction(resumed,[route],services);
+  assert.equal(calls,2);
+  assert.equal(resumed.store.events({type:'markdown_action_rejected'}).length,1);
+  const [receipt]=resumed.store.events({type:'markdown_action_receipt'});
+  assert.deepEqual(receipt.payload.ref,ref);
+  assert.equal(receipt.payload.binding.release,candidate.release);
+  assert.equal(resumed.store.events({type:'rsi_cc_diagnosis_ready'}).length,0);
 });

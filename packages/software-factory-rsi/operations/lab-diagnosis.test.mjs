@@ -114,7 +114,7 @@ test('MiMo Lab request is approved in Manual mode and produces one linked findin
     calls++;
     assert.match(input,/11\.349435878936418/);assert.ok(input.includes(question));
     return {usage:{input_tokens:35,output_tokens:8,cached_input_tokens:0},
-      text:JSON.stringify({finding:'Candidate decode was higher in three measurements.',next_check:'Reproduce the placement.'})};
+      text:'## Finding\nCandidate decode was higher in three measurements. Reproduce the placement.'};
   }};
   const step=async()=>{
     // Each step recreates the mailbox poller, as a restarted daemon does.
@@ -142,6 +142,9 @@ test('MiMo Lab request is approved in Manual mode and produces one linked findin
     assert.equal(c.store.events({type}).length,1,type);
   assert.equal(c.store.events({type:'observer_diagnosis_requested'}).length,0);
   const result=c.store.events({type:'orchestration_result'})[0].payload;
+  const saved=c.store.resolve(result.ref).payload.content;
+  assert.equal(saved.format,'text/markdown');
+  assert.equal(saved.markdown,'## Finding\nCandidate decode was higher in three measurements. Reproduce the placement.');
   assert.equal(result.report_sha256,digest);assert.equal(result.request_id,request);
   assert.deepEqual(c.store.resolve(result.ref).refs,[c.store.events({type:'lab_diagnosis_requested'})[0].payload.source_ref]);
   assert.equal(c.status().budget.spent.tokens,43);
