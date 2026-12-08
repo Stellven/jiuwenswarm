@@ -306,16 +306,20 @@ def _collect_target_questions(qctx: _QuestionContext, add: Callable[[dict[str, A
 
     if qctx.eff_mem and cap_b is not None and byte_quantity_to_bytes(qctx.eff_mem) > cap_b + 1.0:
         cap_gib = round(cap_b / GIB, 2)
-        rec_mem = f"{max(1, math.floor((cap_b / GIB) * 0.90))} GiB"
+        rec_gib = max(1, math.floor((cap_b / GIB) * 0.90))
+        rec_mem = f"{rec_gib} GiB"
+        headroom_gib = max(0.0, round(cap_gib - rec_gib, 2))
+        mem_options = [
+            {"id": rec_mem, "label": f"{rec_mem} (leaves {headroom_gib:.2f} GiB of {cap_gib:.2f} GiB for OS)", "recommended": True},
+        ]
+        if rec_mem != "1 GiB":
+            mem_options.append({"id": "1 GiB", "label": "1 GiB (smoke/version probe)", "recommended": False})
         add({
             "id": "memory_limit", "kind": "infeasible_memory_budget", "impact": 78, "blocking": True,
             "recommended_option_id": rec_mem,
             "prompt": f"内存上限 {qctx.eff_mem} 超出 {target['default_pool']} 容量 ({cap_gib} GiB)，请调整：" if zh else f"Memory limit '{qctx.eff_mem}' exceeds {target['default_pool']} capacity ({cap_gib} GiB):",
             "detail": "so_check marks budgets above hardware pool capacity as blocking [infeasible].",
-            "options": [
-                {"id": rec_mem, "label": f"{rec_mem} (safe headroom)", "recommended": True},
-                {"id": "1 GiB", "label": "1 GiB (smoke/version probe)", "recommended": False},
-            ],
+            "options": mem_options,
         }, "infeasible_memory_budget")
 
     if qctx.eff_streaming is None:
@@ -764,7 +768,7 @@ def build_stage0_plan(
         "advisor_options": advisor_options, "questions": questions, "total_blocking_questions": total_blocking,
         "folded_defaults": [
             {"field": "generation.seed", "value": seed_val, "reason": "Harness seed" if h_gen.get("seed") is not None else "Deterministic greedy seed", "provenance_class": "probed" if h_gen.get("seed") is not None else "policy_default"},
-            {"field": "measurement.repetitions", "value": reps_val, "reason": "Harness repeats" if (f_mode.value != "build_smoke" and h_perf.get("repeats") is not None) else "Low-risk repeatability count", "provenance_class": "probed" if (f_mode.value != "build_smoke" and h_perf.get("repeats") is not None) else "policy_default"},
+            {"field": "measurement.repetitions", "value": reps_val, "reason": "Harness repeats" if (f_mode.value != "build_smoke" and h_perf.get("repeats") is not None) else f"Policy {reps_val}-run repeatability count", "provenance_class": "probed" if (f_mode.value != "build_smoke" and h_perf.get("repeats") is not None) else "policy_default"},
             {"field": "boundary.form", "value": "service", "reason": "Standard factory engine form", "provenance_class": "policy_default"},
             {"field": "boundary.packaging", "value": "container", "reason": "Standard reproducible container packaging", "provenance_class": "policy_default"},
             {"field": "accounting_boundary", "value": "Engine cgroup including charged file cache, swap disabled", "reason": "Standard isolated memory boundary prose", "provenance_class": "policy_default"},

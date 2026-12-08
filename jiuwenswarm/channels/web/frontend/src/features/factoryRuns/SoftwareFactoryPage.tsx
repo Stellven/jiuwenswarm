@@ -31,14 +31,17 @@ import { AblationTab } from './planner/AblationTab';
 import { PlannerPage } from './planner/PlannerPage';
 import { plannerApi, type PlanDetail, type PlanSummary } from './planner/plannerApi';
 import {
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_TOTAL_BYTES,
   frontierNodeId,
   intentApi,
   schedulerApi,
+  uploadFile,
   type FinalizeNodeResponse,
+  type HttpError,
   type IntentDetail,
   type IntentEnvironment,
   type IntentPreset,
-  type IntentUpload,
   type IntentWorkspaceResources,
   documentRoles,
   datasetRoles,
@@ -52,6 +55,9 @@ import {
 } from './softwareFactoryApi';
 import { GraphViewer } from './views/GraphViewer';
 import { detectGraph } from './views/graphModel';
+import { Stage0IntakePanel } from './Stage0IntakePanel';
+import { stage0Api, type Stage0TargetsResponse } from './stage0Api';
+import { nextPollDelayMs } from './stage0Model';
 import './factoryRuns.css';
 import './planner/planner.css';
 import './softwareFactory.css';
@@ -488,18 +494,6 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
 type Attachment = { file: File; role: string; need: string };
 const resourceKey = 'softwareFactory.intent.resources.';
 
-async function uploadFile({ file, role, need }: Attachment): Promise<IntentUpload> {
-  const meta = { filename: file.name, role, ...(need.trim() ? { satisfies_need: need.trim() } : {}) };
-  if (!file.name.toLowerCase().endsWith('.pdf')) return { ...meta, content: await file.text() };
-  const content_base64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',', 2)[1] ?? '');
-    reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-  return { ...meta, content_base64 };
-}
-
 function ResourcePicker({
   group,
   files,
@@ -675,7 +669,11 @@ function IntentCompilerStage({
   const t = useMemo(() => i18n.getFixedT('en'), [i18n]);
   const [env, setEnv] = useState<IntentEnvironment | null>(null);
   const [presets, setPresets] = useState<IntentPreset[]>(DEFAULT_OFFICIAL_PRESETS);
-  const [mode, setMode] = useState<'preset' | 'custom'>('preset');
+  const [mode, setMode] = useState<'preset' | 'custom' | 'guided'>('preset');
+  const [targetsData, setTargetsData] = useState<Stage0TargetsResponse | null>(null);
+  const [targetsError, setTargetsError] = useState('');
+  const [pollWarning, setPollWarning] = useState('');
+  const [pollRetryNonce, setPollRetryNonce] = useState(0);
   const [chosenPreset, setChosenPreset] = useState(DEFAULT_OFFICIAL_PRESETS[0].id);
   const [requestText, setRequestText] = useState(DEFAULT_OFFICIAL_PRESETS[0].text ?? '');
   const [requestSlug, setRequestSlug] = useState(DEFAULT_OFFICIAL_PRESETS[0].slug ?? DEFAULT_OFFICIAL_PRESETS[0].id);
@@ -739,6 +737,10 @@ function IntentCompilerStage({
         }
       })
       .catch(() => {});
+    void stage0Api
+      .listTargets()
+      .then(setTargetsData)
+      .catch((err) => setTargetsError(String(err instanceof Error ? err.message : err)));
     void refreshRuns();
   }, [refreshRuns]);
 
@@ -758,18 +760,22 @@ function IntentCompilerStage({
   useEffect(() => {
     if (!activeId) {
       setDetail(null);
+      setPollWarning('');
       return;
     }
     let stopped = false;
     let timer: number;
+    let consecutiveErrors = 0;
     const poll = async () => {
       try {
         const next = await intentApi.detail(activeId);
         if (stopped) return;
+        consecutiveErrors = 0;
+        setPollWarning('');
         setDetail(next);
         if (LIVE_INTENT.has(next.status.state)) {
           sawFreshRunIdsRef.current.add(next.id);
-          timer = window.setTimeout(poll, 1200);
+          timer = window.setTimeout(poll, nextPollDelayMs(0));
         } else {
           void refreshRuns();
           if (
@@ -784,7 +790,17 @@ function IntentCompilerStage({
           }
         }
       } catch (err) {
-        if (!stopped) setError(String(err instanceof Error ? err.message : err));
+        if (stopped) return;
+        const message = String(err instanceof Error ? err.message : err);
+        if ((err as HttpError | null)?.status === 404) {
+          setPollWarning('');
+          setError(message);
+          return;
+        }
+        consecutiveErrors += 1;
+        const delay = nextPollDelayMs(consecutiveErrors);
+        setPollWarning(t('softwareFactory.intent.pollTransientError', { error: message, seconds: (delay / 1000).toFixed(1) }));
+        timer = window.setTimeout(poll, delay);
       }
     };
     void poll();
@@ -792,7 +808,13 @@ function IntentCompilerStage({
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [activeId, autoChain, autoAdvancedId, onContinueToPlanner, refreshRuns]);
+  }, [activeId, autoChain, autoAdvancedId, onContinueToPlanner, pollRetryNonce, refreshRuns, t]);
+
+  const handleStage0Compiled = useCallback(async (id: string) => {
+    sawFreshRunIdsRef.current.add(id);
+    await refreshRuns();
+    window.location.hash = factoryHref('intent', id);
+  }, [refreshRuns]);
 
   const launchIntentRun = async (enableE2E: boolean) => {
     if (enableE2E) {
@@ -803,8 +825,8 @@ function IntentCompilerStage({
     try {
       if (mode === 'custom') {
         const files = [...docs, ...datasets];
-        if (files.some(({ file }) => file.size > 10 * 1024 ** 2) ||
-            files.reduce((total, { file }) => total + file.size, 0) > 25 * 1024 ** 2) {
+        if (files.some(({ file }) => file.size > MAX_UPLOAD_FILE_BYTES) ||
+            files.reduce((total, { file }) => total + file.size, 0) > MAX_UPLOAD_TOTAL_BYTES) {
           throw new Error(t(resourceKey + 'sizeLimit'));
         }
       }
@@ -915,26 +937,15 @@ function IntentCompilerStage({
           </div>
         </div>
 
-        <div className="sf-mode-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'preset'}
-            className={`sf-mode-tab ${mode === 'preset' ? 'is-active' : ''}`}
-            onClick={() => setMode('preset')}
-            data-testid="sf-intent-mode-preset"
-          >
+        <div className="sf-mode-tabs is-three" role="tablist">
+          <button type="button" role="tab" aria-selected={mode === 'preset'} className={`sf-mode-tab ${mode === 'preset' ? 'is-active' : ''}`} onClick={() => setMode('preset')} data-testid="sf-intent-mode-preset">
             {t('softwareFactory.intent.modePreset')}
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'custom'}
-            className={`sf-mode-tab ${mode === 'custom' ? 'is-active' : ''}`}
-            onClick={() => setMode('custom')}
-            data-testid="sf-intent-mode-custom"
-          >
+          <button type="button" role="tab" aria-selected={mode === 'custom'} className={`sf-mode-tab ${mode === 'custom' ? 'is-active' : ''}`} onClick={() => setMode('custom')} data-testid="sf-intent-mode-custom">
             {t('softwareFactory.intent.modeCustom')}
+          </button>
+          <button type="button" role="tab" aria-selected={mode === 'guided'} className={`sf-mode-tab ${mode === 'guided' ? 'is-active' : ''}`} onClick={() => setMode('guided')} data-testid="sf-intent-mode-guided">
+            {t('softwareFactory.intent.modeGuided')}
           </button>
         </div>
 
@@ -982,6 +993,8 @@ function IntentCompilerStage({
               </div>
             )}
           </div>
+        ) : mode === 'guided' ? (
+          <p className="factory-muted" style={{ margin: 0, fontSize: 12 }}>{t('softwareFactory.stage0.railHint')}</p>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <label className="factory-planner-field">
@@ -1012,12 +1025,16 @@ function IntentCompilerStage({
                 <span>{t('softwareFactory.intent.targetField')}</span>
                 <input
                   type="text"
+                  list="sf-intent-targets-list"
                   className="sf-meta-input"
                   value={requestFields.target}
                   placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
                   onChange={(e) => editField('target', e.target.value)}
                   data-testid="sf-intent-target-input"
                 />
+                <datalist id="sf-intent-targets-list">
+                  {(targetsData?.targets ?? []).map((tgt) => <option key={tgt.id} value={tgt.id} label={tgt.title} />)}
+                </datalist>
               </label>
             </div>
             <label className="factory-planner-field">
@@ -1066,26 +1083,17 @@ function IntentCompilerStage({
           </div>
         )}
 
-        <button
-          type="button"
-          className="sf-e2e-cta"
-          disabled={!canCompile}
-          onClick={() => void launchIntentRun(true)}
-          data-testid="sf-intent-one-click-e2e-btn"
-        >
-          <Zap size={14} aria-hidden />
-          <span>{starting ? t('softwareFactory.intent.compiling') : t('softwareFactory.intent.oneClickE2EBtn')}</span>
-        </button>
-
-        <button
-          type="button"
-          className="factory-story-launch-button"
-          disabled={!canCompile}
-          onClick={() => void launchIntentRun(false)}
-          data-testid="sf-intent-compile-btn"
-        >
-          {starting ? t('softwareFactory.intent.compiling') : t('softwareFactory.intent.compileBtn')}
-        </button>
+        {mode !== 'guided' && (
+          <>
+            <button type="button" className="sf-e2e-cta" disabled={!canCompile} onClick={() => void launchIntentRun(true)} data-testid="sf-intent-one-click-e2e-btn">
+              <Zap size={14} aria-hidden />
+              <span>{starting ? t('softwareFactory.intent.compiling') : t('softwareFactory.intent.oneClickE2EBtn')}</span>
+            </button>
+            <button type="button" className="factory-story-launch-button" disabled={!canCompile} onClick={() => void launchIntentRun(false)} data-testid="sf-intent-compile-btn">
+              {starting ? t('softwareFactory.intent.compiling') : t('softwareFactory.intent.compileBtn')}
+            </button>
+          </>
+        )}
 
         <h2 style={{ fontSize: 13, margin: '8px 0 0' }}>{t('softwareFactory.intent.history')}</h2>
         {runs.length === 0 && <p className="factory-muted">{t('softwareFactory.intent.empty')}</p>}
@@ -1108,19 +1116,32 @@ function IntentCompilerStage({
             {error}
           </div>
         )}
+        {pollWarning && (
+          <div className="sf-stage0-notice sf-stage0-poll-warn" role="status">
+            <span>{pollWarning}</span>
+            <button type="button" className="planner-btn" onClick={() => setPollRetryNonce((n) => n + 1)} data-testid="sf-intent-poll-retry">
+              {t('softwareFactory.intent.pollRetryNow')}
+            </button>
+          </div>
+        )}
+        {mode === 'guided' && (
+          <Stage0IntakePanel
+            targetsData={targetsData}
+            targetsError={targetsError}
+            envReady={Boolean(env?.ready)}
+            compilerBusy={busy.length > 0}
+            onCompiled={handleStage0Compiled}
+          />
+        )}
 
         {!detail ? (
-          <div className="sf-card">
-            <h2 style={{ margin: '0 0 6px', fontSize: 16 }}>{t('softwareFactory.intent.title')}</h2>
-            <p className="factory-muted" style={{ margin: 0 }}>
-              {t('softwareFactory.intent.empty')}
-            </p>
-            {env?.doctor_output && (
-              <pre className="sf-code-block" style={{ marginTop: 12 }}>
-                {env.doctor_output}
-              </pre>
-            )}
-          </div>
+          mode !== 'guided' && (
+            <div className="sf-card">
+              <h2 style={{ margin: '0 0 6px', fontSize: 16 }}>{t('softwareFactory.intent.title')}</h2>
+              <p className="factory-muted" style={{ margin: 0 }}>{t('softwareFactory.intent.empty')}</p>
+              {env?.doctor_output && <pre className="sf-code-block" style={{ marginTop: 12 }}>{env.doctor_output}</pre>}
+            </div>
+          )
         ) : (
           <>
             <div className="sf-card">
@@ -1169,6 +1190,17 @@ function IntentCompilerStage({
               {detail.planner_problems.length > 0 && (
                 <div className="factory-error" style={{ marginTop: 10 }}>
                   {detail.planner_problems.join('; ')}
+                </div>
+              )}
+              {detail.stage0 && (
+                <div className="sf-provenance-strip" style={{ marginTop: 10 }} data-testid="sf-intent-stage0-summary">
+                  <span className="planner-badge is-info">{t('softwareFactory.intent.stage0Summary')}</span>
+                  <code className="sf-stage0-anchor">{detail.stage0.session_id}</code>
+                  <code className="sf-stage0-anchor">{detail.stage0.spec_id}</code>
+                  {detail.stage0.mode && <code className="sf-stage0-anchor">mode={detail.stage0.mode}</code>}
+                  {detail.stage0.freedom && <code className="sf-stage0-anchor">freedom={detail.stage0.freedom}</code>}
+                  {detail.stage0.safety_bar && <code className="sf-stage0-anchor">safety_bar={detail.stage0.safety_bar}</code>}
+                  {detail.stage0.overlay_conclusion && <span className="planner-badge">{detail.stage0.overlay_conclusion}</span>}
                 </div>
               )}
             </div>

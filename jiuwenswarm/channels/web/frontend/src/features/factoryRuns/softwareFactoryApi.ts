@@ -1,6 +1,7 @@
 import { getApiBase } from '../../utils/env';
 import type { JsonRecord } from './api';
 import type { RequirementsEntry } from './planner/plannerApi';
+import type { Stage0RunSummary } from './stage0Api';
 
 export type IntentEnvironment = {
   ready: boolean;
@@ -138,6 +139,7 @@ export type IntentDetail = {
   planner_problems: string[];
   planner_compatible: boolean;
   record: (JsonRecord & { source?: string | null }) | null;
+  stage0?: Stage0RunSummary | null;
 };
 
 export type NextWorkToFinalizeItem =
@@ -387,16 +389,44 @@ export type FinalizeNodeResponse = {
   next_work: NextWork;
 };
 
-async function fetchJson<T>(prefix: string, path: string, init?: RequestInit): Promise<T> {
+export const MAX_UPLOAD_FILE_BYTES = 10 * 1024 ** 2;
+export const MAX_UPLOAD_TOTAL_BYTES = 25 * 1024 ** 2;
+
+export type HttpError = Error & { status?: number; detail?: unknown };
+
+export type UploadInput = { file: File; role: string; need?: string };
+
+export const isPdfFile = (file: File): boolean => file.name.toLowerCase().endsWith('.pdf');
+
+export async function uploadFile({ file, role, need = '' }: UploadInput): Promise<IntentUpload> {
+  const meta = { filename: file.name, role, ...(need.trim() ? { satisfies_need: need.trim() } : {}) };
+  if (!isPdfFile(file)) return { ...meta, content: await file.text() };
+  const content_base64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',', 2)[1] ?? '');
+    reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+  return { ...meta, content_base64 };
+}
+
+export async function fetchJson<T>(prefix: string, path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${getApiBase()}${prefix}${path}`, init);
   if (!response.ok) {
-    const value = await response.json().catch(() => ({}));
-    const detail = value.detail;
+    const value: unknown = await response.json().catch(() => ({}));
+    const detail = value && typeof value === 'object' ? (value as { detail?: unknown }).detail : undefined;
+    let message: string;
     if (detail && typeof detail === 'object') {
-      const problems = Array.isArray(detail.problems) ? `: ${detail.problems.join('; ')}` : '';
-      throw new Error(`${detail.message ?? response.statusText}${problems}`);
+      const detailObj = detail as { message?: unknown; problems?: unknown };
+      const problems = Array.isArray(detailObj.problems) ? `: ${detailObj.problems.join('; ')}` : '';
+      message = `${detailObj.message ?? response.statusText}${problems}`;
+    } else {
+      message = detail ? String(detail) : `${response.status} ${response.statusText}`;
     }
-    throw new Error(detail || `${response.status} ${response.statusText}`);
+    const err = new Error(message) as HttpError;
+    err.status = response.status;
+    err.detail = detail;
+    throw err;
   }
   return response.json();
 }

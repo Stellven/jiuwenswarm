@@ -420,15 +420,29 @@ class Stage0SessionStore:
         self.advisor_invoke = advisor_invoke
         self.llm_extractor = llm_extractor
         self._locks_guard = threading.Lock()
-        self._session_locks: dict[str, threading.RLock] = {}
+        self._session_locks: dict[str, list[Any]] = {}
 
-    def _lock_for(self, session_id: str) -> threading.RLock:
+    @contextlib.contextmanager
+    def _lock_for(self, session_id: str):
         with self._locks_guard:
-            lk = self._session_locks.get(session_id)
-            if lk is None:
-                lk = threading.RLock()
-                self._session_locks[session_id] = lk
-            return lk
+            entry = self._session_locks.get(session_id)
+            if entry is None:
+                entry = [threading.RLock(), 0]
+                self._session_locks[session_id] = entry
+            entry[1] += 1
+            lock: threading.RLock = entry[0]
+        acquired = False
+        try:
+            lock.acquire()
+            acquired = True
+            yield lock
+        finally:
+            if acquired:
+                lock.release()
+            with self._locks_guard:
+                entry[1] -= 1
+                if entry[1] == 0 and self._session_locks.get(session_id) is entry:
+                    self._session_locks.pop(session_id, None)
 
     def _dir(self, session_id: str) -> Path:
         if not SESSION_ID.fullmatch(session_id or ""):
@@ -697,7 +711,7 @@ class Stage0SessionStore:
         }
 
     def mark_compiled(self, session_id: str, intent_id: str) -> None:
-        """Record ``compiled_intent_id`` only after run directory staging has succeeded."""
+        """Record ``compiled_intent_id`` only after compile launch has succeeded."""
         _, so_stage0, _, _ = _load_tools(self.ontology_dir)
         sdir = self._dir(session_id)
         with self._lock_for(session_id):
