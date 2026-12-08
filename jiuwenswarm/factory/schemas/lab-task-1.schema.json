@@ -263,6 +263,30 @@
         "max_gpu_launches": {
           "type": "integer",
           "minimum": 0
+        },
+        "pinned_baseline": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "baseline_id": {
+              "type": "string"
+            },
+            "reuse_if_recorded": {
+              "type": "boolean"
+            },
+            "short_ttft_s": {
+              "type": "number"
+            },
+            "short_decode_tok_s": {
+              "type": "number"
+            },
+            "sustained_ttft_s": {
+              "type": "number"
+            },
+            "sustained_decode_tok_s": {
+              "type": "number"
+            }
+          }
         }
       }
     },

@@ -694,12 +694,13 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
         found.extend(cyc)
 
     delivers = [s for s in valid_steps if s.get('kind') == 'deliver']
-    if len(delivers) != 1:
-        found.append('steps: must contain exactly one deliver step')
+    if not delivers:
+        found.append('steps: must contain at least one deliver step')
     else:
-        did = delivers[0]['id']
-        if any(isinstance(s.get('depends_on'), list) and did in s['depends_on'] for s in valid_steps):
-            found.append(f'steps/{did}: deliver step must be the terminal leaf with no downstream steps')
+        for d in delivers:
+            did = d['id']
+            if any(isinstance(s.get('depends_on'), list) and did in s['depends_on'] for s in valid_steps):
+                found.append(f'steps/{did}: deliver step must be the terminal leaf with no downstream steps')
 
     bound_caps = {
         c

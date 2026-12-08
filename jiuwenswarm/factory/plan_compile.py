@@ -1439,10 +1439,25 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             continue
 
         if skind == 'deliver':
+            multi_deliver = sum(1 for s in norm_ir.get('steps', ()) if s.get('kind') == 'deliver') > 1
+            deliver_ancestors: set[str] | None = None
+            if multi_deliver:
+                deliver_ancestors = set()
+                stack = list(preds)
+                while stack:
+                    cur = stack.pop()
+                    if cur in deliver_ancestors:
+                        continue
+                    deliver_ancestors.add(cur)
+                    cnode = node_by_id.get(cur)
+                    if cnode:
+                        stack.extend(cnode.get('predecessors', ()))
             # Rank all source_bundle / image producers so candidate engine packaging beats tool packs & reference builds
             scored_shippers: list[tuple[int, int, int, str, str, str]] = []
             node_order = list(node_by_id.keys())
             for idx, p in enumerate(node_order):
+                if deliver_ancestors is not None and p not in deliver_ancestors:
+                    continue
                 pnode = node_by_id[p]
                 out = next(
                     (o for o in pnode.get('outputs', []) if o['kind'] in {'source_bundle', 'image'} and o.get('required', True)),
@@ -1500,6 +1515,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 for i in n.get('inputs', [])
             } | seen_refs
             for p in [*candidate_engine_builds, *tool_builds]:
+                if deliver_ancestors is not None and p not in deliver_ancestors:
+                    continue
                 pnode = node_by_id.get(p)
                 if not pnode or len(deliver_inputs) >= MAX_NODE_INPUTS:
                     continue
@@ -1608,10 +1625,11 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         )
         node_by_id[sid] = entry
 
-    for entry in nodes[:-1]:
-        entry['hands_to'] = next((n['node_id'] for n in nodes if entry['node_id'] in n.get('predecessors', [])), '')
-    if nodes and nodes[-1]['kind'] == 'deliver':
-        nodes[-1]['hands_to'] = 'lab_manager'
+    for entry in nodes:
+        if entry['kind'] == 'deliver':
+            entry['hands_to'] = 'lab_manager'
+        else:
+            entry['hands_to'] = next((n['node_id'] for n in nodes if entry['node_id'] in n.get('predecessors', [])), '')
 
     known = {n['node_id']: n for n in nodes}
     for key in set(norm_ir.get('criteria') or {}) | set(norm_ir.get('limits') or {}):
@@ -1645,3 +1663,58 @@ def compile_to_tla(ir, selection, task_input, *, max_parallel=None, attempts=Non
         document, task_input, plan, max_parallel=max_parallel, attempts=attempts,
     )
     return graph_tla, document, plan, derivation
+
+
+def expand_multi_deliver_ir(ir: dict, delivery_count: int = 4, *, branch_labels: list[str] | None = None) -> dict:
+    """Fan out a single-delivery Plan IR into `delivery_count` independent parallel branches.
+
+    Preserves shared upstream read-only steps (e.g. `inspect`), duplicates the mutable
+    `integrate`/`tune`/`deliver` tail into disjoint branches `*_v1 .. *_vN` so
+    `compile_plan` produces `N` independent `deliver` sinks with `hands_to='lab_manager'`.
+    """
+    import copy
+
+    count = max(int(delivery_count), 1)
+    if count == 1 or not isinstance(ir, dict):
+        return copy.deepcopy(ir)
+    steps = list(ir.get('steps') or ())
+    deliver_steps = [s for s in steps if s.get('kind') == 'deliver']
+    if len(deliver_steps) != 1:
+        return copy.deepcopy(ir)
+
+    deliv = deliver_steps[0]
+    deliv_id = deliv['id']
+    # Partition into shared prefix (e.g. inspect/investigate) vs. per-branch mutable + deliver steps
+    branch_kinds = {'integrate', 'tune', 'build', 'deliver'}
+    shared = [s for s in steps if s.get('kind') not in branch_kinds]
+    per_branch = [s for s in steps if s.get('kind') in branch_kinds]
+    branch_ids = {s['id'] for s in per_branch}
+    labels = list(branch_labels or [f'v{i}' for i in range(1, count + 1)])
+
+    new_steps = [copy.deepcopy(s) for s in shared]
+    for idx in range(count):
+        tag = labels[idx] if idx < len(labels) else f'v{idx + 1}'
+        id_map = {old_id: f'{old_id}_{tag}' for old_id in branch_ids}
+        for s in per_branch:
+            cloned = copy.deepcopy(s)
+            cloned['id'] = id_map[s['id']]
+            cloned['depends_on'] = [id_map.get(dep, dep) for dep in (s.get('depends_on') or ())]
+            if cloned.get('objective'):
+                cloned['objective'] = f"[{tag}] {cloned['objective']}"[:300]
+            new_steps.append(cloned)
+
+    out = copy.deepcopy(ir)
+    out['steps'] = new_steps
+    for map_key in ('criteria', 'limits'):
+        mapping = out.get(map_key)
+        if isinstance(mapping, dict):
+            remapped = {}
+            for k, v in mapping.items():
+                if k in branch_ids:
+                    for idx in range(count):
+                        tag = labels[idx] if idx < len(labels) else f'v{idx + 1}'
+                        remapped[f'{k}_{tag}'] = copy.deepcopy(v)
+                else:
+                    remapped[k] = copy.deepcopy(v)
+            out[map_key] = remapped
+    return out

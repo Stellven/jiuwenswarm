@@ -417,6 +417,35 @@ def inspect_node_types(type_ids: list[str], *, onto: Path | None = None) -> str:
     return '\n---\n'.join(chunks)
 
 
+def build_past_run_context(
+    store: Any = None,
+    *,
+    parent_run_id: str | None = None,
+    base_revision: str | None = None,
+    pinned_baseline: dict[str, Any] | None = None,
+    delivery_count: int | None = None,
+) -> str:
+    """Format past-run tactics, stacked parent run info, and pinned baseline for Stage 1 Intent Compiler."""
+    from .tactics_ledger import list_tactics
+
+    lines = ['## Past-Run Evidence, Stacked Basis & Pinned Baseline']
+    if parent_run_id or base_revision:
+        lines.append(f'- **Stacked Run Basis:** parent_run_id={parent_run_id or "none"}, base_revision={base_revision or "stock"}')
+    if delivery_count and int(delivery_count) > 1:
+        lines.append(f'- **Parallel Multi-Delivery Target:** Emit {int(delivery_count)} disjoint parallel branches (basis.delivery_count = {int(delivery_count)}).')
+    if isinstance(pinned_baseline, dict) and pinned_baseline:
+        lines.append(
+            '- **Pinned Baseline (reuse, do NOT re-run stock unless target/workload changes):** '
+            + json.dumps(pinned_baseline, sort_keys=True)
+        )
+    tactics = list_tactics(store, limit=6)
+    if tactics:
+        lines.append('- **Prior Tactics & Negative Lessons (from TACTICS ledger):**')
+        for t in tactics:
+            lines.append(f"  - [{t.get('outcome')}] {t.get('tactic_id')}: {t.get('lesson') or t.get('hypothesis')}")
+    return '\n'.join(lines)
+
+
 def build_prompt(
     ground_yaml_text: str,
     inspected_types_yaml: str,
@@ -425,6 +454,7 @@ def build_prompt(
     feedback: dict[str, Any] | None = None,
     tool_context: list[str] | None = None,
     chunked_docs: bool = False,
+    past_context: str | None = None,
 ) -> str:
     base = ontology_root(onto)
     skill_text = (base / 'compiler' / 'SKILL.md').read_text(encoding='utf-8')
@@ -441,6 +471,8 @@ def build_prompt(
     if chunked_docs:
         schema = base / 'compiler' / 'references' / 'resource-digest.schema.json'
         parts.append('## Resource Digest Schema (references/resource-digest.schema.json)\n' + schema.read_text('utf-8'))
+    if past_context:
+        parts.append(past_context.strip())
     if tool_context:
         parts.extend(tool_context)
     if feedback:

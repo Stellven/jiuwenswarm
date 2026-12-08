@@ -619,6 +619,10 @@ class LabManager:
         from .extensions import task_hooks
         for hook, config in task_hooks('lab_draft', task):
             draft = hook(task, config, contract, draft)
+        pinned_base = ((contract.get('measurement') or {}).get('pinned_baseline')
+                       if isinstance(contract, dict) else None)
+        if isinstance(pinned_base, dict) and pinned_base.get('reuse_if_recorded', True):
+            draft.setdefault('constraints', {})['pinned_baseline'] = dict(pinned_base)
         return dict(lab_task=draft, problems=task_problems(draft, contract, digest))
 
     # ---- releases ---------------------------------------------------------------------
