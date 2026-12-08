@@ -424,6 +424,8 @@ class FactoryIntentService:
 
 
 def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = None) -> FactoryIntentService:
+    from . import production_studio
+    production_studio.attach(app)
     service = service or FactoryIntentService()
 
     async def call(fn, *args):

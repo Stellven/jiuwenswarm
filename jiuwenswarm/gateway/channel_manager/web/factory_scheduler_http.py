@@ -198,6 +198,16 @@ class FactorySchedulerService:
             pid = None
             source = graph_json
 
+        from . import production_studio
+        policy = production_studio.settings()
+        if policy is not None:
+            if not pid:
+                raise HTTPException(409, 'Submit a campaign through the production planner first')
+            active = production_studio.admitted_version(policy)
+            record = json.loads((plan_dir / 'plan-record.json').read_text(encoding='utf-8'))
+            graph = json.loads(gpath.read_text(encoding='utf-8'))
+            if record.get('compiler_version') != active or graph.get('compiler_version') != active:
+                raise HTTPException(409, 'Create a new plan with the currently admitted production planner')
         home_dir = self.root / _new_home_name()
         try:
             result = scheduler_handoff.ingest_graph_for_scheduler(
@@ -744,6 +754,8 @@ def attach_scheduler_routes(
     *,
     factory_service=None,
 ) -> FactorySchedulerService:
+    from . import production_studio
+    production_studio.attach(app)
     resolved_factory = factory_service or getattr(app.state, 'factory_service', None)
     service = service or FactorySchedulerService(factory_service=resolved_factory)
     if resolved_factory is not None:

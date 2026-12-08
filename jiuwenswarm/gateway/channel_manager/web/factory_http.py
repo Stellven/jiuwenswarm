@@ -1502,6 +1502,8 @@ async def json_body(request, limit=4096):
 
 
 def attach_factory_routes(app: FastAPI, channel=None, *, service=None):
+    from . import production_studio
+    production_studio.attach(app)
     service = service or FactoryHttpService()
 
     async def call(method, *args):
