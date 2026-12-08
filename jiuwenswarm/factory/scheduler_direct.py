@@ -9,60 +9,62 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def _archived_source_identity(host, task_id, measurement):
+    """Resolve the accepted patch's tree without staging the live checkout."""
+    import hashlib
+    import os
+    import subprocess
+    import tempfile
+
+    checkout, base, digest = (measurement.get(key) for key in ('checkout', 'head', 'diff_sha256'))
+    if not (checkout and base and digest and measurement.get('key')):
+        return None
+    artifact_id = f'node-check-{measurement["key"][:24]}-diff'
+    if artifact_id not in measurement.get('source_artifacts', ()):
+        return None
+    from .store import NotFound
+    try:
+        patch = host.artifact_bytes(task_id, artifact_id)
+        if hashlib.sha256(patch).hexdigest() != digest:
+            return None
+        with tempfile.TemporaryDirectory(prefix='accepted-patch-') as tmp:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / 'index'))
+            git = ['git', '-C', checkout]
+            kwargs = dict(env=env, check=True, capture_output=True)
+            subprocess.run([*git, 'read-tree', base], **kwargs)
+            subprocess.run([*git, 'apply', '--cached', '--binary', '-'], input=patch, **kwargs)
+            tree = subprocess.run([*git, 'write-tree'], **kwargs).stdout.decode('ascii').strip()
+    except (NotFound, OSError, subprocess.SubprocessError):
+        return None
+    return dict(checkout=checkout, base_commit=base, head_tree=tree, diff_sha256=digest)
+
+
 def _upstream_diff_receipt(host, task_id, node):
-    """Find an accepted upstream source_workbench diff receipt (base_commit, head_tree, checkout)."""
+    """Use the exact source identity from a current accepted Source Workbench check."""
+    from .node_check import CheckError, accepted_groups, accepted_tool_receipts
     from .taskgraph import plan_get
-    graph = plan_get(host, task_id)
-    nodes = {n['node_id']: n for n in graph['nodes']}
-    task = host.get_task(task_id)
-    default_checkout = (task.get('source') or {}).get('checkout') or (task.get('workspace') or {}).get('root')
-    default_base = (task.get('source') or {}).get('pre_integration_commit')
-    for dep_id in node.get('depends_on') or ():
-        dep = nodes.get(dep_id)
-        if not dep or dep.get('state') != 'done':
+
+    receipts = {}
+    for parent in plan_get(host, task_id)['nodes']:
+        if parent['node_id'] not in node.get('depends_on', ()) or parent['state'] != 'done':
             continue
-        for obs_id in reversed(dep.get('evidence_ids') or ()):
-            obs = host.get_observation(task_id, obs_id) if hasattr(host, 'get_observation') else None
-            if obs is None:
-                row = host._db.execute(
-                    'SELECT "values" FROM observations WHERE task_id=? AND obs_id=?',
-                    (task_id, obs_id),
-                ).fetchone()
-                if row:
-                    import json
-                    obs = {'values': json.loads(row[0])}
-            if not obs:
-                continue
-            vals = obs.get('values') or {}
-            # Direct verify_change receipt or check measurement carrying receipt/diff metadata
-            if vals.get('base_commit') and vals.get('head_tree'):
-                return dict(
-                    checkout=vals.get('checkout') or default_checkout,
-                    base_commit=vals['base_commit'],
-                    head_tree=vals['head_tree'],
-                    diff_sha256=vals.get('diff_sha256'),
-                    paths=vals.get('paths', []),
-                )
-            for m in vals.get('measurements') or ():
-                out = (m.get('verifier') or {}).get('outputs') or {}
-                rec = out.get('receipt') if isinstance(out.get('receipt'), dict) else None
-                if rec and rec.get('base_commit') and rec.get('head_tree'):
-                    return dict(
-                        checkout=rec.get('checkout') or default_checkout,
-                        base_commit=rec['base_commit'],
-                        head_tree=rec['head_tree'],
-                        diff_sha256=rec.get('diff_sha256'),
-                        paths=rec.get('paths', []),
-                    )
-            if vals.get('head') and vals.get('head_tree') and vals.get('diff_sha256') and default_checkout and default_base:
-                return dict(
-                    checkout=default_checkout,
-                    base_commit=default_base,
-                    head_tree=vals['head_tree'],
-                    diff_sha256=vals.get('diff_sha256'),
-                    paths=[],
-                )
-    return None
+        try:
+            for output, checks in accepted_groups(host, task_id, parent, kind='diff'):
+                for check in checks:
+                    identity = _archived_source_identity(host, task_id, check)
+                    if identity:
+                        key = tuple(identity[k] for k in ('checkout', 'base_commit', 'head_tree', 'diff_sha256'))
+                        receipts[key] = identity
+                for check in accepted_tool_receipts(host, task_id, parent, output):
+                    verifier = check.get('verifier') or {}
+                    source = verifier.get('source_receipt')
+                    checkout = check.get('checkout') or checks[0].get('checkout')
+                    if verifier.get('passed') and source and checkout:
+                        key = (checkout, source['base_commit'], source['head_tree'], source['diff_sha256'])
+                        receipts[key] = dict(source, checkout=checkout)
+        except CheckError:
+            return None
+    return next(iter(receipts.values())) if len(receipts) == 1 else None
 
 
 def try_direct_reuse_inspect(host, task_id, node):
@@ -115,47 +117,50 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
 
     try:
-        from . import contract as _contract, contract_v2 as _cv2
-        loaded_contract = _contract.load(task['contract_id']) if task.get('contract_id') else None
+        from . import contract_v2 as _cv2
+        lm = manager or LabManager(host)
+        loaded_contract = lm._contract(task, task['contract_id'])[0] if task.get('contract_id') else None
         cand_arms = _cv2.arms_for(loaded_contract, ['candidate']) if isinstance(loaded_contract, dict) else []
         if not cand_arms and isinstance(loaded_contract, dict):
             cand_arms = _cv2.arms_for(loaded_contract, ['combined'])
         if not cand_arms:
             return None
         preferred_arm = node.get('arm') if isinstance(node.get('arm'), str) else None
+        if preferred_arm not in cand_arms and len(cand_arms) != 1:
+            return None
         cand_arm = preferred_arm if preferred_arm in cand_arms else cand_arms[0]
-        baseline_arms = _cv2.arms_for(loaded_contract, ['baseline']) if isinstance(loaded_contract, dict) else []
+        baseline_arms = _cv2.arms_for(loaded_contract, ['baseline', 'reference']) if isinstance(loaded_contract, dict) else []
 
-        lm = manager or LabManager(host)
+        checks = (loaded_contract.get('correctness') or {}).get('checks', [])
+        required_baselines = {arm for check in checks
+                              for arm in _cv2.arms_for(loaded_contract, check.get('applies_to', []))
+                              if arm in baseline_arms}
+        baseline_subject = (task.get('source') or {}).get('baseline_subject')
+        if required_baselines and (len(required_baselines) != 1 or not isinstance(baseline_subject, dict)):
+            return None
+        engine = ((loaded_contract.get('subject') or {}).get('engine') or {}).get('name')
+        profile = (loaded_contract.get('target') or {}).get('profile')
+        recipe = 'llama-server-cuda-sm121' if (engine, profile) == ('llama.cpp', 'spark-gb10') else 'source-only'
         bundle = lm.source_bundle(
             task_id,
             checkout=receipt['checkout'],
             base=receipt['base_commit'],
-            recipe='source-only',
+            recipe=recipe,
             receipt=receipt,
             include_base=True,
+            worktree=(Path(receipt['checkout']) / '.git').is_file(),
         )
         subjects = {'candidate': bundle['subject']}
         arm_subjects = {cand_arm: 'candidate'}
-        baseline_subject = (task.get('source') or {}).get('baseline_subject')
-        if baseline_arms:
-            if isinstance(baseline_subject, dict) and baseline_subject != bundle['subject']:
-                subjects['baseline'] = baseline_subject
-                arm_subjects[baseline_arms[0]] = 'baseline'
-            else:
-                # If the contract requests a comparison against a baseline arm, do not
-                # fabricate one pointing at the candidate; require a distinct baseline.
-                tests = loaded_contract.get('tests') or []
-                needs_baseline_cmp = any(
-                    isinstance(t, dict)
-                    and (
-                        set(t.get('arms') or ()) & (set(baseline_arms) | {'baseline'})
-                        or t.get('compare_to') in (set(baseline_arms) | {'baseline'})
-                    )
-                    for t in tests
-                )
-                if needs_baseline_cmp:
-                    return None
+        if required_baselines:
+            reference_identity = baseline_subject.get('identity') or {}
+            candidate_identity = bundle['subject']['identity']
+            if (reference_identity == candidate_identity or any(
+                    reference_identity.get(key) == candidate_identity[key]
+                    for key in ('head_tree', 'artifact_id') if key in candidate_identity)):
+                return None
+            subjects['baseline'] = baseline_subject
+            arm_subjects[next(iter(required_baselines))] = 'baseline'
         draft = lm.draft_task(
             task_id,
             arm_subjects,
@@ -166,9 +171,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
             return None
         composed = lm.compose(task_id, draft['lab_task'], node_id=node['node_id'])
         _sched.bind_dispatch(host, task_id, node)
-        from .parallel import worktree_key
-        branch_tag = worktree_key(node)
-        idem_key = f'{task_id}:{branch_tag}:{(receipt.get("head_tree") or bundle["sha256"])[:12]}'
+        idem_key = f'{task_id}:{node["node_id"]}:{receipt["head_tree"]}'
         sent = lm.send(
             task_id,
             composed['package_id'],
@@ -245,14 +248,6 @@ def build_agent_context(host, task, node, final=None):
     except Exception:
         pass
 
-    mimo_hint = None
-    text = f'{task.get("objective", "")} {task.get("contract_id", "")}'.lower()
-    if any(tok in text for tok in ('mimo', 'spark', 'moe', 'ggml_mul_mat_id')):
-        mimo_hint = dict(
-            target='dgx-spark-gb10 (ARM64, SM121, 121 GiB unified RAM, 16 GiB runtime reserve)',
-            engine_base='llama.cpp @ 9048bad (ggml-cpu.c:ggml_compute_forward_mul_mat_id, llama-graph.cpp:build_moe_ffn, ggml-cuda/mmid.cu)',
-            boundary='Produce a clean source diff + verify_change receipt; Lab Manager owns ARM64 build, hooks, and Spark evaluation.',
-        )
     return dict(
         callable_tools=callable_tools,
         prior_lessons=prior_lessons[:5],
@@ -260,5 +255,4 @@ def build_agent_context(host, task, node, final=None):
         branch_id=node.get('node_id'),
         branch_objective=node.get('objective') or node.get('title'),
         deterministic_verify=bool(final and not (final.get('verifier') or {}).get('review', True)),
-        **({'mimo_context': mimo_hint} if mimo_hint else {}),
     )

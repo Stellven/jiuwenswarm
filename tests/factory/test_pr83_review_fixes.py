@@ -215,6 +215,7 @@ def test_direct_source_deliver_requires_head_tree_and_never_binds_candidate_to_b
             objective='guard test',
             contract_id='star-deepseek-v2',
             source=dict(checkout=str(repo), pre_integration_commit=base),
+            constraints={'lab_delivery': 'custody'},
         ))
         store.append_observation('t-guard', dict(
             obs_id='obs-no-tree',
@@ -244,11 +245,28 @@ def test_direct_source_deliver_requires_head_tree_and_never_binds_candidate_to_b
         assert scheduler_direct._upstream_diff_receipt(store, 't-guard', deliver_no_tree) is None
         assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_no_tree) is None
 
-        # Finding #5: even WITH valid head_tree, star-deepseek-v2 requires baseline A comparison;
-        # without a distinct baseline subject, direct delivery must NOT assign candidate to arm A
-        rec = scheduler_direct._upstream_diff_receipt(store, 't-guard', deliver_with_tree)
-        assert rec is not None and rec['head_tree'] == head_tree
-        assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_with_tree) is None
+        # An agent-written observation cannot attest a source tree.
+        assert scheduler_direct._upstream_diff_receipt(store, 't-guard', deliver_with_tree) is None
+
+        # Reach the actual custody arm guard with a real pinned benchmark contract.
+        deliver_with_tree.update(arm='C1', final_contract='final',
+                                 check={'outputs': [{'name': 'receipt', 'kind': 'lab_request'}]})
+        fake_identity = {'checkout': str(repo), 'base_commit': base, 'head_tree': head_tree,
+                         'diff_sha256': '1' * 64}
+        monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda *_: fake_identity)
+        from jiuwenswarm.factory import final_binding
+        monkeypatch.setattr(final_binding, 'frozen_binding', lambda *_: None)
+        manager = LabManager(store)
+        inspected = []
+        lookup = manager._contract
+
+        def read_contract(task, identifier):
+            inspected.append(identifier)
+            return lookup(task, identifier)
+
+        monkeypatch.setattr(manager, '_contract', read_contract)
+        assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_with_tree, manager=manager) is None
+        assert inspected == ['star-deepseek-v2']
 
 
 # --- Finding #7: build_agent_context applies task read grants to prior_lessons ---
@@ -275,3 +293,24 @@ def test_build_agent_context_enforces_task_read_grants_on_prior_lessons(tmp_path
         ctx_granted = scheduler_direct.build_agent_context(store, store.get_task('task-granted'), node)
         assert len(ctx_granted['prior_lessons']) == 1
         assert ctx_granted['prior_lessons'][0]['task_id'] == 'task-secret'
+
+
+
+def test_derive_direct_source_identity_from_authenticated_archive(tmp_path):
+    import hashlib
+
+    repo = tmp_path / 'repo'
+    base, tree = _init_repo(repo)
+    patch = subprocess.check_output(['git', '-C', str(repo), 'diff', '--cached', '--binary', 'HEAD'])
+    digest = hashlib.sha256(patch).hexdigest()
+    key = 'a' * 64
+    artifact = f'node-check-{key[:24]}-diff'
+    with Store(tmp_path / 'factory') as store:
+        store.create_task({'task_id': 'scope', 'objective': 'Check the archived patch'})
+        store.put_artifact('scope', artifact, patch, 'text/x-diff', None)
+        check = dict(checkout=str(repo), head=base, diff_sha256=digest, key=key, source_artifacts=[artifact])
+        (repo / 'a.txt').write_text('Untrusted edit after verification.\n')
+        assert scheduler_direct._archived_source_identity(store, 'scope', check) == dict(
+            checkout=str(repo), base_commit=base, head_tree=tree, diff_sha256=digest,
+        )
+        assert scheduler_direct._archived_source_identity(store, 'scope', dict(check, diff_sha256='0' * 64)) is None

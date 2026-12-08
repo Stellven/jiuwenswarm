@@ -348,7 +348,8 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
                 if payload is None:
                     payload = content
             receipt = {'status': 'error' if result.isError else 'success',
-                       'result': {'content': content, 'isError': result.isError}}
+                       'result': {'content': content, 'structuredContent': result.structuredContent,
+                                  'isError': result.isError}}
         except (OSError, TimeoutError) as exc:
             payload = {'error': f'{type(exc).__name__}: {exc}'}
             receipt = payload
@@ -476,6 +477,11 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
     from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 
     api_key, base_url, model = settings
+    if receipt_dir:
+        import hashlib
+
+        scope = hashlib.sha256(json.dumps([role, session_id], ensure_ascii=True).encode()).hexdigest()
+        receipt_dir = Path(receipt_dir) / scope
     config = ReActAgentConfig().configure_model_client('OpenAI', api_key, base_url, model, verify_ssl=True)
     config.configure_prompt_template([{'role': 'system', 'content': instructions}])
     config.configure_parallel_tool_calls(False)
@@ -525,6 +531,10 @@ async def _run(request, mcp_path, role, events, settings):
     params = StdioServerParameters(command=server['command'], args=server['args'], env=env,
                                    cwd=env['FACTORY_WORKSPACE'])
     instructions = (f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
+        'Factory produces source diffs and prepares compatible quantizations. Lab Manager owns target '
+        'compilation, image assembly and execution. For source custody, do not build or run inference in '
+        'Factory. For an explicitly compiled handoff, use the admitted artifact and existing launch settings. '
+        'Do not add hooks to a delivery. Hand off each verified candidate as soon as it is ready. '
         'Use cc_call to invoke capabilities. A node brief already lists its bound actor_kits, including '
         'capabilities and materials. Use cc_list for missing catalog information. On a repair, start '
         'from the specific checker finding and cited source location in the retained checkout. Read '
@@ -556,6 +566,11 @@ async def _run(request, mcp_path, role, events, settings):
                 or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
                 or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
             )
+            if receipt_dir and env.get('FACTORY_TASK_ID'):
+                import hashlib
+
+                task_scope = hashlib.sha256(env['FACTORY_TASK_ID'].encode()).hexdigest()
+                receipt_dir = Path(receipt_dir) / task_scope
             handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
             result = await _invoke_agent(settings, role, instructions,
                                          iterations,

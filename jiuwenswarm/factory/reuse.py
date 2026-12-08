@@ -220,6 +220,7 @@ def lookup_reusable(
     kind: str,
     *,
     exclude_task_id: str | None = None,
+    readable_task_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Look up compatible prior work for ``(compat_key, kind)`` across tasks.
 
@@ -237,6 +238,8 @@ def lookup_reusable(
     failure_candidate: dict[str, Any] | None = None
 
     for entry in entries:
+        if readable_task_ids is not None and entry['task_id'] not in readable_task_ids:
+            continue
         state = entry['state']
         metadata = entry.get('metadata') or {}
         if state in SUCCESS_STATES:
@@ -267,6 +270,8 @@ def lookup_reusable(
     if exclude_task_id is not None:
         attempts = [a for a in attempts if a['task_id'] != exclude_task_id]
     for attempt in attempts:
+        if readable_task_ids is not None and attempt['task_id'] not in readable_task_ids:
+            continue
         req = attempt.get('request') or {}
         synthetic = {
             'task_id': attempt['task_id'],

@@ -631,7 +631,7 @@ def next_work(host, task_id):
                           if n.get('kind') == 'deliver' and n.get('state') not in {'done', 'cancelled', 'superseded'}]
     return dict(schema='factory.next-work/1', task_id=task_id, graph_rev=graph['rev'],
                 planner=next((h.get('planner') for h in graph['history'] if h.get('origin') == 'seed'), None),
-                runnable=runnable, waiting=waiting, done=done, delivered=delivered,
+                runnable=runnable, waiting=waiting, done=done, delivered=delivered and not pending_deliveries,
                 delivered_nodes=delivered_nodes, pending_deliveries=pending_deliveries,
                 to_finalize=to_finalize,
                 held=[n['node_id'] for n in graph['nodes'] if n.get('hold')])
@@ -813,6 +813,21 @@ def proposal_problems(contract, document, prelim, final, known, task=None, *, pl
     found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice, enforce_no_extra_review=_no_extra_rev)
     if found:
         return found
+    if _c.get('lab_delivery') == 'custody':
+        from .node_check import CheckError, _apply_engine_source_check_policy
+
+        if any(item['cc'] == 'factory.builder' for item in final['ccs']):
+            return ['Lab Manager owns compilation and image builds for source custody. Bind a source delivery capsule.']
+        for capsule in final['ccs']:
+            for tool in (capsule.get('checker') or {}).get('tools', ()):
+                cc, _, capability = tool['tool'].rpartition('.')
+                try:
+                    _apply_engine_source_check_policy(task, tool, dict(cc=cc, capability=capability),
+                                                      dict(tool.get('inputs') or {}))
+                except CheckError as exc:
+                    found.append(str(exc))
+        if found:
+            return found
     if document and contract_node_named(document, prelim['node_id']) is not None:
         replaced = [final if n['node_id'] == prelim['node_id'] else n for n in document['nodes']]
         found = problems(dict(document, nodes=replaced), contract)
@@ -1377,7 +1392,12 @@ def check_cross_run_reuse(store, task_id, node_id):
     compat_key = binding.get('compat_digest')
     if not compat_key:
         return dict(action='dispatch', compat_key=None, kind=node.get('kind'), record=None)
-    decision = reuse.lookup_reusable(host, compat_key, node.get('kind', ''), exclude_task_id=task_id)
+    from .controller import read_tasks
+    readable = set(read_tasks(host.get_task(task_id)))
+    if hasattr(store, 'readable'):
+        readable &= set(store.readable)
+    decision = reuse.lookup_reusable(host, compat_key, node.get('kind', ''), exclude_task_id=task_id,
+                                     readable_task_ids=readable)
     if decision['action'] != 'dispatch':
         obs_id = f'reuse:{node_id}:{compat_key[:16]}'
         try:
