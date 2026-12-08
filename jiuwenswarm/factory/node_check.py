@@ -1849,21 +1849,28 @@ class JiuwenReviewer:
         return _run_coro_sync(self._invoke(prompt, role, session_id or uuid.uuid4().hex))
 
     async def _invoke(self, prompt, role, session_id):
-        from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
         from .agent_runtime import read_api_key
+        from .deep_agent_runtime import invoke_factory_deep_agent
         from .redact import sanitize
 
-        agent = ReActAgent(AgentCard(id=f'factory-{role}', name=role))
         key = read_api_key(self.api_key_env)
-        config = ReActAgentConfig().configure_model_client('OpenAI', key, self.base_url, self.model, verify_ssl=True)
-        config.configure_prompt_template([{'role': 'system', 'content': f'{role}\n{REVIEW_EVIDENCE_BOUNDARY}'}])
-        config.model_config_obj.temperature = 0
-        config.model_client_config.timeout = self.timeout
-        # Each synchronous review opens a temporary loop, so its HTTP client must close on that loop.
-        config.model_client_config.use_shared_llm_http_client = False
-        agent.configure(config)
         try:
-            reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
+            reply = await asyncio.wait_for(
+                invoke_factory_deep_agent(
+                    role=role,
+                    api_key=key,
+                    base_url=self.base_url,
+                    model_name=self.model,
+                    system_prompt=f'{role}\n{REVIEW_EVIDENCE_BOUNDARY}',
+                    query=prompt,
+                    session_id=session_id,
+                    temperature=0,
+                    timeout=self.timeout,
+                    use_shared_http_client=False,
+                    agent_id=f'factory-{role}',
+                ),
+                self.timeout,
+            )
         except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
             raise TransientTransportError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
         except Exception as exc:
@@ -1871,8 +1878,6 @@ class JiuwenReviewer:
             if any(tok in msg.lower() for tok in ('timeout', 'timed out', 'connection', '502', '503', '504', 'temporarily unavailable')):
                 raise TransientTransportError(msg) from None
             raise ExecutionError(msg) from None
-        finally:
-            await agent.clear_session(session_id)
         if reply.get('result_type') != 'answer' or not isinstance(reply.get('output'), str):
             raise ExecutionError(f'Jiuwen {role} did not produce a text verdict')
         return sanitize(reply['output'], extra_secrets=(key,) if key != 'not-required' else ())

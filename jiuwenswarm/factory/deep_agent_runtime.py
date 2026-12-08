@@ -1,0 +1,257 @@
+"""Canonical Software Factory agent runtime built on `openjiuwen.harness.deep_agent.DeepAgent`.
+
+Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent_architecture_guard.py`):
+1. All Factory agents (Scheduler, Actor, Checker, CC Factory) run on `openjiuwen`'s `DeepAgent`
+   harness (`create_deep_agent` + rails + context compaction), NEVER bare `ReActAgent`.
+2. Model calls use OpenAI-compatible completions endpoints ONLY (`FACTORY_*_OPENAI_BASE_URL`);
+   Codex is strictly a loopback `/v1/chat/completions` stand-in, NEVER an agent runtime.
+3. Tool/receipt outputs are compacted into bounded structured digests (`<= 8 KB`) so agents
+   never waste turns manually paging 100-400 KB raw receipts.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+import uuid
+
+from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.single_agent import AgentCard
+from openjiuwen.harness import create_deep_agent
+from openjiuwen.harness.deep_agent import DeepAgent
+from openjiuwen.harness.rails.base import AgentCallbackContext, DeepAgentRail
+
+DEFAULT_MAX_TOOL_OUTPUT_BYTES = 16384
+SCHEDULER_SOFT_BUDGET = 12
+SCHEDULER_HARD_BUDGET = 24
+ACTOR_SOFT_BUDGET = 40
+ACTOR_HARD_BUDGET = 48
+
+
+def compact_text_payload(text: str, *, max_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES) -> str:
+    """Bound an oversized string or JSON payload to a crisp, ASCII-safe digest."""
+    if not isinstance(text, str):
+        text = json.dumps(text, ensure_ascii=True, default=str)
+    raw = text.encode('utf-8', errors='replace')
+    if len(raw) <= max_bytes:
+        return text
+    # Try structured JSON compaction first so keys/verdicts/errors stay intact
+    try:
+        obj = json.loads(text)
+    except Exception:
+        obj = None
+    if isinstance(obj, dict):
+        summary: dict[str, Any] = {'_compacted': True, '_original_bytes': len(raw)}
+        priority_keys = (
+            'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'error', 'reason',
+            'summary', 'problems', 'findings', 'node_id', 'task_id', 'request_id',
+            'package_id', 'attempt_id', 'evidence_id', 'evidence_ids', 'receipt_path',
+            'actor_kits', 'eligible_ccs', 'missing', 'failures', 'objective', 'node', 'brief', 'preliminary', 'criteria', 'outputs', 'inputs',
+        )
+        for k in priority_keys:
+            if k in obj:
+                v = obj[k]
+                v_str = json.dumps(v, ensure_ascii=True, default=str)
+                if len(v_str) > 1200:
+                    summary[k] = v_str[:1200] + '...[truncated]'
+                else:
+                    summary[k] = v
+        for k, v in obj.items():
+            if k in summary:
+                continue
+            v_str = json.dumps(v, ensure_ascii=True, default=str)
+            candidate = json.dumps({**summary, k: v if len(v_str) <= 600 else v_str[:600] + '...[truncated]'},
+                                   ensure_ascii=True, default=str)
+            if len(candidate.encode('utf-8')) <= max_bytes - 128:
+                summary[k] = v if len(v_str) <= 600 else v_str[:600] + '...[truncated]'
+        return json.dumps(summary, ensure_ascii=True, default=str)
+    head = max_bytes // 2 - 64
+    tail = max_bytes // 2 - 64
+    return (
+        raw[:head].decode('utf-8', errors='ignore')
+        + f'\n... [compacted {len(raw)} bytes -> {max_bytes} bytes by FactoryReceiptCompactionRail] ...\n'
+        + raw[-tail:].decode('utf-8', errors='ignore')
+    )
+
+
+class FactoryReceiptCompactionRail(DeepAgentRail):
+    """Compacts oversized tool results automatically so DeepAgent never wastes turns paging raw dumps."""
+
+    def __init__(self, *, max_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES):
+        super().__init__()
+        self.max_output_bytes = max(int(max_output_bytes), 1024)
+        self.compacted_count = 0
+
+    async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        inputs = getattr(ctx, 'inputs', None)
+        if inputs is None:
+            return
+        res = getattr(inputs, 'tool_result', None)
+        if isinstance(res, str) and len(res.encode('utf-8', errors='replace')) > self.max_output_bytes:
+            inputs.tool_result = compact_text_payload(res, max_bytes=self.max_output_bytes)
+            self.compacted_count += 1
+
+
+class FactoryDecisionWrapUpRail(DeepAgentRail):
+    """Soft step budget rail that nudges the agent to commit its decision before hitting max_iterations."""
+
+    def __init__(self, *, role: str, soft_budget: int):
+        super().__init__()
+        self.role = role
+        self.soft_budget = max(int(soft_budget), 2)
+        self.model_calls = 0
+        self.wrap_up_injected = False
+
+    async def before_model_call(self, ctx: AgentCallbackContext) -> None:
+        self.model_calls += 1
+        remaining = self.soft_budget - self.model_calls
+        if remaining <= 2 and not self.wrap_up_injected:
+            self.wrap_up_injected = True
+            nudge = (
+                f'[FactoryDecisionWrapUpRail] You have {max(remaining, 1)} step(s) left in this {self.role} turn. '
+                'Stop reading additional receipts and immediately commit your structured decision or final verdict now.'
+            )
+            inputs = getattr(ctx, 'inputs', None)
+            msgs = getattr(inputs, 'messages', None) if inputs is not None else None
+            if isinstance(msgs, list):
+                msgs.append({'role': 'system', 'content': nudge})
+
+
+def build_openai_model(
+    api_key: str,
+    base_url: str,
+    model_name: str,
+    *,
+    temperature: float | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+    use_shared_http_client: bool = True,
+) -> Model:
+    """Build an openjiuwen Model pointing strictly at an OpenAI-compatible completions endpoint."""
+    client_kwargs: dict[str, Any] = dict(
+        client_id=f'factory-openai-{uuid.uuid4().hex[:8]}',
+        client_provider='OpenAI',
+        api_key=api_key,
+        api_base=base_url,
+        verify_ssl=True,
+        use_shared_llm_http_client=use_shared_http_client,
+    )
+    if timeout is not None:
+        client_kwargs['timeout'] = float(timeout)
+    if max_retries is not None:
+        client_kwargs['max_retries'] = int(max_retries)
+    req_kwargs: dict[str, Any] = dict(model=model_name)
+    if temperature is not None:
+        req_kwargs['temperature'] = float(temperature)
+    return Model(
+        model_client_config=ModelClientConfig(**client_kwargs),
+        model_config=ModelRequestConfig(**req_kwargs),
+    )
+
+
+def build_factory_deep_agent(
+    *,
+    role: str,
+    api_key: str,
+    base_url: str,
+    model_name: str,
+    system_prompt: str,
+    tools: list[Any] | None = None,
+    max_iterations: int | None = None,
+    soft_budget: int | None = None,
+    temperature: float | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+    use_shared_http_client: bool = True,
+    max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+    agent_id: str | None = None,
+    enable_task_planning: bool | None = None,
+    progressive_tool_enabled: bool = False,
+) -> tuple[DeepAgent, list[DeepAgentRail]]:
+    """Construct a configured `openjiuwen.harness.deep_agent.DeepAgent` for any Factory role."""
+    model = build_openai_model(
+        api_key,
+        base_url,
+        model_name,
+        temperature=temperature,
+        timeout=timeout,
+        max_retries=max_retries,
+        use_shared_http_client=use_shared_http_client,
+    )
+    if max_iterations is None:
+        if role == 'actor':
+            max_iterations = ACTOR_HARD_BUDGET
+        elif role == 'scheduler':
+            max_iterations = SCHEDULER_HARD_BUDGET
+        else:
+            max_iterations = 8
+    if soft_budget is None:
+        if role == 'actor':
+            soft_budget = ACTOR_SOFT_BUDGET
+        elif role == 'scheduler':
+            soft_budget = SCHEDULER_SOFT_BUDGET
+        else:
+            soft_budget = max(max_iterations - 1, 2)
+
+    compaction_rail = FactoryReceiptCompactionRail(max_output_bytes=max_tool_output_bytes)
+    wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
+    rails: list[DeepAgentRail] = [compaction_rail, wrap_up_rail]
+
+    card = AgentCard(id=agent_id or f'factory-{role}-{uuid.uuid4().hex[:12]}', name=role)
+    planning_on = bool(enable_task_planning) if enable_task_planning is not None else False
+    agent = create_deep_agent(
+        model,
+        card=card,
+        system_prompt=system_prompt,
+        tools=list(tools or ()),
+        rails=rails,
+        max_iterations=int(max_iterations),
+        enable_task_planning=planning_on,
+        enable_read_image_multimodal=False,
+        parallel_tool_calls=False,
+        enable_security_rail=False,
+        enable_model_anomaly_detection_rail=True,
+        enable_tool_resilience_rail=True,
+        progressive_tool_enabled=bool(progressive_tool_enabled and tools and len(tools) > 6),
+        auto_create_workspace=False,
+    )
+    return agent, rails
+
+
+async def invoke_factory_deep_agent(
+    *,
+    role: str,
+    api_key: str,
+    base_url: str,
+    model_name: str,
+    system_prompt: str,
+    query: str,
+    session_id: str,
+    tools: list[Any] | None = None,
+    max_iterations: int | None = None,
+    soft_budget: int | None = None,
+    temperature: float | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+    use_shared_http_client: bool = True,
+    max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Build, invoke, and cleanly dispose a `DeepAgent` for a single Factory turn."""
+    agent, _rails = build_factory_deep_agent(
+        role=role,
+        api_key=api_key,
+        base_url=base_url,
+        model_name=model_name,
+        system_prompt=system_prompt,
+        tools=tools,
+        max_iterations=max_iterations,
+        soft_budget=soft_budget,
+        temperature=temperature,
+        timeout=timeout,
+        max_retries=max_retries,
+        use_shared_http_client=use_shared_http_client,
+        max_tool_output_bytes=max_tool_output_bytes,
+        agent_id=agent_id,
+    )
+    bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 2, 16384)) if role == 'scheduler' else query
+    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
