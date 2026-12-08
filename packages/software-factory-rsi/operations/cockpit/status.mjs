@@ -97,7 +97,9 @@ function plannerFailure(row) {
 function plannerEvents(worker, operator, privateValues) {
   const label = v => typeof v === 'string' && /^[\w.-]{1,160}$/.test(v) ? v : null;
   return list(worker?.plannerActivity).flatMap(row=>{
-    const candidate = sha(row.version)?.slice(0,12);
+    const rollback = row.type === 'planner_factory_activation' && row.action === 'rollback';
+    const version = rollback && row.version === 'builtin' ? 'builtin' : sha(row.version);
+    const candidate = version?.slice(0,12);
     const name = label(row.workload) || label(row.run);
     const subject = [name,candidate].filter(Boolean).join(' / ');
     let stage, level, summary, detail;
@@ -116,10 +118,13 @@ function plannerEvents(worker, operator, privateValues) {
       (row.trialStart ? ' (trial start time)' : '');
     const agent = 'RSI planner';
     const comment = operator && safeMessage(detail,privateValues);
+    const receipt = rollback
+      ? typeof row.receipt === 'string' && /^rollback-(?:[1-9]\d{0,18}|[a-f0-9]{64})$/.test(row.receipt)
+      : sha(row.receipt);
     return [{id:'planner/'+row.seq, at:iso(row.at), stage, level, agent, message,
       ...(operator && {comments:comment ? [{agent,text:comment}] : [],
-        details:[{label:'Factory run',value:label(row.run)}, {label:'Compiler SHA-256',value:sha(row.version)}].filter(pair=>pair.value),
-        refs:sha(row.receipt) ? [{label:'Admission receipt',value:row.receipt}] : []})}];
+        details:[{label:'Factory run',value:label(row.run)}, {label:rollback ? 'Restored compiler' : 'Compiler SHA-256',value:version}].filter(pair=>pair.value),
+        refs:receipt ? [{label:rollback ? 'Rollback receipt' : 'Admission receipt',value:row.receipt}] : []})}];
   });
 }
 

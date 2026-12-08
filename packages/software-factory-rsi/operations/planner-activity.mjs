@@ -15,7 +15,8 @@ function serviceTimes() {
     for (const line of text.trim().split('\n').filter(Boolean)) {
       const row = JSON.parse(line);
       const {receipt} = JSON.parse(row.MESSAGE);
-      if (/^[a-f0-9]{64}$/.test(receipt)) times.set(receipt, Number(row.__REALTIME_TIMESTAMP)/1000);
+      // The journal receipt is only a lookup key for an existing activation.
+      if (typeof receipt === 'string' && receipt.length <= 73) times.set(receipt, Number(row.__REALTIME_TIMESTAMP)/1000);
     }
     journalTimes = times;
   } catch { /* Journal access is optional. The recorded trial start is still available. */ }
@@ -31,7 +32,7 @@ const sql = `
     ORDER BY seq DESC LIMIT 64
   )
   SELECT e.seq, e.type, e.payload ->> '$.status' AS status, e.payload ->> '$.action' AS action,
-    coalesce(e.payload ->> '$.candidate_sha256',e.payload ->> '$.version') AS version,
+    coalesce(e.payload ->> '$.candidate_sha256',e.payload ->> '$.version',p.payload ->> '$.candidate_sha256') AS version,
     coalesce(e.payload ->> '$.attempt',e.payload ->> '$.evidence.attempt_id') AS attempt,
     coalesce(e.payload ->> '$.identity.cases.trigger.run', e.payload ->> '$.identity.cases[0].run',
       e.payload ->> '$.evidence.identity.cases.trigger.run',p.payload ->> '$.identity.cases.trigger.run',
@@ -40,7 +41,9 @@ const sql = `
     e.payload ->> '$.identity.correction.node' AS node,
     e.payload ->> '$.receipt' AS receipt, e.payload ->> '$.at' AS eventAt,
     r.payload ->> '$.at' AS started, substr(e.payload ->> '$.hypothesis',1,1200) AS hypothesis,
-    substr(coalesce(e.payload ->> '$.reason',e.payload ->> '$.review.cause'),1,1200) AS reason,
+    substr(coalesce(nullif(e.payload ->> '$.reason',''),nullif(e.payload ->> '$.review.cause',''),
+      (SELECT value FROM json_each(e.payload,'$.child.problems')
+       WHERE json_type(e.payload,'$.child.problems')='array' AND type='text' AND trim(value)!='' LIMIT 1)),1,1200) AS reason,
     e.payload ->> '$.child.layer' AS layer,
     substr(e.payload ->> '$.evidence.review.cause',1,1200) AS benefit
   FROM recent e
