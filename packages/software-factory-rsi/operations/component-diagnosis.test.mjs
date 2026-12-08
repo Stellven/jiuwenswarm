@@ -73,7 +73,8 @@ test('missing records or source binding cause deferral before model use',async t
   const {controller}=setup(t);
   const deny=()=>assert.fail('unexpected model call');
   assert.equal((await diagnoseComponent(controller,{...packet,run:[]},deny)).owner,'insufficient_evidence');
-  const repository=await repositoryEvidence({},'example',{run_id:'other'});
+  const repository=await repositoryEvidence({},'example',{run_id:'example',files:{'jiuwenswarm/factory/plan_compile.py':'0'.repeat(64)}});
+  assert.match(repository.gap,/Missing scheduler source boundary/);
   assert.equal((await diagnoseComponent(controller,{...packet,repository},deny)).owner,'insufficient_evidence');
   assert.equal(controller.status().budget.spent.tokens,0);
 });
@@ -82,7 +83,9 @@ test('invalid or cross-role citations consume usage and cannot authorize a propo
   const {controller}=setup(t);
   await assert.rejects(diagnoseComponent(controller,packet,async()=>answer('run',{citations:['compiler#L91']})),/Invalid run response/);
   assert.equal(controller.status().budget.spent.tokens,28);
-  await assert.rejects(diagnoseComponent(controller,packet,()=>assert.fail()),/receipt review/);
+  await assert.rejects(diagnoseComponent(controller,packet,()=>assert.fail()),/Invalid run response/);
+  const next=await diagnoseComponent(controller,{...packet,run_id:'unrelated'},async ({input})=>answer(JSON.parse(input).role));
+  assert.equal(next.owner,'planner');
 });
 
 test('repository investigator can request a cited line only from its approved source menu',async t=>{

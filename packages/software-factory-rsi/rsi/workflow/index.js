@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { factoryContext } from '../skills/factory-context.js';
+import { factoryContext, sessionFactoryContext } from '../skills/factory-context.js';
 import { createRecord, digest } from '../records/index.js';
 import { sameRef } from '../adapters/index.js';
 import { proposerHistory, retirementCandidates } from '../store/ledger.js';
@@ -47,7 +47,7 @@ export async function runLoop({controller,profile,capabilities={},ledger=()=>[],
   const history=targetRef?proposerHistory(ledger(),{targetRef,profile}):[];
   const targetName=targetRef?controller.store.resolve(targetRef).payload.object_id:undefined;
   const memory=controller.memoryContext&&targetName?controller.memoryContext(role,{targetName}):null;
-  return service(Object.freeze({factory:factoryContext,context,skill,history,memory,request:Object.freeze({name,scope,session_id:sessionId??null})}));
+  return service(Object.freeze({factory:sessionId?sessionFactoryContext(controller,stateSession(sessionId)):factoryContext,context,skill,history,memory,request:Object.freeze({name,scope,session_id:sessionId??null})}));
  }
  async function mutate(operation,context) {
   // Lab/referee/factory execution gets identity pins, never the diagnosis,

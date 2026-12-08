@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 _spec = importlib.util.spec_from_file_location('rsi_m2_trace', Path(__file__).with_name('trace.py'))
 trace = importlib.util.module_from_spec(_spec)
@@ -18,7 +20,9 @@ _spec.loader.exec_module(trace)
 REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO))
 from jiuwenswarm.factory import ai_planner, node_contract, plan_catalog, planner_versions as versions
-from jiuwenswarm.factory import requirements, taskgraph, tla_check
+from jiuwenswarm.factory import requirements, taskgraph, tla_check, final_binding, run_record
+from jiuwenswarm.factory.redact import sanitize
+from jiuwenswarm.ccv2.ccv2 import Host
 
 
 def checked(path, expected):
@@ -80,7 +84,7 @@ def dependency_correction(db, task, request, result):
                 result_id=result['observation_id'], revision=applied['observation_id'])
 
 
-def correction(home, history):
+def correction(home, history, *, required=True):
     """Freeze the changed contract fields for the node that requested replanning."""
     with trace.snapshot_db(home, 'rsi-planner-contract-') as db:
         reader = trace.Trace(db, home, history['task_id'], False)
@@ -120,7 +124,8 @@ def correction(home, history):
                     return dict(node=request['node_id'], previous={k:before[k] for k in fields},
                                 expected={k:after[k] for k in fields}, reason=request['reason'], evidence=request['evidence_ids'],
                                 request_id=request['request_id'], result_id=result['observation_id'], revision=receipt)
-    raise ValueError('No supported applied correction with pinned before and after evidence')
+    if required:
+        raise ValueError('No supported applied correction with pinned before and after evidence')
 
 
 def original(config, role):
@@ -173,43 +178,139 @@ def parent_graph(root, case, catalog, baseline, folder, identity, target=None):
         return output
 
 
+def runtime_rows(reader, handoff, change):
+    db, task, home = reader.db, reader.task, reader.home
+    store = SimpleNamespace(_db=db)
+    cutoff = db.execute('SELECT rowid FROM observations WHERE task_id=? AND obs_id=?',
+                        (task, change['result_id'])).fetchone()[0] if change else None
+    rows = []
+    calls = {}
+
+    def add_call(call, node, record):
+        identifier = 'cc-call/' + call['call_id']
+        previous = calls.get(identifier)
+        if previous and previous != (node, call):
+            raise ValueError('Conflicting producers for a single capsule call')
+        if not previous:
+            calls[identifier] = (node, call)
+            rows.append(dict(id=identifier, kind='capsule_call_output', node_id=node,
+                             host_record=record, **sanitize(call)))
+
+    patches = [json.loads(r[0]) for r in db.execute(
+        'SELECT "values" FROM observations WHERE task_id=? AND kind=? ORDER BY rowid', (task, taskgraph.KIND))]
+    component, = db.execute('SELECT component_cc FROM tasks WHERE task_id=?', (task,)).fetchone()
+    kinds = (final_binding.BINDING_KIND, run_record.BOUNDARY_KIND, 'node_check', 'node_contract_refusal')
+    for oid, kind, data, host_json, artifacts in db.execute(
+            'SELECT obs_id,kind,"values",host_run,source_artifacts FROM observations WHERE task_id=? '
+            'AND kind IN (?,?,?,?) AND (? IS NULL OR rowid<=?) ORDER BY rowid', (task, *kinds, cutoff, cutoff)):
+        value, host = json.loads(data), json.loads(host_json or '{}')
+        node = value.get('node_id')
+        if not node or (change and node != change['node']):
+            continue
+        ref = 'observation/' + oid
+        if kind == final_binding.BINDING_KIND:
+            if not host:
+                continue
+            binding = final_binding.binding_record(store, task, node, value['digest'])
+            if (binding != value or value.get('task_id') != task or value.get('format') != final_binding.BINDING_FORMAT
+                    or final_binding._sha({k: v for k, v in value.items() if k != 'digest'}) != value['digest']):
+                raise ValueError('Historical dispatch binding differs from its host digest')
+            rows.append(dict(id=ref, kind=kind, **trace.fields(value,
+                'node_id digest generation contract_sha256 final_digest dependencies inputs source'),
+                releases={cc: trace.fields(pin, 'version release') for cc, pin in value['releases'].items()}))
+        elif kind == run_record.BOUNDARY_KIND:
+            if host != run_record.BOUNDARY_HOST:
+                continue
+            graph = taskgraph.replay(task, patches, value['graph']['rev'], component_cc=component)
+            if value['graph'] != run_record.graph_boundary(graph) or value['handoff'] != handoff['observation_id']:
+                raise ValueError('Host scheduler view does not match the committed graph or accepted handoff')
+            call = run_record.boundary_call(home, task, node, value['call_id'])
+            if any(value[k] != call[k] for k in ('request_sha256', 'receipt_sha256')):
+                raise ValueError('Host scheduler view does not match the retained capsule call')
+            add_call(call, node, ref)
+            rows.append(dict(id=ref, kind=kind, **trace.fields(value, 'node_id call_id graph next_work handoff')))
+        elif kind == 'node_contract_refusal':
+            if oid.startswith(f'{task}:final-refused:{node}:'):
+                rows.append(dict(id=ref, kind=kind, **trace.fields(value, 'node_id node_contract problems')))
+        elif oid.startswith(f'node-check:{node}:'):
+            rows.append(dict(id=ref, kind=kind, **trace.fields(value,
+                'node_id output state passed outcome binding generation request_seq')))
+            verifier = value.get('verifier') or {}
+            if not verifier.get('call') or verifier.get('state') != 'succeeded':
+                continue
+            digest = value.get('binding')
+            binding = next((row for row in rows if row['kind'] == final_binding.BINDING_KIND
+                            and row['node_id'] == node and row['digest'] == digest), None)
+            if not binding or binding['releases'].get(verifier['cc'], {}).get('release') != verifier['release']:
+                raise ValueError('Checker output has no matching host dispatch and release')
+            call = Host.archived_call(home / 'ccstore', verifier['call'])
+            call_key = f"{value['key']}-{value['request_seq']}"
+            if (call['key'] not in {'node-check-' + call_key, 'node-check-capped-' + call_key}
+                    or (call['producer'], call['release'], call['capability'], call['version']) != (
+                        verifier['cc'], verifier['release'], verifier['capability'], binding['releases'][verifier['cc']]['version'])):
+                raise ValueError('Checker and capsule output identities disagree')
+            sealed = verifier.get('sealed_artifact')
+            if sealed:
+                artifact, output = reader.artifact(sealed, document=True)
+                if sealed not in json.loads(artifacts) or output not in call['outputs'].values():
+                    raise ValueError('Sealed checker output differs from its capsule receipt')
+                rows[-1]['sealed_output'] = trace.fields(artifact, 'artifact_id sha256')
+            add_call(call, node, ref)
+    return rows
+
+
+def diagnosis_evidence(config):
+    history, record, task, ir, _, _ = original(config, 'defect')
+    case = config['defect']
+    home = Path(case['home']).resolve()
+    change = correction(home, history, required=False)
+    handoff = history['handoff']
+    graph = json.loads(checked(home / 'planner_handoff' / 'graph.json', handoff['graph_sha256']))
+    folder = Path(case['planner_root']).resolve() / handoff['source_plan_id']
+    contract = json.loads(checked(folder / 'contract.json', record['outputs']['contract.json']))
+    def relevant(node):
+        return not change or node == change['node']
+    rows = [
+        dict(id='task-input/' + record['task_input']['sha256'], objective=task.get('objective'),
+             requirements=task.get('requirements')),
+        dict(id='handoff/' + handoff['graph_sha256'], kind='accepted_graph', receipt=handoff['observation_id'],
+             nodes=[trace.fields(n, 'node_id node_contract kind title depends_on inputs capability')
+                    for n in graph['nodes'] if relevant(n['node_id'])]),
+        dict(id='ir/' + record['aux_outputs']['ir.json'], kind='accepted_plan_ir',
+             steps=[n for n in ir.get('steps', []) if relevant(n.get('id'))]),
+        dict(id='contract/' + record['outputs']['contract.json'], kind='compiled_node_contract',
+             nodes=[trace.fields(n, 'node_id objective work predecessors inputs outputs requirement_ids evidence_obligations')
+                    for n in node_contract.from_contract(contract)['nodes'] if relevant(n['node_id'])]),
+    ]
+    if change:
+        rows.append(dict(id='correction/' + change['result_id'], node=change['node'],
+                         before=change['previous'], after=change['expected']))
+    with trace.snapshot_db(home, 'rsi-component-run-') as db:
+        reader = trace.Trace(db, home, history['task_id'], True, max_document_bytes=1024*1024)
+        if reader.planner_history(case['run_id']) != history:
+            raise ValueError('Scheduler history changed while reading the accepted run')
+        runtime = runtime_rows(reader, handoff, change)
+    rows.extend(runtime)
+    complete = any(row['kind'] == 'capsule_call_output' for row in runtime)
+    gap = '' if change or complete else 'Missing verified producer, dispatch or capsule output for the accepted run'
+    return dict(run_id=case['run_id'], run=rows, gap=gap, plan_record_sha256=handoff['plan_record_sha256'],
+                correction_id=change['result_id'] if change else None)
+
+
+def proposal_authority(config, identity, candidate):
+    packet = dict(attempt_id=config.get('attempt_id'), identity=identity, candidate_sha256=versions.sha(candidate),
+                  diagnosis_ref=config.get('diagnosis_ref'))
+    verifier = Path(__file__).with_name('planner-proposal.mjs')
+    response = subprocess.run(['node', str(verifier)], input=json.dumps(packet), text=True,
+                              capture_output=True, timeout=60, check=False)
+    if response.returncode:
+        raise ValueError('Missing or invalid trusted planner proposal/diagnosis receipt')
+    return json.loads(response.stdout)
+
+
 def run(config, command, source=None):
     if command == 'diagnosis-evidence':
-        history, record, task, ir, _, _ = original(config, 'defect')
-        home = Path(config['defect']['home']).resolve()
-        change = correction(home, history)
-        handoff = history['handoff']
-        graph = json.loads(checked(home / 'planner_handoff' / 'graph.json', handoff['graph_sha256']))
-        node = next(n for n in graph['nodes'] if n['node_id'] == change['node'])
-        plan_folder = Path(config['defect']['planner_root']).resolve() / handoff['source_plan_id']
-        original_contract = json.loads(checked(plan_folder / 'contract.json', record['outputs']['contract.json']))
-        original_node = node_value(original_contract, change['node'])
-        steps = [step for step in ir.get('steps', []) if step.get('id') == change['node']]
-        # No free-form attribution, later activation, evaluator verdict or proposed owner.
-        rows = [
-            dict(id='task-input/' + record['task_input']['sha256'], objective=task.get('objective'),
-                 requirements=task.get('requirements')),
-            dict(id='handoff/' + handoff['graph_sha256'], kind='accepted_graph', node=change['node'],
-                 accepted={k: node.get(k) for k in ('kind', 'depends_on', 'inputs', 'capability')}),
-            dict(id='ir/' + record['aux_outputs']['ir.json'], kind='accepted_plan_ir', steps=steps),
-            dict(id='contract/' + record['outputs']['contract.json'], kind='compiled_node_contract',
-                 node=change['node'], contract={k: original_node.get(k) for k in (
-                    'work','predecessors','inputs','outputs','requirement_ids','evidence_obligations')}),
-            dict(id='correction/' + change['result_id'], node=change['node'],
-                 before=change['previous'], after=change['expected']),
-        ]
-        with trace.snapshot_db(home, 'rsi-component-run-') as db:
-            for oid, kind, data in db.execute(
-                'SELECT obs_id, kind, "values" FROM observations WHERE task_id=? AND kind IN '
-                "('node_contract_refusal','node_dispatch_binding','node_check') AND rowid <= "
-                "(SELECT rowid FROM observations WHERE task_id=? AND obs_id=?) ORDER BY rowid",
-                (history['task_id'], history['task_id'], change['result_id'])):
-                value = json.loads(data)
-                if value.get('node_id') == change['node']:
-                    rows.append(dict(id='observation/' + oid, kind=kind,
-                                     **{k: value[k] for k in ('node_id','generation','dependencies',
-                                        'outcome','passed','state','contract_sha256') if k in value}))
-        return dict(run_id=config['defect']['run_id'], run=rows)
+        return diagnosis_evidence(config)
     root = versions.registry()
     if root is None:
         raise ValueError('Set FACTORY_PLANNER_RELEASES to the shared Factory planner release directory')
@@ -284,9 +385,10 @@ def run(config, command, source=None):
                         source=versions.source_for(root, state[1]).decode())
         if config.get('expected_identity') != identity:
             raise ValueError('Trial inputs or active parent changed during proposal')
+        authority = proposal_authority(config, identity, source)
         child, _ = evaluate(defect, catalog, source, Path(folder) / 'candidate')
         result = dict(status='rejected', identity=identity, parent=parent, child=child,
-                      candidate_sha256=versions.sha(source))
+                      candidate_sha256=versions.sha(source), proposal=authority, diagnosis_ref=authority['diagnosis_ref'])
         if not child['passed']:
             return result
         if child['graph_sha256'] != parent['expected_graph_sha256']:

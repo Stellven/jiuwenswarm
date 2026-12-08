@@ -15,7 +15,7 @@ const compiler = 'jiuwenswarm/factory/plan_compile.py';
 const skill = new URL('../rsi/skills/local-planner-change.v1.md', import.meta.url);
 
 import {factoryContext} from '../rsi/skills/factory-context.js';
-import {diagnoseComponent,repositoryEvidence} from './component-diagnosis.mjs';
+import {CaseUnavailable,diagnoseComponent,repositoryEvidence} from './component-diagnosis.mjs';
 import {guidance} from './observer_triage.mjs';
 import {artifact} from '../integrations/m2/assess.js';
 
@@ -32,7 +32,7 @@ function runner(settings, command, packet) {
   });
 }
 
-async function* defects(settings) {
+export async function* defects(settings) {
   if (settings.defect) { yield settings.defect; return; }
   for (const source of settings.sources) {
     const folders = await readdir(source.scheduler_root, {withFileTypes:true});
@@ -94,7 +94,7 @@ export async function correctionEvidence(settings,controller,config,defect) {
   const mapRef=controller.store.events({type:'map_published'}).at(-1)?.payload.ref;
   controller.store.transaction(()=>{
     const state=controller.refresh();
-    if (repository.rows.length && mapRef && state.level==='A0' && !state.evidenceEpoch &&
+    if (!evidence.gap && repository.rows.length && mapRef && state.level==='A0' && !state.evidenceEpoch &&
         state.budget && state.budget.autonomy_level_ceiling!=='A0' &&
         !['stale','blocked'].includes(state.readiness.read_runs?.status)) {
       const runRef=artifact(controller,'verified_correction_evidence',evidence);
@@ -111,9 +111,22 @@ export async function correctionEvidence(settings,controller,config,defect) {
 export async function diagnoseCorrection(settings,controller,config,defect,model) {
   const packet=await correctionEvidence(settings,controller,config,defect);
   const receipts=[];
-  const diagnosis=await diagnoseComponent(controller,packet,model,receipts);
+  let diagnosis;
+  try { diagnosis=await diagnoseComponent(controller,packet,model,receipts); }
+  catch(error) {
+    if (!(error instanceof CaseUnavailable)) throw error;
+    diagnosis={owner:'insufficient_evidence',finding:error.message,alternative:'Investigation incomplete',
+      next_check:'Review the metered invalid investigator response for this run.',citations:[]};
+  }
+  if (diagnosis.owner==='cc' && !packet.run.some(row=>row.kind==='capsule_call_output' &&
+      diagnosis.citations.includes(row.id))) {
+    diagnosis={owner:'insufficient_evidence',finding:'The attribution lacks a cited, verified capsule output.',
+      alternative:diagnosis.alternative,next_check:'Resolve the executed release, host call, inputs and returned output.',
+      citations:diagnosis.citations};
+  }
   const binding=settings.component_sources?.[defect.run_id];
   const ref=artifact(controller,'scheduler_component_diagnosis',{run_id:defect.run_id,
+    plan_record_sha256:packet.plan_record_sha256??null,correction_id:packet.correction_id??null,
     revision:binding?.revision??null,diagnosis},receipts);
   return {ref,...diagnosis};
 }
@@ -189,7 +202,7 @@ export async function tick(settings, store, factory, workspace) {
       throw Error('Component diagnosis requires the Factory-bound RSI workspace');
     const diagnosis=await diagnoseCorrection(settings,workspace.controller,workspace.config,defect);
     if (diagnosis.owner!=='planner') {
-      unavailable.push({run:defect.run_id,reason:diagnosis.finding,owner:diagnosis.owner,diagnosis_ref:diagnosis.ref});
+      unavailable.push({run:defect.run_id,reason:diagnosis.finding,owner:diagnosis.owner,next_check:diagnosis.next_check,diagnosis_ref:diagnosis.ref});
       continue;
     }
     if (trial.status!=='reproduced') {
@@ -222,7 +235,7 @@ export async function tick(settings, store, factory, workspace) {
         store.appendEvent('planner_change_proposed',{factory,key,attempt,...proposal,identity:trial.identity,
           source_ref,candidate_sha256,based_on:digest(source),diagnosis_ref:diagnosis.ref},{id:attempt+'/proposal'});
       });
-      const result=await runner(settings,'compare',{...packet,source:target,expected_identity:trial.identity,attempt_id:attempt});
+      const result=await runner(settings,'compare',{...packet,source:target,expected_identity:trial.identity,attempt_id:attempt,diagnosis_ref:diagnosis.ref});
       finish(result);
       await reconcile(store,factory,settings);
       return result;
@@ -247,7 +260,9 @@ if (process.argv[1] && import.meta.url===pathToFileURL(path.resolve(process.argv
     } else if (process.argv[2]==='diagnose') {
       const runId=process.argv[3];
       for await (const defect of defects(settings)) {
-        if (defect.run_id===runId) { result=await diagnoseCorrection(settings,controller,config,defect); break; }
+        if (defect.run_id===runId && Object.hasOwn(settings.component_sources??{},runId)) {
+          result=await diagnoseCorrection(settings,controller,config,defect); break;
+        }
       }
       if (!result) throw Error('No enrolled run matches the replay ID');
     } else result=await tick(settings,controller.store,controller.factoryId,{controller,config});

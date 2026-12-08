@@ -82,6 +82,60 @@ def test_scheduler_dependency_correction_uses_committed_graph_history():
         assert extract(db, 'task', request, {}) is None
 
 
+@pytest.mark.skipif(not shutil.which('bwrap'), reason='The accepted planner handoff requires Linux bubblewrap')
+def test_uncorrected_component_evidence_comes_from_the_host(tmp_path):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import run_record
+
+    folder = make_plan(tmp_path/'plans', 'boundary', False)
+    home = tmp_path/'scheduler'
+    handoff = scheduler_handoff.ingest_graph_for_scheduler(folder/'graph.json', home, mode='rehearse')
+    task = handoff['task_id']
+    node = 'build_candidate'
+    packet = dict(defect=dict(home=str(home), planner_root=str(folder.parent), run_id=handoff['run_id']))
+    run = trial_helper()['run']
+    with Store(home) as store:
+        agent = store.scoped(task)
+        agent.append_observation(task, dict(kind='node_dispatch_binding', values=dict(
+            node_id=node, outputs={'success':True}, producer='unverified')))
+        agent.append_observation(task, dict(kind=run_record.BOUNDARY_KIND, values=dict(
+            node_id=node, next_work={'to_finalize':[]})))
+        ambiguous = run(packet, 'diagnosis-evidence')
+        assert ambiguous['gap'] and not any('producer' in row for row in ambiguous['run'])
+        package = tmp_path/'counter'
+        package.mkdir()
+        (package/'cc.yaml').write_text(json.dumps({
+            'cc':'2', 'id':'factory.counter', 'version':'1.0.0',
+            'bindings':{'default':{'kind':'native','command':['{python}','{bundle}/run.py']}},
+            'capabilities':{'count':{'does':'Count input records', 'takes':{'items':'json'},
+                                      'gives':{'count':'json'}, 'changes':['process.exec']}}}))
+        (package/'run.py').write_text("import json,sys\nn=len(json.load(sys.stdin)['inputs']['items'])\n"
+                                     "print(json.dumps({'outcome':'ok','outputs':{'count':n}}))")
+        host = Host(home/'ccstore')
+        release = host.prepare(package)
+        call = host.call(release, 'count', {'items':[2,7,8]}, key=run_record.component_call_key(task,node),
+                         grants=['process.exec'])
+        assert call['state'] == 'succeeded'
+        with pytest.raises(ValueError, match='not issued for this task and node'):
+            run_record.retain_component_boundary(store, task, node_id='deliver', call_id=call['call'])
+        receipt = run_record.retain_component_boundary(store, task, node_id=node, call_id=call['call'])
+    extracted = run(packet, 'diagnosis-evidence')
+    assert not extracted['gap'] and extracted['correction_id'] is None
+    rows = {row['id']:row for row in extracted['run']}
+    actual = rows['cc-call/' + call['call']]
+    assert (actual['producer'], actual['release'], actual['inputs'], actual['outputs']) == (
+        'factory.counter', release, {'items':[2,7,8]}, {'count':3})
+    assert rows['observation/' + receipt['obs_id']]['next_work']==receipt['next_work']
+    assert receipt['next_work']['to_finalize'] and node in receipt['graph']['ready_frontier']
+    assert all(row.get('kind')!='node_dispatch_binding' for row in rows.values())
+    file = home/'ccstore'/'attempts'/call['call']/'receipt.json'
+    changed = json.loads(file.read_bytes())
+    changed['outputs']['count'] += 1
+    file.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match='persisted host request or receipt'):
+        run(packet, 'diagnosis-evidence')
+
+
 @pytest.mark.skipif(not shutil.which('bwrap'), reason='PC compiler isolation requires Linux bubblewrap')
 @pytest.mark.parametrize('proposal', ['pinned_commit', 'recorded_model_reply'])
 def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatch, proposal):
@@ -107,19 +161,27 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     old = '                    values[field] = value'
     assert source.count(old) == 1
     candidate = source.replace(old, '                    values[field] = min(values.get(field, value), value)').encode()
+    with pytest.raises(ValueError, match='trusted planner proposal'):
+        trial['run'](dict(cases, expected_identity=parent['identity'], attempt_id='unverified'), 'compare', candidate)
     checkout = tmp_path/'checkout'
     target = checkout/planner_versions.SOURCE_PATH
     target.parent.mkdir(parents=True)
     target.write_text(source)
     def git(*args):
         return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
+    paths = [planner_versions.SOURCE_PATH, 'jiuwenswarm/factory/scheduler.py', 'jiuwenswarm/ccv2/ccv2.py']
+    repo = Path(__file__).resolve().parents[2]
+    for name in paths[1:]:
+        (checkout/name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo/name, checkout/name)
     git('init', '--quiet')
-    git('add', '--', planner_versions.SOURCE_PATH)
+    git('config', 'core.autocrlf', 'false')
+    git('add', '--', *paths)
     commit = ('-c','user.name=Trial','-c','user.email=trial@localhost','commit','--quiet','-m')
     git(*commit, 'Archived compiler')
     run_id = cases['defect']['run_id']
     binding = dict(run_id=run_id, revision=git('rev-parse','HEAD'),
-                   files={planner_versions.SOURCE_PATH: planner_versions.sha(target.read_bytes())})
+                   files={name: planner_versions.sha((checkout/name).read_bytes()) for name in paths})
     target.write_bytes(candidate)
     git('add', '--', planner_versions.SOURCE_PATH)
     git(*commit, 'Test candidate')
@@ -144,6 +206,8 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     decision = {'limit': None} if proposal == 'recorded_model_reply' else None
     result, events = service_tick(settings, tmp_path/'journal', decision=decision)
     assert result['status'] == 'admitted', result
+    assert result['diagnosis_ref'] == result['proposal']['diagnosis_ref']
+    assert result['proposal']['parent'] == parent['identity']['head']
     assert events[-4:] == ['planner_trial_reserved','planner_change_proposed','planner_trial_finished','planner_factory_activation']
     assert events.count('planner_trial_reserved') == (2 if proposal == 'recorded_model_reply' else 1)
     repeat, repeated_events = service_tick(settings, tmp_path/'journal')
@@ -190,6 +254,8 @@ def install_recorded_proposer(directory, monkeypatch, source, candidate, owner='
         '        print('+repr(json.dumps(reply))+')\n    print('+repr(json.dumps(usage))+')\n')
     executable.chmod(0o700)
     monkeypatch.setenv('RSI_CODEX_BIN', str(executable))
+    monkeypatch.setenv('RSI_DIAGNOSIS_MODEL', 'fixture')
+    monkeypatch.setenv('RSI_DIAGNOSIS_MODEL_REVISION', 'recorded-model-v1')
 
 
 def service_tick(settings, workspace, decision=None):
@@ -203,7 +269,11 @@ def service_tick(settings, workspace, decision=None):
         import {grantAllowance} from './operations/set_allowance.mjs';
         import {setPlannerIterationLimit} from './operations/orchestrator.mjs';
         import {readFileSync} from 'node:fs';
-        const store = new Store(process.argv[1]);
+        process.env.RSI_OPERATIONS_DIR=process.argv[1];
+        // The Python activation process resolves the same operator-owned journal as the timer.
+        const store = new Store(process.argv[1]+'/controller');
+        if (!store.events({type:'workspace_config'}).length)
+          store.appendEvent('workspace_config',{factoryId:'factory'});
         try {
           const {settings,decision} = JSON.parse(readFileSync(0, 'utf8'));
           if (decision) {

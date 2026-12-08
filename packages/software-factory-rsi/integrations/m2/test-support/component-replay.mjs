@@ -6,14 +6,22 @@ import path from 'node:path';
 import {openWorkspace,operationsDirectory} from '../../../operations/workspace.mjs';
 import {guidance} from '../../../operations/observer_triage.mjs';
 import {diagnoseComponent,repositoryEvidence,measuredStage,isolatedModel} from '../../../operations/component-diagnosis.mjs';
-import {correctionEvidence} from '../../../operations/planner-admission.mjs';
+import {correctionEvidence,defects} from '../../../operations/planner-admission.mjs';
 import {factoryContext} from '../../../rsi/skills/factory-context.js';
 
 const dir=operationsDirectory();
 const {controller:c,config}=openWorkspace(dir);
 try {
   const settings=JSON.parse(await readFile(path.join(dir,'planner-scope.json'),'utf8'));
-  const binding=settings.component_sources[settings.defect.run_id];
+  const runId=process.argv.slice(2).find(arg=>!arg.startsWith('--')) ?? settings.defect?.run_id;
+  let defect;
+  for await (const candidate of defects(settings)) {
+    if ((!runId || candidate.run_id===runId) && Object.hasOwn(settings.component_sources??{},candidate.run_id)) {
+      defect=candidate;break;
+    }
+  }
+  if (!defect) throw Error('No enrolled scheduler handoff for the replay');
+  const binding=settings.component_sources[defect.run_id];
   const repository=await repositoryEvidence(config,binding.run_id,binding);
   assert.ok(repository.rows.length,repository.gap);
   const guide=await guidance(c,config.skillRelease);
@@ -45,7 +53,7 @@ try {
     {id:'case-81',owner:'insufficient_evidence',records:[requirement,graph],stale:true}
   ];
   const singlePass=process.argv.includes('--single-pass');
-  const archived=await correctionEvidence(settings,c,config,settings.defect);
+  const archived=await correctionEvidence(settings,c,config,defect);
   cases.unshift({id:archived.run_id,owner:'planner',records:archived.run});
   const results=[];
   for (const item of cases) {
