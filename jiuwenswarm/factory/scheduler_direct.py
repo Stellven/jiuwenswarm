@@ -54,11 +54,11 @@ def _upstream_diff_receipt(host, task_id, node):
                         diff_sha256=rec.get('diff_sha256'),
                         paths=rec.get('paths', []),
                     )
-            if vals.get('head') and vals.get('diff_sha256') and default_checkout and default_base:
+            if vals.get('head') and vals.get('head_tree') and vals.get('diff_sha256') and default_checkout and default_base:
                 return dict(
                     checkout=default_checkout,
                     base_commit=default_base,
-                    head_tree=vals.get('head_tree'),
+                    head_tree=vals['head_tree'],
                     diff_sha256=vals.get('diff_sha256'),
                     paths=[],
                 )
@@ -108,23 +108,54 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     if custody_receipt(host, task, node):
         return None  # Already delivered; complete_verified_node will close it.
     receipt = _upstream_diff_receipt(host, task_id, node)
-    if not receipt or not receipt.get('checkout') or not receipt.get('base_commit'):
+    if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
+            or not receipt.get('head_tree')):
         return None
     if not Path(receipt['checkout']).is_dir():
         return None
 
     try:
+        from . import contract as _contract, contract_v2 as _cv2
+        loaded_contract = _contract.load(task['contract_id']) if task.get('contract_id') else None
+        cand_arms = _cv2.arms_for(loaded_contract, ['candidate']) if isinstance(loaded_contract, dict) else []
+        if not cand_arms and isinstance(loaded_contract, dict):
+            cand_arms = _cv2.arms_for(loaded_contract, ['combined'])
+        if not cand_arms:
+            return None
+        preferred_arm = node.get('arm') if isinstance(node.get('arm'), str) else None
+        cand_arm = preferred_arm if preferred_arm in cand_arms else cand_arms[0]
+        baseline_arms = _cv2.arms_for(loaded_contract, ['baseline']) if isinstance(loaded_contract, dict) else []
+
         lm = manager or LabManager(host)
         bundle = lm.source_bundle(
             task_id,
             checkout=receipt['checkout'],
             base=receipt['base_commit'],
             recipe='source-only',
-            receipt=receipt if receipt.get('head_tree') else None,
+            receipt=receipt,
             include_base=True,
         )
         subjects = {'candidate': bundle['subject']}
-        arm_subjects = {'A': 'candidate', 'C': 'candidate'}
+        arm_subjects = {cand_arm: 'candidate'}
+        baseline_subject = (task.get('source') or {}).get('baseline_subject')
+        if baseline_arms:
+            if isinstance(baseline_subject, dict) and baseline_subject != bundle['subject']:
+                subjects['baseline'] = baseline_subject
+                arm_subjects[baseline_arms[0]] = 'baseline'
+            else:
+                # If the contract requests a comparison against a baseline arm, do not
+                # fabricate one pointing at the candidate; require a distinct baseline.
+                tests = loaded_contract.get('tests') or []
+                needs_baseline_cmp = any(
+                    isinstance(t, dict)
+                    and (
+                        set(t.get('arms') or ()) & (set(baseline_arms) | {'baseline'})
+                        or t.get('compare_to') in (set(baseline_arms) | {'baseline'})
+                    )
+                    for t in tests
+                )
+                if needs_baseline_cmp:
+                    return None
         draft = lm.draft_task(
             task_id,
             arm_subjects,
@@ -182,11 +213,26 @@ def build_agent_context(host, task, node, final=None):
 
     prior_lessons = []
     try:
-        rows = host._db.execute(
-            'SELECT kind, task_id, node_id, state, metadata FROM reuse_index '
-            'WHERE state IN (?, ?) ORDER BY created DESC LIMIT 8',
-            ('succeeded', 'stable_failure'),
-        ).fetchall()
+        from .controller import read_tasks
+        cur_tid = task.get('task_id')
+        allowed_tasks = set(read_tasks(task))
+        if cur_tid:
+            allowed_tasks.add(cur_tid)
+        if hasattr(host, 'readable'):
+            scoped_allowed = set(host.readable)
+            if getattr(host, 'task_id', None):
+                scoped_allowed.add(host.task_id)
+            allowed_tasks &= scoped_allowed
+        ordered_allowed = sorted(allowed_tasks)
+        db = getattr(host, '_store', host)._db
+        rows = []
+        if ordered_allowed:
+            placeholders = ','.join('?' for _ in ordered_allowed)
+            rows = db.execute(
+                f'SELECT kind, task_id, node_id, state, metadata FROM reuse_index '
+                f'WHERE task_id IN ({placeholders}) AND state IN (?, ?) ORDER BY created DESC LIMIT 8',
+                (*ordered_allowed, 'succeeded', 'stable_failure'),
+            ).fetchall()
         import json
         for row in rows:
             meta = json.loads(row['metadata']) if row['metadata'] else {}

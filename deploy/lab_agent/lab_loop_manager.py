@@ -48,7 +48,7 @@ from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, request_id_for
-from jiuwenswarm.factory.lab_manager import LabManager
+from jiuwenswarm.factory.lab_manager import LabManager, package_run_id
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
 
 STREAM_BLOCK = 1 << 20
@@ -949,7 +949,7 @@ class NSparkLabManager:
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
 
-        request_id = request_id_for(task_id, package_id, record["idem_key"])
+        request_id = request_id_for(task_id, package_id, record["idem_key"], run_id=package_run_id(composed))
         with self._changed:
             self.req_to_target[request_id] = target_id
             self._update_run(record["run_id"], package_id=package_id, release_digest=release_digest,
@@ -962,10 +962,14 @@ class NSparkLabManager:
             if not record.get("package_id"):
                 self._prepare(record, store, mgr)
                 record = self.run(run_id)
-            mgr.send(task_id, record["package_id"], record["idem_key"])
+            sent = mgr.send(task_id, record["package_id"], record["idem_key"])
+        published_id = (sent or {}).get("request_id") or record.get("request_id")
+        if published_id:
+            with self._changed:
+                self.req_to_target[published_id] = target_id
         # Even if Spark ran fast enough to report during publication, leave result
         # collection to the independent collector.
-        self._update_run(run_id, state="requested", error=None)
+        self._update_run(run_id, request_id=published_id, state="requested", error=None)
 
     def _collect_experiment(self, record):
         run_id, task_id, target_id, request_id = (

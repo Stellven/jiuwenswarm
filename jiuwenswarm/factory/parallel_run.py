@@ -547,7 +547,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     continue  # another running node holds its checkout or the builder; it waits for it
                 else:
                     from .scheduler_direct import execute_direct_node
-                    direct = await asyncio.to_thread(execute_direct_node, host, task_id, graph_nodes[key])
+                    from .store import Store as _WorkerStore
+                    def _run_direct(home_dir, tid, gnode):
+                        with _WorkerStore(home_dir) as worker_store:
+                            return execute_direct_node(worker_store, tid, gnode)
+                    direct = await asyncio.to_thread(_run_direct, host.home, task_id, graph_nodes[key])
                     if direct:
                         state['idle_turns'] = 0
                         _event(c, task_id, event='node.direct', node=key, mode=direct.get('mode'))
