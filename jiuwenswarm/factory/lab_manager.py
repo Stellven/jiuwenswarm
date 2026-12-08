@@ -887,10 +887,11 @@ class LabManager:
             sections = lab_task.setdefault('deliverables', {}).setdefault('sections', [])
             if REPORT_SECTION not in sections:
                 sections.append(REPORT_SECTION)
-        # Bind a delivery to its Factory run without changing the mailbox wire
-        # schema. The package digest and request ID now distinguish two stores
-        # submitting the same task, candidate and idempotency key.
-        lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': self._factory_run_id(task_id)}
+        # Ordinary deliveries need a Factory run binding to distinguish identical
+        # submissions. Explicit Spark plans already bind a target and attempt
+        # through the operator grant, and native workers allowlist their extensions.
+        if 'spark.agent-v1' not in lab_task.get('extensions', {}):
+            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': self._factory_run_id(task_id)}
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
