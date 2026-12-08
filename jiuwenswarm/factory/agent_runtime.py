@@ -427,6 +427,50 @@ async def _has_working_diff(checkout):
     return process.returncode == 0 and bool(stdout.strip())
 
 
+def _receipt_reader_tool(receipt_dir, events, agent_id):
+    """Read-only tool allowing a live agent to paginate an exact persisted receipt after truncation."""
+    from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+
+    root = Path(receipt_dir).resolve()
+    schema = {
+        'type': 'object',
+        'properties': {
+            'receipt_id': {'type': 'string', 'description': 'The receipt_id returned in a truncated tool response.'},
+            'offset': {'type': 'integer', 'description': 'Character offset into the persisted receipt JSON (default 0).'},
+            'limit': {'type': 'integer', 'description': 'Maximum characters to return (capped at tool budget).'},
+        },
+        'required': ['receipt_id'],
+    }
+
+    async def call(receipt_id: str, offset: int = 0, limit: int = 16000):
+        call_id = uuid.uuid4().hex
+        arguments = {'receipt_id': receipt_id, 'offset': offset, 'limit': limit}
+        events.put_nowait(dict(event_type='chat.tool_call', tool_call=dict(
+            name='cc.cc_read_receipt', tool_call_id=call_id, arguments=arguments)))
+        if not isinstance(receipt_id, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', receipt_id):
+            payload = {'error': 'Invalid receipt_id; must match [A-Za-z0-9_.-]{1,128}'}
+        else:
+            candidate = (root / f'{receipt_id}.json').resolve()
+            if candidate.parent != root or not candidate.is_file():
+                payload = {'error': f'Receipt not found: {receipt_id}'}
+            else:
+                capped = min(max(int(limit), 1), MAX_TOOL_RESULT_CHARS)
+                payload = read_tool_receipt(candidate, offset=max(int(offset), 0), limit=capped)
+        events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
+                               tool_name='cc.cc_read_receipt', result=payload))
+        return _bound_tool_payload(payload, receipt_id=receipt_id)
+
+    return LocalFunction(
+        ToolCard(
+            id=f'{agent_id}-cc_read_receipt',
+            name='cc_read_receipt',
+            description='Read a paginated slice of an exact persisted tool receipt by receipt_id.',
+            input_params=schema,
+        ),
+        call,
+    )
+
+
 async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
                         authorize=None, *, receipt_dir=None):
     from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
@@ -445,6 +489,10 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
             if not agent.ability_manager.add_ability(tool.card, tool).added:
                 raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
             registered.append(definition.name)
+        if receipt_dir and authorize is None and 'cc_read_receipt' not in registered:
+            reader = _receipt_reader_tool(receipt_dir, events, agent.card.id)
+            if agent.ability_manager.add_ability(reader.card, reader).added:
+                registered.append('cc_read_receipt')
         return await agent.invoke({'query': query, 'conversation_id': session_id})
     finally:
         agent.ability_manager.remove_ability(registered)

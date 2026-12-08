@@ -25,6 +25,7 @@ from jiuwenswarm.factory import (
 from jiuwenswarm.factory.agent_runtime import (
     MAX_TOOL_RESULT_CHARS,
     _bound_tool_payload,
+    _receipt_reader_tool,
     _tool,
     read_tool_receipt,
 )
@@ -676,3 +677,73 @@ def test_stateful_delivery_boundary_fakes_lost_ack_transient_error_out_of_order_
             isinstance(e.get('ts'), (int, float)) and e.get('valid') is True and e.get('passed') is False
             for e in lab_events
         )
+
+
+# ---------------------------------------------------------------------------
+# 4. Preventive safeguards: live agent receipt reader tool + auto-finalize error telemetry
+# ---------------------------------------------------------------------------
+
+def test_preventive_safeguards_receipt_reader_tool_and_auto_finalize_telemetry(tmp_path, monkeypatch):
+    """Prove regressions cannot hide silently again:
+    - Live agents can paginate persisted truncated receipts via cc_read_receipt (with traversal blocked).
+    - Unexpected errors inside deterministic_final() emit scheduler.auto_finalize_error telemetry.
+    """
+    # A. cc_read_receipt paginates persisted receipt safely and blocks path traversal.
+    receipt_dir = tmp_path / 'tool-receipts'
+    receipt_dir.mkdir()
+    secret = tmp_path / 'secret.json'
+    secret.write_text('{"secret": "nope"}', encoding='utf-8')
+    sample = {'call': 'call-read-1', 'outputs': {'log': 'ABCDEFGHIJ' * 200}}
+    (receipt_dir / 'rcpt123.json').write_text(json.dumps(sample), encoding='utf-8')
+
+    events = asyncio.Queue()
+    reader = _receipt_reader_tool(receipt_dir, events, agent_id='actor-test')
+
+    bad = asyncio.run(reader.invoke({'receipt_id': '../secret'}))
+    assert 'error' in bad
+
+    page1 = asyncio.run(reader.invoke({'receipt_id': 'rcpt123', 'offset': 0, 'limit': 120}))
+    assert page1['truncated'] is True
+    assert len(json.dumps(page1, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    page2 = asyncio.run(reader.invoke({'receipt_id': 'rcpt123', 'offset': 120, 'limit': 5000}))
+    assert page2['truncated'] is False
+    assert json.loads(page1['content'] + page2['content']) == sample
+
+    # B. Unexpected exception in deterministic_final emits scheduler.auto_finalize_error instead of silent swallow.
+    from jiuwenswarm.factory import node_finalize
+
+    with Store(tmp_path / 'factory-tel') as store:
+        store.create_task(dict(
+            task_id='t-tel',
+            objective='Verify auto_finalize error telemetry',
+            constraints={'auto_finalize': True},
+            allowed_effects=[],
+        ))
+        check = dict(
+            outputs=[dict(name='result', kind='evidence', criteria=['Produced evidence.'])],
+            ccs=[dict(cc=CC, outputs=['result'], checker=dict(tools=[]))],
+            verifier=dict(review=True),
+        )
+        with store._transaction():
+            _apply_patch(
+                store,
+                't-tel',
+                {'add': [_node(dict(node_id='n1', kind='integrate', title='n1', depends_on=[], check=check), 0)]},
+                0,
+                0,
+                seed=True,
+                planner='test',
+            )
+
+        def boom(*_args, **_kwargs):
+            raise TypeError('simulated signature drift')
+
+        monkeypatch.setattr(scheduler, 'proposal_problems', boom)
+        assert scheduler.auto_finalize_ready(store, 't-tel') == []
+        err_events = [
+            e for e in telemetry.read_events(store.home, task_id='t-tel')
+            if e.get('event') == 'scheduler.auto_finalize_error'
+        ]
+        assert len(err_events) == 1
+        assert err_events[0]['node_id'] == 'n1'
+        assert 'TypeError: simulated signature drift' in err_events[0]['error']

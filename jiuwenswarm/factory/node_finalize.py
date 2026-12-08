@@ -741,7 +741,15 @@ def deterministic_final(host, task, graph, node, prelim, known, *, contracts=Non
                 task,
                 planner_advice=planner_binding_advice(host, task, prelim),
             )
-    except Exception:
+    except Exception as exc:
+        from . import telemetry
+        telemetry.emit(
+            host.home,
+            'scheduler.auto_finalize_error',
+            task['task_id'],
+            node_id=node['node_id'],
+            error=f'{type(exc).__name__}: {exc}',
+        )
         return None
     if problems:
         return None

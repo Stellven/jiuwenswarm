@@ -1318,7 +1318,24 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
                            by='scheduler-deterministic', turn=None)
             if isinstance(res, dict) and res.get('admitted'):
                 finalized.append(key)
-        except Exception:
+            else:
+                from . import telemetry
+                telemetry.emit(
+                    host.home,
+                    'scheduler.auto_finalize_error',
+                    task_id,
+                    node_id=key,
+                    error=f'finalize refused: {res}',
+                )
+        except Exception as exc:
+            from . import telemetry
+            telemetry.emit(
+                host.home,
+                'scheduler.auto_finalize_error',
+                task_id,
+                node_id=key,
+                error=f'{type(exc).__name__}: {exc}',
+            )
             continue
     return finalized
 
