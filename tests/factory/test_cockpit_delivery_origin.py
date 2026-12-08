@@ -4,7 +4,12 @@ from types import SimpleNamespace
 
 from jiuwenswarm.factory import lab_mailbox
 from jiuwenswarm.factory.cockpit_adapters import CockpitAggregator, FactoryLoopAdapter, LabBridgeAdapter
+from jiuwenswarm.factory.lab_agent import LabAgent
+from jiuwenswarm.factory.lab_collect import collect_pending
+from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import Store
+
+from test_lab_manager import lab_task
 
 
 def test_cockpit_uses_each_request_binding_and_looks_up_exact_owner(tmp_path):
@@ -111,3 +116,60 @@ def test_request_detail_uses_the_received_envelope_and_verdict(tmp_path):
         store.append_observation('task-A', dict(kind='lab_request', obs_id=rid + ':request',
                                                 values=dict(request_id=rid, package_id='other-package')))
     assert adapter.get_request_detail(rid, factory_adapter=owner)['valid'] is None
+
+
+def test_offline_cockpit_uses_only_bound_terminal_outcomes(tmp_path):
+    task_id, other_task = 'task-A', 'task-B'
+    factory_home = tmp_path / 'factory'
+    mailbox = lab_mailbox.Mailbox(tmp_path / 'mailbox')
+    with Store(factory_home) as store:
+        manager = LabManager(store, mailbox, route='mailbox')
+        for task in (task_id, other_task):
+            store.create_task(dict(task_id=task, objective='Compare patches', contract_id='star-deepseek-v2'))
+
+        def publish(task, candidate):
+            subjects = {name: dict(kind='stock', identity=dict(name=name)) for name in ('stock', 'cache')}
+            package_id = manager.compose(task, lab_task(subjects), node_id=candidate)['package_id']
+            request_id = manager.send(task, package_id, candidate)['request_id']
+            return request_id, store.read(task, request_id + ':request')
+
+        failed_id, failed_receipt = publish(task_id, 'deliver-a1')
+        pending_id, pending_receipt = publish(task_id, 'deliver-a2')
+        foreign_id, foreign_receipt = publish(other_task, 'deliver-b1')
+
+        agent = LabAgent(mailbox, 'spark', 'command')
+        agent.accept(failed_id)
+        agent.fail(failed_id, 'Engine could not start')
+        collected = []
+        collect_pending(store, manager, collected.append)
+        assert collected == [dict(task_id=task_id, request_id=failed_id, state='failed')]
+        blocker = store.read(task_id, failed_id + ':terminal')
+
+        # Neither a sibling's failed package nor a blocker in another task can close A2.
+        store.append_observation(task_id, dict(kind='lab_delivery_blocker', obs_id=pending_id + ':terminal',
+            values=dict(blocker['values'], request_id=pending_id), source_artifacts=blocker['source_artifacts']))
+        store.append_observation(task_id, dict(kind='lab_delivery_blocker', obs_id=foreign_id + ':terminal',
+            values=dict(blocker['values'], request_id=foreign_id, package_id=foreign_receipt['values']['package_id']),
+            source_artifacts=foreign_receipt['source_artifacts']))
+        assert store.read(task_id, failed_id + ':request') == failed_receipt
+        assert store.read(task_id, pending_id + ':request') == pending_receipt
+
+    homes = [('run-a', factory_home, task_id, {}), ('run-b', factory_home, other_task, {})]
+    factory = FactoryLoopAdapter(scheduler_service=SimpleNamespace(_homes=lambda: homes))
+    deliveries_a, stored_a = factory._inspect_store_run(*homes[0])
+    deliveries_b, stored_b = factory._inspect_store_run(*homes[1])
+    states = {row['lab_request_id']: row['lab_state'] for row in deliveries_a + deliveries_b}
+    assert states == {failed_id: 'failed', pending_id: 'requested', foreign_id: 'requested'}
+    failed = next(row for row in deliveries_a if row['lab_request_id'] == failed_id)
+    assert failed['node_id'] == 'deliver-a1' and failed['delivered_at'] == failed_receipt['created']
+    assert failed['verdict'] is None and failed['valid'] is None
+
+    adapter = LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'offline')
+    view = adapter.collect(stored_lab_requests=stored_a + stored_b)
+    assert view['summary']['failed_count'] == 1 and view['summary']['queue_depth'] == 2
+    detail = adapter.get_request_detail(failed_id, factory_adapter=factory)
+    assert detail['state'] == 'failed' and detail['source'] == 'factory_sqlite'
+    assert detail['package_id'] == failed_receipt['values']['package_id']
+    assert detail['report'] is None and not detail['custody_available']
+    assert adapter.get_request_detail(pending_id, factory_adapter=factory) is None
+    assert adapter.get_request_detail(foreign_id, factory_adapter=factory) is None

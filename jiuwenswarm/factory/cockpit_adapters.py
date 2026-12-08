@@ -19,12 +19,11 @@ import os
 from pathlib import Path
 import re
 import tarfile
-import time
 from typing import Any
 from urllib.parse import urlsplit
 import uuid
 
-from . import lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, release as release_mod, taskgraph
+from . import lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
 from .cockpit_schema import (
     CapabilityStatus,
     build_cockpit_snapshot,
@@ -143,6 +142,28 @@ def _source_candidate(package):
     return trees.pop() if len(trees) == 1 else None
 
 
+def _bound_terminal_state(request_id, receipt, terminal):
+    if (not receipt or not terminal or receipt.get('kind') != 'lab_request'
+            or terminal.get('kind') != 'lab_delivery_blocker'
+            or receipt.get('obs_id') != request_id + ':request'
+            or terminal.get('obs_id') != request_id + ':terminal'):
+        return None
+    sent, result = receipt['values'], terminal['values']
+    if not isinstance(sent, dict) or not isinstance(result, dict):
+        return None
+    package_id = sent.get('package_id')
+    state = result.get('request_state')
+    if (sent.get('request_id') == result.get('request_id') == request_id
+            and isinstance(package_id, str) and result.get('package_id') == package_id
+            and result.get('delivery') == sent.get('delivery')
+            and all(isinstance(refs, list) and 'lab-package:' + package_id in refs
+                    for refs in (receipt.get('source_artifacts'), terminal.get('source_artifacts')))
+            and result.get('report') is None and result.get('state') == state
+            and state in ('failed', 'rejected', 'cancelled')):
+        return state
+    return None
+
+
 def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
@@ -224,29 +245,34 @@ class FactoryLoopAdapter:
             except Exception:  # noqa: BLE001
                 pass
 
-            # 3. Read lab_request & lab_report observations
+            # Read publication receipts and subsequent Lab outcomes.
             req_obs: dict[str, dict[str, Any]] = {}
             rep_obs: dict[str, dict[str, Any]] = {}
+            terminal_obs: dict[str, dict[str, Any]] = {}
             for row in store._db.execute(
-                'SELECT obs_id, kind, "values", created FROM observations '
-                "WHERE task_id=? AND kind IN ('lab_request', 'lab_report') ORDER BY rowid ASC",
+                'SELECT obs_id, kind, "values", created, source_artifacts FROM observations '
+                "WHERE task_id=? AND kind IN ('lab_request', 'lab_report', 'lab_delivery_blocker') ORDER BY rowid ASC",
                 (task_id,),
             ).fetchall():
-                obs_id, kind, values_json, created = row
+                entry = dict(row)
                 try:
-                    vals = json.loads(values_json) if isinstance(values_json, str) else {}
-                except ValueError:
-                    vals = {}
+                    vals = json.loads(entry['values'] or 'null')
+                    entry['source_artifacts'] = json.loads(entry['source_artifacts'] or 'null')
+                except (TypeError, ValueError):
+                    continue
+                entry['values'] = vals
+                kind = entry['kind']
                 if not isinstance(vals, dict):
                     continue
                 rid = str(vals.get('request_id') or '')
                 if not rid:
                     continue
-                entry = {'obs_id': obs_id, 'values': vals, 'created': parse_timestamp(created)}
                 if kind == 'lab_request':
                     req_obs[rid] = entry
                 elif kind == 'lab_report':
                     rep_obs[rid] = entry
+                elif entry['obs_id'] == rid + ':terminal':
+                    terminal_obs[rid] = entry
 
             # 4. Build stored Lab request summaries (used as fallback when :8790 is offline)
             all_rids = sorted(set(req_obs) | set(rep_obs))
@@ -260,6 +286,8 @@ class FactoryLoopAdapter:
                 node_id = (rq.get('delivery') or {}).get('node_id') or rp.get('node_id')
                 rel_digest = rq.get('release_digest') or rp.get('release_digest')
                 candidate_id = None
+                terminal_state = None
+                terminal_entry = terminal_obs.get(rid)
                 if package_id:
                     # The sealed package identifies the source patch even for a publication-only receipt.
                     try:
@@ -271,6 +299,7 @@ class FactoryLoopAdapter:
                         node_id = node_id or origin.get('node_id')
                         rel_digest = rel_digest or (sealed.get('release') or {}).get('digest')
                         candidate_id = _source_candidate(sealed)
+                        terminal_state = _bound_terminal_state(rid, req_obs.get(rid), terminal_entry)
                 report_sha256 = rp.get('report_sha256')
                 if not report_sha256 and rp:
                     try:
@@ -281,8 +310,9 @@ class FactoryLoopAdapter:
                             report_sha256 = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
                     except Exception:  # noqa: BLE001
                         report_sha256 = None
-                state = 'reported' if rp else str(rq.get('state') or 'requested')
-                ts = rp_entry.get('created') or (req_obs.get(rid) or {}).get('created') or parse_timestamp(meta.get('created_at'))
+                state = 'reported' if rp else terminal_state or str(rq.get('state') or 'requested')
+                latest = rp_entry or (terminal_entry if terminal_state else None) or req_obs.get(rid) or {}
+                ts = parse_timestamp(latest.get('created')) or parse_timestamp(meta.get('created_at'))
                 stored_lab.append({
                     'request_id': rid,
                     'task_id': task_id,
@@ -666,7 +696,7 @@ class LabBridgeAdapter:
                 for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'package_id', 'release_digest'):
                     if item.get(key) is not None:
                         existing[key] = item[key]
-                if item.get('custody_available'):
+                if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
                     for key in ('state', 'verdict', 'valid', 'report_sha256', 'metrics', 'custody_available'):
                         existing[key] = item.get(key)
 
@@ -750,6 +780,8 @@ class LabBridgeAdapter:
                     status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
 
         receipt = None
+        terminal_state = None
+        terminal_at = None
         stored_report: dict[str, Any] | None = None
         stored_files: dict[str, bytes] = {}
         if factory_adapter is not None:
@@ -782,6 +814,24 @@ class LabBridgeAdapter:
                                 status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
                     except (FactoryError, KeyError, OSError, TypeError, ValueError):
                         pass
+                    if receipt is None:
+                        try:
+                            sent = store.read(task_id, req_id + ':request')
+                            blocker = store.read(task_id, req_id + ':terminal')
+                            if terminal := _bound_terminal_state(req_id, sent, blocker):
+                                package_id = sent['values']['package_id']
+                                sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
+                                if sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id:
+                                    terminal_state = terminal
+                                    terminal_at = parse_timestamp(blocker['created'])
+                                    if package and package.get('package_id') != package_id:
+                                        messages, invalid, diagnoses = [], [], []
+                                    package = sealed
+                                    if source == 'none':
+                                        source = 'factory_sqlite'
+                                        status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+                        except (FactoryError, KeyError, OSError, TypeError, ValueError):
+                            pass
 
         if package is None and not messages and stored_report is None:
             return None
@@ -794,6 +844,9 @@ class LabBridgeAdapter:
         if receipt is not None:
             summary.update(state='reported', valid=receipt['valid'], verdict=receipt['report']['verdict'],
                            report_sha256=receipt['report_sha256'], metrics=_extract_metrics_from_report(receipt['report']))
+        elif terminal_state is not None:
+            summary.update(state=terminal_state, valid=None, verdict=None, report_sha256=None, metrics={},
+                           updated_at=terminal_at, updated_at_iso=iso_utc(terminal_at))
         elif summary['state'] == 'reported':
             ignored = {m['id'] for m in lab_mailbox.fold(req_id, messages, invalid)['ignored']}
             report_body = next(m['body'] for m in messages if m['type'] == 'report' and m['id'] not in ignored)

@@ -11,9 +11,12 @@ from jiuwenswarm.factory.lab_control.lifecycle import consume_directives
 from jiuwenswarm.factory.lab_control.service import LabControl, _teardown_disposition
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 
-from test_lab_control_e2e import code_ready, control_system, dispatch, execute, cleanup, git  # noqa: F401
+import test_lab_control_e2e
+from test_lab_control_e2e import code_ready, dispatch, execute, cleanup, git
 from test_lab_control_history import lineage
 from test_lab_control_policy import loop_request, policy_setup  # noqa: F401
+
+control_system = test_lab_control_e2e.control_system
 
 
 def test_local_responses_cannot_mutate_frozen_source_or_saved_feedback(control_system):
