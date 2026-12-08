@@ -11,7 +11,7 @@ the Factory account. The system file takes precedence. Use the actual absolute
 paths for the deployment.
 
 ```json
-{"socket":"/run/factory-studio/production.sock","registry":"/var/lib/factory/planner-releases"}
+{"socket":"/run/user/1001/factory-production-studio/studio.sock","registry":"/var/lib/factory/planner-releases"}
 ```
 
 The service must bind the configured Unix socket and have a private
@@ -19,6 +19,16 @@ The service must bind the configured Unix socket and have a private
 lock and verifies the current admission. Each new plan reads the registry
 again. A new scheduler handoff requires a stored plan whose graph and acceptance
 record name the current compiler. Existing runs keep their handoffs.
+
+The supplied systemd user unit uses `%t/factory-production-studio/studio.sock`.
+Use the Factory account's numeric UID in the corresponding JSON socket path.
+Install the unit under `~/.config/systemd/user/`. In
+`~/.config/jiuwenswarm/production-studio.env`, set `STUDIO_PYTHON` to the
+virtual environment's Python, `STUDIO_APP` to the existing ASGI entry point,
+and `STUDIO_APP_DIR` to its directory. Carry over the original Factory roots,
+model bridge configuration and `PYTHONPATH`. Protect the environment file with
+mode 0600. Run `systemctl --user daemon-reload` and
+`systemctl --user enable --now factory-production-studio.service`.
 
 Submit a campaign from the Factory Python environment:
 
@@ -40,5 +50,9 @@ When retiring a listener that RSI still polls, run `history_endpoint:app` from
 `deploy/factory` on a private Unix socket with the original scheduler root.
 Register that socket in RSI's Studio inventory and retain its observer records.
 The historical endpoint serves only `GET /api/factory/scheduler/environment`.
+The supplied `factory-history@.service` reads `history-INSTANCE.env` in the
+same configuration directory. Set `STUDIO_PYTHON`, `FACTORY_DEPLOY_DIR`
+(the release's `deploy/factory` directory), `PYTHONPATH`, and the original
+workspace's scheduler, planner, source mirror and mailbox paths.
 In legacy ASGI launch scripts, call `require_production_service()` from the
 deployed policy module before loading the historical checkout.
