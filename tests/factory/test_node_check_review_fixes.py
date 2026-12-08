@@ -18,6 +18,27 @@ from test_node_finalize import good_final
 CATALOG = Path(node_check.__file__).parent / 'ccs'
 
 
+@pytest.mark.parametrize('stage', ['native CC execution', None])
+def test_source_custody_expert_fill_defaults_to_source_checks(stage):
+    task = {'constraints': {'lab_delivery': 'custody'}}
+    verifier = {'cc': 'engine.build_expert_fill', 'capability': 'verify'}
+    inputs = {}
+    node_check._apply_engine_source_check_policy(task, {'stage': stage}, verifier, inputs)
+    assert inputs == {'build': False, 'require_stage': 'native CC execution'}
+
+
+@pytest.mark.parametrize(('stage', 'inputs'), [
+    ('compile', {}),
+    ('runtime acceptance', {}),
+    ('native CC execution', {'build': True}),
+])
+def test_source_custody_refuses_local_engine_builds(stage, inputs):
+    task = {'constraints': {'lab_delivery': 'custody'}}
+    verifier = {'cc': 'engine.build_expert_fill', 'capability': 'verify'}
+    with pytest.raises(node_check.CheckError, match='Lab Manager owns engine compilation'):
+        node_check._apply_engine_source_check_policy(task, {'stage': stage}, verifier, inputs)
+
+
 @pytest.fixture
 def finalized(store, tmp_path, ccs, checkout):
     repo = checkout

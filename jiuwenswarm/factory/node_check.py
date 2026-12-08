@@ -545,11 +545,11 @@ def _candidate_problem(host, task_id, node, check):
     if check.get('kind') != 'diff' or not check.get('working') or not check.get('checkout'):
         return None
     try:
-        head = _git(check['checkout'], 'rev-parse', 'HEAD')
-        diff = working_diff(check['checkout'])
+        _, base = _diff_base(host, host.get_task(task_id), check['checkout'])
+        diff = working_diff(check['checkout'], base=base)
     except (CheckError, OSError) as exc:
         return f"the checked checkout cannot be read at closure ({exc}); check it again"
-    if head != check.get('head') or _sha(diff) != check.get('diff_sha256'):
+    if base != check.get('head') or _sha(diff) != check.get('diff_sha256'):
         return f"the checkout no longer holds the work node check {check['obs_id']} passed; check it again"
     return None
 
@@ -794,7 +794,7 @@ def accepted_entries(host, task_id, node, output):
         parts, verdict, _ = _decision_state(host, task_id, node)
         if output not in verdict['candidates']:
             raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted output {output}')
-        receipt, = [c for c in verdict['measurements'] if c['output'] == output]
+        receipt, = [c for c in verdict['measurements'] if c['output'] == output and not c['entry'].get('verifier')]
         covering = {cc: p['obs_id'] for cc, p in parts.items() if output in p['candidates']}
         return [dict(receipt, node_verdict=verdict['obs_id'], cc_signoffs=covering,
                      candidate_digest=verdict['candidates'][output])]
@@ -859,8 +859,11 @@ def accepted_tool_receipts(host, task_id, node, output):
     receipts = accepted_entries(host, task_id, node, output)
     if 'ccs' not in node['check']:
         return [m for m in receipts if m['entry'].get('verifier')]
-    return [m for p in signoffs(host, task_id, node).values() for m in p['measurements']
-            if m['output'] == output and m['entry'].get('verifier')]
+    parts, verdict, _ = _decision_state(host, task_id, node)
+    measurements = [m for part in parts.values() for m in part['measurements']]
+    measurements.extend(verdict['measurements'])
+    return list({m['entry']['verifier']: m for m in measurements
+                 if m['output'] == output and m['entry'].get('verifier')}.values())
 
 
 def accepted_stage(host, task_id, node, stage):
@@ -909,14 +912,29 @@ def _git(checkout, *args, env=None, binary=False):
     return done.stdout if binary else done.stdout.decode().strip()
 
 
-def working_diff(checkout):
-    """Staged, unstaged and untracked changes against HEAD, without touching the index."""
+def working_diff(checkout, *, base=None):
+    """Staged, unstaged and untracked changes against base (or HEAD), without touching the index."""
     with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
         _git(checkout, 'read-tree', 'HEAD', env=env)
         _git(checkout, 'add', '-A', env=env)
         tree = _git(checkout, 'write-tree', env=env)
-    return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', 'HEAD', tree, binary=True)
+    return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', base or 'HEAD', tree, binary=True)
+
+
+def _diff_base(host, task, checkout):
+    """Return (HEAD, diff_base): pre_integration_commit when localcommit advanced HEAD, else HEAD."""
+    head = _git(checkout, 'rev-parse', 'HEAD')
+    if task is None and host is not None:
+        return head, head
+    base = ((task or {}).get('source') or {}).get('pre_integration_commit')
+    if not base or head == base or not (task.get('constraints') or {}).get('local_commits'):
+        return head, head
+    check = subprocess.run(
+        ['git', '--no-optional-locks', '-C', str(checkout), 'merge-base', '--is-ancestor', base, head],
+        capture_output=True,
+    )
+    return (head, base) if check.returncode == 0 else (head, head)
 
 
 def _source_file_versions(checkout, *, index_env=None):
@@ -1197,9 +1215,9 @@ Look for:
   unhandled errors, changed behaviour when the feature is off;
 - anything the automatic verifier below could not see (it reads source text only).
 
-Judge only the output this step owes. Later steps build the engine, run it and measure it,
-and a lab tests it; do not fail this step because their evidence is not here yet. If the
-method asks for such evidence, say which later step must supply it, as "minor".
+Judge only the output this step owes. For a source diff, assess the source and the captured
+checks. Lab Manager owns engine compilation, image assembly, target execution, and measurement.
+Treat outstanding Lab evidence as pending and identify the required evidence as "minor".
 
 Do not ask for style changes. A "blocker" means this output is wrong or unsafe as it
 stands (it breaks a criterion, can crash, corrupt data or change behaviour when the feature
@@ -1608,9 +1626,9 @@ def _subject(host, task_id, kind, inputs):
         if not inputs.get('checkout') or 'refs' in inputs:
             raise CheckError('A diff candidate requires a checkout')
         path = inputs.get('diff_path')
-        data = Path(path).read_bytes() if path else working_diff(inputs['checkout'])
-        head = _git(inputs['checkout'], 'rev-parse', 'HEAD')
-        identity = dict(kind=kind, head=head, diff_sha256=_sha(data))
+        _, base = _diff_base(host, host.get_task(task_id), inputs['checkout'])
+        data = Path(path).read_bytes() if path else working_diff(inputs['checkout'], base=base)
+        identity = dict(kind=kind, head=base, diff_sha256=_sha(data))
         text = data.decode('utf-8', errors='replace')
         return _sha(identity), dict(identity, diff=text[:MAX_DIFF], truncated=len(text) > MAX_DIFF)
     if not isinstance(inputs.get('refs'), dict) or set(inputs) & {'checkout', 'diff_path'}:
@@ -2109,13 +2127,26 @@ class NodeChecks:
                 allowed = allowed | {name for name, out in outputs.items() if out['kind'] == 'image'
                                      and out.get('required', True)}
             tool_outputs = set()
+            diff_ports = {}
             for entry in tool_entries(dict(outputs=spec['outputs'], ccs=[parts[selector]])):
                 tool_outputs.add(entry['name'])
                 given = candidates.get(entry['name'], {}).get('verifier_inputs', {})
                 if not isinstance(given, dict):
                     raise CheckError(f'{entry["name"]}: checker tool inputs must be an object')
+                if given and entry['kind'] == 'diff':
+                    verifier = self._prepare_verifier(entry, binding['releases'])
+                    capability, _ = self._capability_spec(verifier)
+                    ports = capability['takes'].keys()
+                    diff_ports.setdefault(entry['name'], set()).update(ports)
+                    supplied = {k: given[k] for k in given.keys() & ports}
+                    self._admit_subject_inputs(entry, verifier, pin_inputs(entry, supplied), supplied, None)
                 prerequisites = _sibling_selectors(entry, given | entry.get('inputs', {}))
                 allowed = allowed | {name for name, tool in prerequisites if tool is None}
+            for name, ports in diff_ports.items():
+                unknown = candidates[name]['verifier_inputs'].keys() - ports
+                if unknown:
+                    raise CheckError(f'{selector}/{name}: unrecognized verifier inputs {sorted(unknown)}. '
+                                     'Submit the checkout and omit inputs the checker does not declare.')
             required = required | (allowed - set(parts[selector]['outputs']))
             if not isinstance(claim, str) or not claim.strip():
                 raise CheckError('A CC check needs a step_claim')
@@ -2235,11 +2266,31 @@ class NodeChecks:
             if not row['passed']:
                 values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
                                              likely_cause='work', severity='blocker'))
-        for entry in tool_entries(context['check']):
-            name = entry['output']
+        spec = context['check']
+        selector = req['output']
+        if selector == 'node':
+            signed = signoffs(self.store, task_id, node)
+            if not _matching_signoffs(req, signed):
+                raise SupersededDecision('A CC sign-off changed after the node verdict was reserved')
+            for name, subject in subjects.items():
+                require_signed_candidate(name, req, signed, subject)
+        else:
+            cc_id = selector.removeprefix('cc:')
+            spec = dict(spec, ccs=[cc for cc in spec['ccs'] if cc['cc'] == cc_id])
+            signed = {}
+        for entry in tool_entries(spec):
+            name = entry['name']
             if name not in subjects:
                 continue
+            owner, _ = _split(entry['verifier'])
+            if any(row['passed'] and row['entry'] == entry and not row.get('fresh_verdict')
+                   for row in signed.get(owner, {}).get('measurements', ())):
+                continue
             inputs = dict(req['subjects'][name]['inputs'])
+            if supplied := inputs.get('verifier_inputs'):
+                verifier = self._prepare_verifier(entry, binding['releases'])
+                capability, _ = self._capability_spec(verifier)
+                inputs['verifier_inputs'] = {k: v for k, v in supplied.items() if k in capability['takes']}
             measure = self._measure(task, node, context, entry, **inputs)
             row = self._measurement(task_id, measure)
             values['measurements'].append(row)
@@ -2496,7 +2547,8 @@ class NodeChecks:
                 _git(inputs['checkout'], 'clone', '--no-local', '--no-checkout', '--template=', '--',
                      inputs['checkout'], target)
                 _git(target, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', subjects[name]['head'])
-                patch = Path(inputs['diff_path']).read_bytes() if 'diff_path' in inputs else working_diff(inputs['checkout'])
+                _, base = _diff_base(self.store, task, inputs['checkout'])
+                patch = Path(inputs['diff_path']).read_bytes() if 'diff_path' in inputs else working_diff(inputs['checkout'], base=base)
                 if _sha(patch) != subjects[name]['diff_sha256']:
                     raise ExecutionError(f'{name}: patch changed during checkout preparation')
                 subprocess.run(['git', '-C', str(target), 'apply', '--binary', '--index', '-'], input=patch, check=True,
@@ -2791,8 +2843,8 @@ class NodeChecks:
         if set(verifier_inputs or {}) & {'checkout', 'diff_path'}:
             raise CheckError('checkout and diff_path are set by the host from the work being checked, not in verifier_inputs')
         checkout = Path(checkout).expanduser().resolve()
-        head = _git(checkout, 'rev-parse', 'HEAD')
-        diff = Path(diff_path).expanduser().read_bytes() if diff_path else working_diff(checkout)
+        _, head = _diff_base(self.store, task, checkout)
+        diff = Path(diff_path).expanduser().read_bytes() if diff_path else working_diff(checkout, base=head)
         if not diff.strip():
             raise CheckError('There is no change to check')
         verifier = self._prepare_verifier(entry, context['releases'])
@@ -2844,7 +2896,10 @@ class NodeChecks:
             elif port(takes[key], defs)['optional']:
                 problems.append(f'{key} is an optional (policy) input; only the node contract may set it')
         if problems:
-            raise CheckError(f'Output {entry["name"]}: verifier inputs refused: ' + '; '.join(problems))
+            guidance = (' For a diff check, submit the checkout as the candidate and omit guessed verifier '
+                        'inputs. The host supplies the checkout and patch, and the contract owns optional policy inputs.'
+                        if records is None else '')
+            raise CheckError(f'Output {entry["name"]}: verifier inputs refused: ' + '; '.join(problems) + guidance)
         if records is not None:
             cited = set()
             _leaves(records, cited)
@@ -3242,9 +3297,10 @@ class NodeChecks:
                               request['sibling_checks'])
         if request['kind'] == 'evidence':
             return
-        if _git(request['checkout'], 'rev-parse', 'HEAD') != request['head']:
+        _, base = _diff_base(self.store, self.store.get_task(request['task_id']), request['checkout'])
+        if base != request['head']:
             raise CheckError('the checkout moved to another commit after the check was requested')
-        if request['working'] and _sha(working_diff(request['checkout'])) != request['diff_sha256']:
+        if request['working'] and _sha(working_diff(request['checkout'], base=base)) != request['diff_sha256']:
             raise CheckError('the checkout changed after the check was requested')
 
     def _recheck(self, task_id, check):

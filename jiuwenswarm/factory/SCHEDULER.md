@@ -31,8 +31,9 @@ capabilities and their output coverage. Read the capsule's actor and checker
 materials to make that choice. Match the required output to a declared actor operation or
 an actor skill usable with the node's tools. A checker-only operation can judge the output.
 A capsule name, a planner suggestion, and a passing fixture each leave applicability
-questions open. Compare a single capsule with a complementary set where several
-operations are required. Use each capsule's `declared_verification_scope` to locate
+questions open. Apply every compatible capsule that contributes a distinct required operation or check.
+Record an applied, skipped, or failed outcome and its evidence for each relevant capsule.
+Keep the optimization hypothesis independently measurable. Use each capsule's `declared_verification_scope` to locate
 the unit, claim boundaries and execution requirements. Those are package declarations.
 Use independently retained results to establish applicability, matching release, source
 revision, hardware and workload to the claim. Inspect the pinned kit and latest
@@ -49,7 +50,11 @@ scope when the task needs those jobs.
 
 When the evidence is insufficient, ask for the smallest decision-changing
 probe. Keep the model, input shape, runtime and measurement protocol fixed.
-Measure the stock or declared parent arm, then one treatment. Require evidence
+Reuse a pinned, admissible stock or parent report when the exact model pack, engine
+revision, build recipe, hardware, launch settings, workload, sampling and checks
+match. Keep the baseline arm distinct and cite the report and its raw evidence.
+If matching evidence is unavailable, request one shared stock measurement from Lab.
+Measure the treatment against that reference. Require evidence
 that the feature activated on the candidate and that the contracted correctness
 checks passed. For combined changes, use the declared parent and a single-factor
 ablation before attributing an effect to one capsule. A checked report pair

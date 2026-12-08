@@ -502,10 +502,7 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
         agent_id=agent_id,
     )
     bounded_query = compact_text_payload(query, max_bytes=16384) if role == 'scheduler' else query
-    try:
-        return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
-    finally:
-        await agent.clear_session(session_id)
+    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
 
 
 HANDOFF_INSTRUCTIONS = (
@@ -612,8 +609,11 @@ async def runtime_stream(request, mcp_path, *, role):
         try:
             await _run(request, mcp_path, role, events, settings)
         except Exception as exc:
+            cause = exc
+            while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
+                cause = cause.exceptions[0]
             events.put_nowait(dict(event_type='chat.error', code='TURN_FAILED',
-                                   detail=f'{type(exc).__name__}: {exc}'))
+                                   detail=f'{type(cause).__name__}: {cause}'[:500]))
         finally:
             events.put_nowait(None)
 

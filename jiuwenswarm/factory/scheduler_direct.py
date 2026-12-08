@@ -248,15 +248,9 @@ def build_agent_context(host, task, node, final=None):
     except Exception:
         pass
 
-    from .tactics_ledger import list_tactics
-    tactics_lessons = [
-        dict(tactic_id=t.get('tactic_id'), outcome=t.get('outcome'), category=t.get('category'), lesson=t.get('lesson'))
-        for t in list_tactics(host, limit=5)
-    ]
     return dict(
         callable_tools=callable_tools,
         prior_lessons=prior_lessons[:5],
-        tactics_lessons=tactics_lessons,
         branch=(node['branch'].get('hypothesis') if isinstance(node.get('branch'), dict) else node.get('branch')),
         branch_id=node.get('node_id'),
         branch_objective=node.get('objective') or node.get('title'),

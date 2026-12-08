@@ -435,7 +435,7 @@ def build_past_run_context(
         lines.append(f'- **Parallel Multi-Delivery Target:** Emit {int(delivery_count)} disjoint parallel branches (basis.delivery_count = {int(delivery_count)}).')
     if isinstance(pinned_baseline, dict) and pinned_baseline:
         lines.append(
-            '- **Pinned Baseline (reuse, do NOT re-run stock unless target/workload changes):** '
+            '- **Pinned Baseline (reuse only when pack, stock revision, build, target, launch, workload, sampling and checks match; otherwise request one shared stock run):** '
             + json.dumps(pinned_baseline, sort_keys=True)
         )
     tactics = list_tactics(store, limit=6)
