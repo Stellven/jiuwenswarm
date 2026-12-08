@@ -324,8 +324,43 @@ def verify(inputs):
     return {"done": done, "checks": checks}
 
 
+
+DOMAIN_HOOK_PATTERNS = (
+    'ggml_cuda_op_mul_mat_vec_q',
+    'ggml_cuda_mul_mat_id',
+    'ggml_cuda_op_mul_mat_q',
+    'ggml_mul_mat_id',
+    'mmvq',
+    'mmq',
+    'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'get_mmvq_mmid_max_batch',
+    'GGML_TYPE_Q2_K',
+    'sm_121',
+    'LLAMA_QMM_SWITCH',
+)
+
+
+def _dispatch_actor_capability(packet):
+    capability = packet.get("capability") if isinstance(packet, dict) else None
+    if capability not in ("locate_hooks", "local_patch_check"):
+        return None
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "jiuwenswarm").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from jiuwenswarm.factory.cc_mimo_tools import dispatch_actor_tool
+
+    return dispatch_actor_tool(
+        capability,
+        packet.get("inputs"),
+        domain_patterns=DOMAIN_HOOK_PATTERNS,
+    )
+
+
 def main():
     packet = json.load(sys.stdin)
+    actor_reply = _dispatch_actor_capability(packet)
+    if actor_reply is not None:
+        print(json.dumps(actor_reply))
+        return
     if packet.get("capability") != "verify":
         print(json.dumps({"outcome": "error", "error": {
             "code": "INVALID_INPUT", "message": "Expected the verify capability"}}))

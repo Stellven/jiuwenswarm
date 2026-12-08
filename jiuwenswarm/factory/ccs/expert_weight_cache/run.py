@@ -289,8 +289,43 @@ def verify(inputs):
     return {"done": done, "checks": checks}
 
 
+
+DOMAIN_HOOK_PATTERNS = (
+    'sched_copy_experts',
+    'llama_moe_cache',
+    'moe_cache_size',
+    'copy_experts',
+    'ggml_mul_mat_id',
+    'build_moe_ffn',
+    'ffn_moe_topk',
+    'ggml_backend_sched_set_copy_callback',
+    'ggml_backend_tensor_copy_async',
+    'LLAMA_EXPERT_CACHE',
+)
+
+
+def _dispatch_actor_capability(packet):
+    capability = packet.get("capability") if isinstance(packet, dict) else None
+    if capability not in ("locate_hooks", "local_patch_check"):
+        return None
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "jiuwenswarm").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from jiuwenswarm.factory.cc_mimo_tools import dispatch_actor_tool
+
+    return dispatch_actor_tool(
+        capability,
+        packet.get("inputs"),
+        domain_patterns=DOMAIN_HOOK_PATTERNS,
+    )
+
+
 def main():
     packet = json.load(sys.stdin)
+    actor_reply = _dispatch_actor_capability(packet)
+    if actor_reply is not None:
+        print(json.dumps(actor_reply))
+        return
     capability = packet.get("capability")
     if capability == "verify":
         outputs = verify(packet["inputs"])

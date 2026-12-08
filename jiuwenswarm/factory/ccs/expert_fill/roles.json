@@ -3,6 +3,14 @@
     "verify": {
       "for": "checker",
       "kind": "tool"
+    },
+    "locate_hooks": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "local_patch_check": {
+      "for": "actor",
+      "kind": "tool"
     }
   },
   "format": "factory-roles/2",
