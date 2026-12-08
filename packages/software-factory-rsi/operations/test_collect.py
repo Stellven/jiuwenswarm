@@ -87,6 +87,30 @@ def content_hashes(root):
 
 
 class CollectorTests(unittest.TestCase):
+    def test_only_a_completed_live_run_with_matching_handoff_supplies_future_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            version, run = "a"*64, "b"*24
+            (home/"sessions").mkdir()
+            (home/"planner_handoff").mkdir()
+            graph = home/"planner_handoff/graph.json"
+            graph.write_text(json.dumps(dict(compiler_version=version)))
+            proof = dict(planner_handoff=dict(run_id=run, outputs={"graph.json":hashlib.sha256(graph.read_bytes()).hexdigest()}))
+            with closing(sqlite3.connect(home/"factory.sqlite")) as db:
+                db.execute('CREATE TABLE observations(task_id,obs_id,kind,"values")')
+                for kind, obs, value in [("release_contract","pin",proof),("replan_request","q",{}),
+                                         ("replan_result","r",dict(request_id="q",outcome="revised"))]:
+                    db.execute("INSERT INTO observations VALUES(?,?,?,?)",("task",obs,kind,json.dumps(value)))
+                db.commit()
+            meta=dict(compiler_version=version,mode="live",run_id=run,planner_handoff_receipt="pin")
+            self.assertIsNone(collect.later_planner_check(home,meta,run,"task"))
+            (home/"sessions/task.state.json").write_text(json.dumps(dict(outcome="accept",finished=12345)))
+            result=collect.later_planner_check(home,meta,run,"task")
+            self.assertEqual((result["version"],result["revisions"],result["outcome"]),(version,1,"accept"))
+            self.assertIsNone(collect.later_planner_check(home,dict(meta,mode="rehearse"),run,"task"))
+            graph.write_text("{}")
+            self.assertIsNone(collect.later_planner_check(home,meta,run,"task"))
+
     def test_mailbox_identity_uses_the_studio_endpoint_and_exact_peer(self):
         def studio(value):
             return dict(listener="listener", root="/scheduler", active=True, _mailbox=value)

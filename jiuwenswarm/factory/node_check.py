@@ -58,6 +58,27 @@ HOST_KINDS = frozenset({'build_result', 'lab_result', 'evaluation', 'admission',
 # Spark), so no node check inside the graph runs such a verifier: that evidence comes back through the lab manager
 # after delivery and is judged by the staged release (runtime_stage consumes the lab manager's validated report).
 LAB_STAGES = frozenset({'hardware measurement'})
+ENGINE_VERIFIERS_WITH_LOCAL_BUILD = frozenset({
+    ('engine.build_expert_fill', 'verify'),
+    ('weights.build_expert_scale_wiring', 'verify'),
+})
+
+
+def _apply_engine_source_check_policy(task, entry, verifier, inputs):
+    """Align sealed engine verifiers' policy switches with the Factory/Lab boundary."""
+    if (verifier['cc'], verifier['capability']) not in ENGINE_VERIFIERS_WITH_LOCAL_BUILD:
+        return
+    stage = entry.get('stage')
+    native = 'native CC execution'
+    custody = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
+    build_requested = inputs.get('build') is True or inputs.get('require_stage') not in {None, 'fixture', native}
+    if custody and (stage not in {None, 'fixture', native} or build_requested):
+        raise CheckError('Lab Manager owns engine compilation and runtime checks for source custody. '
+                         'Bind a source check in Factory and request target checks in the Lab handoff.')
+    if custody or (stage in {'fixture', native} and not build_requested):
+        inputs['build'] = False
+        if inputs.get('require_stage') is None:
+            inputs['require_stage'] = stage or native
 OBLIGATIONS = ('captured_input_and_output', 'invocation_observation', 'mandatory_checks', 'semantic_assessment')
 # Capsule verifiers that run inside a host-owned capped scope once an operator approves them (module: approved, submit).
 HOST_SCOPED_VERIFIERS = {'weights.build_expert_scale_wiring': 'jiuwenswarm.factory.wiring_fixture'}
@@ -3276,6 +3297,11 @@ class NodeChecks:
                 require_binding_current(self.store, task_id, node_id, binding)
             except ValueError as exc:
                 raise ExecutionError(str(exc)) from exc
+        inputs = dict(request['verifier_inputs'])
+        task = self.store.get_task(request['task_id'])
+        _apply_engine_source_check_policy(task, request['entry'], verifier, inputs)
+        if inputs != request['verifier_inputs']:
+            request = dict(request, verifier_inputs=inputs)
         runner = _scoped_runner(request)
         if runner is not None:
             _require_policy(runner, self.store.home, request)
@@ -3305,6 +3331,12 @@ class NodeChecks:
         except ExecutionError as exc:
             return dict(result, error=True, passed=False, stage_reached=None, reason=str(exc))
         result.update(passed=passed, stage_reached=reached, reason=reason)
+        if passed and (cc, verifier['capability']) == ('factory.source_workbench', 'verify_change'):
+            source = outputs.get('receipt')
+            fields = {'base_commit': r'[0-9a-f]{40}', 'head_tree': r'[0-9a-f]{40}', 'diff_sha256': r'[0-9a-f]{64}'}
+            if isinstance(source, dict) and all(re.fullmatch(pattern, str(source.get(key, '')))
+                                                for key, pattern in fields.items()):
+                result['source_receipt'] = {key: source[key] for key in fields}
         if (passed or request.get('runtime_check_revision')) and request['entry'].get('seal'):
             port = request['entry']['seal']
             if port is True:

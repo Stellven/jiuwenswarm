@@ -5272,6 +5272,7 @@
     "subtitle": "端到端形式化流水线 · 意图编译器 → 任务图规划器 → 分阶段调度器",
     "autoChain": "一键端到端自动推进",
     "views": {
+      "cockpit": "三环驾驶舱",
       "pipeline": "流水线工作台",
       "capsuleSwarm": "CC 工厂",
       "capsules": "能力胶囊库",

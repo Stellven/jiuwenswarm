@@ -1,0 +1,292 @@
+/**
+ * Typed client for the unified 3-Loop Software Factory Cockpit BFF (/api/factory/cockpit/*).
+ */
+import { getApiBase } from '../../../utils/env';
+
+export type CapabilityStatus =
+  | 'live'
+  | 'degraded_file_fallback'
+  | 'degraded_offline'
+  | 'cli_only'
+  | 'planned_slot'
+  | 'ready_for_pr';
+
+export type BenchmarkDimensionKey = 'decode' | 'ttft' | 'mem' | 'quality' | 'p99';
+
+export interface BenchmarkDimensionCeiling {
+  label: string;
+  unit: string;
+  ceiling: number;
+  higher_better: boolean;
+}
+
+export interface BenchmarkDimensionScore {
+  pct: number | null;
+  raw_value: number | string | boolean | null;
+  raw_display: string;
+  delta: string | null;
+  measured: boolean;
+  guard_failed: boolean;
+}
+
+export interface LiveBenchmarkPoint {
+  cycle: number;
+  generation_label: string;
+  tag: string;
+  delivery_id: string | null;
+  task_id: string | null;
+  run_id: string | null;
+  plan_id: string | null;
+  intent_run_id: string | null;
+  release_digest: string | null;
+  lab_request_id: string | null;
+  report_sha256: string | null;
+  timestamp: number | null;
+  timestamp_iso: string | null;
+  composite_pct: number | null;
+  headroom_pct: number | null;
+  delta_pct: number | null;
+  direction: 'up' | 'down' | 'flat';
+  guard_passed: boolean;
+  measured: boolean;
+  status: 'baseline' | 'live_peak' | 'certified' | 'regression_dip' | 'guard_blocked' | 'running';
+  dimensions: Record<BenchmarkDimensionKey, BenchmarkDimensionScore>;
+  driver: { loop: 'factory' | 'lab' | 'rsi'; label: string };
+  rsi_driver: { diagnosis_key: string; summary: string } | null;
+}
+
+export interface LiveBenchmarkScorecard {
+  cycle: number | null;
+  generation_label: string | null;
+  composite_pct: number | null;
+  headroom_pct: number | null;
+  delta_pct: number | null;
+  measured_dimension_count: number;
+  dimensions: Record<BenchmarkDimensionKey, BenchmarkDimensionScore>;
+}
+
+export interface LiveBenchmarkPayload {
+  schema: string;
+  source: string;
+  roofline: {
+    score_pct: number;
+    label: string;
+    hardware_profile: string;
+    hardware_label: string;
+    dimension_ceilings: Record<BenchmarkDimensionKey, BenchmarkDimensionCeiling>;
+  };
+  latest_scorecard: LiveBenchmarkScorecard;
+  series: LiveBenchmarkPoint[];
+  measured_count: number;
+  in_flight_count: number;
+}
+
+export interface IeWindowStats {
+  hours: number;
+  delivered_count: number;
+  reported_count: number;
+  valid_count: number;
+  winning_count: number;
+  ie_per_hour: number;
+  valid_ie_per_hour: number;
+}
+
+export interface CockpitDelivery {
+  delivery_id: string;
+  node_id: string;
+  candidate_id: string | null;
+  task_id: string | null;
+  run_id: string | null;
+  plan_id: string | null;
+  intent_run_id: string | null;
+  delivered_at: number | null;
+  delivered_at_iso: string | null;
+  release_digest: string | null;
+  lab_request_id: string | null;
+  lab_state: string | null;
+  report_sha256: string | null;
+  verdict: string | null;
+  valid: boolean | null;
+  metrics: Record<string, unknown>;
+  winner: boolean;
+}
+
+export interface CockpitConnection {
+  id: string;
+  kind: 'solid' | 'dashed';
+  from_loop: 'factory' | 'lab' | 'rsi';
+  to_loop: 'factory' | 'lab' | 'rsi';
+  label: string;
+  status: CapabilityStatus;
+  count: number;
+  slot_id?: string;
+}
+
+export interface CockpitSlot {
+  id: string;
+  title: string;
+  loop: string;
+  direction: string;
+  status: CapabilityStatus;
+  contract_schema: string;
+  description: string;
+  prerequisites: string[];
+  implemented: boolean;
+}
+
+export interface CockpitLineageTimelineEvent {
+  loop: 'factory' | 'lab' | 'rsi';
+  stage: string;
+  event: string;
+  ref_id?: string | null;
+  timestamp?: number | null;
+}
+
+export interface CockpitLineage {
+  schema: string;
+  lineage_id: string;
+  intent_run_id: string | null;
+  plan_id: string | null;
+  scheduler_run_id: string | null;
+  task_id: string | null;
+  intent: Record<string, unknown> | null;
+  plan: Record<string, unknown> | null;
+  scheduler_run: Record<string, unknown> | null;
+  deliveries: CockpitDelivery[];
+  lab_requests: Record<string, unknown>[];
+  rsi_handoffs: Record<string, unknown>[];
+  diagnoses: Record<string, unknown>[];
+  future_links: {
+    child_intent_ids: string[];
+    admitted_cc_versions: string[];
+  };
+  timeline: CockpitLineageTimelineEvent[];
+  anchors: string[];
+}
+
+export interface CockpitSnapshot {
+  schema: string;
+  generated_at: number;
+  generated_at_iso: string | null;
+  kpi: {
+    ie_per_hour: {
+      window_1h: IeWindowStats;
+      window_24h: IeWindowStats;
+      total: {
+        delivered_count: number;
+        reported_count: number;
+        valid_count: number;
+        winning_count: number;
+      };
+      multi_delivery_runs: number;
+    };
+    factory: {
+      status: CapabilityStatus;
+      active_intents: number;
+      active_plans: number;
+      active_schedulers: number;
+      total_runs: number;
+      delivery_count: number;
+      sealed_release_count: number;
+      tlc_pass_rate: number | null;
+    };
+    lab: {
+      status: CapabilityStatus;
+      queue_depth: number;
+      running_count: number;
+      reported_valid_count: number;
+      online_devices: number;
+      diagnosis_requests: number;
+    };
+    rsi: {
+      status: CapabilityStatus;
+      autonomy_level: string;
+      mode: string;
+      pending_approvals: number;
+      codex_tokens_remaining: number | null;
+      diagnosis_count: number;
+    };
+  };
+  live_benchmark: LiveBenchmarkPayload;
+  loops: {
+    factory: {
+      status: CapabilityStatus;
+      source: string;
+      degraded_reason: string | null;
+      summary: Record<string, unknown>;
+      intents: Record<string, unknown>[];
+      plans: Record<string, unknown>[];
+      scheduler_runs: Record<string, unknown>[];
+    };
+    lab: {
+      status: CapabilityStatus;
+      source: string;
+      degraded_reason: string | null;
+      summary: Record<string, unknown>;
+      health?: Record<string, unknown>;
+      requests: Record<string, unknown>[];
+    };
+    rsi: {
+      status: CapabilityStatus;
+      source: string;
+      degraded_reason: string | null;
+      operator_configured: boolean;
+      summary: Record<string, unknown>;
+      report_handoffs: Record<string, unknown>[];
+      diagnoses: Record<string, unknown>[];
+      raw_status?: Record<string, unknown> | null;
+    };
+  };
+  connections: CockpitConnection[];
+  deliveries: CockpitDelivery[];
+  lineages: CockpitLineage[];
+  slots: CockpitSlot[];
+}
+
+function apiUrl(path: string): string {
+  const base = getApiBase();
+  return `${base}${path}`;
+}
+
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(apiUrl(path), {
+    ...init,
+    headers: {
+      Accept: 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errBody = (await resp.json()) as { detail?: string; error?: string };
+      detail = errBody.detail || errBody.error || detail;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(detail);
+  }
+  return (await resp.json()) as T;
+}
+
+export const cockpitApi = {
+  getSnapshot(signal?: AbortSignal): Promise<CockpitSnapshot> {
+    return fetchJson<CockpitSnapshot>('/api/factory/cockpit/snapshot', { signal });
+  },
+
+  getLineage(refId: string, signal?: AbortSignal): Promise<CockpitLineage> {
+    return fetchJson<CockpitLineage>(`/api/factory/cockpit/lineage/${encodeURIComponent(refId)}`, { signal });
+  },
+
+  getSlots(signal?: AbortSignal): Promise<{ schema: string; slots: CockpitSlot[] }> {
+    return fetchJson<{ schema: string; slots: CockpitSlot[] }>('/api/factory/cockpit/slots', { signal });
+  },
+
+  postRsiOrchestration(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return fetchJson<Record<string, unknown>>('/api/factory/cockpit/rsi/orchestration', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+};

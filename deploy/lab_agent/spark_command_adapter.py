@@ -6,11 +6,12 @@ Supports:
    provides a bundle or ifbench config.
 2) Live GB10 GPU arm64 OCI container execution when FACTORY_LAB_RELEASE carries an OCI engine:
    - Streams zero-copy via release.oci_view + Docker-compatible manifest.json + load_oci
-   - Auto-mounts FACTORY_LAB_PACK_DIR (from M2 release admission) when present, honoring
-     release.launch.arms[<arm>].mounts, argv, and env (binding --host 127.0.0.1 --port <free>)
+   - Mounts the admitted release pack and uses its declared first file by default, honoring
+     explicit release.launch model arguments (binding --host 127.0.0.1 --port <free>)
    - Falls back cleanly to local GGUF model if release carries no weight pack
    - Unconditionally collects logs and deletes container in finally (verified via docker inspect)
 3) Live GB10 GPU local llama-server inference fallback with unconditional process teardown.
+4) Native source builds with a node-configured model. Use --preflight before claiming work.
 """
 from __future__ import annotations
 
@@ -26,6 +27,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+
+NATIVE_MODEL_ENV_OVERRIDES = frozenset({
+    "LLAMA_ARG_MODEL", "LLAMA_ARG_SHARD", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO",
+    "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET",
+    "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_MODEL_DRAFT", "LLAMA_ARG_HF_REPO_DRAFT",
+})
 
 
 def utc_now() -> str:
@@ -231,12 +239,50 @@ def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
     return loaded_ref, "loaded_from_oci_release"
 
 
+def _admitted_pack_view(release_doc: dict) -> Path:
+    from jiuwenswarm.factory import release
+
+    try:
+        view = release.payload_path(os.environ.get("FACTORY_LAB_PACK_DIR"), directory=True)
+    except ValueError as exc:
+        raise ValueError("The sealed release requires an admitted pack directory") from exc
+    receipt_path = os.environ.get("FACTORY_LAB_ADMISSION")
+    if receipt_path:
+        try:
+            receipt = json.loads(Path(receipt_path).read_bytes())
+            admitted_pack = receipt["pack"]
+            if (receipt.get("decision") != "admitted" or receipt.get("release_digest") != release.digest_of(release_doc)
+                    or admitted_pack.get("sha256") != release.pack_identity(release_doc["pack"])["sha256"]
+                    or release.payload_path(admitted_pack.get("view"), directory=True) != view):
+                raise ValueError("Admission does not match the mounted pack")
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+            raise ValueError("The admitted pack directory does not match the sealed release") from exc
+    return view
+
+
+def _check_pack_model(pack: dict, view: Path, name: str | None, *, require_gguf: bool = False) -> None:
+    from jiuwenswarm.factory import release
+    from jiuwenswarm.factory.blobstore import safe_relative
+    from jiuwenswarm.factory.pack_parts import GGUF_MAGIC
+
+    member = next((member for member in pack.get("members", []) if member.get("name") == name), None)
+    if member is None:
+        raise ValueError(f"The pack entrypoint {name!r} is not a sealed release member")
+    try:
+        path = release.payload_path(view / safe_relative(name), view)
+        with release.open_payload(path) as model:
+            if os.fstat(model.fileno()).st_size != member["size"] or (require_gguf and model.read(4) != GGUF_MAGIC):
+                raise ValueError("The pack entrypoint has different bytes or format")
+    except (KeyError, OSError, ValueError) as exc:
+        raise ValueError(f"The admitted pack entrypoint {name!r} is missing or does not match the sealed model") from exc
+
+
 def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int, port: int) -> tuple[list[str], list[str], list[str], dict]:
     """Build container mounts (-v), env (-e), and server argv from release.pack + release.launch."""
     mounts_flags: list[str] = []
     env_flags: list[str] = []
-    pack_dir_env = (os.environ.get("FACTORY_LAB_PACK_DIR") or "").strip()
-    pack_dir = Path(pack_dir_env) if pack_dir_env and Path(pack_dir_env).is_dir() else None
+    pack = release_doc.get("pack")
+    pack_dir = _admitted_pack_view(release_doc) if pack is not None else None
 
     launch = release_doc.get("launch") or {}
     arms = launch.get("arms") if isinstance(launch, dict) else None
@@ -256,10 +302,8 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
             if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 env_flags.extend(["-e", f"{k}={v}"])
 
-    used_pack = False
     if pack_dir is not None:
         mounts_flags.extend(["-v", f"{pack_dir}:{pack_mount_target}:ro"])
-        used_pack = True
     else:
         mounts_flags.extend(["-v", f"{fallback_model_path.parent}:/models:ro"])
 
@@ -270,7 +314,6 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
 
     cleaned_argv: list[str] = []
     i = 0
-    has_model_flag = False
     while i < len(raw_argv):
         tok = str(raw_argv[i])
         if tok in ("--host", "--port"):
@@ -279,30 +322,41 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
         if tok.startswith(("--host=", "--port=")):
             i += 1
             continue
-        if tok in ("-m", "--model") or tok.startswith("--model="):
-            has_model_flag = True
+        if "{pack}" in tok:
+            if pack_dir is None:
+                raise ValueError("The launch refers to a pack but the sealed release declares none")
+            tok = tok.replace("{pack}/", pack_mount_target.rstrip("/") + "/").replace("{pack}", pack_mount_target)
         cleaned_argv.append(tok)
         i += 1
 
-    if not has_model_flag:
-        if used_pack and pack_dir is not None:
-            ggufs = sorted(pack_dir.rglob("*.gguf"))
-            if ggufs:
-                rel = ggufs[0].relative_to(pack_dir).as_posix()
-                cleaned_argv = ["-m", f"{pack_mount_target.rstrip('/')}/{rel}"] + cleaned_argv
-            else:
-                mounts_flags.extend(["-v", f"{fallback_model_path.parent}:/models:ro"])
-                cleaned_argv = ["-m", f"/models/{fallback_model_path.name}"] + cleaned_argv
-        else:
-            cleaned_argv = ["-m", f"/models/{fallback_model_path.name}"] + cleaned_argv
+    model_args = []
+    for index, token in enumerate(cleaned_argv):
+        option, equal, value = token.partition("=")
+        if option in ("-m", "--model"):
+            if not equal and index + 1 < len(cleaned_argv):
+                value = cleaned_argv[index + 1]
+            if not value or value.startswith("-"):
+                raise ValueError("The explicit launch model argument is missing its file")
+            model_args.append(value)
+    if pack_dir is not None:
+        first = pack.get("first")
+        _check_pack_model(pack, pack_dir, first, require_gguf=not model_args)
+        pack_prefix = pack_mount_target.rstrip("/") + "/"
+        for model in model_args:
+            if model.startswith(pack_prefix) and model[len(pack_prefix):] != first:
+                _check_pack_model(pack, pack_dir, model[len(pack_prefix):])
+        if not model_args:
+            cleaned_argv[:0] = ["-m", pack_prefix + first]
+    elif not model_args:
+        cleaned_argv[:0] = ["-m", f"/models/{fallback_model_path.name}"]
 
     if not raw_argv:
         cleaned_argv.extend(["-ngl", str(ngl), "-c", "2048", "-np", "1"])
 
     cleaned_argv.extend(["--host", "127.0.0.1", "--port", str(port)])
     meta = {
-        "pack_dir_mounted": str(pack_dir) if used_pack else None,
-        "pack_mount_target": pack_mount_target if used_pack else None,
+        "pack_dir_mounted": str(pack_dir) if pack_dir is not None else None,
+        "pack_mount_target": pack_mount_target if pack_dir is not None else None,
         "launch_arm": arm_name,
         "launch_digest": launch.get("digest") if isinstance(launch, dict) else None,
         "effective_argv": cleaned_argv,
@@ -319,13 +373,13 @@ def run_docker_oci_engine(
     ngl: int,
     log_path: Path,
 ) -> tuple[dict, dict]:
-    image_ref, load_status = ensure_oci_image_loaded(release_doc)
     port = free_port()
+    mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(release_doc, model_path, ngl, port)
+    image_ref, load_status = ensure_oci_image_loaded(release_doc)
     safe_req = re.sub(r"[^A-Za-z0-9_.-]", "-", request_id)[:48]
     cname = f"labloop-{safe_req}"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
 
-    mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(release_doc, model_path, ngl, port)
     run_cmd = [
         "docker", "run", "-d",
         "--name", cname,
@@ -418,7 +472,57 @@ def run_local_llama_server(model_path: Path, llama_bin: Path, prompts: list[str]
         log_fp.close()
 
 
+def native_source_context(package: dict) -> int:
+    extensions = package["contract"]["document"].get("extensions") or {}
+    loop_ext = extensions.get("factory.lab-loop")
+    context = loop_ext.get("context", 2048) if isinstance(loop_ext, dict) else 2048
+    try:
+        if isinstance(context, bool) or (isinstance(context, float) and not context.is_integer()):
+            raise ValueError("fractional or boolean context")
+        context = int(context)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Native source context must be an integer between 128 and 32768") from None
+    if not 128 <= context <= 32768:
+        raise ValueError("Native source context must be between 128 and 32768")
+    return context
+
+
+def _decode_threshold_failure(live_data: dict, minimum) -> str | None:
+    samples = live_data.get("decode_tokens_per_second")
+    if minimum is None or not samples:
+        return None
+    median = statistics.median(samples)
+    return f"decode_tokens_per_second {median:.2f} < threshold {minimum}" if median < float(minimum) else None
+
+
+def preflight(package_path: Path) -> int:
+    from jiuwenswarm.factory.lab_source_models import SourceModelError, native_source_subject, resolve_source_model
+
+    try:
+        package = json.loads(package_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("Could not read the Lab package for preflight", file=sys.stderr)
+        return 2
+    try:
+        subject = native_source_subject(package)
+        if subject is not None:
+            native_source_context(package)
+            resolve_source_model(package, subject)
+    except SourceModelError as exc:
+        print(f"{exc.reason}: {exc}")
+        return 3
+    except ValueError as exc:
+        print(f"invalid_native_source_request: {exc}")
+        return 3
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--preflight"]:
+        if len(sys.argv) != 3:
+            print("usage: spark_command_adapter.py --preflight <package.json>", file=sys.stderr)
+            return 2
+        return preflight(Path(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == "--recover":
         from jiuwenswarm.factory.lab_mailbox import REQUEST_ID
 
@@ -461,8 +565,11 @@ def main() -> int:
         return 0
 
     loop_ext = extensions.get("factory.lab-loop") if isinstance(extensions.get("factory.lab-loop"), dict) else {}
-    llama_bin = Path(loop_ext.get("llama_server") or os.path.expanduser("~/llama.cpp/build/bin/llama-server"))
-    model_path = Path(loop_ext.get("model_path") or os.path.expanduser("~/ifbench/models/qwen2.5-1.5b-instruct/qwen2.5-1.5b-instruct-q8_0.gguf"))
+    llama_bin = Path(loop_ext.get("llama_server") or os.environ.get("FACTORY_LAB_STOCK_LLAMA_SERVER")
+                     or "~/llama.cpp/build/bin/llama-server").expanduser()
+    model_name = None
+    target_profile = (os.environ.get("FACTORY_LAB_PROFILE") or (lab_task.get("constraints") or {}).get("lab_profile")
+                      or (contract_doc.get("target") or {}).get("profile") or "spark-gb10")
     n_predict = int(loop_ext.get("n_predict", 32))
     ngl = int(loop_ext.get("ngl", 99))
     min_decode_tps = loop_ext.get("min_decode_tps")
@@ -494,38 +601,73 @@ def main() -> int:
     builds = {}
     payloads = json.loads(payloads_path.read_text()) if payloads_path else {}
     source = {name: row for name, row in payloads.items() if row.get("format") == "source-bundle"}
-    if source and not has_oci_engine:
-        exec_meta = {"execution_mode": "spark_native_source_build"}
-        try:
-            from jiuwenswarm.factory.lab_agent import build_summary
-            from jiuwenswarm.factory.lab_build import assemble
+    declared_source = any((row.get("payload") or {}).get("format") == "source-bundle"
+                          for row in (package.get("subjects") or {}).values())
+    native_source = bool(source or declared_source) and not has_oci_engine
+    if not native_source:
+        model_path = Path(loop_ext.get("model_path") or os.environ.get("FACTORY_LAB_STOCK_MODEL")
+                          or "~/ifbench/models/qwen2.5-1.5b-instruct/qwen2.5-1.5b-instruct-q8_0.gguf").expanduser()
+        if not (has_oci_engine and release_doc.get("pack") is not None):
+            model_name = model_path.name
+    smoke_ran = False
+    if native_source:
+        from jiuwenswarm.factory.lab_agent import build_summary
+        from jiuwenswarm.factory.lab_build import assemble
+        from jiuwenswarm.factory.lab_source_models import (
+            SourceModelError,
+            native_source_subject,
+            requested_source_model,
+            resolve_source_model,
+        )
 
-            arms = lab_task["arms"]
-            if len(arms) != 1 or next(iter(arms.values()))["subject"] not in source:
-                raise ValueError("The MiMo source adapter needs one source candidate arm")
-            subject = next(iter(arms.values()))["subject"]
-            model = os.environ.get("FACTORY_LAB_MIMO_MODEL")
-            if not model or not Path(model).is_file():
-                raise ValueError("Stage the MiMo weights and configure FACTORY_LAB_MIMO_MODEL")
-            model_path = Path(model)
-            context = int(loop_ext.get("context", 2048))
-            if not 128 <= context <= 32768:
-                raise ValueError("MiMo context is outside the supported Lab range")
+        simulate_failure = False
+        exec_meta = {"execution_mode": "spark_native_source_build"}
+        failure_stage, failure_kind, failure_code = "preflight", "configuration", "invalid_native_source_request"
+        try:
+            subject = native_source_subject(package)
+            if subject is None:
+                raise ValueError("The package does not declare a native source candidate")
+            exec_meta["requested_model"] = requested_source_model(package, subject)
+            if subject not in source:
+                raise ValueError("The required native source candidate was not materialized")
+            context = native_source_context(package)
+            failure_stage = "model_resolution"
+            model = resolve_source_model(package, subject)
+            exec_meta.update(resolved_model=model.model_id, context=context)
+            if model.sha256 is not None:
+                exec_meta["model_pack_sha256"] = model.sha256
+            failure_stage, failure_kind, failure_code = "build", "build", "native_source_build_failed"
             cache = os.environ.get("FACTORY_LAB_BUILD_CACHE", "~/.jiuwenswarm-factory/lab-build")
             build = assemble(source[subject]["path"], cache, image=False)
             builds[subject] = build_summary({"build": build})
             app = Path(build["app"])
-            env = dict(os.environ, LD_LIBRARY_PATH=f"{app}:/usr/local/cuda/lib64")
-            live_data = run_local_llama_server(model_path, app / "llama-server", prompts, n_predict, ngl, server_log,
-                context=context, extra=("--cpu-moe", "--load-mode", "mmap", "--fit", "off", "--no-warmup",
-                                        "--cache-ram", "0", "-t", "8", "-tb", "8"), env=env)
             exec_meta.update(head_tree=build["head_tree"], executable_sha256=build["executable_sha256"],
-                             model=str(model_path), context=context, warm_build=build["warm"],
-                             reused_build=build.get("reused", False))
+                             warm_build=build["warm"], reused_build=build.get("reused", False))
+            failure_stage, failure_kind, failure_code = "model_resolution", "configuration", "native_model_changed"
+            if resolve_source_model(package, subject) != model:
+                raise ValueError("The resolved model configuration changed during the native build")
+            failure_stage, failure_kind, failure_code = "inference", "execution", "native_inference_failed"
+            library_paths = [str(app), *model.library_paths]
+            if inherited := os.environ.get("LD_LIBRARY_PATH"):
+                library_paths.append(inherited)
+            env = {key: value for key, value in os.environ.items() if key not in NATIVE_MODEL_ENV_OVERRIDES}
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
+            live_data = run_local_llama_server(model.path, app / "llama-server", prompts, n_predict, ngl, server_log,
+                context=context, extra=model.launch_args, env=env)
+            model_name = model.model_id
+            exec_meta["model"] = str(model.path)
+            smoke_ran = True
             if not any((c.get("content") or "").strip() for c in live_data["completions"]):
                 raise RuntimeError("Candidate produced no text")
+            if problem := _decode_threshold_failure(live_data, min_decode_tps):
+                failure_code = "decode_below_threshold"
+                raise RuntimeError(problem)
+        except SourceModelError as exc:
+            exec_meta.update(failure_stage=failure_stage, failure_kind=failure_kind, failure_reason=exc.reason)
+            failure_reasons.append(f"Native source {failure_stage}: {exc}")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            failure_reasons.append(f"MiMo source build or execution failed: {exc}")
+            exec_meta.update(failure_stage=failure_stage, failure_kind=failure_kind, failure_reason=failure_code)
+            failure_reasons.append(f"Native source {failure_stage}: {exc}")
     elif simulate_failure:
         server_log.write_text("Simulated engine failure requested by factory.lab-loop.simulate_failure\n", encoding="utf-8")
         failure_reasons.append(loop_ext.get("failure_reason", "Simulated inference engine smoke failure for RSI diagnosis verification"))
@@ -534,18 +676,18 @@ def main() -> int:
     else:
         try:
             if has_oci_engine:
+                exec_meta["execution_mode"] = "docker_oci"
                 live_data, exec_meta = run_docker_oci_engine(
                     release_doc, request_id, model_path, prompts, n_predict, ngl, server_log
                 )
                 exec_meta["release_digest"] = release_wrapper.get("digest")
+                model_name = exec_meta.get("pack_dir_mounted") or model_name
             else:
                 live_data = run_local_llama_server(model_path, llama_bin, prompts, n_predict, ngl, server_log)
             if not any((c.get("content") or "").strip() for c in live_data["completions"]):
                 failure_reasons.append("Empty completion output from llama-server")
-            if min_decode_tps is not None and live_data["decode_tokens_per_second"]:
-                med_tps = statistics.median(live_data["decode_tokens_per_second"])
-                if med_tps < float(min_decode_tps):
-                    failure_reasons.append(f"decode_tokens_per_second {med_tps:.2f} < threshold {min_decode_tps}")
+            if problem := _decode_threshold_failure(live_data, min_decode_tps):
+                failure_reasons.append(problem)
         except Exception as exc:
             failure_reasons.append(f"Engine execution failed: {exc}")
 
@@ -626,6 +768,8 @@ def main() -> int:
 
     workload_tool = ((contract_doc.get("workload") or {}).get("tool")) or ""
     measurement_records = []
+    native_checks_skipped = native_source and not smoke_ran
+    check_verdict = "not_run" if native_checks_skipped else ("fail" if failure_reasons else "pass")
 
     for test in lab_task.get("tests", []):
         test_id = test["id"]
@@ -637,7 +781,7 @@ def main() -> int:
                     "test_id": test_id,
                     "check": test["check"],
                     "arm": arm,
-                    "verdict": "fail" if failure_reasons else "pass",
+                    "verdict": check_verdict,
                 })
         for metric in test.get("measure", []):
             samples = live_data.get(metric) or (live_data.get("decode_tokens_per_second") if metric == "decode_rate" else [])
@@ -649,11 +793,12 @@ def main() -> int:
                 m_status = "simulated" if simulate_failure else "missing"
                 nr_idx = next((i for i, nr in enumerate(not_run) if nr["test_id"] == test_id), None)
                 if nr_idx is None:
-                    reason = (
-                        "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
-                        if simulate_failure
-                        else f"No samples captured for {metric}"
-                    )
+                    if native_checks_skipped and failure_reasons:
+                        reason = failure_reasons[0]
+                    elif simulate_failure:
+                        reason = "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
+                    else:
+                        reason = f"No samples captured for {metric}"
                     not_run.append({"test_id": test_id, "reason": reason})
                     nr_idx = len(not_run) - 1
                 for arm in arms:
@@ -720,13 +865,11 @@ def main() -> int:
     summary_text = (
         f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
         if failure_reasons
-        else f"Live GB10 {mode_label} run completed on {socket.gethostname()}: "
+        else f"Live {target_profile} {mode_label} run completed on {socket.gethostname()}: "
              f"decode={med_decode:.2f} tok/s, ttft={med_ttft:.2f} ms{peak_str}"
     )
 
-    target_profile = ((contract_doc.get("target") or {}).get("profile")) or "spark-gb10"
     baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
-    model_name = exec_meta.get("pack_dir_mounted") or model_path.name
     env_parts = [mode_label, socket.gethostname(), exec_meta.get("image_id", "")[:19] if exec_meta.get("image_id") else None]
     measurement_record_payload = {
         "schema": "factory.lab-measurement-record/1",
@@ -741,6 +884,8 @@ def main() -> int:
         },
         "measurements": measurement_records,
     }
+    if native_source:
+        measurement_record_payload["run_context"]["requested_model"] = exec_meta.get("requested_model")
     (files_dir / "measurement-record.json").write_text(json.dumps(measurement_record_payload, indent=2) + "\n", encoding="utf-8")
 
     telemetry_payload = {
@@ -762,7 +907,7 @@ def main() -> int:
         "outcome": outcome,
         "summary": summary_text,
         "setup": {
-            "profile": "spark-gb10",
+            "profile": target_profile,
             "runner": "spark_command_adapter.py",
             "started_at": started_at,
             "ended_at": ended_at,
@@ -772,7 +917,8 @@ def main() -> int:
         "not_run": not_run,
         "limits": limits,
         "sections": {
-            "setup": f"host={socket.gethostname()}, mode={mode_label}, profile=spark-gb10, model={exec_meta.get('pack_dir_mounted') or model_path.name}, ngl={ngl}, n_predict={n_predict}",
+            "setup": (f"host={socket.gethostname()}, mode={mode_label}, profile={target_profile}, "
+                      f"model={model_name if model_name is not None else 'unobserved'}, ngl={ngl}, n_predict={n_predict}"),
             "results": summary_text,
             "deviations": "Simulated failure requested by contract extension." if simulate_failure else "None.",
         },

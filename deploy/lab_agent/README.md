@@ -148,14 +148,68 @@ known pending deliveries with `stale: true`. A successful mailbox poll refreshes
 that view. The operator's `lab-agent queue` command signals partial results on
 standard error while keeping the pending list on standard output.
 The gateway routes Factory packages only to targets that support the sealed
-Lab profile. The command worker resumes polling after a transient mailbox outage.
+Lab profile.
+
+The command worker resumes polling after a transient mailbox outage. It can
+publish already completed output after reconnecting or restarting without
+running the command again.
 
 On Spark, run the command Lab Agent with `spark_command_adapter.py {package}
 {output} {payloads}` and set `--recover-command "python spark_command_adapter.py
 --recover {request_id}"` using the same interpreter and absolute adapter path.
-Set `FACTORY_LAB_MIMO_MODEL` to the staged MiMo GGUF and
-`FACTORY_LAB_BUILD_CACHE` to the Spark-local build cache. The adapter builds
-direct source candidates and uses the built binary for the MiMo smoke run.
+Set `--preflight-command "python spark_command_adapter.py --preflight {package}"`
+to check native source requests in the worker environment before claiming them.
+An unavailable model or recipe leaves the delivery in `waiting_prep` with a
+reason visible in the target mailbox’s `/v1/queue`. After remediation, the Lab operator can run
+`jiuwenswarm-factory lab-agent release <request_id>` with the worker's
+mailbox settings. Release preserves the original receipt and queue position. The worker checks readiness
+again before accepting it.
+
+The generated `lab-loop-agent.service` reads the optional
+`~/.config/lab-loop/worker.env`. For legacy packages whose source subject is
+`mimo` and whose contract has no explicit model, set `FACTORY_LAB_MIMO_MODEL`
+to the absolute path of the staged GGUF. Set `FACTORY_LAB_BUILD_CACHE` if the
+default `~/.jiuwenswarm-factory/lab-build` should be placed on another disk.
+After editing worker settings, restart the idle Agent to load them. The deploy
+script accepts `FACTORY_LAB_PROFILE` for the worker identity and defaults to
+`spark-gb10`. Use a profile the installed adapter and recipes support.
+
+For new native source requests, `FACTORY_LAB_MODELS_MANIFEST` points to an
+operator-managed model inventory. It resolves the sealed contract's
+`subject.model.name` to a verified local pack. Use the same
+`factory.pack-manifest/1` file as release pack staging. Each manifest member has
+its expected relative name, bytes, and SHA-256. The inventory may be written as
+follows. Paths are absolute or relative to the inventory file.
+
+```json
+{
+  "schema": "factory.lab-models/1",
+  "models": {
+    "mimo-mxfp4": {
+      "aliases": ["mimo"],
+      "manifest": "mimo/pack-manifest.json",
+      "entrypoint": "MiMo-MXFP4.gguf",
+      "launch_args": ["--cpu-moe", "--load-mode", "mmap", "--fit", "off", "--no-warmup", "--cache-ram", "0", "-t", "8", "-tb", "8"],
+      "library_paths": ["/usr/local/cuda/lib64"]
+    }
+  }
+}
+```
+
+Run `python -m jiuwenswarm.factory.lab_source_models mimo-mxfp4 --manifest
+/absolute/path/to/models.json` as the service account after staging. It verifies
+all pack bytes and GGUF shards once, then writes a verification receipt next
+to the inventory. Preflight checks that the configured files still match the
+receipt and any file pins in the request. Reverify a pack after replacing its
+files. `root` may name a separate weights directory. If omitted, files are
+resolved relative to the pack manifest. An explicit model request with missing
+or mismatched assets is held until the requested pack is available.
+
+For a sealed OCI release with weights, the adapter uses the admitted pack and
+its declared entrypoint unless the launch supplies a model argument. Launch
+arguments can refer to the container's pack mount as `{pack}`. For older
+packless workloads, set `FACTORY_LAB_STOCK_MODEL` and
+`FACTORY_LAB_STOCK_LLAMA_SERVER` in `worker.env` to choose the local defaults.
 
 For opted-in source-only Factory tasks, set `constraints.lab_delivery: custody`
 in the task envelope. Point Scheduler at the gateway in mailbox mode. Run
@@ -189,6 +243,8 @@ In `spark_command_adapter.py`:
   `measurement_status`, and `report_pointer`.
 - Simulated failures emit `measurement_status: "simulated"` with `value: null`
   (no `0` / `9999` placeholder numbers) and place the measure test in `not_run`.
+- Native model setup failures record `requested_model`, leave the observed
+  model unset, and distinguish skipped checks from executed smoke failures.
 - `ttft_ms` distinguishes server `timings.prompt_ms` (`unified_metric: ttft`)
   from client whole-request fallback (`unified_metric: whole_request_latency`).
 - `peak_memory` is measured from the container's cgroup v2 (`memory.peak`,
@@ -196,10 +252,17 @@ In `spark_command_adapter.py`:
   `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
   `memory_pool=gpu` never conflate container cgroup memory.
 
-To provision additional Spark nodes with the M2 mailbox and command agent
-(three role tokens, `sg docker`, and `FACTORY_LAB_BLOB_CACHE`), run
-`deploy/lab_agent/deploy-spark-node.sh <target_id> <ssh_host> <bind_ip> [port] [ssh_key]`
-and register the node in `sparks.json`.
+To provision the M2 mailbox and command agent, run
+`deploy/lab_agent/deploy-spark-node.sh <target_id> <bind_host> [port] [repo_dir] [python_bin]`
+on the Spark and register the node in `sparks.json`. By default, the worker
+connects to the provisioned HTTP listener. A colocated worker can use the
+listener's mailbox directory directly by setting `FACTORY_LAB_WORKER_MAILBOX`
+to `$HOME/.local/state/lab-loop/mailbox`. For a remote HTTP(S) mailbox, set
+`FACTORY_LAB_WORKER_MAILBOX` to its URL and set `FACTORY_LAB_TOKEN_FILE` in
+`worker.env` to the remote mailbox's Lab-role token file. The worker group
+defaults to `docker`. Set `FACTORY_LAB_WORKER_GROUP` to another group or leave
+it empty to use the service user's existing groups. Restart active units while
+idle to load changed settings.
 
 - `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
 - `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.

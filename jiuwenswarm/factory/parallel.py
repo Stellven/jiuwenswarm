@@ -72,13 +72,20 @@ def holds(task, worktrees):
             isinstance(v, list) and all(isinstance(r, str) for r in v) for v in found.values())):
         raise ValueError('constraints.parallel.exclusive must map node ids to lists of resource names')
     shared = bool(task.get('source')) and not worktrees
-    drop = set() if shared else {'checkout'}
-    named = {key: set(value) - drop for key, value in (found or {}).items()}
+
+    def _normalize(resources):
+        if shared:
+            return {'checkout' if r.startswith('checkout:') else r for r in resources}
+        return set(resources) - {'checkout'}
+
+    named = {key: _normalize(value) for key, value in (found or {}).items()}
 
     def hold(node):
         base = set(named[node['node_id']]) if node['node_id'] in named else (
             ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
         )
+        if shared and node.get('kind') in {'integrate', 'merge', 'build', 'tune'}:
+            base.add('checkout')
         bid = branch_identifier(node)
         if worktrees and bid:
             base.add('branch:' + bid)
@@ -432,7 +439,7 @@ def branch_identifier(node):
     if isinstance(raw, str) and raw.strip():
         safe = re.sub(r'[^A-Za-z0-9._-]+', '-', raw.strip()).strip('-')
         if safe:
-            return safe
+            return f'{safe[:64]}-{hashlib.sha256(raw.strip().encode()).hexdigest()[:20]}'
     return None
 
 
@@ -442,7 +449,19 @@ def worktree_key(node):
 
 
 def _candidate_path(root, task_id, node, stamp, resolve):
-    return root / task_id / (f'{worktree_key(node)}-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else ''))
+    suffix = f'-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else '')
+    identifier = branch_identifier(node)
+    if identifier:
+        # Reattach a retained old-format worktree only when its registration owns the node.
+        from .cleanup import registry
+
+        legacy_prefix = identifier.rsplit('-', 1)[0]
+        legacy = root / task_id / (legacy_prefix + suffix)
+        if (legacy / '.git').exists() and any(
+                row.get('task_id') == task_id and row.get('node_id') == node['node_id']
+                and row.get('path') == str(legacy) for row in registry(root.parent)):
+            return legacy
+    return root / task_id / (worktree_key(node) + suffix)
 
 
 def retained_work_digest(host, task_id, task, node, nodes):
@@ -745,11 +764,14 @@ def remove_node_worktrees(store, task_id, node_ids=None, *, all_idle=False):
     source = host.get_task(task_id).get('source') or {}
     owned = host.home / 'agent-workspace' / source['subpath'] if source.get('subpath') else None
     nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
+    from .cleanup import registry
+    owners = {row['path']: row['node_id'] for row in registry(host.home)
+              if row.get('task_id') == task_id and row.get('node_id') and row.get('path')}
     removed = []
     for path in sorted(folder.iterdir()):
         if not path.is_dir() or path.name.endswith('.unmerged'):
             continue
-        key = path.name.removesuffix('-resolve').rsplit('-', 1)[0]
+        key = owners.get(str(path), path.name.removesuffix('-resolve').rsplit('-', 1)[0])
         node = nodes.get(key)
         if node_ids is not None and key not in node_ids:
             continue

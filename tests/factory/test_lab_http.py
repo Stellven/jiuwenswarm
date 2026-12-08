@@ -139,6 +139,58 @@ def test_uploads_resume_and_downloads_are_checked(server, tmp_path, monkeypatch)
         RemoteMailbox(url, LAB, cache=cached, retries=1).file_path(request, reference)
 
 
+def test_upload_resumes_when_another_sender_advances_the_shared_blob(server, tmp_path, monkeypatch):
+    url, root = server
+    factory = remote(url, FACTORY, tmp_path, 'factory')
+    request = 'labreq-' + 'd' * 24
+    other_request = 'labreq-' + 'e' * 24
+    for request_id in (request, other_request):
+        factory.open_request(request_id, {'schema': 'factory.lab-package/1'})
+    source = tmp_path / 'archive.tar'
+    chunk = 1 << 12
+    data = bytes(range(256)) * 48
+    source.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    mailbox = Mailbox(root)
+    original_head = factory._head
+    observed = []
+
+    def head_during_other_upload(*args):
+        current = original_head(*args)
+        observed.append(current)
+        if len(observed) == 1:
+            mailbox.receive(other_request, digest, len(data), 0, io.BytesIO(data), chunk)
+        return current
+
+    monkeypatch.setattr(factory, '_head', head_during_other_upload)
+    monkeypatch.setattr(lab_http, 'CHUNK', chunk)
+    monkeypatch.setattr(lab_http.time, 'sleep', lambda _: None)
+    reference = factory.attach(request, source, source.name)
+
+    assert observed == [(None, 0), (None, chunk)]
+    assert reference['sha256'] == digest and mailbox.file_path(request, reference).read_bytes() == data
+
+
+def test_upload_reports_an_unchanged_offset_conflict_without_resending(server, tmp_path, monkeypatch):
+    url, _ = server
+    factory = remote(url, FACTORY, tmp_path, 'factory')
+    request = 'labreq-' + 'a' * 24
+    factory.open_request(request, {'schema': 'factory.lab-package/1'})
+    source = tmp_path / 'archive.tar'
+    source.write_bytes(b'fixture')
+    attempts = []
+
+    def reject_chunk(self, request_id, sha256, size, offset, stream, length, limit):
+        attempts.append(offset)
+        raise MailboxError('Chunk was rejected')
+
+    monkeypatch.setattr(Mailbox, 'receive', reject_chunk)
+    with pytest.raises(RemoteError, match='Chunk was rejected') as exc:
+        factory.attach(request, source, source.name)
+
+    assert exc.value.status == 409 and attempts == [0]
+
+
 def test_a_message_cannot_name_a_file_that_was_not_uploaded(tmp_path):
     mailbox = Mailbox(tmp_path / 'm')
     request = 'labreq-' + 'c' * 24

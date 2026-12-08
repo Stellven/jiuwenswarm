@@ -47,9 +47,203 @@ from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
-from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, request_id_for
-from jiuwenswarm.factory.lab_manager import LabManager
+from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for
+from jiuwenswarm.factory.lab_manager import LabManager, package_run_id
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
+
+
+class TargetConfigError(ValueError):
+    """Raised when no eligible target satisfies hardware/model/readiness requirements."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "target_not_ready",
+        target_id: str | None = None,
+        issues: list[str] | None = None,
+        details: dict | None = None,
+        http_status: int = 412,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.target_id = target_id
+        self.issues = list(issues or [])
+        self.details = dict(details or {})
+        self.http_status = http_status
+
+    def to_dict(self) -> dict:
+        return {
+            "error": str(self),
+            "code": self.code,
+            "target_id": self.target_id,
+            "issues": self.issues,
+            "details": self.details,
+        }
+
+
+def _normalize_models_map(raw_models) -> dict[str, dict] | None:
+    if not isinstance(raw_models, dict):
+        return None
+    normalized: dict[str, dict] = {}
+    for model_id, entry in raw_models.items():
+        key = str(model_id).strip()
+        if not key:
+            continue
+        if isinstance(entry, str):
+            normalized[key] = {
+                "aliases": [],
+                "ready": True,
+                "readable": True,
+                "path": entry,
+                "reason": None,
+            }
+            continue
+        if not isinstance(entry, dict):
+            continue
+        aliases = [str(a).strip() for a in (entry.get("aliases") or []) if str(a).strip()]
+        readable = bool(entry.get("readable", True))
+        ready = bool(entry.get("ready", readable))
+        norm = dict(entry)
+        norm["aliases"] = aliases
+        norm["readable"] = readable
+        norm["ready"] = ready and readable
+        norm["reason"] = entry.get("reason")
+        normalized[key] = norm
+    return normalized
+
+
+def _normalize_target_capabilities(cfg: dict, health_body: dict | None) -> tuple[dict, dict, dict]:
+    """Merge optional static target capabilities with live target /v1/health capabilities."""
+    live = health_body if isinstance(health_body, dict) else {}
+    live_target = live.get("target") if isinstance(live.get("target"), dict) else {}
+    live_caps = live.get("capabilities") if isinstance(live.get("capabilities"), dict) else None
+    live_readiness = live.get("readiness") if isinstance(live.get("readiness"), dict) else None
+    cfg_caps = cfg.get("capabilities") if isinstance(cfg.get("capabilities"), dict) else None
+    cfg_readiness = cfg.get("readiness") if isinstance(cfg.get("readiness"), dict) else None
+
+    target_meta = {
+        "lab_id": live_target.get("lab_id") or cfg["target_id"],
+        "profile": live_target.get("profile") or cfg.get("profile"),
+        "arch": live_target.get("arch") or cfg.get("arch"),
+    }
+
+    merged_caps: dict = {}
+    if cfg_caps:
+        merged_caps.update(cfg_caps)
+    if live_caps:
+        merged_caps.update(live_caps)
+
+    if "recipes" in merged_caps and isinstance(merged_caps["recipes"], list):
+        merged_caps["recipes"] = [str(r) for r in merged_caps["recipes"] if str(r).strip()]
+    if "models" in merged_caps:
+        norm_models = _normalize_models_map(merged_caps["models"])
+        if norm_models is not None:
+            merged_caps["models"] = norm_models
+
+    advertised = bool(live_caps is not None or live_readiness is not None or cfg_caps is not None or cfg_readiness is not None)
+    issues: list[str] = []
+    ready = True
+
+    if cfg_readiness is not None and live_readiness is None:
+        if cfg_readiness.get("ready") is False:
+            ready = False
+        issues.extend(str(i) for i in (cfg_readiness.get("issues") or []) if str(i).strip())
+
+    if live_readiness is not None:
+        if live_readiness.get("ready") is False:
+            ready = False
+        issues.extend(str(i) for i in (live_readiness.get("issues") or []) if str(i).strip())
+
+    if merged_caps.get("build_cache_ready") is False:
+        ready = False
+        if not any("build_cache" in i.lower() for i in issues):
+            issues.append("build_cache_not_ready")
+
+    readiness = {
+        "ready": ready,
+        "advertised": advertised,
+        "issues": issues,
+    }
+    return target_meta, merged_caps, readiness
+
+
+def _match_model_capability(models_map: dict[str, dict], requested: str) -> tuple[str | None, dict | None]:
+    needle = requested.strip().lower()
+    if not needle:
+        return None, None
+    for model_id, entry in models_map.items():
+        if model_id.lower() == needle:
+            return model_id, entry
+        for alias in entry.get("aliases") or []:
+            if str(alias).lower() == needle:
+                return model_id, entry
+        path_val = entry.get("path")
+        if path_val and Path(str(path_val)).name.lower() == needle:
+            return model_id, entry
+    return None, None
+
+
+def _extract_package_requirements(package: dict) -> dict:
+    """Extract generic target profile, build recipes, and logical model requirements from a package."""
+    contract_doc = (package.get("contract") or {}).get("document") or {}
+    extensions = contract_doc.get("extensions") or {}
+    ctrl_ext = extensions.get("factory.lab-control") if isinstance(extensions.get("factory.lab-control"), dict) else {}
+    loop_ext = extensions.get("factory.lab-loop") if isinstance(extensions.get("factory.lab-loop"), dict) else {}
+
+    if "lab_task" in package:
+        req_profile = lab_profile(package)
+        if isinstance(req_profile, dict):
+            req_profile = req_profile.get("profile")
+    else:
+        target_field = contract_doc.get("target")
+        req_profile = target_field.get("profile") if isinstance(target_field, dict) else (target_field or None)
+    affinity = ctrl_ext.get("target_affinity")
+    team_id = ctrl_ext.get("team_id")
+    simulate_failure = bool(loop_ext.get("simulate_failure", False))
+
+    subjects = package.get("subjects") if isinstance(package.get("subjects"), dict) else {}
+    recipes: list[str] = []
+    source_subjects: list[str] = []
+    for sub_name, sub_spec in subjects.items():
+        if not isinstance(sub_spec, dict):
+            continue
+        payload = sub_spec.get("payload") if isinstance(sub_spec.get("payload"), dict) else {}
+        if payload.get("format") == "source-bundle":
+            source_subjects.append(str(sub_name))
+            recipe = payload.get("recipe")
+            if recipe and str(recipe) not in recipes:
+                recipes.append(str(recipe))
+
+    release = package.get("release") if isinstance(package.get("release"), dict) else {}
+    release_doc = release.get("document") if isinstance(release.get("document"), dict) else {}
+    has_attached_pack = bool(release_doc.get("pack"))
+
+    models: list[str] = []
+    if not simulate_failure and not has_attached_pack:
+        explicit_model = loop_ext.get("model_id") or loop_ext.get("model_ref")
+        if isinstance(explicit_model, str) and explicit_model.strip():
+            models.append(explicit_model.strip())
+        elif source_subjects:
+            arms = ((package.get("lab_task") or {}).get("arms")) or {}
+            arm_subjects = [
+                str(arm.get("subject"))
+                for arm in arms.values()
+                if isinstance(arm, dict) and arm.get("subject") in source_subjects
+            ]
+            for s in (arm_subjects or source_subjects):
+                if s not in models:
+                    models.append(s)
+
+    return {
+        "profile": req_profile,
+        "target_affinity": affinity,
+        "team_id": team_id,
+        "recipes": recipes,
+        "models": models,
+        "simulate_failure": simulate_failure,
+        "has_attached_pack": has_attached_pack,
+    }
 
 STREAM_BLOCK = 1 << 20
 HTTP_TIMEOUT = float(os.environ.get("FACTORY_LAB_HTTP_TIMEOUT", "300"))
@@ -259,7 +453,7 @@ class MeasurementIndex:
         for aid, sha, sz, mtype, loc in frows:
             fname = aid.split(":")[-1]
             supporting_files.append({"name": fname, "artifact_id": aid, "sha256": sha, "size": sz, "media_type": mtype})
-            if fname == "spark-telemetry.json":
+            if fname in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json"):
                 try:
                     telemetry = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
                 except Exception:
@@ -512,7 +706,7 @@ class NSparkLabManager:
             if entry.get("enabled"):
                 enabled_targets.append(Target(target_id=tid, team_id=entry["team_id"]))
         if not enabled_targets:
-            raise ValueError("At least one Spark target must be enabled in sparks.json")
+            raise ValueError("At least one Lab target must be enabled in config")
 
         self.registry = TargetRegistry(
             enabled_targets,
@@ -524,6 +718,7 @@ class NSparkLabManager:
         self.runs: dict[str, dict] = {}
         self.req_to_target: dict[str, str] = {}
         self.delivery_views: dict[str, dict] = {}
+        self.retries: dict[str, dict] = {}
         self._load_state()
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
@@ -534,12 +729,13 @@ class NSparkLabManager:
             self.runs = data.get("runs", {})
             self.req_to_target = data.get("req_to_target", {})
             self.delivery_views = data.get("delivery_views", {})
+            self.retries = data.get("retries", {})
 
     def _save_state(self):
         tmp = self.state_file.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as output:
             json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
-                       "delivery_views": self.delivery_views}, output)
+                       "delivery_views": self.delivery_views, "retries": self.retries}, output)
             output.flush()
             os.fsync(output.fileno())
         tmp.replace(self.state_file)
@@ -570,28 +766,217 @@ class NSparkLabManager:
         cache_dir.mkdir(parents=True, exist_ok=True)
         return RemoteMailbox(cfg["mailbox_url"], token=token, cache=cache_dir)
 
-    def _select_target_for_package(self, package: dict) -> str:
-        contract_doc = package["contract"]["document"]
-        ext = (contract_doc.get("extensions") or {}).get("factory.lab-control") or {}
-        return self._select_target(profile=lab_profile(package), affinity=ext.get("target_affinity"),
-                                   team_id=ext.get("team_id"))
+    def _check_target_eligibility(
+        self,
+        target_id: str,
+        reqs: dict,
+        probe: dict | None = None,
+    ) -> tuple[bool, str | None, list[str], int, dict]:
+        """Validate whether target_id is reachable, ready, and satisfies profile/recipe/model requirements."""
+        if target_id not in self.targets_cfg:
+            return False, "unknown_target", [f"Unknown target {target_id!r}"], 412, {}
+        cfg = self.targets_cfg[target_id]
+        if not cfg.get("enabled"):
+            return False, "target_disabled", [f"Target {target_id!r} is disabled"], 412, {}
 
-    def _select_target(self, *, profile: str | None = None, affinity: str | None = None,
-                       team_id: str | None = None) -> str:
-        """Keep requested profiles mandatory and prefer affinity, team and readiness within them."""
+        info = probe or self.probe_target(target_id)
+        health = info.get("health") or {}
+        if not health.get("reachable"):
+            err = health.get("error") or health.get("reason") or "unreachable"
+            return False, "target_unreachable", [f"Target {target_id!r} is unreachable: {err}"], 503, {"health": health}
+
+        target_meta = info.get("target") or {}
+        effective_profile = target_meta.get("profile") or info.get("profile")
+        req_profile = reqs.get("profile")
+        if req_profile and effective_profile and effective_profile != req_profile:
+            return (
+                False,
+                "target_profile_mismatch",
+                [f"No enabled Spark target supports Lab profile {req_profile!r} (target {target_id!r} has {effective_profile!r})"],
+                412,
+                {"target_profile": effective_profile, "required_profile": req_profile},
+            )
+
+        readiness = info.get("readiness") or {}
+        caps = info.get("capabilities") or {}
+
+        if readiness.get("ready") is False:
+            issues = list(readiness.get("issues") or [f"Target {target_id!r} advertised ready=false"])
+            return False, "target_not_ready", issues, 412, {"readiness": readiness}
+
+        if self.config.get("require_advertised_readiness") and not readiness.get("advertised"):
+            return (
+                False,
+                "readiness_not_advertised",
+                [f"Target {target_id!r} did not advertise capabilities/readiness on /v1/health"],
+                412,
+                {"readiness": readiness},
+            )
+
+        req_recipes = reqs.get("recipes") or []
+        if req_recipes:
+            if caps.get("build_cache_ready") is False:
+                return (
+                    False,
+                    "build_cache_not_ready",
+                    [f"Target {target_id!r} build cache is not ready for recipes {req_recipes}"],
+                    412,
+                    {"required_recipes": req_recipes},
+                )
+            avail_recipes = caps.get("recipes")
+            if isinstance(avail_recipes, list) and avail_recipes:
+                missing_recipes = [r for r in req_recipes if r not in avail_recipes]
+                if missing_recipes:
+                    return (
+                        False,
+                        "unsupported_recipe",
+                        [
+                            f"Target {target_id!r} does not support build recipe(s) {missing_recipes}; "
+                            f"supported recipes: {avail_recipes}"
+                        ],
+                        412,
+                        {"missing_recipes": missing_recipes, "supported_recipes": avail_recipes},
+                    )
+
+        req_models = reqs.get("models") or []
+        avail_models = caps.get("models")
+        if req_models and isinstance(avail_models, dict):
+            ready_models = [mid for mid, entry in avail_models.items() if entry.get("ready") and entry.get("readable")]
+            for req_model in req_models:
+                matched_id, entry = _match_model_capability(avail_models, req_model)
+                if not matched_id or not entry:
+                    return (
+                        False,
+                        "model_not_staged",
+                        [
+                            f"Model {req_model!r} is not staged on target {target_id!r}; "
+                            f"ready models: {ready_models}"
+                        ],
+                        412,
+                        {"requested_model": req_model, "ready_models": ready_models},
+                    )
+                if not entry.get("ready") or not entry.get("readable"):
+                    reason = entry.get("reason") or "not readable/ready by target service"
+                    return (
+                        False,
+                        "model_not_ready",
+                        [f"Model {req_model!r} (matched {matched_id!r}) on target {target_id!r} is not ready: {reason}"],
+                        412,
+                        {"requested_model": req_model, "matched_model": matched_id, "reason": reason},
+                    )
+
+        return True, None, [], 200, {"profile": effective_profile, "readiness": readiness}
+
+    def _select_target_for_package(self, package: dict, *, check_readiness: bool = True) -> str:
+        reqs = _extract_package_requirements(package)
+        return self._select_target(
+            profile=reqs["profile"],
+            affinity=reqs["target_affinity"],
+            team_id=reqs["team_id"],
+            reqs=reqs,
+            check_readiness=check_readiness,
+        )
+
+    def _select_target(
+        self,
+        *,
+        profile: str | None = None,
+        affinity: str | None = None,
+        team_id: str | None = None,
+        reqs: dict | None = None,
+        check_readiness: bool = True,
+    ) -> str:
+        """Keep requested profiles mandatory; validate live readiness/capabilities and prefer affinity/team."""
+        eff_reqs = dict(reqs or {})
+        eff_reqs.setdefault("profile", profile)
+        eff_reqs.setdefault("target_affinity", affinity)
+        eff_reqs.setdefault("team_id", team_id)
+        eff_reqs.setdefault("recipes", [])
+        eff_reqs.setdefault("models", [])
+
         with self._lock:
-            candidates = [
-                tid for tid in self.enabled_target_ids()
-                if profile is None or self.targets_cfg[tid].get("profile", "spark-gb10") == profile
-            ]
-            if not candidates:
-                raise ValueError(f"No enabled Spark target supports Lab profile {profile!r}")
-            if affinity in candidates:
-                return affinity
-            if team_id:
+            enabled = self.enabled_target_ids()
+            if profile is not None:
+                candidates = [
+                    tid for tid in enabled
+                    if self.targets_cfg[tid].get("profile") in (profile, None)
+                ]
+                if not candidates:
+                    avail_profiles = sorted({str(self.targets_cfg[t].get("profile")) for t in enabled})
+                    raise TargetConfigError(
+                        f"No enabled Spark target supports Lab profile {profile!r} (available: {avail_profiles})",
+                        code="target_profile_mismatch",
+                        issues=[f"No enabled Spark target supports Lab profile {profile!r}"],
+                        details={"required_profile": profile, "available_profiles": avail_profiles},
+                        http_status=412,
+                    )
+            else:
+                candidates = list(enabled)
+
+            pinned_affinity = False
+            if affinity and affinity in candidates:
+                candidates = [affinity]
+                pinned_affinity = True
+            elif affinity and profile is None:
+                if affinity not in self.targets_cfg:
+                    raise TargetConfigError(
+                        f"Requested target_affinity {affinity!r} is not configured",
+                        code="unknown_target",
+                        target_id=affinity,
+                        issues=[f"Unknown target {affinity!r}"],
+                        http_status=412,
+                    )
+                if affinity not in enabled:
+                    raise TargetConfigError(
+                        f"Requested target_affinity {affinity!r} is disabled",
+                        code="target_disabled",
+                        target_id=affinity,
+                        issues=[f"Target {affinity!r} is disabled"],
+                        http_status=412,
+                    )
+            elif team_id:
                 team_matches = [tid for tid in candidates if self.targets_cfg[tid].get("team_id") == team_id]
                 if team_matches:
-                    candidates = team_matches
+                    other_matches = [tid for tid in candidates if tid not in team_matches]
+                    candidates = team_matches + (other_matches if self.registry.allow_spillover else [])
+
+        if check_readiness:
+            eligible: list[str] = []
+            rejections: dict[str, dict] = {}
+            all_issues: list[str] = []
+            codes: list[str] = []
+            statuses: list[int] = []
+            for tid in candidates:
+                ok, code, issues, status, details = self._check_target_eligibility(tid, eff_reqs)
+                if ok:
+                    eligible.append(tid)
+                else:
+                    rejections[tid] = {"code": code, "issues": issues, "details": details}
+                    all_issues.extend(issues)
+                    if code:
+                        codes.append(code)
+                    statuses.append(status)
+            if not eligible:
+                primary_code = codes[0] if len(set(codes)) == 1 else "target_not_ready"
+                http_status = 503 if statuses and all(s == 503 for s in statuses) else 412
+                summary = "; ".join(all_issues) or "No eligible target is ready for this request"
+                raise TargetConfigError(
+                    summary,
+                    code=primary_code,
+                    target_id=affinity if pinned_affinity else (candidates[0] if len(candidates) == 1 else None),
+                    issues=all_issues,
+                    details={"rejections": rejections, "requirements": eff_reqs},
+                    http_status=http_status,
+                )
+            candidates = eligible
+
+        with self._lock:
+            if pinned_affinity:
+                return candidates[0]
+            if team_id:
+                team_eligible = [tid for tid in candidates if self.targets_cfg[tid].get("team_id") == team_id]
+                if team_eligible:
+                    candidates = team_eligible
             snap = self.registry.snapshot()
             ready = [tid for tid in candidates if snap.get(tid, {}).get("state") == "ready"]
             pool = ready or candidates
@@ -744,13 +1129,16 @@ class NSparkLabManager:
         info = {
             "target_id": target_id,
             "team_id": cfg["team_id"],
-            "profile": cfg.get("profile", "spark-gb10"),
+            "profile": cfg.get("profile"),
             "mailbox_url": cfg["mailbox_url"],
             "enabled": bool(cfg.get("enabled")),
             "registry_state": self.registry.snapshot(target_id) if cfg.get("enabled") else {"state": "disabled"},
         }
         if not cfg.get("enabled"):
             info["health"] = {"reachable": False, "reason": "disabled"}
+            info["target"] = {"lab_id": target_id, "profile": cfg.get("profile"), "arch": cfg.get("arch")}
+            info["capabilities"] = {}
+            info["readiness"] = {"ready": False, "advertised": False, "issues": ["target_disabled"]}
             return info
         try:
             tok = read_token(path=cfg["factory_token_file"])
@@ -759,10 +1147,37 @@ class NSparkLabManager:
                 headers={"Authorization": f"Bearer {tok}"},
             )
             with urllib.request.urlopen(req, timeout=3.0) as resp:
-                info["health"] = {"reachable": True, "status": resp.status, "body": json.loads(resp.read().decode())}
+                body = json.loads(resp.read().decode())
+                info["health"] = {"reachable": True, "status": resp.status, "body": body}
+                target_meta, capabilities, readiness = _normalize_target_capabilities(cfg, body)
+                if target_meta.get("profile"):
+                    info["profile"] = target_meta["profile"]
+                info["target"] = target_meta
+                info["capabilities"] = capabilities
+                info["readiness"] = readiness
         except Exception as exc:
             info["health"] = {"reachable": False, "error": str(exc)}
+            info["target"] = {"lab_id": target_id, "profile": cfg.get("profile"), "arch": cfg.get("arch")}
+            info["capabilities"] = {}
+            info["readiness"] = {"ready": False, "advertised": False, "issues": [f"target_unreachable: {exc}"]}
         return info
+
+    def targets_readiness_summary(self) -> tuple[dict[str, dict], bool]:
+        summary: dict[str, dict] = {}
+        all_ready = True
+        for tid in self.enabled_target_ids():
+            probed = self.probe_target(tid)
+            rd = probed.get("readiness") or {"ready": False, "advertised": False, "issues": ["unknown"]}
+            summary[tid] = {
+                "profile": probed.get("profile"),
+                "reachable": bool((probed.get("health") or {}).get("reachable")),
+                "ready": bool(rd.get("ready")),
+                "advertised": bool(rd.get("advertised")),
+                "issues": list(rd.get("issues") or []),
+            }
+            if not summary[tid]["ready"]:
+                all_ready = False
+        return summary, all_ready
 
     def list_targets(self) -> dict:
         return {
@@ -774,32 +1189,34 @@ class NSparkLabManager:
         }
 
     def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict) -> tuple[Path, str]:
+        target_label = profile or "lab-target"
+        default_engine = f"llama-server-{target_label}"
         contract_doc = {
             "schema": "factory.contract/2",
             "contract_id": contract_id,
             "version": 1,
-            "title": f"DGX Spark live inference loop ({purpose})",
-            "purpose": f"Run {purpose} live inference evaluation on DGX Spark and return verified evidence.",
+            "title": f"Lab live inference loop ({target_label}, {purpose})",
+            "purpose": f"Run {purpose} live inference evaluation on target profile {target_label} and return verified evidence.",
             "scope": {
-                "covers": ["Live GB10 GPU llama-server boot, decode/prefill/TTFT measurement, smoke check, and teardown."],
+                "covers": [f"Live inference engine boot on {target_label}, decode/prefill/TTFT measurement, smoke check, and teardown."],
                 "excludes": ["Formal multi-hour acceptance promotion."],
             },
-            "target": {"profile": profile},
+            "target": {"profile": target_label},
             "subject": {
                 "engine": {
-                    "name": lab_loop_ext.get("engine_id", "llama-server-gb10"),
-                    "revision": lab_loop_ext.get("engine_revision", "spark-local-build"),
+                    "name": lab_loop_ext.get("engine_id", default_engine),
+                    "revision": lab_loop_ext.get("engine_revision", "target-local-build"),
                 },
             },
             "workload": {
-                "tool": "spark_command_adapter.py",
-                "argv": ["--live-gpu"],
+                "tool": lab_loop_ext.get("workload_tool", "lab_command_adapter"),
+                "argv": ["--live"],
                 "requests": [
                     {"id": "short-32", "params": {"n_predict": int(lab_loop_ext.get("n_predict", 32))}},
                 ],
             },
             "arms": [
-                {"id": "candidate", "role": "candidate", "summary": "Inference engine under test on DGX Spark"},
+                {"id": "candidate", "role": "candidate", "summary": f"Inference engine under test on {target_label}"},
             ],
             "measurement": {
                 "primary": "decode_tokens_per_second",
@@ -855,16 +1272,50 @@ class NSparkLabManager:
             if name in payload and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", payload[name]):
                 raise ValueError(f"Invalid {name}")
         with self._changed:
+            existing = self.runs.get(run_id)
+            if existing:
+                if existing.get("_instructions") != instructions:
+                    raise ValueError("The experiment key already names different inputs")
+                if wait:
+                    self._changed.wait_for(lambda: self.runs[run_id]["state"] in TERMINAL, timeout=timeout_s)
+                return self.run(run_id)
+            task_id = payload.get("task_id") or f"labloop-{run_id[7:]}"
+            contract_id = payload.get("contract_id") or task_id
+            if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
+                raise ValueError("The experiment task or contract id is already in use")
+
+        lab_loop_hint = dict(payload.get("lab_loop_ext") or {})
+        for key in ("model_id", "model_ref", "simulate_failure"):
+            if key in payload and key not in lab_loop_hint:
+                lab_loop_hint[key] = payload[key]
+        doc_hint = {
+            "extensions": {
+                "factory.lab-control": {
+                    "target_affinity": payload.get("target_affinity"),
+                    "team_id": team_id,
+                },
+                "factory.lab-loop": lab_loop_hint,
+            },
+        }
+        if payload.get("target_profile"):
+            doc_hint["target"] = {"profile": payload["target_profile"]}
+        selection_pkg = {
+            "lab_task": {},
+            "contract": {"document": doc_hint},
+        }
+        if payload.get("pack_files"):
+            selection_pkg["release"] = {"document": {"pack": {"files": payload["pack_files"]}}}
+        # Probe target readiness outside the state lock so slow targets cannot stall concurrent API reads.
+        target_id = self._select_target_for_package(selection_pkg)
+
+        with self._changed:
             record = self.runs.get(run_id)
             if record:
                 if record.get("_instructions") != instructions:
                     raise ValueError("The experiment key already names different inputs")
             else:
-                task_id = payload.get("task_id") or f"labloop-{run_id[7:]}"
-                contract_id = payload.get("contract_id") or task_id
                 if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
                     raise ValueError("The experiment task or contract id is already in use")
-                target_id = self._select_target(affinity=payload.get("target_affinity"), team_id=team_id)
                 self.runs[run_id] = dict(run_id=run_id, task_id=task_id, contract_id=contract_id,
                     factory_run_id=factory_run_id(str(self.factory_home), task_id),
                     target_id=target_id, team_id=team_id, purpose=purpose, idem_key=idem_key,
@@ -886,11 +1337,12 @@ class NSparkLabManager:
         lab_loop_ext = dict(payload.get("lab_loop_ext") or {})
         for key in (
             "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts",
-            "min_decode_tps", "model_path", "llama_server", "context", "engine_id", "engine_revision",
+            "min_decode_tps", "model_path", "model_id", "model_ref", "llama_server",
+            "context", "engine_id", "engine_revision", "workload_tool",
         ):
             if key in payload and key not in lab_loop_ext:
                 lab_loop_ext[key] = payload[key]
-        profile = self.targets_cfg[target_id].get("profile", "spark-gb10")
+        profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
         contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
         try:
             task = store.get_task(task_id)
@@ -933,8 +1385,8 @@ class NSparkLabManager:
                 "engine_candidate": {
                     "kind": "stock",
                     "identity": {
-                        "name": lab_loop_ext.get("engine_id", "spark-llama-server-gb10"),
-                        "revision": lab_loop_ext.get("engine_revision", "spark-local-build"),
+                        "name": lab_loop_ext.get("engine_id", f"llama-server-{profile}"),
+                        "revision": lab_loop_ext.get("engine_revision", "target-local-build"),
                     },
                 }
             }
@@ -949,7 +1401,7 @@ class NSparkLabManager:
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
 
-        request_id = request_id_for(task_id, package_id, record["idem_key"])
+        request_id = request_id_for(task_id, package_id, record["idem_key"], run_id=package_run_id(composed))
         with self._changed:
             self.req_to_target[request_id] = target_id
             self._update_run(record["run_id"], package_id=package_id, release_digest=release_digest,
@@ -962,10 +1414,14 @@ class NSparkLabManager:
             if not record.get("package_id"):
                 self._prepare(record, store, mgr)
                 record = self.run(run_id)
-            mgr.send(task_id, record["package_id"], record["idem_key"])
+            sent = mgr.send(task_id, record["package_id"], record["idem_key"])
+        published_id = (sent or {}).get("request_id") or record.get("request_id")
+        if published_id:
+            with self._changed:
+                self.req_to_target[published_id] = target_id
         # Even if Spark ran fast enough to report during publication, leave result
         # collection to the independent collector.
-        self._update_run(run_id, state="requested", error=None)
+        self._update_run(run_id, request_id=published_id, state="requested", error=None)
 
     def _collect_experiment(self, record):
         run_id, task_id, target_id, request_id = (
@@ -1077,6 +1533,138 @@ class NSparkLabManager:
                 self._save_state()
         return result
 
+    def list_retries(self, original_request_id: str | None = None) -> list[dict]:
+        with self._lock:
+            items = [dict(v) for v in self.retries.values()]
+        if original_request_id:
+            items = [r for r in items if r.get("original_request_id") == original_request_id]
+        return sorted(items, key=lambda r: (r.get("created_at", ""), r.get("retry_request_id", "")))
+
+    def retry_request(
+        self,
+        *,
+        original_request_id: str,
+        target_id: str | None = None,
+        reason: str = "re-evaluate archived package after target configuration restore",
+        retry_key: str | None = None,
+    ) -> dict:
+        """Re-submit an archived mailbox package under a new request_id while preserving and linking the original."""
+        if not isinstance(original_request_id, str) or not re.fullmatch(r"labreq-[a-f0-9]{16,64}", original_request_id):
+            raise ValueError(f"Invalid original_request_id {original_request_id!r}")
+        source_target = self.resolve_request_target(original_request_id, "factory")
+        if not source_target:
+            raise ValueError(f"Unknown original_request_id {original_request_id!r}")
+
+        src_mailbox = self._mailbox(source_target, "factory")
+        original_package = src_mailbox.package(original_request_id)
+        if not isinstance(original_package, dict):
+            raise ValueError(f"Original package missing for {original_request_id!r}")
+        orig_thread = src_mailbox.thread(original_request_id)
+
+        orig_report_sha = None
+        orig_outcome = None
+        for msg in reversed(orig_thread.get("messages") or []):
+            if msg.get("sender") == "lab" and msg.get("type") == "report" and isinstance(msg.get("body"), dict):
+                orig_report_sha = hashlib.sha256((canonical(msg["body"]) + "\n").encode("utf-8")).hexdigest()
+                orig_outcome = msg["body"].get("outcome")
+                break
+
+        # Build a non-mutating routing hint (original_package stays byte-identical).
+        routing_pkg = json.loads(json.dumps(original_package))
+        if target_id:
+            routing_pkg.setdefault("contract", {}).setdefault("document", {}).setdefault(
+                "extensions", {}
+            ).setdefault("factory.lab-control", {})["target_affinity"] = target_id
+        dest_target = self._select_target_for_package(routing_pkg, check_readiness=True)
+
+        package_id = str(original_package.get("package_id") or original_request_id)
+        idem = str(retry_key or f"retry:{original_request_id}:{dest_target}")
+        new_request_id = request_id_for(original_request_id, package_id, idem)
+
+        with self._lock:
+            existing = self.retries.get(new_request_id)
+            if existing:
+                return dict(existing)
+
+        source_digests: dict[str, str] = {}
+        attached_refs: list[tuple[str, dict]] = []
+        for sub_name, sub_spec in (original_package.get("subjects") or {}).items():
+            if not isinstance(sub_spec, dict):
+                continue
+            payload = sub_spec.get("payload") if isinstance(sub_spec.get("payload"), dict) else {}
+            sha = payload.get("sha256")
+            if sha:
+                source_digests[str(sub_name)] = str(sha)
+                ref = {
+                    "name": str(payload.get("name") or f"{sub_name}.bin"),
+                    "media_type": str(payload.get("media_type") or "application/octet-stream"),
+                    "sha256": str(sha),
+                    "size": int(payload.get("size") or src_mailbox.file_size(original_request_id, str(sha)) or 0),
+                }
+                attached_refs.append((str(sub_name), ref))
+
+        dest_mailbox = self._mailbox(dest_target, "factory")
+        dest_mailbox.open_request(new_request_id, original_package)
+
+        uploaded_files: list[dict] = []
+        for sub_name, ref in attached_refs:
+            sha = ref["sha256"]
+            cached_path = src_mailbox.file_path(original_request_id, ref)
+            actual_sha = file_sha256(cached_path)
+            if actual_sha != sha:
+                raise ValueError(
+                    f"Archived subject {sub_name!r} digest mismatch for {original_request_id!r}: "
+                    f"expected {sha}, got {actual_sha}"
+                )
+            uploaded = dest_mailbox.attach(
+                new_request_id,
+                cached_path,
+                ref["name"],
+                media_type=ref["media_type"],
+                sha256=sha,
+            )
+            uploaded_files.append(uploaded)
+
+        link_body = {
+            "retry_of": original_request_id,
+            "original_target_id": source_target,
+            "original_package_id": package_id,
+            "original_report_sha256": orig_report_sha,
+            "original_outcome": orig_outcome,
+            "source_digests": source_digests,
+            "reason": reason,
+        }
+        dest_thread = dest_mailbox.thread(new_request_id)
+        already_posted = any(
+            m.get("sender") == "factory" and m.get("type") == "request"
+            for m in (dest_thread.get("messages") or [])
+        )
+        if not already_posted:
+            dest_mailbox.post(new_request_id, "factory", "request", link_body, files=uploaded_files)
+
+        record = {
+            "schema": "lab-loop.retry/1",
+            "retry_request_id": new_request_id,
+            "original_request_id": original_request_id,
+            "original_target_id": source_target,
+            "target_id": dest_target,
+            "package_id": package_id,
+            "original_report_sha256": orig_report_sha,
+            "original_outcome": orig_outcome,
+            "source_digests": source_digests,
+            "retry_key": idem,
+            "reason": reason,
+            "created_at": utc_now(),
+        }
+        with self._lock:
+            self.req_to_target[new_request_id] = dest_target
+            self.retries[new_request_id] = record
+            self._save_state()
+        return dict(record)
+
+
+LabLoopManager = NSparkLabManager
+
 
 def make_handler(manager: NSparkLabManager):
     class Handler(BaseHTTPRequestHandler):
@@ -1171,10 +1759,11 @@ def make_handler(manager: NSparkLabManager):
                 with manager._lock:
                     tid = manager.req_to_target.get(request_id)
                     if tid and not manager.targets_cfg.get(tid, {}).get("enabled"):
-                        self._send_json(503, {"error": "The request target is disabled"})
+                        self._send_json(503, {"error": "The request target is disabled", "code": "target_disabled", "target_id": tid})
                         return
-                    if not tid:
-                        tid = manager._select_target_for_package(pkg)
+                if not tid:
+                    tid = manager._select_target_for_package(pkg, check_readiness=True)
+                    with manager._lock:
                         manager.req_to_target[request_id] = tid
                         manager._save_state()
                 self._proxy_stream(tid, "factory", method, path_and_query, preloaded_body=raw)
@@ -1194,12 +1783,15 @@ def make_handler(manager: NSparkLabManager):
             try:
                 if path == "/v1/health" and method in ("GET", "HEAD"):
                     role = manager.auth_role(self.headers.get("Authorization", ""))
+                    readiness_map, all_ready = manager.targets_readiness_summary()
                     if role:
                         self._send_json(200, {
                             "format": "factory.lab-mailbox/1",
                             "role": role,
-                            "gateway": "n-spark",
+                            "gateway": "multi-target",
                             "enabled_targets": manager.enabled_target_ids(),
+                            "targets_readiness": readiness_map,
+                            "all_targets_ready": all_ready,
                         })
                     else:
                         self._send_json(200, {
@@ -1208,6 +1800,8 @@ def make_handler(manager: NSparkLabManager):
                             "measurement_index_db": str(manager.index_db_path),
                             "enabled_targets": manager.enabled_target_ids(),
                             "total_targets": len(manager.targets_cfg),
+                            "targets_readiness": readiness_map,
+                            "all_targets_ready": all_ready,
                         })
                     return
 
@@ -1247,6 +1841,10 @@ def make_handler(manager: NSparkLabManager):
                     if path == "/v1/runs":
                         self._send_json(200, {"runs": manager.list_runs()})
                         return
+                    if path == "/v1/retries":
+                        orig = urllib.parse.parse_qs(parsed.query).get("original_request_id", [None])[-1]
+                        self._send_json(200, {"retries": manager.list_retries(original_request_id=orig)})
+                        return
                     rm = RUN_ROUTE.fullmatch(path)
                     if rm:
                         run = manager.run(rm.group("id"))
@@ -1261,6 +1859,14 @@ def make_handler(manager: NSparkLabManager):
                     if path == "/v1/experiments":
                         self._send_json(200, manager.submit_experiment(body))
                         return
+                    if path == "/v1/retries":
+                        self._send_json(200, manager.retry_request(
+                            original_request_id=body["original_request_id"],
+                            target_id=body.get("target_id"),
+                            reason=body.get("reason", "re-evaluate archived package after target configuration restore"),
+                            retry_key=body.get("retry_key"),
+                        ))
+                        return
                     if path == "/v1/investigations":
                         self._send_json(200, manager.request_diagnosis(
                             request_id=body["request_id"],
@@ -1272,6 +1878,8 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 self._send_json(404, {"error": "Not found"})
+            except TargetConfigError as exc:
+                self._send_json(exc.http_status, exc.to_dict())
             except (ValueError, KeyError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except Exception as exc:

@@ -328,6 +328,90 @@ function readRunEvidence(entry) {
   return pending;
 }
 
+let admissionSignature;
+function renderAdmissions() {
+  const choices=el('admission-choice'), panel=el('admission-results');
+  const items=status?.plannerAdmissions ?? [];
+  const current=items.find(item=>item.receipt===choices.value) ?? items[0];
+  const signature=JSON.stringify([items,current?.receipt,status?.operator,sessionStorage.getItem('rsiOperator')]);
+  if (signature===admissionSignature) return;
+  admissionSignature=signature;
+  choices.replaceChildren();
+  for (const item of items) {
+    const option=element('option',[item.workload,item.version.slice(0,12)].filter(Boolean).join(' / '));
+    option.value=item.receipt;
+    choices.append(option);
+  }
+  panel.replaceChildren();
+  if (!current) {
+    panel.append(element('p',status ? 'No planner admissions recorded.' : 'Waiting for admission evidence.'));
+    return;
+  }
+  choices.value=current.receipt;
+  if (current.summary) {
+    const summary=current.summary;
+    panel.append(element('h3','Admission summary'));
+    const live=current.future.length ? current.future.length+' later scheduler '+(current.future.length===1 ? 'run has' : 'runs have')+
+      ' verified results below.' : 'Live evidence is pending. No later scheduler run has verified results yet.';
+    for (const [label,body] of [
+      ['What the scheduler had to fix',summary.scheduler],
+      ['What RSI tried',summary.tried],
+      ['How RSI revised it',summary.retry],
+      ['What the tests showed',summary.tests+' '+live],
+      ['What changed',summary.change],
+    ]) {
+      if (!body) continue;
+      const paragraph=element('p');
+      paragraph.append(element('strong',label+'. '),document.createTextNode(body));
+      panel.append(paragraph);
+    }
+  }
+  panel.append(element('h3','Planner code change'));
+  if (current.patch) {
+    panel.append(element('p','jiuwenswarm/factory/plan_compile.py · '+current.patch.added+' lines added, '+current.patch.removed+' removed.'));
+    if (current.patch.hunks?.length) panel.append(element('p','Changed sections start at line '+current.patch.hunks.join(', ')+'.'));
+    const transfer=current.tests.find(test=>test.role==='transfer');
+    if (transfer?.deltas.length) panel.append(element('p','Effect on the independent workload: '+transfer.deltas.join(' ')));
+    if (status.operator) {
+      const button=element('button','View compiler diff');
+      button.type='button';
+      const pre=element('pre');
+      pre.hidden=true;
+      button.onclick=async()=>{
+        if (!pre.hidden) {pre.hidden=true; button.textContent='View compiler diff'; return;}
+        pre.hidden=false; button.textContent='Hide compiler diff';
+        try {
+          const res=await fetch('/operator/planner-diff/'+current.receipt,{headers:operatorHeader()});
+          if (!res.ok) throw Error();
+          const result=await res.json();
+          if (result.version!==current.version || typeof result.diff!=='string') throw Error();
+          pre.textContent=result.diff;
+        } catch {pre.textContent='Compiler diff unavailable.';}
+      };
+      panel.append(button,pre);
+    } else panel.append(element('p','The operator view includes the source diff.'));
+  } else panel.append(element('p','This receipt has no recorded source diff.'));
+  panel.append(element('h3','Admission tests'));
+  if (!current.tests.length) panel.append(element('p','No case results in this receipt.'));
+  const titles={trigger:'Motivating workload',transfer:'Independent workload',control:'Control workload'};
+  const check=passed=>passed===true ? 'passed' : passed===false ? 'failed' : 'unrecorded';
+  for (const test of current.tests) {
+    panel.append(element('h4',titles[test.role]+(test.workload ? ' · '+test.workload : '')),element('p',test.graph+' · Parent checks '+check(test.parentPassed)+
+      ' · Candidate checks '+check(test.candidatePassed)));
+    if (test.deltas.length) {
+      const list=element('ul');
+      for (const change of test.deltas) list.append(element('li',change));
+      panel.append(list);
+    }
+  }
+  panel.append(element('h3','Future run tests'));
+  if (!current.future.length) panel.append(element('p','No completed live scheduler run with verified results for this planner yet.'));
+  for (const run of current.future) {
+    panel.append(element('p',run.run+' · '+utc(new Date(run.finished*1000).toISOString())+' · Factory outcome: '+run.outcome+' · Applied replan requests: '+run.revisions));
+  }
+}
+el('admission-choice').addEventListener('change',renderAdmissions);
+
 function showEvent(entry) {
   selectedEvent = entry?.id;
   const inspected = stages.find(([name]) => name.toLowerCase() === entry?.stage?.toLowerCase())?.[0];
@@ -353,6 +437,13 @@ function showEvent(entry) {
   }
   evidence.append(element('p', entry.agent + ' / ' + utc(entry.at), 'event-source'),
     element('h3', entry.message, 'event-title'));
+  const admission=(status?.plannerAdmissions ?? []).find(item=>entry.message.startsWith('New planner admitted') && entry.message.includes(item.version.slice(0,12)));
+  if (admission) {
+    const link=element('a','View planner changes and tests');
+    link.href='#planner-improvements';
+    link.onclick=()=>{el('admission-choice').value=admission.receipt; renderAdmissions();};
+    evidence.append(link);
+  }
   if (!status?.operator) {
     evidence.append(element('p', 'The private operator view includes recorded comments and references.', 'event-empty'));
     return;
@@ -399,7 +490,7 @@ function renderLogs(orchestration) {
   const list = el('log-list');
   const events = status?.operator && Array.isArray(status.operatorEvents) ? status.operatorEvents
     : (orchestration?.logs ?? []).map(entry => ({
-      ...entry, id: JSON.stringify([entry.at, entry.message]), level: 'LOG', agent: 'Orchestrator', stage: 'Orchestrator',
+      id: JSON.stringify([entry.at, entry.message]), level: 'LOG', agent: 'Orchestrator', stage: 'Orchestrator', ...entry,
     }));
   const presentRuns = new Set(events.map(entry => entry.runId));
   for (const id of runEvidence.keys()) {
@@ -754,6 +845,7 @@ function render() {
   renderResources(resources);
   syncEvidenceAccess();
   renderLogs(orchestration);
+  renderAdmissions();
   const pending = connected(status) ? orchestration?.pending : null;
   renderReply(pending, ready(status) && orchestration.mode === 'Manual'
     && periodActive(allowance) && allowance.used < allowance.tokens);

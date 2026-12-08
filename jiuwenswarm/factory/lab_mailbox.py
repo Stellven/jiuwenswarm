@@ -81,13 +81,34 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def legacy_request_id_for(task_id, package_id, idem_key):
+    """M2-era mailbox identity derived from (task_id, package_id, idem_key)."""
+    if (not isinstance(task_id, str) or not task_id
+            or not isinstance(package_id, str) or not package_id
+            or not isinstance(idem_key, str) or not idem_key):
+        raise ValueError('task_id, package_id, and idem_key are required')
+    seed = f'{task_id}\0{package_id}\0{idem_key}'
+    return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
+
+
 def request_id_for(task_id, package_id=None, idem_key=None, *, run_id=None):
-    """The mailbox identity of a particular Factory send, derived from (task_id, [run_id,] idem_key)."""
+    """The mailbox identity of a particular Factory send.
+
+    When `run_id` is supplied, derives from (task_id, run_id, idem_key).
+    Without `run_id`, preserves M2's (task_id, package_id, idem_key) formula when
+    `package_id` is provided, or (task_id, idem_key) for 2-argument calls.
+    """
     if idem_key is None:
         idem_key = package_id
+        package_id = None
     if not isinstance(task_id, str) or not task_id or not isinstance(idem_key, str) or not idem_key:
         raise ValueError('task_id and idem_key are required')
-    seed = f'{task_id}\0{run_id}\0{idem_key}' if run_id else f'{task_id}\0{idem_key}'
+    if run_id:
+        seed = f'{task_id}\0{run_id}\0{idem_key}'
+    elif isinstance(package_id, str) and package_id:
+        seed = f'{task_id}\0{package_id}\0{idem_key}'
+    else:
+        seed = f'{task_id}\0{idem_key}'
     return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 

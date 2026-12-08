@@ -457,6 +457,8 @@ class Controller:
                 or actions.repair_turn_after(self.store, task_id, latest['decision_id'])):
             return False
         task = self.store.get_task(task_id)
+        if latest['action']['type'] == 'delivered':
+            return self._custody_complete(task)
         if latest['action']['type'] == 'accept':
             from .node_check import _staged_document, accepted_output, CheckError
             _, staged = _staged_document(task)
@@ -646,8 +648,9 @@ class Controller:
         if not next_work(self.store, task_id)['delivered']:
             return False
         graph = plan_get(self.store, task_id)
-        deliveries = [node for node in graph['nodes'] if node['kind'] == 'deliver' and node['state'] == 'done']
-        if not deliveries:
+        deliveries = [node for node in graph['nodes']
+                      if node['kind'] == 'deliver' and node['state'] not in {'cancelled', 'superseded'}]
+        if not deliveries or any(node['state'] != 'done' for node in deliveries):
             return False
         is_custody_mode = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
         if not is_custody_mode and any(requires_lab_report(node) for node in deliveries):

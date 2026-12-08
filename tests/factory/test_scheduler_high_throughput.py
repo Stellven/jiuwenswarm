@@ -78,7 +78,8 @@ def test_sc07_cross_run_reuse_receipt_and_skip_stable_failure(tmp_path):
 
 def test_agent_context_exposes_callable_tools_and_prior_lessons(tmp_path):
     store = Store(tmp_path / 'home')
-    store.create_task(dict(task_id='t-ctx', objective='Optimize MoE residency', contract_id='mimo'))
+    store.create_task(dict(task_id='t-ctx', objective='Optimize MoE residency', contract_id='mimo',
+                           constraints={'read_tasks': ['t-prev']}))
     reuse.record_reusable_outcome(store, 'compat-1', 'diff', 't-prev', 'branch_a', 'obs-prev', 'stable_failure',
                                   metadata={'reason': 'exceeded 16GB reserve', 'owner': 'actor'})
     final = dict(

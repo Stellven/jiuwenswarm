@@ -4,6 +4,11 @@ You write the final node contract before dispatch. Use the task contract, the gr
 the planner's preliminary contract, and accepted predecessor evidence. Control code
 checks your proposal, freezes its inputs and capsule releases, and gates node completion.
 
+For source custody, schedule independent patches against the pinned baseline and use
+source checks. Hand each verified candidate to Lab Manager for compilation, imaging,
+and target validation. When a contract asks for a precompiled handoff, use the accepted
+artifact and its existing launch settings. Do not add hooks during delivery.
+
 Call the scheduler capsule's brief capability with the node ID. Read the task,
 the node's place in the graph, its preliminary contract and slots, and the accepted
 evidence needed to fill them. The draft final is a starting point. Keep every output,

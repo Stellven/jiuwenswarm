@@ -30,6 +30,7 @@ Routes (JSON unless noted)::
     GET  /v1/health
     GET  /v1/requests
     GET  /v1/queue                          deliveries in durable receipt order
+    GET  /v1/requests/<id>/readiness        the published delivery and its current readiness
     PUT  /v1/requests/<id>/readiness        (lab) {ready, reason?} holds/releases a pending delivery
     GET  /v1/requests/<id>/package          PUT (factory) writes it once
     GET  /v1/requests/<id>/messages         POST {type, body, files} posts one message
@@ -45,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import hashlib
 import hmac
 import http.client
@@ -53,6 +55,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -178,6 +181,8 @@ class _Handler(BaseHTTPRequestHandler):
                         return self._error(403, 'Only the factory opens requests')
                     created = mailbox.open_request(request_id, self._json_body())
                     return self._send(201 if created else 200, dict(created=created))
+            if what == 'readiness' and method == 'GET':
+                return self._send(200, dict(delivery=mailbox.delivery_receipt(request_id)))
             if what == 'readiness' and method == 'PUT':
                 if role != 'lab':
                     self._drain()
@@ -385,6 +390,24 @@ class RemoteError(MailboxError):
         super().__init__(message)
         self.status = status
 
+    @property
+    def retryable(self):
+        if self.status is not None:
+            return self.status in {408, 425, 429, 500, 502, 503, 504}
+        cause = self.__cause__ or self.__context__
+        return (isinstance(cause, (ConnectionError, TimeoutError, socket.gaierror, http.client.HTTPException))
+                or isinstance(cause, OSError) and cause.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH})
+
+
+def _error_message(body):
+    try:
+        detail = json.loads(body)
+        if isinstance(detail, dict) and detail.get('error'):
+            return str(detail['error'])[:300]
+    except ValueError:
+        pass
+    return body.decode(errors='replace')[:300]
+
 
 class RemoteMailbox:
     """``Mailbox`` methods over HTTP. Downloads are cached and checked against their digest."""
@@ -424,17 +447,14 @@ class RemoteMailbox:
                 body = response.read()
                 if response.status in ok:
                     return json.loads(body) if body else None
-                try:
-                    message = json.loads(body).get('error') or body.decode()[:300]
-                except ValueError:
-                    message = body.decode(errors='replace')[:300]
-                if response.status >= 500 and attempt + 1 < self.retries:
+                error = RemoteError(f'{method} {path}: {response.status} {_error_message(body)}', status=response.status)
+                if method != 'POST' and error.retryable and attempt + 1 < self.retries:
                     time.sleep(min(30, 2 ** attempt))
                     continue
-                raise RemoteError(f'{method} {path}: {response.status} {message}', status=response.status)
+                raise error
             except (OSError, http.client.HTTPException) as exc:
                 if attempt + 1 >= self.retries or method == 'POST':
-                    raise RemoteError(f'{method} {path}: {type(exc).__name__}: {exc}') from None
+                    raise RemoteError(f'{method} {path}: {type(exc).__name__}: {exc}') from exc
                 time.sleep(min(30, 2 ** attempt))
             finally:
                 connection.close()
@@ -472,6 +492,21 @@ class RemoteMailbox:
     def set_delivery_readiness(self, request_id, ready, reason=''):
         return self._call('PUT', f'/v1/requests/{request_id}/readiness', dict(ready=ready, reason=reason))
 
+    def delivery_receipt(self, request_id):
+        try:
+            response = self._call('GET', f'/v1/requests/{request_id}/readiness')
+            if (not isinstance(response, dict) or 'delivery' not in response
+                    or response['delivery'] is not None and not isinstance(response['delivery'], dict)):
+                raise RemoteError('Invalid delivery receipt response')
+            return response['delivery']
+        except RemoteError as exc:
+            if exc.status not in {404, 405, 501}:
+                raise
+        try:
+            return next((row for row in self.delivery_queue() if row['request_id'] == request_id), None)
+        except NotImplementedError:
+            return None
+
     def open_request(self, request_id, package):
         return self._call('PUT', f'/v1/requests/{request_id}/package', package)['created']
 
@@ -479,7 +514,7 @@ class RemoteMailbox:
         try:
             return self._call('GET', f'/v1/requests/{request_id}/package')
         except RemoteError as exc:
-            if ': 404 ' in str(exc):
+            if exc.status == 404:
                 raise MailboxError('Unknown lab request') from None
             raise
 
@@ -550,18 +585,27 @@ class RemoteMailbox:
                 return int(response.getheader('Content-Length')), 0
             if response.status == 404:
                 return None, int(response.getheader('X-Partial-Size') or 0)
-            raise RemoteError(f'HEAD {kind}: {response.status}')
+            raise RemoteError(f'HEAD {kind}: {response.status}', status=response.status)
         finally:
             connection.close()
 
     def _upload(self, kind, request_id, sha, size, source, name, progress=None):
         from .pack_parts import open_source
         failures, sent = 0, 0
+        conflict = None
         while True:
+            offset = None
             try:
                 complete, offset = self._head(request_id, sha, kind)
                 if complete is not None:
+                    if complete != size:
+                        raise RemoteError(f'upload {name}: staged file size differs from the sealed size')
                     return sent
+                if not 0 <= offset <= size:
+                    raise RemoteError(f'upload {name}: receiver offset is outside the sealed size')
+                if conflict is not None and offset == conflict[0]:
+                    raise conflict[1]
+                conflict = None
                 hasher = hashlib.sha256()
                 with open_source(source) as stream:
                     # Hash the prefix the server already holds so the whole file is checked once.
@@ -572,7 +616,8 @@ class RemoteMailbox:
                             raise RemoteError('The file is shorter than the bytes already uploaded')
                         hasher.update(block)
                         left -= len(block)
-                    while offset < size or size == 0:
+                    # A zero-byte commit finishes a full partial left by an interrupted receiver.
+                    while offset <= size:
                         length = min(CHUNK, size - offset)
                         connection = self._connection()
                         try:
@@ -592,29 +637,59 @@ class RemoteMailbox:
                             if offset + length == size and hasher.hexdigest() != sha:
                                 raise RemoteError(f'{name}: the local file no longer hashes to {sha[:16]}; not sent')
                             response = connection.getresponse()
-                            body = json.loads(response.read() or b'{}')
+                            raw = response.read()
                         finally:
                             connection.close()
                         if response.status != 200:
-                            raise RemoteError(f'upload {name}: {response.status} {body.get("error")}')
-                        sent += body['received'] - offset
-                        offset = body['received']
+                            raise RemoteError(f'upload {name}: {response.status} {_error_message(raw)}', status=response.status)
+                        try:
+                            body = json.loads(raw)
+                        except ValueError as exc:
+                            raise RemoteError(f'upload {name}: invalid receiver acknowledgement') from exc
+                        if not isinstance(body, dict):
+                            raise RemoteError(f'upload {name}: invalid receiver acknowledgement')
+                        acknowledged, complete = body.get('received'), body.get('complete')
+                        if type(acknowledged) is not int or type(complete) is not bool:
+                            raise RemoteError(f'upload {name}: invalid receiver acknowledgement')
+                        if complete and acknowledged != size:
+                            raise RemoteError(f'upload {name}: receiver completed a different size')
+                        if not complete and (acknowledged != offset + length or not offset < acknowledged < size):
+                            raise RemoteError(f'upload {name}: receiver did not acknowledge the expected progress')
+                        sent += length
+                        offset = acknowledged
                         if progress:
                             progress(name, offset, size)
-                        if body.get('complete'):
+                        if complete:
                             return sent
                         stream.seek(offset)
             except (OSError, http.client.HTTPException, RemoteError) as exc:
+                if conflict is not None and exc is conflict[1]:
+                    raise
                 failures += 1
                 # A stale partial from an earlier sender with other bytes is discarded by the server on a
                 # digest mismatch: start once more from zero before giving up.
                 restart = isinstance(exc, RemoteError) and 'discarded' in str(exc) and failures == 1
-                fatal = not restart and isinstance(exc, RemoteError) and (': 409 ' in str(exc) or ': 403 ' in str(exc) or 'no longer hashes' in str(exc))
+                if (failures < self.retries and not restart and offset is not None
+                        and isinstance(exc, RemoteError) and exc.status == 409):
+                    # Another sender may advance the shared partial after our HEAD. Resume only
+                    # when the next HEAD confirms that the receiver's offset actually changed.
+                    conflict = offset, exc
+                    continue
+                fatal = not restart and isinstance(exc, RemoteError) and not exc.retryable
                 if failures >= self.retries or fatal:
-                    raise RemoteError(f'upload {name}: {exc}') from None
+                    if isinstance(exc, RemoteError):
+                        raise
+                    raise RemoteError(f'upload {name}: {exc}') from exc
                 time.sleep(min(30, 2 ** failures))
 
     def _download(self, kind, request_id, reference, store, progress=None):
+        sha, size = reference['sha256'], reference['size']
+        if store.has(sha, size):
+            return 0
+        with store.download_lock(sha):
+            return self._download_locked(kind, request_id, reference, store, progress)
+
+    def _download_locked(self, kind, request_id, reference, store, progress):
         from .blobstore import BlobError
         sha, size = reference['sha256'], reference['size']
         name = reference.get('name') or sha[:16]
@@ -623,7 +698,11 @@ class RemoteMailbox:
         failures, received = 0, 0
         while True:
             have = store.partial_size(sha)
-            if have > size:
+            if have == size:
+                if store.install_complete_partial(sha, size):
+                    return received
+                have = 0
+            elif have > size:
                 (store.root / 'partial' / sha).unlink(missing_ok=True)
                 have = 0
             try:
@@ -637,7 +716,7 @@ class RemoteMailbox:
                         raise MailboxError(f'Attachment {name!r} is missing')
                     if response.status not in (200, 206):
                         response.read()
-                        raise RemoteError(f'download {name}: {response.status}')
+                        raise RemoteError(f'download {name}: {response.status}', status=response.status)
                     if response.status == 200 and have:
                         (store.root / 'partial' / sha).unlink(missing_ok=True)
                         have = 0
@@ -649,7 +728,7 @@ class RemoteMailbox:
                             have = store.receive(sha, size, have, response, step)
                         except BlobError as exc:
                             if 'early' in str(exc):
-                                raise OSError(str(exc)) from None
+                                raise RemoteError(str(exc), status=503) from exc
                             raise MailboxError(f'Attachment {name!r} differs from its digest') from None
                         received += have - before
                         length -= step
@@ -664,8 +743,10 @@ class RemoteMailbox:
                 raise MailboxError(f'Attachment {name!r} differs from its digest')
             except (OSError, http.client.HTTPException, RemoteError) as exc:
                 failures += 1
-                if failures >= self.retries:
-                    raise RemoteError(f'download {name}: {exc}') from None
+                if failures >= self.retries or isinstance(exc, RemoteError) and not exc.retryable:
+                    if isinstance(exc, RemoteError):
+                        raise
+                    raise RemoteError(f'download {name}: {exc}') from exc
                 time.sleep(min(30, 2 ** failures))
 
     def file_path(self, request_id, reference, progress=None):

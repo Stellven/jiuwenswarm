@@ -54,7 +54,7 @@ from .node_contract import (SCHEMA, V1_CONVERSION_REQUIRED, cc_problems,
                             checker_tools, retained_checks)
 
 PRELIMINARY, FINAL = 'preliminary', 'final'
-IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to')
+IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to', 'branch')
 DIRECTIONS = ('inside', 'lower', 'higher')
 WORKSPACE_RANK = {'none': 0, 'read': 1, 'write': 2}
 SLOT_KINDS = ('range', 'number', 'integer', 'text', 'ccs', 'criteria')
@@ -705,11 +705,7 @@ def deterministic_final(host, task, graph, node, prelim, known, *, contracts=Non
             if len(eligible) == 1:
                 candidates = eligible
             elif len(eligible) > 1:
-                filtered = [c for c in eligible if cc_roster.is_default_allowed(c, profile='mimo_spark')]
-                if len(filtered) == 1:
-                    candidates = filtered
-                elif node.get('kind') == 'inspect' and 'factory.engine_inspector' in filtered:
-                    candidates = ['factory.engine_inspector']
+                return None
         if not candidates:
             defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in node_known]
             if len(defaults) == 1:

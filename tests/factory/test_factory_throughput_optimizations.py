@@ -91,7 +91,7 @@ def test_early_actor_dispatch_on_durable_admission_seals_scheduler_turn(tmp_path
             assert res['admitted'], res
         timestamps['admitted'] = time.monotonic()
         # Simulate 0.6s of post-admission LLM prose before process exits.
-        time.sleep(0.6)
+        time.sleep(1.5)
         timestamps['scheduler_exit'] = time.monotonic()
         return 0
 

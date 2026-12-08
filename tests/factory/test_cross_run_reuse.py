@@ -285,14 +285,16 @@ def test_builder_cross_task_inflight_link_and_receipt_reuse_and_build_cache(stor
     assert first['state'] == 'queued'
 
     linked = builder.submit('task_b', req2, 'k2', node_id='build_b')
-    assert linked['attempt_id'] == first['attempt_id']
+    assert linked['attempt_id'] != first['attempt_id']
+    assert linked['task_id'] == 'task_b'
     assert len(list(builder.jobs.jobq_dir.glob('job-*.json'))) == 1
 
     worker()
     assert until(builder.jobs, first['attempt_id'])['state'] == 'succeeded'
 
     reused = builder.submit('task_c', req2, 'k3', node_id='build_c')
-    assert reused['attempt_id'] == first['attempt_id']
+    assert reused['attempt_id'] != first['attempt_id']
+    assert reused['task_id'] == 'task_c'
     assert reused['state'] == 'succeeded'
     assert len(list(builder.jobs.jobq_dir.glob('job-*.json'))) == 1
 

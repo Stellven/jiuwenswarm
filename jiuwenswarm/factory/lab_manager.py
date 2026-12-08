@@ -48,7 +48,7 @@ import time
 import yaml
 
 from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, check_report_destination, diagnosis_report,
-                          fold, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
+                          fold, legacy_request_id_for, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
@@ -520,9 +520,19 @@ class LabManager:
                 raise ScopeDenied('Published lab request has no stored delivery receipt in this Factory task') from None
             sent = receipt['values']
             package_id = sent.get('package_id')
+            expected_id = request_id_for(task_id, package_id, sent.get('idem_key'), run_id=package_run_id(package))
+            legacy_id = (
+                legacy_request_id_for(task_id, package_id, sent.get('idem_key'))
+                if isinstance(package_id, str) and package_id and isinstance(sent.get('idem_key'), str) and sent.get('idem_key')
+                else None
+            )
+            id_matches = request_id == expected_id or (legacy_id is not None and request_id == legacy_id)
+            run_matches = (
+                sent.get('run_id') == package_run_id(package)
+                or (legacy_id is not None and request_id == legacy_id and sent.get('run_id') in (None, package_run_id(package)))
+            )
             if (receipt['kind'] != 'lab_request' or sent.get('request_id') != request_id
-                    or request_id_for(task_id, package_id, sent.get('idem_key'), run_id=package_run_id(package)) != request_id
-                    or sent.get('run_id') != package_run_id(package)
+                    or not id_matches or not run_matches
                     or 'lab-package:' + str(package_id) not in receipt['source_artifacts']):
                 raise ScopeDenied('Lab request differs from its stored delivery receipt')
         # Judge the lab against the package the factory sealed, never a copy in the mailbox.
@@ -1030,6 +1040,17 @@ class LabManager:
             if not math.isfinite(wait_s) or wait_s < 0:
                 raise ValueError('FACTORY_LAB_REPORT_WAIT_S must be a finite nonnegative duration')
         request_id = request_id_for(task_id, package_id, idem_key, run_id=package_run_id(package))
+        legacy_id = legacy_request_id_for(task_id, package_id, idem_key)
+        if legacy_id != request_id:
+            try:
+                existing_legacy = self.store._get('observations', task_id, f'{legacy_id}:request')
+                sent_legacy = existing_legacy.get('values') or {}
+                if (existing_legacy.get('kind') == 'lab_request'
+                        and sent_legacy.get('package_id') == package_id
+                        and sent_legacy.get('idem_key') == idem_key):
+                    request_id = legacy_id
+            except NotFound:
+                pass
         # The remote message log and Factory store cannot commit in one transaction.
         # Serialize callers sharing this Factory home; the durable intent also survives a crash.
         lock_dir = self.store.home / 'lab-send-locks'
@@ -1114,7 +1135,9 @@ class LabManager:
                 or previous_intent.get('release_digest') != release_digest):
             raise ValueError('idem_key already bound to a different lab package')
         run_id = package_run_id(package)
-        if existing is not None and existing.get('run_id') != run_id:
+        is_legacy = request_id == legacy_request_id_for(task_id, package_id, idem_key)
+        if (existing is not None and existing.get('run_id') != run_id
+                and not (is_legacy and existing.get('run_id') is None)):
             raise ScopeDenied('Lab package belongs to another Factory run than its send receipt')
         if existing is None and run_id is not None and run_id != self._factory_run_id(task_id):
             raise ScopeDenied('Lab package was sealed by another Factory run')

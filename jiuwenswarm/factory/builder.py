@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from .jobs import Jobs, KeyConflict, fingerprint
-from .store import encoded
+from .store import ScopeDenied, encoded
 
 from .config import ENGINE, RECIPE, JOBQ_BIN, BUILD_TIMEOUT
 # Explicit environment inputs affecting compilation. Credentials never enter receipts.
@@ -253,50 +253,81 @@ class Builder:
             keyed = host._db.execute('SELECT fingerprint FROM attempts WHERE task_id=? AND idem_key=?', (task_id, idem_key)).fetchone()
             if keyed and keyed['fingerprint'] != fp:
                 raise KeyConflict('Idempotency key names different inputs')
+            def _handle_for(source, *, build_key=None):
+                if source['task_id'] == task_id:
+                    handle = source
+                else:
+                    local_res = dict(
+                        work_fingerprint=work_fp,
+                        reused=True,
+                        shared_source_attempt_id=source['attempt_id'],
+                        shared_source_task_id=source['task_id'],
+                    )
+                    if build_key:
+                        local_res['build_cache_key'] = build_key
+                    local = host.create_attempt(task_id, dict(
+                        kind='build', idem_key=idem_key, fingerprint=fp, request=request, resources=local_res,
+                    ))
+                    local_aid = local['attempt_id']
+                    if source['state'] == 'succeeded':
+                        refs = []
+                        src_rec = source['attempt_id'] + ':receipt'
+                        if src_rec in (source.get('result_refs') or ()):
+                            try:
+                                rbytes = host.artifact_bytes(source['task_id'], src_rec)
+                                host.put_artifact(task_id, local_aid + ':receipt', rbytes, 'application/json', local_aid)
+                                refs = [local_aid + ':receipt']
+                            except Exception:
+                                pass
+                        host.transition_attempt(task_id, local_aid, 'running')
+                        handle = host.transition_attempt(task_id, local_aid, 'succeeded', result_refs=refs)
+                    elif source['state'] == 'running':
+                        handle = host.transition_attempt(task_id, local_aid, 'running')
+                    else:
+                        handle = local
+                with host._transaction():
+                    host._db.execute(
+                        'INSERT OR REPLACE INTO builder_reuse_keys VALUES (?,?,?,?)',
+                        (task_id, idem_key, fp, handle['attempt_id']),
+                    )
+                return handle
+
             if not keyed:
                 matches = _matching_attempts()
                 succeeded = [a for a in matches if a['state'] == 'succeeded']
                 succeeded.sort(key=lambda a: (a['task_id'] == task_id, a.get('ended') or 0), reverse=True)
                 if succeeded:
-                    result = succeeded[0]
-                    with host._transaction():
-                        host._db.execute(
-                            'INSERT INTO builder_reuse_keys VALUES (?,?,?,?)',
-                            (task_id, idem_key, fp, result['attempt_id']),
-                        )
+                    source = succeeded[0]
+                    handle = _handle_for(source)
                     host.record_reuse(
-                        work_fp, 'build', task_id, node_id or '', result['attempt_id'], 'succeeded',
+                        work_fp, 'build', task_id, node_id or '', handle['attempt_id'], 'succeeded',
                         metadata=dict(
-                            source_task_id=result['task_id'], source_attempt_id=result['attempt_id'],
+                            source_task_id=source['task_id'], source_attempt_id=source['attempt_id'],
                             action='reuse_receipt', work_fingerprint=work_fp,
                         ),
                     )
                     telemetry.emit_reuse(
                         host.home, task_id, action='reuse_receipt', kind='build', compat_key=work_fp,
-                        node_id=node_id, source_task_id=result['task_id'], source_record_id=result['attempt_id'],
+                        node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
                     )
-                    return result
+                    return handle
                 inflight = [a for a in matches if a['state'] in {'running', 'queued'}]
                 inflight.sort(key=lambda a: (a['state'] == 'running', a['task_id'] == task_id, a.get('started') or 0), reverse=True)
                 if inflight:
-                    result = inflight[0]
-                    with host._transaction():
-                        host._db.execute(
-                            'INSERT INTO builder_reuse_keys VALUES (?,?,?,?)',
-                            (task_id, idem_key, fp, result['attempt_id']),
-                        )
+                    source = inflight[0]
+                    handle = _handle_for(source)
                     host.record_reuse(
-                        work_fp, 'build', task_id, node_id or '', result['attempt_id'], result['state'],
+                        work_fp, 'build', task_id, node_id or '', handle['attempt_id'], handle['state'],
                         metadata=dict(
-                            source_task_id=result['task_id'], source_attempt_id=result['attempt_id'],
+                            source_task_id=source['task_id'], source_attempt_id=source['attempt_id'],
                             action='link_inflight', work_fingerprint=work_fp,
                         ),
                     )
                     telemetry.emit_reuse(
                         host.home, task_id, action='link_inflight', kind='build', compat_key=work_fp,
-                        node_id=node_id, source_task_id=result['task_id'], source_record_id=result['attempt_id'],
+                        node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
                     )
-                    return result
+                    return handle
                 cache_key = _build_cache_key(request)
                 if cache_key is not None:
                     cached = build_cache.lookup(host, cache_key, by=f'{task_id}:{node_id or idem_key}')
@@ -308,24 +339,20 @@ class Builder:
                                 (cached_aid,),
                             ).fetchone()
                             if row is not None:
-                                result = host._decode('attempts', row)
-                                with host._transaction():
-                                    host._db.execute(
-                                        'INSERT INTO builder_reuse_keys VALUES (?,?,?,?)',
-                                        (task_id, idem_key, fp, result['attempt_id']),
-                                    )
+                                source = host._decode('attempts', row)
+                                handle = _handle_for(source, build_key=cache_key)
                                 host.record_reuse(
-                                    work_fp, 'build', task_id, node_id or '', result['attempt_id'], 'succeeded',
+                                    work_fp, 'build', task_id, node_id or '', handle['attempt_id'], 'succeeded',
                                     metadata=dict(
-                                        source_task_id=result['task_id'], source_attempt_id=result['attempt_id'],
+                                        source_task_id=source['task_id'], source_attempt_id=source['attempt_id'],
                                         action='reuse_receipt', build_key=cache_key, work_fingerprint=work_fp,
                                     ),
                                 )
                                 telemetry.emit_reuse(
                                     host.home, task_id, action='reuse_receipt', kind='build', compat_key=work_fp,
-                                    node_id=node_id, source_task_id=result['task_id'], source_record_id=result['attempt_id'],
+                                    node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
                                 )
-                                return result
+                                return handle
                         attempt = host.create_attempt(task_id, dict(
                             kind='build', idem_key=idem_key, fingerprint=fp, request=request,
                             resources=dict(build_cache_key=cache_key, work_fingerprint=work_fp, reused=True),
@@ -412,6 +439,32 @@ class Builder:
 
     def status(self, attempt_id):
         attempt = self.jobs._get(attempt_id)
+        src_aid = (attempt.get('resources') or {}).get('shared_source_attempt_id')
+        if src_aid:
+            if attempt['state'] in {'succeeded', 'failed', 'cancelled'}:
+                return attempt
+            host = getattr(self.store, '_store', self.store)
+            src = self.status(src_aid)
+            if src['state'] == 'running' and attempt['state'] == 'queued':
+                return host.transition_attempt(attempt['task_id'], attempt_id, 'running')
+            if src['state'] == 'succeeded':
+                if attempt['state'] == 'queued':
+                    host.transition_attempt(attempt['task_id'], attempt_id, 'running')
+                refs = []
+                src_rec = src_aid + ':receipt'
+                if src_rec in (src.get('result_refs') or ()):
+                    try:
+                        rbytes = host.artifact_bytes(src['task_id'], src_rec)
+                        host.put_artifact(attempt['task_id'], attempt_id + ':receipt', rbytes, 'application/json', attempt_id)
+                        refs = [attempt_id + ':receipt']
+                    except Exception:
+                        pass
+                return host.transition_attempt(attempt['task_id'], attempt_id, 'succeeded', result_refs=refs)
+            if src['state'] in {'failed', 'cancelled'}:
+                if attempt['state'] == 'queued' and src['state'] == 'failed':
+                    host.transition_attempt(attempt['task_id'], attempt_id, 'running')
+                return host.transition_attempt(attempt['task_id'], attempt_id, src['state'])
+            return attempt
         # A sealed successful build outlives the worker queue that compiled it.
         if attempt['state'] == 'succeeded' and attempt_id + ':receipt' in attempt['result_refs']:
             return attempt
@@ -428,6 +481,9 @@ class Builder:
         return updated
 
     def cancel(self, attempt_id):
+        attempt = self.jobs._get(attempt_id)
+        if (attempt.get('resources') or {}).get('shared_source_attempt_id'):
+            raise ScopeDenied('Shared build can only be cancelled by its owning task')
         return self.jobs.cancel(attempt_id)
 
     def result(self, attempt_id):
