@@ -59,6 +59,21 @@ def contract_file(tmp_path):
     return path
 
 
+@pytest.mark.parametrize(('override', 'message'), [
+    ({'target': 'outside.map'}, 'component map'),
+    ({'operation': 'different'}, 'verified RSI operation'),
+    ({'reference_program': {'value': -1}}, 'did not reproduce'),
+])
+def test_generated_intake_must_match_the_request_and_reproduce_its_cases(override, message):
+    proposal = dict(cc='fixture.proposed_count', rsi_resolution_operation='count', capability='Return a count')
+    target = dict(target=TARGET, operation='count', description='Return tokens', preserves='Integer count',
+                  stock_fixture='Object with tokens field', reference_program={'get': ['tokens']},
+                  training=[case('a', 'count', 1, 1), case('b', 'count', 2, 2)],
+                  held_out=[case('c', 'count', 3, 3), case('d', 'count', 4, 4)])
+    with pytest.raises(ValueError, match=message):
+        cc_proposal_intake._target({**target, **override}, proposal, [TARGET])
+
+
 def test_admitted_proposal_creates_and_qualifies_one_operation_without_intake(tmp_path, monkeypatch):
     monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
     name, op = 'fixture.proposed_count', 'count'
