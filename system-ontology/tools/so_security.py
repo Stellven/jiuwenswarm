@@ -137,9 +137,11 @@ def _get_repo_policy() -> Any:
         if _REPO_POLICY is not None:
             return _REPO_POLICY
         policy_path = pathlib.Path(__file__).resolve().parent.parent / "compiler" / "scripts" / "repo_policy.py"
+        if not policy_path.is_file():
+            raise RuntimeError("Unable to load sibling compiler/scripts/repo_policy.py")
         spec = importlib.util.spec_from_file_location("_so_security_repo_policy", policy_path)
         if spec is None or spec.loader is None:
-            raise RuntimeError(f"Unable to load repo_policy.py from {policy_path}")
+            raise RuntimeError("Unable to load sibling compiler/scripts/repo_policy.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         _REPO_POLICY = mod
@@ -164,6 +166,8 @@ def validate_repository_url(
             policy.check_repository_value(field, value, allow_local_id=allow_local_id)
     except ValueError as exc:
         return False, str(exc)
+    if has_secret_pattern(value) or "<redacted>" in value.lower():
+        return False, f"{field} must not contain embedded tokens or redacted placeholders"
     return True, ""
 
 

@@ -554,6 +554,16 @@ def test_case4_adversarial_firewalls_unknown_models_and_strict_answers():
         "https://github.com:99999/org/repo", "https://github.com/org/repo\x00evil",
         "https://github.com/org/repo?token=ghp_abc", "https://foo..bar.com/org/repo",
         "https://github.com/org/%2e%2e/repo", "https://github.com/org/%252e%252e/repo",
+        "https://github.com/org/%25252e%25252e/x", "git@host:org/%25252e%25252e/repo",
+        "https://github.com/org/%" + "25" * 9 + "2e/repo",
+        "https://github.com/%2f%2forg/repo", "git@host:%2f%2fserver/share",
+        "https://user@github.com/org/repo", "https://@github.com/org/repo",
+        "https://ghp_SecretToken1234567890@github.com/org/repo",
+        "ssh://ghp_SecretToken1234567890@github.com/org/repo",
+        "ssh://@github.com/org/repo",
+        "git://user@git.example.org/org/repo",
+        "git@host:ghp_SecretToken1234567890/repo",
+        "ssh://<redacted>@github.com/org/repo",
         "git@github.com:org/%2e%2e/repo", "https://github.com/%2e%67%69%74",
         "https://github.com/org/%5crepo", "local://", "local://UpperCase",
     ],
@@ -566,9 +576,13 @@ def test_repository_whitelist_rejects_local_and_unsafe(bad_repo: str):
     "good_repo",
     [
         "https://github.com/ggml-org/llama.cpp",
+        "https://github.com/org/repo%2Bplus.git",
+        "https://github.com/org/repo%20space.git",
         "http://example.com/org/repo",
+        "ssh://git@github.com/org/repo",
         "ssh://git@github.com/ggml-org/llama.cpp.git",
         "git://git.example.org/org/llama.cpp.git",
+        "git@github.com:org/repo.git",
         "git@github.com:ggml-org/llama.cpp.git",
         "git@host:/var/git/llama.cpp",
         "git@[2001:db8::20]:team/engine.git",
@@ -783,3 +797,51 @@ def test_concurrent_confirm_lock_alt_ontology_and_cancel_cleanup(tmp_path: Path)
     assert done.wait(timeout=5)
     assert svc.active == {}
     assert svc.stage0_store.get(c_rec["id"])["compiled_intent_id"] is None
+
+
+def test_stage0_plan_rejects_userinfo_tokens_and_hides_missing_repo_policy_path(tmp_path: Path):
+    import importlib.util
+
+    bad_plan_repos = (
+        "https://user@github.com/org/repo",
+        "https://@github.com/org/repo",
+        "https://ghp_SecretToken1234567890@github.com/org/repo",
+        "ssh://ghp_SecretToken1234567890@github.com/org/repo",
+        "git://user@git.example.org/org/repo",
+        "git@host:ghp_SecretToken1234567890/repo",
+        "ssh://<redacted>@github.com/org/repo",
+        "https://github.com/org/%25252e%25252e/x",
+        "git@host:org/%25252e%25252e/repo",
+        "https://github.com/%2f%2forg/repo",
+        "git@host:%2f%2fserver/share",
+    )
+    root = tmp_path / "plan_guard"
+    root.mkdir()
+    with _client(root) as client:
+        for bad_repo in bad_plan_repos:
+            r_repo = client.post(f"{PREFIX}/stage0/plan", json={"text": CASE1_MIN, "repo": bad_repo}, headers=ORIGIN)
+            assert r_repo.status_code == 400, (bad_repo, r_repo.status_code, r_repo.text)
+            assert "SecretToken" not in r_repo.text
+            r_ans = client.post(
+                f"{PREFIX}/stage0/plan",
+                json={"text": CASE1_MIN, "answers": {"engine_repo": bad_repo}},
+                headers=ORIGIN,
+            )
+            assert r_ans.status_code == 400, (bad_repo, r_ans.status_code, r_ans.text)
+            assert "SecretToken" not in r_ans.text
+        s0_dir = root / "_stage0"
+        assert not s0_dir.exists() or list(s0_dir.iterdir()) == []
+
+    # Missing sibling repo_policy.py raises RuntimeError without leaking raw host path
+    iso_tools = tmp_path / "secret_host_onto" / "tools"
+    iso_tools.mkdir(parents=True)
+    iso_sec = iso_tools / "so_security.py"
+    shutil.copy2(TOOLS_DIR / "so_security.py", iso_sec)
+    spec = importlib.util.spec_from_file_location("_test_missing_policy_so_security", iso_sec)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with pytest.raises(RuntimeError, match="Unable to load sibling compiler/scripts/repo_policy.py") as exc_info:
+        mod._get_repo_policy()
+    msg = str(exc_info.value)
+    assert "secret_host_onto" not in msg and str(tmp_path) not in msg
