@@ -1,0 +1,39 @@
+{
+  "format": "factory-roles/2",
+  "capabilities": {
+    "locate_hooks": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "local_patch_check": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "materials": {
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "source_map": {
+      "for": "actor",
+      "kind": "reference"
+    },
+    "cuda_graph_pipeline": {
+      "for": "both",
+      "kind": "component"
+    },
+    "runner": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
+  }
+}

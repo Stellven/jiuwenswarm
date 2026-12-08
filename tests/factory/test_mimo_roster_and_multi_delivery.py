@@ -490,7 +490,7 @@ def test_cc04_mimo_roster_prunes_catalog_to_effective_defaults():
     pruned = cc_roster.filter_catalog(full_catalog, profile='mimo_spark', include_specialists=True)
     kept_ids = set(pruned['capsules'].keys())
     assert len(kept_ids) < len(full_catalog['capsules'])
-    assert len(kept_ids) <= 12
+    assert len(kept_ids) <= 16
     assert 'factory.source_workbench' in kept_ids
     assert 'factory.lab_manager' in kept_ids
     assert 'mimo.moe_specialist' in kept_ids

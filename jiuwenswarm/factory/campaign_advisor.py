@@ -184,9 +184,9 @@ def recommend_four_variant_campaign(
             key='v1_iq2xs_mmvq_graph',
             title='Uniform IQ2_XS full-GPU SM121 MMVQ + CUDA Graph capture',
             pack=p_iq2xs,
-            cc=pick_cc(['backend.build_quantized_matmul_kernel', 'mimo.moe_specialist']),
-            env_gate='LLAMA_QMM_SWITCH=1',
-            marker='quantized_matmul_kernel: active',
+            cc=pick_cc(['backend.build_cuda_graph_pipeline', 'backend.build_quantized_matmul_kernel']),
+            env_gate='LLAMA_CUDA_GRAPH_PIPELINE=1',
+            marker='cuda_graph_pipeline: active',
             objective=(
                 'Enable SM121 IQ2_XS MMVQ/MUL_MAT_ID dispatch and preserve CUDA Graph capture '
                 '(zero host syncs) under full GPU offload (-ngl 99, no --cpu-moe) with active INFO marker.'
@@ -197,9 +197,9 @@ def recommend_four_variant_campaign(
             key='v2_iq2xs_spec_mmq_few',
             title='Uniform IQ2_XS full-GPU draftless speculative + mmq-few verification',
             pack=p_iq2xs,
-            cc=pick_cc(['mimo.moe_specialist', 'backend.build_quantized_matmul_kernel']),
-            env_gate='LLAMA_MIMO_MOE_OPT=1',
-            marker='mimo_moe_specialist: active',
+            cc=pick_cc(['engine.build_speculative_verify', 'mimo.moe_specialist']),
+            env_gate='LLAMA_SPEC_VERIFY=1',
+            marker='speculative_verify: active',
             objective=(
                 'Optimize batch=2..8 MoE MUL_MAT_ID mmq-few verification for draftless ngram/MTP '
                 'speculative decoding on Uniform IQ2_XS full GPU offload with active INFO marker.'
@@ -210,9 +210,9 @@ def recommend_four_variant_campaign(
             key='v3_mixed_iq3_cache_batch',
             title='Selective mixed IQ3_XXS/Q2_K full-GPU expert cache + batch layout',
             pack=p_mixed_iq3,
-            cc=pick_cc(['engine.build_expert_weight_cache', 'engine.build_expert_residency_preloader', 'mimo.moe_specialist']),
-            env_gate='LLAMA_EXPERT_CACHE=1',
-            marker='expert_weight_cache: active',
+            cc=pick_cc(['backend.build_between_kernel_fuser', 'engine.build_expert_weight_cache']),
+            env_gate='LLAMA_KERNEL_FUSE=1',
+            marker='between_kernel_fuser: active',
             objective=(
                 'Optimize GPU expert residency caching and batch layout for selective mixed IQ3_XXS/Q2_K '
                 'packs with header/cpp parity, valid LOG_INFV args, and active INFO marker.'

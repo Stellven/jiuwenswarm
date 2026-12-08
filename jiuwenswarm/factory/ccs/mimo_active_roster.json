@@ -16,7 +16,11 @@
         "engine.expert_prediction",
         "backend.build_quantized_matmul_kernel",
         "engine.prefix_state_cache",
-        "engine.build_expert_residency_preloader"
+        "engine.build_expert_residency_preloader",
+        "backend.build_cuda_graph_pipeline",
+        "backend.build_between_kernel_fuser",
+        "engine.build_speculative_verify",
+        "eval.profile_critical_path"
       ],
       "specialist_aliases": {
         "engine.build_expert_weight_cache": "engine.expert_weight_cache",
