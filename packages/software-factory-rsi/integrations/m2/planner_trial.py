@@ -259,6 +259,36 @@ def runtime_rows(reader, handoff, change):
     return rows
 
 
+def task_input_evidence(task, sha256):
+    """Project the accepted requirements without exporting authoring history or workspace attachments."""
+    row = dict(id='task-input/' + sha256, kind='accepted_task_input')
+    row.update(trace.fields(task, 'schema objective requirements'))
+    if task.get('schema') == requirements.FORMAT:
+        row['contract'] = trace.fields(task['contract'], 'id version state')
+        subject = task['subject']
+        row['subject'] = {
+            'engine': trace.fields(subject['engine'], 'name repository source revision description_status'),
+            'model': trace.fields(subject['model'], 'name description checkpoint format profile'),
+            'machine': trace.fields(subject['machine'], 'name hardware environment platform memory_gb node_count'),
+        }
+        if 'scope' in task:
+            row['scope'] = trace.fields(task['scope'], 'means parts')
+        row['obligations'] = [trace.fields(item,
+            'id form statement deliverable observe bound arms judged_by verdict depends_on verifiable_by')
+            for item in task['obligations']]
+        row['measurement'] = trace.fields(task['measurement'], 'workload arms held_equal observed reference_evidence')
+        if 'execution_constraints' in task:
+            row['execution_constraints'] = trace.fields(task['execution_constraints'],
+                                                       'allowed_effects budget operational_notes')
+    # Do not silently drop a later obligation and then diagnose the graph against a partial task.
+    encoded = json.dumps(row, ensure_ascii=False)
+    if len(encoded.encode('utf-8')) > 32 * 1024:
+        raise ValueError('Accepted task requirements exceed the 32 KiB diagnosis allocation')
+    if re.search(r'://[^\s/"?#]+@|://[^\s"]*\?[^\s"]*(?:token|signature|credential|key)=', encoded, re.I):
+        raise ValueError('Accepted task contains a credential-bearing locator')
+    return sanitize(row)
+
+
 def diagnosis_evidence(config):
     history, record, task, ir, _, _ = original(config, 'defect')
     case = config['defect']
@@ -271,8 +301,7 @@ def diagnosis_evidence(config):
     def relevant(node):
         return not change or node == change['node']
     rows = [
-        dict(id='task-input/' + record['task_input']['sha256'], objective=task.get('objective'),
-             requirements=task.get('requirements')),
+        task_input_evidence(task, record['task_input']['sha256']),
         dict(id='handoff/' + handoff['graph_sha256'], kind='accepted_graph', receipt=handoff['observation_id'],
              nodes=[trace.fields(n, 'node_id node_contract kind title depends_on inputs capability')
                     for n in graph['nodes'] if relevant(n['node_id'])]),

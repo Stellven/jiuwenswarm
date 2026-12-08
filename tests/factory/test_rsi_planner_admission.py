@@ -82,6 +82,31 @@ def test_scheduler_dependency_correction_uses_committed_graph_history():
         assert extract(db, 'task', request, {}) is None
 
 
+def test_diagnosis_task_projection_preserves_requirements_and_bounds_exposure():
+    project = trial_helper()['task_input_evidence']
+    task = _pure_build_contract(contract_id='accepted', model_name='subject', request_text='Build the engine.')
+    task['workspace_resources'] = {'documents':[{'id':'private-attachment'}]}
+    task['subject']['engine']['private_note'] = 'internal deployment metadata'
+    task['subject']['model']['profile'] = {'checkpoint_format':'gguf', 'api_key':'hidden material'}
+    result = project(task, 'a' * 64)
+    assert result['subject']['engine']['revision'] == task['subject']['engine']['revision']
+    assert [o['statement'] for o in result['obligations']] == [o['statement'] for o in task['obligations']]
+    for field in ('objective', 'scope', 'measurement', 'execution_constraints'):
+        assert result[field] == task[field]
+    assert 'requirements' not in result and 'private_note' not in result['subject']['engine']
+    assert 'workspace_resources' not in result and 'hidden material' not in json.dumps(result)
+    assert result['subject']['model']['profile']['checkpoint_format'] == 'gguf'
+    assert project(dict(objective='build', requirements=['retain the receipt']), 'b' * 64)['requirements'] == [
+        'retain the receipt']
+    task['subject']['engine']['repository'] = 'https://user:password@example.org/engine'
+    with pytest.raises(ValueError, match='credential-bearing locator'):
+        project(task, 'c' * 64)
+    del task['subject']['engine']['repository']
+    task['obligations'][-1]['statement'] = 'x' * 32768
+    with pytest.raises(ValueError, match='32 KiB'):
+        project(task, 'c' * 64)
+
+
 @pytest.mark.skipif(not shutil.which('bwrap'), reason='The accepted planner handoff requires Linux bubblewrap')
 def test_uncorrected_component_evidence_comes_from_the_host(tmp_path):
     from jiuwenswarm.ccv2.ccv2 import Host
@@ -122,6 +147,8 @@ def test_uncorrected_component_evidence_comes_from_the_host(tmp_path):
     extracted = run(packet, 'diagnosis-evidence')
     assert not extracted['gap'] and extracted['correction_id'] is None
     rows = {row['id']:row for row in extracted['run']}
+    accepted = next(row for row in rows.values() if row.get('kind') == 'accepted_task_input')
+    assert accepted['subject']['engine']['revision'] and accepted['obligations'][0]['statement']
     actual = rows['cc-call/' + call['call']]
     assert (actual['producer'], actual['release'], actual['inputs'], actual['outputs']) == (
         'factory.counter', release, {'items':[2,7,8]}, {'count':3})
