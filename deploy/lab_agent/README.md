@@ -141,6 +141,14 @@ gateway configuration and role-token files. The gateway publishes
 `POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
 `wait: false` returns a persisted run ID immediately. Poll `GET /v1/runs/<run_id>`
 for progress and results. Reuse the same `idem_key` and inputs when retrying.
+With the Factory token, `GET /v1/queue` shows the published entries in each
+Spark mailbox's receipt order. Use `?target_id=<target_id>` to inspect one
+mailbox. The gateway identifies unavailable targets and displays their last
+known pending deliveries with `stale: true`. A successful mailbox poll refreshes
+that view. The operator's `lab-agent queue` command signals partial results on
+standard error while keeping the pending list on standard output.
+The gateway routes Factory packages only to targets that support the sealed
+Lab profile. The command worker resumes polling after a transient mailbox outage.
 
 On Spark, run the command Lab Agent with `spark_command_adapter.py {package}
 {output} {payloads}` and set `--recover-command "python spark_command_adapter.py

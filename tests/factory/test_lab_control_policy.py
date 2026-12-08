@@ -10,7 +10,8 @@ from jiuwenswarm.factory.lab_control.interfaces import (
 )
 from jiuwenswarm.factory.lab_control.planning import EXTENSION, PlanBuilder
 from jiuwenswarm.factory.lab_mailbox import Mailbox
-from jiuwenswarm.factory.lab_manager import LabManager, task_problems
+from jiuwenswarm.factory.lab_manager import DELIVERY_ORIGIN, LabManager, task_problems
+from jiuwenswarm.factory.scheduler_handoff import compute_run_id
 
 
 def loop_request(**overrides):
@@ -74,8 +75,11 @@ def test_purposes_are_independent_and_compose_real_packages(policy_setup, purpos
     composed = policy_setup['manager'].compose('control', plan)
     sent = policy_setup['manager'].send('control', composed['package_id'], purpose)
     assert sent['state'] == 'requested'
-    package = policy_setup['manager'].mailbox.package(sent['request_id'])
-    assert package['lab_task'] == plan
+    manager = policy_setup['manager']
+    package = manager.mailbox.package(sent['request_id'])
+    assert DELIVERY_ORIGIN not in plan['extensions']
+    origin = {DELIVERY_ORIGIN: dict(run_id=compute_run_id(manager.store.home, 'control'))}
+    assert package['lab_task'] == dict(plan, extensions=plan['extensions'] | origin)
     ids = {row['id'] for row in plan['tests']}
     assert {'smoke', 'memory'} <= ids
     assert 'unused_tool' not in ids

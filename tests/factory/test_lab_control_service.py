@@ -11,9 +11,12 @@ from jiuwenswarm.factory.lab_control.lifecycle import consume_directives
 from jiuwenswarm.factory.lab_control.service import LabControl, _teardown_disposition
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 
-from test_lab_control_e2e import code_ready, control_system, dispatch, execute, cleanup, git  # noqa: F401
+import test_lab_control_e2e
+from test_lab_control_e2e import code_ready, dispatch, execute, cleanup, git
 from test_lab_control_history import lineage
 from test_lab_control_policy import loop_request, policy_setup  # noqa: F401
+
+control_system = test_lab_control_e2e.control_system
 
 
 def test_local_responses_cannot_mutate_frozen_source_or_saved_feedback(control_system):
@@ -29,6 +32,34 @@ def test_local_responses_cannot_mutate_frozen_source_or_saved_feedback(control_s
     collected['feedback']['report_validity'] = 'invalid'
     collected['feedback']['artifact_refs'].clear()
     assert system['control'].collect(sent['run_id'])['feedback'] == saved
+    cleanup(system, sent)
+
+
+def test_foreign_delivery_cannot_record_feedback_or_start_cleanup(control_system, monkeypatch):
+    system = control_system
+    code, _, _ = code_ready(system)
+    sent = dispatch(system, code, 'origin-check')
+    rid, target = sent['request_id'], sent['target_id']
+    adapter = CommandAdapter(f'"{sys.executable}" "{system["script"]}" {{package}} {{output}} {{payloads}} valid',
+                             system['tmp'] / 'command-work', verify_blobs=True)
+    for _ in range(2):
+        serve(system['agent'], adapter, once=True)
+
+    mailbox = system['manager'].mailbox
+    before = system['registry'].snapshot(target)
+    thread = mailbox.thread(rid)
+    assert thread['state'] == 'reported'
+    foreign = dict(mailbox.package(rid), origin={'task_id': 'another-factory-task'})
+    with monkeypatch.context() as changed:
+        changed.setattr(mailbox, 'package', lambda _: foreign)
+        rejected = system['control'].collect(sent['run_id'])
+    assert not rejected['ack'] and rejected['error_code'] == 'SCOPE_DENIED'
+    assert system['registry'].snapshot(target) == before
+    assert mailbox.thread(rid) == thread
+    assert system['history'].get_feedback(sent['version_id'], 'origin-check') is None
+
+    result = system['control'].collect(sent['run_id'])
+    assert result['ack'] and result['feedback']['report_validity'] == 'valid'
     cleanup(system, sent)
 
 

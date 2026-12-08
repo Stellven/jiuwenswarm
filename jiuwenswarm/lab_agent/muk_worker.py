@@ -472,6 +472,18 @@ class SparkMailboxWorker:
         package_sha256 = digest(package)
         if job and (job["request"]["request_id"] != rid or job["request"]["package_sha256"] != package_sha256):
             raise ValueError("Attempt belongs to another factory package")
+        queue = getattr(box, "delivery_queue", None)
+        if state == "requested" and queue is not None:
+            try:
+                deliveries = queue()
+            except NotImplementedError:
+                pass  # Older HTTP mailboxes have no preparation holds.
+            else:
+                if not any(
+                    row["request_id"] == rid and row["state"] == "requested" and row["readiness"] == "ready"
+                    for row in deliveries
+                ):
+                    return "waiting"
         waiting = "awaiting_teardown" if plan is not None else None
 
         def close_before_submission():

@@ -53,6 +53,7 @@
         "progress",
         "answer",
         "report",
+        "request_diagnosis",
         "failed",
         "cancelled"
       ],
@@ -414,6 +415,50 @@
         "body": {
           "type": "object",
           "description": "Lab report conforming to factory.lab-report/1 (lab-report-1.schema.json). Validate that document separately."
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "request_diagnosis"
+        },
+        "sender": {
+          "const": "lab"
+        },
+        "id": {
+          "pattern": "^lab-[0-9]{6}$"
+        },
+        "body": {
+          "type": "object",
+          "description": "Lab question for RSI about a report already posted to this request.",
+          "additionalProperties": false,
+          "required": [
+            "run_id",
+            "report_sha256",
+            "question"
+          ],
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "description": "Originating Factory run identifier.",
+              "pattern": "^[a-f0-9]{24}$",
+              "maxLength": 24
+            },
+            "report_sha256": {
+              "$ref": "#/$defs/sha256",
+              "description": "Digest of the exact report message bytes.",
+              "maxLength": 64
+            },
+            "question": {
+              "type": "string",
+              "description": "Question containing one to 600 characters after trimming whitespace.",
+              "pattern": "^\\s*\\S(?:[\\s\\S]{0,598}\\S)?\\s*$"
+            }
+          }
+        },
+        "files": {
+          "maxItems": 0
         }
       }
     },

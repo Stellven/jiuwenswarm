@@ -411,6 +411,44 @@ class RealMailboxTests(unittest.TestCase):
                 self.assertEqual([m["type"] for m in self.thread()["messages"]], ["request"])
                 self.assertIsNone(self.agent.journal.active())
 
+    def test_held_request_waits_before_admission_then_returns_the_bound_report(self):
+        from jiuwenswarm.lab_agent.muk_receiver import receive_spark_report
+
+        if not hasattr(self.lab_box, "set_delivery_readiness"):
+            self.skipTest("Legacy mailbox has no preparation holds")
+        self.send()
+        held = self.lab_box.set_delivery_readiness(self.request_id, False, "waiting for inputs")
+        with patch.object(self.worker, "_admit") as admit, patch.object(self.agent, "submit") as submit:
+            self.assertEqual(self.follow(3).wait.call_args_list, [call(2)] * 3)
+            with patch.object(self.worker, "key", "other-dispatch"):
+                with self.assertRaisesRegex(ValueError, "Operator binding differs"):
+                    self.step()
+            admit.assert_not_called()
+            submit.assert_not_called()
+        self.assertEqual([m["type"] for m in self.thread()["messages"]], ["request"])
+        self.assertEqual(self.backend.launches, 0)
+        released = self.lab_box.set_delivery_readiness(self.request_id, True)
+        self.assertEqual(held["receipt_sequence"], released["receipt_sequence"])
+        self.execute()
+        receipt = receive_spark_report(self.manager, self.task_id, self.request_id, self.request)
+        self.assertEqual(self.worker.step(self.request_id), "acknowledged")
+        self.assertEqual(self.agent.journal.get(self.attempt)["receipt_sha256"], receipt["receipt_sha256"])
+        self.assertEqual(self.backend.launches, 1)
+
+    def test_only_an_unsupported_queue_allows_admission_without_a_readiness_check(self):
+        from jiuwenswarm.factory.lab_http import RemoteError
+
+        self.send()
+        for failure in (RemoteError("GET /v1/queue: 403 Forbidden"), ConnectionResetError()):
+            with self.subTest(failure=type(failure)), patch.object(
+                self.lab_box, "delivery_queue", side_effect=failure, create=True
+            ), patch.object(self.worker, "_admit") as admit:
+                with self.assertRaises(type(failure)):
+                    self.step()
+                admit.assert_not_called()
+        with patch.object(self.lab_box, "delivery_queue", side_effect=NotImplementedError, create=True):
+            self.execute()
+
     def test_unpublished_request_waits_but_other_profile_and_owner_stop(self):
         self.send()
         with patch.object(self, "request_id", "labreq-" + "a" * 24):

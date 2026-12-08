@@ -29,6 +29,8 @@ Routes (JSON unless noted)::
 
     GET  /v1/health
     GET  /v1/requests
+    GET  /v1/queue                          deliveries in durable receipt order
+    PUT  /v1/requests/<id>/readiness        (lab) {ready, reason?} holds/releases a pending delivery
     GET  /v1/requests/<id>/package          PUT (factory) writes it once
     GET  /v1/requests/<id>/messages         POST {type, body, files} posts one message
     HEAD /v1/requests/<id>/files/<sha256>   size, or 404 with X-Partial-Size
@@ -57,13 +59,15 @@ import threading
 import time
 import urllib.parse
 
-from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxError, _stamp, canonical,
+from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxError, canonical,
                           check_reference, diagnosis_inbox, fold, sha256_file)
 
 CHUNK = 64 << 20            # upload chunk: one broken connection loses at most this much
 MAX_JSON = 32 << 20         # package or message body
 MAX_FILE = 256 << 30        # one attachment; an engine image is a few GiB
-ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs|diagnoses)(?:/(?P<sha>[^/]+))?)?$')
+DELIVERY_RECEIPT_HEADER = 'X-Lab-Delivery-Receipt'
+MAX_DELIVERY_RECEIPT = 8 << 10
+ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs|diagnoses|readiness)(?:/(?P<sha>[^/]+))?)?$')
 
 
 def read_token(value=None, path=None, env='FACTORY_LAB_TOKEN'):
@@ -159,6 +163,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(format=FORMAT, role=role))
             if path == '/v1/requests' and method == 'GET':
                 return self._send(200, dict(requests=mailbox.requests()))
+            if path == '/v1/queue' and method == 'GET':
+                return self._send(200, dict(deliveries=mailbox.delivery_queue()))
             if request_id is None or what is None:
                 if method in {'PUT', 'POST'}:
                     self._drain()
@@ -172,6 +178,16 @@ class _Handler(BaseHTTPRequestHandler):
                         return self._error(403, 'Only the factory opens requests')
                     created = mailbox.open_request(request_id, self._json_body())
                     return self._send(201 if created else 200, dict(created=created))
+            if what == 'readiness' and method == 'PUT':
+                if role != 'lab':
+                    self._drain()
+                    return self._error(403, 'Only the Lab may change delivery readiness')
+                body = self._json_body()
+                if (not isinstance(body, dict) or set(body) - {'ready', 'reason'}
+                        or not isinstance(body.get('ready'), bool)
+                        or not isinstance(body.get('reason', ''), str)):
+                    return self._error(400, 'Expected a boolean ready and an optional string reason')
+                return self._send(200, mailbox.set_delivery_readiness(request_id, body['ready'], body.get('reason', '')))
             if what == 'messages' and sha is None:
                 if method == 'GET':
                     good, bad = mailbox.messages(request_id)
@@ -182,7 +198,14 @@ class _Handler(BaseHTTPRequestHandler):
                         return self._error(403, f'This token posts as {role}')
                     with self.server.post_lock:
                         message = mailbox.post(request_id, role, body.get('type'), body.get('body'), body.get('files') or [])
-                    return self._send(201, message)
+                    headers = None
+                    if role == 'factory' and message['type'] == 'request':
+                        row = mailbox.delivery_receipt(request_id)
+                        if row is not None:
+                            receipt = json.dumps(row, ensure_ascii=True, separators=(',', ':'))
+                            if len(receipt) <= MAX_DELIVERY_RECEIPT:
+                                headers = {DELIVERY_RECEIPT_HEADER: receipt}
+                    return self._send(201, message, headers)
             if what == 'files' and sha is not None:
                 if method in {'GET', 'HEAD'}:
                     if role == 'factory' and mailbox.file_size(request_id, sha) is None:
@@ -358,7 +381,9 @@ def serve(root, host='127.0.0.1', port=8790, factory_token=None, lab_token=None,
 
 # ---- client ----------------------------------------------------------------------------
 class RemoteError(MailboxError):
-    pass
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class RemoteMailbox:
@@ -406,7 +431,7 @@ class RemoteMailbox:
                 if response.status >= 500 and attempt + 1 < self.retries:
                     time.sleep(min(30, 2 ** attempt))
                     continue
-                raise RemoteError(f'{method} {path}: {response.status} {message}')
+                raise RemoteError(f'{method} {path}: {response.status} {message}', status=response.status)
             except (OSError, http.client.HTTPException) as exc:
                 if attempt + 1 >= self.retries or method == 'POST':
                     raise RemoteError(f'{method} {path}: {type(exc).__name__}: {exc}') from None
@@ -421,6 +446,31 @@ class RemoteMailbox:
 
     def requests(self):
         return self._call('GET', '/v1/requests')['requests']
+
+    def delivery_queue(self):
+        snapshot = self.delivery_queue_snapshot()
+        unavailable = snapshot.get('unavailable_targets', [])
+        return [row for row in snapshot['deliveries'] if row.get('target_id') not in unavailable]
+
+    def delivery_queue_snapshot(self):
+        """Include the gateway's availability information for operator views."""
+        try:
+            response = self._call('GET', '/v1/queue')
+        except RemoteError as exc:
+            if exc.status == 404:
+                raise NotImplementedError('This mailbox does not support the delivery queue') from exc
+            raise
+        if not isinstance(response, dict):
+            raise RemoteError('Invalid delivery queue response')
+        deliveries = response.get('deliveries')
+        unavailable = response.get('unavailable_targets', [])
+        if (not isinstance(deliveries, list) or not all(isinstance(row, dict) for row in deliveries)
+                or not isinstance(unavailable, list) or not all(isinstance(target, str) for target in unavailable)):
+            raise RemoteError('Invalid delivery queue response')
+        return response
+
+    def set_delivery_readiness(self, request_id, ready, reason=''):
+        return self._call('PUT', f'/v1/requests/{request_id}/readiness', dict(ready=ready, reason=reason))
 
     def open_request(self, request_id, package):
         return self._call('PUT', f'/v1/requests/{request_id}/package', package)['created']
