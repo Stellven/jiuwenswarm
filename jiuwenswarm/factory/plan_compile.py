@@ -1718,3 +1718,21 @@ def expand_multi_deliver_ir(ir: dict, delivery_count: int = 4, *, branch_labels:
                     remapped[k] = copy.deepcopy(v)
             out[map_key] = remapped
     return out
+
+
+def requested_delivery_count(task_input: dict | None) -> int:
+    """Return requested delivery cardinality from top-level `delivery` (#115) or `basis.delivery_count`."""
+    if not isinstance(task_input, dict):
+        return 1
+    delivery = task_input.get('delivery')
+    if isinstance(delivery, dict):
+        for key in ('max_deliveries', 'min_deliveries'):
+            val = delivery.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return val
+    basis = task_input.get('basis')
+    if isinstance(basis, dict):
+        val = basis.get('delivery_count')
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return val
+    return 1

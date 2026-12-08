@@ -50,8 +50,17 @@ def test_intent_contract_schema_accepts_basis_and_pinned_baseline():
         'sustained_ttft_s': 3.83,
         'sustained_decode_tok_s': 12.09,
     }
+    doc['delivery'] = {
+        'min_deliveries': 4,
+        'max_deliveries': 4,
+        'mode': 'source_only',
+        'distinct': True,
+    }
     errors = list(validator.iter_errors(doc))
     assert errors == [], [e.message for e in errors]
+    assert plan_compile.requested_delivery_count(doc) == 4
+    assert plan_compile.requested_delivery_count({'basis': {'delivery_count': 3}}) == 3
+    assert plan_compile.requested_delivery_count({}) == 1
 
     bad = copy.deepcopy(doc)
     bad['basis']['delivery_count'] = 0
