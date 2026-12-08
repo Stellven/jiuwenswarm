@@ -708,6 +708,8 @@ def deterministic_final(host, task, graph, node, prelim, known, *, contracts=Non
                 filtered = [c for c in eligible if cc_roster.is_default_allowed(c, profile='mimo_spark')]
                 if len(filtered) == 1:
                     candidates = filtered
+                elif node.get('kind') == 'inspect' and 'factory.engine_inspector' in filtered:
+                    candidates = ['factory.engine_inspector']
         if not candidates:
             defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in node_known]
             if len(defaults) == 1:

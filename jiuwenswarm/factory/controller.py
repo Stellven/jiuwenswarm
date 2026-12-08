@@ -846,6 +846,14 @@ class Controller:
                     # A review can settle after the Scheduler scan and remove the node from runnable work.
                     continue
                 if work['runnable']:
+                    from .scheduler_direct import execute_direct_node
+                    from .taskgraph import plan_get as _plan_get
+                    _first_id = work['runnable'][0]['node_id']
+                    _first_node = next((n for n in _plan_get(self.store, task_id)['nodes'] if n['node_id'] == _first_id), None)
+                    if _first_node and execute_direct_node(self.store, task_id, _first_node):
+                        state['idle_turns'] = 0
+                        self._save(task_id, state)
+                        continue
                     from .parallel_run import serial_node_turn
                     await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
                     if state.get('idle_turns', 0) >= STALL_TURNS:
@@ -1128,8 +1136,8 @@ class Controller:
         task = self.store.get_task(task_id)
         if self.scheduler is None or (task.get('constraints') or {}).get('auto_finalize'):
             sched.auto_finalize_ready(self.store, task_id)
-        pending = [i for i in sched.next_work(self.store, task_id)['to_finalize']
-                   if i['node_id'] not in state.get('parallel_stuck', {})]
+        all_pending = sched.next_work(self.store, task_id)['to_finalize']
+        pending = [i for i in all_pending if i['node_id'] not in state.get('parallel_stuck', {})]
         max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
         if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:
             with ThreadPoolExecutor(max_workers=min(len(pending), max_nodes)) as pool:
@@ -1137,7 +1145,7 @@ class Controller:
         else:
             for item in pending:
                 self._run_scheduler_node(task_id, state, item['node_id'])
-        return [i['node_id'] for i in pending if i['node_id'] in state.get('parallel_stuck', {})]
+        return [i['node_id'] for i in all_pending if i['node_id'] in state.get('parallel_stuck', {})]
 
     def _revise_failed(self, task_id, state):
         """Return the nodes that received a revise turn after a failed check."""

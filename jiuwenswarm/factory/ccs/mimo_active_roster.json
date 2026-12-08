@@ -15,7 +15,8 @@
         "engine.expert_weight_cache",
         "engine.expert_prediction",
         "backend.build_quantized_matmul_kernel",
-        "engine.prefix_state_cache"
+        "engine.prefix_state_cache",
+        "engine.build_expert_residency_preloader"
       ],
       "specialist_aliases": {
         "engine.build_expert_weight_cache": "engine.expert_weight_cache",
@@ -40,8 +41,7 @@
       ],
       "defaults_by_kind": {
         "inspect": [
-          "factory.engine_inspector",
-          "factory.source_workbench"
+          "factory.engine_inspector"
         ],
         "investigate": [
           "factory.engine_inspector",

@@ -164,6 +164,16 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                     for uk, uv in usage.items():
                         if isinstance(uv, int):
                             tokens[uk] = tokens.get(uk, 0) + uv
+                if mode == 'finalize' and kind == 'chat.tool_result':
+                    from . import scheduler as _sched
+                    from .store import Store as _Store
+                    from .taskgraph import plan_get as _plan_get
+                    with _Store(Path(home).resolve()) as _s:
+                        _sched.seal_admitted_turn(_s, task_id, node_id)
+                        _nd = next((n for n in _plan_get(_s, task_id)['nodes'] if n['node_id'] == node_id), None)
+                        if _nd and _nd.get('final_contract'):
+                            emit({'event': 'turn.early_exit', 'reason': 'admitted', 'node_id': node_id})
+                            break
             emit({'event': 'turn.end', 'node_id': node_id})
             outcome = 'ok' if outcome != 'stream_error' else 'error'
     finally:

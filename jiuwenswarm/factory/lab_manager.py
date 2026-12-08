@@ -943,10 +943,11 @@ class LabManager:
                     or image['identity'].get('id') != stage.get('image_id')):
                 raise ValueError('The staged lab arms must use the checked container image and name its build attempt')
 
-    def _delivery_dispatch(self, task_id, node_id, engine):
+    def _delivery_dispatch(self, task_id, node_id, engine, *, actor_node=None):
         from .final_binding import frozen_binding, require_binding_current
 
-        if not node_id or node_id != os.environ.get('FACTORY_NODE_ID'):
+        caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
+        if not node_id or node_id != caller:
             if engine:
                 raise ScopeDenied('Only the delivery node that composed the package can publish it')
             raise ValueError('Only the delivery node that composed the package can await its report')
@@ -963,7 +964,7 @@ class LabManager:
                 raise ScopeDenied('The sealed engine differs from the build accepted for delivery')
         return dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
 
-    def send(self, task_id, package_id, idem_key, *, wait_for_report=False):
+    def send(self, task_id, package_id, idem_key, *, wait_for_report=False, actor_node=None):
         poll_deadline = time.monotonic() + 45  # The capsule API subprocess has a 49-second deadline.
         if not isinstance(idem_key, str) or not idem_key:
             raise ValueError('idem_key is required')
@@ -991,12 +992,12 @@ class LabManager:
             else:
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            status = self._publish(task_id, request_id, package, idem_key, wait_for_report)
+            status = self._publish(task_id, request_id, package, idem_key, wait_for_report, actor_node=actor_node)
         if wait_for_report:
             self._wait_for_report(task_id, package, status, min(wait_s, max(0, poll_deadline - time.monotonic())))
         return status
 
-    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing):
+    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing, *, actor_node=None):
         node_id = package['origin'].get('node_id')
         task = self.store.get_task(task_id)
         graph_node = None
@@ -1005,8 +1006,9 @@ class LabManager:
             graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), None)
         custody = (graph_node and custody_delivery(task, graph_node)
                    and not wait_for_report and self.route == 'mailbox' and direct_source_package(package))
+        caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
         if retained or custody:
-            if node_id and node_id != os.environ.get('FACTORY_NODE_ID'):
+            if node_id and node_id != caller:
                 raise ScopeDenied('Only the delivery node that composed the package can publish it')
             try:
                 authorization = json.loads(self.store.artifact_bytes(task_id, 'lab-publication:' + request_id))
@@ -1032,12 +1034,12 @@ class LabManager:
             dispatch_precondition(self.store, task_id, node_id)
             check_package(expected, package, contract)
         report_required = wait_for_report or requires_lab_report(graph_node or {})
-        dispatch = self._delivery_dispatch(task_id, node_id, retained) if retained or report_required or custody else {}
+        dispatch = self._delivery_dispatch(task_id, node_id, retained, actor_node=actor_node) if retained or report_required or custody else {}
         if custody:
             return dispatch, dict(dispatch, custody=True)
         return dispatch, dispatch if report_required else {}
 
-    def _publish(self, task_id, request_id, package, idem_key, wait_for_report):
+    def _publish(self, task_id, request_id, package, idem_key, wait_for_report, *, actor_node=None):
         package_id = package['package_id']
         package_sha256 = hashlib.sha256(canonical(package).encode()).hexdigest()
         release_digest = (package.get('release') or {}).get('digest')
@@ -1063,7 +1065,7 @@ class LabManager:
             raise ValueError('idem_key already bound to a different lab package')
         engine = ((package.get('release') or {}).get('document') or {}).get('engine') or {}
         retained = engine if engine.get('build_attempt_id') else None
-        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing)
+        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing, actor_node=actor_node)
         if existing is not None and existing.get('delivery', {}) != delivery:
             raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
         may_publish = existing is None and dispatch is not None
@@ -1129,7 +1131,7 @@ class LabManager:
                 if attached != expected:
                     raise ValueError(f'Payload {payload["name"]} changed after the package was sealed')
             if dispatch:
-                if self._delivery_dispatch(task_id, package['origin']['node_id'], retained) != dispatch:
+                if self._delivery_dispatch(task_id, package['origin']['node_id'], retained, actor_node=actor_node) != dispatch:
                     raise ScopeDenied('The delivery dispatch changed during transfer')
                 if retained or delivery.get('custody'):
                     authorization = dict(dispatch=dispatch, delivery=delivery)

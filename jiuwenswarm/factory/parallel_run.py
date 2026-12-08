@@ -453,7 +453,13 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                         break
                     await drain(min(15, remaining))
                 return finish('paused')
-            busy = {key for _, key in inflight}
+            _pre_nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
+            admitted_finalize = set()
+            for kind, key in list(inflight):
+                if kind == 'finalize' and _pre_nodes.get(key, {}).get('final_contract'):
+                    sched.seal_admitted_turn(host, task_id, key)
+                    admitted_finalize.add(key)
+            busy = {key for kind, key in inflight if not (kind == 'finalize' and key in admitted_finalize)}
             if TASK_SESSION not in busy and actions.complete_verified_node(
                     host, task_id, busy=busy, stepped=state.get('stepped', ())):
                 state['idle_turns'] = 0
@@ -493,7 +499,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             work = sched.next_work(host, task_id)
             for item in work.get('to_finalize', []):
                 key = item['node_id']
-                if key not in busy and key not in stuck:
+                if key not in busy and key not in stuck and ('finalize', key) not in inflight:
                     inflight[('finalize', key)] = asyncio.create_task(scheduler_node(key))
                     busy.add(key)
             for item in failures:
@@ -540,6 +546,13 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 elif any(held.get(r, key) != key for r in hold(graph_nodes.get(key, item))):
                     continue  # another running node holds its checkout or the builder; it waits for it
                 else:
+                    from .scheduler_direct import execute_direct_node
+                    direct = await asyncio.to_thread(execute_direct_node, host, task_id, graph_nodes[key])
+                    if direct:
+                        state['idle_turns'] = 0
+                        _event(c, task_id, event='node.direct', node=key, mode=direct.get('mode'))
+                        c._save(task_id, state)
+                        continue
                     workers += 1
                     held.update({r: key for r in hold(graph_nodes.get(key, item))})
                     remaining['turns'] -= 1
@@ -549,7 +562,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 manage_nodes({**{k: ('blocked', v) for k, v in blocked.items()},
                               **{k: ('stuck', v) for k, v in stuck.items()}})
             if inflight:
-                await drain(min(15, remaining['wall_clock_s']))
+                has_open_finalize = any(
+                    kind == 'finalize' and key not in admitted_finalize for kind, key in inflight
+                )
+                wait_cap = 0.25 if has_open_finalize else 15
+                await drain(min(wait_cap, remaining['wall_clock_s']))
                 continue
             # Nothing in flight and nothing dispatched.
             if checking or pending_checks:

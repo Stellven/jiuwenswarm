@@ -1068,6 +1068,25 @@ def _host_error_reason(outcome):
     return f'Host validation failed for node {outcome["node_id"]}: ' + ', '.join(outcome['problems'])
 
 
+def seal_admitted_turn(store, task_id, node_id):
+    """Seal an open finalize turn as soon as final_contract is durably admitted.
+
+    Closing the turn revokes write authority for that turn token immediately so the
+    controller can dispatch the node actor without waiting for post-admission LLM prose.
+    """
+    host = getattr(store, '_store', store)
+    graph = _graph(host, task_id)
+    node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+    if not node or not node.get('final_contract'):
+        return None
+    sealed = None
+    for turn_id, (issued, ended, _rowid) in _turns(host, task_id).items():
+        if ended is not None or issued.get('node_id') != node_id or issued.get('mode', 'finalize') != 'finalize':
+            continue
+        sealed = close_turn(host, task_id, turn_id, None)
+    return sealed
+
+
 def reconcile_turns(store, task_id, running=()):
     """Close the turns a stopped controller left open (outcome from the records, else interrupted). Turns on the
     nodes in ``running`` are still in flight in this controller (a parallel run) and stay open."""

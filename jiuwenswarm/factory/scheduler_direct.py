@@ -67,7 +67,7 @@ def _upstream_diff_receipt(host, task_id, node):
 
 def try_direct_reuse_inspect(host, task_id, node):
     """SC-07: Auto-complete a read-only inspect node from a compatible cross-run receipt (0 LLM turns)."""
-    if node.get('kind') != 'inspect' or node.get('state') not in {'ready', 'running'}:
+    if node.get('kind') != 'inspect' or node.get('state') not in {'proposed', 'ready', 'running'}:
         return None
     from .scheduler import check_cross_run_reuse
     from .taskgraph import plan_get, _apply_patch
@@ -79,8 +79,9 @@ def try_direct_reuse_inspect(host, task_id, node):
     obs_id = f'reuse:{node["node_id"]}:{compat_key[:16]}'
     graph = plan_get(host, task_id)
     try:
-        _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
-                     graph['rev'], 0, scheduler=True)
+        with host._transaction():
+            _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
+                         graph['rev'], 0, scheduler=True)
         return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
                     reused_from=decision['record'])
     except Exception:
@@ -97,9 +98,10 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     - no Lab request already recorded for this node's delivery key
     Returns the durable custody receipt dict on success, or None to fall back to an actor turn.
     """
-    if node.get('kind') != 'deliver' or node.get('state') not in {'ready', 'running'}:
+    if node.get('kind') != 'deliver' or node.get('state') not in {'proposed', 'ready', 'running'}:
         return None
     task = host.get_task(task_id)
+    from . import scheduler as _sched
     from .lab_manager import LabManager, custody_delivery, custody_receipt
     if not custody_delivery(task, node):
         return None
@@ -111,24 +113,43 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     if not Path(receipt['checkout']).is_dir():
         return None
 
-    lm = manager or LabManager(host)
-    bundle = lm.source_bundle(
-        task_id,
-        checkout=receipt['checkout'],
-        base=receipt['base_commit'],
-        recipe='source-only',
-        receipt=receipt if receipt.get('head_tree') else None,
-        include_base=True,
-    )
-    lab_task = lm.draft_task(task_id, subjects={'candidate': bundle['subject']})
-    composed = lm.compose(task_id, lab_task, node_id=node['node_id'])
-    from .parallel import worktree_key
-    branch_tag = worktree_key(node)
-    idem_key = f'{task_id}:{branch_tag}:{(receipt.get("head_tree") or bundle["sha256"])[:12]}'
-    sent = lm.send(task_id, composed['package_id'], idem_key, wait_for_report=False)
-    return dict(mode='direct_source_deliver', node_id=node['node_id'],
-                request_id=sent['request_id'], package_id=composed['package_id'],
-                bundle_artifact_id=bundle['artifact_id'])
+    try:
+        lm = manager or LabManager(host)
+        bundle = lm.source_bundle(
+            task_id,
+            checkout=receipt['checkout'],
+            base=receipt['base_commit'],
+            recipe='source-only',
+            receipt=receipt if receipt.get('head_tree') else None,
+            include_base=True,
+        )
+        subjects = {'candidate': bundle['subject']}
+        arm_subjects = {'A': 'candidate', 'C': 'candidate'}
+        draft = lm.draft_task(
+            task_id,
+            arm_subjects,
+            subjects,
+            purpose=node.get('objective') or node.get('title') or 'source delivery',
+        )
+        if not isinstance(draft, dict) or draft.get('problems') or not draft.get('lab_task'):
+            return None
+        composed = lm.compose(task_id, draft['lab_task'], node_id=node['node_id'])
+        _sched.bind_dispatch(host, task_id, node)
+        from .parallel import worktree_key
+        branch_tag = worktree_key(node)
+        idem_key = f'{task_id}:{branch_tag}:{(receipt.get("head_tree") or bundle["sha256"])[:12]}'
+        sent = lm.send(
+            task_id,
+            composed['package_id'],
+            idem_key,
+            wait_for_report=False,
+            actor_node=node['node_id'],
+        )
+        return dict(mode='direct_source_deliver', node_id=node['node_id'],
+                    request_id=sent['request_id'], package_id=composed['package_id'],
+                    bundle_artifact_id=bundle['artifact_id'])
+    except Exception:
+        return None
 
 
 def execute_direct_node(host, task_id, node, *, manager=None):

@@ -1379,3 +1379,78 @@ if __name__ == '__main__':
         parser.error('The specified home has no factory store')
     with Store(args.home) as host:
         print(json.dumps(cancel_cc_request(host, args.task_id, args.request_id, args.reason)))
+
+
+def lab_repair_brief(store, task_id, request_id, *, report_result=None):
+    """Build a bounded worker_brief from Lab-intake native build/link diagnostics."""
+    from .lab_report_custody import extract_lab_build_diagnostics
+
+    diag = extract_lab_build_diagnostics(store, task_id, request_id, report_result=report_result)
+    err_lines = '; '.join(diag['errors'][:5]) or diag['summary'] or f'Lab {diag["stage"]} failure'
+    files_hint = ', '.join(diag['files_mentioned'][:6]) or 'modified candidate files'
+    what_failed = f'Lab native {diag["stage"]} rejected {request_id}: {err_lines}'[:TEXT_MAX]
+    what_to_change = (
+        f'Fix the native {diag["stage"]} error in {files_hint} on a new revision without altering healthy sibling branches. '
+        f'Diagnostics: {err_lines}'
+    )[:TEXT_MAX]
+    return dict(
+        what_failed=what_failed,
+        what_to_change=what_to_change,
+        evidence_ids=list(diag['evidence_ids']),
+        cc_sections=[],
+        diagnostics=diag,
+    )
+
+
+def reopen_branch_for_lab_build_failure(store, task_id, deliver_node_id, request_id, *, report_result=None):
+    """Record a Lab build failure as stable_failure and reopen ONLY the responsible branch predecessor.
+
+    Healthy sibling branches stay done/untouched while the rejected branch gets a focused repair brief.
+    """
+    from . import scheduler as _sched
+    from .taskgraph import operator_patch, plan_get
+
+    host = getattr(store, '_store', store)
+    brief = lab_repair_brief(host, task_id, request_id, report_result=report_result)
+    diag = brief['diagnostics']
+    if not diag['is_build_failure']:
+        return dict(reopened=False, reason='not_a_build_failure', diagnostics=diag)
+
+    try:
+        _sched.record_node_reuse(
+            host,
+            task_id,
+            deliver_node_id,
+            'stable_failure',
+            diag['evidence_ids'][0] if diag['evidence_ids'] else request_id,
+            metadata=diag,
+        )
+    except Exception:
+        pass
+
+    graph = plan_get(host, task_id)
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    deliver_node = nodes.get(deliver_node_id)
+    if not deliver_node:
+        return dict(reopened=False, reason='unknown_deliver_node', diagnostics=diag)
+
+    deps = [d for d in (deliver_node.get('depends_on') or ()) if d in nodes]
+    target_node_id = deps[0] if deps else deliver_node_id
+    reason = f'Lab native {diag["stage"]} failure on {request_id}: {(diag["errors"] or [diag["summary"]])[0][:240]}'
+    operator_patch(host, task_id, 'reopen', target_node_id, reason)
+    host.append_observation(task_id, dict(
+        kind=MERGE_REOPEN_KIND,
+        values=dict(
+            node_id=target_node_id,
+            deliver_node_id=deliver_node_id,
+            request_id=request_id,
+            worker_brief={k: brief[k] for k in ('what_failed', 'what_to_change', 'evidence_ids', 'cc_sections')},
+            diagnostics=diag,
+        ),
+        source_artifacts=[],
+        error={},
+        host_run={'by': 'lab-intake-repair'},
+        confidence=1.0,
+        limitations='Targeted branch reopen from Lab native build/link diagnostic.',
+    ))
+    return dict(reopened=True, target_node_id=target_node_id, deliver_node_id=deliver_node_id, brief=brief)
