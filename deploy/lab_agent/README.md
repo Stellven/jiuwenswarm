@@ -225,28 +225,48 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
 `sparks.json`) over the immutable Factory SHA-256 artifact store:
 
 - `GET /v1/dictionary` returns the shared metric vocabulary and timing/accounting
-  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `whole_request_latency`,
-  `peak_memory`, etc.).
+  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `server_prompt_eval_time`,
+  `whole_request_latency`, `peak_memory`, etc.).
+- `GET /v1/experiments` returns active (non-terminal) experiments, pending
+  deliveries, and the catalog of optional diagnostic tests (all off by default:
+  `repeat_variance`, `long_context_probe`, `prefill_sweep`, `nsys_profile`);
+  `GET /v1/diagnostics` returns the optional diagnostic catalog directly. RSI
+  can trigger a standalone diagnostic run via `POST /v1/experiments` with
+  `diagnostic_tests` (and optional `diagnostic_params`) without modifying
+  Factory's standard contracts.
 - `GET /v1/measurements` queries cross-run measurements by `metric`,
   `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
-  `boundary`, `aggregation`, `target_id`, `model`, `memory_pool`,
-  `release_digest`, `task_id`, `run_id`, and `limit`, returning each row's
-  `report_sha256` and `report_pointer`.
+  `boundary`, `aggregation`, `hardware` (or alias `physical_device_id`),
+  `target_id`, `model`, `memory_pool`, `release_digest`, `task_id`, `run_id`,
+  and `limit`, returning each row's `report_sha256` and `report_pointer`.
+  The indexed `hardware` column uses the stable physical-device ID from the
+  report attachment (e.g., `gn100-730a/spark-gb10`), while the Lab routing name
+  (e.g., `tpc-spark-001`) stays in `target_id`.
 - `POST /v1/measurements/rebuild` deterministically rebuilds the SQLite index from
   the Factory store (`factory_home`).
 
 In `spark_command_adapter.py`:
 - A versioned JSON attachment `measurement-record.json`
   (`factory.lab-measurement-record/1`) is emitted per run with run-level context
-  (`model`, `hardware`, `environment`, `protocol`, `baseline`, `outcome`) and
-  per-measurement `timing_source`, `boundary`, `aggregation`, `sample_count`,
-  `measurement_status`, and `report_pointer`.
+  (`model`, `hardware`, `physical_device_id`, `environment`, `protocol`,
+  `baseline`, `outcome`) and per-measurement `timing_source`, `boundary`,
+  `aggregation`, `sample_count`, `measurement_status`, and `report_pointer`.
 - Simulated failures emit `measurement_status: "simulated"` with `value: null`
   (no `0` / `9999` placeholder numbers) and place the measure test in `not_run`.
 - Native model setup failures record `requested_model`, leave the observed
   model unset, and distinguish skipped checks from executed smoke failures.
-- `ttft_ms` distinguishes server `timings.prompt_ms` (`unified_metric: ttft`)
-  from client whole-request fallback (`unified_metric: whole_request_latency`).
+- When `stream: true` is present in the contract (`factory.lab-loop`,
+  `workload.requests[*].params`, or `workload.params`), the runner sends a true
+  SSE streaming request and timestamps request start, the first nonempty
+  streamed token, and response completion, publishing client TTFT
+  (`timing_source: client_stream_first_token`), total request duration
+  (`timing_source: client_request_wall_clock`), and server prompt-evaluation
+  time (`timing_source: server_timings.prompt_ms`) as distinct measurements in
+  both `measurement-record.json` and the SQLite index.
+- Optional standalone diagnostic tests (`repeat_variance`, `long_context_probe`,
+  `prefill_sweep`, `nsys_profile`) emit structured evidence in
+  `diagnostics.json` (`factory.lab-diagnostics/1`) and index their summary
+  metrics under `workload=diagnostic:<id>`.
 - `peak_memory` is measured from the container's cgroup v2 (`memory.peak`,
   fallback `memory.current` / `docker stats`) and emitted with accounting boundary
   `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
