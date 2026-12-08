@@ -9,6 +9,7 @@ import {createRecord,digest} from '../rsi/records/index.js';
 import {diagnosisRequestKey,guidance,reviewedCandidates} from './observer_triage.mjs';
 import {grantAllowance} from './set_allowance.mjs';
 import {ReportHandoff} from './report-handoff.mjs';
+import {plannerActivity} from './planner-activity.mjs';
 import {LabDiagnosisInbox,currentLabRequest} from './lab-diagnosis.mjs';
 import {openWorkspace,operationsDirectory,publishFile} from './workspace.mjs';
 
@@ -393,6 +394,7 @@ function publish(c,directory,state,handoff,labInbox) {
     .all(c.factoryId).reverse().map(event=>({...JSON.parse(event.payload),type:event.type.slice('orchestration_'.length)}));
   const labCount = c.store.db.prepare("SELECT count(*) AS n FROM events WHERE type=? AND json_extract(payload,'$.factory_id')=?");
   publishFile(path.join(directory,'orchestrator','status.json'),JSON.stringify({...settings(c),...state,logs,
+    plannerActivity:plannerActivity(c.store.db,c.factoryId),
     labDiagnosis:{requested:labCount.get('lab_diagnosis_requested',c.factoryId).n,completed:labCount.get('lab_diagnosis_handled',c.factoryId).n},
     reportHandoff:{...handoff.status(),error:[handoff.status().error,labInbox?.error].filter(Boolean).join(' ')||null},
     at:new Date(c.now()).toISOString()}));
