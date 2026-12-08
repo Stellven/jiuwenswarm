@@ -133,6 +133,8 @@ The cockpit can dispatch this investigation for an enrolled run after its normal
 
 For PC acceptance, use a separate operations journal and the archived development case. Run `node integrations/m2/test-support/component-replay.mjs` there for the archived correction and controlled counterexamples. Add `--single-pass` for the same-input single-call comparison. The evaluator retains expected answers outside model contexts.
 
+From the Factory checkout, run `python -m pytest -q tests/factory/test_rsi_blind_owners.py` to verify the production evidence for three shuffled batch-delivery faults. On the configured Factory PC, set `RSI_LIVE_OWNER_REPLAY=1` to also run the real admission tick and read-only diagnosis agents for each case. Each case gets its own checkout, Factory home, and RSI journal. The evaluator saves the diagnosis, citations, requested next check, and evidence in `batch-case*/result.json` under pytest's temporary directory. Use a fresh `--basetemp` directory to retain a particular run.
+
 ## Local planner admission
 
 The timer scans scheduler handoffs, links applied changes to their recorded reason and evidence, and compares the parent and candidate on archived planning inputs. The supported target is `jiuwenswarm/factory/plan_compile.py`. An applied node contract revision or a single-node scheduler dependency update supplies the expected graph. The service replays both graph revisions for a dependency update. Node additions, cancellations and changes to the model prompt require a different evaluator.
