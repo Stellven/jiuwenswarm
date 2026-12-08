@@ -72,8 +72,13 @@ def holds(task, worktrees):
             isinstance(v, list) and all(isinstance(r, str) for r in v) for v in found.values())):
         raise ValueError('constraints.parallel.exclusive must map node ids to lists of resource names')
     shared = bool(task.get('source')) and not worktrees
-    drop = set() if shared else {'checkout'}
-    named = {key: set(value) - drop for key, value in (found or {}).items()}
+
+    def _normalize(resources):
+        if shared:
+            return {'checkout' if r.startswith('checkout:') else r for r in resources}
+        return set(resources) - {'checkout'}
+
+    named = {key: _normalize(value) for key, value in (found or {}).items()}
 
     def hold(node):
         if node['node_id'] in named:
