@@ -54,6 +54,28 @@ def test_operator_views_pending_and_controls_readiness_over_http(endpoint, capsy
     assert factory.requests() == sorted([first, second, staged])
 
 
+@pytest.mark.parametrize('profile', [[], ['--profile', 'spark-gb10']])
+def test_queue_cli_reports_partial_gateway_results(profile, monkeypatch, capsys):
+    cached = dict(request_id='labreq-' + 'a' * 24, state='requested', target_id='offline', lab_profile='spark-gb10')
+    legacy = dict(request_id='labreq-' + 'b' * 24, state='requested', target_id='offline')
+    current = dict(request_id='labreq-' + 'c' * 24, state='requested', target_id='online', lab_profile='spark-gb10')
+    snapshot = dict(deliveries=[cached, legacy, current], unavailable_targets=['offline'])
+
+    def request(self, method, path):
+        assert (method, path) == ('GET', '/v1/queue')
+        return snapshot
+
+    monkeypatch.setattr(RemoteMailbox, '_call', request)
+    endpoint = 'http://fixture.invalid'
+    assert RemoteMailbox(endpoint, 'factory-token').delivery_queue() == [current]
+    assert main(['--mailbox', endpoint, '--token', 'factory-token', *profile, 'queue']) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == ([cached, current] if profile else snapshot['deliveries'])
+    warning = json.loads(captured.err)
+    assert warning['unavailable_targets'] == ['offline']
+    assert 'could not be refreshed' in warning['warning']
+
+
 def test_readiness_permissions_and_body_validation(endpoint):
     request = 'labreq-' + 'c' * 24
     factory = RemoteMailbox(endpoint, 'factory-token')
@@ -105,6 +127,7 @@ def test_only_missing_queue_endpoint_signals_legacy_mailbox(endpoint, monkeypatc
     with pytest.raises(RemoteError, match='401'):
         RemoteMailbox(endpoint, 'wrong-token').delivery_queue()
     client = RemoteMailbox(endpoint, 'lab-token')
-    monkeypatch.setattr(client, '_call', lambda *args: {'deliveries': {}})
-    with pytest.raises(RemoteError, match='Invalid delivery queue'):
-        client.delivery_queue()
+    for snapshot in ({'deliveries': {}}, {'deliveries': [[]]}, {'deliveries': [], 'unavailable_targets': 'offline'}):
+        monkeypatch.setattr(client, '_call', lambda *args: snapshot)
+        with pytest.raises(RemoteError, match='Invalid delivery queue'):
+            client.delivery_queue()

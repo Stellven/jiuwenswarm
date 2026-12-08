@@ -147,3 +147,63 @@ def test_factory_delivery_reaches_the_worker_for_its_sealed_profile(tmp_path, se
                 manager.send('incompatible', unsupported, 'unsupported')
             assert Mailbox(default_root).requests() == []
             assert agent.mailbox.requests() == [request_id]
+
+
+@pytest.mark.parametrize('poll_before_outage', [False, True])
+def test_gateway_keeps_earlier_deliveries_visible_after_a_target_outage_and_restart(tmp_path, poll_before_outage):
+    token_file = tmp_path / 'factory.token'
+    token_file.write_text(FACTORY)
+    config = tmp_path / 'sparks.json'
+    older_root, free_root = tmp_path / 'older', tmp_path / 'free'
+    older_request, free_request = 'labreq-' + 'a' * 24, 'labreq-' + 'b' * 24
+
+    def target(name, port):
+        return dict(target_id=name, team_id='team-b', enabled=True, profile=name,
+                    mailbox_url=f'http://127.0.0.1:{port}', factory_token_file=str(token_file))
+
+    with receiver(free_root) as free_port:
+        with receiver(older_root) as older_port:
+            config.write_text(json.dumps(dict(factory_home=str(tmp_path / 'factory'),
+                factory_token_file=str(token_file), rsi_token_file=str(token_file),
+                targets=[target('older', older_port), target('free', free_port)])))
+            with gateway_http(NSparkLabManager(config)) as url:
+                factory = remote(url, FACTORY, tmp_path, 'publisher')
+                for request_id, profile in ((older_request, 'older'), (free_request, 'free')):
+                    package = dict(package_id='package-' + profile, origin=dict(task_id='factory-task'),
+                                   contract=dict(document=dict(target=profile)), lab_task={})
+                    assert factory.open_request(request_id, package)
+                    message = factory.post(request_id, 'factory', 'request', dict(lab_profile=profile))
+                    assert message['request_id'] == request_id
+                acknowledged = Mailbox(older_root).delivery_receipt(older_request)
+                if poll_before_outage:
+                    Mailbox(older_root).set_delivery_readiness(older_request, False, 'waiting for an input')
+                    older, _ = factory.delivery_queue()
+                    assert older['readiness'] == 'waiting_prep'
+
+        # The free Spark works its queue. The older Spark's mailbox is also down.
+        agent = LabAgent(Mailbox(free_root), 'free', 'command', 'free')
+        serve(agent, CommandAdapter('unused', tmp_path / 'worker'), once=True)
+        with gateway_http(NSparkLabManager(config)) as url:
+            factory = remote(url, FACTORY, tmp_path, 'restarted-gateway')
+            response = factory._call('GET', '/v1/queue')
+            assert response['unavailable_targets'] == ['older']
+            older, free = response['deliveries']
+            assert (older['request_id'], older['state'], older['lab_profile'], older['stale']) == (
+                older_request, 'requested', 'older', True)
+            assert older['readiness'] == ('waiting_prep' if poll_before_outage else 'ready')
+            assert (free['request_id'], free['state']) == (free_request, 'accepted')
+            assert not free.get('stale')
+
+        # A successful fresh read supersedes the cached pending state.
+        with receiver(older_root, older_port):
+            mailbox = Mailbox(older_root)
+            mailbox.set_delivery_readiness(older_request, True)
+            mailbox.post(older_request, 'lab', 'rejected')
+            gateway = NSparkLabManager(config)
+            restored = gateway.list_delivery_queue('older')
+            assert restored['unavailable_targets'] == []
+            assert restored['deliveries'][0]['state'] == 'rejected'
+            assert not restored['deliveries'][0].get('stale')
+            gateway._remember_publication('older', older_request, json.dumps(acknowledged))
+        assert NSparkLabManager(config).list_delivery_queue('older') == dict(
+            deliveries=[], unavailable_targets=['older'])

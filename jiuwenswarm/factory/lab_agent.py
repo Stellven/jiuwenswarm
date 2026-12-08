@@ -897,12 +897,28 @@ def main(argv=None):
         Path('~/.jiuwenswarm-factory/lab-agent').expanduser() if remote else Path(spec).expanduser())
     kind = args.adapter if args.command == 'serve' and args.adapter != 'operator' else 'operator'
     agent = LabAgent(mailbox, args.lab, kind, args.profile, cache=args.cache, state=state / 'lab-agent-state' / args.lab)
+    exit_code = 0
     try:
         if args.command == 'inbox':
             result = agent.inbox(args.all)
         elif args.command == 'queue':
-            result = [row for row in mailbox.delivery_queue() if row['state'] == 'requested'
-                      and (not args.profile or agent.matches(mailbox.package(row['request_id'])))]
+            snapshot = mailbox.delivery_queue_snapshot() if remote else dict(deliveries=mailbox.delivery_queue())
+            unavailable = snapshot.get('unavailable_targets', [])
+            result = []
+            for row in snapshot['deliveries']:
+                if row['state'] != 'requested':
+                    continue
+                if args.profile:
+                    if 'lab_profile' in row:
+                        if row['lab_profile'] not in (None, args.profile):
+                            continue
+                    elif row.get('target_id') in unavailable or not agent.matches(mailbox.package(row['request_id'])):
+                        continue
+                result.append(row)
+            if unavailable:
+                print(json.dumps(dict(warning='Delivery queue could not be refreshed for some targets',
+                                      unavailable_targets=unavailable)), file=sys.stderr)
+                exit_code = 2
         elif args.command == 'hold':
             result = mailbox.set_delivery_readiness(args.request_id, False, args.reason)
         elif args.command == 'release':
@@ -953,7 +969,7 @@ def main(argv=None):
         print(json.dumps(dict(error=str(exc))), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0
+    return exit_code
 
 
 if __name__ == '__main__':

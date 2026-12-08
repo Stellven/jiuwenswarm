@@ -341,8 +341,22 @@ class Mailbox:
 
     @staticmethod
     def _delivery_row(row, thread):
-        return dict(dict(row), origin=json.loads(row['origin']), state=thread['state'],
-                    open_questions=thread['open_questions'])
+        delivery = dict(dict(row), origin=json.loads(row['origin']), state=thread['state'],
+                        open_questions=thread['open_questions'])
+        body = next(m['body'] for m in thread['messages'] if m['type'] == 'request')
+        if 'lab_profile' in body and (body['lab_profile'] is None or isinstance(body['lab_profile'], str)):
+            delivery['lab_profile'] = body['lab_profile']
+        return delivery
+
+    def delivery_receipt(self, request_id):
+        """Read the committed queue receipt for an acknowledged publication."""
+        with self._queue_transaction() as db:
+            row = db.execute('SELECT * FROM deliveries WHERE request_id = ?', (request_id,)).fetchone()
+        if row is not None:
+            thread = self.thread(request_id)
+            if request_published(thread):
+                return self._delivery_row(row, thread)
+        return None
 
     def delivery_queue(self):
         """Published deliveries in durable receiver order, with their current thread state."""

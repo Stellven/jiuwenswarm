@@ -143,7 +143,10 @@ gateway configuration and role-token files. The gateway publishes
 for progress and results. Reuse the same `idem_key` and inputs when retrying.
 With the Factory token, `GET /v1/queue` shows the published entries in each
 Spark mailbox's receipt order. Use `?target_id=<target_id>` to inspect one
-mailbox. The response identifies targets whose queues could not be read.
+mailbox. The gateway identifies unavailable targets and displays their last
+known pending deliveries with `stale: true`. A successful mailbox poll refreshes
+that view. The operator's `lab-agent queue` command signals partial results on
+standard error while keeping the pending list on standard output.
 The gateway routes Factory packages only to targets that support the sealed
 Lab profile. The command worker resumes polling after a transient mailbox outage.
 
