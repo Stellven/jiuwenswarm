@@ -35,7 +35,11 @@ export function CockpitKpiBar({
 
   const labKpi = snapshot?.kpi.lab;
   const labBadge = capabilityBadgeMeta(labKpi?.status ?? 'degraded_offline');
-  const blockedCount = (snapshot?.live_benchmark.series ?? []).filter((p) => !p.guard_passed && p.measured).length;
+  const measuredPoints = (snapshot?.live_benchmark.series ?? []).filter((p) => p.measured);
+  const latestMeasured = measuredPoints.length > 0 ? measuredPoints[measuredPoints.length - 1] : null;
+  const memDim = latestMeasured?.dimensions.mem;
+  const latestGuardBlocked = Boolean(latestMeasured && (!latestMeasured.guard_passed || memDim?.guard_failed));
+  const blockedCount = measuredPoints.filter((p) => !p.guard_passed).length;
 
   const rsiKpi = snapshot?.kpi.rsi;
   const rsiBadge = capabilityBadgeMeta(rsiKpi?.status ?? 'degraded_offline');
@@ -100,27 +104,49 @@ export function CockpitKpiBar({
         </div>
       </button>
 
-      {/* 3. Independent Hardware Truth */}
+      {/* 3. Hardware Guard · Spark GB10 */}
       <button
         type="button"
         className="ck-kpi-card is-clickable"
-        style={{ borderTop: '3px solid #059669' }}
+        style={{ borderTop: `3px solid ${latestGuardBlocked ? '#dc2626' : '#059669'}` }}
         onClick={() => onNavigate('lab')}
         data-testid="kpi-card-lab"
       >
         <div className="ck-kpi-top">
-          <span>INDEPENDENT HARDWARE TRUTH</span>
-          <span className={`ck-pill ${labBadge.pillClass}`} style={{ padding: '1px 7px', fontSize: 9.5 }}>
-            {labBadge.label}
-          </span>
+          <span>HARDWARE GUARD · SPARK GB10</span>
+          {memDim?.measured ? (
+            <span
+              className="ck-mono"
+              style={{ color: latestGuardBlocked ? '#dc2626' : '#059669', fontWeight: 800 }}
+            >
+              {latestGuardBlocked ? '✗ BLOCKED' : '● swap=0'}
+            </span>
+          ) : (
+            <span className={`ck-pill ${labBadge.pillClass}`} style={{ padding: '1px 7px', fontSize: 9.5 }}>
+              {labBadge.label}
+            </span>
+          )}
         </div>
-        <div className="ck-kpi-val" style={{ color: '#047857' }}>
-          {labKpi?.reported_valid_count ?? validTotal}{' '}
-          <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>Verified</span>
+        <div className="ck-kpi-val" style={{ color: latestGuardBlocked ? '#dc2626' : '#047857' }}>
+          {memDim?.measured && typeof memDim.raw_value === 'number' ? (
+            <>
+              {memDim.raw_value.toFixed(1)} GiB{' '}
+              <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>/ 108G cap</span>
+            </>
+          ) : (
+            <>
+              {labKpi?.reported_valid_count ?? validTotal}{' '}
+              <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>Verified · Mem N/A</span>
+            </>
+          )}
         </div>
         <div className="ck-kpi-sub">
-          Queue {labKpi?.queue_depth ?? 0} · Running {labKpi?.running_count ?? 0} ·{' '}
-          {blockedCount > 0 ? `${blockedCount} guard blocked` : '0 self-graded'}
+          0 self-graded ·{' '}
+          {latestGuardBlocked
+            ? 'Exceeded 108G guard — vetoed ✗'
+            : blockedCount > 0
+              ? `${blockedCount} blocked · SHA-256 custody`
+              : `Queue ${labKpi?.queue_depth ?? 0} · SHA-256 custody`}
         </div>
       </button>
 
@@ -142,20 +168,19 @@ export function CockpitKpiBar({
           {pendingApprovals > 0 ? (
             <>
               {pendingApprovals}{' '}
-              <span style={{ fontSize: 13, color: '#d97706' }}>Pending</span>
+              <span style={{ fontSize: 13, color: '#d97706' }}>Fix Ready</span>
             </>
           ) : (
             <>
-              {rsiKpi?.diagnosis_count ?? 0}{' '}
-              <span style={{ fontSize: 13, color: '#64748b' }}>Diagnoses</span>
+              0 <span style={{ fontSize: 13, color: '#64748b' }}>Pending</span>
             </>
           )}
         </div>
         <div className="ck-kpi-sub">
-          Mode: {rsiKpi?.mode ?? 'Manual'} ·{' '}
+          Mode: {rsiKpi?.mode ?? 'Manual'} · {rsiKpi?.diagnosis_count ?? 0} diag ·{' '}
           {typeof tokensLeft === 'number'
             ? `${tokensLeft.toLocaleString()} tok left`
-            : 'Operator token budget N/A'}
+            : 'Budget N/A'}
         </div>
       </button>
     </div>

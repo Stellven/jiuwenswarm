@@ -1238,3 +1238,238 @@ def test_rsi_bridge_real_status_json_schema_proxy_approval_and_missing_token(tmp
             headers=ok_origin,
         )
         assert resp_403.status_code == 403
+
+
+def test_day5_nspark_lab_gateway_19220_simulated_null_honesty_and_backend_seams(tmp_path: Path):
+    """Day 5: verify read-only wiring to :19220 lab_loop_manager endpoints, simulated=null honesty, report_valid vs outcome, and backend_seams."""
+    lab_token = 'factory_gateway_secret_' + 'f' * 24
+    req_blocked = 'labreq-' + '3' * 24
+    pkg_blocked = {
+        'schema': 'factory.lab-package/1',
+        'package_id': 'pkg-gen03',
+        'origin': {'task_id': 'mimo-mxfp4-spark-improve', 'run_id': 'run-spark-003', 'node_id': 'deliver'},
+        'release': {'digest': 'sha256:' + 'c' * 64},
+        'contract': {'id': 'mimo-mxfp4-spark-improve', 'document': {'target': {'profile': 'spark-gb10'}}},
+    }
+    report_blocked = {
+        'schema': 'factory.lab-report/1',
+        'request_id': req_blocked,
+        'package_id': 'pkg-gen03',
+        'report_valid': True,
+        'outcome': 'failed',
+        'target_id': 'tpc-spark-001',
+        'hardware': 'gn100-730a/spark-gb10',
+        'admission': {'decision': 'admitted'},
+        'results': [
+            {
+                'id': 'decode_tokens_per_second',
+                'unified_metric': 'decode_rate',
+                'arm': 'candidate',
+                'value': 42.2,
+                'unit': 'tokens/s',
+                'measurement_status': 'measured',
+            },
+            {
+                'id': 'client_ttft_ms',
+                'unified_metric': 'ttft',
+                'arm': 'candidate',
+                'value': 188.0,
+                'unit': 'ms',
+                'measurement_status': 'measured',
+            },
+            {
+                'id': 'p99_tail_latency_ms',
+                'arm': 'candidate',
+                'value': None,
+                'unit': 'ms',
+                'measurement_status': 'simulated',
+            },
+        ],
+        'checks': [
+            {'id': 'c-mem', 'verdict': 'fail', 'observed_gib': 114.2},
+            {'id': 'bit_exact_parity', 'verdict': 'pass'},
+        ],
+    }
+
+    class _MockNSparkGateway(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, body: dict):
+            raw = json.dumps(body).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split('?')[0]
+            if path == '/v1/health':
+                return self._send(200, {
+                    'format': 'factory.lab-mailbox/1',
+                    'role': 'factory',
+                    'gateway': 'multi-target',
+                    'factory_home': str(tmp_path / 'private-lab-home'),
+                    'enabled_targets': ['tpc-spark-001'],
+                    'all_targets_ready': True,
+                })
+            if path == '/v1/requests':
+                return self._send(200, {'requests': [{'request_id': req_blocked, 'target_id': 'tpc-spark-001'}]})
+            if path == f'/v1/requests/{req_blocked}/package':
+                return self._send(200, pkg_blocked)
+            if path == f'/v1/requests/{req_blocked}/messages':
+                return self._send(200, {
+                    'messages': [
+                        {'id': 'factory-000001', 'seq': 1, 'sender': 'factory', 'type': 'request', 'request_id': req_blocked, 'body': {'package_id': 'pkg-gen03'}, 'at': '2026-12-09T11:59:00Z'},
+                        {'id': 'lab-000001', 'seq': 1, 'sender': 'lab', 'type': 'accepted', 'request_id': req_blocked, 'body': {'lab': {'name': 'tpc-spark-001', 'profile': 'spark-gb10'}}, 'at': '2026-12-09T11:59:10Z'},
+                        {'id': 'lab-000002', 'seq': 2, 'sender': 'lab', 'type': 'report', 'request_id': req_blocked, 'body': report_blocked, 'at': '2026-12-09T12:00:00Z'},
+                    ],
+                    'invalid': [],
+                })
+            if path == f'/v1/requests/{req_blocked}/diagnoses':
+                return self._send(200, {
+                    'requests': [
+                        {'id': 'lab-000002', 'type': 'request_diagnosis', 'body': {'question': 'Memory guard 114.2 GiB > 108.0 GiB'}},
+                    ],
+                })
+            if path == '/v1/queue':
+                return self._send(200, {
+                    'deliveries': [{'request_id': req_blocked, 'receipt_sequence': 1, 'state': 'reported', 'target_id': 'tpc-spark-001'}],
+                    'unavailable_targets': [],
+                })
+            if path == '/v1/targets':
+                return self._send(200, {
+                    'schema': 'lab-loop.targets/1',
+                    'factory_home': str(tmp_path / 'private-lab-home'),
+                    'targets': [
+                        {
+                            'target_id': 'tpc-spark-001',
+                            'team_id': 'core',
+                            'profile': 'spark-gb10',
+                            'enabled': True,
+                            'health': {'reachable': True},
+                            'target': {'host': 'gn100-730a', 'profile': 'spark-gb10'},
+                            'readiness': {'ready': True, 'advertised': True, 'issues': []},
+                        },
+                    ],
+                })
+            if path == '/v1/measurements':
+                return self._send(200, {
+                    'schema': 'lab-loop.measurements/1',
+                    'db_path': str(tmp_path / 'measurement-index.sqlite'),
+                    'count': 2,
+                    'measurements': [
+                        {
+                            'id': 'm-mem-1',
+                            'unified_metric': 'peak_memory',
+                            'original_metric': 'peak_memory',
+                            'value': float(114.2 * (1024 ** 3)),
+                            'unit': 'bytes',
+                            'memory_pool': None,
+                            'boundary': 'container_cgroup_memory_peak',
+                            'measurement_status': 'measured',
+                            'arm': 'candidate',
+                            'target_id': 'tpc-spark-001',
+                            'hardware': 'gn100-730a/spark-gb10',
+                            'outcome': 'failed',
+                            'request_id': req_blocked,
+                        },
+                        {
+                            'id': 'm-sim-ignored',
+                            'unified_metric': 'whole_request_latency',
+                            'original_metric': 'p99_tail_latency_ms',
+                            'value': 0.0,
+                            'unit': 'ms',
+                            'measurement_status': 'simulated',
+                            'arm': 'candidate',
+                            'request_id': req_blocked,
+                        },
+                    ],
+                })
+            if path == '/v1/runs':
+                return self._send(200, {
+                    'runs': [
+                        {
+                            'run_id': 'mgr-run-03',
+                            'request_id': req_blocked,
+                            'target_id': 'tpc-spark-001',
+                            'state': 'reported',
+                            'outcome': 'failed',
+                            'report_valid': True,
+                        },
+                    ],
+                })
+            if path == '/v1/retries':
+                return self._send(200, {'retries': []})
+            return self._send(404, {'error': 'Not found'})
+
+    with _MockServer(_MockNSparkGateway) as gw:
+        app = FastAPI()
+        attach_cockpit_routes(
+            app,
+            intent_service=_StubIntentService([]),
+            planner_service=_StubPlannerService([]),
+            scheduler_service=_StubSchedulerService([], homes=[]),
+            lab_adapter=LabBridgeAdapter(manager_url=gw.url, token=lab_token),
+            rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', timeout=0.2),
+        )
+        client = TestClient(app)
+        snap_resp = client.get('/api/factory/cockpit/snapshot')
+        assert snap_resp.status_code == 200
+        snap = snap_resp.json()
+
+        lab_loop = snap['loops']['lab']
+        assert lab_loop['status'] == 'live'
+        assert lab_loop['source'] == 'lab_loop_gateway'
+        assert lab_loop['gateway_capabilities'] == {
+            'health': True,
+            'requests': True,
+            'queue': True,
+            'targets': True,
+            'measurements': True,
+            'runs': True,
+            'retries': True,
+        }
+        assert len(lab_loop['targets']) == 1
+        assert lab_loop['targets'][0]['target_id'] == 'tpc-spark-001'
+        assert lab_loop['targets'][0]['hardware'] == 'gn100-730a/spark-gb10'
+        assert lab_loop['measurement_index']['available'] is True
+        assert lab_loop['measurement_index']['measured_row_count'] == 1  # simulated row excluded!
+
+        req_summary = lab_loop['requests'][0]
+        assert req_summary['report_valid'] is True
+        assert req_summary['outcome'] == 'failed'
+        assert req_summary['checks_summary'] == 'checks[c-mem]: fail'
+        assert req_summary['target_id'] == 'tpc-spark-001'
+        assert req_summary['hardware'] == 'gn100-730a/spark-gb10'
+        assert req_summary['valid'] is None  # raw mailbox unverified security boundary preserved
+
+        # Live benchmark reflects :19220 measurement index, blocks >108 GiB guard, and leaves simulated P99 unmeasured!
+        bench = snap['live_benchmark']
+        assert bench['source'] == 'lab_measurement_index'
+        pt = bench['series'][0]
+        assert pt['measured'] is True
+        assert pt['guard_passed'] is False
+        assert pt['status'] == 'guard_blocked'
+        assert pt['dimensions']['decode']['measured'] is True
+        assert pt['dimensions']['ttft']['measured'] is True
+        assert pt['dimensions']['mem']['measured'] is True
+        assert pt['dimensions']['mem']['guard_failed'] is True
+        assert pt['dimensions']['quality']['measured'] is True
+        assert pt['dimensions']['quality']['pct'] == 100.0
+        assert pt['dimensions']['p99']['measured'] is False
+        assert pt['dimensions']['p99']['pct'] is None
+        assert pt['dimensions']['p99']['raw_display'] == 'N/A (unmeasured)'
+
+        # Backend seams matrix accurately reports wired vs pending seams
+        seams = {s['id']: s for s in snap['backend_seams']}
+        assert seams['lab.gateway_targets_and_index']['status'] == 'live'
+        assert seams['lab.gateway_targets_and_index']['wired'] is True
+        assert seams['lab.sla_p99_and_parity_metrics']['wired'] is False  # p99 unmeasured -> honestly marked pending!
+        assert seams['rsi.approved_fix_to_iteration']['status'] == 'cli_only'
+        assert seams['rsi.a2_a4_factory_writeback']['status'] == 'planned_slot'
+
+        # Zero token or host filesystem path leak
+        assert lab_token not in snap_resp.text
+        assert str(tmp_path) not in snap_resp.text

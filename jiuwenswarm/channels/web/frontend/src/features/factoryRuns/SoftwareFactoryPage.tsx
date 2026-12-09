@@ -195,6 +195,17 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
     return 'intent';
   }, [entry]);
 
+  const activeTraceRef = useMemo(() => {
+    const sfEntry = entry?.view === 'softwareFactory' ? entry : undefined;
+    if (activeStage === 'scheduler') {
+      return sfEntry?.runId ?? handoffPlanId ?? handoffIntentId;
+    }
+    if (activeStage === 'planner') {
+      return sfEntry?.planId ?? handoffPlanId ?? handoffIntentId;
+    }
+    return sfEntry?.intentId ?? handoffIntentId ?? handoffPlanId;
+  }, [activeStage, entry, handoffIntentId, handoffPlanId]);
+
   const goStage = useCallback((stage: FactoryStage, id?: string) => {
     window.location.hash = factoryHref(stage, id);
   }, []);
@@ -417,6 +428,16 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
           >
             {t('softwareFactory.views.cockpit')}
           </a>
+          {activeTraceRef && (
+            <a
+              href={cockpitHref('overview', { trace: activeTraceRef })}
+              className="sf-util-btn"
+              title={`Trace ${activeTraceRef} across Loop 1 -> Loop 2 -> Loop 3 in the unified Cockpit`}
+              data-testid="sf-track-in-cockpit"
+            >
+              <span>Track {shortDigest(activeTraceRef, 12)} →</span>
+            </a>
+          )}
           <a
             href={plannerHref(handoffPlanId, 'ablation')}
             className={`sf-util-btn ${activeUtility === 'ablation' ? 'is-active' : ''}`}
