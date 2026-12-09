@@ -66,7 +66,8 @@ def _contract_doc(package):
 
 def lab_profile(package):
     from .lab_manager import contract_view
-    return (package['lab_task'].get('constraints', {}).get('lab_profile')
+    task = package['lab_task']
+    return (task.get('lab_profile') or task.get('constraints', {}).get('lab_profile')
             or contract_view(_contract_doc(package))['target'])
 
 
@@ -94,6 +95,8 @@ class LabAgent:
         return dict(name=self.name, kind=self.kind, version=VERSION)
 
     def matches(self, package):
+        if package.get('schema') == 'factory.lab-package/2':
+            return False  # Lab Manager assembles intake packages before publishing an execution request.
         return self.profile is None or lab_profile(package) in {None, self.profile}
 
     def inbox(self, everything=False):

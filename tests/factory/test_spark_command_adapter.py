@@ -315,6 +315,24 @@ def test_oci_uses_the_first_sealed_model_not_sorted_local_files(admitted_oci_pac
     assert meta["pack_dir_mounted"] == str(second.parent)
 
 
+def test_oci_loader_failure_names_the_missing_dependency(source_package, tmp_path, monkeypatch):
+    release_file = tmp_path / "release.json"
+    release_file.write_text(json.dumps({"document": {"engine": {"manifest": {"digest": "fixture"}}}}))
+    monkeypatch.setenv("FACTORY_LAB_RELEASE", str(release_file))
+
+    def fail_oci(_release, _request, _model, _prompts, _n_predict, _ngl, log_path):
+        log_path.write_text("llama-server: error while loading shared libraries: libfoo.so: "
+                            "cannot open shared object file: No such file or directory\n")
+        raise RuntimeError("Container exited early")
+
+    monkeypatch.setattr(adapter, "run_docker_oci_engine", fail_oci)
+    report, telemetry, _ = _run(source_package, tmp_path, monkeypatch, source=False)
+    assert report["outcome"] == "failed"
+    assert "missing runtime library libfoo.so" in report["summary"]
+    assert telemetry["execution"]["failure_reason"] == "missing_runtime_dependency"
+    assert telemetry["execution"]["missing_library"] == "libfoo.so"
+
+
 @pytest.mark.parametrize("problem", ["missing_view", "missing_entrypoint", "wrong_size", "wrong_release"])
 def test_oci_pack_failure_stops_before_loading_the_image(admitted_oci_pack, tmp_path, monkeypatch, problem):
     document, first, _, _ = admitted_oci_pack

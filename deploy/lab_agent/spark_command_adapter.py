@@ -364,6 +364,17 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
     return mounts_flags, env_flags, cleaned_argv, meta
 
 
+def _missing_runtime_library(error: str, log_path: Path) -> str | None:
+    try:
+        with log_path.open("rb") as log:
+            log.seek(max(0, log.seek(0, os.SEEK_END) - 16 * 1024))
+            error += "\n" + log.read().decode("utf-8", errors="replace")
+    except OSError:
+        pass
+    failure = re.search(r"error while loading shared libraries: ([^:/\s]+): cannot open shared object file", error)
+    return failure[1] if failure else None
+
+
 def run_docker_oci_engine(
     release_doc: dict,
     request_id: str,
@@ -689,7 +700,17 @@ def main() -> int:
             if problem := _decode_threshold_failure(live_data, min_decode_tps):
                 failure_reasons.append(problem)
         except Exception as exc:
-            failure_reasons.append(f"Engine execution failed: {exc}")
+            missing_library = _missing_runtime_library(str(exc), server_log) if has_oci_engine else None
+            if missing_library:
+                exec_meta.update(
+                    failure_stage="runtime_evaluation",
+                    failure_kind="execution",
+                    failure_reason="missing_runtime_dependency",
+                    missing_library=missing_library,
+                )
+                failure_reasons.append(f"OCI engine is missing runtime library {missing_library}: {exc}")
+            else:
+                failure_reasons.append(f"Engine execution failed: {exc}")
 
     post_gpu = gpu_telemetry()
     ended_at = utc_now()

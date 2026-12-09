@@ -224,6 +224,12 @@ with the same mailbox endpoint and Factory role token, independently of Schedule
 For one run home, use `--home <run-home>`. The collector writes into the existing
 Factory store so RSI can observe results there.
 
+### Compiled-engine deliveries
+
+For **factory.lab-package/2**, upload the sealed Builder archive, receipt, and model pack manifest through the existing v2 intake. The Manager uses Docker Buildx to assemble the binaries on the recipe’s digest-pinned runtime base. It can export directly to OCI or use the OCI layout included in a modern Docker image archive. The Manager host needs access to the pinned base.
+
+Assembly retains the image and release digests. Before fresh dispatch, the Manager verifies that the target has the exact release blobs. A complete target-side model pack stays in place. The Agent admits that release and returns its report through the linked runtime request.
+
 ### Measurement index, shared vocabulary, and N-Spark deployment
 
 The gateway (`lab_loop_manager.py`) maintains a rebuildable SQLite measurement
