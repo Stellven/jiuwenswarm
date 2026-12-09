@@ -7,10 +7,14 @@ import type {
   CapabilityStatus,
   CockpitLineage,
   CockpitSnapshot,
+  LabRequestDetail,
+  LabRequestSummary,
   LiveBenchmarkPoint,
 } from './cockpitApi';
 
 export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi';
+export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
+export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
 
 export interface E2EStepDescriptor {
   idx: number;
@@ -340,6 +344,181 @@ export function computeBenchmarkChartGeometry(
   });
 
   return { measuredCoords, inFlightSlots, allX };
+}
+
+export interface LabArmComparisonRow {
+  key: BenchmarkDimensionKey;
+  metricName: string;
+  directionHint: string;
+  condition: string;
+  referenceDisplay: string;
+  candidateDisplay: string;
+  rooflinePct: number | null;
+  measured: boolean;
+  guardFailed: boolean;
+  verdictLabel: string;
+  verdictTone: 'pass' | 'fail' | 'warn' | 'muted';
+}
+
+export function isLabRequestBlocked(req: LabRequestSummary, point?: LiveBenchmarkPoint | null): boolean {
+  const st = String(req.state ?? '').toLowerCase();
+  const vd = String(req.verdict ?? '').toLowerCase();
+  if (st === 'failed' || st === 'rejected' || st === 'blocked') return true;
+  if (req.valid === false || req.admission_ok === false) return true;
+  if (['fail', 'failed', 'blocked', 'guard_fail', 'rejected', 'error'].includes(vd)) return true;
+  if (point && point.measured && !point.guard_passed) return true;
+  return false;
+}
+
+export function filterLabRequests(
+  requests: LabRequestSummary[],
+  filter: LabQueueFilter,
+  pointsByReqId?: Map<string, LiveBenchmarkPoint>,
+): LabRequestSummary[] {
+  if (filter === 'all') return requests;
+  return requests.filter((req) => {
+    const st = String(req.state ?? '').toLowerCase();
+    const blocked = isLabRequestBlocked(req, pointsByReqId?.get(req.request_id));
+    if (filter === 'blocked') return blocked;
+    if (filter === 'reported') return st === 'reported' && !blocked;
+    if (filter === 'active') {
+      return st === 'requested' || st === 'accepted' || st === 'running' || st === 'cancel_requested';
+    }
+    return true;
+  });
+}
+
+function formatRefValue(key: BenchmarkDimensionKey, raw: unknown): string {
+  if (raw === null || raw === undefined || raw === '') return '—';
+  if (key === 'quality') {
+    if (typeof raw === 'boolean') return raw ? 'Bit-Exact' : 'Mismatch';
+    return String(raw);
+  }
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return String(raw);
+  if (key === 'decode') return `${num.toFixed(1)} tok/s`;
+  if (key === 'ttft') return `${Math.round(num)} ms`;
+  if (key === 'mem') {
+    const gib = num > 1024 * 1024 ? num / (1024 ** 3) : num;
+    return `${gib.toFixed(1)} GiB`;
+  }
+  if (key === 'p99') return `${num.toFixed(1)} ms`;
+  return String(raw);
+}
+
+function pickRefMetric(metrics: Record<string, unknown> | undefined, keys: string[]): unknown {
+  if (!metrics) return undefined;
+  for (const k of keys) {
+    if (metrics[k] !== undefined && metrics[k] !== null) return metrics[k];
+  }
+  return undefined;
+}
+
+/**
+ * Build the 5-row Arm-by-Arm verified comparison table for Lab `Verified Reports & Arms`.
+ * Remains 100% honest: unmeasured dimensions show `N/A (unmeasured)` with muted verdict.
+ */
+export function extractArmComparisonRows(
+  req: LabRequestSummary | null,
+  point: LiveBenchmarkPoint | null,
+  detail?: LabRequestDetail | null,
+): LabArmComparisonRow[] {
+  const metrics = (detail?.metrics ?? req?.metrics ?? {}) as Record<string, unknown>;
+  const defs: Array<{
+    key: BenchmarkDimensionKey;
+    metricName: string;
+    directionHint: string;
+    condition: string;
+    refKeys: string[];
+  }> = [
+    {
+      key: 'decode',
+      metricName: 'decode_tokens_per_second',
+      directionHint: 'higher better · primary',
+      condition: 'warm · median',
+      refKeys: ['reference:decode_tokens_per_second', 'baseline:decode_tokens_per_second', 'reference:decode'],
+    },
+    {
+      key: 'ttft',
+      metricName: 'client_ttft_ms',
+      directionHint: 'lower better',
+      condition: 'cold + warm',
+      refKeys: ['reference:client_ttft_ms', 'baseline:client_ttft_ms', 'reference:ttft_ms'],
+    },
+    {
+      key: 'mem',
+      metricName: 'sampled_peak_memory_bytes',
+      directionHint: 'hard guard <= 108 GiB',
+      condition: 'cgroup peak · swap=0',
+      refKeys: [
+        'reference:sampled_peak_memory_bytes',
+        'reference:cgroup_peak_memory_bytes',
+        'baseline:sampled_peak_memory_bytes',
+        'reference:sampled_peak_memory_gib',
+      ],
+    },
+    {
+      key: 'quality',
+      metricName: 'bit_exact_parity',
+      directionHint: 'mandatory check',
+      condition: 'greedy · parity',
+      refKeys: ['reference:bit_exact_parity', 'baseline:bit_exact_parity'],
+    },
+    {
+      key: 'p99',
+      metricName: 'p99_tail_latency_ms',
+      directionHint: 'lower better',
+      condition: 'cold-start tail',
+      refKeys: ['reference:p99_tail_latency_ms', 'baseline:p99_tail_latency_ms', 'reference:p99_ms'],
+    },
+  ];
+
+  return defs.map((def) => {
+    const dim = point?.dimensions[def.key];
+    const measured = Boolean(dim?.measured);
+    const guardFailed = Boolean(dim?.guard_failed);
+    const refRaw = pickRefMetric(metrics, def.refKeys);
+    const referenceDisplay =
+      refRaw !== undefined
+        ? formatRefValue(def.key, refRaw)
+        : def.key === 'quality' && measured
+          ? 'reference'
+          : '—';
+
+    let candidateDisplay = 'N/A (unmeasured)';
+    if (dim && dim.measured) {
+      candidateDisplay = dim.delta && dim.delta !== 'baseline' ? `${dim.raw_display} (${dim.delta})` : dim.raw_display;
+    }
+
+    let verdictLabel = 'unmeasured';
+    let verdictTone: LabArmComparisonRow['verdictTone'] = 'muted';
+    if (measured) {
+      if (guardFailed) {
+        verdictLabel = 'guard fail';
+        verdictTone = 'fail';
+      } else if (def.key === 'p99' && dim && dim.pct !== null && dim.pct < 80) {
+        verdictLabel = 'RSI diag';
+        verdictTone = 'warn';
+      } else {
+        verdictLabel = def.key === 'mem' || def.key === 'quality' ? 'pass' : 'verified';
+        verdictTone = 'pass';
+      }
+    }
+
+    return {
+      key: def.key,
+      metricName: def.metricName,
+      directionHint: def.directionHint,
+      condition: def.condition,
+      referenceDisplay,
+      candidateDisplay,
+      rooflinePct: measured && dim ? dim.pct : null,
+      measured,
+      guardFailed,
+      verdictLabel,
+      verdictTone,
+    };
+  });
 }
 
 /**
