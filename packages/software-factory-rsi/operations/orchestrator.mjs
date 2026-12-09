@@ -338,8 +338,7 @@ async function review(c,request,guide,{model,authenticate,directory,investigate,
     const history=repairHistory(c,target);
     const memory=target?c.readMemory('orchestrator',{targetName:target}).slice(-3).map(entry=>({
       id:entry.id,rootCause:entry.rootCause,status:entry.status,target:entry.target})):undefined;
-    for (const item of history) for (const ref of [item.proposal_ref,item.evidence_ref])
-      if (ref && !contextRefs.some(x=>x.sha256===ref.sha256)) contextRefs.push(ref);
+
     const patchEvidence=labRequested && ccRoute?.direct && ccRoute.patch_evidence &&
       evidence.patch_digests?.includes(ccRoute.patch_evidence.sha256) ? ccRoute.patch_evidence : null;
     const input = JSON.stringify({factory:factoryContext,orientation,attribution,skill:skill.text,repair_history:history,memory,
@@ -379,6 +378,12 @@ async function review(c,request,guide,{model,authenticate,directory,investigate,
       patchRef=c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',refs:[candidate.source_ref],
         payload:{artifact_type:'rsi_cc_original_diff',content:{sha256:patchEvidence.sha256,base64:originalPatch.toString('base64')}}}));
       contextRefs.push(patchRef);
+    }
+    if (history.length || memory?.length) {
+      const refs=history.flatMap(item=>[item.proposal_ref,...(item.evidence_ref?[item.evidence_ref]:[])]);
+      contextRefs.push(c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,refs,
+        producer:{role:'orchestrator',skills:[],models:[]},
+        payload:{artifact_type:'rsi_diagnosis_memory',content:{history,memory:memory??[]}}})));
     }
     c.beginModelInvocation({key:callKey,model:modelName,contextRefs,skillRef,limits,tokenEstimate,deadline:new Date(now+limits.timeout_ms).toISOString()});
     log(c,'dispatch','Started read-only diagnosis.',{key:request.key,approval,mode:state.mode,start:state.start,estimated_tokens:tokenEstimate});

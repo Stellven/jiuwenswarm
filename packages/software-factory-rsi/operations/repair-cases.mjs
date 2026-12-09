@@ -131,7 +131,8 @@ export async function pollRepair(c,state,route,lookup) {
         current=receive(c,current,row,current.criterion?.kind==='lab'?'lab':'node','Factory registered the child');
       if (row.kind==='node' && current.next==='node' && current.criterion?.kind==='node' &&
           row.node_id===current.node_id && row.release===current.release && row.operation===current.criterion.operation &&
-          row.inputs_sha256===current.criterion.inputs_sha256 && typeof row.passed==='boolean')
+          row.inputs_sha256===current.criterion.inputs_sha256 && row.expected===current.criterion.expected &&
+          typeof row.passed==='boolean' && (!row.passed || row.actual===row.expected))
         current=receive(c,current,row,row.passed?'closed':'diagnosis',row.reason);
     }
     if (current.next==='lab') {

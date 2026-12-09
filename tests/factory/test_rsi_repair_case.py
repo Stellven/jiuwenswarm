@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
+
 import socketserver
 import subprocess
 import sys
@@ -16,7 +16,7 @@ import time
 import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host, encoded
-from jiuwenswarm.factory import api, cc_selection, node_contract, rsi_cc_requests, scheduler, scheduler_actions
+from jiuwenswarm.factory import api, cc_factory, cc_selection, node_contract, rsi_cc_requests, scheduler, scheduler_actions
 from jiuwenswarm.factory.node_finalize import draft_final
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
@@ -77,7 +77,7 @@ def test_precision_repair_case(tmp_path, monkeypatch, expected, terminal):
     profile = dict(cc=cc, operation=operation, parent_release=parent, route='ccv2-native-image',
                    runner_image=os.environ['FACTORY_CC_PATCH_TEST_IMAGE'],
                    regression=dict(inputs=flow.precision_inputs(2**53 + 1, float(2**53)),
-                                   parent_outputs=flow.precision_outputs(0, False), expected_outputs=flow.precision_outputs(1, False)),
+                                   parent_outputs=flow.precision_outputs(0.0, False), expected_outputs=flow.precision_outputs(1.0, False)),
                    happy=dict(inputs=flow.precision_inputs(3, 3), expected_outputs=flow.precision_outputs(0, True)))
     with Store(home) as store:
         store.create_task(dict(task_id='task', objective=why, contract_id=str(flow.contract_file(tmp_path, why)),
@@ -130,6 +130,9 @@ def test_precision_repair_case(tmp_path, monkeypatch, expected, terminal):
                 scheduler_actions.poll_cc_requests(store, 'task')
                 if cc_selection.resolve(store, 'task', rid):
                     break
+                result = cc_factory.result(store, 'task', request_id=rid)
+                if result and result['outcome'] != 'experimental_admitted':
+                    pytest.fail(str(result))
                 time.sleep(0.1)
             child = cc_selection.resolve(store, 'task', rid)
             assert child and child['version'] == '1.0.4'

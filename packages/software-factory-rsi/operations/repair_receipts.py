@@ -71,6 +71,7 @@ def receipts(route, proposal):
                       and isinstance(actual, bool) == isinstance(expected, bool) and actual == expected)
             evidence.append(dict(kind='node', ref=call['key'], node_id=node, operation=call['capability'],
                                  inputs_sha256=criterion['inputs_sha256'], release=call['release'], passed=passed,
+                                 expected=expected, actual=actual if type(actual) in (int, float, bool, str) else None,
                                  reason=f'{call["state"]}: expected {expected!r}, observed {str(actual)[:180]}'))
             break
     return evidence
