@@ -207,6 +207,24 @@ export interface CustodyExportResult {
   download_url: string;
 }
 
+export interface RsiRunEvidenceResponse {
+  status: CapabilityStatus;
+  source: string;
+  run_id: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface SlotInvokeResponse {
+  schema: string;
+  slot_id: string;
+  implemented: boolean;
+  status: CapabilityStatus;
+  contract_schema: string;
+  prerequisites?: string[];
+  message?: string;
+  result?: Record<string, unknown>;
+}
+
 export interface CockpitLineageTimelineEvent {
   loop: 'factory' | 'lab' | 'rsi';
   stage: string;
@@ -383,5 +401,32 @@ export const cockpitApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+  },
+
+  getRsiStatus(signal?: AbortSignal): Promise<CockpitSnapshot['loops']['rsi']> {
+    return fetchJson<CockpitSnapshot['loops']['rsi']>('/api/factory/cockpit/rsi/status', { signal });
+  },
+
+  getRsiRunEvidence(runId: string, signal?: AbortSignal): Promise<RsiRunEvidenceResponse> {
+    return fetchJson<RsiRunEvidenceResponse>(
+      `/api/factory/cockpit/rsi/run-evidence/${encodeURIComponent(runId)}`,
+      { signal },
+    );
+  },
+
+  async invokeSlot(slotId: string, payload: Record<string, unknown> = {}): Promise<SlotInvokeResponse> {
+    const resp = await fetch(apiUrl(`/api/factory/cockpit/slots/${encodeURIComponent(slotId)}/invoke`), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as SlotInvokeResponse & { detail?: string; error?: string };
+    if (resp.ok || resp.status === 501) {
+      return body;
+    }
+    throw new Error(body.detail || body.error || `HTTP ${resp.status}`);
   },
 };

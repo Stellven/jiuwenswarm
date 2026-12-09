@@ -1091,3 +1091,150 @@ def test_lab_bridge_role_split_fields_and_diagnosis_inbox(tmp_path: Path):
     assert bad_summary['admission_ok'] is False
     assert bad_summary['manager_verified'] is False
     assert bad_summary['invalid_count'] == 1
+
+
+def test_rsi_bridge_real_status_json_schema_proxy_approval_and_missing_token(tmp_path: Path):
+    """Day 4: verify RsiBridgeAdapter parses real :19207/status.json payloads, proxies approvals, and enforces token rules."""
+    rsi_token = 'b' * 64
+    approval_hash = 'c' * 64
+    received_controls: list[dict] = []
+
+    class _RealRsiHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == '/status.json':
+                is_op = self.headers.get('X-RSI-Operator') == rsi_token
+                body = {
+                    'operator': is_op,
+                    'labDiagnosis': {'requested': 2, 'completed': 1},
+                    'observe': {
+                        'decision': 'Recommend diagnosis',
+                        'eligible': 1,
+                        'requested': 1,
+                        'diagnosis': 'The Lab Manager requested diagnosis. The orchestrator is waiting for Manual approval.',
+                    },
+                    'orchestration': {
+                        'state': 'Waiting for operator approval.',
+                        'mode': 'Manual',
+                        'started': True,
+                        'modeVersion': 'mv-42',
+                        'pending': {
+                            'kind': 'diagnosis',
+                            'key': 'diag-day4-001',
+                            'approval': approval_hash,
+                            'runId': 'run-day4-001',
+                            'message': 'Cold-start P99 spike linked to warm-up prefix eviction.',
+                            'evidence': ['7' * 64],
+                        },
+                        'logs': [{'at': '2026-12-09T10:15:00Z', 'message': 'Lab Manager requested a read-only diagnosis.'}],
+                    },
+                    'usage': {
+                        'level': 'A1',
+                        'ready': True,
+                        'allowance': {'id': 'al-1', 'active': True, 'tokens': 50000, 'used': 8200, 'expires': '2026-12-16T00:00:00Z'},
+                        'tokens': 8200,
+                        'modelCalls': 11,
+                        'workers': [{'role': 'Observer', 'count': 1}, {'role': 'Orchestrator', 'count': 1}],
+                    },
+                    'sources': {'observers': 2, 'polling': 2, 'studios': 1, 'monitoredRuns': 5, 'failedRuns': 1},
+                    'map': {'files': 48, 'findings': 12, 'gaps': 0, 'operations': 3, 'verified': 3},
+                    'reportHandoff': {'total': 2, 'counts': {'assessed': 1, 'observed': 1}},
+                    'operatorReportHandoff': {
+                        'items': [
+                            {
+                                'status': 'assessed',
+                                'runId': 'run-day4-001',
+                                'requestId': 'labreq-day4-1',
+                                'receiptSha256': '9' * 64,
+                                'reportSha256': '7' * 64,
+                            }
+                        ]
+                    },
+                }
+                raw = json.dumps(body).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            if self.path == '/operator/orchestration':
+                if self.headers.get('X-RSI-Operator') != rsi_token:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(length).decode('utf-8'))
+                received_controls.append(payload)
+                raw = json.dumps({'ok': True, 'echo': payload['action']}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    with _MockServer(_RealRsiHandler) as srv:
+        adapter = RsiBridgeAdapter(cockpit_url=srv.url, operator_token=rsi_token)
+        status = adapter.get_status()
+        assert status['status'] == CapabilityStatus.LIVE.value
+        assert status['operator_configured'] is True
+        s = status['summary']
+        assert s['autonomy_level'] == 'A1'
+        assert s['mode'] == 'Manual'
+        assert s['mode_version'] == 'mv-42'
+        assert s['started'] is True
+        assert s['pending_approvals'] == 1
+        assert s['codex_tokens_total'] == 50000
+        assert s['codex_tokens_used'] == 8200
+        assert s['codex_tokens_remaining'] == 41800
+        assert s['model_calls'] == 11
+        assert s['active_workers'] == 2
+        assert s['handoff_count'] == 1
+        assert s['diagnosis_count'] == 2
+        assert s['polling_observers'] == 2
+        assert s['map_files'] == 48
+        assert len(status['report_handoffs']) == 1
+        assert rsi_token not in json.dumps(status)
+
+        # Proxy approve reply via FastAPI route with valid Origin
+        app = FastAPI()
+        attach_cockpit_routes(app, rsi_adapter=adapter)
+        client = TestClient(app)
+        ok_origin = {'Origin': 'http://testserver'}
+        resp = client.post(
+            '/api/factory/cockpit/rsi/orchestration',
+            json={
+                'action': 'reply',
+                'expected': 'mv-42',
+                'key': 'diag-day4-001',
+                'kind': 'diagnosis',
+                'approval': approval_hash,
+                'text': 'approve',
+            },
+            headers=ok_origin,
+        )
+        assert resp.status_code == 200
+        assert resp.json()['ok'] is True
+        assert received_controls[-1]['action'] == 'reply'
+        assert received_controls[-1]['text'] == 'approve'
+        assert rsi_token not in resp.text
+
+        # Missing operator token returns 403 without reaching upstream
+        no_tok_app = FastAPI()
+        attach_cockpit_routes(no_tok_app, rsi_adapter=RsiBridgeAdapter(cockpit_url=srv.url, operator_token=''))
+        no_tok_client = TestClient(no_tok_app)
+        resp_403 = no_tok_client.post(
+            '/api/factory/cockpit/rsi/orchestration',
+            json={'action': 'start', 'expected': None, 'mode': 'Manual', 'modeVersion': 'mv-1', 'tokens': 50000, 'days': 7},
+            headers=ok_origin,
+        )
+        assert resp_403.status_code == 403
