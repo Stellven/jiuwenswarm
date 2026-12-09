@@ -173,7 +173,8 @@ def latest_failure(host, task_id, node):
     task_build = host._db.execute(
         '''SELECT * FROM attempts WHERE task_id=? AND kind='build'
            AND json_extract(request,'$.node_id')=?
-           AND json_extract(request,'$.target')='x86-64-cpu'
+           AND (json_extract(request,'$.target')='x86-64-cpu'
+                OR json_type(request,'$.cross_toolchain')='object')
            AND json_extract(request,'$.dispatch_generation')=?
            ORDER BY rowid DESC LIMIT 1''', (task_id, node['node_id'], binding),
     ).fetchone()
@@ -188,7 +189,7 @@ def latest_failure(host, task_id, node):
             diagnostic = result.get('error') or {}
             error = diagnostic.get('summary') or next(
                 (line.strip() for line in diagnostic.get('detail', '').splitlines() if 'error:' in line), '')
-            reason = 'Native CPU compiler failed on the current candidate.'
+            reason = 'Compiler failed on the current candidate.'
             return dict(result, output='compile', generation=generation,
                         reason=reason + (f' {error[:440]}' if error else ' See retained compiler diagnostics.'))
     repair = fix_progress(host, task_id, node, final)

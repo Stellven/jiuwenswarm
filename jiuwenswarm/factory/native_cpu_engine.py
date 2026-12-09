@@ -1,8 +1,9 @@
-"""Build an immutable llama.cpp checkout into native x86-64 applications."""
+"""Build an immutable llama.cpp checkout into a standalone CPU or Spark application."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -18,8 +19,51 @@ FLAGS = (
 )
 
 
-def recipe_sha256():
-    return hashlib.sha256('\n'.join(FLAGS).encode()).hexdigest()
+def _sha(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def cross_inputs():
+    """Resolve the operator-provisioned CUDA 13 and Noble ARM64 toolchain."""
+    value = os.environ.get('FACTORY_LLAMA_CROSS_ROOT')
+    if not value:
+        raise ValueError('Set operator FACTORY_LLAMA_CROSS_ROOT to the provisioned CUDA13 cross toolchain')
+    root = Path(value).expanduser().resolve(strict=True)
+    cache_file = Path(__file__).with_name('labkit') / 'cross' / 'aarch64-cuda13.toolchain.cmake'
+    files = [root / part for part in (
+        'tc/usr/bin/aarch64-linux-gnu-gcc', 'tc/usr/bin/aarch64-linux-gnu-g++',
+        'cuda-13.0/bin/nvcc', 'cuda-13.0/bin/cuobjdump', 'redistrib_13.0.2.json',
+    )]
+    try:
+        pins = {str(path.relative_to(root)): _sha(path) for path in files}
+    except OSError as exc:
+        raise ValueError('The operator CUDA13 cross toolchain is incomplete') from exc
+    return dict(root=str(root), cmake_toolchain_sha256=_sha(cache_file), files=pins)
+
+
+def recipe_sha256(cross=None):
+    return hashlib.sha256(json.dumps([FLAGS, cross], sort_keys=True).encode()).hexdigest()
+
+
+def _cross_settings(cross):
+    root = Path(cross['root'])
+    toolchain = Path(__file__).with_name('labkit') / 'cross' / 'aarch64-cuda13.toolchain.cmake'
+    if _sha(toolchain) != cross['cmake_toolchain_sha256'] or any(
+            _sha(root / name) != digest for name, digest in cross['files'].items()):
+        raise ValueError('The pinned ARM64 cross toolchain changed after dispatch')
+    sysroot = root / 'tc'
+    cuda = root / 'cuda-13.0'
+    env = dict(os.environ, CROSS_TOOLCHAIN_BIN=str(sysroot/'usr/bin'), CROSS_SYSROOT=str(sysroot),
+               CUDA_TOOLKIT_ROOT=str(cuda))
+    ld_dirs = [str(sysroot/'usr/lib/x86_64-linux-gnu'), os.environ.get('LD_LIBRARY_PATH', '')]
+    env['LD_LIBRARY_PATH'] = ':'.join(path for path in ld_dirs if path)
+    flags = [f'-DCMAKE_TOOLCHAIN_FILE={toolchain}', '-DGGML_CUDA=ON', '-DGGML_OPENMP=OFF',
+             '-DCMAKE_CUDA_ARCHITECTURES=121-real', '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16+i8mm',
+             f'-DCMAKE_CUDA_FLAGS=--target-directory=sbsa-linux -Xcompiler=--sysroot={sysroot} '
+             f'-I{cuda}/targets/sbsa-linux/include']
+    return env, flags
+
 
 
 def build(request, out):
@@ -30,13 +74,15 @@ def build(request, out):
     directory = out / 'cmake'
     checkout = request['source']
     started = time.monotonic()
+    env = os.environ.copy()
+    cross = request.get('cross_toolchain')
 
     def run(phase, args, *, capture=False):
         record['failure_stage'] = phase
         begin = time.monotonic()
         with (out / f'{phase}.log').open('w') as log:
             done = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE if capture else log,
-                                  stderr=log, stdin=subprocess.DEVNULL)
+                                  stderr=log, stdin=subprocess.DEVNULL, env=env)
             if capture:
                 log.write(done.stdout)
         record['seconds'][phase] = time.monotonic() - begin
@@ -60,12 +106,29 @@ def build(request, out):
         tree = run('source-tree', ['git', '-C', str(source), 'rev-parse', 'HEAD^{tree}'], capture=True)
         if tree != checkout['tree']:
             raise ValueError('The build snapshot differs from the admitted source tree')
-        run('configure', ['cmake', '-S', str(source), '-B', str(directory), *FLAGS])
+        if cross:
+            env, extra = _cross_settings(cross)
+            record['flags'] = [flag for flag in FLAGS if flag != '-DGGML_CUDA=OFF'] + extra
+            record['toolchain']['nvcc'] = run(
+                'nvcc-version', [env['CUDA_TOOLKIT_ROOT'] + '/bin/nvcc', '--version'], capture=True)
+            record['toolchain']['cross_cxx'] = run(
+                'cross-cxx-version', [env['CROSS_TOOLCHAIN_BIN'] + '/aarch64-linux-gnu-g++', '--version'],
+                capture=True).splitlines()[0]
+        run('configure', ['cmake', '-S', str(source), '-B', str(directory), *record['flags']])
         run('compile', ['cmake', '--build', str(directory), '--target', 'llama-server', '--parallel', str(jobs)])
         executable = directory / 'bin/llama-server'
         header = run('verify-elf', ['readelf', '-h', str(executable)], capture=True)
-        if 'Advanced Micro Devices X86-64' not in header:
-            raise ValueError('The compiled binary does not have the x86-64 ABI')
+        machine = 'AArch64' if cross else 'Advanced Micro Devices X86-64'
+        if machine not in header:
+            raise ValueError(f'The compiled binary does not have the {machine} ABI')
+        if cross:
+            images = run('verify-cuda', [env['CUDA_TOOLKIT_ROOT'] + '/bin/cuobjdump', '--list-elf',
+                                        str(executable.parent / 'libggml-cuda.so')], capture=True)
+            if 'sm_121' not in images:
+                raise ValueError('The compiled CUDA library does not contain SM121 code')
+            from .lab_build import SPARK_RUNTIME
+
+            record.update(target='spark-gb10', platform='linux/arm64', sm='121', base_image=SPARK_RUNTIME)
         members = [executable, *sorted(executable.parent.glob('*.so*'))]
         files = {}
         for member in members:
@@ -89,11 +152,14 @@ def bundle(record, out):
     executable = Path(record['executable']['path'])
     archive = out / 'compiled-engine.tar'
     manifest = dict(
-        schema='factory.compiled-engine/1', target='x86-64-cpu', platform='linux/amd64',
+        schema='factory.compiled-engine/1', target=record.get('target', 'x86-64-cpu'),
+        platform=record.get('platform', 'linux/amd64'),
         source={k: record['source'][k] for k in ('commit', 'tree')},
         executable=executable.name, files=record['runtime_files'],
         flags=record['flags'], toolchain=record['toolchain'],
     )
+    if record.get('sm'):
+        manifest.update(sm=record['sm'], base_image=record['base_image'])
     manifest_path = out / 'compiled-engine.json'
     manifest_path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
     with tarfile.open(archive, 'w', dereference=True) as tar:

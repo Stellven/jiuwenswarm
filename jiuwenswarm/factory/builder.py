@@ -85,7 +85,12 @@ class Builder:
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
             raise ValueError('Invalid declared build target')
         delivery = request.get('delivery', 'image')
-        if delivery not in {'image', 'native'} or (delivery == 'native' and
+        compiled_cross = delivery == 'compiled' and target == 'spark-gb10' and build_target == 'llama-server'
+        if delivery == 'compiled' and not compiled_cross:
+            raise ValueError('Compiled delivery requires the Spark llama-server target')
+        if compiled_cross and set(request) & {'patch', 'dependency', 'native_cmake_cache', 'verify_image'}:
+            raise ValueError('Compiled Spark delivery requires the accepted source commit and operator cross toolchain')
+        if delivery not in {'image', 'native', 'compiled'} or (delivery == 'native' and
                 (target not in {'spark-gb10', 'x86-64-cpu'} or build_target != 'llama-server')):
             raise ValueError('Native delivery requires a Spark or x86-64 CPU llama-server build')
         if target == 'x86-64-cpu' and (delivery != 'native' or set(request) & {'patch', 'dependency', 'native_cmake_cache'}):
@@ -136,7 +141,13 @@ class Builder:
             normalized.update(build_target=build_target, delivery='native',
                               engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
                               recipe_sha256=native_cpu_engine.recipe_sha256())
-        if target == 'spark-gb10':
+        if compiled_cross:
+            from . import native_cpu_engine
+            toolchain = native_cpu_engine.cross_inputs()
+            normalized.update(build_target=build_target, delivery='native', cross_toolchain=toolchain,
+                              engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
+                              recipe_sha256=native_cpu_engine.recipe_sha256(toolchain))
+        elif target == 'spark-gb10':
             normalized['build_target'] = build_target
             if verify_image:
                 normalized['verify_image'] = True
@@ -205,7 +216,7 @@ class Builder:
             request['execution_binding_id'] = binding['binding_id']
         if node_id is not None:
             request['node_id'] = node_id
-            if request.get('target') == 'x86-64-cpu':
+            if request.get('target') == 'x86-64-cpu' or request.get('cross_toolchain'):
                 from .scheduler import attempt_generation
                 from .taskgraph import plan_get
 

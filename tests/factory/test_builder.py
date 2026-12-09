@@ -355,3 +355,28 @@ def test_x86_native_builder_retains_compiled_bundle(store, tmp_path, worker):
     assert manifest['source']['commit'] == rev
     assert manifest['platform'] == 'linux/amd64'
     assert receipt['image_id'] is None
+
+
+def test_compiled_spark_builder_requires_operator_cross_toolchain(store, request_build, tmp_path, monkeypatch):
+    builder = Builder(store)
+    request = dict(target='spark-gb10', build_target='llama-server', delivery='compiled',
+                   source=request_build['source'], tag='factory/llamacpp:cross-fixture')
+    monkeypatch.delenv('FACTORY_LLAMA_CROSS_ROOT', raising=False)
+    with pytest.raises(ValueError, match='FACTORY_LLAMA_CROSS_ROOT'):
+        builder._request(request)
+    root = tmp_path / 'approved-toolchain'
+    for name in (
+        'tc/usr/bin/aarch64-linux-gnu-gcc', 'tc/usr/bin/aarch64-linux-gnu-g++',
+        'cuda-13.0/bin/nvcc', 'cuda-13.0/bin/cuobjdump', 'redistrib_13.0.2.json',
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    monkeypatch.setenv('FACTORY_LLAMA_CROSS_ROOT', str(root))
+    pinned = builder._request(request)
+    assert pinned['target'] == 'spark-gb10'
+    assert pinned['delivery'] == 'native'
+    assert pinned['cross_toolchain']['root'] == str(root)
+    assert len(pinned['cross_toolchain']['files']) == 5
+    (root / 'cuda-13.0/bin/nvcc').write_text('changed compiler')
+    assert builder._request(request)['recipe_sha256'] != pinned['recipe_sha256']
