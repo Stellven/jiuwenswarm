@@ -23,8 +23,10 @@ import {
   computeMemoryFeasibility,
   extractOptionAnchors,
   formatStage0Cell,
+  isStage0InputsDirty,
   remainingBlockingCount,
   sortStage0Questions,
+  stage0InputsSignature,
 } from './stage0Model';
 import {
   DRAWER_TABS,
@@ -67,7 +69,7 @@ export function Stage0IntakePanel({
   const [repo, setRepo] = useState('');
   const [revision, setRevision] = useState('');
   const [codeDir, setCodeDir] = useState('');
-  const [session, setSession] = useState<Stage0Session | null>(null);
+  const [sessionState, setSessionState] = useState<{ session: Stage0Session; inputsKey: string } | null>(null);
   const [failedOverlay, setFailedOverlay] = useState<Stage0OverlayCheck | null>(null);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('fields');
   const [busyKind, setBusyKind] = useState<BusyKind>('');
@@ -77,6 +79,8 @@ export function Stage0IntakePanel({
 
   useEffect(() => () => { reqSeqRef.current += 1; }, []);
 
+  const session = sessionState?.session ?? null;
+  const analyzedInputsKey = sessionState?.inputsKey ?? null;
   const targets = targetsData?.targets ?? [];
   const harnesses = targetsData?.harnesses ?? [];
   const supportedProfiles = targetsData?.planner_supported_profiles ?? [];
@@ -88,13 +92,35 @@ export function Stage0IntakePanel({
     [plan?.advisor_options],
   );
   const memory = useMemo(() => (plan ? computeMemoryFeasibility(plan.system_facts) : null), [plan]);
+  const currentInputsKey = useMemo(
+    () =>
+      stage0InputsSignature({
+        targetId,
+        harnessName,
+        prompt,
+        docFiles,
+        slug,
+        revision,
+        repo,
+      }),
+    [targetId, harnessName, prompt, docFiles, slug, revision, repo],
+  );
   const blockingRemaining = remainingBlockingCount(session);
-  const lockAllowed = canLockStage0(session);
+  const locked = Boolean(session?.locked);
+  const inputsLocked = locked || busyKind === 'lock';
+  const inputsDirty = isStage0InputsDirty(session, analyzedInputsKey, currentInputsKey);
+  const lockAllowed = canLockStage0(session) && !inputsDirty;
   const compileAllowed = canCompileStage0(session);
   const busyAction = busyKind !== '';
-  const locked = Boolean(session?.locked);
+  const answersDisabled = locked || busyAction || inputsDirty;
   const activeOverlay = session?.overlay_check ?? failedOverlay;
   const answerEntries = Object.entries(plan?.answers ?? {}).filter(([, v]) => v != null);
+  let lockBtnLabel = t('softwareFactory.stage0.lockBtn');
+  if (busyKind === 'lock') lockBtnLabel = t('softwareFactory.stage0.locking');
+  else if (inputsDirty) lockBtnLabel = t('softwareFactory.stage0.lockBtnStale');
+  else if (blockingRemaining > 0 && !locked) {
+    lockBtnLabel = t('softwareFactory.stage0.lockBtnBlocked', { count: blockingRemaining });
+  }
 
   const runSequenced = async (
     kind: BusyKind,
@@ -121,7 +147,7 @@ export function Stage0IntakePanel({
   };
 
   const handleAddDocs = (picked: FileList | null) => {
-    if (!picked) return;
+    if (!picked || inputsLocked) return;
     const seen = new Set(docFiles.map((f) => f.name.toLowerCase()));
     const valid: File[] = [];
     const bad: string[] = [];
@@ -139,6 +165,7 @@ export function Stage0IntakePanel({
   const handleAnalyze = () => {
     const text = prompt.trim();
     if (!text) return;
+    const requestInputsKey = currentInputsKey;
     void runSequenced('plan', async (isCurrent) => {
       const docs = docFiles.length ? await readPlanDocs(docFiles) : undefined;
       if (!isCurrent()) return;
@@ -152,20 +179,22 @@ export function Stage0IntakePanel({
         ...(revision.trim() ? { revision: revision.trim() } : {}),
         ...(docs ? { docs } : {}),
       });
-      if (isCurrent()) setSession(next);
+      if (isCurrent()) {
+        setSessionState({ session: next, inputsKey: requestInputsKey });
+      }
     });
   };
 
   const handleAnswer = (questionId: string, value: string | null) => {
-    if (busyAction || !session || session.locked) return;
+    if (!session || answersDisabled) return;
     void runSequenced('update', async (isCurrent) => {
       const next = await stage0Api.confirmSession(session.id, { answers: { [questionId]: value }, lock: false });
-      if (isCurrent()) setSession(next);
+      if (isCurrent()) setSessionState((prev) => (prev ? { ...prev, session: next } : null));
     });
   };
 
   const handleLock = () => {
-    if (!session || !canLockStage0(session)) return;
+    if (!session || !lockAllowed || busyAction) return;
     void runSequenced(
       'lock',
       async (isCurrent) => {
@@ -174,9 +203,9 @@ export function Stage0IntakePanel({
         if (next.overlay_check && !next.overlay_check.ok) {
           setFailedOverlay(next.overlay_check);
           setLockError(next.overlay_check.conclusion || t('softwareFactory.stage0.overlayFailed'));
-          setSession({ ...next, locked: false });
+          setSessionState((prev) => (prev ? { ...prev, session: { ...next, locked: false } } : null));
         } else {
-          setSession(next);
+          setSessionState((prev) => (prev ? { ...prev, session: next } : null));
         }
       },
       (err) => {
@@ -206,14 +235,16 @@ export function Stage0IntakePanel({
         ...(codeDir.trim() ? { code_dir: { path: codeDir.trim(), role: 'local_project' } } : {}),
       });
       if (!isCurrent()) return;
-      setSession((prev) => (prev ? { ...prev, compiled_intent_id: res.id } : prev));
+      setSessionState((prev) =>
+        prev ? { ...prev, session: { ...prev.session, compiled_intent_id: res.id } } : prev,
+      );
       await onCompiled(res.id);
     });
   };
 
   const handleReset = () => {
     reqSeqRef.current += 1;
-    setSession(null);
+    setSessionState(null);
     setFailedOverlay(null);
     setBusyKind('');
     setError('');
@@ -241,14 +272,14 @@ export function Stage0IntakePanel({
         <div className="sf-meta-grid">
           <label className="factory-planner-field">
             <span>{t('softwareFactory.stage0.targetLabel')}</span>
-            <select className="sf-meta-input" value={targetId} disabled={locked} onChange={(e) => setTargetId(e.target.value)} data-testid="sf-stage0-target-select">
+            <select className="sf-meta-input" value={targetId} disabled={inputsLocked} onChange={(e) => setTargetId(e.target.value)} data-testid="sf-stage0-target-select">
               <option value="">{t('softwareFactory.stage0.targetAutoDetect')}</option>
               {targets.map((tgt) => <option key={tgt.id} value={tgt.id}>{tgt.title} ({tgt.id})</option>)}
             </select>
           </label>
           <label className="factory-planner-field">
             <span>{t('softwareFactory.stage0.harnessLabel')}</span>
-            <select className="sf-meta-input" value={harnessName} disabled={locked} onChange={(e) => setHarnessName(e.target.value)} data-testid="sf-stage0-harness-select">
+            <select className="sf-meta-input" value={harnessName} disabled={inputsLocked} onChange={(e) => setHarnessName(e.target.value)} data-testid="sf-stage0-harness-select">
               <option value="">{t('softwareFactory.stage0.harnessAuto')}</option>
               {harnesses.map((h) => (
                 <option key={h.config_name} value={h.config_name}>
@@ -267,13 +298,13 @@ export function Stage0IntakePanel({
 
         <label className="factory-planner-field">
           <span>{t('softwareFactory.stage0.promptLabel')}</span>
-          <textarea className="planner-json-textarea" style={{ minHeight: 92 }} disabled={locked} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={t('softwareFactory.stage0.promptPlaceholder')} data-testid="sf-stage0-prompt" />
+          <textarea className="planner-json-textarea" style={{ minHeight: 92 }} disabled={inputsLocked} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={t('softwareFactory.stage0.promptPlaceholder')} data-testid="sf-stage0-prompt" />
         </label>
 
         <div className="sf-stage0-doc-row">
           <label className="factory-planner-field">
             <span>{t('softwareFactory.stage0.docsLabel')}</span>
-            <input type="file" multiple accept=".md,.txt,.pdf" disabled={locked} onChange={(e) => { handleAddDocs(e.target.files); e.target.value = ''; }} data-testid="sf-stage0-docs-input" />
+            <input type="file" multiple accept=".md,.txt,.pdf" disabled={inputsLocked} onChange={(e) => { handleAddDocs(e.target.files); e.target.value = ''; }} data-testid="sf-stage0-docs-input" />
           </label>
           <small className="factory-muted">{t('softwareFactory.stage0.docsHint')}</small>
         </div>
@@ -284,7 +315,7 @@ export function Stage0IntakePanel({
               <span key={file.name} className="sf-stage0-doc-chip">
                 <FileText size={12} aria-hidden /> <code>{file.name}</code>
                 <small>{isPdfFile(file) ? t('softwareFactory.stage0.pdfMetaNote') : `${file.size} B`}</small>
-                {!locked && <button type="button" className="sf-stage0-chip-remove" aria-label={t('softwareFactory.intent.resources.removeFile', { name: file.name })} onClick={() => setDocFiles((p) => p.filter((_, i) => i !== idx))}>x</button>}
+                {!locked && <button type="button" className="sf-stage0-chip-remove" disabled={inputsLocked} aria-label={t('softwareFactory.intent.resources.removeFile', { name: file.name })} onClick={() => setDocFiles((p) => p.filter((_, i) => i !== idx))}>x</button>}
               </span>
             ))}
           </div>
@@ -293,10 +324,10 @@ export function Stage0IntakePanel({
         <details className="sf-resource-panel">
           <summary>{t('softwareFactory.stage0.advancedAnchors')}</summary>
           <div className="sf-meta-grid">
-            <label className="factory-planner-field"><span>{t('softwareFactory.intent.slugField')}</span><input className="sf-meta-input" disabled={locked} value={slug} onChange={(e) => setSlug(e.target.value)} data-testid="sf-stage0-slug-input" /></label>
-            <label className="factory-planner-field"><span>{t('softwareFactory.intent.revisionField')}</span><input className="sf-meta-input" disabled={locked} value={revision} onChange={(e) => setRevision(e.target.value)} data-testid="sf-stage0-revision-input" /></label>
-            <label className="factory-planner-field"><span>{t('softwareFactory.intent.repoField')}</span><input className="sf-meta-input" disabled={locked} value={repo} onChange={(e) => setRepo(e.target.value)} data-testid="sf-stage0-repo-input" /></label>
-            <label className="factory-planner-field"><span>{t('softwareFactory.intent.resources.codeDir')}</span><input className="sf-meta-input" value={codeDir} onChange={(e) => setCodeDir(e.target.value)} data-testid="sf-stage0-code-dir-input" /></label>
+            <label className="factory-planner-field"><span>{t('softwareFactory.intent.slugField')}</span><input className="sf-meta-input" disabled={inputsLocked} value={slug} onChange={(e) => setSlug(e.target.value)} data-testid="sf-stage0-slug-input" /></label>
+            <label className="factory-planner-field"><span>{t('softwareFactory.intent.revisionField')}</span><input className="sf-meta-input" disabled={inputsLocked} value={revision} onChange={(e) => setRevision(e.target.value)} data-testid="sf-stage0-revision-input" /></label>
+            <label className="factory-planner-field"><span>{t('softwareFactory.intent.repoField')}</span><input className="sf-meta-input" disabled={inputsLocked} value={repo} onChange={(e) => setRepo(e.target.value)} data-testid="sf-stage0-repo-input" /></label>
+            <label className="factory-planner-field"><span>{t('softwareFactory.intent.resources.codeDir')}</span><input className="sf-meta-input" disabled={busyKind === 'lock'} value={codeDir} onChange={(e) => setCodeDir(e.target.value)} data-testid="sf-stage0-code-dir-input" /></label>
           </div>
         </details>
 
@@ -322,6 +353,13 @@ export function Stage0IntakePanel({
               <span className={`planner-badge ${stateTone(session.state)}`} data-testid="sf-stage0-state">{session.state}</span>
             </div>
           </div>
+
+          {inputsDirty && (
+            <div className="sf-stage0-notice" role="status" data-testid="sf-stage0-dirty-notice">
+              <AlertTriangle size={14} aria-hidden />
+              <span>{t('softwareFactory.stage0.inputsDirtyNotice')}</span>
+            </div>
+          )}
 
           <div className="sf-stage0-memory" data-testid="sf-stage0-memory-bar">
             <Stage0MemoryBarBody memory={memory} t={t} />
@@ -359,19 +397,20 @@ export function Stage0IntakePanel({
               {answerEntries.map(([key, val]) => (
                 <span key={key} className="sf-stage0-doc-chip">
                   <code>{key}={formatStage0Cell(val)}</code>
-                  {!locked && <button type="button" className="sf-stage0-chip-remove" disabled={busyAction} aria-label={t('softwareFactory.stage0.clearAnswer', { key })} onClick={() => handleAnswer(key, null)}>x</button>}
+                  {!locked && <button type="button" className="sf-stage0-chip-remove" disabled={answersDisabled} aria-label={t('softwareFactory.stage0.clearAnswer', { key })} onClick={() => handleAnswer(key, null)}>x</button>}
                 </span>
               ))}
             </div>
           )}
 
-          {sortedQuestions.length === 0 ? (
+          {sortedQuestions.length === 0 && !inputsDirty && (
             <div className="sf-banner-good">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
                 <CheckCircle2 size={14} aria-hidden /> {locked ? t('softwareFactory.stage0.lockedReadyBanner') : t('softwareFactory.stage0.allResolvedBanner')}
               </span>
             </div>
-          ) : (
+          )}
+          {sortedQuestions.length > 0 && (
             <div className="sf-stage0-questions">
               {sortedQuestions.map((q) => (
                 <div key={q.id} className="sf-stage0-question" data-testid={`sf-stage0-question-${q.id}`}>
@@ -396,7 +435,7 @@ export function Stage0IntakePanel({
                             key={opt.id}
                             type="button"
                             aria-pressed={selected}
-                            disabled={locked || busyAction}
+                            disabled={answersDisabled}
                             className={`sf-stage0-option ${selected ? 'is-selected' : ''}`}
                             onClick={() => handleAnswer(q.id, opt.id)}
                             data-testid={`sf-stage0-option-${q.id}-${opt.id}`}
@@ -452,8 +491,7 @@ export function Stage0IntakePanel({
             )}
             <div className="sf-stage0-actions">
               <button type="button" className="planner-btn" disabled={!lockAllowed || busyAction} onClick={handleLock} data-testid="sf-stage0-lock-btn">
-                <Lock size={14} aria-hidden />{' '}
-                {busyKind === 'lock' ? t('softwareFactory.stage0.locking') : blockingRemaining > 0 && !locked ? t('softwareFactory.stage0.lockBtnBlocked', { count: blockingRemaining }) : t('softwareFactory.stage0.lockBtn')}
+                <Lock size={14} aria-hidden /> {lockBtnLabel}
               </button>
               <button type="button" className="planner-btn is-primary" disabled={!compileAllowed || !envReady || compilerBusy || busyAction} onClick={handleCompile} data-testid="sf-stage0-compile-btn">
                 <Play size={14} aria-hidden /> {busyKind === 'compile' ? t('softwareFactory.stage0.compiling') : t('softwareFactory.stage0.compileBtn')}

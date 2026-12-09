@@ -355,12 +355,9 @@ class FactoryIntentService:
         task_dir: Path | None = None,
         code_dir: dict[str, Any] | None = None,
         staged: dict[str, list[dict[str, Any]]],
-        start_gate: asyncio.Event | None = None,
     ) -> asyncio.Task[Any]:
         async def _runner():
             try:
-                if start_gate is not None:
-                    await start_gate.wait()
                 await intent_compiler.compile_intent(
                     source_input,
                     directory,
@@ -428,25 +425,50 @@ class FactoryIntentService:
 
         async def _launch(intent_id: str, directory: Path, prepared: Any) -> dict[str, Any]:
             handoff, code_dir, staged = prepared
-            start_gate = asyncio.Event()
-            task = self._launch_compile(
-                intent_id, directory, handoff['task_input'],
-                slug=handoff['slug'], target=handoff['target_id'],
-                repo=handoff['repo'], revision=handoff['revision'],
-                ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
-                start_gate=start_gate,
-            )
+            mark_lock = threading.Lock()
+            mark_cancelled = False
+            mark_committed = False
+            prev_compiled_id: str | None = None
+
+            def _commit_mark() -> bool:
+                nonlocal mark_committed, prev_compiled_id
+                with mark_lock:
+                    if mark_cancelled:
+                        return False
+                    prev = self.stage0_store.mark_compiled(session_id, intent_id)
+                    mark_committed = True
+                    prev_compiled_id = prev if isinstance(prev, str) else None
+                    return True
+
+            def _rollback_mark() -> None:
+                nonlocal mark_cancelled
+                with mark_lock:
+                    mark_cancelled = True
+                    did_commit, restore_id = mark_committed, prev_compiled_id
+                if did_commit:
+                    self.stage0_store.unmark_compiled(
+                        session_id, intent_id, restore_intent_id=restore_id,
+                    )
+
             try:
-                await self._to_thread_http(self.stage0_store.mark_compiled, session_id, intent_id)
+                if not await self._to_thread_http(_commit_mark):
+                    raise asyncio.CancelledError()
+                response = self.public({
+                    'id': intent_id,
+                    'stage0_session_id': session_id,
+                    'spec_id': handoff['target_id'],
+                })
+                self._launch_compile(
+                    intent_id, directory, handoff['task_input'],
+                    slug=handoff['slug'], target=handoff['target_id'],
+                    repo=handoff['repo'], revision=handoff['revision'],
+                    ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
+                )
             except BaseException:
-                if isinstance(task, asyncio.Future):
-                    task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await task
-                self.active.pop(intent_id, None)
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(asyncio.to_thread(_rollback_mark))
                 raise
-            start_gate.set()
-            return self.public({'id': intent_id, 'stage0_session_id': session_id, 'spec_id': handoff['target_id']})
+            return response
 
         return await self._run_reserved_async(_prepare, _launch)
 

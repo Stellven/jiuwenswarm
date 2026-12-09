@@ -5530,9 +5530,11 @@
       "preLockOverlayPlaceholder": "Run Lock & Verify Ontology to inspect so_check overlay diagnostics.",
       "preLockDigestsPlaceholder": "SHA-256 digests are recorded after Lock & Verify Ontology succeeds.",
       "overlayFailed": "Overlay check failed with blocking issues.",
+      "inputsDirtyNotice": "Step 1 inputs changed after the last analysis. Run Analyze & Build Plan before answering questions or locking the ontology.",
       "locking": "Locking & Verifying…",
       "lockBtn": "Lock & Verify Ontology",
       "lockBtnBlocked": "Lock & Verify Ontology ({{count}} blocking remaining)",
+      "lockBtnStale": "Re-analyze inputs before locking",
       "compiling": "Submitting…",
       "compileBtn": "Compile to contract.yaml",
       "compiledRunBadge": "Queued: {{id}}"

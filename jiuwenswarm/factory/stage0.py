@@ -710,12 +710,36 @@ class Stage0SessionStore:
             "repo": repo, "revision": rev, "summary": summary,
         }
 
-    def mark_compiled(self, session_id: str, intent_id: str) -> None:
-        """Record ``compiled_intent_id`` only after compile launch has succeeded."""
+    def mark_compiled(self, session_id: str, intent_id: str) -> str | None:
+        """Record ``compiled_intent_id`` on the session and return the prior value."""
         _, so_stage0, _, _ = _load_tools(self.ontology_dir)
         sdir = self._dir(session_id)
         with self._lock_for(session_id):
             rec = _read_json_safe(sdir / "session.json")
+            prev = rec.get("compiled_intent_id")
             rec["compiled_intent_id"] = intent_id
             rec["updated"] = time.time()
             _write_json(sdir / "session.json", self._public(rec), so_stage0)
+            return prev if isinstance(prev, str) else None
+
+    def unmark_compiled(
+        self,
+        session_id: str,
+        intent_id: str,
+        *,
+        restore_intent_id: str | None = None,
+    ) -> bool:
+        """Revert ``compiled_intent_id`` if it still points to ``intent_id``."""
+        _, so_stage0, _, _ = _load_tools(self.ontology_dir)
+        try:
+            sdir = self._dir(session_id)
+            with self._lock_for(session_id):
+                rec = _read_json_safe(sdir / "session.json")
+                if rec.get("compiled_intent_id") != intent_id:
+                    return False
+                rec["compiled_intent_id"] = restore_intent_id
+                rec["updated"] = time.time()
+                _write_json(sdir / "session.json", self._public(rec), so_stage0)
+                return True
+        except Stage0NotFoundError:
+            return False

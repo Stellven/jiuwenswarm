@@ -5526,9 +5526,11 @@
       "preLockOverlayPlaceholder": "执行“锁定并校验本体”后查看 so_check 覆盖层诊断结果。",
       "preLockDigestsPlaceholder": "锁定并校验本体成功后记录 SHA-256 摘要。",
       "overlayFailed": "覆盖层校验存在阻塞问题。",
+      "inputsDirtyNotice": "步骤 1 的输入在上次分析后已修改，请先重新点击“分析并生成计划”，再确认选项或锁定本体。",
       "locking": "正在锁定并校验…",
       "lockBtn": "锁定并校验本体",
       "lockBtnBlocked": "锁定并校验本体（剩余 {{count}} 项阻塞）",
+      "lockBtnStale": "请先重新分析输入后再锁定",
       "compiling": "正在提交…",
       "compileBtn": "编译为 contract.yaml",
       "compiledRunBadge": "已入队：{{id}}"

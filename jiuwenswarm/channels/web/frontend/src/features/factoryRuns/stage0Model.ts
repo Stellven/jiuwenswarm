@@ -34,6 +34,43 @@ export type Stage0OptionAnchor = {
   value: string;
 };
 
+export type Stage0DocRef = Pick<File, 'name' | 'size' | 'lastModified'>;
+
+export type Stage0InputsSnapshot = {
+  targetId: string;
+  harnessName: string;
+  prompt: string;
+  docFiles: readonly Stage0DocRef[];
+  slug: string;
+  revision: string;
+  repo: string;
+};
+
+export function stage0InputsSignature(inputs: Stage0InputsSnapshot): string {
+  return JSON.stringify({
+    targetId: inputs.targetId,
+    harnessName: inputs.harnessName,
+    prompt: inputs.prompt.trim(),
+    docFiles: inputs.docFiles.map((f) => [f.name, f.size, f.lastModified]),
+    slug: inputs.slug.trim(),
+    revision: inputs.revision.trim(),
+    repo: inputs.repo.trim(),
+  });
+}
+
+export function isStage0InputsDirty(
+  session: Stage0Session | null | undefined,
+  analyzedSignature: string | null,
+  currentSignature: string,
+): boolean {
+  return Boolean(
+    session &&
+      !session.locked &&
+      analyzedSignature !== null &&
+      currentSignature !== analyzedSignature,
+  );
+}
+
 function finiteNum(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }

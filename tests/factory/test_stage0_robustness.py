@@ -560,8 +560,8 @@ def test_stage0_compile_cancel_before_launch_leaves_no_dangling_compiled_id(tmp_
     assert svc.active == {}
 
 
-# 8. mark_compiled() PermissionError cancels gated task, frees self.active (no 409), deletes dir, keeps compiled_intent_id None
-def test_stage0_compile_mark_compiled_failure_cancels_gated_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+# 8. mark_compiled() PermissionError never starts compile_intent, frees self.active (no 409), deletes dir, keeps compiled_intent_id None
+def test_stage0_compile_mark_compiled_failure_never_starts_compile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "s0_mark_fail"
     root.mkdir()
     svc = FactoryIntentService(root, ontology_dir=ONTO_ROOT)
@@ -594,12 +594,12 @@ def test_stage0_compile_mark_compiled_failure_cancels_gated_task(tmp_path: Path,
         with pytest.raises(HTTPException) as exc_info:
             await svc.stage0_compile(sid, {})
         assert exc_info.value.status_code == 500
-        assert compile_entered == [], "gated compile task must not start before mark_compiled succeeds"
+        assert compile_entered == [], "compile_intent must never start when mark_compiled fails"
         assert svc.active == {}, "self.active must be cleared so subsequent requests do not receive HTTP 409"
         assert list(root.glob("intent-*")) == [], "orphaned run dir must be removed on mark_compiled failure"
         assert svc.stage0_store.get(sid)["compiled_intent_id"] is None
 
-        # Subsequent compile succeeds (not blocked by bogus HTTP 409) and releases the start gate.
+        # Subsequent compile succeeds (not blocked by bogus HTTP 409) and launches compile_intent.
         ok_resp = await svc.stage0_compile(sid, {})
         await asyncio.wait_for(compile_done.wait(), timeout=5.0)
         task = svc.active.get(ok_resp["id"])
@@ -663,3 +663,195 @@ def test_intent_compiler_malformed_contract_yaml_fails_cleanly(
     assert res["state"] == "failed"
     assert "contract.yaml" in res["error"]
     assert needle in res["error"]
+
+
+def _make_locked_stage0_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str = "s0_mark_cancel",
+) -> tuple[Path, FactoryIntentService, str, list[str]]:
+    root = tmp_path / name
+    root.mkdir()
+    svc = FactoryIntentService(root, ontology_dir=ONTO_ROOT)
+    rec = svc.stage0_store.create_plan({"text": SMOKE_TEXT, "slug": name.replace("_", "-")})
+    svc.stage0_store.confirm(rec["id"], {"lock": True})
+    compile_entered: list[str] = []
+
+    async def tracked_compile(_src, directory, **_kw):
+        compile_entered.append(Path(directory).name)
+        return {"state": "succeeded"}
+
+    monkeypatch.setattr(intent_compiler, "compile_intent", tracked_compile)
+    return root, svc, rec["id"], compile_entered
+
+
+# 11. Cancellation BEFORE worker enters mark_compiled skips session.json write completely
+def test_stage0_compile_cancel_before_mark_compiled_skips_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    root, svc, sid, compile_entered = _make_locked_stage0_service(tmp_path, monkeypatch, "s0_cancel_pre")
+    orig_mark = svc.stage0_store.mark_compiled
+    orig_to_thread = asyncio.to_thread
+    worker_ready = threading.Event()
+    release_worker = threading.Event()
+    worker_done = threading.Event()
+    mark_calls: list[str] = []
+    call_idx = 0
+
+    def spy_mark(session_id: str, intent_id: str) -> str | None:
+        mark_calls.append(intent_id)
+        return orig_mark(session_id, intent_id)
+
+    async def gate_before_commit(func, /, *args, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 2:
+            def gated():
+                worker_ready.set()
+                release_worker.wait(timeout=5.0)
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    worker_done.set()
+
+            return await orig_to_thread(gated)
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(svc.stage0_store, "mark_compiled", spy_mark)
+    monkeypatch.setattr(http_mod.asyncio, "to_thread", gate_before_commit)
+
+    async def scenario():
+        task = asyncio.create_task(svc.stage0_compile(sid, {}))
+        assert await orig_to_thread(worker_ready.wait, 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert svc.active == {}
+        assert list(root.glob("intent-*")) == []
+        release_worker.set()
+
+    asyncio.run(scenario())
+    assert worker_done.wait(timeout=5.0)
+    assert mark_calls == [], "cancelled worker must skip mark_compiled completely"
+    assert compile_entered == []
+    assert svc.active == {}
+    assert list(root.glob("intent-*")) == []
+    assert svc.stage0_store.get(sid)["compiled_intent_id"] is None
+
+
+# 12. Cancellation WHILE mark_compiled holds mark_lock waits for commit and rolls back dangling compiled_intent_id
+def test_stage0_compile_cancel_during_mark_compiled_rolls_back_dangling_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    root, svc, sid, compile_entered = _make_locked_stage0_service(tmp_path, monkeypatch, "s0_cancel_mid")
+    orig_mark = svc.stage0_store.mark_compiled
+    orig_unmark = svc.stage0_store.unmark_compiled
+    orig_to_thread = asyncio.to_thread
+    in_mark = threading.Event()
+    release_mark = threading.Event()
+    written_ids: list[str] = []
+    unmark_obs: list[tuple[int, bool]] = []
+    call_idx = 0
+
+    def slow_mark(session_id: str, intent_id: str) -> str | None:
+        prev = orig_mark(session_id, intent_id)
+        written_ids.append(intent_id)
+        in_mark.set()
+        release_mark.wait(timeout=5.0)
+        return prev
+
+    def spy_unmark(session_id: str, intent_id: str, *, restore_intent_id: str | None = None) -> bool:
+        unmark_obs.append((threading.get_ident(), intent_id in svc.active))
+        return orig_unmark(session_id, intent_id, restore_intent_id=restore_intent_id)
+
+    async def release_on_cancel(func, /, *args, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 2:
+            try:
+                return await orig_to_thread(func, *args, **kwargs)
+            except asyncio.CancelledError:
+                release_mark.set()
+                raise
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(svc.stage0_store, "mark_compiled", slow_mark)
+    monkeypatch.setattr(svc.stage0_store, "unmark_compiled", spy_unmark)
+    monkeypatch.setattr(http_mod.asyncio, "to_thread", release_on_cancel)
+
+    loop_tid: list[int] = []
+
+    async def scenario():
+        loop_tid.append(threading.get_ident())
+        task = asyncio.create_task(svc.stage0_compile(sid, {}))
+        assert await orig_to_thread(in_mark.wait, 5.0)
+        assert len(written_ids) == 1 and written_ids[0].startswith("intent-")
+        assert svc.stage0_store.get(sid)["compiled_intent_id"] == written_ids[0]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert len(unmark_obs) == 1
+    assert unmark_obs[0][0] != loop_tid[0], "rollback must run off the event loop"
+    assert unmark_obs[0][1] is True, "self.active must stay reserved until rollback finishes"
+    assert compile_entered == []
+    assert svc.active == {}
+    assert list(root.glob("intent-*")) == []
+    assert svc.stage0_store.get(sid)["compiled_intent_id"] is None
+
+
+# 13. Cancellation right AFTER mark_compiled commits rolls back to None and later restores prior valid compiled_intent_id
+def test_stage0_compile_cancel_post_commit_restores_prior_compiled_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    root, svc, sid, compile_entered = _make_locked_stage0_service(tmp_path, monkeypatch, "s0_cancel_post")
+    orig_to_thread = asyncio.to_thread
+    saw_committed: list[str | None] = []
+    state = {"call_idx": 0}
+
+    async def cancel_after_commit(func, /, *args, **kwargs):
+        state["call_idx"] += 1
+        res = await orig_to_thread(func, *args, **kwargs)
+        if state["call_idx"] == 2:
+            saw_committed.append(svc.stage0_store.get(sid)["compiled_intent_id"])
+            raise asyncio.CancelledError()
+        return res
+
+    async def scenario():
+        monkeypatch.setattr(http_mod.asyncio, "to_thread", cancel_after_commit)
+        with pytest.raises(asyncio.CancelledError):
+            await svc.stage0_compile(sid, {})
+        assert len(saw_committed) == 1 and saw_committed[0] is not None
+        assert compile_entered == []
+        assert svc.active == {}
+        assert list(root.glob("intent-*")) == []
+        assert svc.stage0_store.get(sid)["compiled_intent_id"] is None
+
+        # Session stays cleanly compilable after cancellation rollback.
+        monkeypatch.setattr(http_mod.asyncio, "to_thread", orig_to_thread)
+        ok_resp = await svc.stage0_compile(sid, {})
+        active_task = svc.active.get(ok_resp["id"])
+        if active_task is not None:
+            await asyncio.wait_for(active_task, timeout=5.0)
+        assert compile_entered == [ok_resp["id"]]
+        assert (root / ok_resp["id"]).is_dir()
+        assert svc.stage0_store.get(sid)["compiled_intent_id"] == ok_resp["id"]
+        assert svc.active == {}
+
+        # Cancelled subsequent re-compile restores the prior valid compiled_intent_id.
+        state["call_idx"] = 0
+        monkeypatch.setattr(http_mod.asyncio, "to_thread", cancel_after_commit)
+        with pytest.raises(asyncio.CancelledError):
+            await svc.stage0_compile(sid, {})
+        assert len(saw_committed) == 2 and saw_committed[1] != ok_resp["id"]
+        assert svc.stage0_store.get(sid)["compiled_intent_id"] == ok_resp["id"]
+        assert [p.name for p in root.glob("intent-*")] == [ok_resp["id"]]
+        assert compile_entered == [ok_resp["id"]]
+        assert svc.active == {}
+
+    asyncio.run(scenario())
+
+    # unmark_compiled returns False cleanly when session.json is missing while session dir still exists.
+    (svc.stage0_store.base_dir / sid / "session.json").unlink()
+    assert svc.stage0_store.unmark_compiled(sid, "intent-20261208T120000Z-aaaaaa") is False
