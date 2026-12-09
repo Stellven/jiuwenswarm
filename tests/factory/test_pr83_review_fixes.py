@@ -97,6 +97,38 @@ def test_run_parallel_direct_node_opens_worker_store_without_thread_error(tmp_pa
         assert worker_checks and worker_checks[0][0] == 't-direct-thread' and worker_checks[0][1] == 'inspect_1'
 
 
+def test_run_parallel_rechecks_terminal_after_direct_progress(tmp_path, monkeypatch):
+    home = tmp_path / 'factory'
+    task_id = 'direct-rescan'
+    with Store(home) as store:
+        store.create_task(dict(task_id=task_id, objective='Recheck state after direct progress',
+                               constraints={'parallel': {'max_nodes': 2}},
+                               budget={'max_turns': 4, 'wall_clock_s': 60}))
+        with store._transaction():
+            _apply_patch(store, task_id, {'add': [_node(dict(
+                node_id='inspect', kind='inspect', title='Inspect', depends_on=[]), 0)]},
+                0, 0, seed=True, planner='test')
+
+        def complete_direct(worker, current_task_id, _node):
+            obs = worker.append_observation(current_task_id, dict(kind='evidence', values={'ok': True}))
+            worker.advance_decision(current_task_id, 0, dict(
+                action={'type': 'accept'}, evidence_ids=[obs['obs_id']], reason_for_change='Direct work complete'))
+            return {'mode': 'fixture_state_change'}
+
+        facade_calls = []
+
+        async def facade(request):
+            facade_calls.append(request)
+            yield {'event_type': 'chat.final', 'content': 'Unexpected model turn'}
+
+        monkeypatch.setattr(scheduler_direct, 'execute_direct_node', complete_direct)
+        controller = Controller(home, store=store, facade=facade)
+        result = asyncio.run(controller.run(task_id))
+
+    assert result['outcome'] == 'accept'
+    assert not facade_calls
+
+
 # --- Finding #3: legacy M2 request_id compatibility & non-duplicating retry ---
 def test_lab_manager_preserves_legacy_m2_request_id_and_avoids_duplicate_send(tmp_path, monkeypatch):
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
@@ -256,7 +288,7 @@ def test_direct_source_deliver_requires_head_tree_and_never_binds_candidate_to_b
         monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda *_: fake_identity)
         from jiuwenswarm.factory import final_binding
         monkeypatch.setattr(final_binding, 'frozen_binding', lambda *_: None)
-        manager = LabManager(store)
+        manager = LabManager(store, route='mailbox')
         inspected = []
         lookup = manager._contract
 

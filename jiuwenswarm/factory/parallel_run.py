@@ -522,6 +522,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             pending_lab = pending_reports(host, task_id, work['runnable'])
             blocked = {}
             graph_rows = list(graph_nodes.values())
+            direct_progress = False
             for item in _oldest_ready_first(work['runnable'], last_node_starts):
                 key = item['node_id']
                 info = nodes.get(key, {})
@@ -556,12 +557,15 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                         state['idle_turns'] = 0
                         _event(c, task_id, event='node.direct', node=key, mode=direct.get('mode'))
                         c._save(task_id, state)
-                        continue
+                        direct_progress = True
+                        break
                     workers += 1
                     held.update({r: key for r in hold(graph_nodes.get(key, item))})
                     remaining['turns'] -= 1
                     inflight[('node', key)] = asyncio.create_task(node_turn(item, remaining['wall_clock_s'], handoff))
                     busy.add(key)
+            if direct_progress:
+                continue  # A direct step changed durable state. Recompute readiness before dispatch.
             if stuck or blocked:
                 manage_nodes({**{k: ('blocked', v) for k, v in blocked.items()},
                               **{k: ('stuck', v) for k, v in stuck.items()}})

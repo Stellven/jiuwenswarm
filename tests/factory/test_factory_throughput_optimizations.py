@@ -197,15 +197,18 @@ def test_scheduler_agent_early_exits_after_finalize_admission(tmp_path):
     assert any(e.get('event') == 'turn.early_exit' and e.get('reason') == 'admitted' for e in log_lines)
 
 
-def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
-    """try_direct_source_deliver publishes a verified upstream diff directly in host Python
-    without mutating FACTORY_NODE_ID or spending an actor turn."""
+@pytest.fixture
+def custody_delivery_graph(tmp_path, monkeypatch):
     monkeypatch.delenv('FACTORY_NODE_ID', raising=False)
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
+    monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
     home = tmp_path / 'factory'
-    mb = Mailbox(tmp_path / 'mailbox')
     with Store(home) as store:
         checkout = home / 'agent-workspace' / 'llama'
         base = _init_repo(checkout)
+        store.create_task(dict(task_id='baseline', objective='Prepare the baseline bundle'))
+        baseline = LabManager(store, route='mailbox').source_bundle(
+            'baseline', str(checkout), base, include_base=True, worktree=False)
         (checkout / 'engine.cpp').write_text('int step() { return 4; }\n', encoding='utf-8')
         _git(checkout, 'add', 'engine.cpp')
         _git(checkout, 'commit', '-qm', 'opt')
@@ -214,10 +217,18 @@ def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
         store.create_task(dict(
             task_id='t-dir',
             objective='Direct custody source delivery',
-            source=dict(subpath='llama', pre_integration_commit=base),
-            constraints={'lab_delivery': 'custody'},
+            contract_id='muse-nvfp4-spark-v2',
+            source=dict(subpath='llama', pre_integration_commit=base, baseline_subject=baseline['subject']),
+            constraints={'lab_delivery': 'custody', 'parallel': {'max_nodes': 2, 'exclusive': {'deliver_a': []}}},
+            budget={'max_turns': 2, 'wall_clock_s': 60},
             allowed_effects=['process.exec', 'workspace.read', 'workspace.write'],
         ))
+        artifact = baseline['artifact_id']
+        store.put_artifact('t-dir', artifact, store.artifact_bytes('baseline', artifact),
+                           store.read_artifact('baseline', artifact)['media_type'], None)
+        # Stub upstream verification here so the test exercises publication and dispatch.
+        monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda *_: dict(
+            checkout=str(checkout), base_commit=base, head_tree=head_tree))
         upstream_obs = store.append_observation('t-dir', dict(
             kind='source_verify',
             values=dict(checkout=str(checkout), base_commit=base, head_tree=head_tree, diff_sha256='a' * 64, paths=['engine.cpp']),
@@ -240,6 +251,7 @@ def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
                     'add': [
                         _node(dict(node_id='code_a', kind='integrate', title='code A', depends_on=[], check=code_check), 0),
                         _node(dict(node_id='deliver_a', kind='deliver', title='deliver A', depends_on=['code_a'], check=deliver_check), 0),
+                        _node(dict(node_id='sibling', kind='integrate', title='Sibling', depends_on=[], check=code_check), 0),
                     ]
                 },
                 0,
@@ -266,18 +278,54 @@ def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
         final = draft_final(scheduler.preliminary_for(store.get_task('t-dir'), deliv_node, None))
         res = scheduler.finalize(store, 't-dir', 'deliver_a', final, 'Admit direct deliver')
         assert res['admitted'], res
-        # Bind star-deepseek-v2 contract for LabManager.draft_task/compose
-        store._db.execute('UPDATE tasks SET contract_id=? WHERE task_id=?', ('star-deepseek-v2', 't-dir'))
-        store._db.commit()
+        yield store
 
-        lm = LabManager(store, mailbox=mb, route='mailbox')
-        deliv_node = _node_by_id(store, 't-dir', 'deliver_a')
-        direct = scheduler_direct.execute_direct_node(store, 't-dir', deliv_node, manager=lm)
-        assert direct is not None
-        assert direct['mode'] == 'direct_source_deliver'
-        assert direct['request_id'].startswith('labreq-')
-        assert 'FACTORY_NODE_ID' not in os.environ
-        assert custody_receipt(store, store.get_task('t-dir'), deliv_node) is not None
+
+def test_host_direct_deliver_runs_with_zero_actor_turns(custody_delivery_graph):
+    store = custody_delivery_graph
+    lm = LabManager(store, route='mailbox')
+    deliv_node = _node_by_id(store, 't-dir', 'deliver_a')
+    direct = scheduler_direct.execute_direct_node(store, 't-dir', deliv_node, manager=lm)
+    assert direct is not None
+    assert direct['mode'] == 'direct_source_deliver'
+    assert direct['request_id'].startswith('labreq-')
+    assert 'FACTORY_NODE_ID' not in os.environ
+    assert custody_receipt(store, store.get_task('t-dir'), deliv_node) == f'{direct["request_id"]}:request'
+
+
+@pytest.mark.parametrize('route', ['auto', 'mailbox'])
+def test_sibling_dispatches_without_direct_custody_receipt(custody_delivery_graph, monkeypatch, route):
+    store = custody_delivery_graph
+    task_id = 't-dir'
+    monkeypatch.setenv('FACTORY_LAB_ROUTE', route)
+    sibling = _node_by_id(store, task_id, 'sibling')
+    final = draft_final(scheduler.preliminary_for(store.get_task(task_id), sibling, None))
+    assert scheduler.finalize(store, task_id, 'sibling', final, 'Admit sibling')['admitted']
+    assert [node['node_id'] for node in scheduler.next_work(store, task_id)['runnable']] == ['deliver_a', 'sibling']
+
+    queue_requests = []
+    send = LabManager.send
+
+    def send_without_custody(manager, *args, **kwargs):
+        # Even if the route check passed, a request without custody must not trigger a rescan.
+        queue = LabManager(manager.store, mailbox=manager.mailbox, route='queue')
+        result = send(queue, *args, **kwargs)
+        queue_requests.append(result['request_id'])
+        return result
+
+    actor_nodes = []
+
+    async def facade(request):
+        actor_nodes.append(json.loads(request.params['query'])['node_id'])
+        yield {'event': 'chat.final'}
+
+    monkeypatch.setattr(LabManager, 'send', send_without_custody)
+    controller = Controller(store.home, store=store, facade=facade, grants=store.get_task(task_id)['allowed_effects'])
+    asyncio.run(asyncio.wait_for(controller.run(task_id), timeout=5))
+
+    assert actor_nodes == ['deliver_a', 'sibling']
+    assert len(queue_requests) == (1 if route == 'mailbox' else 0)
+    assert custody_receipt(store, store.get_task(task_id), _node_by_id(store, task_id, 'deliver_a')) is None
 
 
 def test_lab_intake_build_diagnostics_and_targeted_branch_reopen(tmp_path):
