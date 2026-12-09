@@ -161,6 +161,11 @@ def run(store, task_id, attempt_id, request):
         verify_task(store,task_id)
         stdout.touch()
         stderr.touch()
+        if request['target'] == 'spark-gb10' and request.get('mode') != 'config_image':
+            for name, pin in (('build_job.py', 'worker_sha256'), ('lab_lifecycle.py', 'lifecycle_sha256')):
+                path = Path(__file__).with_name(name)
+                if hashlib.sha256(path.read_bytes()).hexdigest() != request.get(pin):
+                    raise PreparationError(dict(code='INPUT_CHANGED', path=name))
         if request.get('mode') == 'config_image':
             from . import image_config_build
             worker = Path(image_config_build.__file__)
@@ -171,11 +176,11 @@ def run(store, task_id, attempt_id, request):
             record = image_config_build.build(request, out, stdout)
             (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
             rc = 0
-        elif request['target'] == 'x86-64-cpu':
+        elif request['target'] == 'x86-64-cpu' or request.get('cross_toolchain'):
             from . import native_cpu_engine
             engine = Path(native_cpu_engine.__file__)
             if (hashlib.sha256(engine.read_bytes()).hexdigest() != request['engine_sha256']
-                    or native_cpu_engine.recipe_sha256() != request['recipe_sha256']):
+                    or native_cpu_engine.recipe_sha256(request.get('cross_toolchain')) != request['recipe_sha256']):
                 raise PreparationError(dict(code='INPUT_CHANGED', path=str(engine)))
             prep.update(status='success', target=request['target'])
             record = native_cpu_engine.build(request, out)
@@ -185,7 +190,7 @@ def run(store, task_id, attempt_id, request):
             rc = 0 if record['status'] == 'success' else 1
             if rc:
                 phase = record.get('failure_stage', 'preflight')
-                detail = record.get('error', 'Native CPU compilation failed')
+                detail = record.get('error', 'Compilation failed')
                 log = out / f'{phase}.log'
                 summary = ''
                 if log.is_file():
@@ -195,7 +200,7 @@ def run(store, task_id, attempt_id, request):
                         stream.seek(-min(log.stat().st_size, 2000), 2)
                         detail += '\n' + stream.read().decode(errors='replace')
                 stderr.write_text(detail + '\n')
-                error = dict(code='NATIVE_CPU_BUILD_FAILED', detail=detail[:3000], summary=summary)
+                error = dict(code='COMPILED_ENGINE_BUILD_FAILED', detail=detail[:3000], summary=summary)
         else:
             spark = request['target'] == 'spark-gb10'
             engine = Path(__file__).with_name('spark_engine.py') if spark else Path(os.environ.get('FACTORY_BUILD_ENGINE', ENGINE)).resolve()
@@ -206,12 +211,8 @@ def run(store, task_id, attempt_id, request):
             if request.get('patch') and hashlib.sha256(Path(request['patch']).read_bytes()).hexdigest() != request['patch_sha256']:
                 raise PreparationError(dict(code='INPUT_CHANGED', path=request['patch']))
             if spark:
-                if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != request.get('worker_sha256'):
-                    raise PreparationError(dict(code='INPUT_CHANGED', path='build_job.py'))
                 (root/'executed-engine.py').write_bytes(engine.read_bytes())
                 (root/'executed-lifecycle.py').write_bytes(Path(__file__).with_name('lab_lifecycle.py').read_bytes())
-                if hashlib.sha256(Path(__file__).with_name('lab_lifecycle.py').read_bytes()).hexdigest() != request.get('lifecycle_sha256'):
-                    raise PreparationError(dict(code='INPUT_CHANGED', path='lab_lifecycle.py'))
                 prep.update(status='success', target='spark-gb10')
             else:
                 prepare(root, prep)

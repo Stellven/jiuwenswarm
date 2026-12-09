@@ -6,7 +6,7 @@ COMPILE_ENV = {'CC', 'CXX', 'CUDAHOSTCXX', 'CUDACXX', 'CUDA_HOME', 'CUDA_PATH',
 SYSTEM_PATH = '/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin'
 
 
-def command(argv, source, output, env, *, readonly=()):
+def command(argv, source, output, env, *, readonly=(), toolchain_env=None):
     """Expose only the toolchain, frozen inputs and one writable build directory."""
     sandbox = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
                '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--clearenv',
@@ -21,6 +21,7 @@ def command(argv, source, output, env, *, readonly=()):
         if path is not None:
             sandbox.extend(('--ro-bind', str(path), str(path)))
     settings = {key: env[key] for key in COMPILE_ENV if key in env}
+    settings.update(toolchain_env or {})
     settings.update(PATH=SYSTEM_PATH, HOME='/tmp', TMPDIR='/tmp', LC_ALL='C')
     for key, value in settings.items():
         sandbox.extend(('--setenv', key, value))

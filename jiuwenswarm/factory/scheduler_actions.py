@@ -184,7 +184,7 @@ def latest_failure(host, task_id, node):
             diagnostic = result.get('error') or {}
             error = diagnostic.get('summary') or next(
                 (line.strip() for line in diagnostic.get('detail', '').splitlines() if 'error:' in line), '')
-            reason = 'Native CPU compiler failed on the current candidate.'
+            reason = 'Compiler failed on the current candidate.'
             return dict(result, output='compile', generation=generation,
                         reason=reason + (f' {error[:440]}' if error else ' See retained compiler diagnostics.'))
     repair = fix_progress(host, task_id, node, final)

@@ -78,7 +78,8 @@ def latest_native_submission(store, task_id, node_id, generation):
            ) AS alias ON alias.task_id=a.task_id AND alias.attempt_id=a.attempt_id
            WHERE a.task_id=? AND a.kind='build'
              AND json_extract(a.request,'$.node_id')=?
-             AND json_extract(a.request,'$.target')='x86-64-cpu'
+             AND (json_extract(a.request,'$.target')='x86-64-cpu'
+                  OR json_type(a.request,'$.cross_toolchain')='object')
              AND json_extract(a.request,'$.dispatch_generation')=?
            ORDER BY MAX(a.rowid, COALESCE(alias.after_attempt, 0)) DESC,
                     alias.reuse_order DESC LIMIT 1""",
@@ -104,7 +105,12 @@ class Builder:
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
             raise ValueError('Invalid declared build target')
         delivery = request.get('delivery', 'image')
-        if delivery not in {'image', 'native'} or (delivery == 'native' and
+        compiled_cross = delivery == 'compiled' and target == 'spark-gb10' and build_target == 'llama-server'
+        if delivery == 'compiled' and not compiled_cross:
+            raise ValueError('Compiled delivery requires the Spark llama-server target')
+        if compiled_cross and set(request) & {'patch', 'dependency', 'native_cmake_cache', 'verify_image'}:
+            raise ValueError('Compiled Spark delivery requires the accepted source commit and operator cross toolchain')
+        if delivery not in {'image', 'native', 'compiled'} or (delivery == 'native' and
                 (target not in {'spark-gb10', 'x86-64-cpu'} or build_target != 'llama-server')):
             raise ValueError('Native delivery requires a Spark or x86-64 CPU llama-server build')
         if target == 'x86-64-cpu' and (delivery != 'native' or set(request) & {'patch', 'dependency', 'native_cmake_cache'}):
@@ -156,6 +162,22 @@ class Builder:
                               engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
                               recipe_sha256=native_cpu_engine.recipe_sha256())
         if target == 'spark-gb10':
+            if deadline > 5400:
+                raise ValueError('Spark build deadline exceeds 90 minutes')
+            normalized['worker_sha256'] = hashlib.sha256(Path(__file__).with_name('build_job.py').read_bytes()).hexdigest()
+            normalized['lifecycle_sha256'] = hashlib.sha256(Path(__file__).with_name('lab_lifecycle.py').read_bytes()).hexdigest()
+        if compiled_cross:
+            from . import native_cpu_engine
+            if os.environ.get('FACTORY_BRIDGE_DIR'):
+                from .bridge import call
+
+                toolchain = json.loads(call('builder_cross_toolchain').stdout)
+            else:
+                toolchain = native_cpu_engine.cross_inputs()
+            normalized.update(build_target=build_target, delivery='native', cross_toolchain=toolchain,
+                              engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
+                              recipe_sha256=native_cpu_engine.recipe_sha256(toolchain))
+        elif target == 'spark-gb10':
             normalized['build_target'] = build_target
             if verify_image:
                 normalized['verify_image'] = True
@@ -168,10 +190,6 @@ class Builder:
                 normalized['native_cmake_cache_sha256'] = hashlib.sha256(cache.read_bytes()).hexdigest()
                 if archive := native_ui_archive(cache):
                     normalized['native_ui_archive_sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
-            normalized['worker_sha256'] = hashlib.sha256(Path(__file__).with_name('build_job.py').read_bytes()).hexdigest()
-            normalized['lifecycle_sha256'] = hashlib.sha256(Path(__file__).with_name('lab_lifecycle.py').read_bytes()).hexdigest()
-            if deadline > 5400:
-                raise ValueError('Spark build deadline exceeds 90 minutes')
             if request.get('patch'):
                 raise ValueError('Spark patch builds require a committed clean source revision')
             dependency = request.get('dependency') or {}
@@ -224,7 +242,7 @@ class Builder:
             request['execution_binding_id'] = binding['binding_id']
         if node_id is not None:
             request['node_id'] = node_id
-            if request.get('target') == 'x86-64-cpu':
+            if request.get('target') == 'x86-64-cpu' or request.get('cross_toolchain'):
                 from .scheduler import attempt_generation
                 from .taskgraph import plan_get
 

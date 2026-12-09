@@ -380,3 +380,104 @@ def test_x86_native_builder_retains_task_owned_compiled_bundle(store, tmp_path, 
                                  artifact_id=second['compiled_engine']['artifact_id']))
     assert LabManager(store, mailbox=tmp_path / 'mailbox')._verify_subject('other', 'engine', subject)['verified']
     assert builder.submit('other', request, 'cpu-reuse')['attempt_id'] == second_id
+
+
+def test_compiled_spark_builder_requires_operator_cross_toolchain(store, request_build, tmp_path, monkeypatch):
+    builder = Builder(store)
+    request = dict(target='spark-gb10', build_target='llama-server', delivery='compiled',
+                   source=request_build['source'], tag='factory/llamacpp:cross-fixture')
+    monkeypatch.delenv('FACTORY_LLAMA_CROSS_ROOT', raising=False)
+    with pytest.raises(ValueError, match='FACTORY_LLAMA_CROSS_ROOT'):
+        builder._request(request)
+    root = tmp_path / 'approved-toolchain'
+    for name in (
+        'tc/usr/bin/aarch64-linux-gnu-gcc', 'tc/usr/bin/aarch64-linux-gnu-g++',
+        'cuda-13.0/bin/nvcc', 'cuda-13.0/bin/cuobjdump', 'redistrib_13.0.2.json',
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    monkeypatch.setenv('FACTORY_LLAMA_CROSS_ROOT', str(root))
+    pinned = builder._request(request)
+    assert pinned['target'] == 'spark-gb10'
+    assert pinned['delivery'] == 'native'
+    assert pinned['cross_toolchain']['root'] == str(root)
+    assert len(pinned['cross_toolchain']['files']) == 5
+    with pytest.raises(ValueError, match='Spark build deadline exceeds'):
+        builder._request(dict(request, deadline_s=5401))
+    from jiuwenswarm.factory import build_job
+
+    for name, pin in (('build_job.py', 'worker_sha256'), ('lab_lifecycle.py', 'lifecycle_sha256')):
+        stale = dict(pinned, **{pin: '0' * 64})
+        attempt = store.create_attempt('t', dict(kind='build', request=stale, idem_key=pin, fingerprint=pin))
+        attempt_id = attempt['attempt_id']
+        assert build_job.run(store, 't', attempt_id, stale) == 1
+        assert store.read('t', attempt_id + ':build-result')['error'] == dict(code='INPUT_CHANGED', path=name)
+    (root / 'cuda-13.0/bin/nvcc').write_text('changed compiler')
+    assert builder._request(request)['recipe_sha256'] != pinned['recipe_sha256']
+
+
+@pytest.mark.parametrize('bridged', [False, True])
+def test_compiled_spark_admission_through_actor_capsule(store, request_build, tmp_path, monkeypatch, bridged):
+    import asyncio
+    import tomllib
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from jiuwenswarm.factory.controller import configure_agent
+
+    source = Path(request_build['source']['path'])
+    workspace = store.home / 'agent-workspace'
+    workspace.mkdir()
+    source.rename(workspace / 'source')
+    request = dict(target='spark-gb10', build_target='llama-server', delivery='compiled',
+                   source=dict(request_build['source'], path=str(workspace / 'source')),
+                   tag='factory/llamacpp:actor-cross')
+    root = tmp_path / 'host-toolchain'
+    for name in ('tc/usr/bin/aarch64-linux-gnu-gcc', 'tc/usr/bin/aarch64-linux-gnu-g++',
+                 'cuda-13.0/bin/nvcc', 'cuda-13.0/bin/cuobjdump', 'redistrib_13.0.2.json'):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+
+    monkeypatch.setenv('FACTORY_LLAMA_CROSS_ROOT', str(root))
+    builder = Builder(store)
+    bridge_process = None
+    if bridged:
+        inbox = tmp_path / 'bridge'
+        inbox.mkdir()
+        bridge_process = subprocess.Popen(
+            [sys.executable, '-m', 'jiuwenswarm.factory.bridge', '--workspace', str(workspace),
+             '--queue', str(builder.jobs.jobq_dir), '--jobq', str(builder.jobs.jobq_bin), '--inbox', str(inbox)],
+            env=dict(os.environ, FACTORY_BRIDGE_HOME=str(store.home)), stdin=subprocess.DEVNULL)
+        monkeypatch.setenv('FACTORY_BRIDGE_DIR', str(inbox))
+        monkeypatch.delenv('FACTORY_LLAMA_CROSS_ROOT')
+
+    async def actor_submit():
+        config_path = configure_agent(dict(store.get_task('t'), allowed_effects=['process.exec']),
+                                      ['process.exec'], store.home)
+        config = tomllib.loads(config_path.read_text())['mcp_servers']['cc']
+        assert ('FACTORY_LLAMA_CROSS_ROOT' in config['env']) == (not bridged)
+        params = StdioServerParameters(command=config['command'], args=config['args'], env=config['env'])
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            accepted = await session.call_tool('cc_call', {
+                'cc': 'factory.builder', 'capability': 'submit',
+                'inputs': {'request': request, 'idem_key': 'actor-cross'}})
+            result = accepted.structuredContent or json.loads(accepted.content[0].text)
+            assert result['state'] == 'succeeded', result
+            assert result['outputs']['state'] == 'queued'
+            return result['outputs']['attempt_id']
+
+    try:
+        aid = asyncio.run(actor_submit())
+        pinned = store.read('t', aid)['request']
+        assert pinned['cross_toolchain']['root'] == str(root)
+        for name, pin in (('build_job.py', 'worker_sha256'), ('lab_lifecycle.py', 'lifecycle_sha256')):
+            file = Path(__file__).resolve().parents[2] / 'jiuwenswarm/factory' / name
+            assert pinned[pin] == hashlib.sha256(file.read_bytes()).hexdigest()
+        assert pinned['deadline_s'] <= 5400
+    finally:
+        if bridge_process:
+            bridge_process.terminate()
+            bridge_process.wait(timeout=10)
