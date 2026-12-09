@@ -1,11 +1,14 @@
 """Jiuwen model calls exercise the real scoped Factory MCP and lab mailbox."""
 import ast
+import asyncio
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import subprocess
 import sys
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,11 +61,11 @@ def model_api(monkeypatch):
             self.end_headers()
             self.wfile.write(body)
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as server:
-        monkeypatch.setenv(agent_runtime.BASE_URL, f'http://127.0.0.1:{server.server_port}/v1')
+    with ThreadingHTTPServer(('127.0.0.2', 5175), Endpoint) as server:
+        monkeypatch.setenv(agent_runtime.BASE_URL, f'http://127.0.0.2:{server.server_port}/v1')
         monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-model')
         monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')
-        monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', f'http://127.0.0.1:{server.server_port}/v1')
+        monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', f'http://127.0.0.2:{server.server_port}/v1')
         monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'review-model')
         monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -293,3 +296,162 @@ def test_native_worker_scopes_sibling_delivery_inputs(tmp_path, monkeypatch, kin
             query=json.dumps(dict(node_id='deliver')), turn=1, session_id='deliver-1',
             grants=effects if granted else ['process.exec', 'workspace.write'])))
         assert error is None
+
+
+def test_bound_tool_payload_enforces_total_budget_across_multipart_list():
+    import json
+    from jiuwenswarm.factory.agent_runtime import MAX_TOOL_RESULT_CHARS, _bound_tool_payload
+
+    # Reproduce 10 x 24,000-char text items (~240 KB total) where each item is under the cap.
+    multipart = [{'type': 'text', 'text': f'chunk-{i}-' + ('x' * 24000)} for i in range(10)]
+    bounded = _bound_tool_payload(multipart)
+    assert len(json.dumps(bounded, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    assert len(json.dumps(bounded, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS
+    assert any('truncated' in str(item.get('text', '')) for item in bounded if isinstance(item, dict))
+
+    # Dict payload preserves receipt identity fields while enforcing total budget.
+    big_dict = {'call': 'call-123', 'key': 'key-456', 'state': 'succeeded', 'outputs': {'blob': 'y' * 80000}}
+    bounded_dict = _bound_tool_payload(big_dict)
+    assert bounded_dict['truncated'] is True
+    assert bounded_dict['call'] == 'call-123'
+    assert bounded_dict['key'] == 'key-456'
+    assert len(json.dumps(bounded_dict, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    assert len(json.dumps(bounded_dict, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS
+
+
+@pytest.mark.asyncio
+async def test_receipt_reader_preserves_full_pages_under_json_escaping(tmp_path):
+    sample = {'result': {'structuredContent': {'log': '\u2603' * 18000, 'passed': True}}}
+    path = agent_runtime._persist_tool_receipt(tmp_path, 'retained', sample)
+    reader = agent_runtime._receipt_reader_tool(tmp_path, asyncio.Queue(), agent_id='fixture')
+    assert 'error' in await reader.invoke({'receipt_id': '../retained'})
+    isolated_reader = agent_runtime._receipt_reader_tool(tmp_path / 'other-session', asyncio.Queue(), agent_id='other')
+    assert 'error' in await isolated_reader.invoke({'receipt_id': 'retained'})
+
+    offset = 0
+    pages = []
+    while offset is not None:
+        page = await reader.invoke({'receipt_id': 'retained', 'offset': offset, 'limit': 32000})
+        assert page['offset'] == offset
+        assert page['content']
+        assert len(json.dumps(page, ensure_ascii=True)) <= agent_runtime.MAX_TOOL_RESULT_CHARS
+        pages.append(page['content'])
+        offset = page['next_offset']
+    assert len(pages) > 1
+    assert ''.join(pages) == agent_runtime.read_tool_receipt(path)['content']
+    assert json.loads(''.join(pages)) == sample
+
+
+@pytest.fixture
+def invoke_receipt_tool(tmp_path):
+    from mcp.types import TextContent
+
+    async def invoke(payload, *, extra_secrets=(), events=None):
+        async def call_tool(name, arguments):
+            return SimpleNamespace(
+                structuredContent=payload, isError=False,
+                content=[TextContent(type='text', text=json.dumps(payload))],
+            )
+
+        tool = agent_runtime._tool(
+            SimpleNamespace(call_tool=call_tool),
+            SimpleNamespace(name='fixture', description=None, inputSchema={'type': 'object'}),
+            events if events is not None else asyncio.Queue(), 1, 'fixture',
+            receipt_dir=tmp_path / 'receipts', extra_secrets=extra_secrets,
+        )
+        return await tool.invoke({})
+
+    return invoke
+
+
+@pytest.mark.asyncio
+async def test_tool_receipt_redacts_structured_and_text_content(tmp_path, monkeypatch, invoke_receipt_tool):
+    env_key = 'fixture-from-environment'
+    mounted_key = 'fixture-from-mounted-file'
+    monkeypatch.setenv('FIXTURE_API_KEY', env_key)
+    payload = {
+        'api_key': 'short-fixture',
+        'detail': f'Credentials echoed in text: {env_key} and {mounted_key}',
+        'log': 'x' * agent_runtime.MAX_TOOL_RESULT_CHARS,
+    }
+    response = await invoke_receipt_tool(payload, extra_secrets=(mounted_key,))
+    receipt_id = response['receipt_id']
+    receipt_dir = tmp_path / 'receipts'
+    path = receipt_dir / f'{receipt_id}.json'
+    raw = path.read_text(encoding='utf-8')
+    for secret in (payload['api_key'], env_key, mounted_key):
+        assert secret not in raw
+    result = json.loads(raw)['result']
+    clean = {**payload, 'api_key': '<redacted>', 'detail': 'Credentials echoed in text: <redacted> and <redacted>'}
+    assert result['structuredContent'] == clean
+    assert json.loads(result['content'][0]['text']) == clean
+
+    legacy = {'result': {'structuredContent': payload, 'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
+    (receipt_dir / 'legacy.json').write_text(json.dumps(legacy), encoding='utf-8')
+    reader = agent_runtime._receipt_reader_tool(receipt_dir, asyncio.Queue(), 'fixture', extra_secrets=(mounted_key,))
+    offset = 0
+    pages = []
+    while offset is not None:
+        page = await reader.invoke({'receipt_id': 'legacy', 'offset': offset})
+        pages.append(page['content'])
+        offset = page['next_offset']
+    result = json.loads(''.join(pages))['result']
+    assert result['structuredContent'] == clean
+    assert json.loads(result['content'][0]['text']) == clean
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['surrogate', 'write', 'replace'])
+async def test_tool_receipt_failure_cleans_up_and_omits_receipt_id(
+        failure, tmp_path, monkeypatch, invoke_receipt_tool):
+    write_text = Path.write_text
+
+    def partial_write(path, data, **kwargs):
+        write_text(path, data[:10], **kwargs)
+        raise OSError('fixture write failure')
+
+    def failed_replace(source, target):
+        raise OSError('fixture rename failure')
+
+    if failure == 'write':
+        monkeypatch.setattr(Path, 'write_text', partial_write)
+    elif failure == 'replace':
+        monkeypatch.setattr(agent_runtime.os, 'replace', failed_replace)
+    payload = {'log': 'x' * agent_runtime.MAX_TOOL_RESULT_CHARS}
+    if failure == 'surrogate':
+        payload['log'] += '\ud800'
+
+    async def run(request, mcp_path, role, events, settings):
+        response = await invoke_receipt_tool(payload, events=events)
+        assert response['truncated'] is True
+        assert 'receipt_id' not in response
+        assert 'receipt_path' not in response
+        events.put_nowait({'event_type': 'chat.final', 'content': 'complete'})
+
+    monkeypatch.setattr(agent_runtime, '_run', run)
+    monkeypatch.setattr(agent_runtime, 'model_api_settings', lambda *args: ('not-required', '', ''))
+    request = SimpleNamespace(params={}, session_id='fixture')
+    events = [event async for event in agent_runtime.runtime_stream(request, None, role='actor')]
+    assert [event['event_type'] for event in events] == ['chat.tool_call', 'chat.tool_result', 'chat.final']
+    json.dumps(events, ensure_ascii=False).encode('utf-8')
+    assert not list((tmp_path / 'receipts').glob('*'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('arguments', [{'limit': 'bad'}, {'offset': None}, {'offset': 1.5}, {'limit': True}])
+async def test_receipt_reader_rejects_invalid_pagination(tmp_path, arguments):
+    agent_runtime._persist_tool_receipt(tmp_path, 'retained', {'result': 'fixture'})
+    reader = agent_runtime._receipt_reader_tool(tmp_path, asyncio.Queue(), 'fixture')
+    # Exercise the handler even when the tool adapter would reject or coerce the arguments.
+    response = await reader._func(receipt_id='retained', **arguments)
+    assert response == {'error': 'Receipt offset and limit must be integers.'}
+
+
+@pytest.mark.parametrize(('configured', 'expected'), [('invalid', '40'), ('12', '12')])
+def test_actor_iterations_import_handles_invalid_configuration(monkeypatch, configured, expected):
+    monkeypatch.setenv('FACTORY_ACTOR_ITERATIONS', configured)
+    result = subprocess.check_output(
+        [sys.executable, '-c', 'from jiuwenswarm.factory.agent_runtime import ACTOR_ITERATIONS; print(ACTOR_ITERATIONS)'],
+        text=True,
+    )
+    assert result.strip() == expected
