@@ -235,6 +235,30 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
     return metrics
 
 
+def _admission_is_ok(admission: Any) -> bool | None:
+    if admission is None:
+        return None
+    if isinstance(admission, bool):
+        return admission
+    if isinstance(admission, dict):
+        if 'ok' in admission and admission.get('ok') is not None:
+            return bool(admission.get('ok'))
+        if 'admitted' in admission and admission.get('admitted') is not None:
+            return bool(admission.get('admitted'))
+        if 'valid' in admission and admission.get('valid') is not None:
+            return bool(admission.get('valid'))
+        status = str(admission.get('status') or '').strip().lower()
+        if status:
+            if status in {'ok', 'admitted', 'passed', 'verified', 'valid'}:
+                return True
+            if status in {'fail', 'failed', 'rejected', 'denied', 'blocked', 'error', 'invalid'}:
+                return False
+        if admission.get('errors') or admission.get('rejected'):
+            return False
+        return bool(admission)
+    return None
+
+
 @dataclass
 class BridgeHttpError(RuntimeError):
     status_code: int
@@ -386,7 +410,25 @@ class FactoryLoopAdapter:
                     'valid': rp.get('valid'),
                     'report_sha256': report_sha256,
                     'metrics': _extract_metrics_from_report(rp),
+                    'message_count': (1 if rq else 0) + (1 if rp else 0),
+                    'open_questions': 0,
+                    'invalid_count': 0,
+                    'ignored_count': 0,
+                    'accepted_by': (
+                        (rp.get('lab') or {}).get('name')
+                        if isinstance(rp.get('lab'), dict)
+                        else rp.get('accepted_by')
+                    ),
+                    'accepted_profile': (
+                        (rp.get('hardware') or {}).get('profile')
+                        if isinstance(rp.get('hardware'), dict)
+                        else None
+                    ),
+                    'admission_ok': _admission_is_ok(rp.get('admission')),
+                    'manager_verified': True if (rp or package_id) else None,
                     'diagnosis_count': 0,
+                    'diagnosis_ids': [],
+                    'latest_diagnosis_question': None,
                     'updated_at': ts,
                     'updated_at_iso': iso_utc(ts),
                     'source': 'factory_sqlite',
@@ -620,6 +662,40 @@ class LabBridgeAdapter:
         verdict = None
         if report_body is not None:
             verdict = report_body.get('verdict') or report_body.get('outcome')
+
+        accepted_msg = next((m for m in messages if m.get('type') == 'accepted'), None)
+        accepted_body = accepted_msg.get('body') if isinstance(accepted_msg, dict) and isinstance(accepted_msg.get('body'), dict) else {}
+        accepted_lab = accepted_body.get('lab') if isinstance(accepted_body.get('lab'), dict) else {}
+        report_lab = report_body.get('lab') if isinstance(report_body, dict) and isinstance(report_body.get('lab'), dict) else {}
+        report_hw = report_body.get('hardware') if isinstance(report_body, dict) and isinstance(report_body.get('hardware'), dict) else {}
+        accepted_by = (
+            accepted_lab.get('name')
+            or accepted_body.get('agent')
+            or accepted_body.get('worker')
+            or report_lab.get('name')
+            or report_hw.get('host')
+            or (report_body.get('host') if isinstance(report_body, dict) else None)
+        )
+        accepted_profile = (
+            accepted_lab.get('profile')
+            or report_hw.get('profile')
+            or ((pkg.get('lab_task') or {}).get('constraints') or {}).get('lab_profile')
+        )
+        admission_raw = (
+            report_body.get('admission')
+            if isinstance(report_body, dict) and report_body.get('admission') is not None
+            else accepted_body.get('admission')
+        )
+        admission_ok = _admission_is_ok(admission_raw)
+        invalid_count = len(thread.get('invalid') or [])
+        ignored_count = len(thread.get('ignored') or [])
+        if invalid_count > 0 or ignored_count > 0:
+            manager_verified: bool | None = False
+        elif report_body is not None or (pkg and pkg.get('package_id')):
+            manager_verified = True
+        else:
+            manager_verified = None
+
         latest_ts = None
         for msg in reversed(messages):
             ts = parse_timestamp(msg.get('at') or msg.get('timestamp') or msg.get('created'))
@@ -630,6 +706,19 @@ class LabBridgeAdapter:
             latest_ts = parse_timestamp(pkg.get('created') or pkg.get('created_at'))
 
         diag_messages = diagnoses or [m for m in messages if m.get('type') == 'request_diagnosis']
+        diagnosis_ids: list[str] = []
+        latest_diag_question: str | None = None
+        for item in diag_messages:
+            if not isinstance(item, dict):
+                continue
+            did = item.get('message_id') or item.get('id')
+            if did:
+                diagnosis_ids.append(str(did))
+            dbody = item.get('body') if isinstance(item.get('body'), dict) else item
+            qtext = dbody.get('question')
+            if isinstance(qtext, str) and qtext.strip():
+                latest_diag_question = qtext.strip()
+
         return {
             'request_id': req_id,
             'task_id': origin.get('task_id'),
@@ -641,7 +730,15 @@ class LabBridgeAdapter:
             'state': thread['state'],
             'message_count': len(messages),
             'open_questions': len(thread.get('open_questions') or []),
+            'invalid_count': invalid_count,
+            'ignored_count': ignored_count,
+            'accepted_by': str(accepted_by) if accepted_by else None,
+            'accepted_profile': str(accepted_profile) if accepted_profile else None,
+            'admission_ok': admission_ok,
+            'manager_verified': manager_verified,
             'diagnosis_count': len(diag_messages),
+            'diagnosis_ids': diagnosis_ids,
+            'latest_diagnosis_question': latest_diag_question,
             'verdict': verdict,
             'valid': None,
             'report_sha256': report_sha256,
@@ -683,7 +780,7 @@ class LabBridgeAdapter:
             try:
                 ds, dbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/diagnoses?after=0', headers=headers, timeout=self.timeout)
                 if ds == 200 and isinstance(dbody, dict):
-                    diags = list(dbody.get('messages') or dbody.get('diagnoses') or [])
+                    diags = list(dbody.get('requests') or dbody.get('messages') or dbody.get('diagnoses') or [])
             except Exception:  # noqa: BLE001
                 pass
             thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
@@ -703,7 +800,8 @@ class LabBridgeAdapter:
             except Exception:  # noqa: BLE001
                 msgs, inv = [], []
             thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
-            diags = list((lab_mailbox.diagnosis_inbox(thread, 0) or {}).get('messages') or [])
+            inbox = lab_mailbox.diagnosis_inbox(thread, 0) or {}
+            diags = list(inbox.get('requests') or inbox.get('messages') or [])
             items.append(self._summarize_thread(req_id, pkg, thread, diags, source='local_mailbox'))
         return items
 
@@ -822,7 +920,7 @@ class LabBridgeAdapter:
                         invalid = list(mbody.get('invalid') or [])
                     ds, dbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/diagnoses?after=0', headers=headers, timeout=self.timeout)
                     if ds == 200 and isinstance(dbody, dict):
-                        diagnoses = list(dbody.get('messages') or dbody.get('diagnoses') or [])
+                        diagnoses = list(dbody.get('requests') or dbody.get('messages') or dbody.get('diagnoses') or [])
             except Exception:  # noqa: BLE001
                 package = None
 
@@ -834,7 +932,8 @@ class LabBridgeAdapter:
                     package = mb.package(req_id)
                     messages, invalid = mb.messages(req_id)
                     thread = lab_mailbox.fold(req_id, messages, invalid)
-                    diagnoses = list((lab_mailbox.diagnosis_inbox(thread, 0) or {}).get('messages') or [])
+                    inbox = lab_mailbox.diagnosis_inbox(thread, 0) or {}
+                    diagnoses = list(inbox.get('requests') or inbox.get('messages') or [])
                     source = 'local_mailbox'
                     status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
 
@@ -1068,42 +1167,106 @@ class RsiBridgeAdapter:
         orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
         if not orch and isinstance(payload.get('worker'), dict):
             orch = payload['worker']
-        allowance = orch.get('allowance') if isinstance(orch.get('allowance'), dict) else {}
+        usage = payload.get('usage') if isinstance(payload.get('usage'), dict) else {}
+        controller = payload.get('controller') if isinstance(payload.get('controller'), dict) else {}
+        allowance = (
+            usage.get('allowance')
+            if isinstance(usage.get('allowance'), dict) else
+            orch.get('allowance')
+            if isinstance(orch.get('allowance'), dict) else
+            controller.get('allowance')
+            if isinstance(controller.get('allowance'), dict) else
+            {}
+        )
         budget = orch.get('budget') if isinstance(orch.get('budget'), dict) else {}
-        handoffs = payload.get('report_handoffs') or orch.get('report_handoffs') or []
+
+        op_handoff = payload.get('operatorReportHandoff') if isinstance(payload.get('operatorReportHandoff'), dict) else {}
+        pub_handoff = payload.get('reportHandoff') if isinstance(payload.get('reportHandoff'), dict) else {}
+        handoffs = (
+            payload.get('report_handoffs')
+            or orch.get('report_handoffs')
+            or op_handoff.get('items')
+            or (orch.get('reportHandoff') or {}).get('items')
+            or []
+        )
         if isinstance(handoffs, dict):
             handoffs = list(handoffs.values())
+
         diagnoses = payload.get('diagnoses') or orch.get('diagnoses') or payload.get('lab_diagnoses') or []
         if isinstance(diagnoses, dict):
             diagnoses = list(diagnoses.values())
+        lab_diag = payload.get('labDiagnosis') if isinstance(payload.get('labDiagnosis'), dict) else {}
+
         approvals = payload.get('pending_approvals') or orch.get('pending_approvals') or []
         if not approvals and isinstance(payload.get('proposals'), list):
             approvals = [p for p in payload['proposals'] if str(p.get('status') or '').lower() in {'pending', 'awaiting_approval'}]
+        pending_obj = orch.get('pending') if isinstance(orch.get('pending'), dict) else None
+        if not approvals and pending_obj is not None:
+            approvals = [pending_obj]
+
         devices = payload.get('devices') or payload.get('studio_devices') or []
         if isinstance(devices, dict):
             devices = list(devices.get('devices') or [])
 
         autonomy = (
             payload.get('autonomy_level')
+            or usage.get('level')
+            or controller.get('level')
             or orch.get('autonomy_level')
             or orch.get('level')
-            or ('A1' if orch.get('started') else 'A0')
+            or ('A1' if orch.get('started') or orch.get('start') else 'A0')
         )
         mode = payload.get('mode') or orch.get('mode') or 'Manual'
-        tokens_rem = (
-            allowance.get('remaining_tokens')
-            if 'remaining_tokens' in allowance else
-            budget.get('remaining_tokens', allowance.get('tokens'))
+
+        tokens_total = allowance.get('tokens')
+        tokens_used = allowance.get('used') if 'used' in allowance else usage.get('tokens')
+        if 'remaining_tokens' in allowance:
+            tokens_rem = allowance.get('remaining_tokens')
+        elif 'remaining_tokens' in budget:
+            tokens_rem = budget.get('remaining_tokens')
+        elif isinstance(tokens_total, (int, float)) and isinstance(tokens_used, (int, float)):
+            tokens_rem = max(0, int(tokens_total - tokens_used))
+        else:
+            tokens_rem = tokens_total
+
+        handoff_total = (
+            len(handoffs)
+            if isinstance(handoffs, list) and handoffs else
+            int(pub_handoff.get('total') or 0)
+            if isinstance(pub_handoff.get('total'), (int, float)) else
+            (len(handoffs) if isinstance(handoffs, list) else int(handoffs or 0))
         )
+        diag_total = max(
+            len(diagnoses) if isinstance(diagnoses, list) else int(diagnoses or 0),
+            int(lab_diag.get('requested') or 0) if isinstance(lab_diag.get('requested'), (int, float)) else 0,
+        )
+        workers_list = usage.get('workers') if isinstance(usage.get('workers'), list) else []
+        active_workers = sum(int(w.get('count') or 0) for w in workers_list if isinstance(w, dict))
+        sources = payload.get('sources') if isinstance(payload.get('sources'), dict) else {}
+        map_info = payload.get('map') if isinstance(payload.get('map'), dict) else {}
+        if not map_info and isinstance(payload.get('factory_map'), dict):
+            fm = payload['factory_map']
+            map_info = {'files': len(fm.get('files') or []) if isinstance(fm.get('files'), list) else fm.get('files')}
+
         return {
             'autonomy_level': str(autonomy),
             'mode': str(mode),
-            'started': bool(orch.get('started') or payload.get('started')),
+            'mode_version': orch.get('modeVersion') or orch.get('mode_version'),
+            'orchestration_state': orch.get('state'),
+            'started': bool(orch.get('started') or orch.get('start') or payload.get('started')),
             'pending_approvals': len(approvals) if isinstance(approvals, list) else int(approvals or 0),
             'codex_tokens_remaining': tokens_rem,
-            'handoff_count': len(handoffs) if isinstance(handoffs, list) else int(handoffs or 0),
-            'diagnosis_count': len(diagnoses) if isinstance(diagnoses, list) else int(diagnoses or 0),
+            'codex_tokens_total': tokens_total,
+            'codex_tokens_used': tokens_used,
+            'model_calls': usage.get('modelCalls'),
+            'active_workers': active_workers,
+            'handoff_count': handoff_total,
+            'diagnosis_count': diag_total,
             'online_devices': len(devices) if isinstance(devices, list) else 0,
+            'polling_observers': int(sources.get('polling') or 0),
+            'total_observers': int(sources.get('observers') or 0),
+            'monitored_runs': int(sources.get('monitoredRuns') or 0),
+            'map_files': map_info.get('files'),
             'report_handoffs': handoffs if isinstance(handoffs, list) else [],
             'diagnoses': diagnoses if isinstance(diagnoses, list) else [],
         }

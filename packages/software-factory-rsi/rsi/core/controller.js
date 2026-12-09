@@ -1,3 +1,4 @@
+import {pinFactoryContext} from '../skills/factory-context.js';
 import { ensure } from './errors.js';
 import { canonicalJSON, deepFreeze, validateReference, digest, createRecord } from '../records/index.js';
 import { sameRef, validateMutationRequest, validateReceipt } from '../adapters/index.js';
@@ -322,7 +323,7 @@ export class Controller {
     ensure(!open.some(s=>s.objectId===id||s.judges?.includes(id)||judges.includes(s.objectId)),'OVERLAPPING_TARGET_JUDGE','Target or its judge already in an overlapping session');
     const prior=Object.values(this.state.sessions).filter(s=>!s.iteration&&s.objectId===id&&s.symptom===input.symptom);
     ensure(!prior.some(s=>s.status==='NO_IMPROVEMENT'&&same(s.diagnosisRef??null,input.diagnosisRef??null)),'NEW_DIAGNOSIS_REQUIRED','Same target and symptom requires new diagnosis');
-    const s={...clone(input),startedAt:new Date(this.now()).toISOString(),budgetRef:clone(this.state.budgetRef),scope,status:'prepared',target:clone(target),profile:clone(p),objectId:id,judges:clone(judges),standing:null,eligibleForAutonomy:true,spent:Object.fromEntries(RESOURCES.map(k=>[k,0])),attempts:[],noProgress:0,paused:false};
+    const s={...clone(input),factoryContextRef:pinFactoryContext(this),startedAt:new Date(this.now()).toISOString(),budgetRef:clone(this.state.budgetRef),scope,status:'prepared',target:clone(target),profile:clone(p),objectId:id,judges:clone(judges),standing:null,eligibleForAutonomy:true,spent:Object.fromEntries(RESOURCES.map(k=>[k,0])),attempts:[],noProgress:0,paused:false};
     s.memoryProvenance=this.#memory.provenance(s);this._commit(()=>{this.state.sessions[s.id]=s;}); return deepFreeze(clone(s));
   }
   _prepareDiagnosticSession(input) {
@@ -338,7 +339,7 @@ export class Controller {
     this._checkActiveSkillPins(input.improverRefs);
     const active=Object.values(this.state.sessions).filter(session=>!CLOSED.has(session.status));
     ensure(active.length<budget.concurrent_sessions,'CONCURRENCY_LIMIT','Concurrent session limit reached');
-    return {...clone(input),budgetRef:clone(this.state.budgetRef),scope:'factory',diagnostic:true,status:'diagnosing',
+    return {...clone(input),factoryContextRef:pinFactoryContext(this),budgetRef:clone(this.state.budgetRef),scope:'factory',diagnostic:true,status:'diagnosing',
       standing:null,spent:Object.fromEntries(RESOURCES.map(key=>[key,0])),attempts:[],paused:false};
   }
   startDiagnosticSession(input) {

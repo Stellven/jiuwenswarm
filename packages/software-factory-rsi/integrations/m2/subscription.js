@@ -40,7 +40,7 @@ export async function checkSubscription(args) {
   await requireSubscription(executor(args),args.timeout);
 }
 
-export async function readOnlyCodex({cwd,input,timeout,maxBuffer,probe,verifiedLogin=false}) {
+export async function readOnlyCodex({cwd,input,timeout,maxBuffer,probe,model,verifiedLogin=false}) {
   const deadline = performance.now()+timeout;
   const execute = executor({cwd,maxBuffer,probe});
   if (!verifiedLogin) await requireSubscription(execute,timeout);
@@ -50,7 +50,7 @@ export async function readOnlyCodex({cwd,input,timeout,maxBuffer,probe,verifiedL
     'features.apps=false','features.multi_agent=false','features.hooks=false','features.memories=false',
     'features.plugins=false','features.remote_plugin=false','project_doc_max_bytes=0','forced_login_method="chatgpt"'];
   const args = ['--ask-for-approval','never','exec','--json','--sandbox','read-only','--ephemeral',
-    '--ignore-user-config','--ignore-rules','--skip-git-repo-check',...settings.flatMap(value=>['-c',value]),'-'];
+    '--ignore-user-config','--ignore-rules','--skip-git-repo-check',...(model?['--model',model]:[]),...settings.flatMap(value=>['-c',value]),'-'];
   const result = await execute(args,input,remaining);
   const receipt = parseSubscriptionReceipt(result.out);
   return {...receipt,text:result.failed?'':receipt.text};

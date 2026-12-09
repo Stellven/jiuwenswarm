@@ -1,0 +1,571 @@
+import { useMemo, useState } from 'react';
+import { Download, Eye, FileText } from 'lucide-react';
+import {
+  type CockpitSnapshot,
+  type LabRequestSummary,
+  type LiveBenchmarkPoint,
+} from './cockpitApi';
+import {
+  capabilityBadgeMeta,
+  extractArmComparisonRows,
+  filterLabRequests,
+  isLabRequestBlocked,
+  shortSha,
+  type CockpitArtifactKind,
+  type CockpitLoopTab,
+  type LabQueueFilter,
+  type LabSubTab,
+} from './cockpitModel';
+import { LabRequestDetailDrawer } from './LabRequestDetailDrawer';
+
+interface LabWorkbenchPanelProps {
+  snapshot: CockpitSnapshot | null;
+  subTab: LabSubTab;
+  selectedRequestId: string | null;
+  onSelectRequest: (reqId: string) => void;
+  onOpenArtifact: (kind: CockpitArtifactKind, point?: LiveBenchmarkPoint) => void;
+  onNavigate: (tab: CockpitLoopTab, sub?: string) => void;
+  onNotify?: (message: string) => void;
+}
+
+export function LabWorkbenchPanel({
+  snapshot,
+  subTab,
+  selectedRequestId,
+  onSelectRequest,
+  onOpenArtifact,
+  onNavigate,
+  onNotify,
+}: LabWorkbenchPanelProps) {
+  const [queueFilter, setQueueFilter] = useState<LabQueueFilter>('all');
+  const [drawerRequestId, setDrawerRequestId] = useState<string | null>(null);
+
+  const labLoop = snapshot?.loops.lab;
+  const requests = useMemo(() => labLoop?.requests ?? [], [labLoop?.requests]);
+  const series = useMemo(() => snapshot?.live_benchmark.series ?? [], [snapshot?.live_benchmark.series]);
+
+  const pointsByReqId = useMemo(() => {
+    const map = new Map<string, LiveBenchmarkPoint>();
+    for (const pt of series) {
+      if (pt.lab_request_id) map.set(pt.lab_request_id, pt);
+    }
+    return map;
+  }, [series]);
+
+  const activeRequest: LabRequestSummary | null = useMemo(() => {
+    if (requests.length === 0) return null;
+    if (selectedRequestId) {
+      const hit = requests.find((r) => r.request_id === selectedRequestId);
+      if (hit) return hit;
+    }
+    return requests[0];
+  }, [requests, selectedRequestId]);
+
+  const activePoint = activeRequest ? pointsByReqId.get(activeRequest.request_id) ?? null : null;
+
+  const filteredRequests = useMemo(
+    () => filterLabRequests(requests, queueFilter, pointsByReqId),
+    [pointsByReqId, queueFilter, requests],
+  );
+
+  const armRows = useMemo(
+    () => extractArmComparisonRows(activeRequest, activePoint),
+    [activePoint, activeRequest],
+  );
+
+  const labBadge = capabilityBadgeMeta(labLoop?.status ?? 'degraded_offline');
+  const hardwareLabel =
+    snapshot?.live_benchmark.roofline.hardware_label ??
+    'NVIDIA DGX Spark GB10 (arm64 · Blackwell · CUDA 13.0 · 127.25 GiB Unified RAM)';
+
+  const totalMessages = requests.reduce((sum, r) => sum + (r.message_count ?? 0), 0);
+  const totalOpenQuestions = requests.reduce((sum, r) => sum + (r.open_questions ?? 0), 0);
+  const totalInvalid = requests.reduce((sum, r) => sum + (r.invalid_count ?? 0), 0);
+  const blockedCount = requests.filter((r) => isLabRequestBlocked(r, pointsByReqId.get(r.request_id))).length;
+  const totalDiags = requests.reduce((sum, r) => sum + (r.diagnosis_count ?? 0), 0);
+  const latestDiagReq = requests.find((r) => (r.diagnosis_count ?? 0) > 0) ?? null;
+
+  const openCustodyDrawer = (reqId?: string | null) => {
+    const target = reqId ?? activeRequest?.request_id ?? null;
+    if (!target) {
+      onNotify?.('No Lab request available yet to export custody bundle.');
+      return;
+    }
+    onSelectRequest(target);
+    setDrawerRequestId(target);
+  };
+
+  const banner = (
+    <div className="ck-lab-banner" data-testid="lab-boundary-banner">
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+        <div className="ck-lab-mark">LAB</div>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 800, color: '#065f46' }}>
+            Independent Verification Boundary ·{' '}
+            <span className="ck-mono" style={{ fontSize: 11.5 }}>{hardwareLabel}</span>
+          </div>
+          <div style={{ fontSize: 11, color: '#047857', marginTop: 2 }}>
+            3 Role-Scoped Bearer Tokens (<span className="ck-mono">factory / lab / rsi</span>) · 64 MiB Chunk Resume ·{' '}
+            <strong className="ck-mono">swap_bytes=0 ENFORCED</strong> · Zero Self-Grading
+          </div>
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span className={`ck-pill ${labBadge.pillClass}`}>
+          {labLoop?.source ?? 'offline'} · {labBadge.label}
+        </span>
+        <span className="ck-pill ck-pill-muted ck-mono">
+          Devices: {snapshot?.kpi.lab.online_devices ?? 0}
+        </span>
+        <button
+          type="button"
+          className="ck-btn ck-btn-l2"
+          onClick={() => openCustodyDrawer(activeRequest?.request_id)}
+          data-testid="lab-banner-export-btn"
+        >
+          <Download size={12} aria-hidden />
+          <span>Export Custody Bundle</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  const managerCol = (
+    <div
+      className="ck-card"
+      style={{ borderTop: '3px solid #059669', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}
+      data-testid="lab-manager-column"
+    >
+      <div>
+        <div className="ck-card-title">
+          <span>Tier 2 · Lab Manager (Sealing, Mailbox &amp; Custody)</span>
+          <span className={`ck-pill ${labBadge.pillClass}`}>
+            {labLoop?.source === 'lab_http' ? 'HTTP :8790 LIVE' : labBadge.label}
+          </span>
+        </div>
+
+        <div className="ck-filter-bar" data-testid="lab-manager-filters">
+          {(
+            [
+              ['all', `All (${requests.length})`],
+              ['active', `Active (${(snapshot?.kpi.lab.queue_depth ?? 0) + (snapshot?.kpi.lab.running_count ?? 0)})`],
+              ['reported', `Reported (${requests.filter((r) => r.state === 'reported' && !isLabRequestBlocked(r, pointsByReqId.get(r.request_id))).length})`],
+              ['blocked', `Blocked/Failed (${blockedCount})`],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`ck-sub-btn ${queueFilter === id ? (id === 'blocked' ? 'on-danger' : 'on-l2') : ''}`}
+              onClick={() => setQueueFilter(id)}
+              data-testid={`lab-filter-${id}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ overflowX: 'auto' }}>
+          <table className="ck-table">
+            <thead>
+              <tr>
+                <th>Request ID</th>
+                <th>State</th>
+                <th>Package &amp; Verify</th>
+                <th>Custody</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRequests.length === 0 ? (
+                <tr>
+                  <td colSpan={4} style={{ textAlign: 'center', color: '#64748b', padding: 18 }}>
+                    No Lab Manager requests match the current filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredRequests.map((item) => {
+                  const pt = pointsByReqId.get(item.request_id) ?? null;
+                  const blocked = isLabRequestBlocked(item, pt);
+                  const isSel = activeRequest?.request_id === item.request_id;
+                  return (
+                    <tr
+                      key={item.request_id}
+                      className={isSel ? (blocked ? 'blocked-row' : 'winner-row') : blocked ? 'blocked-row' : ''}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => onSelectRequest(item.request_id)}
+                    >
+                      <td>
+                        <strong className="ck-mono" style={{ fontSize: 11.5 }}>{item.request_id}</strong>
+                        <br />
+                        <span className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
+                          {pt?.generation_label ? `${pt.generation_label} · ` : ''}
+                          {item.task_id ?? item.package_id ?? 'unassigned'}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`ck-pill ${blocked ? 'ck-pill-danger' : item.state === 'reported' ? 'ck-pill-l2' : 'ck-pill-amber'}`}>
+                          {blocked && item.state === 'reported' ? 'blocked' : item.state}
+                        </span>
+                      </td>
+                      <td>
+                        <span
+                          style={{
+                            color: item.manager_verified === false || blocked ? '#dc2626' : '#047857',
+                            fontWeight: 700,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          {item.manager_verified === false
+                            ? '✗ Invalid Msg'
+                            : blocked
+                              ? '✗ Guard Failed'
+                              : item.manager_verified
+                                ? '✓ Sealed & Verified'
+                                : 'Staging'}
+                        </span>
+                        <br />
+                        <span className="ck-mono" style={{ fontSize: 9.5, color: '#64748b' }}>
+                          {shortSha(item.report_sha256 ?? item.release_digest, 14)}
+                        </span>
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <button
+                          type="button"
+                          className="ck-src-btn ck-src-btn-l2"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectRequest(item.request_id);
+                            setDrawerRequestId(item.request_id);
+                          }}
+                          data-testid={`lab-inspect-${item.request_id}`}
+                        >
+                          <Eye size={10} aria-hidden />
+                          <span>Detail</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ck-src-btn ck-src-btn-l2"
+                          style={{ marginLeft: 4 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenArtifact('lab_mailbox', pt ?? undefined);
+                          }}
+                        >
+                          <FileText size={10} aria-hidden />
+                          <span>Mailbox</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div
+        style={{
+          marginTop: 10,
+          background: '#f8fafc',
+          border: '1px solid #e2e8f0',
+          borderRadius: 8,
+          padding: '9px 11px',
+          fontSize: 11,
+          color: '#475569',
+        }}
+      >
+        <strong>Protocol Integrity:</strong> Append-only mailbox ({totalMessages} messages · {totalOpenQuestions} open
+        questions · {totalInvalid} invalid envelopes); offline custody verified via <code>lab_report_custody</code>.
+      </div>
+    </div>
+  );
+
+  const agentCol = (
+    <div
+      className="ck-card"
+      style={{ borderTop: '3px solid #059669', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}
+      data-testid="lab-agent-column"
+    >
+      <div>
+        <div className="ck-card-title">
+          <span>Tier 2 · Lab Agent (Admission, Spark Runs &amp; RSI Diag Trigger)</span>
+          <span className="ck-pill ck-pill-l2 ck-mono">
+            {activeRequest?.accepted_by ?? (snapshot?.kpi.lab.online_devices ? 'spark-agent online' : 'standby')}
+          </span>
+        </div>
+
+        <div style={{ overflowX: 'auto' }}>
+          <table className="ck-table">
+            <thead>
+              <tr>
+                <th>Run / Agent</th>
+                <th>Admission</th>
+                <th>Roofline Score</th>
+                <th>Peak Mem</th>
+                <th>Verdict / RSI</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRequests.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: '#64748b', padding: 18 }}>
+                    Awaiting Lab Agent claims and hardware verification runs.
+                  </td>
+                </tr>
+              ) : (
+                filteredRequests.map((item) => {
+                  const pt = pointsByReqId.get(item.request_id) ?? null;
+                  const blocked = isLabRequestBlocked(item, pt);
+                  const isSel = activeRequest?.request_id === item.request_id;
+                  const composite = pt?.measured ? pt.composite_pct : null;
+                  const memDim = pt?.dimensions.mem;
+                  const diagCount = item.diagnosis_count ?? 0;
+
+                  return (
+                    <tr
+                      key={item.request_id}
+                      className={blocked ? 'blocked-row' : isSel ? 'winner-row' : ''}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => onSelectRequest(item.request_id)}
+                    >
+                      <td>
+                        <strong>{pt?.generation_label ?? shortSha(item.request_id, 12)}</strong>
+                        <br />
+                        <span className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
+                          {item.accepted_by ?? 'unclaimed'}
+                        </span>
+                      </td>
+                      <td>
+                        {item.admission_ok === true ? (
+                          <span style={{ color: '#047857', fontWeight: 700 }}>✓ admit</span>
+                        ) : item.admission_ok === false ? (
+                          <span style={{ color: '#dc2626', fontWeight: 700 }}>✗ denied</span>
+                        ) : (
+                          <span style={{ color: '#64748b' }}>pending</span>
+                        )}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        {composite !== null ? (
+                          <>
+                            <span className="ck-bar-track">
+                              <span
+                                className="ck-bar-fill"
+                                style={{
+                                  width: `${composite}%`,
+                                  background: blocked ? '#dc2626' : '#059669',
+                                }}
+                              />
+                            </span>
+                            <span className="ck-mono" style={{ fontWeight: 750 }}>
+                              {composite.toFixed(1)}%
+                            </span>
+                          </>
+                        ) : (
+                          <span className="ck-mono" style={{ color: '#64748b' }}>—</span>
+                        )}
+                      </td>
+                      <td
+                        className="ck-mono"
+                        style={{
+                          color: memDim?.guard_failed ? '#dc2626' : memDim?.measured ? '#047857' : '#64748b',
+                          fontWeight: memDim?.measured ? 700 : 500,
+                        }}
+                      >
+                        {memDim?.measured ? memDim.raw_display : 'N/A'}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span className={`ck-pill ${blocked ? 'ck-pill-danger' : item.state === 'reported' ? 'ck-pill-l2' : 'ck-pill-amber'}`}>
+                          {blocked ? 'BLOCKED' : item.state === 'reported' ? 'PASS' : item.state.toUpperCase()}
+                        </span>
+                        {diagCount > 0 && (
+                          <button
+                            type="button"
+                            className="ck-src-btn ck-src-btn-l3"
+                            style={{ marginLeft: 4 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectRequest(item.request_id);
+                              setDrawerRequestId(item.request_id);
+                            }}
+                          >
+                            {diagCount} diag
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="ck-grid-2" style={{ marginTop: 10, gap: 10 }}>
+        <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 8, padding: '9px 11px', fontSize: 11 }}>
+          <strong style={{ color: '#065f46' }}>Hard Guard Enforcement</strong>
+          <div style={{ color: '#047857', marginTop: 2 }}>
+            {blockedCount > 0
+              ? `${blockedCount} candidate build(s) exceeded hard hardware guards and were blocked from promotion.`
+              : 'All reported hardware runs satisfied cgroup memory & swap=0 isolation guards.'}
+          </div>
+        </div>
+        <div
+          style={{
+            background: '#f5f3ff',
+            border: '1px solid #ddd6fe',
+            borderRadius: 8,
+            padding: '9px 11px',
+            fontSize: 11,
+            cursor: totalDiags > 0 ? 'pointer' : 'default',
+          }}
+          onClick={() => {
+            if (totalDiags > 0) onNavigate('rsi', 'orchestrator');
+          }}
+        >
+          <strong style={{ color: '#4c1d95' }}>Active RSI Diagnosis Calls ({totalDiags})</strong>
+          <div style={{ color: '#6d28d9', marginTop: 2 }}>
+            {latestDiagReq?.latest_diagnosis_question
+              ? latestDiagReq.latest_diagnosis_question
+              : totalDiags > 0
+                ? 'Lab Agent emitted request_diagnosis messages directly to Loop 3 RSI.'
+                : 'No active Lab Agent request_diagnosis messages recorded yet.'}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  const reportsView = (
+    <div className="ck-card" data-testid="lab-verified-reports-view">
+      <div className="ck-card-title" style={{ flexWrap: 'wrap' }}>
+        <span>
+          Verified Arm-by-Arm Lab Report (
+          <span className="ck-mono">{activeRequest?.request_id ?? 'no request selected'}</span>
+          {activePoint ? ` · ${activePoint.generation_label}` : ''})
+        </span>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span className={`ck-pill ${activeRequest?.valid === false ? 'ck-pill-danger' : 'ck-pill-l2'}`}>
+            valid: {activeRequest?.valid === null || activeRequest?.valid === undefined ? 'unverified' : String(activeRequest.valid)}
+          </span>
+          <button
+            type="button"
+            className="ck-src-btn ck-src-btn-l2"
+            style={{ padding: '4px 9px' }}
+            onClick={() => openCustodyDrawer(activeRequest?.request_id)}
+          >
+            <Eye size={11} aria-hidden />
+            <span>Thread &amp; report.md</span>
+          </button>
+          <button
+            type="button"
+            className="ck-src-btn ck-src-btn-l2"
+            style={{ padding: '4px 9px' }}
+            onClick={() => onOpenArtifact('lab_report', activePoint ?? undefined)}
+          >
+            <FileText size={11} aria-hidden />
+            <span>report.json</span>
+          </button>
+        </div>
+      </div>
+
+      {requests.length > 1 && (
+        <div className="ck-filter-bar">
+          <span className="ck-sub-label">Select Request:</span>
+          {requests.slice(0, 8).map((r) => (
+            <button
+              key={r.request_id}
+              type="button"
+              className={`ck-sub-btn ck-mono ${activeRequest?.request_id === r.request_id ? 'on-l2' : ''}`}
+              onClick={() => onSelectRequest(r.request_id)}
+            >
+              {r.request_id}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div style={{ overflowX: 'auto' }}>
+        <table className="ck-table">
+          <thead>
+            <tr>
+              <th>Metric (Contract Direction)</th>
+              <th>Condition</th>
+              <th>Reference Arm (Stock)</th>
+              <th>Candidate Arm</th>
+              <th>Roofline %</th>
+              <th>Verdict</th>
+            </tr>
+          </thead>
+          <tbody>
+            {armRows.map((row) => (
+              <tr key={row.key} className={row.guardFailed ? 'blocked-row' : ''}>
+                <td>
+                  <strong>{row.metricName}</strong>{' '}
+                  <small style={{ color: '#64748b' }}>({row.directionHint})</small>
+                </td>
+                <td>{row.condition}</td>
+                <td className="ck-mono">{row.referenceDisplay}</td>
+                <td
+                  className="ck-mono"
+                  style={{
+                    fontWeight: row.measured ? 750 : 500,
+                    color: row.guardFailed ? '#dc2626' : row.measured ? '#047857' : '#64748b',
+                  }}
+                >
+                  {row.candidateDisplay}
+                </td>
+                <td className="ck-mono">{row.rooflinePct !== null ? `${row.rooflinePct.toFixed(1)}%` : '—'}</td>
+                <td>
+                  <span
+                    className={`ck-pill ${
+                      row.verdictTone === 'fail'
+                        ? 'ck-pill-danger'
+                        : row.verdictTone === 'warn'
+                          ? 'ck-pill-amber'
+                          : row.verdictTone === 'pass'
+                            ? 'ck-pill-l2'
+                            : 'ck-pill-muted'
+                    }`}
+                  >
+                    {row.verdictLabel}
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-lab-workbench">
+      {banner}
+
+      {labLoop?.degraded_reason && (
+        <div className="ck-banner-notice" data-testid="lab-degraded-banner">
+          <span>
+            <strong>Lab Bridge Status ({labLoop.status}):</strong> {labLoop.degraded_reason}
+          </span>
+        </div>
+      )}
+
+      {subTab === 'reports' && reportsView}
+      {subTab === 'manager' && managerCol}
+      {subTab === 'agent' && agentCol}
+      {subTab === 'split' && <div className="ck-lab-split">{managerCol}{agentCol}</div>}
+
+      <LabRequestDetailDrawer
+        requestId={drawerRequestId}
+        summary={drawerRequestId ? requests.find((r) => r.request_id === drawerRequestId) ?? null : null}
+        point={drawerRequestId ? pointsByReqId.get(drawerRequestId) ?? null : null}
+        onClose={() => setDrawerRequestId(null)}
+        onNotify={onNotify}
+        onOpenArtifact={onOpenArtifact}
+        onNavigate={onNavigate}
+      />
+    </div>
+  );
+}

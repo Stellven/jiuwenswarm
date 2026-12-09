@@ -552,8 +552,10 @@ class FactoryHttpService:
         return templates
 
     def listing(self):
-        return sanitize(dict(runs=[item for item, _ in self.catalog()], launch_templates=self.templates(),
-                             launch_enabled=bool(self.launch_root and self.launch_home_root),
+        from . import production_studio
+        managed = production_studio.settings() is not None
+        return sanitize(dict(runs=[item for item, _ in self.catalog()], launch_templates=[] if managed else self.templates(),
+                             launch_enabled=bool(self.launch_root and self.launch_home_root) and not managed,
                              live_demos_enabled=bool(self.live_demos)))
 
     def capsules(self, usage):
@@ -1425,6 +1427,9 @@ class FactoryHttpService:
         return sanitize(dict(rows[relative], content=clean, truncated=target.stat().st_size > MAX_FILE))
 
     def launch(self, template_id):
+        from . import production_studio
+        if production_studio.settings() is not None:
+            raise HTTPException(409, 'Submit the campaign through the production planner with a TaskInput')
         if not self.launch_root or not self.launch_home_root:
             raise HTTPException(403, 'Factory launch is not configured by the operator')
         if template_id not in {t['id'] for t in self.templates()}:
@@ -1502,6 +1507,8 @@ async def json_body(request, limit=4096):
 
 
 def attach_factory_routes(app: FastAPI, channel=None, *, service=None):
+    from . import production_studio
+    production_studio.attach(app)
     service = service or FactoryHttpService()
 
     async def call(method, *args):

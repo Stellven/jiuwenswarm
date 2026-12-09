@@ -6,11 +6,17 @@ import type {
   BenchmarkDimensionKey,
   CapabilityStatus,
   CockpitLineage,
+  CockpitSlot,
   CockpitSnapshot,
+  LabRequestDetail,
+  LabRequestSummary,
   LiveBenchmarkPoint,
 } from './cockpitApi';
 
 export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi';
+export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
+export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
+export type RsiSubTab = 'deck' | 'observer' | 'orchestrator' | 'iterator';
 
 export interface E2EStepDescriptor {
   idx: number;
@@ -340,6 +346,597 @@ export function computeBenchmarkChartGeometry(
   });
 
   return { measuredCoords, inFlightSlots, allX };
+}
+
+export interface LabArmComparisonRow {
+  key: BenchmarkDimensionKey;
+  metricName: string;
+  directionHint: string;
+  condition: string;
+  referenceDisplay: string;
+  candidateDisplay: string;
+  rooflinePct: number | null;
+  measured: boolean;
+  guardFailed: boolean;
+  verdictLabel: string;
+  verdictTone: 'pass' | 'fail' | 'warn' | 'muted';
+}
+
+export function isLabRequestBlocked(req: LabRequestSummary, point?: LiveBenchmarkPoint | null): boolean {
+  const st = String(req.state ?? '').toLowerCase();
+  const vd = String(req.verdict ?? '').toLowerCase();
+  if (st === 'failed' || st === 'rejected' || st === 'blocked') return true;
+  if (req.valid === false || req.admission_ok === false) return true;
+  if (['fail', 'failed', 'blocked', 'guard_fail', 'rejected', 'error'].includes(vd)) return true;
+  if (point && point.measured && !point.guard_passed) return true;
+  return false;
+}
+
+export function filterLabRequests(
+  requests: LabRequestSummary[],
+  filter: LabQueueFilter,
+  pointsByReqId?: Map<string, LiveBenchmarkPoint>,
+): LabRequestSummary[] {
+  if (filter === 'all') return requests;
+  return requests.filter((req) => {
+    const st = String(req.state ?? '').toLowerCase();
+    const blocked = isLabRequestBlocked(req, pointsByReqId?.get(req.request_id));
+    if (filter === 'blocked') return blocked;
+    if (filter === 'reported') return st === 'reported' && !blocked;
+    if (filter === 'active') {
+      return st === 'requested' || st === 'accepted' || st === 'running' || st === 'cancel_requested';
+    }
+    return true;
+  });
+}
+
+function formatRefValue(key: BenchmarkDimensionKey, raw: unknown): string {
+  if (raw === null || raw === undefined || raw === '') return '—';
+  if (key === 'quality') {
+    if (typeof raw === 'boolean') return raw ? 'Bit-Exact' : 'Mismatch';
+    return String(raw);
+  }
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return String(raw);
+  if (key === 'decode') return `${num.toFixed(1)} tok/s`;
+  if (key === 'ttft') return `${Math.round(num)} ms`;
+  if (key === 'mem') {
+    const gib = num > 1024 * 1024 ? num / (1024 ** 3) : num;
+    return `${gib.toFixed(1)} GiB`;
+  }
+  if (key === 'p99') return `${num.toFixed(1)} ms`;
+  return String(raw);
+}
+
+function pickRefMetric(metrics: Record<string, unknown> | undefined, keys: string[]): unknown {
+  if (!metrics) return undefined;
+  for (const k of keys) {
+    if (metrics[k] !== undefined && metrics[k] !== null) return metrics[k];
+  }
+  return undefined;
+}
+
+/**
+ * Build the 5-row Arm-by-Arm verified comparison table for Lab `Verified Reports & Arms`.
+ * Remains 100% honest: unmeasured dimensions show `N/A (unmeasured)` with muted verdict.
+ */
+export function extractArmComparisonRows(
+  req: LabRequestSummary | null,
+  point: LiveBenchmarkPoint | null,
+  detail?: LabRequestDetail | null,
+): LabArmComparisonRow[] {
+  const metrics = (detail?.metrics ?? req?.metrics ?? {}) as Record<string, unknown>;
+  const defs: Array<{
+    key: BenchmarkDimensionKey;
+    metricName: string;
+    directionHint: string;
+    condition: string;
+    refKeys: string[];
+  }> = [
+    {
+      key: 'decode',
+      metricName: 'decode_tokens_per_second',
+      directionHint: 'higher better · primary',
+      condition: 'warm · median',
+      refKeys: ['reference:decode_tokens_per_second', 'baseline:decode_tokens_per_second', 'reference:decode'],
+    },
+    {
+      key: 'ttft',
+      metricName: 'client_ttft_ms',
+      directionHint: 'lower better',
+      condition: 'cold + warm',
+      refKeys: ['reference:client_ttft_ms', 'baseline:client_ttft_ms', 'reference:ttft_ms'],
+    },
+    {
+      key: 'mem',
+      metricName: 'sampled_peak_memory_bytes',
+      directionHint: 'hard guard <= 108 GiB',
+      condition: 'cgroup peak · swap=0',
+      refKeys: [
+        'reference:sampled_peak_memory_bytes',
+        'reference:cgroup_peak_memory_bytes',
+        'baseline:sampled_peak_memory_bytes',
+        'reference:sampled_peak_memory_gib',
+      ],
+    },
+    {
+      key: 'quality',
+      metricName: 'bit_exact_parity',
+      directionHint: 'mandatory check',
+      condition: 'greedy · parity',
+      refKeys: ['reference:bit_exact_parity', 'baseline:bit_exact_parity'],
+    },
+    {
+      key: 'p99',
+      metricName: 'p99_tail_latency_ms',
+      directionHint: 'lower better',
+      condition: 'cold-start tail',
+      refKeys: ['reference:p99_tail_latency_ms', 'baseline:p99_tail_latency_ms', 'reference:p99_ms'],
+    },
+  ];
+
+  return defs.map((def) => {
+    const dim = point?.dimensions[def.key];
+    const measured = Boolean(dim?.measured);
+    const guardFailed = Boolean(dim?.guard_failed);
+    const refRaw = pickRefMetric(metrics, def.refKeys);
+    const referenceDisplay =
+      refRaw !== undefined
+        ? formatRefValue(def.key, refRaw)
+        : def.key === 'quality' && measured
+          ? 'reference'
+          : '—';
+
+    let candidateDisplay = 'N/A (unmeasured)';
+    if (dim && dim.measured) {
+      candidateDisplay = dim.delta && dim.delta !== 'baseline' ? `${dim.raw_display} (${dim.delta})` : dim.raw_display;
+    }
+
+    let verdictLabel = 'unmeasured';
+    let verdictTone: LabArmComparisonRow['verdictTone'] = 'muted';
+    if (measured) {
+      if (guardFailed) {
+        verdictLabel = 'guard fail';
+        verdictTone = 'fail';
+      } else if (def.key === 'p99' && dim && dim.pct !== null && dim.pct < 80) {
+        verdictLabel = 'RSI diag';
+        verdictTone = 'warn';
+      } else {
+        verdictLabel = def.key === 'mem' || def.key === 'quality' ? 'pass' : 'verified';
+        verdictTone = 'pass';
+      }
+    }
+
+    return {
+      key: def.key,
+      metricName: def.metricName,
+      directionHint: def.directionHint,
+      condition: def.condition,
+      referenceDisplay,
+      candidateDisplay,
+      rooflinePct: measured && dim ? dim.pct : null,
+      measured,
+      guardFailed,
+      verdictLabel,
+      verdictTone,
+    };
+  });
+}
+
+// =========================================================================
+// LOOP 3 RSI CONTROL DECK MODEL (Observer · Orchestrator · Iterator)
+// =========================================================================
+
+export interface RsiControlNode {
+  id: string;
+  name: string;
+  shortLabel: string;
+  x: number;
+  y: number;
+  w: number;
+  tier: 'a1_live' | 'a2_a4_evolution';
+  role: string;
+  defaultDetail: string;
+}
+
+export const RSI_CONTROL_NODES: RsiControlNode[] = [
+  {
+    id: '01',
+    name: 'Observe',
+    shortLabel: '01 Observe',
+    x: 90,
+    y: 8,
+    w: 84,
+    tier: 'a1_live',
+    role: 'Read-only SQLite + WAL snapshotter (network_mode: none)',
+    defaultDetail: 'Polls Studio Factory & Lab receipts read-only; verifies mounts without touching production DBs.',
+  },
+  {
+    id: '02',
+    name: 'Triage',
+    shortLabel: '02 Triage',
+    x: 172,
+    y: 42,
+    w: 84,
+    tier: 'a1_live',
+    role: 'Observer nomination & schema-constrained local vote',
+    defaultDetail: 'Publishes triage/context.json and ranks highest-headroom opportunities against policy gates.',
+  },
+  {
+    id: '03',
+    name: 'Handoff',
+    shortLabel: '03 Handoff',
+    x: 178,
+    y: 102,
+    w: 82,
+    tier: 'a1_live',
+    role: 'Deterministic report reconciler & 5 opening gates',
+    defaultDetail: 'Cross-checks sealed releases, Lab report SHA-256 digests, and sealed baseline vs candidate arms.',
+  },
+  {
+    id: '04',
+    name: 'Diagnose',
+    shortLabel: '04 Diagnose',
+    x: 166,
+    y: 162,
+    w: 90,
+    tier: 'a1_live',
+    role: 'Dual-track read-only causal diagnosis (Lab + Observer)',
+    defaultDetail: 'Ingests Lab request_diagnosis and Observer nominations; invokes read-only diagnosis within human budget.',
+  },
+  {
+    id: '05',
+    name: 'Iterate',
+    shortLabel: '05 Iterate',
+    x: 86,
+    y: 194,
+    w: 92,
+    tier: 'a2_a4_evolution',
+    role: 'Private cross-build screening inside rsidemo.slice (CLI / Slot 4)',
+    defaultDetail: 'Shared kernel cgroup cap (14 CPUs / 32 GB RAM); distinct Critic LLM reviews every unified diff.',
+  },
+  {
+    id: '06',
+    name: 'Referee',
+    shortLabel: '06 Referee',
+    x: 6,
+    y: 162,
+    w: 88,
+    tier: 'a2_a4_evolution',
+    role: 'Independent signed child-vs-parent qualification (A3)',
+    defaultDetail: 'Scores reproduced child against parent across governed Roofline metrics & hard guards.',
+  },
+  {
+    id: '07',
+    name: 'Admit',
+    shortLabel: '07 Admit',
+    x: 4,
+    y: 102,
+    w: 84,
+    tier: 'a2_a4_evolution',
+    role: 'CCv2 library admission & next-gen intent dispatch (Slot 5)',
+    defaultDetail: 'Admits verified capsule/planner revisions and dispatches next-round Factory runs under authority.',
+  },
+  {
+    id: '08',
+    name: 'Rollback',
+    shortLabel: '08 Rollback',
+    x: 8,
+    y: 42,
+    w: 88,
+    tier: 'a2_a4_evolution',
+    role: 'Post-promotion watch window & instant auto-rollback (A4)',
+    defaultDetail: 'Monitors post-promotion regressions and automatically restores the last verified baseline.',
+  },
+];
+
+export interface RsiProposalItem {
+  key: string;
+  kind: 'diagnosis' | 'fix';
+  approval: string | null;
+  runId: string | null;
+  requestId: string | null;
+  message: string;
+  evidence: string[];
+  status: string;
+  canAct: boolean;
+}
+
+export interface RsiActivityItem {
+  id: string;
+  at: string;
+  tag: string;
+  agent: string;
+  message: string;
+  runId?: string | null;
+}
+
+export interface RsiHandoffRow {
+  requestId: string;
+  runId: string;
+  receiptSha256: string;
+  reportSha256: string;
+  status: string;
+  reason: string;
+}
+
+export interface RsiDeckModel {
+  status: CapabilityStatus;
+  source: string;
+  degradedReason: string | null;
+  operatorConfigured: boolean;
+  autonomyLevel: string;
+  autonomyIndex: number;
+  mode: 'Manual' | 'Autonomous';
+  modeVersion: string | null;
+  started: boolean;
+  orchestrationState: string;
+  tokensTotal: number | null;
+  tokensUsed: number | null;
+  tokensRemaining: number | null;
+  modelCalls: number | null;
+  activeWorkers: number;
+  pollingObservers: number;
+  totalObservers: number;
+  monitoredRuns: number;
+  triageDecision: string;
+  diagnosisDisposition: string;
+  mapFilesCount: number | null;
+  mapFindings: number | null;
+  mapGaps: number | null;
+  mapReadiness: Array<{ operation: string; level: string; status: string; reason: string }>;
+  mapSampleFiles: Array<{ path: string; sha256: string }>;
+  hostResourceSummary: string;
+  handoffs: RsiHandoffRow[];
+  pendingProposals: RsiProposalItem[];
+  activityLogs: RsiActivityItem[];
+  iteratorSlots: CockpitSlot[];
+}
+
+export function autonomyLevelToIndex(level: string): number {
+  const m = /^A([0-4])$/i.exec(String(level || '').trim());
+  return m ? Number(m[1]) : 0;
+}
+
+export function extractRsiDeckModel(snapshot: CockpitSnapshot | null): RsiDeckModel {
+  const rsi = snapshot?.loops.rsi;
+  const sum = (rsi?.summary ?? {}) as Record<string, unknown>;
+  const raw = (rsi?.raw_status ?? {}) as Record<string, unknown>;
+  const orch = (raw.orchestration && typeof raw.orchestration === 'object'
+    ? raw.orchestration
+    : {}) as Record<string, unknown>;
+  const usage = (raw.usage && typeof raw.usage === 'object' ? raw.usage : {}) as Record<string, unknown>;
+  const allowance = (usage.allowance && typeof usage.allowance === 'object'
+    ? usage.allowance
+    : {}) as Record<string, unknown>;
+  const observe = (raw.observe && typeof raw.observe === 'object' ? raw.observe : {}) as Record<string, unknown>;
+  const sources = (raw.sources && typeof raw.sources === 'object' ? raw.sources : {}) as Record<string, unknown>;
+  const mapObj = (raw.map && typeof raw.map === 'object' ? raw.map : {}) as Record<string, unknown>;
+  const opSources = (raw.operatorSources && typeof raw.operatorSources === 'object'
+    ? raw.operatorSources
+    : {}) as Record<string, unknown>;
+  const opMap = (opSources.map && typeof opSources.map === 'object' ? opSources.map : {}) as Record<string, unknown>;
+  const resources = (raw.resources && typeof raw.resources === 'object'
+    ? raw.resources
+    : {}) as Record<string, unknown>;
+
+  const autonomyLevel = String(snapshot?.kpi.rsi.autonomy_level ?? sum.autonomy_level ?? 'A0');
+  const rawMode = String(snapshot?.kpi.rsi.mode ?? sum.mode ?? 'Manual');
+  const mode: 'Manual' | 'Autonomous' = rawMode === 'Autonomous' ? 'Autonomous' : 'Manual';
+  const modeVersion =
+    typeof sum.mode_version === 'string'
+      ? sum.mode_version
+      : typeof orch.modeVersion === 'string'
+        ? orch.modeVersion
+        : null;
+
+  const tokensTotal =
+    typeof sum.codex_tokens_total === 'number'
+      ? sum.codex_tokens_total
+      : typeof allowance.tokens === 'number'
+        ? allowance.tokens
+        : null;
+  const tokensUsed =
+    typeof sum.codex_tokens_used === 'number'
+      ? sum.codex_tokens_used
+      : typeof allowance.used === 'number'
+        ? allowance.used
+        : typeof usage.tokens === 'number'
+          ? usage.tokens
+          : null;
+  const tokensRemaining =
+    typeof snapshot?.kpi.rsi.codex_tokens_remaining === 'number'
+      ? snapshot.kpi.rsi.codex_tokens_remaining
+      : typeof sum.codex_tokens_remaining === 'number'
+        ? sum.codex_tokens_remaining
+        : null;
+
+  // Normalize pending proposals from orchestration.pending, raw.pending_approvals, or diagnoses
+  const pendingProposals: RsiProposalItem[] = [];
+  const seenKeys = new Set<string>();
+  const pushProposal = (item: Record<string, unknown>) => {
+    const key = String(item.key ?? item.diagnosis_key ?? item.id ?? '');
+    if (!key || seenKeys.has(key)) return;
+    seenKeys.add(key);
+    const approval = typeof item.approval === 'string' && /^[a-f0-9]{64}$/.test(item.approval) ? item.approval : null;
+    const rawKind = String(item.kind ?? 'diagnosis').toLowerCase();
+    const kind: 'diagnosis' | 'fix' = rawKind === 'fix' ? 'fix' : 'diagnosis';
+    const evidence = Array.isArray(item.evidence)
+      ? item.evidence.map((e) => (typeof e === 'string' ? e : String((e as Record<string, unknown>)?.sha256 ?? ''))).filter(Boolean)
+      : item.report_sha256
+        ? [String(item.report_sha256)]
+        : [];
+    pendingProposals.push({
+      key,
+      kind,
+      approval,
+      runId: item.runId ? String(item.runId) : item.run_id ? String(item.run_id) : null,
+      requestId: item.requestId ? String(item.requestId) : item.request_id ? String(item.request_id) : null,
+      message: String(item.message ?? item.summary ?? item.finding ?? 'Read-only diagnosis proposal awaiting operator review.'),
+      evidence,
+      status: String(item.status ?? 'pending'),
+      canAct: Boolean(approval && rsi?.operator_configured && rsi?.status === 'live'),
+    });
+  };
+
+  if (orch.pending && typeof orch.pending === 'object') {
+    pushProposal(orch.pending as Record<string, unknown>);
+  }
+  for (const listCandidate of [raw.pending_approvals, raw.proposals]) {
+    if (Array.isArray(listCandidate)) {
+      for (const p of listCandidate) {
+        if (p && typeof p === 'object') pushProposal(p as Record<string, unknown>);
+      }
+    }
+  }
+  for (const dg of rsi?.diagnoses ?? []) {
+    const st = String(dg.status ?? 'pending').toLowerCase();
+    if (st === 'pending' || st === 'awaiting_approval') {
+      pushProposal(dg);
+    }
+  }
+
+  // Normalize report handoffs
+  const handoffs: RsiHandoffRow[] = (rsi?.report_handoffs ?? []).map((h, idx) => ({
+    requestId: String(h.requestId ?? h.request_id ?? `handoff-${idx + 1}`),
+    runId: String(h.runId ?? h.run_id ?? '—'),
+    receiptSha256: String(h.receiptSha256 ?? h.receipt_sha256 ?? ''),
+    reportSha256: String(h.reportSha256 ?? h.report_sha256 ?? ''),
+    status: String(h.status ?? h.decision ?? h.state ?? 'observed'),
+    reason: String(h.reason ?? ''),
+  }));
+
+  // Normalize activity logs from operatorEvents or orchestration.logs
+  const activityLogs: RsiActivityItem[] = [];
+  if (Array.isArray(raw.operatorEvents) && raw.operatorEvents.length > 0) {
+    for (const ev of raw.operatorEvents.slice(0, 20)) {
+      if (!ev || typeof ev !== 'object') continue;
+      const obj = ev as Record<string, unknown>;
+      activityLogs.push({
+        id: String(obj.id ?? activityLogs.length),
+        at: String(obj.at ?? ''),
+        tag: String(obj.level ?? obj.stage ?? 'EVENT').toUpperCase(),
+        agent: String(obj.agent ?? 'RSI'),
+        message: String(obj.message ?? ''),
+        runId: obj.runId ? String(obj.runId) : null,
+      });
+    }
+  } else if (Array.isArray(orch.logs)) {
+    for (const [idx, lg] of (orch.logs as unknown[]).slice(0, 20).entries()) {
+      if (!lg || typeof lg !== 'object') continue;
+      const obj = lg as Record<string, unknown>;
+      activityLogs.push({
+        id: `log-${idx}`,
+        at: String(obj.at ?? ''),
+        tag: String(obj.type ?? 'LOG').toUpperCase(),
+        agent: 'Orchestrator',
+        message: String(obj.message ?? ''),
+      });
+    }
+  }
+
+  const mapReadiness = Array.isArray(opMap.readiness)
+    ? (opMap.readiness as Array<Record<string, unknown>>).map((r) => ({
+        operation: String(r.operation ?? 'read_runs'),
+        level: String(r.level ?? 'A1'),
+        status: String(r.status ?? 'unknown'),
+        reason: String(r.reason ?? ''),
+      }))
+    : [];
+
+  const mapSampleFiles = Array.isArray(opMap.files)
+    ? (opMap.files as Array<Record<string, unknown>>).slice(0, 10).map((f) => ({
+        path: String(f.path ?? ''),
+        sha256: String(f.sha256 ?? ''),
+      }))
+    : [];
+
+  const hostResourceSummary = (() => {
+    const cpu = typeof resources.cpu === 'number' ? `${resources.cpu.toFixed(0)}% CPU` : null;
+    const mem =
+      typeof resources.memory === 'number' && typeof resources.memoryLimit === 'number' && resources.memoryLimit > 0
+        ? `${(resources.memory / 1024 ** 3).toFixed(1)}/${(resources.memoryLimit / 1024 ** 3).toFixed(0)} GB (rsidemo.slice)`
+        : null;
+    const parts = [cpu, mem].filter(Boolean);
+    return parts.length > 0 ? parts.join(' · ') : 'rsidemo.slice (14 CPUs / 32 GB cap)';
+  })();
+
+  const iteratorSlots = (snapshot?.slots ?? []).filter(
+    (s) => s.loop === 'rsi' || s.direction.includes('rsi'),
+  );
+
+  return {
+    status: rsi?.status ?? 'degraded_offline',
+    source: rsi?.source ?? 'none',
+    degradedReason: rsi?.degraded_reason ?? null,
+    operatorConfigured: Boolean(rsi?.operator_configured),
+    autonomyLevel,
+    autonomyIndex: autonomyLevelToIndex(autonomyLevel),
+    mode,
+    modeVersion,
+    started: Boolean(sum.started ?? orch.started),
+    orchestrationState: String(sum.orchestration_state ?? orch.state ?? (rsi?.status === 'live' ? 'Watching for diagnosis requests' : 'RSI daemon offline')),
+    tokensTotal,
+    tokensUsed,
+    tokensRemaining,
+    modelCalls: typeof sum.model_calls === 'number' ? sum.model_calls : typeof usage.modelCalls === 'number' ? usage.modelCalls : null,
+    activeWorkers: typeof sum.active_workers === 'number' ? sum.active_workers : 0,
+    pollingObservers: typeof sum.polling_observers === 'number' ? sum.polling_observers : Number(sources.polling ?? 0),
+    totalObservers: typeof sum.total_observers === 'number' ? sum.total_observers : Number(sources.observers ?? 0),
+    monitoredRuns: typeof sum.monitored_runs === 'number' ? sum.monitored_runs : Number(sources.monitoredRuns ?? 0),
+    triageDecision: String(observe.decision ?? 'Decision unavailable'),
+    diagnosisDisposition: String(observe.diagnosis ?? 'Waiting for verified Lab report or Observer nomination.'),
+    mapFilesCount:
+      typeof sum.map_files === 'number'
+        ? sum.map_files
+        : typeof mapObj.files === 'number'
+          ? mapObj.files
+          : mapSampleFiles.length || null,
+    mapFindings: typeof mapObj.findings === 'number' ? mapObj.findings : null,
+    mapGaps: typeof mapObj.gaps === 'number' ? mapObj.gaps : null,
+    mapReadiness,
+    mapSampleFiles,
+    hostResourceSummary,
+    handoffs,
+    pendingProposals,
+    activityLogs,
+    iteratorSlots,
+  };
+}
+
+export function buildOrchestrationReplyPayload(
+  proposal: RsiProposalItem,
+  decision: 'approve' | 'reject',
+  modeVersion: string | null,
+): Record<string, unknown> {
+  return {
+    action: 'reply',
+    expected: modeVersion,
+    key: proposal.key,
+    kind: proposal.kind,
+    approval: proposal.approval,
+    text: decision,
+  };
+}
+
+export function buildOrchestrationModePayload(params: {
+  action: 'start' | 'mode';
+  mode: 'Manual' | 'Autonomous';
+  modeVersion: string | null;
+  tokens?: number;
+  days?: 1 | 7 | 30;
+}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    action: params.action,
+    expected: params.modeVersion,
+    mode: params.mode,
+    modeVersion: params.modeVersion ?? 'v1',
+  };
+  if (typeof params.tokens === 'number' && Number.isFinite(params.tokens)) {
+    payload.tokens = Math.max(params.action === 'start' ? 1 : 0, Math.floor(params.tokens));
+    payload.days = params.days ?? 7;
+  }
+  return payload;
 }
 
 /**
