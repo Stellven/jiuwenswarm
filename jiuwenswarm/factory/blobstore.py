@@ -148,6 +148,13 @@ class BlobStore:
     def _promote(self, partial, sha256):
         target = self.path(sha256)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            if target.exists():
+                partial.unlink(missing_ok=True)
+            else:
+                os.replace(partial, target)
+            os.chmod(target, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            return
         os.chmod(partial, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         try:
             os.link(partial, target)      # atomic: never replaces an installed blob
