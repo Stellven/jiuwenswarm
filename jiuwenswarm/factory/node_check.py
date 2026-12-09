@@ -1363,7 +1363,9 @@ def _role_prompt(role, packet):
                    'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
                    'For Source Workbench, file_versions contains base and candidate SHA256 and Git-measured '
                    'line counts after applying the exact patch in a private checkout. Use those counts for '
-                   'mechanical line totals. '
+                   'mechanical line totals. Workbench signs source custody, applicability, and file scope; '
+                   'the specialist decides domain semantics and the separate node verdict combines the sign-offs. '
+                   'A local_patch trace records its own explicit base and patch identity. '
                    'Read and edit receipts describe the file at the time of that call. Account for later writes '
                    'when comparing a receipt with the final candidate. A carried_source observation proves how '
                    'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
@@ -1742,8 +1744,13 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
 def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
+    def local_patch_check(owner, capability):
+        return capability == 'local_patch_check' and owner in {
+            'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'}
+
     def visible(owner, capability):
         return (cc_id is None or owner == cc_id or
+                (cc_id == 'factory.source_workbench' and local_patch_check(owner, capability)) or
                 (share_source_writes and owner == 'factory.source_workbench'
                  and capability in ('write', 'edit', 'localcommit', 'apply_input')))
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
@@ -1796,8 +1803,7 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     owner, capability = call_ids[call_id]
                     tool_results.append(_tool_trace(
                         call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
-                        local_patch_check=(capability == 'local_patch_check' and owner in {
-                            'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'})))
+                        local_patch_check=local_patch_check(owner, capability)))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
