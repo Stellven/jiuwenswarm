@@ -95,10 +95,10 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
 
     Requires:
     - node['kind'] == 'deliver'
-    - task is in custody delivery mode (or delivery node does not require a Lab report wait)
+    - task is in custody delivery mode and the Lab Manager uses the mailbox route
     - upstream diff node already produced a verified (checkout, base_commit, head_tree) receipt
     - no Lab request already recorded for this node's delivery key
-    Returns the durable custody receipt dict on success, or None to fall back to an actor turn.
+    Returns delivery details after confirming a durable custody receipt for the current dispatch.
     """
     if node.get('kind') != 'deliver' or node.get('state') not in {'proposed', 'ready', 'running'}:
         return None
@@ -107,18 +107,18 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     from .lab_manager import LabManager, custody_delivery, custody_receipt
     if not custody_delivery(task, node):
         return None
-    if custody_receipt(host, task, node):
-        return None  # Already delivered; complete_verified_node will close it.
-    receipt = _upstream_diff_receipt(host, task_id, node)
-    if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
-            or not receipt.get('head_tree')):
-        return None
-    if not Path(receipt['checkout']).is_dir():
-        return None
 
     try:
         from . import contract_v2 as _cv2
         lm = manager or LabManager(host)
+        if lm.route != 'mailbox':
+            return None
+        if custody_receipt(host, task, node):
+            return None  # Already delivered; complete_verified_node will close it.
+        receipt = _upstream_diff_receipt(host, task_id, node)
+        if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
+                or not receipt.get('head_tree') or not Path(receipt['checkout']).is_dir()):
+            return None
         loaded_contract = lm._contract(task, task['contract_id'])[0] if task.get('contract_id') else None
         cand_arms = _cv2.arms_for(loaded_contract, ['candidate']) if isinstance(loaded_contract, dict) else []
         if not cand_arms and isinstance(loaded_contract, dict):
@@ -179,8 +179,11 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
             wait_for_report=False,
             actor_node=node['node_id'],
         )
+        request_id = sent['request_id']
+        if not custody_receipt(host, task, node, evidence_ids=(f'{request_id}:request',)):
+            return None
         return dict(mode='direct_source_deliver', node_id=node['node_id'],
-                    request_id=sent['request_id'], package_id=composed['package_id'],
+                    request_id=request_id, package_id=composed['package_id'],
                     bundle_artifact_id=bundle['artifact_id'])
     except Exception:
         return None

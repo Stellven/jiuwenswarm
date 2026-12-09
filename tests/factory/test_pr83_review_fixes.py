@@ -288,7 +288,7 @@ def test_direct_source_deliver_requires_head_tree_and_never_binds_candidate_to_b
         monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda *_: fake_identity)
         from jiuwenswarm.factory import final_binding
         monkeypatch.setattr(final_binding, 'frozen_binding', lambda *_: None)
-        manager = LabManager(store)
+        manager = LabManager(store, route='mailbox')
         inspected = []
         lookup = manager._contract
 
