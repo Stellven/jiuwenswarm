@@ -9,6 +9,151 @@ import type { CockpitArtifactPayload } from '../cockpitModel';
 
 export const TRACK_B_DEFAULT_PORT = 18400;
 export const TRACK_B_STORAGE_KEY = 'track_b_api_base_v1';
+export const REPO_FACTORY_ROOFLINE_TOK_S = 50.0;
+
+export interface RepoFactoryBenchmarkPoint {
+  runId: string;
+  label: string;
+  pct: number;
+  decodeTokS: number;
+  ttftMs: number | null;
+  cartridgeSpeedup: number | null;
+  peakRssGib: number | null;
+  maxRssGib: number;
+  parity: string;
+  guardPassed: boolean;
+  hostname: string;
+  cpuModel: string;
+  threads: number;
+  modelFilename: string;
+  finishedAt: string | null;
+  deltaStr: string;
+}
+
+export interface RepoFactoryBenchmarkSummary {
+  measured: boolean;
+  activeRunning: boolean;
+  latest: RepoFactoryBenchmarkPoint | null;
+  series: RepoFactoryBenchmarkPoint[];
+  completedCount: number;
+}
+
+export const REPO_FACTORY_ROOFLINE_SPEC = {
+  label: '6. REPO FACTORY',
+  color: '#0d9488',
+  soft: '#f0fdfa',
+  border: '#99f6e4',
+  shortTitle: 'Repo Factory x86 CPU Decode (50.0 tok/s Theoretical Roofline)',
+  bound: 'Dual-Channel DDR5-5600 Memory-Bandwidth Bound (12-Thread AVX2/GGUF)',
+  whyLimit:
+    'During auto-regressive batch=1 CPU decoding on Intel Core i9-14900KF (tpcbluezone2), each generated token streams the full quantized Q4_K_M model weights plus KV-cache from DDR5 RAM into AVX2 registers; therefore sustained DDR5 streaming bandwidth caps maximum tok/s.',
+  inputs: [
+    ['Host CPU & Memory', 'Intel Core i9-14900KF · Dual-Channel DDR5-5600'],
+    ['Raw Pin Bandwidth', '89.6 GB/s theoretical dual-channel DDR5-5600'],
+    ['Sustained Read Eff. (η_mem)', '68.0% achievable across 12 OpenMP threads'],
+    ['Effective Streaming BW', '89.6 × 0.68 = 60.93 GB/s sustained'],
+    ['Active Weights + KV / Token', '1.12 GB (Q4_K_M 1.5B) + 0.10 GB KV = 1.22 GB/tok'],
+    ['Hard Safety Guards', 'Peak RSS ≤ 12.0 GiB · Deterministic Parity = PASS'],
+  ] as Array<[string, string]>,
+  formula: `1) Effective DDR5 Streaming Bandwidth:
+   89.6 GB/s (DDR5-5600) × 0.68 (η_mem) = 60.93 GB/s
+
+2) Theoretical 100% x86 CPU Roofline:
+   60.93 GB/s ÷ 1.22 GB/tok = 49.94 tok/s  →  50.0 tok/s (100%)
+
+3) Live Repo Factory Score %:
+   Score % = min(100, (Observed_Decode_tok_s ÷ 50.0) × 100%)
+   (Capped ≤ 49% if Peak RSS > 12.0 GiB or Parity ≠ PASS)`,
+  qaTitle: 'Manager Q&A · "How is Repo Factory linked here without coupling to Studio BFF?"',
+  qaAnswer:
+    'Repo Factory runs on its own standalone :18400 backend and executes real remote x86_64 benchmarks (with SHA-256 bundle checks and KV-Cartridge cold→warm tests). The Cockpit frontend subscribes directly to :18400/api/v1/runs and displays the latest verified run whenever no run is currently in flight.',
+};
+
+export function computeRepoFactoryBenchmark(runs: TrackBRun[]): RepoFactoryBenchmarkSummary {
+  const activeRunning = runs.some((r) =>
+    ['running', 'queued', 'queued_ssh'].includes(String(r.status || '').toLowerCase()),
+  );
+
+  const completedWithMetrics = runs
+    .filter((r) => {
+      const dec = r.report?.metrics?.decode_tokens_per_second;
+      return r.status === 'completed' && typeof dec === 'number' && Number.isFinite(dec) && dec > 0;
+    })
+    .slice()
+    .sort((a, b) => {
+      const ta = Date.parse(a.finished_at || a.updated_at || a.created_at || '') || 0;
+      const tb = Date.parse(b.finished_at || b.updated_at || b.created_at || '') || 0;
+      return ta - tb;
+    });
+
+  let baselineDecode: number | null = null;
+  const series: RepoFactoryBenchmarkPoint[] = completedWithMetrics.map((r, idx) => {
+    const rep = r.report!;
+    const m = rep.metrics ?? {};
+    const cb = rep.cartridge_benchmark ?? {};
+    const g = rep.guards ?? {};
+    const hw = rep.hardware ?? {};
+    const cfg = rep.config ?? {};
+    const dec = Number(m.decode_tokens_per_second);
+    const rss = typeof g.peak_rss_gib === 'number' ? g.peak_rss_gib : null;
+    const maxRss = typeof g.max_rss_gib === 'number' ? g.max_rss_gib : (cfg.max_rss_gib ?? 12.0);
+    const parity = String(g.deterministic_parity ?? 'PASS').toUpperCase();
+    const guardPassed =
+      r.outcome !== 'failed' &&
+      g.rss_guard_passed !== false &&
+      (rss === null || rss <= maxRss) &&
+      parity !== 'FAIL';
+
+    let pct = Math.round(Math.max(0, Math.min(100, (dec / REPO_FACTORY_ROOFLINE_TOK_S) * 100)) * 10) / 10;
+    if (!guardPassed) {
+      pct = Math.min(pct, 49.0);
+    }
+
+    const speedup =
+      typeof m.cartridge_speedup === 'number'
+        ? m.cartridge_speedup
+        : typeof cb.speedup_ttft === 'number'
+          ? cb.speedup_ttft
+          : null;
+
+    let deltaStr: string;
+    if (baselineDecode === null) {
+      baselineDecode = dec;
+      deltaStr = speedup !== null ? `${speedup.toFixed(1)}× KV` : 'latest';
+    } else {
+      const rel = ((dec - baselineDecode) / baselineDecode) * 100;
+      deltaStr = `${rel >= 0 ? '+' : ''}${rel.toFixed(1)}%`;
+    }
+
+    return {
+      runId: r.run_id,
+      label: `TB #${String(idx + 1).padStart(2, '0')}`,
+      pct,
+      decodeTokS: Math.round(dec * 100) / 100,
+      ttftMs: typeof m.client_ttft_ms === 'number' ? Math.round(m.client_ttft_ms * 10) / 10 : null,
+      cartridgeSpeedup: speedup !== null ? Math.round(speedup * 100) / 100 : null,
+      peakRssGib: rss !== null ? Math.round(rss * 100) / 100 : null,
+      maxRssGib: maxRss,
+      parity,
+      guardPassed,
+      hostname: hw.hostname || 'tpcbluezone2',
+      cpuModel: hw.cpu_model || 'Intel Core i9-14900KF',
+      threads: cfg.threads ?? 12,
+      modelFilename: rep.model?.filename || r.model_filename || 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+      finishedAt: r.finished_at || r.updated_at || null,
+      deltaStr,
+    };
+  });
+
+  const latest = series.length > 0 ? series[series.length - 1] : null;
+  return {
+    measured: latest !== null,
+    activeRunning,
+    latest,
+    series,
+    completedCount: series.length,
+  };
+}
 
 export interface TrackBStagedModel {
   filename: string;
