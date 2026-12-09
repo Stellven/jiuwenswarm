@@ -901,17 +901,24 @@ class LabBridgeAdapter:
         h_status, health = _http_json(url, 'GET', '/v1/health', headers=headers, timeout=self.timeout)
         if h_status != 200:
             raise BridgeHttpError(h_status, f'Lab server health check failed ({h_status})')
-        r_status, req_resp = _http_json(url, 'GET', '/v1/requests', headers=headers, timeout=self.timeout)
-        if r_status != 200:
-            raise BridgeHttpError(r_status, f'Lab server /v1/requests failed ({r_status})')
 
         req_ids: list[str] = []
         seen_rids: set[str] = set()
-        for entry in (req_resp.get('requests') or []) if isinstance(req_resp, dict) else []:
-            rid = entry if isinstance(entry, str) else (entry.get('request_id') if isinstance(entry, dict) else None)
-            if isinstance(rid, str) and rid and rid not in seen_rids:
-                seen_rids.add(rid)
-                req_ids.append(rid)
+        requests_ok = False
+        requests_err_status: int | None = None
+        try:
+            r_status, req_resp = _http_json(url, 'GET', '/v1/requests', headers=headers, timeout=self.timeout)
+            if r_status == 200 and isinstance(req_resp, dict):
+                requests_ok = True
+                for entry in req_resp.get('requests') or []:
+                    rid = entry if isinstance(entry, str) else (entry.get('request_id') if isinstance(entry, dict) else None)
+                    if isinstance(rid, str) and rid and rid not in seen_rids:
+                        seen_rids.add(rid)
+                        req_ids.append(rid)
+            else:
+                requests_err_status = r_status
+        except Exception:  # noqa: BLE001
+            requests_err_status = 502
 
         items: list[dict[str, Any]] = []
         for req_id in req_ids:
@@ -945,7 +952,7 @@ class LabBridgeAdapter:
         health_dict = health if isinstance(health, dict) else {}
         gw_caps = {
             'health': True,
-            'requests': True,
+            'requests': requests_ok,
             'queue': False,
             'targets': False,
             'measurements': False,
@@ -1009,12 +1016,85 @@ class LabBridgeAdapter:
         except Exception:  # noqa: BLE001
             pass
 
+        # If /v1/requests failed AND no Lab Loop Manager read endpoints succeeded, surface the error.
+        if not requests_ok and not (gw_caps['targets'] or gw_caps['measurements'] or gw_caps['runs']):
+            raise BridgeHttpError(
+                requests_err_status or 502,
+                f'Lab server /v1/requests failed ({requests_err_status or 502})',
+            )
+
         # Enrich request summaries with :19220 manager run records & measurement-index rows when available
         meas_by_req: dict[str, list[dict[str, Any]]] = {}
         for row in measured_rows:
             rid = str(row.get('request_id') or '')
             if rid:
                 meas_by_req.setdefault(rid, []).append(row)
+
+        # Synthesize request summaries for :19220 runs/measurements absent from /v1/requests (e.g. read-only mode)
+        items_by_rid = {str(it['request_id']): it for it in items if it.get('request_id')}
+        extra_rids: list[str] = []
+        for rid in (*runs_by_req.keys(), *meas_by_req.keys()):
+            if rid and rid not in items_by_rid and rid not in extra_rids:
+                extra_rids.append(rid)
+        for rid in extra_rids:
+            mrun = runs_by_req.get(rid) or {}
+            mrows = meas_by_req.get(rid) or []
+            first_row = mrows[0] if mrows else {}
+            raw_state = str(mrun.get('state') or ('reported' if mrows else 'queued')).strip().lower()
+            outcome = mrun.get('outcome') or first_row.get('outcome')
+            report_valid = mrun.get('report_valid') if isinstance(mrun.get('report_valid'), bool) else (True if mrows else None)
+            ts = parse_timestamp(first_row.get('recorded_at') or mrun.get('updated_at') or mrun.get('created_at'))
+            diag_req = mrun.get('diagnosis_request')
+            diag_count = 1 if diag_req else 0
+            outcome_l = str(outcome or '').strip().lower()
+            verdict_val = (
+                'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
+                else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
+                else outcome
+            )
+            valid_val = (
+                True if (report_valid is True and verdict_val == 'pass')
+                else False if (report_valid is False or verdict_val == 'fail')
+                else None
+            )
+            synth = {
+                'request_id': rid,
+                'task_id': mrun.get('task_id') or first_row.get('task_id'),
+                'run_id': mrun.get('factory_run_id') or first_row.get('factory_run_id') or mrun.get('run_id'),
+                'node_id': 'deliver',
+                'candidate_id': mrun.get('proposal_id') or mrun.get('hypothesis_id'),
+                'package_id': mrun.get('package_id'),
+                'release_digest': first_row.get('release_digest') or first_row.get('admitted_release_digest'),
+                'state': raw_state,
+                'message_count': len(mrows),
+                'open_questions': 0,
+                'invalid_count': 0,
+                'ignored_count': 0,
+                'accepted_by': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
+                'target_id': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
+                'hardware': str(first_row.get('hardware')) if first_row.get('hardware') else None,
+                'accepted_profile': str(first_row.get('target_profile')) if first_row.get('target_profile') else None,
+                'admission_ok': True if (mrows or raw_state == 'reported') else None,
+                'manager_verified': True if report_valid is True else None,
+                'diagnosis_count': diag_count,
+                'diagnosis_ids': [str(diag_req)] if isinstance(diag_req, str) and diag_req else [],
+                'latest_diagnosis_question': None,
+                'advisory_count': 0,
+                'advisories': [],
+                'outcome': str(outcome) if outcome else None,
+                'verdict': verdict_val,
+                'valid': valid_val,
+                'report_valid': report_valid,
+                'checks_summary': mrun.get('summary') if isinstance(mrun.get('summary'), str) else None,
+                'report_sha256': mrun.get('report_sha256') or first_row.get('report_sha256'),
+                'metrics': {},
+                'updated_at': ts,
+                'updated_at_iso': iso_utc(ts),
+                'source': 'lab_loop_manager',
+                'custody_available': False,
+            }
+            items.append(synth)
+            items_by_rid[rid] = synth
 
         candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target', ''}
         safe_unified_terms = {
@@ -1031,6 +1111,8 @@ class LabBridgeAdapter:
                     item['outcome'] = str(mrun['outcome'])
                 if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
                     item['report_valid'] = mrun['report_valid']
+                if not item.get('report_sha256') and mrun.get('report_sha256'):
+                    item['report_sha256'] = str(mrun['report_sha256'])
             for row in meas_by_req.get(rid, []):
                 if not item.get('target_id') and row.get('target_id'):
                     item['target_id'] = str(row['target_id'])
@@ -1041,6 +1123,10 @@ class LabBridgeAdapter:
                     item['accepted_profile'] = str(row['target_profile'])
                 if not item.get('outcome') and row.get('outcome'):
                     item['outcome'] = str(row['outcome'])
+                if not item.get('release_digest') and (row.get('release_digest') or row.get('admitted_release_digest')):
+                    item['release_digest'] = str(row.get('release_digest') or row.get('admitted_release_digest'))
+                if not item.get('report_sha256') and row.get('report_sha256'):
+                    item['report_sha256'] = str(row['report_sha256'])
                 orig_m = str(row.get('original_metric') or '')
                 unif_m = str(row.get('unified_metric') or '')
                 arm = str(row.get('arm') or '').strip()
@@ -1313,6 +1399,122 @@ class LabBridgeAdapter:
                             pass
 
         if package is None and not messages and stored_report is None:
+            # Fallback to :19220 Lab Loop Manager read-only /v1/runs + /v1/measurements when mailbox token is absent
+            if url:
+                try:
+                    headers = self._remote_headers()
+                    _, rbody = _http_json(url, 'GET', '/v1/runs', headers=headers, timeout=self.timeout)
+                    _, mbody = _http_json(
+                        url, 'GET', '/v1/measurements?measurement_status=measured&limit=200',
+                        headers=headers, timeout=self.timeout,
+                    )
+                    mrun = next(
+                        (r for r in ((rbody or {}).get('runs') or []) if isinstance(r, dict) and r.get('request_id') == req_id),
+                        None,
+                    )
+                    mrows = [
+                        row for row in ((mbody or {}).get('measurements') or [])
+                        if isinstance(row, dict) and row.get('request_id') == req_id
+                    ]
+                    if mrun is not None or mrows:
+                        first_row = mrows[0] if mrows else {}
+                        mrun_d = mrun or {}
+                        outcome = mrun_d.get('outcome') or first_row.get('outcome')
+                        raw_state = str(mrun_d.get('state') or ('reported' if mrows else 'queued')).strip().lower()
+                        report_valid = (
+                            mrun_d.get('report_valid')
+                            if isinstance(mrun_d.get('report_valid'), bool)
+                            else (True if mrows else None)
+                        )
+                        outcome_l = str(outcome or '').strip().lower()
+                        verdict_val = (
+                            'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
+                            else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
+                            else outcome
+                        )
+                        metrics_map: dict[str, Any] = {}
+                        results_list: list[dict[str, Any]] = []
+                        for row in mrows:
+                            val = row.get('value')
+                            orig_m = str(row.get('original_metric') or '')
+                            unif_m = str(row.get('unified_metric') or '')
+                            if isinstance(val, (int, float)):
+                                if orig_m:
+                                    metrics_map.setdefault(orig_m, float(val))
+                                if unif_m:
+                                    metrics_map.setdefault(unif_m, float(val))
+                            results_list.append({
+                                'metric': orig_m or unif_m,
+                                'unified_metric': unif_m,
+                                'value': val,
+                                'unit': row.get('unit'),
+                                'arm': row.get('arm'),
+                                'timing_source': row.get('timing_source'),
+                                'boundary': row.get('boundary'),
+                                'measurement_status': row.get('measurement_status'),
+                            })
+                        ts = parse_timestamp(first_row.get('recorded_at') or mrun_d.get('updated_at') or mrun_d.get('created_at'))
+                        return {
+                            'request_id': req_id,
+                            'task_id': mrun_d.get('task_id') or first_row.get('task_id'),
+                            'run_id': mrun_d.get('factory_run_id') or first_row.get('factory_run_id') or mrun_d.get('run_id'),
+                            'node_id': 'deliver',
+                            'candidate_id': mrun_d.get('proposal_id') or mrun_d.get('hypothesis_id'),
+                            'package_id': mrun_d.get('package_id'),
+                            'release_digest': first_row.get('release_digest') or first_row.get('admitted_release_digest'),
+                            'state': raw_state,
+                            'message_count': len(mrows),
+                            'open_questions': 0,
+                            'invalid_count': 0,
+                            'ignored_count': 0,
+                            'accepted_by': mrun_d.get('target_id') or first_row.get('target_id'),
+                            'target_id': mrun_d.get('target_id') or first_row.get('target_id'),
+                            'hardware': first_row.get('hardware'),
+                            'accepted_profile': first_row.get('target_profile'),
+                            'admission_ok': True if (mrows or raw_state == 'reported') else None,
+                            'manager_verified': True if report_valid is True else None,
+                            'diagnosis_count': 1 if mrun_d.get('diagnosis_request') else 0,
+                            'diagnosis_ids': [str(mrun_d['diagnosis_request'])] if isinstance(mrun_d.get('diagnosis_request'), str) else [],
+                            'latest_diagnosis_question': None,
+                            'advisory_count': 0,
+                            'advisories': [],
+                            'outcome': str(outcome) if outcome else None,
+                            'verdict': verdict_val,
+                            'valid': True if (report_valid is True and verdict_val == 'pass') else (False if verdict_val == 'fail' else None),
+                            'report_valid': report_valid,
+                            'checks_summary': mrun_d.get('summary') if isinstance(mrun_d.get('summary'), str) else None,
+                            'report_sha256': mrun_d.get('report_sha256') or first_row.get('report_sha256'),
+                            'metrics': metrics_map,
+                            'updated_at': ts,
+                            'updated_at_iso': iso_utc(ts),
+                            'source': 'lab_loop_manager',
+                            'custody_available': False,
+                            'status': CapabilityStatus.LIVE.value,
+                            'admission': None,
+                            'package': {
+                                'package_id': mrun_d.get('package_id'),
+                                'origin': {'task_id': mrun_d.get('task_id') or first_row.get('task_id')},
+                                'release_digest': first_row.get('release_digest') or first_row.get('admitted_release_digest'),
+                                'contract': {'id': mrun_d.get('contract_id'), 'sha256': mrun_d.get('contract_sha256')},
+                                'lab_task': {'purpose': mrun_d.get('purpose'), 'workload': first_row.get('workload')},
+                            },
+                            'messages': [],
+                            'invalid_messages': [],
+                            'diagnoses': [],
+                            'report': {
+                                'schema': 'factory.lab-report/1',
+                                'request_id': req_id,
+                                'outcome': outcome,
+                                'report_valid': report_valid,
+                                'target_id': mrun_d.get('target_id') or first_row.get('target_id'),
+                                'hardware': first_row.get('hardware'),
+                                'results': results_list,
+                                'files': first_row.get('supporting_files') or [],
+                            },
+                            'report_markdown': None,
+                        }
+                except Exception:  # noqa: BLE001
+                    pass
             return None
 
         thread = _bound_mailbox_thread(req_id, package, messages, invalid)

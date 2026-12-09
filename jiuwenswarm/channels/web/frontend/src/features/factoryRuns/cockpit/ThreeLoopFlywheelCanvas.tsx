@@ -137,7 +137,7 @@ export function ThreeLoopFlywheelCanvas({
           <ellipse cx="410" cy="166" rx="254" ry="124" fill="none" stroke="rgba(148,163,184,0.14)" strokeWidth="1.5" />
           <circle className="ck-spin-ring" cx="410" cy="166" r="74" fill="none" stroke="url(#ck-ring-g)" strokeWidth="1.4" opacity="0.35" />
 
-          {/* Directional Signal Arcs (Arc 4 dashed when A2-A4 writeback is planned_slot) */}
+          {/* Directional Signal Arcs */}
           <use
             href="#ck-path-1"
             fill="none"
@@ -170,7 +170,6 @@ export function ThreeLoopFlywheelCanvas({
             fill="none"
             stroke="#c084fc"
             strokeWidth={activeArc === 4 ? 3.8 : 2}
-            strokeDasharray="6,4"
             opacity={activeArc === 4 ? 1 : 0.3}
             className={activeArc === 4 ? 'ck-arc-flow' : undefined}
             markerEnd="url(#ck-m-p)"
@@ -254,7 +253,7 @@ export function ThreeLoopFlywheelCanvas({
             </text>
           </g>
           <g opacity={activeArc === 4 ? 1 : 0.6}>
-            <rect x="52" y="208" width="204" height="23" rx="11.5" fill="#3b0764" stroke="#c084fc" strokeDasharray="4,2" strokeWidth={activeArc === 4 ? 1.8 : 1} />
+            <rect x="52" y="208" width="204" height="23" rx="11.5" fill="#3b0764" stroke="#c084fc" strokeWidth={activeArc === 4 ? 1.8 : 1} />
             <text x="154" y="223" textAnchor="middle" fill="#f3e8ff" fontSize="9.6" fontWeight="750">
               ④ Approved Fix → Next Round
             </text>
