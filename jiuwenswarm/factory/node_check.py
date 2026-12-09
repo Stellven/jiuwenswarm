@@ -912,14 +912,22 @@ def _git(checkout, *args, env=None, binary=False):
     return done.stdout if binary else done.stdout.decode().strip()
 
 
-def working_diff(checkout, *, base=None):
-    """Staged, unstaged and untracked changes against base (or HEAD), without touching the index."""
+def working_diff(checkout, *, base=None, read_only=False):
+    """Capture staged, unstaged and untracked changes without touching the real index."""
     with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
+        root = Path(scratch)
+        env = dict(os.environ, GIT_INDEX_FILE=str(root / 'index'))
+        if read_only:
+            objects = _git(checkout, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+            alternates = root / 'objects/info/alternates'
+            alternates.parent.mkdir(parents=True)
+            alternates.write_text(objects + '\n', encoding='utf-8')
+            env['GIT_OBJECT_DIRECTORY'] = str(root / 'objects')
         _git(checkout, 'read-tree', 'HEAD', env=env)
         _git(checkout, 'add', '-A', env=env)
         tree = _git(checkout, 'write-tree', env=env)
-    return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', base or 'HEAD', tree, binary=True)
+        return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames',
+                    base or 'HEAD', tree, env=env, binary=True)
 
 
 def _diff_base(host, task, checkout):

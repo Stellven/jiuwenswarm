@@ -262,6 +262,28 @@ def test_representative_ccs_subprocess_locate_hooks_and_local_patch_check(
     assert any("conflict" in issue.lower() for issue in conflict_resp["outputs"]["issues"])
 
 
+def test_local_patch_digest_matches_candidate_with_untracked_source(tmp_path):
+    from hashlib import sha256
+
+    from jiuwenswarm.factory.node_check import working_diff
+
+    repo, base = _make_mock_llama_repo(tmp_path)
+    index = repo / ".git" / "index"
+    before_index = index.read_bytes()
+    tracked = repo / "src/llama-context.cpp"
+    tracked.write_text(tracked.read_text() + "\nint changed = 1;\n")
+    (repo / "src/new.cpp").write_text("int added = 1;\n")
+    objects = {path for path in (repo / ".git/objects").rglob("*") if path.is_file()}
+
+    receipt = cc_mimo_tools.local_patch_check(repo, base_commit=base)
+
+    assert receipt["passed"]
+    assert receipt["paths"] == ["src/llama-context.cpp", "src/new.cpp"]
+    assert index.read_bytes() == before_index
+    assert {path for path in (repo / ".git/objects").rglob("*") if path.is_file()} == objects
+    assert receipt["diff_sha256"] == sha256(working_diff(repo, base=base)).hexdigest()
+
+
 def test_cc_mimo_tools_edge_cases_and_gguf_layout(tmp_path):
     repo, base_commit = _make_mock_llama_repo(tmp_path)
 

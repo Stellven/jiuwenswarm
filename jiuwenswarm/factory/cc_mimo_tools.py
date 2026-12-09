@@ -370,17 +370,13 @@ def local_patch_check(
 
     paths = sorted(set(tracked_paths) | set(untracked_paths))
 
-    hasher = hashlib.sha256()
-    hasher.update(tracked_diff_bytes)
-    for rel in sorted(set(untracked_paths)):
-        fpath = root / rel
-        hasher.update(f"\n--- /dev/null\n+++ b/{rel}\n".encode("utf-8"))
-        if fpath.is_file() and not fpath.is_symlink() and _is_contained(root, fpath):
-            try:
-                hasher.update(fpath.read_bytes())
-            except OSError:
-                pass
-    diff_sha256 = hasher.hexdigest()
+    from .node_check import CheckError, working_diff
+
+    try:
+        diff_sha256 = hashlib.sha256(working_diff(root, base=base, read_only=True)).hexdigest()
+    except CheckError as exc:
+        issues.append(f"cannot capture canonical patch: {exc}")
+        diff_sha256 = ""
 
     if not paths:
         issues.append(f"no changed or untracked files relative to base_commit {base[:12]}")
