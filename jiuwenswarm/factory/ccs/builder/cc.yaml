@@ -30,7 +30,7 @@ capabilities:
     changes: [workspace.read]
   submit:
     does: Submit a durable build job. For Spark llama-server image delivery, set request.verify_image
-      to true to retain a GPU-free, network-isolated version and executable digest check. Inspect
+      to true to retain a GPU-free, network-isolated version and executable digest check. For local CPU compilation use target x86-64-cpu, build_target llama-server and delivery native. Inspect
       status and result after submission.
     takes:
       request: json

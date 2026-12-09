@@ -315,3 +315,43 @@ def test_spark_worker_publishes_the_image_check_artifact(store, request_build, m
     else:
         assert 'image_check' not in receipt
         assert store.read('t', aid + ':build-result')['error']['code'] == 'IMAGE_CHECK_RECORD_INVALID'
+
+
+def test_x86_native_builder_retains_compiled_bundle(store, tmp_path, worker):
+    import platform
+    import shutil
+    import tarfile
+
+    if platform.machine() != 'x86_64' or not all(shutil.which(t) for t in ('cmake', 'c++', 'readelf')):
+        pytest.skip('requires an x86-64 native C++ toolchain')
+    source = tmp_path / 'native-source'
+    source.mkdir()
+    (source / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.16)\nproject(proof LANGUAGES CXX)\n'
+        'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n'
+        'add_executable(llama-server main.cpp)\n')
+    (source / 'main.cpp').write_text('int main() { return 0; }\n')
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(source), *args], text=True).strip()
+
+    git('init', '-q')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
+    rev = git('rev-parse', 'HEAD')
+    builder = Builder(store)
+    request = dict(target='x86-64-cpu', build_target='llama-server', delivery='native',
+                   source=dict(path=str(source), commit=rev), tag='factory/llamacpp:cpu-fixture')
+    attempt = builder.submit('t', request, 'cpu-test')
+    worker()
+    aid = attempt['attempt_id']
+    assert until(builder.jobs, aid, timeout=30)['state'] == 'succeeded'
+    receipt = json.loads(store.artifact_bytes('t', aid + ':receipt'))
+    retained = store.read_artifact('t', receipt['compiled_engine']['artifact_id'])
+    with tarfile.open(store.home / retained['location']) as archive:
+        manifest = json.load(archive.extractfile('manifest.json'))
+        binary = archive.extractfile('bin/llama-server')
+        assert hashlib.file_digest(binary, 'sha256').hexdigest() == receipt['executable']['sha256']
+    assert manifest['source']['commit'] == rev
+    assert manifest['platform'] == 'linux/amd64'
+    assert receipt['image_id'] is None

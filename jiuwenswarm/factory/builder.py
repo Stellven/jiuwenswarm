@@ -85,8 +85,11 @@ class Builder:
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
             raise ValueError('Invalid declared build target')
         delivery = request.get('delivery', 'image')
-        if delivery not in {'image', 'native'} or (delivery == 'native' and (target != 'spark-gb10' or build_target != 'llama-server')):
-            raise ValueError('Native delivery requires the Spark llama-server target')
+        if delivery not in {'image', 'native'} or (delivery == 'native' and
+                (target not in {'spark-gb10', 'x86-64-cpu'} or build_target != 'llama-server')):
+            raise ValueError('Native delivery requires a Spark or x86-64 CPU llama-server build')
+        if target == 'x86-64-cpu' and (delivery != 'native' or set(request) & {'patch', 'dependency', 'native_cmake_cache'}):
+            raise ValueError('The x86-64 CPU target requires a committed source-only llama-server build')
         verify_image = request.get('verify_image', False)
         if type(verify_image) is not bool or (verify_image and (target, build_target, delivery) != ('spark-gb10', 'llama-server', 'image')):
             raise ValueError('verify_image must be boolean and requires Spark llama-server image delivery when enabled')
@@ -128,6 +131,11 @@ class Builder:
             tag=request['tag'], deadline_s=deadline, env=env,
             engine_sha256=hashlib.sha256(engine.read_bytes()).hexdigest(),
             recipe_sha256=hashlib.sha256(recipe.read_bytes()).hexdigest())
+        if target == 'x86-64-cpu':
+            from . import native_cpu_engine
+            normalized.update(build_target=build_target, delivery='native',
+                              engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
+                              recipe_sha256=native_cpu_engine.recipe_sha256())
         if target == 'spark-gb10':
             normalized['build_target'] = build_target
             if verify_image:

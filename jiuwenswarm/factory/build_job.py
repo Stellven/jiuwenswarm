@@ -149,6 +149,7 @@ def run(store, task_id, attempt_id, request):
     record = {}
     error = {}
     source_delta = None
+    compiled_bundle = None
     rc = 1
     started = time.monotonic()
     def stop(signum, frame):
@@ -170,6 +171,28 @@ def run(store, task_id, attempt_id, request):
             record = image_config_build.build(request, out, stdout)
             (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
             rc = 0
+        elif request['target'] == 'x86-64-cpu':
+            from . import native_cpu_engine
+            engine = Path(native_cpu_engine.__file__)
+            if (hashlib.sha256(engine.read_bytes()).hexdigest() != request['engine_sha256']
+                    or native_cpu_engine.recipe_sha256() != request['recipe_sha256']):
+                raise PreparationError(dict(code='INPUT_CHANGED', path=str(engine)))
+            prep.update(status='success', target=request['target'])
+            record = native_cpu_engine.build(request, out)
+            if record['status'] == 'success':
+                compiled_bundle = native_cpu_engine.bundle(record, out)
+            (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
+            rc = 0 if record['status'] == 'success' else 1
+            if rc:
+                phase = record.get('failure_stage', 'preflight')
+                detail = record.get('error', 'Native CPU compilation failed')
+                log = out / f'{phase}.log'
+                if log.is_file():
+                    with log.open('rb') as stream:
+                        stream.seek(-min(log.stat().st_size, 8000), 2)
+                        detail += '\n' + stream.read().decode(errors='replace')
+                stderr.write_text(detail + '\n')
+                error = dict(code='NATIVE_CPU_BUILD_FAILED', detail=detail[-3000:])
         else:
             spark = request['target'] == 'spark-gb10'
             engine = Path(__file__).with_name('spark_engine.py') if spark else Path(os.environ.get('FACTORY_BUILD_ENGINE', ENGINE)).resolve()
@@ -271,6 +294,9 @@ def run(store, task_id, attempt_id, request):
             receipt['source_delta'] = source_delta
         if request.get('delivery') == 'native':
             receipt.update(delivery='native', executable=record.get('executable'))
+            if rc == 0 and compiled_bundle:
+                payload = artifact('compiled-engine', compiled_bundle, 'application/vnd.factory.compiled-engine+tar')
+                receipt['compiled_engine'] = payload
         if check_ref is not None:
             receipt.update(image_check=check_ref, executable_sha256=record['executable_sha256'])
         artifact('receipt', json.dumps(receipt, sort_keys=True).encode())

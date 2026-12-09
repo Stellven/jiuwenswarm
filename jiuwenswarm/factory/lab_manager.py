@@ -499,6 +499,15 @@ class LabManager:
             recorded = executable.get('sha256') if isinstance(executable, dict) else None
             if stated and recorded and stated != recorded:
                 raise ValueError(f'subjects/{name}/identity/executable_sha256: differs from the build receipt')
+            if receipt.get('compiled_engine'):
+                artifact = receipt['compiled_engine']
+                if (stated != recorded or identity.get('artifact_id') != artifact['artifact_id']
+                        or subject.get('transfer') != 'attach'):
+                    raise ValueError(f'subjects/{name}: compiled engine must attach the exact build artifact')
+                stored = self.store.read_artifact(task_id, artifact['artifact_id'])
+                if (stored['sha256'] != artifact['sha256'] or stored['producer_attempt'] != attempt_id
+                        or artifact['artifact_id'] not in build['result_refs']):
+                    raise ValueError(f'subjects/{name}: compiled engine does not match its build receipt')
         return dict(verified=True, against=f'build receipt of {attempt_id}')
 
     def _package_for(self, task_id, request_id, *, delivered=False):
@@ -749,7 +758,7 @@ class LabManager:
                 engine, retained = self._retained_engine(task_id, build_attempt_id, actor_node)
             profile = engine.get('profile') or contract_view(contract)['target']
             requires = None
-            if isinstance(profile, str) and profile in PROFILES:
+            if isinstance(profile, str) and 'cuda' in PROFILES.get(profile, {}):
                 requires = dict(profile=profile, cuda=PROFILES[profile]['cuda'], sm=PROFILES[profile]['sm'])
             layout = engine.get('oci_layout')
             try:
