@@ -231,32 +231,91 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
 `sparks.json`) over the immutable Factory SHA-256 artifact store:
 
 - `GET /v1/dictionary` returns the shared metric vocabulary and timing/accounting
-  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `whole_request_latency`,
-  `peak_memory`, etc.).
+  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `server_prompt_eval_time`,
+  `whole_request_latency`, `peak_memory`, etc.).
+- `GET /v1/experiments` returns active (non-terminal) experiments and the
+  catalog of optional diagnostic tests (all off by default: `repeat_variance`,
+  `long_context_probe`, `prefill_sweep`, `nsys_profile`); when authenticated
+  with a Factory bearer token, it also returns refreshed `active_deliveries`
+  (preserving `/v1/queue` offline `stale: true` fallback and
+  `unavailable_targets`). `GET /v1/diagnostics` returns the optional diagnostic
+  catalog directly. Factory can submit a standalone diagnostic requested by RSI
+  via `POST /v1/experiments` with a Factory bearer token, `diagnostic_tests`
+  (and optional `diagnostic_params`) without modifying Factory's standard
+  contracts. This also satisfies PR #124's authenticated admission requirement.
 - `GET /v1/measurements` queries cross-run measurements by `metric`,
   `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
-  `boundary`, `aggregation`, `target_id`, `model`, `memory_pool`,
-  `release_digest`, `task_id`, `run_id`, and `limit`, returning each row's
-  `report_sha256` and `report_pointer`.
+  `boundary`, `aggregation`, `hardware` (or alias `physical_device_id`),
+  `target_id`, `model`, `memory_pool`, `release_digest`, `task_id`, `run_id`,
+  and `limit`, returning each row's `report_sha256` and `report_pointer`.
+  The indexed `hardware` column uses the stable physical-device ID from the
+  report attachment (e.g., `gn100-730a/spark-gb10`), while the Lab routing name
+  (e.g., `tpc-spark-001`) stays in `target_id`.
 - `POST /v1/measurements/rebuild` deterministically rebuilds the SQLite index from
   the Factory store (`factory_home`).
 
 In `spark_command_adapter.py`:
 - A versioned JSON attachment `measurement-record.json`
   (`factory.lab-measurement-record/1`) is emitted per run with run-level context
-  (`model`, `hardware`, `environment`, `protocol`, `baseline`, `outcome`) and
-  per-measurement `timing_source`, `boundary`, `aggregation`, `sample_count`,
-  `measurement_status`, and `report_pointer`.
+  (`model`, `hardware`, `physical_device_id`, `environment`, `protocol`,
+  `baseline`, `outcome`) and per-measurement `timing_source`, `boundary`,
+  `aggregation`, `sample_count`, `measurement_status`, and `report_pointer`.
 - Simulated failures emit `measurement_status: "simulated"` with `value: null`
   (no `0` / `9999` placeholder numbers) and place the measure test in `not_run`.
 - Native model setup failures record `requested_model`, leave the observed
   model unset, and distinguish skipped checks from executed smoke failures.
-- `ttft_ms` distinguishes server `timings.prompt_ms` (`unified_metric: ttft`)
-  from client whole-request fallback (`unified_metric: whole_request_latency`).
+- When `stream: true` is present in the contract (`factory.lab-loop`,
+  `workload.requests[*].params`, or `workload.params`), the runner sends a true
+  SSE streaming request and timestamps request start, the first nonempty
+  streamed token, and response completion, publishing client TTFT
+  (`timing_source: client_stream_first_token`), total request duration
+  (`timing_source: client_request_wall_clock`), and server prompt-evaluation
+  time (`timing_source: server_timings.prompt_ms`) as distinct measurements in
+  both `measurement-record.json` and the SQLite index.
+- Execution is scoped to the request IDs selected by `lab_task.tests`; all
+  workload requests are used only when the tests do not select request IDs.
+  Prompt precedence is `prompts_by_request`, then the `factory.lab-loop`
+  override, then request parameters, then defaults. Missing streamed content
+  leaves client TTFT unavailable, including in the human-readable summary.
+- Optional standalone diagnostic tests (`repeat_variance`, `long_context_probe`,
+  `prefill_sweep`, `nsys_profile`) emit structured evidence in
+  `diagnostics.json` (`factory.lab-diagnostics/1`) and index their summary
+  metrics under `workload=diagnostic:<id>`.
+- A failed optional profiler setup, launch, or cleanup preserves the completed
+  baseline report. Nsight captures use a unique prefix per invocation and
+  require a nonempty capture plus a successful or expected shutdown exit;
+  an earlier capture cannot make a failed invocation appear successful.
 - `peak_memory` is measured from the container's cgroup v2 (`memory.peak`,
   fallback `memory.current` / `docker stats`) and emitted with accounting boundary
   `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
   `memory_pool=gpu` never conflate container cgroup memory.
+
+Before publishing a change to this path, run the focused regression suites and
+the real-engine acceptance test on Linux with existing engine/model assets:
+
+```bash
+FACTORY_LAB_E2E_LLAMA_SERVER=/path/to/llama-server \
+FACTORY_LAB_E2E_MODEL=/path/to/small-model.gguf \
+python -m pytest -q -s -o addopts= --noconftest \
+  tests/factory/test_lab_rsi_live_e2e.py
+```
+
+The opt-in test runs CPU inference through the HTTP gateway, HTTP mailbox,
+unchanged command Agent, report store, and SQLite index. It checks a one-prompt
+12-token streaming run, bounded standalone diagnostics, physical-device
+queries, and persistence after Manager restart and index rebuild. It records
+asset hashes and `live-e2e-result.json` in the test directory. If Nsight is
+absent, the result explicitly records `unavailable`; this does not qualify GPU
+profiling or Spark/OCI deployment. Without the two asset variables this test
+is skipped, so an ordinary unit-test pass alone is not real-engine acceptance.
+
+When testing an integration tree that also contains PR #124, add
+`FACTORY_LAB_E2E_DISCORD=1`. The same real-engine test then verifies background
+notifications for both reports, their request IDs, stored report hashes,
+metrics and Markdown attachments, plus deduplication after Manager restart,
+recollection and CLI delivery. It uses an ephemeral local webhook fixture and
+sends no messages to Discord. This flag requires PR #124's notification code
+and test fixture; PR #120's normal acceptance has no dependency on that PR.
 
 To provision the M2 mailbox and command agent, run
 `deploy/lab_agent/deploy-spark-node.sh <target_id> <bind_host> [port] [repo_dir] [python_bin]`

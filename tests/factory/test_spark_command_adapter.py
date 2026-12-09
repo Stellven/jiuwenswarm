@@ -280,6 +280,7 @@ def test_native_smoke_with_missing_measurement_returns_a_valid_partial_report(so
     assert report["checks"][0]["verdict"] == "pass"
     assert report["not_run"] == [{"test_id": "measure", "reason": "No samples captured for decode_tokens_per_second"}]
     assert "decode=unavailable" in report["summary"]
+    assert "partially completed" in report["summary"]
     report.update(schema="factory.lab-report/1", request_id="request", package_id="package",
                   lab_task_id="task", contract=contract, lab={"name": "lab", "kind": "command"}, files=[])
     assert report_problems(report, document) == []

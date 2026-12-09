@@ -17,7 +17,9 @@ Provides BOTH:
 2) High-level N-Spark Lab Manager Control API:
      GET  /v1/targets
      GET  /v1/runs  &  GET /v1/runs/<run_id>
-     POST /v1/experiments     (RSI -> Lab Manager: submit new inference engine experiment)
+     GET  /v1/experiments     (RSI -> Lab Manager: inspect active experiments & optional diagnostics)
+     GET  /v1/diagnostics     (RSI -> Lab Manager: inspect optional diagnostic tests catalog)
+     POST /v1/experiments     (RSI -> Lab Manager: submit new inference engine / standalone diagnostic run)
      POST /v1/investigations  (Lab Manager -> RSI: request report-linked diagnosis)
 """
 from __future__ import annotations
@@ -424,6 +426,27 @@ SHARED_VOCABULARY = {
         "default_boundary": "client_request_to_first_token",
         "default_memory_pool": None,
     },
+    "total_request_duration_ms": {
+        "unified_term": "whole_request_latency",
+        "default_unit": "ms",
+        "default_timing_source": "client_request_wall_clock",
+        "default_boundary": "client_request_start_to_response_complete",
+        "default_memory_pool": None,
+    },
+    "server_prompt_eval_ms": {
+        "unified_term": "server_prompt_eval_time",
+        "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "server_prompt_eval_ms",
+        "default_memory_pool": None,
+    },
+    "server_prompt_eval_time": {
+        "unified_term": "server_prompt_eval_time",
+        "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "server_prompt_eval_ms",
+        "default_memory_pool": None,
+    },
     "whole_request_latency": {
         "unified_term": "whole_request_latency",
         "default_unit": "ms",
@@ -436,6 +459,34 @@ SHARED_VOCABULARY = {
         "default_unit": "bytes",
         "default_timing_source": "container_cgroup_v2",
         "default_boundary": "container_cgroup_memory_peak",
+        "default_memory_pool": None,
+    },
+    "decode_rate_cv_pct": {
+        "unified_term": "decode_rate_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "server_timings.predicted_per_second",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "client_ttft_cv_pct": {
+        "unified_term": "client_ttft_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "client_stream_first_token",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "ttft_cv_pct": {
+        "unified_term": "ttft_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "total_request_duration_cv_pct": {
+        "unified_term": "total_request_duration_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "client_request_wall_clock",
+        "default_boundary": "repeat_variance_cv_pct",
         "default_memory_pool": None,
     },
     "p99_tail_latency_ms": {
@@ -453,6 +504,86 @@ SHARED_VOCABULARY = {
         "default_memory_pool": None,
     },
 }
+
+# Optional standalone diagnostic tests (off by default; RSI discovers via GET /v1/experiments and runs via POST /v1/experiments).
+OPTIONAL_DIAGNOSTIC_TESTS: dict[str, dict] = {
+    "repeat_variance": {
+        "id": "repeat_variance",
+        "title": "Repeat Variance Probe",
+        "description": "Re-run the same prompt sequentially with cache_prompt=false to quantify decode, TTFT, and wall-clock variance (stdev / CV%).",
+        "default_enabled": False,
+        "default_params": {"repeats": 5, "n_predict": 32},
+        "metrics": ["decode_rate_cv_pct", "client_ttft_cv_pct", "ttft_cv_pct", "total_request_duration_cv_pct"],
+        "requires_tools": [],
+    },
+    "long_context_probe": {
+        "id": "long_context_probe",
+        "title": "Long-Context Prefill & Decode Probe",
+        "description": "Evaluate prefill throughput, TTFT, and decode speed on a longer synthetic prompt bounded to the target context window.",
+        "default_enabled": False,
+        "default_params": {"target_prompt_words": 512, "n_predict": 32},
+        "metrics": [
+            "long_context_prefill_tokens_per_second",
+            "long_context_decode_tokens_per_second",
+            "long_context_client_ttft_ms",
+            "long_context_server_prompt_eval_ms",
+            "long_context_total_request_duration_ms",
+        ],
+        "requires_tools": [],
+    },
+    "prefill_sweep": {
+        "id": "prefill_sweep",
+        "title": "Prefill Prompt-Length Sweep",
+        "description": "Sweep multiple prompt depths with cache_prompt=false to map prefill throughput and TTFT scaling.",
+        "default_enabled": False,
+        "default_params": {"prompt_word_lengths": [64, 256, 512], "n_predict": 8},
+        "metrics": ["prefill_sweep_min_tps", "prefill_sweep_max_tps", "prefill_sweep_max_ttft_ms", "prefill_sweep_max_server_prompt_eval_ms"],
+        "requires_tools": [],
+    },
+    "nsys_profile": {
+        "id": "nsys_profile",
+        "title": "Nsight Systems Profile Capture",
+        "description": "Run a separate bounded nsys profile capture after the unprofiled speed run when nsys is installed on the target.",
+        "default_enabled": False,
+        "default_params": {"n_predict": 16},
+        "metrics": ["nsys_profile_duration_ms"],
+        "requires_tools": ["nsys"],
+    },
+}
+
+
+def _resolve_physical_device_id(
+    *,
+    run_ctx: dict,
+    telemetry: dict,
+    body: dict,
+    target_id: str,
+    target_profile: str,
+) -> str | None:
+    """Resolve one stable physical-device ID without falling back to routing names (target_id/target_profile)."""
+    setup_text = str((body.get("sections") or {}).get("setup") or "")
+    m_phys = re.search(r"\bphysical_device_id=([^\s,;]+)", setup_text)
+    for candidate in (
+        run_ctx.get("physical_device_id"),
+        run_ctx.get("hardware"),
+        telemetry.get("physical_device_id"),
+        telemetry.get("hardware"),
+        m_phys.group(1) if m_phys else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    host = telemetry.get("host")
+    if isinstance(host, str) and host.strip():
+        host_clean = host.strip()
+        return f"{host_clean}/{target_profile}" if target_profile else host_clean
+
+    m_host = re.search(r"\bhost=([^\s,;]+)", setup_text)
+    if m_host:
+        host_clean = m_host.group(1).strip()
+        return f"{host_clean}/{target_profile}" if target_profile else host_clean
+
+    return None
 
 
 def utc_now() -> str:
@@ -557,7 +688,6 @@ class MeasurementIndex:
         contract_doc = ((pkg.get("contract") or {}).get("document")) or {}
         target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
         target_id = ((body.get("lab") or {}).get("name")) or ""
-        hardware = f"{target_id}/{target_profile}" if target_id and target_profile else (target_id or target_profile)
         protocol = json.dumps(((contract_doc.get("measurement") or {}).get("protocol")) or {}, sort_keys=True, separators=(",", ":"))
         baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
         baseline = ",".join(baseline_arms) if baseline_arms else None
@@ -603,6 +733,15 @@ class MeasurementIndex:
         semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
         exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
         run_ctx = measurement_record.get("run_context") if isinstance(measurement_record.get("run_context"), dict) else {}
+        if run_ctx.get("target_profile"):
+            target_profile = str(run_ctx["target_profile"])
+        hardware = _resolve_physical_device_id(
+            run_ctx=run_ctx,
+            telemetry=telemetry,
+            body=body,
+            target_id=target_id,
+            target_profile=target_profile,
+        )
         model = run_ctx.get("model") or telemetry.get("model") or exec_info.get("pack_dir_mounted") or ((contract_doc.get("subject") or {}).get("model") or {}).get("name")
         env_parts = [exec_info.get("execution_mode"), telemetry.get("host"), exec_info.get("image_id", "")[:19] if exec_info.get("image_id") else None]
         environment = run_ctx.get("environment") or "|".join([p for p in env_parts if p]) or ((body.get("setup") or {}).get("runner")) or None
@@ -669,18 +808,20 @@ class MeasurementIndex:
                 test_id = str(rec.get("test_id") or "")
                 workload = rec.get("workload")
                 pointer = str(rec.get("report_pointer") or "")
-                samples_obj = None
+                samples_obj = rec.get("samples") if isinstance(rec.get("samples"), list) else None
                 if pointer.startswith("/body/results/"):
                     try:
                         r_idx = int(pointer.rsplit("/", 1)[-1])
                         if 0 <= r_idx < len(body_results) and isinstance(body_results[r_idx], dict):
-                            samples_obj = body_results[r_idx].get("samples")
+                            body_samples = body_results[r_idx].get("samples")
+                            if body_samples is not None:
+                                samples_obj = body_samples
                     except (ValueError, IndexError):
-                        samples_obj = None
+                        pass
                     row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
                 else:
                     row_id = hashlib.sha256(
-                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
+                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{test_id}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
                     ).hexdigest()[:32]
                 _upsert_row(
                     row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
@@ -791,6 +932,9 @@ class MeasurementIndex:
         if m_status:
             clauses.append("measurement_status = ?")
             args.append(m_status)
+        if params.get("physical_device_id") and not params.get("hardware"):
+            clauses.append("hardware = ?")
+            args.append(params["physical_device_id"])
         for col in (
             "timing_source", "boundary", "memory_pool", "aggregation", "arm", "workload",
             "model", "hardware", "target_id", "target_profile", "protocol", "baseline",
@@ -810,6 +954,7 @@ class MeasurementIndex:
         with self._lock, self._connect() as db:
             rows = [dict(r) for r in db.execute(sql, args).fetchall()]
         for r in rows:
+            r["physical_device_id"] = r.get("hardware")
             r["supporting_files"] = json.loads(r.pop("supporting_files_json"))
             raw_s = r.pop("samples_json")
             r["samples"] = json.loads(raw_s) if raw_s else None
@@ -1429,9 +1574,127 @@ class NSparkLabManager:
             "targets": [self.probe_target(tid) for tid in self.targets_cfg],
         }
 
+    def optional_diagnostics_catalog(self) -> dict[str, dict]:
+        catalog = {k: dict(v) for k, v in OPTIONAL_DIAGNOSTIC_TESTS.items()}
+        custom = self.config.get("optional_diagnostics")
+        if isinstance(custom, dict):
+            for diag_id, spec in custom.items():
+                if isinstance(spec, dict):
+                    merged = dict(catalog.get(diag_id, {"id": diag_id, "default_enabled": False}))
+                    merged.update(spec)
+                    merged["id"] = str(diag_id)
+                    merged["default_enabled"] = False
+                    catalog[str(diag_id)] = merged
+        return catalog
+
+    def list_optional_diagnostics(self) -> list[dict]:
+        catalog = self.optional_diagnostics_catalog()
+        return [dict(catalog[k]) for k in catalog]
+
+    def _normalize_diagnostic_tests(self, payload: dict) -> list[dict]:
+        raw = payload.get("diagnostic_tests")
+        if raw is None:
+            raw = payload.get("diagnostics")
+        if raw is None:
+            lab_loop_ext = payload.get("lab_loop_ext")
+            if isinstance(lab_loop_ext, dict):
+                raw = lab_loop_ext.get("diagnostic_tests")
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise ValueError("diagnostic_tests must be a list of optional diagnostic IDs or {id, params} objects")
+        if len(raw) > 4:
+            raise ValueError("At most 4 optional diagnostic tests may be requested in one standalone run")
+
+        catalog = self.optional_diagnostics_catalog()
+        extra_params = payload.get("diagnostic_params")
+        if extra_params is not None and not isinstance(extra_params, dict):
+            raise ValueError("diagnostic_params must be a JSON object keyed by diagnostic test id")
+        extra_params = extra_params or {}
+
+        normalized: list[dict] = []
+        seen: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                diag_id = item.strip()
+                item_params = {}
+            elif isinstance(item, dict):
+                diag_id = str(item.get("id") or "").strip()
+                raw_p = item.get("params")
+                if raw_p is not None and not isinstance(raw_p, dict):
+                    raise ValueError(f"diagnostic_tests[{diag_id!r}].params must be an object")
+                item_params = dict(raw_p or {})
+            else:
+                raise ValueError("Each diagnostic_tests entry must be a string id or {id, params} object")
+            if diag_id not in catalog:
+                raise ValueError(
+                    f"Unknown optional diagnostic test {diag_id!r}; available: {sorted(catalog.keys())}"
+                )
+            if diag_id in seen:
+                continue
+            seen.add(diag_id)
+            merged_params = dict(catalog[diag_id].get("default_params") or {})
+            if isinstance(extra_params.get(diag_id), dict):
+                merged_params.update(extra_params[diag_id])
+            merged_params.update(item_params)
+            normalized.append({"id": diag_id, "params": merged_params})
+        return normalized
+
+    def list_experiments(self, *, include_completed: bool = False, include_deliveries: bool = False) -> dict:
+        with self._lock:
+            all_runs = [self.run(run_id) for run_id in self.runs]
+        active_runs = sorted(
+            [r for r in all_runs if r and r.get("state") not in TERMINAL],
+            key=lambda r: (r.get("created_at") or "", r.get("run_id") or ""),
+        )
+        result = {
+            "schema": "lab-loop.experiments/1",
+            "active_experiments": active_runs,
+            "active_count": len(active_runs),
+            "active_deliveries_authorized": bool(include_deliveries),
+            "optional_diagnostics": self.list_optional_diagnostics(),
+            "submit_endpoint": "POST /v1/experiments",
+        }
+        if include_deliveries:
+            queue_snapshot = self.list_delivery_queue()
+            result["active_deliveries"] = [
+                row for row in queue_snapshot.get("deliveries") or []
+                if row.get("state") not in TERMINAL
+            ]
+            result["unavailable_targets"] = list(queue_snapshot.get("unavailable_targets") or [])
+        if include_completed:
+            completed_runs = sorted(
+                [r for r in all_runs if r and r.get("state") in TERMINAL],
+                key=lambda r: (r.get("created_at") or "", r.get("run_id") or ""),
+                reverse=True,
+            )
+            result["completed_experiments"] = completed_runs[:50]
+        return result
+
     def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
+        stream_enabled = bool(lab_loop_ext.get("stream", False))
+        req_params: dict = {"n_predict": int(lab_loop_ext.get("n_predict", 32))}
+        if "stream" in lab_loop_ext:
+            req_params["stream"] = stream_enabled
+        if stream_enabled:
+            metrics = {
+                "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
+                "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
+                "client_ttft_ms": {"unit": "ms", "better": "lower", "how": "Median client-observed latency from request start to first nonempty streamed token (unified: ttft)."},
+                "total_request_duration_ms": {"unit": "ms", "better": "lower", "how": "Median client wall-clock duration from request start to response completion (unified: whole_request_latency)."},
+                "server_prompt_eval_ms": {"unit": "ms", "better": "lower", "how": "Median server-reported prompt evaluation time timings.prompt_ms (unified: server_prompt_eval_time)."},
+                "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
+            }
+        else:
+            metrics = {
+                "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
+                "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
+                "ttft_ms": {"unit": "ms", "better": "lower", "how": "Median prompt evaluation latency before first token (unified: ttft)."},
+                "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
+            }
+        req_id = f"short-{req_params['n_predict']}" if "n_predict" in lab_loop_ext and int(lab_loop_ext["n_predict"]) != 32 else "short-32"
         contract_doc = {
             "schema": "factory.contract/2",
             "contract_id": contract_id,
@@ -1453,7 +1716,7 @@ class NSparkLabManager:
                 "tool": lab_loop_ext.get("workload_tool", "lab_command_adapter"),
                 "argv": ["--live"],
                 "requests": [
-                    {"id": "short-32", "params": {"n_predict": int(lab_loop_ext.get("n_predict", 32))}},
+                    {"id": req_id, "params": req_params},
                 ],
             },
             "arms": [
@@ -1461,12 +1724,7 @@ class NSparkLabManager:
             ],
             "measurement": {
                 "primary": "decode_tokens_per_second",
-                "metrics": {
-                    "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
-                    "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
-                    "ttft_ms": {"unit": "ms", "better": "lower", "how": "Median prompt evaluation latency before first token (unified: ttft)."},
-                    "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
-                },
+                "metrics": metrics,
                 "protocol": {"repeats": 1, "order": "sequential"},
             },
             "correctness": {
@@ -1498,7 +1756,9 @@ class NSparkLabManager:
             self._changed.notify_all()
 
     def submit_experiment(self, payload: dict) -> dict:
-        purpose = payload.get("purpose", "fast_screening")
+        diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        default_purpose = "diagnostic_profiling" if diagnostic_tests else "fast_screening"
+        purpose = payload.get("purpose", default_purpose)
         if purpose not in {"fast_screening", "diagnostic_profiling", "acceptance_validation"}:
             raise ValueError("Unknown experiment purpose")
         wait = payload.get("wait", True)
@@ -1562,6 +1822,7 @@ class NSparkLabManager:
                     target_id=target_id, team_id=team_id, purpose=purpose, idem_key=idem_key,
                     proposal_id=payload.get("proposal_id") or run_id,
                     hypothesis_id=payload.get("hypothesis_id") or run_id,
+                    diagnostic_tests=[d["id"] for d in diagnostic_tests],
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
                     outcome=None, summary=None, diagnosis_request=None, _instructions=instructions)
@@ -1577,12 +1838,15 @@ class NSparkLabManager:
         purpose, proposal_id, hypothesis_id = (record[k] for k in ("purpose", "proposal_id", "hypothesis_id"))
         lab_loop_ext = dict(payload.get("lab_loop_ext") or {})
         for key in (
-            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts",
-            "min_decode_tps", "model_path", "model_id", "model_ref", "llama_server",
+            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts", "prompt",
+            "stream", "min_decode_tps", "model_path", "model_id", "model_ref", "llama_server",
             "context", "engine_id", "engine_revision", "workload_tool",
         ):
             if key in payload and key not in lab_loop_ext:
                 lab_loop_ext[key] = payload[key]
+        diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        if diagnostic_tests:
+            lab_loop_ext["diagnostic_tests"] = diagnostic_tests
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
         contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
         try:
@@ -2980,6 +3244,21 @@ def make_handler(manager: NSparkLabManager):
                         return
                     if path == "/v1/runs":
                         self._send_json(200, {"runs": manager.list_runs()})
+                        return
+                    if path == "/v1/experiments":
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        inc = (qs.get("include_completed", ["false"])[-1] or "").lower() in ("1", "true", "yes")
+                        role = manager.auth_role(self.headers.get("Authorization", ""))
+                        self._send_json(200, manager.list_experiments(
+                            include_completed=inc,
+                            include_deliveries=(role == "factory"),
+                        ))
+                        return
+                    if path == "/v1/diagnostics":
+                        self._send_json(200, {
+                            "schema": "lab-loop.diagnostics/1",
+                            "optional_diagnostics": manager.list_optional_diagnostics(),
+                        })
                         return
                     if path == "/v1/retries":
                         orig = urllib.parse.parse_qs(parsed.query).get("original_request_id", [None])[-1]
