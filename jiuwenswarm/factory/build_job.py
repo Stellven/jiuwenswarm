@@ -187,12 +187,15 @@ def run(store, task_id, attempt_id, request):
                 phase = record.get('failure_stage', 'preflight')
                 detail = record.get('error', 'Native CPU compilation failed')
                 log = out / f'{phase}.log'
+                summary = ''
                 if log.is_file():
                     with log.open('rb') as stream:
-                        stream.seek(-min(log.stat().st_size, 8000), 2)
+                        summary = next((line.decode(errors='replace').strip() for line in stream
+                                        if b'error:' in line or b'undefined reference' in line), '')[:700]
+                        stream.seek(-min(log.stat().st_size, 2000), 2)
                         detail += '\n' + stream.read().decode(errors='replace')
                 stderr.write_text(detail + '\n')
-                error = dict(code='NATIVE_CPU_BUILD_FAILED', detail=detail[-3000:])
+                error = dict(code='NATIVE_CPU_BUILD_FAILED', detail=detail[:3000], summary=summary)
         else:
             spark = request['target'] == 'spark-gb10'
             engine = Path(__file__).with_name('spark_engine.py') if spark else Path(os.environ.get('FACTORY_BUILD_ENGINE', ENGINE)).resolve()
