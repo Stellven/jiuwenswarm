@@ -228,6 +228,9 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS, *, node=None, summary=Fals
     except ValueError as exc:
         view['capability_evidence_unavailable'] = str(exc)[:300]
     else:
+        runner = (entry.get('qualification_scope') or {}).get('native_runner')
+        if runner:
+            audience_roles = {name: role for name, role in audience_roles.items() if name == runner['operation']}
         if node is not None:
             try:
                 release_kit(declaration, folder, 'checker')
@@ -712,6 +715,7 @@ def _decision_history(host, task_id, graph):
 
 
 def _registration_scope(host, task_id, pin):
+    from jiuwenswarm.ccv2.ccv2 import Host
     from .cc_selection import KIND, PROVENANCE
     record = host.read(task_id, pin['registration'])
     values = record['values']
@@ -721,6 +725,9 @@ def _registration_scope(host, task_id, pin):
     proof = values['qualification']
     scope = {key: proof[key] for key in ('claim_scope', 'runtime_qualified', 'scientific_benefit',
                                         'verification_ids') if key in proof}
+    runner = Host.verified_manifest(host.home / 'ccstore', pin['release']).get('native_runner')
+    if runner:
+        scope['native_runner'] = runner
     from .cc_factory import LEGACY_POLICY, POLICY, actor_kit_transfer_evidence
     from .store import NotFound
     if proof.get('policy_id') in (LEGACY_POLICY, POLICY) and len(proof.get('verification_ids', [])) == 1:

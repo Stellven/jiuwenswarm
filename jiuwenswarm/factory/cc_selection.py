@@ -149,6 +149,19 @@ def resolve(store: Store, task_id, request_id):
     return dict(current, folder=str(bundle), registration=record['obs_id'])
 
 
+def require_selected_runner(ccstore, pin, registration):
+    """A historical selection can only use the runner bound into its registered release."""
+    image = registration['qualification'].get('native_runner_image')
+    if pin.get('native_runner_image') != image:
+        raise ValueError('Selected capsule runner differs from its registration')
+    if image is not None:
+        manifest = Host.verified_manifest(ccstore, pin['release'])
+        operations = registration['capabilities']
+        if (registration['release'] != pin['release'] or len(operations) != 1 or
+                manifest.get('native_runner') != dict(operation=operations[0], image=image)):
+            raise ValueError('Selected capsule runner is not bound to its registered release; requalification required')
+
+
 def main():
     """Return a sealed, qualified release through the scheduler's Factory command."""
     import argparse

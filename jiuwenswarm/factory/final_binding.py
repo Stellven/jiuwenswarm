@@ -188,11 +188,16 @@ def require_for_node(host, task, node, *, purpose, graph=None, document=None):
 
 
 # ---- the dispatch binding ----------------------------------------------------------------------------------
-def release_digest(folder):
-    """Content digest of a capsule folder, as the capsule release pins compute it."""
-    from jiuwenswarm.ccv2.ccv2 import load, release_manifest_bytes, sha, tree_files
+def release_digest(folder, *, ccstore=None):
+    """Use a stored release's verified identity, or hash a catalog source tree."""
+    from jiuwenswarm.ccv2.ccv2 import Host, load, release_manifest_bytes, sha, tree_files
     try:
-        return sha(release_manifest_bytes(load(Path(folder) / 'cc.yaml'), tree_files(folder)))
+        folder = Path(folder).resolve()
+        if ccstore is not None and folder.name == 'bundle' and folder.parent.parent == Path(ccstore).resolve() / 'releases':
+            release = folder.parent.name
+            Host.verified_release(Path(ccstore), release)
+            return release
+        return sha(release_manifest_bytes(load(folder / 'cc.yaml'), tree_files(folder)))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise ValueError(f'Cannot compute the release of {folder} from cc.yaml and its files: {exc}') from exc
 
@@ -227,15 +232,16 @@ def _releases(store, ccs, ccs_roots=None, pins=None):
                 if not pin or not record.get('folder'):
                     raise ValueError('no usable dispatch pin')
                 folder, release = record['folder'], pin
+            declaration, sealed = host.release(release)
+            if pin and Path(folder).resolve() != sealed:
                 try:
                     Path(folder).lstat()
                 except FileNotFoundError:
                     pass  # the sealed release is sufficient after the source is removed
                 else:
-                    found = release_digest(folder)
+                    found = release_digest(folder, ccstore=host.store)
                     if found != pin:
                         raise ValueError(f'found {found}')
-            declaration, _ = host.release(release)
             if declaration['id'] != cc:
                 raise ValueError(f'found capsule {declaration["id"]} in release {release}')
             out[cc] = dict(folder=folder, release=release, version=declaration['version'])
@@ -312,7 +318,9 @@ def output_digest(check):
 
 
 def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
+    from jiuwenswarm.ccv2.ccv2 import Host
     from .contract import load_for_task
+    from .node_contract import require_checker_runner
     from .node_check import (CheckError, _require_active_release, accepted_entries, effective_spec,
                              grouped_entries, outputs_of, reached_stage, tool_entries)
     host, task, graph, node = _context(store, task_id, node_id)
@@ -320,9 +328,12 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     spec = found['check'] or node.get('check') or {'outputs': []}
     releases = _releases(host, _capsules(found.get('final'), spec), ccs_roots, pins)
     entries = tool_entries(spec) if 'ccs' in spec else outputs_of(spec)
-    for tool in dict.fromkeys(entry['verifier'] for entry in entries if entry.get('verifier')):
+    tools = dict.fromkeys(entry['verifier'] for entry in entries if entry.get('verifier'))
+    capsules = Host(host.home / 'ccstore') if tools else None
+    for tool in tools:
         cc, _, capability = tool.rpartition('.')
         _require_active_release(releases[cc]['release'], capability)
+        require_checker_runner(capsules, releases[cc]['release'], capability)
     nodes = {n['node_id']: n for n in graph['nodes']}
     dependencies = []
     for dep in node['depends_on']:

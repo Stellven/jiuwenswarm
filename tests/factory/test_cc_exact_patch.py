@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from jiuwenswarm.ccv2.ccv2 import Host
-from jiuwenswarm.factory import cc_factory, cc_selection, rsi_cc_requests, scheduler_actions
+from jiuwenswarm.ccv2.ccv2 import Host, load
+from jiuwenswarm.factory import cc_exact_patch, cc_factory, cc_selection, rsi_cc_requests, scheduler_actions
 from jiuwenswarm.factory.scheduler import host_record
 from jiuwenswarm.factory.store import Store
 
@@ -144,3 +144,67 @@ def test_exact_patch_repairs_enrolled_operation_error(tmp_path):
         outcome = cc_factory.run_patch_request(store, 'task', request)
         assert outcome['outcome'] == 'experimental_admitted', outcome
         assert cc_selection.resolve(store, 'task', request)['capabilities'] == ['reserve']
+
+
+@pytest.mark.parametrize(('route', 'extra'), [
+    ('ccv2-native-image', {}),
+    ('ccv2-native-image', {'runner_image': None}),
+    ('ccv2-native-image', {'runner_image': 'python:latest'}),
+    ('ccv2-native-image', {'runner_image': '--bad@sha256:' + 'a' * 64}),
+    ('ccv2-fixture', {'runner_image': 'sha256:' + 'a' * 64}),
+    ('ccv2-image', {'runner_image': 'sha256:' + 'a' * 64}),
+])
+def test_runner_image_requires_an_independently_pinned_native_profile(tmp_path, route, extra):
+    source = {'cc': CC, 'parent_release': 'b' * 64, 'check_profile': 'checks'}
+    profile = dict(cc=CC, parent_release=source['parent_release'], operation='reserve', route=route,
+                   regression=dict(inputs={'argument': -1}, parent_outputs={'result': -1}, expected_outputs={'result': 0}),
+                   happy=dict(inputs={'argument': 3}, expected_outputs={'result': 3}), **extra)
+    with Store(tmp_path / 'store') as store:
+        store.create_task(dict(task_id='task', objective='Reject an unsupported runner',
+                               constraints={'cc_factory': {'patch_profiles': {'checks': profile}}}))
+        with pytest.raises(ValueError):
+            cc_exact_patch.profile_for(store, 'task', source)
+
+
+@pytest.mark.parametrize('case', ['handle_input', 'handle_output', 'resource_need', 'effect', 'service', 'image_binding'])
+def test_native_image_profile_rejects_unenrolled_surfaces(tmp_path, case):
+    bundle = tmp_path / 'existing'
+    _bundle(bundle, None)
+    declaration = load(bundle / 'cc.yaml')
+    cap = declaration['capabilities']['reserve']
+    if case == 'handle_input':
+        declaration['defs']['resource'] = {'kind': 'handle', 'optional': True}
+        cap['takes']['extra'] = '$resource'
+    elif case == 'handle_output':
+        cap['gives']['extra'] = 'handle'
+    elif case == 'resource_need':
+        cap['needs'].append('gpu')
+    elif case == 'effect':
+        cap['changes'].append('workspace.write')
+    elif case == 'service':
+        cap['serves'] = {}
+    else:
+        declaration['bindings'][cap['using']]['kind'] = 'image'
+    with pytest.raises(ValueError):
+        cc_exact_patch._route(declaration, bundle, {'operation': 'reserve', 'route': 'ccv2-native-image'},
+                              ['process.exec', 'workspace.write'])
+
+
+@pytest.mark.parametrize('case', ['missing_image', 'different_image', 'missing_container', 'with_network'])
+def test_native_image_qualification_requires_receipts_from_the_enrolled_container(case):
+    runner = 'sha256:' + 'a' * 64
+    row = dict(release='b' * 64, capability='reserve', state='succeeded', completeness='complete',
+               provenance=dict(inputs={'argument': 2}, native_runner_image=runner),
+               effects=dict(assurance='container', enforced=['network_disabled'], granted=['process.exec']),
+               outputs={'result': 2})
+    if case == 'missing_image':
+        del row['provenance']['native_runner_image']
+    elif case == 'different_image':
+        row['provenance']['native_runner_image'] = 'sha256:' + 'c' * 64
+    elif case == 'missing_container':
+        row['effects']['assurance'] = 'trusted_local'
+    else:
+        row['effects']['enforced'] = []
+    with pytest.raises(ValueError):
+        cc_exact_patch._check_receipt(row, row['release'], 'reserve', {'argument': 2}, {'result': 2},
+                                      ['process.exec'], native_runner_image=runner)

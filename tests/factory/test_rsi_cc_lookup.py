@@ -6,12 +6,39 @@ import sqlite3
 import pytest
 import yaml
 
+from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import cc_selection, rsi_cc_lookup, rsi_cc_requests, scheduler, scheduler_actions, scheduler_brief
 from jiuwenswarm.factory.final_binding import release_digest
 from jiuwenswarm.factory.store import NotFound, Store
 from jiuwenswarm.factory.taskgraph import seed_plan
 from test_cc_selection import CC as SELECTED_CC, POLICY, intake, verify
 from test_node_finalize import CC, good_final, planned
+
+
+def test_stored_runner_release_keeps_its_identity_in_lookup_and_dispatch(store):
+    from jiuwenswarm.factory import final_binding
+
+    bundle = scheduler_brief.ccs_root() / 'precision_lab'
+    cc, op, image = 'engine.precision_lab', 'evaluate', 'python@sha256:' + 'a' * 64
+    host = Host(store.home / 'ccstore')
+    plain = host.prepare(bundle)
+    release = host.prepare(bundle, native_runner=(op, image))
+    assert plain != release
+    declaration, folder = host.release(release)
+    pinned = dict(release=release, folder=str(folder))
+    expected = dict(pinned, version=declaration['version'])
+    # This is the catalog root returned by the request registration.
+    assert final_binding._releases(store, [cc], [folder.parent]) == {cc: expected}
+    assert final_binding._releases(store, [cc], pins={cc: expected}) == {cc: expected}
+    with Store.open_readonly(store.home) as reader:
+        row = rsi_cc_lookup._row(reader, cc, 'node_final', 'final', release, None, [op], op, declaration['version'])
+    assert row['release'] == release
+    registration = dict(release=release, capabilities=[op], qualification={'native_runner_image': image})
+    cc_selection.require_selected_runner(host.store, dict(pinned, native_runner_image=image), registration)
+    # Older registrations could record a runner against the same source-only release.
+    with pytest.raises(ValueError, match='requalification'):
+        cc_selection.require_selected_runner(host.store, dict(release=plain, native_runner_image=image),
+                                             dict(registration, release=plain))
 
 
 def test_exact_lookup_uses_live_node_catalog_and_pages_without_writes(planned, tmp_path):

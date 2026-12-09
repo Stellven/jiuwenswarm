@@ -6,7 +6,9 @@ import {
   readFactoryEntry,
 } from '../node_modules/.cache/cockpit-trackb/softwareFactoryNav.mjs';
 import {
+  buildExecutiveSummary,
   buildTrackBArtifactPayload,
+  computeCartridgeBarPcts,
   formatTrackBNavBadge,
   isTrackBRunActive,
   resolveDefaultTrackBApiBase,
@@ -82,4 +84,43 @@ test('Track B nav badge and artifact payload mapping work cleanly offline and on
   assert.equal(payload.kind, 'track_b_artifact');
   assert.equal(payload.filename, 'report.md');
   assert.equal(payload.sha256, 'sha256:abc123');
+
+  const bars = computeCartridgeBarPcts(2640.77, 33.74, 4.62);
+  assert.equal(bars.coldPct, 100);
+  assert.ok(bars.warmPct >= 2 && bars.warmPct < 10);
+  assert.ok(bars.restorePct >= 1 && bars.restorePct < 5);
+  assert.deepEqual(computeCartridgeBarPcts(null, null, null), {
+    coldPct: 0,
+    warmPct: 0,
+    restorePct: 0,
+  });
+
+  const exec = buildExecutiveSummary({
+    run_id: 'par1-11b653',
+    outcome: 'completed',
+    suite_a_results: [
+      { id: 'p1', client_ttft_ms: 155, total_ms: 1200, tokens_generated: 42, decode_tokens_per_second: 36.0 },
+      { id: 'p2', client_ttft_ms: 200, total_ms: 1800, tokens_generated: 64, decode_tokens_per_second: 38.0 },
+    ],
+    cartridge_benchmark: {
+      cold_ttft_ms: 2377.92,
+      warm_ttft_ms: 36.97,
+      restore_ms: 4.2,
+      warm_e2e_incl_restore_ms: 41.17,
+      cold_total_ms: 4500,
+      warm_total_incl_restore_ms: 1900,
+      output_exact_match: true,
+    },
+    guards: {
+      peak_rss_gib: 1.88,
+      max_rss_gib: 12.0,
+      rss_guard_passed: true,
+      deterministic_parity: 'PASS',
+    },
+  });
+  assert.ok(exec.e2eTtftReductionPct > 95);
+  assert.ok(exec.wallReductionPct > 50);
+  assert.ok(exec.memoryHeadroomPct > 80);
+  assert.equal(exec.decodeMaxTps, 38.0);
+  assert.equal(exec.currentWinsCount, 4);
 });

@@ -86,6 +86,15 @@ def checker_tools(node):
                 yield output, row
 
 
+def require_checker_runner(host, release, capability):
+    """Check whether the sealed release permits dispatch of this checker operation."""
+    from jiuwenswarm.ccv2.ccv2 import CCError
+    try:
+        host.native_runner_for(release, capability)
+    except (CCError, OSError) as exc:
+        raise ValueError(f'Checker {capability} cannot run on pinned release {release}: {exc}') from exc
+
+
 def checker_input_path(tool, output, key):
     cc, _, cap = tool.rpartition('.')
     return f'ccs.{cc}.checker.tools.{output}.{cap}.inputs.{key}'
@@ -264,6 +273,8 @@ def cc_problems(node, roots=None):
         try:
             catalog = _catalog.get()
             pin = catalog[3].get(node['node_id'], {}).get(cc) if catalog else None
+            # The fallback below supplies declarations across nodes, not an execution pin for this node.
+            node_pin = pin
             if catalog and pin is None:
                 releases = {parts[cc]['release'] for parts in catalog[3].values() if cc in parts}
                 if len(releases) == 1:
@@ -290,6 +301,8 @@ def cc_problems(node, roots=None):
                 if owner != cc or roles['capabilities'].get(name, {}).get('for') != 'checker':
                     found.append(f'{tool} must be a checker-only capability of {cc}')
                     continue
+                if node_pin:
+                    require_checker_runner(catalog[2], node_pin['release'], name)
                 takes = decl['capabilities'][name].get('takes', {})
                 pinned = row.get('inputs', {}).keys()
                 if pinned & {'checkout', 'diff_path'}:

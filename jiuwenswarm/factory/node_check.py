@@ -3000,6 +3000,7 @@ class NodeChecks:
         if not entry.get('verifier'):
             return None
         from jiuwenswarm.ccv2.ccv2 import Host
+        from .node_contract import candidate_input_problem, require_checker_runner
         cc_id, capability = _split(entry['verifier'])
         host = Host(self.store.home / 'ccstore')
         release = None if releases is None else releases[cc_id]['release']
@@ -3007,6 +3008,7 @@ class NodeChecks:
             if releases is None:
                 release = host.prepare(capsule_folder(cc_id, self.ccs_roots))
             declaration, _ = host.release(release)
+            require_checker_runner(host, release, capability)
         except (ValueError, OSError, yaml.YAMLError) as exc:
             raise ExecutionError(f'Cannot prepare verifier {cc_id}, release {release}: {exc}') from exc
         _require_active_release(release, capability)
@@ -3014,7 +3016,6 @@ class NodeChecks:
             raise ExecutionError(f'Expected capsule {cc_id}, release {release} contains {declaration["id"]}')
         if capability not in declaration['capabilities']:
             raise CheckError(f'{cc_id} has no capability {capability}')
-        from .node_contract import candidate_input_problem
         problem = candidate_input_problem(entry['kind'], entry, declaration)
         if problem:
             raise CheckError(problem)
