@@ -21,6 +21,12 @@ import so_check  # noqa: E402
 import so_probe_harness  # noqa: E402
 import so_security  # noqa: E402
 
+from so_binding import (  # noqa: E402
+    GENERIC_ALIAS_STOP,
+    compute_target_identity,
+    extract_aliases,
+)
+
 GIB = float(so_check.UNIT_BYTES["GiB"])
 DEC_GB = float(so_check.UNIT_BYTES["GB"])
 
@@ -64,20 +70,6 @@ _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 _STRICT_MEM_RE = re.compile(r"^\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$")
-_MODEL_LIKE_RE = re.compile(
-    r"\b([a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*[-_]\d+(?:\.\d+)?[bm](?:[-_][a-z0-9]+)?)\b",
-    re.IGNORECASE,
-)
-_NON_MODEL_STOP = frozenset({
-    "arm64", "x86-64", "linux-arm64", "2-bit", "4-bit", "8-bit", "16-bit",
-    "4k-context", "8k-context", "pp512", "tg32", "tg64",
-})
-_GENERIC_ALIAS_STOP = frozenset({
-    "model", "open", "flash", "base", "chat", "instruct", "spark", "dgx", "next", "test", "target",
-    "on", "the", "for", "and", "with", "one", "nvidia", "meta", "local", "laptop", "pc", "gpu", "cpu",
-    "gb", "tb", "ram", "vram", "gguf", "mxfp4", "nvfp4", "bf16", "fp16", "fp8", "int4", "iq2", "iq3",
-    "xxs", "mopd", "measured", "reported", "env", "hw", "spec", "compact", "generic", "openai", "reference", "full",
-})
 
 
 class Stage0ValidationError(ValueError):
@@ -352,37 +344,6 @@ def check_spec_json(
     })
 
 
-def _extract_aliases(obj_id: str, *, checkpoint: str = "", include_hardware_tokens: bool = False) -> set[str]:
-    """Derive case-insensitive aliases strictly from structured IDs and compound checkpoint tokens."""
-    aliases: set[str] = set()
-    stem = obj_id.split("/", 1)[-1].removesuffix("/target").lower()
-    if not include_hardware_tokens and "-on-" in stem:
-        stem = stem.split("-on-", 1)[0]
-    if stem:
-        aliases.add(stem)
-    parts = [p for p in re.split(r"[-_]", stem) if p]
-    if parts:
-        first = parts[0]
-        if len(first) >= 3 and first not in _GENERIC_ALIAS_STOP and not first.isdigit():
-            aliases.add(first)
-        m_fam = re.match(r"^([a-z]{3,})[0-9]", first)
-        if m_fam and m_fam.group(1) not in _GENERIC_ALIAS_STOP:
-            aliases.add(m_fam.group(1))
-        for k in range(2, len(parts) + 1):
-            cand = "-".join(parts[:k])
-            if len(cand) >= 5 and cand not in _GENERIC_ALIAS_STOP:
-                aliases.add(cand)
-        if include_hardware_tokens:
-            aliases.update(p for p in parts if len(p) >= 3 and not p.isdigit())
-    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{3,}", str(checkpoint or "")):
-        low = tok.lower().strip("._-")
-        if low in _GENERIC_ALIAS_STOP:
-            continue
-        if ("-" in low or "_" in low or any(ch.isdigit() for ch in low)) and not re.fullmatch(r"\d+(?:\.\d+)?[a-z]{1,2}", low):
-            aliases.add(low)
-    return aliases
-
-
 def _scan_yaml_stats(root: pathlib.Path) -> tuple[tuple[str, int, int], ...]:
     """Return sorted ``(rel_posix, st_mtime_ns, st_size)`` matching ``so_check.Workspace`` reads plus ``ontology/``."""
     entries: list[tuple[str, int, int]] = []
@@ -436,6 +397,12 @@ def _scan_harness_stats(onto_dir: pathlib.Path) -> tuple[str | None, tuple[tuple
         return (str(cfg_dir), ((".", -1, -1),))
     items.sort()
     return (str(cfg_dir), tuple(items))
+
+
+def clear_catalog_cache() -> None:
+    """Clear the process-local catalog index cache."""
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE.clear()
 
 
 def get_cached_workspace(onto_dir: pathlib.Path) -> so_check.Workspace | None:
@@ -493,13 +460,13 @@ def build_catalog_index(
             "weight_bytes": round(total_b) if total_b > 0 else None,
             "weight_gib": round(total_b / GIB, 2) if total_b > 0 else None,
             "weight_dec_gb": round(total_b / DEC_GB, 9) if total_b > 0 else None,
-            "architecture_detail": detail, "aliases": _extract_aliases(m["id"]),
+            "architecture_detail": detail, "aliases": extract_aliases(m["id"]),
         }
 
     hardwares = {
         h["id"]: {
             "id": h["id"], "title": h.get("title") or h["id"],
-            "aliases": _extract_aliases(h["id"], include_hardware_tokens=True),
+            "aliases": extract_aliases(h["id"], include_hardware_tokens=True),
             "seam": assess_planner_seam(h["id"], h.get("title", "")),
         }
         for h in workspace.of_kind("hardware")
@@ -537,7 +504,7 @@ def build_catalog_index(
             for hb in h_list
             if {
                 t for t in re.split(r"[-_./]", f"{pathlib.Path(hb['config_name']).stem.lower()}-{(hb.get('server') or {}).get('model_alias', '').lower()}")
-                if len(t) >= 3 and t not in _GENERIC_ALIAS_STOP
+                if len(t) >= 3 and t not in GENERIC_ALIAS_STOP
             } & m_aliases
         ]
         # Pass exact {pool: bytes} dict to so_check.Hardware (NOT raw environment YAML dict!).
@@ -548,7 +515,7 @@ def build_catalog_index(
         hw_obj = so_check.Hardware(hw_doc, exact_alloc) if hw_doc else None
         pool_cap_b = hw_obj.capacity(default_pool) if (hw_obj and default_pool in hw_obj.pools) else pool_alloc_b
         seam = h_info["seam"] if h_info else assess_planner_seam(given["hardware"])
-        targets.append({
+        target_entry: dict[str, Any] = {
             "id": sp["id"], "title": sp.get("title") or sp["id"],
             "model": given["model"], "model_title": m_info["title"] if m_info else given["model"],
             "model_weight_bytes": m_info["weight_bytes"] if m_info else None,
@@ -565,9 +532,11 @@ def build_catalog_index(
             "checkpoint": str(ckpt) if isinstance(ckpt, str) else "",
             "profile": seam["profile"], "planner_compatible": seam["planner_compatible"], "planner_seam": seam,
             "matching_harnesses": matched_h,
-            "aliases": _extract_aliases(sp["id"], checkpoint=str(ckpt or "")) | m_aliases,
+            "aliases": extract_aliases(sp["id"], checkpoint=str(ckpt or "")) | m_aliases,
             "doc": sp, "diag": diag,
-        })
+        }
+        target_entry["identity"] = compute_target_identity(target_entry)
+        targets.append(target_entry)
 
     result = {
         "targets": targets, "targets_by_id": {t["id"]: t for t in targets},
@@ -593,57 +562,6 @@ def list_public_targets(onto_dir: pathlib.Path, *, catalog: dict[str, Any] | Non
         "spills_to_storage", "blocking_gaps", "conclusion", "profile", "planner_compatible", "matching_harnesses",
     )
     return so_security.scrub_host_info([{k: t[k] for k in keys} for t in idx["targets"]])
-
-
-def _score_aliases(text: str, aliases: set[str]) -> tuple[int, list[str]]:
-    low = text.lower()
-    hits = [al for al in sorted(aliases, key=len, reverse=True) if re.search(rf"(?<![a-z0-9]){re.escape(al)}(?![a-z0-9])", low)]
-    return sum(len(h) for h in hits), hits
-
-
-def resolve_target(
-    raw_text: str,
-    hints: dict[str, Any],
-    answers: dict[str, Any],
-    catalog: dict[str, Any],
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[str]]:
-    explicit_tid = answers.get("select_target") or hints.get("target")
-    if explicit_tid:
-        found = catalog["targets_by_id"].get(str(explicit_tid))
-        return (found, [], []) if found else (None, [], [str(explicit_tid)])
-
-    model_hint = hints.get("model")
-    search = f"{model_hint or ''} {raw_text}".strip()
-    scored: list[tuple[int, dict[str, Any], list[str]]] = []
-    matched_aliases: set[str] = set()
-    for t in catalog["targets"]:
-        sc, hits = _score_aliases(search, t["aliases"])
-        if sc > 0:
-            hw = catalog["hardwares"].get(t["hardware"])
-            if hw:
-                sc += _score_aliases(search, hw["aliases"])[0]
-            scored.append((sc, t, hits))
-            matched_aliases.update(hits)
-    scored.sort(key=lambda x: x[0], reverse=True)
-    if scored:
-        top = scored[0][0]
-        group = [t for sc, t, _ in scored if sc == top or (sc >= top * 0.8 and t["model"] != scored[0][1]["model"])]
-        return (group[0], [], []) if len(group) == 1 else (None, group, [])
-
-    if model_hint:
-        return None, [], [str(model_hint)]
-
-    all_aliases = set().union(*(m["aliases"] for m in catalog["models"].values())) if catalog["models"] else set()
-    unknown: list[str] = []
-    for mm in _MODEL_LIKE_RE.finditer(raw_text):
-        tok = mm.group(1).lower()
-        if tok in _NON_MODEL_STOP or re.fullmatch(r"\d+(?:\.\d+)?[bm]", tok):
-            continue
-        parts = set(re.split(r"[-_.]", tok))
-        if tok not in all_aliases and not (parts & all_aliases) and not (parts & matched_aliases):
-            if mm.group(1) not in unknown:
-                unknown.append(mm.group(1))
-    return None, [], unknown
 
 
 def _extract_prompt_token_counts(workload_text: str) -> list[int]:

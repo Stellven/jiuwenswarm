@@ -118,6 +118,119 @@ def _collect_cli_resources(args, ground):
     return docs, datasets, code_dir
 
 
+_SO_BINDING_CACHE = {}
+
+
+def _load_so_binding():
+    import importlib.util
+    path = (SKILL_ROOT.parent / 'tools' / 'so_binding.py').resolve()
+    if not path.is_file():
+        raise RuntimeError('Unable to load sibling tools/so_binding.py for target binding validation')
+    cached = _SO_BINDING_CACHE.get(path)
+    if cached is not None:
+        return cached
+    mod_name = f'_intent_compile_so_binding_{hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]}'
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError('Unable to initialize tools/so_binding.py module spec')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    _SO_BINDING_CACHE[path] = mod
+    return mod
+
+
+def _extract_request_intent_text(raw):
+    if isinstance(raw, str):
+        return raw.strip()
+    if not isinstance(raw, dict):
+        return ''
+    parts = []
+
+    def append_field(val, keys=('name', 'id')):
+        if isinstance(val, str):
+            parts.append(val)
+        elif isinstance(val, dict):
+            for k in keys:
+                if isinstance(val.get(k), str):
+                    parts.append(val[k])
+
+    intent = raw.get('intent')
+    if isinstance(intent, dict):
+        if isinstance(intent.get('goal'), str):
+            parts.append(intent['goal'])
+        outcomes = intent.get('desired_outcomes')
+        if isinstance(outcomes, list):
+            parts.extend(o for o in outcomes if isinstance(o, str))
+    for key in ('description', 'objective'):
+        if isinstance(raw.get(key), str):
+            parts.append(raw[key])
+    for parent_key in ('subject', 'target'):
+        parent = raw.get(parent_key)
+        if isinstance(parent, dict):
+            append_field(parent.get('model'), ('name', 'checkpoint', 'pack', 'id'))
+            append_field(parent.get('machine'))
+            append_field(parent.get('hardware'))
+    return '; '.join(p.strip() for p in parts if p and p.strip())
+
+
+def _extract_structured_model_hint(raw):
+    if not isinstance(raw, dict):
+        return ''
+    for parent_key in ('subject', 'target'):
+        parent = raw.get(parent_key)
+        if not isinstance(parent, dict):
+            continue
+        model = parent.get('model')
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        if isinstance(model, dict):
+            for key in ('name', 'id'):
+                val = model.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ''
+
+
+def _resolve_target_binding(args, raw, ws, ground):
+    """Resolve target spec and fail closed with a typed clarification dict on any model/pack mismatch."""
+    explicit_tid = args.target
+    if not explicit_tid and isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
+        explicit_tid = (raw.get('anchors') or {}).get('target_spec')
+
+    if explicit_tid and explicit_tid not in ws.objects:
+        raise ground.PreflightError(f'unknown target {explicit_tid}')
+
+    so_binding = _load_so_binding()
+    catalog = so_binding.build_binding_catalog(ws)
+    if explicit_tid and explicit_tid not in catalog['targets_by_id']:
+        return explicit_tid, None
+
+    req_text = _extract_request_intent_text(raw)
+    hints = {}
+    if explicit_tid:
+        hints['target'] = explicit_tid
+    model_hint = _extract_structured_model_hint(raw)
+    if model_hint:
+        hints['model'] = model_hint
+    res = so_binding.resolve_target_binding(
+        req_text,
+        hints,
+        {},
+        catalog,
+        default_target_id=None if explicit_tid else DEFAULT_TARGET,
+    )
+    clarification = res.to_clarification()
+    if clarification is not None:
+        return None, clarification
+    assert res.target is not None
+    return res.target['id'], None
+
+
 def cmd_ground(args):
     import ground_core as ground
 
@@ -165,16 +278,11 @@ def cmd_ground(args):
 
         ground.check_request_prose(raw)
 
-        # Resolve target: explicit --target > anchors.target_spec > DEFAULT_TARGET
-        if args.target:
-            target_id = args.target
-        elif isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
-            target_id = (raw.get('anchors') or {}).get('target_spec') or DEFAULT_TARGET
-        else:
-            target_id = DEFAULT_TARGET
+        target_id, clarification = _resolve_target_binding(args, raw, ws, ground)
+        if clarification is not None:
+            print(json.dumps(clarification, indent=2, ensure_ascii=False), file=sys.stderr)
+            return 2
 
-        if target_id not in ws.objects:
-            raise ground.PreflightError(f'unknown target {target_id}')
         target_obj = ws.objects[target_id]
 
         # Merge declared/discovered resources with CLI flags
@@ -604,8 +712,9 @@ def cmd_review_brief(args):
 
 
 def main():
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8')
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     default_onto = str(find_default_ontology())
 
     ap = argparse.ArgumentParser(

@@ -32,6 +32,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import so_advisor  # noqa: E402
+import so_binding  # noqa: E402
 import so_catalog  # noqa: E402
 import so_check  # noqa: E402
 import so_extract  # noqa: E402
@@ -51,6 +52,7 @@ from so_catalog import (  # noqa: E402, F401
     build_catalog_index,
     byte_quantity_to_bytes,
     check_spec_json,
+    clear_catalog_cache,
     default_ontology_root,
     detect_harness_conflicts,
     dump_yaml,
@@ -100,9 +102,7 @@ class _QuestionContext:
     zh: bool
     answers: dict[str, Any]
     host_paths: list[str]
-    chosen_target: dict[str, Any] | None
-    target_candidates: list[dict[str, Any]]
-    unknown_tokens: list[str]
+    resolution: so_binding.TargetResolution
     catalog: dict[str, Any]
     bare_items: list[dict[str, Any]]
     conflicts: list[dict[str, Any]]
@@ -285,7 +285,7 @@ def _build_probed_facts(
 
 
 def _collect_target_questions(qctx: _QuestionContext, add: Callable[[dict[str, Any], str], None]) -> None:
-    target = qctx.chosen_target
+    target = qctx.resolution.target
     if target is None:
         return
     zh, answers = qctx.zh, qctx.answers
@@ -360,8 +360,31 @@ def _collect_target_questions(qctx: _QuestionContext, add: Callable[[dict[str, A
             }, "unset_quality_threshold")
 
 
+def build_binding_mismatch_question(mismatch: dict[str, Any], *, zh: bool = False) -> dict[str, Any]:
+    """Build a blocking Stage-0 typed clarification card for a model or pack binding mismatch."""
+    exact = [b for b in mismatch["possible_bindings"] if b.get("exact_match")]
+    rec_id = exact[0]["target_id"] if len(exact) == 1 else None
+    exact_opts = [
+        {"id": b["target_id"], "label": f"{b['model_title']} ({', '.join(b['packs']) or 'unspecified'})" + (f" on {b['hardware_title']}" if b.get("hardware_title") else ""), "recommended": bool(rec_id and b["target_id"] == rec_id)}
+        for b in exact
+    ]
+    prompt = (
+        f"目标 '{mismatch['target_id']}' 与输入意图指定的模型/权重包不匹配，锁定前需要精确绑定或澄清："
+        if zh else f"Target '{mismatch['target_id']}' mismatches written model/pack intent; exact binding or clarification required:"
+    )
+    return {
+        "id": "select_target", "kind": "model_pack_mismatch", "mismatch_kind": mismatch["kind"],
+        "impact": 98, "blocking": True, "recommended_option_id": rec_id, "prompt": prompt, "detail": mismatch["detail"],
+        "ambiguous_fields": list(mismatch["ambiguous_fields"]),
+        "requested_model": ", ".join(mismatch["requested_models"]) or None, "requested_pack": ", ".join(mismatch["requested_packs"]) or None,
+        "requested_models": list(mismatch["requested_models"]), "requested_packs": list(mismatch["requested_packs"]),
+        "mismatched_target_id": mismatch["target_id"], "target_model": mismatch["target_model"], "target_packs": list(mismatch["target_packs"]),
+        "possible_bindings": copy.deepcopy(mismatch["possible_bindings"]), "options": exact_opts,
+    }
+
+
 def _collect_questions(qctx: _QuestionContext) -> tuple[list[dict[str, Any]], int, str | None, list[dict[str, Any]]]:
-    zh, answers, target = qctx.zh, qctx.answers, qctx.chosen_target
+    zh, answers, res, target = qctx.zh, qctx.answers, qctx.resolution, qctx.resolution.target
     qs: list[dict[str, Any]] = []
     blocked: str | None = None
     open_policy: list[dict[str, Any]] = []
@@ -378,24 +401,29 @@ def _collect_questions(qctx: _QuestionContext) -> tuple[list[dict[str, Any]], in
             "detail": "Remove absolute local paths and supply files via resource attachments or local://<id>.", "options": [],
         }, "host_path_in_prose")
 
-    if target is None:
+    if res.status == "mismatch":
+        assert res.mismatch is not None
+        q_mm = build_binding_mismatch_question(res.mismatch, zh=zh)
+        add(q_mm, "model_pack_mismatch")
+        if not q_mm["options"]:
+            open_policy.append(EXTERNAL_MODEL_POLICY_QUESTION)
+    elif res.status == "ambiguous":
+        add({
+            "id": "select_target", "kind": "model_select", "impact": 95, "blocking": True,
+            "recommended_option_id": res.candidates[0]["id"] if res.candidates else None,
+            "prompt": "匹配到多个本地目标，请选择：" if zh else "Multiple local catalog targets match; select one:",
+            "detail": "Offline local catalog resolution only.",
+            "options": [{"id": t["id"], "label": f"{t['model_title']} on {t['hardware_title']}", "recommended": i == 0} for i, t in enumerate(res.candidates)],
+        }, "ambiguous_target")
+    elif res.status == "unknown":
         open_policy.append(EXTERNAL_MODEL_POLICY_QUESTION)
-        if qctx.target_candidates:
-            add({
-                "id": "select_target", "kind": "model_select", "impact": 95, "blocking": True,
-                "recommended_option_id": qctx.target_candidates[0]["id"],
-                "prompt": "匹配到多个本地目标，请选择：" if zh else "Multiple local catalog targets match; select one:",
-                "detail": "Offline local catalog resolution only.",
-                "options": [{"id": t["id"], "label": f"{t['model_title']} on {t['hardware_title']}", "recommended": i == 0} for i, t in enumerate(qctx.target_candidates)],
-            }, "ambiguous_target")
-        else:
-            unk = ", ".join(qctx.unknown_tokens) if qctx.unknown_tokens else "(unspecified)"
-            add({
-                "id": "select_target", "kind": "unknown_model", "impact": 95, "blocking": True, "recommended_option_id": None,
-                "prompt": f"本地目录未找到模型 {unk}（未编造权重或 SHA）。" if zh else f"Model {unk} not found in local catalog (zero bytes/SHAs fabricated).",
-                "detail": "Select a supported local catalog target. Tracked open question: external hub resolution security policy.",
-                "options": [{"id": t["id"], "label": f"{t['model_title']} on {t['hardware_title']}", "recommended": False} for t in qctx.catalog["targets"]],
-            }, "unknown_model")
+        unk = ", ".join(res.unknown_models) if res.unknown_models else "(unspecified)"
+        add({
+            "id": "select_target", "kind": "unknown_model", "impact": 95, "blocking": True, "recommended_option_id": None,
+            "prompt": f"本地目录未找到模型 {unk}（未编造权重或 SHA）。" if zh else f"Model {unk} not found in local catalog (zero bytes/SHAs fabricated).",
+            "detail": "Select a supported local catalog target. Tracked open question: external hub resolution security policy.",
+            "options": [{"id": t["id"], "label": f"{t['model_title']} on {t['hardware_title']}", "recommended": False} for t in qctx.catalog["targets"]],
+        }, "unknown_model")
 
     for idx_b, bi in enumerate(qctx.bare_items):
         qid = "unit_basis" if idx_b == 0 else f"unit_basis_{idx_b}"
@@ -590,7 +618,8 @@ def build_stage0_plan(
         raise Stage0ValidationError(rev_reason, path="hints.engine_revision", code="invalid_revision")
 
     catalog = catalog if catalog is not None else build_catalog_index(base_onto)
-    chosen_target, target_candidates, unknown_tokens = so_catalog.resolve_target(raw_text, hints, clean_answers, catalog)
+    resolution = so_binding.resolve_target_binding(raw_text, hints, clean_answers, catalog)
+    chosen_target = resolution.target
     harness_req = so_extract.pick_item(items, "harness_requested")
     harness = _select_harness(harness_toml, hints, catalog, harness_req, chosen_target)
 
@@ -698,8 +727,7 @@ def build_stage0_plan(
 
     questions, total_blocking, blocked_reason, open_policy = _collect_questions(_QuestionContext(
         zh=zh, answers=clean_answers, host_paths=host_paths,
-        chosen_target=chosen_target, target_candidates=target_candidates,
-        unknown_tokens=unknown_tokens, catalog=catalog, bare_items=bare_items,
+        resolution=resolution, catalog=catalog, bare_items=bare_items,
         conflicts=conflicts, advisor_options=advisor_options,
         need_advisor_confirmation=(selected_adv is None and not direct_complete),
         eff_streaming=eff_stream, eff_mem=eff_mem, eff_ctx=eff_ctx,
@@ -748,7 +776,8 @@ def build_stage0_plan(
             "default_pool": default_pool,
             "engine": {"name": DEFAULT_ENGINE_NAME, "repository": eff_repo, "revision": eff_rev},
             "harness": harness, "harness_applied": use_harness,
-            "unknown_model_tokens": unknown_tokens,
+            "unknown_model_tokens": resolution.unknown_models,
+            "binding_mismatch": resolution.mismatch,
             "misfits": copy.deepcopy(chosen_target["misfits"]) if chosen_target else [],
             "probed_facts": probed_facts, "planner_seam": seam,
         },

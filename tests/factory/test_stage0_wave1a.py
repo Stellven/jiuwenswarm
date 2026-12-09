@@ -29,6 +29,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import so_advisor  # type: ignore[import-not-found]
+import so_catalog  # type: ignore[import-not-found]
 import so_check  # type: ignore[import-not-found]
 import so_probe_harness  # type: ignore[import-not-found]
 import so_security  # type: ignore[import-not-found]
@@ -91,7 +92,16 @@ def _smoke_deliver_decision(req_id: str) -> dict:
     }
 
 
-def test_harness_toml_parse_set_scoping_and_so_check_non_mutating(monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture
+def cold_catalog_cache():
+    so_catalog.clear_catalog_cache()
+    yield
+    so_catalog.clear_catalog_cache()
+
+
+def test_harness_toml_parse_set_scoping_and_so_check_non_mutating(
+    monkeypatch: pytest.MonkeyPatch, cold_catalog_cache
+):
     hb = so_probe_harness.probe_ifbench_file(REPO_ROOT / "benchmarks/ifbench/configs/mimo-mxfp4-compact.toml")
     assert hb["server"]["context_length"] == 8192
     assert hb["primary_perf"]["name"] == "pp512_tg32"

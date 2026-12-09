@@ -95,7 +95,9 @@ _GENERIC_IDENTITY_NAMES = frozenset({
 # quality_threshold are NOT listed here so identity tokens in prose are still scrubbed.
 _PROTECTED_VALUE_KEYS = frozenset({
     "id", "plan_id", "session_id", "task_id", "slug", "schema", "kind", "state", "blocked_reason",
-    "target", "target_spec", "spec_id", "select_target", "model", "hardware", "environment",
+    "target", "target_id", "target_spec", "spec_id", "select_target",
+    "mismatched_target_id", "target_model", "mismatch_kind", "ambiguous_fields",
+    "model", "hardware", "environment",
     "pool", "default_pool", "pool_kind", "profile", "mode", "freedom", "safety_bar",
     "unit", "unit_basis", "memory_candidate", "memory_limit", "context_length",
     "status", "resolution", "provenance_class", "source_ref", "repository", "engine_repo",
