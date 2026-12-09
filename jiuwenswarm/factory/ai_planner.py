@@ -63,10 +63,16 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
    - Use parts to connect each resolved part in selection.cc_resolution.resolved (or chosen open_means_candidates node_type/unit when selection.open_means is true) to its execution step.
    - kind must be one of inspect, investigate, integrate, merge, build, tune, deliver.
    - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at building and delivery. NEVER emit measure, accept, report, or decide steps, and NEVER add any benchmarking, paired-trial, smoke-test, or acceptance verification step after build or deliver. Leave all runtime benchmarking, baseline calibration (N-baseline), and acceptance verification (O4-O10) to factory.lab_manager, lab_agent, and the verifier after deliver hands off lab_request and contract.json.
-   - Independent multi-branch & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager). Independent candidate branches may share upstream inspect (engine + weight inspection) and even reuse the same CC across treatments, each ending in its own deliver_<variant> node that references only its own branch output (no forced merge across independent branches). Source-producing branches may deliver directly via integrate -> deliver (carrying diff + pinned base + any branch weight-pack output such as converted_pack/compiled_pack) without adding build_candidate, since Lab builds the candidate image. Optionally set "branch": "<variant_id>" on isolated variant edit steps so Scheduler and TLC use per-worktree locks (checkout:<variant_id>) instead of the default shared checkout lock.
+   - Independent multi-branch, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
+     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node (Lab builds the candidate image).
+     * Independent multi-lane delivery (e.g. 2 or 4 source candidates): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
+     * Multi-pack routes without source edits (selection.no_code_change=true with staged_packs): inspect_engine -> per-pack investigate check (using factory.engine_inspector) -> per-pack deliver_<pack> (with "pack" and "arm"), zero source-writing nodes, keeping the reference pack separate.
+     * Carry stock_report_ref / shared_stock_policy and preserve default-on + independent opt-out rules declared in the contract.
    - Typical structures (3-9 steps):
+     * Single sequential source lane: inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver (arm="candidate").
      * Single packaged candidate: inspect_engine -> optional preflight -> integrate_<part> -> combine (only when >=2 diffs converge) -> build_candidate -> deliver.
      * Independent source candidates: inspect_engine -> [integrate_a (branch="variant_a") -> deliver_a, integrate_b (branch="variant_b") -> deliver_b] (each deliver is a terminal leaf handing off directly to factory.lab_manager).
+     * Multi-pack comparison routes: inspect_engine -> [verify_pack_a -> deliver_a (pack="...", arm="..."), verify_pack_b -> deliver_b, verify_pack_c -> deliver_c].
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults."""
 
@@ -757,6 +763,203 @@ async def _run_synthesis_rounds(
     return run.status
 
 
+def _producer_consumer_versions(task_input: dict, compiler_version: str | None = None) -> tuple[dict, dict]:
+    """Return structured ``(producer, consumer)`` version descriptors for Planner handoff receipts (#133/#138)."""
+    contract_meta = (task_input.get('contract') or {}) if isinstance(task_input, dict) else {}
+    basis = (task_input.get('basis') or {}) if isinstance(task_input, dict) else {}
+    written_by = basis.get('written_by') if isinstance(basis.get('written_by'), dict) else {}
+    producer = {
+        'component': str(written_by.get('agent') or 'intent_compiler'),
+        'schema': str(task_input.get('schema') or req.FORMAT) if isinstance(task_input, dict) else req.FORMAT,
+        'contract_version': contract_meta.get('version', 1),
+        'assembler': str(written_by.get('assembler') or 'unknown'),
+    }
+    consumer = {
+        'component': 'planner',
+        'planner': PLANNER,
+        'plan_ir_schema': plan_ir.FORMAT,
+        'compiler_version': compiler_version or planner_versions.BUILTIN,
+        'target_consumer': 'scheduler',
+        'handoff_schema': 'factory.scheduler-handoff/2',
+    }
+    return producer, consumer
+
+
+def admit_contract(
+    task_input,
+    *,
+    expected_contract_digest: str | None = None,
+    raw_contract_yaml: str | bytes | None = None,
+    compiler_version: str | None = None,
+) -> dict:
+    """Validate and admit an ``intent.contract/2`` artifact at the Intent Compiler -> Planner boundary (#133/#146).
+
+    Returns ``{"admitted": True, ...}`` on success or a typed refusal
+    ``{"admitted": False, "state": "blocked", "format": "factory.planner-refusal/1", ...}``
+    citing the exact originating contract field, expected vs observed values, digest, and ``next_owner``.
+    """
+    digests = req.contract_digest(task_input, raw_yaml=raw_contract_yaml) if isinstance(task_input, dict) else {
+        'digest': _sha(raw_contract_yaml or ''),
+        'canonical_sha256': None,
+        'raw_sha256': _sha(raw_contract_yaml) if raw_contract_yaml is not None else None,
+    }
+    cid = req.input_id(task_input) if isinstance(task_input, dict) else None
+    c_meta = (task_input.get('contract') or {}) if isinstance(task_input, dict) else {}
+    producer, consumer = _producer_consumer_versions(task_input if isinstance(task_input, dict) else {}, compiler_version)
+
+    schema_probs = req.problems(task_input)
+    grounding_probs = req.grounding_problems(
+        task_input,
+        expected_digest=expected_contract_digest,
+        raw_yaml=raw_contract_yaml,
+    ) if isinstance(task_input, dict) else []
+
+    reasons: list[dict] = []
+    seen_field_reason: set[tuple[str, str]] = set()
+    for gp in grounding_probs:
+        key = (str(gp.get('field') or ''), str(gp.get('reason') or ''))
+        if key not in seen_field_reason:
+            seen_field_reason.add(key)
+            reasons.append(gp)
+    for sp in schema_probs:
+        field_part, sep, msg_part = sp.partition(':')
+        field_clean = field_part.strip().replace('/', '.') if sep else '(top)'
+        msg_clean = msg_part.strip() if sep else sp
+        if any(r.get('field') == field_clean and msg_clean in str(r.get('reason') or '') for r in reasons):
+            continue
+        code = 'missing_required_field' if 'is a required property' in msg_clean or 'is required' in msg_clean else 'schema_validation_error'
+        reasons.append({
+            'code': code,
+            'field': field_clean,
+            'component': 'planner',
+            'stage': 'contract_admission',
+            'expected': 'valid intent.contract/2 contract field',
+            'observed': msg_clean,
+            'reason': msg_clean,
+            'next_owner': 'intent_compiler',
+            'issue_ref': '#134',
+        })
+
+    if reasons:
+        problem_strings = [f"{r['field']}: [{r['code']}] {r['reason']}" for r in reasons]
+        return {
+            'admitted': False,
+            'state': 'blocked',
+            'format': 'factory.planner-refusal/1',
+            'component': 'planner',
+            'stage': 'contract_admission',
+            'contract_id': cid,
+            'contract_schema': producer['schema'],
+            'contract_version': producer['contract_version'],
+            'contract_digest': digests['digest'],
+            'canonical_digest': digests['canonical_sha256'],
+            'producer': producer,
+            'consumer': consumer,
+            'next_owner': reasons[0].get('next_owner', 'intent_compiler'),
+            'next_issue': reasons[0].get('issue_ref', '#134'),
+            'reasons': reasons,
+            'problems': problem_strings,
+        }
+
+    dinfo = req.delivery_info(task_input)
+    pinfo = req.pack_info(task_input)
+    prov = req.provenance_info(task_input)
+    return {
+        'admitted': True,
+        'state': 'admitted',
+        'contract_id': cid,
+        'contract_schema': producer['schema'],
+        'contract_version': producer['contract_version'],
+        'contract_digest': digests['digest'],
+        'canonical_digest': digests['canonical_sha256'],
+        'producer': producer,
+        'consumer': consumer,
+        'delivery': dinfo,
+        'model_pack': pinfo,
+        'provenance': prov,
+        'defaults_applied': list(dinfo['defaults_applied']),
+    }
+
+
+def _delivery_routes_from_compiled(norm_ir: dict, compiled: dict, task_input: dict) -> list[dict]:
+    """Build per-delivery route descriptors (candidate arm, pack, source outputs, stock/parent references)."""
+    nodes = (compiled.get('node_contracts') or {}).get('nodes') or []
+    by_id = {n['node_id']: n for n in nodes}
+    steps_by_id = {
+        s['id']: s for s in (norm_ir.get('steps') or [])
+        if isinstance(s, dict) and isinstance(s.get('id'), str)
+    }
+    pinfo = req.pack_info(task_input)
+    prov = req.provenance_info(task_input)
+    dinfo = req.delivery_info(task_input)
+    staged_by_id = {p['pack_id']: p for p in pinfo['staged_packs'] if p.get('pack_id')}
+    cand_arms = list(prov['comparison_policy'].get('candidate_arms') or [])
+    deliver_nodes = [n for n in nodes if n.get('kind') == 'deliver']
+    routes: list[dict] = []
+    for idx, dnode in enumerate(deliver_nodes):
+        did = dnode['node_id']
+        dstep = steps_by_id.get(did) or {}
+        arm_id = str(dstep.get('arm') or '').strip()
+        if not arm_id and len(deliver_nodes) == 1 and len(cand_arms) == 1:
+            arm_id = cand_arms[0]
+        elif not arm_id and idx < len(cand_arms):
+            arm_id = cand_arms[idx]
+        pack_id = str(dstep.get('pack') or '').strip()
+        pack_obj = staged_by_id.get(pack_id) if pack_id else None
+        if pack_obj is None and arm_id:
+            pack_obj = next((p for p in pinfo['staged_packs'] if p.get('arm') == arm_id), None)
+            if pack_obj and not pack_id:
+                pack_id = pack_obj['pack_id']
+        if not pack_id:
+            pack_id = pinfo['pack_id']
+        # Collect ordered ancestor builders feeding this delivery
+        anc: list[str] = []
+        visited: set[str] = set()
+        def _walk(nid: str) -> None:
+            for p in (by_id.get(nid) or {}).get('predecessors', []):
+                if p not in visited:
+                    visited.add(p)
+                    _walk(p)
+                    anc.append(p)
+        _walk(did)
+        source_builders = [
+            {
+                'node_id': nid,
+                'ccs': [c['cc'] for c in (by_id[nid].get('ccs') or [])],
+                'inputs': [i['from'] for i in (by_id[nid].get('inputs') or [])],
+                'outputs': [o['name'] for o in (by_id[nid].get('outputs') or [])],
+            }
+            for nid in anc
+            if (by_id.get(nid) or {}).get('kind') == 'integrate'
+        ]
+        routes.append({
+            'deliver_node_id': did,
+            'candidate_id': str(dstep.get('candidate_id') or arm_id or dnode.get('branch') or did),
+            'arm': arm_id or None,
+            'branch': dnode.get('branch'),
+            'delivery_mode': 'source_only' if dinfo['source_only'] else ('source_only' if any(
+                '.' in str(i.get('from', '')) and any(
+                    o['name'] == i['from'].partition('.')[2] and o['kind'] == 'diff'
+                    for o in (by_id.get(i['from'].partition('.')[0]) or {}).get('outputs', [])
+                )
+                for i in dnode.get('inputs', [])
+            ) else 'built'),
+            'pack_id': pack_id or None,
+            'pack_recipe': (pack_obj or {}).get('recipe') or pinfo['quant'] or None,
+            'pack_manifest_sha256': (pack_obj or {}).get('manifest_sha256') or pinfo['manifest_sha256'],
+            'outputs': [
+                {'name': o['name'], 'kind': o['kind'], 'required': bool(o.get('required', True))}
+                for o in dnode.get('outputs', [])
+            ],
+            'inputs': [i['from'] for i in dnode.get('inputs', [])],
+            'source_builders': source_builders,
+            'stock_arm': prov['comparison_policy'].get('stock_arm'),
+            'parent_arm': prov['comparison_policy'].get('parent_arm'),
+            'cross_quant_reference_arm': prov['comparison_policy'].get('cross_quant_reference_arm'),
+        })
+    return routes
+
+
 async def synthesize(
     task_input,
     directory,
@@ -769,6 +972,8 @@ async def synthesize(
     initial_feedback: dict | None = None,
     capsule_advice: list[dict] | None = None,
     compiler_version: str | None = None,
+    expected_contract_digest: str | None = None,
+    raw_contract_yaml: str | bytes | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
     invoke = invoke or default_model_invoke()
@@ -777,21 +982,78 @@ async def synthesize(
     run = PlanningRun(directory)
     run.directory.mkdir(parents=True, exist_ok=True)
     plan_id = run.directory.name
-    _write(run.directory / 'task_input.yaml', req.dump_yaml(task_input))
-    found = req.problems(task_input)
-    if found:
+    yaml_text = (
+        raw_contract_yaml.decode('utf-8')
+        if isinstance(raw_contract_yaml, bytes)
+        else (raw_contract_yaml if isinstance(raw_contract_yaml, str) else req.dump_yaml(task_input))
+    )
+    _write(run.directory / 'task_input.yaml', yaml_text)
+    admission = admit_contract(
+        task_input,
+        expected_contract_digest=expected_contract_digest,
+        raw_contract_yaml=raw_contract_yaml,
+        compiler_version=compiler_version,
+    )
+    if not admission['admitted']:
+        found = admission['problems']
+        refusal_doc = dict(
+            admission,
+            planner_run_id=plan_id,
+            intent_run_id=intent_run_id,
+            last_durable_evidence={
+                'file': 'task_input.yaml',
+                'sha256': _sha((run.directory / 'task_input.yaml').read_bytes()),
+            },
+        )
+        handoff_doc = {
+            'format': 'factory.planner-handoff-report/1',
+            'state': 'blocked',
+            'graph_id': plan_id,
+            'plan_ir_schema': plan_ir.FORMAT,
+            'contract': {
+                'id': admission.get('contract_id'),
+                'schema': admission.get('contract_schema'),
+                'version': admission.get('contract_version'),
+                'digest': admission.get('contract_digest'),
+                'canonical_digest': admission.get('canonical_digest'),
+            },
+            'producer': admission['producer'],
+            'consumer': admission['consumer'],
+            'next_owner': admission['next_owner'],
+            'next_issue': admission['next_issue'],
+            'refusal': refusal_doc,
+        }
+        _write(run.directory / 'refusal.json', refusal_doc)
+        _write(run.directory / 'handoff.json', handoff_doc)
         footage.append_event(
             run.directory,
             'planner',
             'planner.terminated',
             intent_run_id=intent_run_id,
             planner_run_id=plan_id,
+            task_id=admission.get('contract_id'),
+            contract_digest=admission.get('contract_digest'),
             outcome='rejected',
             state='rejected',
+            handoff_state='blocked',
+            next_owner=admission['next_owner'],
+            next_issue=admission['next_issue'],
+            refusal=refusal_doc,
             error='Invalid TaskInput',
             problems=found,
         )
-        run.update(state='rejected', error='Invalid TaskInput', problems=found, finished=time.time())
+        run.update(
+            state='rejected',
+            handoff_state='blocked',
+            error='Invalid TaskInput',
+            problems=found,
+            refusal=refusal_doc,
+            contract_digest=admission.get('contract_digest'),
+            next_owner=admission['next_owner'],
+            next_issue=admission['next_issue'],
+            handoff_path=str(run.directory / 'handoff.json'),
+            finished=time.time(),
+        )
         return run.status
     try:
         _, jar = tla_check.tools()
@@ -813,11 +1075,13 @@ async def synthesize(
     cc_root_str = str(Path(cc_root).resolve()) if cc_root else None
     catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
     selection = plan_select.context(task_input, catalog)
+    selection['contract_digest'] = admission['contract_digest']
+    selection['canonical_digest'] = admission['canonical_digest']
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
     tid = req.input_id(task_input)
     tla_meta = dict(spec_sha256=_sha(tla_check.SPEC.read_bytes()), tla2tools_sha256=_sha(Path(jar).read_bytes()))
-    task_sha = _sha(_canonical(task_input))
+    task_sha = admission['contract_digest']
     sel_sha = _sha(_canonical(selection))
 
     footage.append_event(
@@ -875,7 +1139,15 @@ async def synthesize(
         format='factory.plan-record/1',
         planner=PLANNER,
         compiler_version=compiler_version,
-        task_input=dict(id=tid, sha256=task_sha),
+        task_input=dict(
+            id=tid,
+            sha256=task_sha,
+            canonical_sha256=admission['canonical_digest'],
+            schema=admission['contract_schema'],
+            version=admission['contract_version'],
+        ),
+        producer=admission['producer'],
+        consumer=admission['consumer'],
         **({'intent_run_id': intent_run_id} if intent_run_id else {}),
         catalog_sha256=catalog['sha256'],
         selection_sha256=sel_sha,
@@ -899,6 +1171,39 @@ async def synthesize(
             request_cc=request_cc, cc_root=cc_root,
         )
         if parked:
+            blocked_handoff = {
+                'format': 'factory.planner-handoff-report/1',
+                'state': 'blocked',
+                'graph_id': plan_id,
+                'plan_ir_schema': plan_ir.FORMAT,
+                'contract': {
+                    'id': tid,
+                    'schema': admission['contract_schema'],
+                    'version': admission['contract_version'],
+                    'digest': task_sha,
+                    'canonical_digest': admission['canonical_digest'],
+                },
+                'producer': admission['producer'],
+                'consumer': admission['consumer'],
+                'next_owner': 'cc_library',
+                'refusal': {
+                    'format': 'factory.planner-refusal/1',
+                    'code': 'missing_required_capability',
+                    'component': 'planner',
+                    'stage': 'cc_resolution',
+                    'missing_capabilities': list(run.status.get('missing_capabilities') or []),
+                    'blocked_obligations': list(run.status.get('blocked_obligations') or []),
+                    'cc_request_id': run.status.get('cc_request_id'),
+                    'next_owner': 'cc_library',
+                },
+            }
+            _write(run.directory / 'handoff.json', blocked_handoff)
+            run.update(
+                handoff_state='blocked',
+                contract_digest=task_sha,
+                next_owner='cc_library',
+                handoff_path=str(run.directory / 'handoff.json'),
+            )
             return run.status
 
     return await _run_synthesis_rounds(
@@ -1091,7 +1396,7 @@ def _source_commit_info(engine: dict) -> tuple[str, bool]:
     return (raw_rev or 'HEAD'), False
 
 
-def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None, *, intent_run_id=None):
+def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None, *, intent_run_id=None, contract_digest=None):
     """Build the scheduler's task envelope, including the parallelism and resources assumed by TLC."""
     nodes = compiled['node_contracts']['nodes']
     comp_cc = next((entry['cc'] for node in nodes for entry in node.get('ccs', [])), None)
@@ -1108,15 +1413,39 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
     engine = req.engine_info(task_input)
     target = req.target_info(task_input)
     ec = req.constraints_info(task_input)
+    dinfo = req.delivery_info(task_input)
+    prov = req.provenance_info(task_input)
     resolved_rev, is_pinned = _source_commit_info(engine)
+    eff_digest = contract_digest or req.contract_digest(task_input)['digest']
+    stock_ref_str = (prov.get('stock_report_ref') or {}).get('ref') or (prov.get('stock_report_ref') or {}).get('digest') or ''
+    parent_commit = (prov.get('parent') or {}).get('commit') or ''
     operator_labels = dict(
         planner=PLANNER,
+        source_contract_digest=str(eff_digest),
+        delivery_mode=dinfo['mode'],
         source_revision_pinned='true' if is_pinned else 'false',
         source_revision_status='pinned_sha40' if is_pinned else f'unpinned:{resolved_rev}',
+        **({'physical_target': str(target['physical_target'])} if target.get('physical_target') else {}),
+        **({'stock_revision': str(prov['stock_revision'])} if prov.get('stock_revision') else {}),
+        **({'stock_report_ref': str(stock_ref_str)} if stock_ref_str else {}),
+        **({'parent_commit': str(parent_commit)} if parent_commit else {}),
         **({'source_repository': str(engine['repository'])} if engine.get('repository') else {}),
         **({'source_intent_id': str(intent_run_id), 'intent_run_id': str(intent_run_id)} if intent_run_id else {}),
     )
     constraints: dict = dict(owned_checkout_only=True)
+    if dinfo['source_only']:
+        constraints['lab_delivery'] = 'custody'
+    if dinfo['declared'] or dinfo['source_only']:
+        constraints['delivery'] = {
+            'mode': dinfo['mode'],
+            'min_deliveries': dinfo['min_deliveries'],
+            'max_deliveries': dinfo['max_deliveries'],
+            'distinct': dinfo['distinct'],
+        }
+    if prov.get('shared_stock_policy'):
+        constraints['shared_stock_policy'] = prov['shared_stock_policy']
+    if prov.get('stock_report_ref'):
+        constraints['stock_report_ref'] = prov['stock_report_ref']
     if isinstance(execution_model, dict) and 'max_parallel' in execution_model and 'exclusive' in execution_model:
         constraints['parallel'] = dict(
             max_parallel=int(execution_model['max_parallel']),
@@ -1142,17 +1471,22 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
 
 
 def deliverable_bundle(directory: str | Path) -> dict:
-    """Load the verified 4-file Stage 2 -> Stage 3 deliverable bundle ``{graph, contract, plan, task}``."""
+    """Load the verified 4-file Stage 2 -> Stage 3 deliverable bundle ``{graph, contract, plan, task}`` (+ optional ``ir``/``handoff``)."""
     root = Path(directory).expanduser().resolve()
     names = {'graph': 'graph.json', 'contract': 'contract.json', 'plan': 'plan.json', 'task': 'task.json'}
     missing = [fname for fname in names.values() if not (root / fname).is_file()]
     if missing:
         raise ValueError(f'Planner deliverable bundle incomplete in {root}: missing {missing}')
-    return {
+    bundle = {
         'schema': 'factory.planner-bundle/1',
         'planner_run_id': root.name,
         **{key: json.loads((root / fname).read_text(encoding='utf-8')) for key, fname in names.items()},
     }
+    for opt_key, opt_fname in (('ir', 'ir.json'), ('handoff', 'handoff.json')):
+        opt_path = root / opt_fname
+        if opt_path.is_file():
+            bundle[opt_key] = json.loads(opt_path.read_text(encoding='utf-8'))
+    return bundle
 
 
 def _accept(run, task_input, ir, compiled, warnings, record, verification, *, selection=None, round_evaluated_event=None):
@@ -1214,9 +1548,36 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
     if verification.get('spec_sha256'):
         exec_model['spec_sha256'] = verification['spec_sha256']
     effective_intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
+    dinfo = req.delivery_info(task_input)
+    pinfo = req.pack_info(task_input)
+    prov = req.provenance_info(task_input)
+    task_in_rec = record.get('task_input') if isinstance(record.get('task_input'), dict) else {}
+    contract_dig = task_in_rec.get('sha256') or req.contract_digest(task_input)['digest']
+    canonical_dig = task_in_rec.get('canonical_sha256') or req.contract_digest(task_input)['canonical_sha256']
+    producer, consumer = _producer_consumer_versions(task_input, record.get('compiler_version'))
+    norm_ir_raw = compiled.get('resolved_ir', ir) if isinstance(compiled, dict) else ir
+    delivery_routes = _delivery_routes_from_compiled(norm_ir_raw, compiled, task_input)
+
+    cc_res = (compiled.get('cc_resolution') if isinstance(compiled, dict) else None) or (selection or {}).get('cc_resolution') or {}
+    part_resolutions = list(cc_res.get('part_resolutions') or cc_res.get('resolved') or [])
+    cc_bindings = {
+        'required': [r for r in part_resolutions if not r.get('optional')],
+        'optional_resolved': [r for r in part_resolutions if r.get('optional')],
+        'optional_skipped': list(optional_gaps),
+        'selected_capsules': list(cc_res.get('selected_capsules') or norm_ir_raw.get('selected_capsules') or []),
+    }
+
     graph['execution_model'] = exec_model
     graph['planner_run_id'] = run.directory.name
+    graph['graph_id'] = run.directory.name
     graph['compiler_version'] = record.get('compiler_version', planner_versions.BUILTIN)
+    graph['contract_digest'] = contract_dig
+    graph['contract_schema'] = producer['schema']
+    graph['contract_version'] = producer['contract_version']
+    graph['delivery_mode'] = dinfo['mode']
+    graph['delivery_routes'] = delivery_routes
+    graph['comparison_policy'] = prov['comparison_policy']
+    graph['provenance'] = prov
     if effective_intent_id:
         graph['intent_run_id'] = effective_intent_id
         record['intent_run_id'] = effective_intent_id
@@ -1239,10 +1600,39 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
             plan_path,
             verification.get('execution_model'),
             intent_run_id=effective_intent_id,
+            contract_digest=contract_dig,
         ),
     )
-    norm_ir = compiled.get('resolved_ir', ir) if isinstance(compiled, dict) else ir
-    _write(run.directory / 'ir.json', norm_ir)
+    admitted_ir = dict(norm_ir_raw)
+    admitted_ir.update({
+        'graph_id': run.directory.name,
+        'contract': {
+            'id': req.input_id(task_input),
+            'schema': producer['schema'],
+            'version': producer['contract_version'],
+            'digest': contract_dig,
+            'canonical_digest': canonical_dig,
+        },
+        'delivery_mode': dinfo['mode'],
+        'delivery': dinfo,
+        'arms': prov['comparison_policy']['arms'],
+        'comparison_policy': prov['comparison_policy'],
+        'stock_report_ref': prov['stock_report_ref'],
+        'shared_stock_policy': prov['shared_stock_policy'],
+        'provenance': {
+            'engine': engine,
+            'model_pack': pinfo,
+            'target': req.target_info(task_input),
+            'stock_revision': prov['stock_revision'],
+            'parent': prov['parent'],
+            'features': prov['features'],
+        },
+        'delivery_routes': delivery_routes,
+        'cc_bindings': cc_bindings,
+        'producer': producer,
+        'consumer': consumer,
+    })
+    _write(run.directory / 'ir.json', admitted_ir)
     _write(run.directory / 'derivation.json', compiled['derivation'])
     if compiled.get('cc_resolution') is not None:
         _write(run.directory / 'cc_resolution.json', compiled['cc_resolution'])
@@ -1256,8 +1646,38 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         for name in ('derivation.json', 'ir.json', 'cc_resolution.json', 'catalog.json')
         if (run.directory / name).is_file()
     }
+    handoff_report = {
+        'format': 'factory.planner-handoff-report/1',
+        'state': 'ready',
+        'graph_id': run.directory.name,
+        'plan_ir_schema': plan_ir.FORMAT,
+        'contract': admitted_ir['contract'],
+        'producer': producer,
+        'consumer': consumer,
+        'delivery': dinfo,
+        'delivery_mode': dinfo['mode'],
+        'delivery_routes': delivery_routes,
+        'arms': prov['comparison_policy']['arms'],
+        'comparison_policy': prov['comparison_policy'],
+        'stock_report_ref': prov['stock_report_ref'],
+        'shared_stock_policy': prov['shared_stock_policy'],
+        'provenance': admitted_ir['provenance'],
+        'cc_bindings': cc_bindings,
+        'defaults_applied': list(dinfo['defaults_applied']),
+        'warnings': effective_warnings,
+        'outputs': outputs,
+        'aux_outputs': aux_outputs,
+    }
+    _write(run.directory / 'handoff.json', handoff_report)
+    aux_outputs['handoff.json'] = _sha((run.directory / 'handoff.json').read_bytes())
+
     record.update(
         outcome='accepted',
+        handoff_state='ready',
+        graph_id=run.directory.name,
+        contract_digest=contract_dig,
+        producer=producer,
+        consumer=consumer,
         steps=[n['node_id'] for n in compiled['node_contracts']['nodes']],
         warnings=effective_warnings,
         nodes=len(compiled['node_contracts']['nodes']),
@@ -1277,7 +1697,11 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         'planner.completed',
         intent_run_id=record.get('intent_run_id') or run.status.get('intent_run_id'),
         planner_run_id=run.directory.name,
+        graph_id=run.directory.name,
         task_id=req.input_id(task_input),
+        contract_digest=contract_dig,
+        delivery_mode=dinfo['mode'],
+        handoff_state='ready',
         round_num=winning_round,
         outcome='accepted',
         steps=record['steps'],
@@ -1293,6 +1717,13 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
     )
     run.update(
         state='succeeded',
+        handoff_state='ready',
+        graph_id=run.directory.name,
+        contract_digest=contract_dig,
+        delivery_mode=dinfo['mode'],
+        producer=producer,
+        consumer=consumer,
+        handoff_path=str(run.directory / 'handoff.json'),
         phase=None,
         warnings=effective_warnings,
         nodes=record['nodes'],

@@ -462,9 +462,15 @@ class LabManager:
 
     # helpers
     def _factory_run_id(self, task_id):
-        from .scheduler_handoff import compute_run_id
+        try:
+            from .scheduler_handoff import compute_run_id
 
-        return compute_run_id(self.store.home, task_id)
+            return compute_run_id(self.store.home, task_id)
+        except ModuleNotFoundError as exc:
+            if exc.name != 'fcntl':
+                raise
+            resolved = str(Path(self.store.home).expanduser().resolve())
+            return hashlib.sha256((resolved + '\0' + task_id).encode('utf-8')).hexdigest()[:24]
 
     def _contract(self, task, contract_id):
         from .contract import load_for_task
@@ -894,12 +900,15 @@ class LabManager:
         # Ordinary deliveries need a Factory run binding to distinguish identical
         # submissions. Explicit Spark plans already bind a target and attempt
         # through the operator grant, and native workers allowlist their extensions.
+        run_id = None
         if 'spark.agent-v1' not in lab_task.get('extensions', {}):
-            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': self._factory_run_id(task_id)}
+            run_id = self._factory_run_id(task_id)
+            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': run_id}
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
                     contract_sha256=digest, tests=[t['id'] for t in lab_task['tests']],
+                    **({'run_id': run_id} if run_id is not None else {}),
                     **({'release_digest': release} if release else {}),
                     subjects={name: s['verification'] for name, s in subjects.items()},
                     payloads={name: {k: s['payload'][k] for k in ('name', 'sha256', 'size', 'format')}
@@ -1059,7 +1068,19 @@ class LabManager:
                 self._record(task_id, intent_id, canonical(intent).encode())
             except ArtifactConflict:
                 previous = json.loads(self.store.artifact_bytes(task_id, intent_id))
-                if dict(previous, mailbox_sha256=mailbox_id) != intent:
+                # Normalize legacy send-intents (which may omit default empty delivery
+                # or mailbox_sha256, or carry a matching run_id) so an upgrade after
+                # committed remote publication reconciles cleanly without duplicating.
+                prev_delivery = previous.get('delivery') if 'delivery' in previous else {}
+                prev_run_id = previous.get('run_id')
+                normalized_prev = dict(
+                    request_id=previous.get('request_id'),
+                    package_id=previous.get('package_id'),
+                    idem_key=previous.get('idem_key'),
+                    delivery=prev_delivery,
+                    mailbox_sha256=mailbox_id,
+                )
+                if normalized_prev != intent or (prev_run_id is not None and prev_run_id != run_id):
                     raise ValueError('Request key already belongs to another delivery dispatch or wait policy') from None
                 may_publish = False
         if may_publish:

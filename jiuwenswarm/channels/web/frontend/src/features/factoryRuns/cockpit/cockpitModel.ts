@@ -14,7 +14,7 @@ import type {
   LiveBenchmarkPoint,
 } from './cockpitApi';
 
-export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi';
+export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'track_b';
 export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
 export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
 export type RsiSubTab = 'deck' | 'observer' | 'orchestrator' | 'iterator';
@@ -41,7 +41,8 @@ export type CockpitArtifactKind =
   | 'lab_report'
   | 'rsi_observer'
   | 'rsi_diagnosis'
-  | 'rsi_iterator';
+  | 'rsi_iterator'
+  | 'track_b_artifact';
 
 export interface CockpitArtifactPayload {
   kind: CockpitArtifactKind;

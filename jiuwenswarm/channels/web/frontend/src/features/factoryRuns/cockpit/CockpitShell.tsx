@@ -10,6 +10,9 @@ import { LineageRelayDrawer } from './LineageRelayDrawer';
 import { LiveBenchmarkingPage } from './LiveBenchmarkingPage';
 import { RsiControlDeckPanel } from './RsiControlDeckPanel';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
+import { ParallelRepoFactoryPanel } from './trackB/ParallelRepoFactoryPanel';
+import { formatTrackBNavBadge } from './trackB/trackBApi';
+import { useTrackBRuns } from './trackB/useTrackBRuns';
 import {
   cockpitApi,
   type BenchmarkDimensionKey,
@@ -55,6 +58,7 @@ export function CockpitShell({
   const { snapshot, loading, error, paused, togglePaused, pollIntervalMs, refresh } = useCockpitSnapshot();
 
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
+  const trackB = useTrackBRuns(tab === 'track_b');
   const [benchSub, setBenchSub] = useState<'all' | BenchmarkDimensionKey>(
     initialLoop === 'benchmark' && initialSub && VALID_BENCH_SUBS.has(initialSub)
       ? (initialSub as 'all' | BenchmarkDimensionKey)
@@ -278,6 +282,11 @@ export function CockpitShell({
     snapshot?.kpi.lab.status === 'live' &&
     snapshot?.kpi.rsi.status === 'live';
 
+  const trackBBadge = useMemo(
+    () => formatTrackBNavBadge(trackB.runs, trackB.online),
+    [trackB.online, trackB.runs],
+  );
+
   const navItems: Array<{
     id: CockpitLoopTab;
     label: string;
@@ -305,6 +314,13 @@ export function CockpitShell({
             ? 'Synced'
             : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
       alert: pendingApprovals > 0,
+    },
+    {
+      id: 'track_b',
+      label: 'Parallel Repo Factory',
+      activeCls: 'active-benchmark',
+      badge: trackBBadge.text,
+      alert: trackBBadge.alert,
     },
   ];
 
@@ -624,12 +640,53 @@ export function CockpitShell({
             </div>
           </>
         )}
+
+        {tab === 'track_b' && (
+          <>
+            <div className="ck-sub-tabs">
+              <span className="ck-sub-label">Track B Standalone Seam:</span>
+              <span className={`ck-pill ${trackB.preflight?.reachable ? 'ck-pill-l2' : 'ck-pill-muted'}`}>
+                {trackB.preflight?.reachable
+                  ? `● ${trackB.preflight.hostname ?? 'Remote x86'} (${trackB.preflight.ssh_target})`
+                  : '○ tcpuser01@100.95.174.50'}
+              </span>
+              <span className="ck-pill ck-pill-l1">
+                {trackB.activeCount} active · {trackB.runs.length} total runs
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+              <span className="ck-mono" style={{ fontSize: 11, color: '#475569' }}>
+                Backend: {trackB.apiBase}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-ghost"
+                style={{ padding: '4px 10px', fontSize: 11 }}
+                onClick={() => void trackB.refreshPreflight()}
+                disabled={trackB.preflightLoading}
+                data-testid="cockpit-track-b-recheck-ssh"
+              >
+                <RefreshCw size={11} aria-hidden />
+                <span>Re-check SSH</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {/* ==================== MAIN VIEWPORT ==================== */}
       <div className="ck-scroll">
         <main className="ck-main">
-            {error && (
+            {/* Track B parallel workspace: mounted persistently outside Track A BFF gates */}
+            <div style={{ display: tab === 'track_b' ? 'block' : 'none' }}>
+              <ParallelRepoFactoryPanel
+                trackB={trackB}
+                onOpenArtifact={(payload) => setModalArtifact(payload)}
+                onNotify={showToast}
+              />
+            </div>
+
+            {tab !== 'track_b' && error && (
               <div className="ck-banner-notice" role="alert">
                 <span>
                   <strong>Cockpit BFF Notice:</strong> {error} (retaining last verified telemetry snapshot)
@@ -641,7 +698,7 @@ export function CockpitShell({
             )}
 
             {/* Step Focus Spotlight Banner (when stepping or replaying) */}
-            {(manualStep !== null || replayActive) && (
+            {tab !== 'track_b' && (manualStep !== null || replayActive) && (
               <div
                 className={`ck-step-focus-banner loop-${activeStepObj.loop}`}
                 data-testid="cockpit-step-focus-banner"
@@ -718,7 +775,7 @@ export function CockpitShell({
               </div>
             )}
 
-            {loading && !snapshot ? (
+            {tab !== 'track_b' && (loading && !snapshot ? (
               <div className="ck-card" style={{ textAlign: 'center', padding: 36, color: '#64748b' }}>
                 Loading unified 3-Loop Cockpit telemetry…
               </div>
@@ -820,7 +877,7 @@ export function CockpitShell({
                   />
                 )}
               </>
-            )}
+            ))}
           </main>
         </div>
 
