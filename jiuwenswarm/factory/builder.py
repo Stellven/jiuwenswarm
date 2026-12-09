@@ -214,7 +214,7 @@ class Builder:
             normalized.update(patch=str(patch), patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest())
         return normalized
 
-    def submit(self, task_id, request, idem_key, node_id=None):
+    def submit(self, task_id, request, idem_key, node_id=None, *, host_worktree=None):
         task = self.store.get_task(task_id)
         from .targets import profile
         if task.get('target') and profile(task['target']) != profile(request.get('target')):
@@ -235,9 +235,9 @@ class Builder:
             owned = (self.store.home / 'agent-workspace' / task['source']['subpath']).resolve()
             from .parallel import settings
             max_nodes, _, worktrees = settings(task)
-            if max_nodes > 1 and worktrees and os.environ.get('FACTORY_NODE_ID'):
+            if host_worktree is not None or (max_nodes > 1 and worktrees and os.environ.get('FACTORY_NODE_ID')):
                 from .source_workbench import Workbench
-                owned = Workbench(self.store, task_id).root
+                owned = Workbench(self.store, task_id, checkout=host_worktree).root
             if Path(request['source']['path']).resolve() != owned:
                 raise ValueError('Build source is outside the task-owned checkout assigned to this actor')
             pinned_dep = constraints.get('build_request', {}).get('dependency')
