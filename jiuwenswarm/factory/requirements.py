@@ -57,6 +57,10 @@ def objective_text(document):
     return str(objective_info(document).get('request') or '').strip()
 
 
+def _is_source_only(document):
+    return objective_info(document).get('kind') in ('change', 'deliver') and not document.get('measurement')
+
+
 def objective_terms(document):
     """Target sub-module change declarations from ``objective.in_target_terms.changes``."""
     terms = objective_info(document).get('in_target_terms')
@@ -907,7 +911,7 @@ def to_contract(document):
     for ob in obs:
         raw_arms = [arm_id_map.get(str(a), str(a)) for a in (ob.get('arms') or [])]
         matched_arms = [a for a in raw_arms if a in valid_arm_set]
-        applies_to = matched_arms or default_applies or ['candidate']
+        applies_to = matched_arms or default_applies
         checks_out.append({
             'id': str(ob['id']),
             'does': _safe_contract_text(str(ob['statement']), str(ob['id'])),
@@ -966,7 +970,7 @@ def to_contract(document):
 
     subject_raw = (document.get('subject') or {}) if isinstance(document, dict) else {}
     has_model = isinstance(subject_raw.get('model'), dict) and bool(subject_raw['model'].get('name'))
-    has_measurement = isinstance(document.get('measurement'), dict) and bool(document.get('measurement'))
+    source_only = _is_source_only(document)
 
     raw_ckpt = model['checkpoint'] or model['manifest'] or model['name']
     safe_file = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_ckpt.rsplit('/', 1)[-1]).strip('_') or 'model.safetensors'
@@ -1060,6 +1064,10 @@ def to_contract(document):
         },
         'subject': subject_out,
         'arms': arms_out,
+        'correctness': {
+            'equivalence': 'not_required' if source_only else 'approximate',
+            'checks': checks_out,
+        },
         'acceptance': {'rules': acceptance_rules},
         'execution': {
             'by': 'lab_agent',
@@ -1070,7 +1078,9 @@ def to_contract(document):
         },
         'extensions': extensions,
     }
-    if has_measurement:
+    if source_only:
+        contract['scope']['source_only'] = True
+    else:
         contract['workload'] = {
             'tool': 'bench',
             'argv': [],
@@ -1084,17 +1094,6 @@ def to_contract(document):
                 'order': 'ABBA' if len(arms_out) >= 2 else 'sequential',
                 'notes': _safe_contract_text('; '.join(str(x) for x in meas['held_equal'][:3]), 'Projected from intent.contract/2 measurement.'),
             },
-        }
-        contract['correctness'] = {
-            'equivalence': 'approximate',
-            'checks': checks_out,
-        }
-        if ref_arm_id:
-            contract['correctness']['reference'] = {'arm': ref_arm_id}
-    elif arms_out:
-        contract['correctness'] = {
-            'equivalence': 'approximate',
-            'checks': checks_out,
         }
         if ref_arm_id:
             contract['correctness']['reference'] = {'arm': ref_arm_id}
@@ -1189,12 +1188,8 @@ def problems(document):
             found.append(f'measurement/arms/{aid}: duplicate arm id')
         seen_arms.add(aid)
 
-    obj_kind = str(objective_info(document).get('kind') or '').strip().lower()
-    has_measurement = isinstance(document.get('measurement'), dict) and bool(document.get('measurement'))
-    is_source_only = obj_kind in {'change', 'deliver'} and not has_measurement
-
-    if not is_source_only:
-        if not has_measurement:
+    if not _is_source_only(document):
+        if not document.get('measurement'):
             found.append('(top): measurement is required when objective.kind is not a source-only change/deliver')
         subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
         if not isinstance(subject.get('model'), dict):

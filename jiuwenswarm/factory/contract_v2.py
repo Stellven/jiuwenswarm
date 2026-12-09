@@ -111,8 +111,6 @@ def problems(contract):
             found.append(f'arms/{arm["id"]}/from: an arm cannot derive from itself')
     measurement = contract.get('measurement')
     if measurement is not None:
-        if not arms_list:
-            found.append('arms: measurement requires at least one declared arm')
         metrics = set(measurement.get('metrics') or {})
         if measurement['primary'] not in metrics:
             found.append(f'measurement/primary: {measurement["primary"]!r} is not a declared metric')
@@ -188,6 +186,9 @@ def resolve(contract, binding):
     ``{"model": path, "model_dir": path, "output_dir": path, "inputs": {name: path}}``.
     A missing location raises; the lab must say where every named file is.
     """
+    if contract.get('scope', {}).get('source_only') is True:
+        return dict(argv=[], env={}, requests=[])
+
     inputs = binding.get('inputs', {})
 
     def fill(text):
@@ -208,9 +209,7 @@ def resolve(contract, binding):
             return {key: walk(item) for key, item in value.items()}
         return value
 
-    workload = contract.get('workload')
-    if not workload:
-        return dict(argv=[], env={}, requests=[])
+    workload = contract['workload']
     requests = []
     for request in workload['requests']:
         resolved = dict(request, params=walk(request.get('params', {})))

@@ -328,7 +328,7 @@ def test_operator_repins_staged_contract_and_rejects_stale_sealed_package(staged
     before = plan_get(staged, STAGED_TASK)
     manager = LabManager(staged, route='mailbox')
     old_digest = task['constraints']['contract_sha256']
-    stored = {'contract': {'id': STAGED_ID, 'sha256': old_digest}}
+    stored = dict(package_id='old', origin={}, contract=dict(id=STAGED_ID, sha256=old_digest))
     staged.put_artifact(STAGED_TASK, 'lab-package:old', json.dumps(stored).encode(), 'application/json', None)
 
     draft = operator_revise(staged, STAGED_TASK, 'Apply amendment 1', contract_revision=STAGED_REVISION, dry_run=True)

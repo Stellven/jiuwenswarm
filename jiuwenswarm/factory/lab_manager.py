@@ -95,10 +95,12 @@ def contract_view(contract):
     """Arms, checks, metrics and requests a lab task may name. None means not declared."""
     if contract.get('schema') == 'factory.contract/2':
         from . import contract_v2
+        checks = contract.get('correctness', {}).get('checks', [])
+        metrics = contract.get('measurement', {}).get('metrics', {})
         return dict(format=2, arms=contract_v2.arm_ids(contract),
-                    roles={arm['id']: arm['role'] for arm in contract['arms']},
-                    checks={check['id']: check for check in contract['correctness']['checks']},
-                    metrics={name: spec['unit'] for name, spec in contract['measurement']['metrics'].items()},
+                    roles={arm['id']: arm['role'] for arm in contract.get('arms', [])},
+                    checks={check['id']: check for check in checks},
+                    metrics={name: spec['unit'] for name, spec in metrics.items()},
                     requests=contract_v2.request_ids(contract), target=contract['target']['profile'])
     checks = {'reference_parity': dict(id='reference_parity', does='Output equals the frozen reference output.',
                                        applies_to=['candidate'])}
@@ -565,6 +567,8 @@ class LabManager:
         contract, digest = self._contract(task, contract_id)
         if contract.get('schema') != 'factory.contract/2':
             raise ValueError('draft_task needs a format-2 contract; write the lab task by hand for format 1')
+        if 'measurement' not in contract:
+            raise ValueError('draft_task needs a measured contract with lab arms')
         from .contract_v2 import arms_for, metric_ids, request_ids
         if not isinstance(arm_subjects, dict) or not arm_subjects:
             raise ValueError('arm_subjects maps contract arms to subject names')

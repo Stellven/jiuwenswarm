@@ -15,6 +15,8 @@ import pytest
 import yaml
 
 from jiuwenswarm.factory import ai_planner, plan_catalog, plan_compile, plan_ir, plan_select, requirements as req
+from jiuwenswarm.factory.contract_v2 import resolve
+from jiuwenswarm.factory.lab_manager import contract_view
 from tests.factory.test_intent_compiler_invariants import (
     PRELOAD,
     base_preload_decision,
@@ -49,6 +51,31 @@ def _compiler_examples() -> list[Path]:
 @pytest.mark.parametrize('path', _compiler_examples() + [MIMO], ids=lambda p: p.parent.name if p.name == 'contract.yaml' else p.stem)
 def test_compiler_contracts_pass_planner_intake(path):
     assert req.problems(load_yaml(path)) == []
+
+
+@pytest.mark.parametrize('kind', ['change', 'deliver'])
+def test_source_only_projection_preserves_verification_obligations(kind):
+    document = {
+        'schema': 'intent.contract/2',
+        'contract': {'id': 'source-update', 'version': 1},
+        'objective': {'kind': kind, 'request': 'Update the engine and deliver a source patch.'},
+        'subject': {'engine': {'name': 'llama.cpp', 'revision': '9048bad8'}},
+        'obligations': [
+            {'id': 'O1', 'form': 'provide', 'statement': 'Deliver the source patch.'},
+            {'id': 'O2', 'form': 'invariant', 'statement': 'Preserve the public engine API.'},
+        ],
+    }
+    assert req.problems(document) == []
+    projected = req.contract_of(document)
+    expected = {ob['id']: ob['statement'] for ob in document['obligations']}
+    assert req.contract_ids(projected)['checks'] == expected
+    assert projected['scope']['source_only'] is True
+    assert 'measurement' not in projected and 'workload' not in projected
+    assert resolve(projected, {}) == {'argv': [], 'env': {}, 'requests': []}
+    assert all(check['applies_to'] == [] for check in projected['correctness']['checks'])
+    view = contract_view(projected)
+    assert view['arms'] == [] and view['metrics'] == {} and view['requests'] == []
+    assert {key: check['does'] for key, check in view['checks'].items()} == expected
 
 
 @pytest.mark.parametrize('seed', range(4))
