@@ -988,3 +988,106 @@ def test_live_benchmark_series_roofline_guard_block_rebound_and_honest_unmeasure
     assert snap['kpi']['factory']['sealed_release_count'] == 4
     assert snap['live_benchmark']['measured_count'] == 3
     assert snap['live_benchmark']['in_flight_count'] == 1
+
+
+def test_lab_bridge_role_split_fields_and_diagnosis_inbox(tmp_path: Path):
+    adapter = LabBridgeAdapter(mailbox_dir=tmp_path)
+    pkg = {
+        'package_id': 'pkg-day3-001',
+        'origin': {'task_id': 'mimo-mxfp4-spark', 'run_id': 'a' * 24, 'node_id': 'deliver'},
+        'release': {'digest': 'sha256:' + 'e' * 64},
+        'lab_task': {'lab_task_id': 'lt-1', 'constraints': {'lab_profile': 'hw/dgx-spark'}},
+        'created': '2026-12-09T10:00:00Z',
+    }
+    report_body = {
+        'request_id': 'labreq-day3000000000001',
+        'package_id': 'pkg-day3-001',
+        'lab_task_id': 'lt-1',
+        'outcome': 'ok',
+        'verdict': 'pass',
+        'admission': {'ok': True, 'profile': 'hw/dgx-spark'},
+        'results': [
+            {'arm': 'reference', 'metric': 'decode_tokens_per_second', 'value': 33.4},
+            {'arm': 'candidate', 'metric': 'decode_tokens_per_second', 'value': 48.2},
+        ],
+    }
+    messages = [
+        {'id': 'factory-000001', 'sender': 'factory', 'seq': 1, 'type': 'request', 'body': {}, 'at': '2026-12-09T10:00:01Z'},
+        {
+            'id': 'lab-000001',
+            'sender': 'lab',
+            'seq': 1,
+            'type': 'accepted',
+            'body': {'lab': {'name': 'spark-gb10-01', 'profile': 'hw/dgx-spark'}},
+            'at': '2026-12-09T10:00:05Z',
+        },
+        {
+            'id': 'lab-000002',
+            'sender': 'lab',
+            'seq': 2,
+            'type': 'report',
+            'body': report_body,
+            'at': '2026-12-09T10:02:00Z',
+        },
+        {
+            'id': 'lab-000003',
+            'sender': 'lab',
+            'seq': 3,
+            'type': 'request_diagnosis',
+            'body': {
+                'run_id': 'a' * 24,
+                'report_sha256': '1' * 64,
+                'question': 'Why did cold-start P99 spike on request #1?',
+            },
+            'at': '2026-12-09T10:02:10Z',
+        },
+    ]
+
+    thread = lab_mailbox.fold('labreq-day3000000000001', messages, [])
+    inbox = lab_mailbox.diagnosis_inbox(thread, 0)
+    diags = list(inbox.get('requests') or [])
+    summary = adapter._summarize_thread(
+        'labreq-day3000000000001',
+        pkg,
+        thread,
+        diags,
+        source='local_mailbox',
+        custody_available=True,
+    )
+
+    assert summary['accepted_by'] == 'spark-gb10-01'
+    assert summary['accepted_profile'] == 'hw/dgx-spark'
+    assert summary['admission_ok'] is True
+    assert summary['manager_verified'] is True
+    assert summary['invalid_count'] == 0
+    assert summary['ignored_count'] == 0
+    assert summary['diagnosis_count'] == 1
+    assert summary['diagnosis_ids'] == ['lab-000003']
+    assert summary['latest_diagnosis_question'] == 'Why did cold-start P99 spike on request #1?'
+    # Raw mailbox thread preserves PR #105 security boundary (valid stays None until origin custody check)
+    assert summary['valid'] is None
+
+    # Failed admission + invalid message marks admission_ok=False and manager_verified=False
+    bad_report_msgs = [
+        messages[0],
+        messages[1],
+        {
+            'id': 'lab-000002',
+            'sender': 'lab',
+            'seq': 2,
+            'type': 'report',
+            'body': {'outcome': 'failed', 'admission': {'status': 'rejected', 'errors': ['swap>0']}},
+            'at': '2026-12-09T10:02:00Z',
+        },
+    ]
+    bad_thread = lab_mailbox.fold('labreq-day3000000000002', bad_report_msgs, [{'file': 'corrupt.json'}])
+    bad_summary = adapter._summarize_thread(
+        'labreq-day3000000000002',
+        pkg,
+        bad_thread,
+        [],
+        source='local_mailbox',
+    )
+    assert bad_summary['admission_ok'] is False
+    assert bad_summary['manager_verified'] is False
+    assert bad_summary['invalid_count'] == 1

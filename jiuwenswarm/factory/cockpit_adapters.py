@@ -235,6 +235,30 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
     return metrics
 
 
+def _admission_is_ok(admission: Any) -> bool | None:
+    if admission is None:
+        return None
+    if isinstance(admission, bool):
+        return admission
+    if isinstance(admission, dict):
+        if 'ok' in admission and admission.get('ok') is not None:
+            return bool(admission.get('ok'))
+        if 'admitted' in admission and admission.get('admitted') is not None:
+            return bool(admission.get('admitted'))
+        if 'valid' in admission and admission.get('valid') is not None:
+            return bool(admission.get('valid'))
+        status = str(admission.get('status') or '').strip().lower()
+        if status:
+            if status in {'ok', 'admitted', 'passed', 'verified', 'valid'}:
+                return True
+            if status in {'fail', 'failed', 'rejected', 'denied', 'blocked', 'error', 'invalid'}:
+                return False
+        if admission.get('errors') or admission.get('rejected'):
+            return False
+        return bool(admission)
+    return None
+
+
 @dataclass
 class BridgeHttpError(RuntimeError):
     status_code: int
@@ -386,7 +410,25 @@ class FactoryLoopAdapter:
                     'valid': rp.get('valid'),
                     'report_sha256': report_sha256,
                     'metrics': _extract_metrics_from_report(rp),
+                    'message_count': (1 if rq else 0) + (1 if rp else 0),
+                    'open_questions': 0,
+                    'invalid_count': 0,
+                    'ignored_count': 0,
+                    'accepted_by': (
+                        (rp.get('lab') or {}).get('name')
+                        if isinstance(rp.get('lab'), dict)
+                        else rp.get('accepted_by')
+                    ),
+                    'accepted_profile': (
+                        (rp.get('hardware') or {}).get('profile')
+                        if isinstance(rp.get('hardware'), dict)
+                        else None
+                    ),
+                    'admission_ok': _admission_is_ok(rp.get('admission')),
+                    'manager_verified': True if (rp or package_id) else None,
                     'diagnosis_count': 0,
+                    'diagnosis_ids': [],
+                    'latest_diagnosis_question': None,
                     'updated_at': ts,
                     'updated_at_iso': iso_utc(ts),
                     'source': 'factory_sqlite',
@@ -620,6 +662,40 @@ class LabBridgeAdapter:
         verdict = None
         if report_body is not None:
             verdict = report_body.get('verdict') or report_body.get('outcome')
+
+        accepted_msg = next((m for m in messages if m.get('type') == 'accepted'), None)
+        accepted_body = accepted_msg.get('body') if isinstance(accepted_msg, dict) and isinstance(accepted_msg.get('body'), dict) else {}
+        accepted_lab = accepted_body.get('lab') if isinstance(accepted_body.get('lab'), dict) else {}
+        report_lab = report_body.get('lab') if isinstance(report_body, dict) and isinstance(report_body.get('lab'), dict) else {}
+        report_hw = report_body.get('hardware') if isinstance(report_body, dict) and isinstance(report_body.get('hardware'), dict) else {}
+        accepted_by = (
+            accepted_lab.get('name')
+            or accepted_body.get('agent')
+            or accepted_body.get('worker')
+            or report_lab.get('name')
+            or report_hw.get('host')
+            or (report_body.get('host') if isinstance(report_body, dict) else None)
+        )
+        accepted_profile = (
+            accepted_lab.get('profile')
+            or report_hw.get('profile')
+            or ((pkg.get('lab_task') or {}).get('constraints') or {}).get('lab_profile')
+        )
+        admission_raw = (
+            report_body.get('admission')
+            if isinstance(report_body, dict) and report_body.get('admission') is not None
+            else accepted_body.get('admission')
+        )
+        admission_ok = _admission_is_ok(admission_raw)
+        invalid_count = len(thread.get('invalid') or [])
+        ignored_count = len(thread.get('ignored') or [])
+        if invalid_count > 0 or ignored_count > 0:
+            manager_verified: bool | None = False
+        elif report_body is not None or (pkg and pkg.get('package_id')):
+            manager_verified = True
+        else:
+            manager_verified = None
+
         latest_ts = None
         for msg in reversed(messages):
             ts = parse_timestamp(msg.get('at') or msg.get('timestamp') or msg.get('created'))
@@ -630,6 +706,19 @@ class LabBridgeAdapter:
             latest_ts = parse_timestamp(pkg.get('created') or pkg.get('created_at'))
 
         diag_messages = diagnoses or [m for m in messages if m.get('type') == 'request_diagnosis']
+        diagnosis_ids: list[str] = []
+        latest_diag_question: str | None = None
+        for item in diag_messages:
+            if not isinstance(item, dict):
+                continue
+            did = item.get('message_id') or item.get('id')
+            if did:
+                diagnosis_ids.append(str(did))
+            dbody = item.get('body') if isinstance(item.get('body'), dict) else item
+            qtext = dbody.get('question')
+            if isinstance(qtext, str) and qtext.strip():
+                latest_diag_question = qtext.strip()
+
         return {
             'request_id': req_id,
             'task_id': origin.get('task_id'),
@@ -641,7 +730,15 @@ class LabBridgeAdapter:
             'state': thread['state'],
             'message_count': len(messages),
             'open_questions': len(thread.get('open_questions') or []),
+            'invalid_count': invalid_count,
+            'ignored_count': ignored_count,
+            'accepted_by': str(accepted_by) if accepted_by else None,
+            'accepted_profile': str(accepted_profile) if accepted_profile else None,
+            'admission_ok': admission_ok,
+            'manager_verified': manager_verified,
             'diagnosis_count': len(diag_messages),
+            'diagnosis_ids': diagnosis_ids,
+            'latest_diagnosis_question': latest_diag_question,
             'verdict': verdict,
             'valid': None,
             'report_sha256': report_sha256,
@@ -683,7 +780,7 @@ class LabBridgeAdapter:
             try:
                 ds, dbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/diagnoses?after=0', headers=headers, timeout=self.timeout)
                 if ds == 200 and isinstance(dbody, dict):
-                    diags = list(dbody.get('messages') or dbody.get('diagnoses') or [])
+                    diags = list(dbody.get('requests') or dbody.get('messages') or dbody.get('diagnoses') or [])
             except Exception:  # noqa: BLE001
                 pass
             thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
@@ -703,7 +800,8 @@ class LabBridgeAdapter:
             except Exception:  # noqa: BLE001
                 msgs, inv = [], []
             thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
-            diags = list((lab_mailbox.diagnosis_inbox(thread, 0) or {}).get('messages') or [])
+            inbox = lab_mailbox.diagnosis_inbox(thread, 0) or {}
+            diags = list(inbox.get('requests') or inbox.get('messages') or [])
             items.append(self._summarize_thread(req_id, pkg, thread, diags, source='local_mailbox'))
         return items
 
@@ -822,7 +920,7 @@ class LabBridgeAdapter:
                         invalid = list(mbody.get('invalid') or [])
                     ds, dbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/diagnoses?after=0', headers=headers, timeout=self.timeout)
                     if ds == 200 and isinstance(dbody, dict):
-                        diagnoses = list(dbody.get('messages') or dbody.get('diagnoses') or [])
+                        diagnoses = list(dbody.get('requests') or dbody.get('messages') or dbody.get('diagnoses') or [])
             except Exception:  # noqa: BLE001
                 package = None
 
@@ -834,7 +932,8 @@ class LabBridgeAdapter:
                     package = mb.package(req_id)
                     messages, invalid = mb.messages(req_id)
                     thread = lab_mailbox.fold(req_id, messages, invalid)
-                    diagnoses = list((lab_mailbox.diagnosis_inbox(thread, 0) or {}).get('messages') or [])
+                    inbox = lab_mailbox.diagnosis_inbox(thread, 0) or {}
+                    diagnoses = list(inbox.get('requests') or inbox.get('messages') or [])
                     source = 'local_mailbox'
                     status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
 

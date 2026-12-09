@@ -4,6 +4,7 @@ import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CockpitKpiBar } from './CockpitKpiBar';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
+import { LabWorkbenchPanel } from './LabWorkbenchPanel';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
 import { LiveBenchmarkingPage } from './LiveBenchmarkingPage';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
@@ -24,6 +25,7 @@ import {
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
   type CockpitLoopTab,
+  type LabSubTab,
 } from './cockpitModel';
 import { useCockpitSnapshot } from './useCockpitSnapshot';
 import './cockpit.css';
@@ -59,9 +61,12 @@ export function CockpitShell({
       ? (initialSub as FactorySubTab)
       : 'summary',
   );
-  const [labSub, setLabSub] = useState<string>(
-    initialLoop === 'lab' && initialSub && VALID_LAB_SUBS.has(initialSub) ? initialSub : 'split',
+  const [labSub, setLabSub] = useState<LabSubTab>(
+    initialLoop === 'lab' && initialSub && VALID_LAB_SUBS.has(initialSub)
+      ? (initialSub as LabSubTab)
+      : 'split',
   );
+  const [selectedLabRequestId, setSelectedLabRequestId] = useState<string | null>(null);
   const [rsiSub, setRsiSub] = useState<string>(
     initialLoop === 'rsi' && initialSub && VALID_RSI_SUBS.has(initialSub) ? initialSub : 'deck',
   );
@@ -89,7 +94,7 @@ export function CockpitShell({
       } else if (initialLoop === 'factory' && VALID_FACTORY_SUBS.has(initialSub)) {
         setFactorySub(initialSub as FactorySubTab);
       } else if (initialLoop === 'lab' && VALID_LAB_SUBS.has(initialSub)) {
-        setLabSub(initialSub);
+        setLabSub(initialSub as LabSubTab);
       } else if (initialLoop === 'rsi' && VALID_RSI_SUBS.has(initialSub)) {
         setRsiSub(initialSub);
       }
@@ -111,7 +116,7 @@ export function CockpitShell({
         } else if (nextTab === 'factory' && VALID_FACTORY_SUBS.has(nextSub)) {
           setFactorySub(nextSub as FactorySubTab);
         } else if (nextTab === 'lab' && VALID_LAB_SUBS.has(nextSub)) {
-          setLabSub(nextSub);
+          setLabSub(nextSub as LabSubTab);
         } else if (nextTab === 'rsi' && VALID_RSI_SUBS.has(nextSub)) {
           setRsiSub(nextSub);
         }
@@ -584,53 +589,15 @@ export function CockpitShell({
                 )}
 
                 {tab === 'lab' && (
-                  <div className="ck-card" style={{ borderTop: '3px solid #059669' }} data-testid="cockpit-lab-preview">
-                    <div className="ck-card-title">
-                      <span>Loop 2 · Lab (Lab Manager × Lab Agent Live Telemetry Summary)</span>
-                      <span className={`ck-pill ${labBadge.pillClass}`}>{labBadge.label}</span>
-                    </div>
-                    <div className="ck-grid-2" style={{ marginBottom: 12 }}>
-                      <div className="ck-card">
-                        <div className="ck-card-title">
-                          <span>Lab Manager (:8790 Mailbox &amp; Custody)</span>
-                          <span className="ck-pill ck-pill-l2">Source: {snapshot?.loops.lab.source ?? 'none'}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Queue Depth</span>
-                          <span className="ck-mono">{snapshot?.kpi.lab.queue_depth ?? 0}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Verified Reports</span>
-                          <span className="ck-mono">{snapshot?.kpi.lab.reported_valid_count ?? 0}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Total Tracked Requests</span>
-                          <span className="ck-mono">{snapshot?.loops.lab.requests?.length ?? 0}</span>
-                        </div>
-                      </div>
-                      <div className="ck-card">
-                        <div className="ck-card-title">
-                          <span>Lab Agent (Hardware Execution &amp; RSI Calls)</span>
-                          <span className="ck-pill ck-pill-muted">Day 3 Full Workbench</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Running on Hardware</span>
-                          <span className="ck-mono">{snapshot?.kpi.lab.running_count ?? 0}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Online Spark Devices</span>
-                          <span className="ck-mono">{snapshot?.kpi.lab.online_devices ?? 0}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Diagnosis Requests Emitted</span>
-                          <span className="ck-mono">{snapshot?.kpi.lab.diagnosis_requests ?? 0}</span>
-                        </div>
-                      </div>
-                    </div>
-                    {snapshot?.loops.lab.degraded_reason && (
-                      <div className="ck-banner-notice">{snapshot.loops.lab.degraded_reason}</div>
-                    )}
-                  </div>
+                  <LabWorkbenchPanel
+                    snapshot={snapshot}
+                    subTab={labSub}
+                    selectedRequestId={selectedLabRequestId ?? selectedPoint?.lab_request_id ?? null}
+                    onSelectRequest={(reqId) => setSelectedLabRequestId(reqId)}
+                    onOpenArtifact={handleOpenArtifact}
+                    onNavigate={navigate}
+                    onNotify={showToast}
+                  />
                 )}
 
                 {tab === 'rsi' && (
