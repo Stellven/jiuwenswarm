@@ -35,6 +35,7 @@ export type CockpitArtifactKind =
   | 'intent_contract'
   | 'intent_spec'
   | 'plan_json'
+  | 'tlc_proof'
   | 'release_manifest'
   | 'lab_mailbox'
   | 'lab_report'
@@ -1287,7 +1288,7 @@ export function buildCockpitArtifact(
         loopLabel: 'LOOP 1 · PLANNER TASKGRAPH SNAPSHOT',
         accentColor: '#2563eb',
         filename: `${lineage?.plan_id ?? point?.plan_id ?? 'plan'}-graph.json`,
-        path: `factory-planner/${lineage?.plan_id ?? point?.plan_id ?? 'latest'}/plan.json`,
+        path: `factory-planner/${lineage?.plan_id ?? point?.plan_id ?? 'latest'}/graph.json`,
         schema: 'factory.plan/1',
         sha256: String(lineage?.plan_id ?? point?.plan_id ?? 'none'),
         content: JSON.stringify(
@@ -1296,6 +1297,28 @@ export function buildCockpitArtifact(
           2,
         ),
       };
+    case 'tlc_proof': {
+      const planObj = (lineage?.plan ?? snapshot?.loops.factory.plans?.[0] ?? {}) as Record<string, unknown>;
+      const tlcRate = snapshot?.kpi.factory.tlc_pass_rate;
+      return {
+        kind,
+        loopLabel: 'LOOP 1 · PLANNER TLC FORMAL VERIFICATION LOG',
+        accentColor: '#2563eb',
+        filename: `${lineage?.plan_id ?? point?.plan_id ?? 'plan'}-tlc-verification.log`,
+        path: `factory-planner/${lineage?.plan_id ?? point?.plan_id ?? 'latest'}/tlc-verification.log`,
+        schema: 'factory.tlc-verification/1',
+        sha256: String(lineage?.plan_id ?? point?.plan_id ?? 'none'),
+        content: [
+          `# Planner Formal Verification Summary`,
+          `plan_id: ${String(planObj.id ?? lineage?.plan_id ?? point?.plan_id ?? 'none')}`,
+          `state: ${String(planObj.state ?? 'recorded')}`,
+          `tlc_pass_rate: ${typeof tlcRate === 'number' ? `${(tlcRate * 100).toFixed(1)}%` : 'N/A'}`,
+          `checks: [static_plan_checks, 2_pass_tlc_safety, delivery_reachability]`,
+          ``,
+          JSON.stringify(planObj, null, 2),
+        ].join('\n'),
+      };
+    }
     case 'release_manifest':
       return {
         kind,
