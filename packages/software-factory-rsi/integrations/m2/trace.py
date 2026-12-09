@@ -415,7 +415,7 @@ class Trace:
                     check_stage_links(value)
                     qualification = cited(row, 'job_id request_id target cc release previous_release defect_id '
                                           'checker_id actor_id qualifier_id verdict checks scope source started_at finished_at at '
-                                          'policy_id operation route profile_sha256 calls')
+                                          'policy_id operation route native_runner_image profile_sha256 calls')
                     qualification['values']['source'] = source_receipt(value.get('source'))
                     require(qualification['values']['source'] == job['values']['source']
                             and is_digest((qualification['values']['source'] or {}).get('sha256')),

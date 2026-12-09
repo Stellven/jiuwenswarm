@@ -307,13 +307,20 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
             assert actual['effects']['assurance'] == 'container' and 'network_disabled' in actual['effects']['enforced']
             value = proof['values']
             assert (value['route'], value['native_runner_image']) == ('ccv2-native-image', image)
+            assert store.read('task', proof['observation_id'])['values']['native_runner_image'] == image
             calls = {name: host.status(key) for name, key in value['calls'].items()}
+            assert calls['parent_regression']['release'] == parent
+            assert calls['child_regression']['release'] == calls['child_happy']['release'] == child['release']
+            for row in calls.values():
+                assert row['capability'] == operation and row['provenance']['native_runner_image'] == image
+                assert row['effects']['assurance'] == 'container' and 'network_disabled' in row['effects']['enforced']
             assert calls['parent_regression']['outputs'] == profile['regression']['parent_outputs']
             assert calls['child_regression']['outputs'] == expected
             assert calls['child_happy']['outputs'] == profile['happy']['expected_outputs']
             report.update(parent_version=before['version'], child_version=after['version'], operation=operation,
                 route=value['route'], runner_image=image, assurance=actual['effects']['assurance'],
                 enforced=actual['effects']['enforced'], qualification=proof['observation_id'],
-                checks={name: {'key': row['key'], 'release': row['release'], 'outputs': row['outputs']}
+                checks={name: {'key': row['key'], 'release': row['release'], 'outputs': row['outputs'],
+                               'runner_image': row['provenance']['native_runner_image'], 'assurance': row['effects']['assurance']}
                         for name, row in calls.items()})
         print(json.dumps(report))
