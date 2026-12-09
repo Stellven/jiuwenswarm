@@ -169,6 +169,21 @@ IDs. Request `warm_decode_tok_s` on the extended request and
 pack, arms and request IDs. It records typed diagnostics for missing hooks,
 unsupported requests and admission mismatches. Each engine run has its own log.
 
+For Run 2 acceptance, set `promote_warmed_on_smoke_pass: true` in the paired
+extension and budget four GPU launches. A passing smoke run automatically
+relaunches the admitted candidate with startup warmup and a 4096-token context.
+It measures three shared-prefix pairs with slot caching enabled and at least
+128 tokens of generation budget per turn. The runner erases slot 0 before each
+pair and uses the native reuse counter to verify the fresh and reused requests.
+The sealed report includes `smoke` and `warmed_benchmark` sections with median
+client TTFT, decode rate, server prefill rate and container cgroup peak memory.
+The evidence attachment includes per-request samples and the effective launch.
+
+The stock arm keeps its sealed `--n-cpu-moe` value. The candidate arm can set
+its own value or omit the flag to use dynamic expert placement, and the opt-out
+arm uses the same candidate arguments. When `workload.argv` is present, it
+pins the stock arguments.
+
 ### Asynchronous M2 mailbox
 
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing

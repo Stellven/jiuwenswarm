@@ -126,6 +126,11 @@ class MockDocker:
                         ids = [99, *ids[1:]]
                     self.respond(200, {"tokens": ids})
                     return
+                if self.path == "/slots/0?action=erase":
+                    erased = len(docker.slot_prompt)
+                    docker.slot_prompt = []
+                    self.respond(200, {"id_slot": 0, "n_erased": erased})
+                    return
                 assert self.path == "/completion"
                 if docker.mode == "missing_hook" and treatment:
                     self.respond(404, {"error": "native completion unavailable"})
@@ -155,15 +160,22 @@ class MockDocker:
                     emit(content=(" ", "π")[index], tokens=[token], stop=False)
                     time.sleep(0.003)
                 cached = 0 if fresh else len(FRESH_IDS)
+                if "--warmup" in docker.launches[-1]:
+                    same_prefix = docker.slot_prompt[:len(FRESH_IDS)] == FRESH_IDS
+                    cached = min(len(prompt) - 1, len(FRESH_IDS)) if payload["cache_prompt"] and same_prefix else 0
+                    docker.slot_prompt = prompt
                 if treatment and docker.mode in {"no_reuse", "missing_counter"}:
                     cached = 0
                 if treatment and not fresh and docker.mode == "partial_reuse":
                     cached -= 1
-                timings = {} if treatment and docker.mode == "missing_counter" else {"cache_n": cached}
+                timings = {} if treatment and docker.mode == "missing_counter" else {
+                    "cache_n": cached, "prompt_per_second": 1000 if fresh else 1500,
+                }
                 emit(content="", tokens=[], stop=True, id_slot=0, tokens_evaluated=len(prompt),
                      tokens_predicted=count, timings=timings, tokens_cached=len(prompt) + count)
 
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.slot_prompt = []
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.serving = (server, thread)

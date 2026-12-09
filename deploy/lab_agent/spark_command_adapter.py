@@ -97,7 +97,7 @@ def _read_container_cgroup_peak_memory(container_id: str) -> tuple[int | None, s
         pass
     try:
         out = subprocess.check_output(
-            ["docker", "exec", container_id, "sh", "-c", "cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory.current 2>/dev/null"],
+            ["docker", "exec", container_id, "cat", "/sys/fs/cgroup/memory.peak"],
             text=True,
             timeout=5,
         ).strip()
@@ -281,7 +281,8 @@ def _check_pack_model(pack: dict, view: Path, name: str | None, *, require_gguf:
 
 
 def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ngl: int, port: int, *,
-                         arm_name=None, env_override=None) -> tuple[list[str], list[str], list[str], dict]:
+                         arm_name=None, env_override=None,
+                         warmed_context: int | None = None) -> tuple[list[str], list[str], list[str], dict]:
     """Build container mounts (-v), env (-e), and server argv from release.pack + release.launch."""
     mounts_flags: list[str] = []
     env_flags: list[str] = []
@@ -325,6 +326,14 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         if tok.startswith(("--host=", "--port=")):
             i += 1
             continue
+        if warmed_context is not None:
+            option, equal, _ = tok.partition("=")
+            if option in ("-c", "--ctx-size"):
+                i += 1 if equal else 2
+                continue
+            if option in ("--warmup", "--no-warmup", "--slots", "--no-slots"):
+                i += 1
+                continue
         if "{pack}" in tok:
             if pack_dir is None:
                 raise ValueError("The launch refers to a pack but the sealed release declares none")
@@ -354,7 +363,11 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         cleaned_argv[:0] = ["-m", f"/models/{fallback_model_path.name}"]
 
     if not raw_argv:
-        cleaned_argv.extend(["-ngl", str(ngl), "-c", "2048", "-np", "1"])
+        cleaned_argv.extend(["-ngl", str(ngl), "-c", str(warmed_context or 2048), "-np", "1"])
+    if warmed_context is not None:
+        if raw_argv:
+            cleaned_argv.extend(["-c", str(warmed_context)])
+        cleaned_argv.extend(["--warmup", "--slots"])
 
     cleaned_argv.extend(["--host", "127.0.0.1", "--port", str(port)])
     meta = {
@@ -380,10 +393,12 @@ def run_docker_oci_engine(
     env_override=None,
     pinned_image=None,
     benchmark=None,
+    warmed_context: int | None = None,
 ) -> tuple[dict, dict]:
     port = free_port()
     mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(
-        release_doc, model_path, ngl, port, arm_name=arm_name, env_override=env_override)
+        release_doc, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
+        warmed_context=warmed_context)
     if pinned_image is None:
         image_ref, load_status = ensure_oci_image_loaded(release_doc)
     else:
