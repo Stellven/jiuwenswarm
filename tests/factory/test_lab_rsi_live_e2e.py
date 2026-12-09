@@ -122,8 +122,15 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
         assert attachment and attachment[0].endswith(".md")
         markdown = attachment[1].decode("utf-8")
         assert run["request_id"] in markdown and run["report_sha256"] in markdown
-        assert "measurement-record.json" in markdown and "client_ttft_ms" in markdown
+        # The webhook carries a readable summary; raw attachments stay in Store.
+        assert all(metric in markdown for metric in (
+            "client_ttft_ms", "total_request_duration_ms", "server_prompt_eval_ms",
+        ))
+        if run["diagnostic_tests"]:
+            assert "diagnostics=" in embed["description"]
         assert "SUPER_SECRET_TOKEN_XYZ" not in json.dumps(completed)
+        (tmp_path / attachment[0]).write_text(markdown, encoding="utf-8")
+        (tmp_path / f"notification-{run['request_id']}.json").write_text(json.dumps(payload, indent=2) + "\n")
         return {"request_id": receipt["request_id"], "report_sha256": receipt["report_sha256"],
                 "status": receipt["status"], "attachment": attachment[0]}
 

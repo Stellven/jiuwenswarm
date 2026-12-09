@@ -239,9 +239,10 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
   with a Factory bearer token, it also returns refreshed `active_deliveries`
   (preserving `/v1/queue` offline `stale: true` fallback and
   `unavailable_targets`). `GET /v1/diagnostics` returns the optional diagnostic
-  catalog directly. RSI can trigger a standalone diagnostic run via
-  `POST /v1/experiments` with `diagnostic_tests` (and optional
-  `diagnostic_params`) without modifying Factory's standard contracts.
+  catalog directly. Factory can submit a standalone diagnostic requested by RSI
+  via `POST /v1/experiments` with a Factory bearer token, `diagnostic_tests`
+  (and optional `diagnostic_params`) without modifying Factory's standard
+  contracts. This also satisfies PR #124's authenticated admission requirement.
 - `GET /v1/measurements` queries cross-run measurements by `metric`,
   `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
   `boundary`, `aggregation`, `hardware` (or alias `physical_device_id`),

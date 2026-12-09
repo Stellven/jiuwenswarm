@@ -721,6 +721,7 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
             f"{base}/v1/experiments",
             method="POST",
             body={"wait": False, "idem_key": "DIAG-BAD", "diagnostic_tests": ["unknown_probe"]},
+            token=FACTORY,
         )
         assert st_bad == 400
         assert "unknown_probe" in err_bad["error"]
@@ -748,6 +749,7 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
                     "long_context_probe": {"target_prompt_words": 80, "n_predict": 4},
                 },
             },
+            token=FACTORY,
         )
         assert st_post == 200
         assert submitted["purpose"] == "diagnostic_profiling"
