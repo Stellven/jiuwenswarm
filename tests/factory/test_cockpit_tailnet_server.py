@@ -223,3 +223,85 @@ def test_cockpit_tailnet_server_serves_spa_and_enforces_read_only(tmp_path: Path
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_path: Path):
+    import sqlite3
+
+    ops = tmp_path / 'rsi-ops'
+    (ops / 'orchestrator').mkdir(parents=True)
+    (ops / 'controller').mkdir(parents=True)
+    (ops / 'view').mkdir(parents=True)
+    (ops / 'view' / 'status.json').write_text(json.dumps({'at': '2026-12-09T20:00:00Z'}), encoding='utf-8')
+
+    handoff_db = ops / 'orchestrator' / 'report-handoff.sqlite'
+    con = sqlite3.connect(handoff_db)
+    con.execute('CREATE TABLE items (id TEXT, request_key TEXT, state TEXT, signature TEXT, details TEXT, changed INTEGER)')
+    con.execute(
+        'INSERT INTO items VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            'report/aaa',
+            'rk-1',
+            'needs_evidence',
+            'sig',
+            json.dumps({
+                'request_id': 'labreq-bluezone-001',
+                'run_id': 'run-abc123',
+                'task_id': 'toronto-headroom-mxfp4',
+                'report_sha256': 'a' * 64,
+                'reason': 'The sealed test does not identify an unambiguous baseline and candidate',
+            }),
+            1796796447734,
+        ),
+    )
+    con.commit()
+    con.close()
+
+    journal_db = ops / 'controller' / 'journal.sqlite'
+    jcon = sqlite3.connect(journal_db)
+    jcon.execute('CREATE TABLE events (seq INTEGER, id TEXT, type TEXT, payload TEXT, previous_hash TEXT, event_hash TEXT)')
+    jcon.execute(
+        'INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            1,
+            'ev-1',
+            'lab_diagnosis_requested',
+            json.dumps({
+                'key': 'diag-key-01',
+                'request_id': 'labreq-bluezone-001',
+                'run_id': 'run-abc123',
+                'report_sha256': 'a' * 64,
+                'question': 'Smoke gate failure on Spark GB10',
+            }),
+            '0',
+            '1',
+        ),
+    )
+    jcon.execute(
+        'INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            2,
+            'ev-2',
+            'orchestration_result',
+            json.dumps({
+                'key': 'diag-key-01',
+                'at': '2026-12-09T20:01:00Z',
+                'message': 'Root cause confirmed: candidate decode improved +45.8%',
+            }),
+            '1',
+            '2',
+        ),
+    )
+    jcon.commit()
+    jcon.close()
+
+    rsi = RsiBridgeAdapter(cockpit_url='', operations_dir=ops)
+    st = rsi.get_status()
+    assert len(st['report_handoffs']) == 1
+    assert st['report_handoffs'][0]['state'] == 'needs_evidence'
+    assert 'unambiguous baseline' in st['report_handoffs'][0]['reason']
+    assert len(st['diagnoses']) == 1
+    assert st['diagnoses'][0]['request_id'] == 'labreq-bluezone-001'
+    assert st['diagnoses'][0]['status'] == 'completed'
+    assert '+45.8%' in st['diagnoses'][0]['summary']
+
