@@ -372,19 +372,26 @@ variable):
 - Missing/unreadable webhook files or invalid optional settings disable notifications
   and log a diagnostic without echoing configuration values. Lab startup and report
   collection continue; `/v1/health` includes the notification configuration status.
-- `<factory_home>/discord-notification-outbox.sqlite` persists notification intent
-  **before** report ingestion. The Manager and continuous collector run independent
+- An authorized `lab_discord_intent` observation in the Factory report Store persists
+  the destination/policy fingerprint **before** report ingestion. No webhook secret
+  is stored in it. Workers reconcile these intents into
+  `<factory_home>/discord-notification-outbox.sqlite`, including after registration
+  encounters a temporary database lock. Each worker drains only its own destination,
+  filter and attachment settings. The Manager and continuous collector run independent
   workers, so slow webhooks do not hold up collection. Workers recover saved reports
   and unfinished leases after restart. The collector's `--once` mode collects all
   homes first, then performs one delivery pass; remaining work stays in the outbox.
 - Legacy experiment notifications require a trusted admission marker recorded by
   the Manager. Existing records without that marker are not automatically promoted
-  to trusted notifications. The standalone collector is a trusted local operator
-  process; it registers the Factory requests it collects, without bulk backfilling
-  arbitrary historical reports.
+  to trusted notifications. The standalone collector checks the same persisted
+  admission. Generated legacy gateway requests with no admission record remain
+  ineligible; ordinary Factory-published requests retain their local authority.
+  Unbound queue rows from versions before destination binding are retained but not
+  automatically sent. Use the explicit CLI below with the intended destination to
+  recover one; changing a worker's configuration never retargets an existing intent.
 - Idempotency & fault isolation: sent receipts are persisted in
   `<factory_home>/discord-notifications.json` keyed by
-  `(task_id, agent_request_id, report_sha256)`, using the stored **envelope** digest
+  `(destination_fingerprint, task_id, agent_request_id, report_sha256)`, using the stored **envelope** digest
   from the artifact metadata in every entrypoint. Manager, collector, and operator CLI
   share this ledger and serialize concurrent sends. Rendering, ledger, and delivery
   errors return redacted failure receipts without invalidating the collected report.
