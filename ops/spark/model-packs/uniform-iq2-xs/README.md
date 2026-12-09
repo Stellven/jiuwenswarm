@@ -19,4 +19,4 @@ python -m jiuwenswarm.factory.lab_source_models uniform-iq2-xs --manifest "$LAB_
 
 - The deployed Agent passed preflight for `labreq-d27d24e981e797b80ae48e4c` using the service environment. Both names and digests matched the live Run 1 request. Receipt #48 still carried its earlier `waiting_prep` hold at verification time. [Run 1 custody](https://github.com/Stellven/jiuwenswarm/issues/158#issuecomment-7565560632)
 - The same two shards passed an earlier live inference smoke on Toronto under `labreq-b8f7defe8bf3b86e776e7dce`. The validated report SHA-256 is `e78ebac83717963e91b5c3f6f0475a81d4d540ed69c6875bf2d2a92710881696`.
-- Staging and verification for the remaining requested quantizations are tracked in [#104](https://github.com/Stellven/jiuwenswarm/issues/104).
+- The [Toronto model pack inventory](../README.md) records staging and verification for the other quantizations requested in #104.
