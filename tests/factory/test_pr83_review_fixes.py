@@ -111,7 +111,8 @@ def test_run_parallel_rechecks_terminal_after_direct_progress(tmp_path, monkeypa
 
         def complete_direct(worker, current_task_id, _node):
             obs = worker.append_observation(current_task_id, dict(kind='evidence', values={'ok': True}))
-            worker.advance_decision(current_task_id, 0, dict(
+            rev = worker.get_task(current_task_id)['current_decision_rev']
+            worker.advance_decision(current_task_id, rev, dict(
                 action={'type': 'accept'}, evidence_ids=[obs['obs_id']], reason_for_change='Direct work complete'))
             return {'mode': 'fixture_state_change'}
 
@@ -127,6 +128,45 @@ def test_run_parallel_rechecks_terminal_after_direct_progress(tmp_path, monkeypa
 
     assert result['outcome'] == 'accept'
     assert not facade_calls
+
+
+def test_run_parallel_starts_ready_actor_while_direct_work_waits(tmp_path, monkeypatch):
+    from threading import Event
+
+    home = tmp_path / 'factory'
+    task_id = 'direct-sibling'
+    actor_started = Event()
+    with Store(home) as store:
+        store.create_task(dict(task_id=task_id, objective='Keep ready sibling moving',
+                               constraints={'parallel': {'max_nodes': 2}},
+                               budget={'max_turns': 4, 'wall_clock_s': 60}))
+        with store._transaction():
+            _apply_patch(store, task_id, {'add': [_node(dict(
+                node_id=key, kind='inspect', title=key, depends_on=[]), 0)
+                for key in ('a_slow', 'b_ready')]}, 0, 0, seed=True, planner='test')
+
+        def direct(worker, current_task_id, node):
+            if node['node_id'] != 'a_slow':
+                return None
+            assert actor_started.wait(timeout=5), 'ready actor waited for unrelated direct work'
+            obs = worker.append_observation(current_task_id, dict(kind='evidence', values={'ok': True}))
+            rev = worker.get_task(current_task_id)['current_decision_rev']
+            worker.advance_decision(current_task_id, rev, dict(
+                action={'type': 'accept'}, evidence_ids=[obs['obs_id']], reason_for_change='Direct work complete'))
+            return {'mode': 'fixture_state_change'}
+
+        async def facade(request):
+            query = json.loads(request.params['query'])
+            assert query['node_id'] == 'b_ready'
+            actor_started.set()
+            yield {'event_type': 'chat.final', 'content': 'Finished'}
+
+        monkeypatch.setattr(scheduler_direct, 'execute_direct_node', direct)
+        controller = Controller(home, store=store, facade=facade)
+        result = asyncio.run(controller.run(task_id))
+
+    assert actor_started.is_set()
+    assert result['outcome'] == 'accept'
 
 
 # --- Finding #3: legacy M2 request_id compatibility & non-duplicating retry ---
