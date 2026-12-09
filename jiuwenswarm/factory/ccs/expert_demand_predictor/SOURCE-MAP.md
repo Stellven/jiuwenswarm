@@ -56,3 +56,9 @@ server-context handoff supplies authoritative slot and prefill identity. WO4
 protects model source. The rejected native verification of the selected round-2
 candidate is retained in its factory session. The verifier change does not
 change predictor behavior.
+
+## Mandatory implementation & activation rules (DGX Spark GB10 / sm_121)
+
+- **Header/implementation parity (no unresolved link symbols):** Never declare a helper or overload in src/llama-moe-cache.h or src/llama-context.h without defining it in the matching .cpp file (src/llama-moe-cache.cpp / src/llama-context.cpp).
+- **Logging macro signature (common/log.h:131):** LOG_INFV(verbosity, fmt, ...) requires a leading integer verbosity argument; inside src/ prefer LLAMA_LOG_INFO(...) (src/llama-impl.h:28) so activation markers appear at -lv 3.
+- **Observable opt-in activation:** When LLAMA_EXPERT_PREDICT=1 is set, emit one startup LLAMA_LOG_INFO("expert_demand_predictor: active ...") line and exit summary stats so Lab benchmarks can prove the new path executed.

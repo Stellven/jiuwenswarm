@@ -1,0 +1,35 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - src/llama-graph.cpp
+    - src/llama-model.cpp
+    - src/llama-context.cpp
+    - src/llama-kv-cache.cpp
+    - ggml/src/ggml-cuda/mmid.cu
+  kind: performance
+supported:
+  host: {name: spark-gb10, arch: aarch64, cuda_arch: sm_121}
+  models: MiMo MoE checkpoints (MXFP4/GGUF) on DGX Spark unified memory.
+  dtype: any
+configuration:
+  env:
+    LLAMA_MIMO_MOE_OPT: '1'
+  source: >-
+    Use locate_moe_symbols to anchor edits in llama.cpp MiMo MoE routing, residency,
+    KV cache, and grouped-expert paths, then run local_patch_check before handoff.
+engagement_checks:
+  - 'Patch targets verified MiMo MoE routing, residency, KV, or grouped-expert symbols.'
+  - 'Patch applies cleanly to HEAD and passes local_patch_check.'
+correctness_obligations:
+  - Preserve greedy token equivalence and stock routing/KV behavior when optimization gates are unset.
+  - Keep edits bounded to valid UTF-8 source files without merge conflict markers or syntax errors.
+rollback:
+  source: Revert the MiMo MoE candidate branch diff or unset the optimization environment gate.
+  image: Restore the baseline engine build.
+acceptance:
+  type: performance
+modifies_region: [M.moe_routing, M.expert_weight_range, M.kv_cache]

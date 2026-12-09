@@ -324,8 +324,40 @@ def verify(inputs):
     return {"done": done, "checks": checks}
 
 
+
+DOMAIN_HOOK_PATTERNS = (
+    'ggml_backend_cpu_repack',
+    'repack',
+    'supports_op',
+    'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'ggml_vec_dot_iq2_xs_q8_K', 'ggml_vec_dot_mxfp4_q8_0',
+    'GGML_TYPE_Q8_K',
+    'ggml_vec_dot_iq2_xxs_q8_K',
+    'ggml_mul_mat_id',
+    'repack_tensor',
+    'GGML_CPU_REPACK',
+    'LLAMA_CPU_REPACK_IQ2_XXS',
+)
+
+
+def _dispatch_actor_capability(packet):
+    capability = packet.get("capability") if isinstance(packet, dict) else None
+    if capability not in ("locate_hooks", "local_patch_check"):
+        return None
+    from cc_mimo_tools import dispatch_actor_tool
+
+    return dispatch_actor_tool(
+        capability,
+        packet.get("inputs"),
+        domain_patterns=DOMAIN_HOOK_PATTERNS,
+    )
+
+
 def main():
     packet = json.load(sys.stdin)
+    actor_reply = _dispatch_actor_capability(packet)
+    if actor_reply is not None:
+        print(json.dumps(actor_reply))
+        return
     if packet.get("capability") != "verify":
         print(json.dumps({"outcome": "error", "error": {
             "code": "INVALID_INPUT", "message": "Expected the verify capability"}}))

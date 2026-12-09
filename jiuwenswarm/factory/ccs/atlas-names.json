@@ -64,6 +64,15 @@
       "target": null,
       "summary": "Compares native MoE cache sizes per prompt length and recommends a cache setting."
     },
+    "capped_runner": {
+      "capsule_id": "factory.capped_runner",
+      "title": "Capped run workbench",
+      "kind": "factory",
+      "atlas_cc_id": null,
+      "component": null,
+      "target": null,
+      "summary": "Runs builds, conversions, requantizations, server runs and paired accuracy as capped jobs of the task and records each run."
+    },
     "cc_qualification": {
       "capsule_id": "factory.cc_qualification",
       "title": "CC admission qualifier",
@@ -81,6 +90,24 @@
       "component": null,
       "target": null,
       "summary": "Summarizes CC invocation receipts and designs workflow fixtures."
+    },
+    "checkpoint_reader": {
+      "capsule_id": "weights.build_checkpoint_reader",
+      "title": "Checkpoint reader builder",
+      "kind": "builder",
+      "atlas_cc_id": "weights.build_checkpoint_reader",
+      "component": "Checkpoint reader",
+      "target": "llama.cpp",
+      "summary": "Validated, read-only index of checkpoint tensor byte ranges built from metadata only."
+    },
+    "cpu_weight_repack": {
+      "capsule_id": "backend.build_cpu_weight_repack",
+      "title": "CPU weight repack builder",
+      "kind": "builder",
+      "atlas_cc_id": "backend.build_cpu_weight_repack",
+      "component": "CPU weight repack",
+      "target": "llama.cpp",
+      "summary": "Gated four-row interleaved CPU layout and kernels for IQ2_XXS expert tensors under a byte cap."
     },
     "deep_profile": {
       "capsule_id": "factory.deep_profile",
@@ -145,6 +172,33 @@
       "target": "llama.cpp",
       "summary": "Read-ahead hints for the next MoE layer, learned from completed router selections."
     },
+    "expert_fill": {
+      "capsule_id": "engine.build_expert_fill",
+      "title": "Decode expert fill builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Decode expert fill",
+      "target": "llama.cpp",
+      "summary": "Reads the router-selected experts' non-resident mmap ranges with parallel preads before the expert matmuls, decode only; off by default (LLAMA_EXPERT_FILL)."
+    },
+    "expert_precision_bank": {
+      "capsule_id": "weights.build_expert_precision_bank",
+      "title": "Expert precision bank builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Expert precision bank",
+      "target": "llama.cpp",
+      "summary": "Loads a hot and a cold expert bank, remaps router ids per layer and adds the two matmul-by-id results, gated off by default."
+    },
+    "expert_precision_pack": {
+      "capsule_id": "tool.expert_precision_pack",
+      "title": "Expert precision pack tool",
+      "kind": "tool",
+      "atlas_cc_id": null,
+      "component": null,
+      "target": null,
+      "summary": "Cuts a per-expert precision pack from a stock GGUF: a hot bank, a cold bank and a per-layer expert map inside an extra-byte budget, with a verified receipt."
+    },
     "expert_prediction": {
       "capsule_id": "factory.expert_prediction",
       "title": "Expert prediction holdout analysis",
@@ -162,6 +216,15 @@
       "component": null,
       "target": null,
       "summary": "Summarizes issued versus useful expert prefetches against matched native controls."
+    },
+    "expert_residency_preloader": {
+      "capsule_id": "engine.build_expert_residency_preloader",
+      "title": "Expert residency preloader builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Expert residency preloader",
+      "target": "llama.cpp",
+      "summary": "Preloads top offline-ranked MoE experts from N-ranking into bounded expert-cache before generation under residency-policy with an independent default-off switch (LLAMA_EXPERT_PRELOAD) and warming slot arbitration."
     },
     "expert_scale_wiring": {
       "capsule_id": "weights.build_expert_scale_wiring",
@@ -298,6 +361,15 @@
       "target": null,
       "summary": "Estimates dependent transfers and compute for a CPU and GPU placement."
     },
+    "host_expert_store": {
+      "capsule_id": "engine.build_host_expert_store",
+      "title": "Host expert store builder",
+      "kind": "builder",
+      "atlas_cc_id": "engine.build_host_expert_store",
+      "component": "Host expert store",
+      "target": "llama.cpp",
+      "summary": "Budgeted host-RAM tier of whole mapped experts with an admission policy and pinned set."
+    },
     "inference_lab": {
       "capsule_id": "factory.inference_lab",
       "title": "Inference experiment analysis",
@@ -424,6 +496,15 @@
       "target": null,
       "summary": "Computes phase-separated rates and paired ratios from matched cells."
     },
+    "mimo_moe_specialist": {
+      "capsule_id": "mimo.moe_specialist",
+      "title": "MiMo MoE routing builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "MiMo MoE routing",
+      "target": "llama.cpp",
+      "summary": "Locates MiMo MoE routing, residency, KV, and grouped-expert symbols and runs deterministic local patch checks in llama.cpp."
+    },
     "muse_nvfp4_reader": {
       "capsule_id": "weights.build_muse_nvfp4_reader",
       "title": "Muse NVFP4 reader builder",
@@ -460,6 +541,15 @@
       "target": "llama.cpp",
       "summary": "Bounded recording of selected experts and scheduler observations without changing inference."
     },
+    "paired_accuracy": {
+      "capsule_id": "eval.paired_accuracy",
+      "title": "Paired accuracy gate",
+      "kind": "tool",
+      "atlas_cc_id": null,
+      "component": null,
+      "target": "llama.cpp",
+      "summary": "Fixes a seeded MMLU question order and checks a paired reference-vs-candidate accuracy run: identical prompts, planned checkpoints, and the paired interval of the loss against a pinned margin."
+    },
     "performance_baseline": {
       "capsule_id": "engine.performance_baseline",
       "title": "Performance ceiling analysis",
@@ -478,6 +568,24 @@
       "target": null,
       "summary": "Evaluates tensor errors against an explicit approximation budget."
     },
+    "prefill_batch_sizing": {
+      "capsule_id": "engine.size_prefill_batch",
+      "title": "Prefill batch sizing",
+      "kind": "tool",
+      "atlas_cc_id": null,
+      "component": null,
+      "target": "llama.cpp",
+      "summary": "Sizes prefill batches to the target device budget using measured allocation and compute costs."
+    },
+    "prefix_state_cache": {
+      "capsule_id": "memory.build_prefix_state_cache",
+      "title": "Prefix state cache builder",
+      "kind": "builder",
+      "atlas_cc_id": "memory.build_prefix_state_cache",
+      "component": "Prefix state cache",
+      "target": "llama.cpp",
+      "summary": "Ledger-admitted, reuse-aware, identity-guarded prefix state cache for the server."
+    },
     "quant_kernel_profile": {
       "capsule_id": "analysis.quant_kernel_profile",
       "title": "Quantized kernel profile analysis",
@@ -486,6 +594,15 @@
       "component": null,
       "target": null,
       "summary": "Inventories quantized matmul and dequantization paths and their share of request time."
+    },
+    "quantized_matmul_kernel": {
+      "capsule_id": "backend.build_quantized_matmul_kernel",
+      "title": "Quantized matmul kernel builder",
+      "kind": "builder",
+      "atlas_cc_id": "backend.build_quantized_matmul_kernel",
+      "component": "Quantized matmul kernel",
+      "target": "llama.cpp",
+      "summary": "Measured vector-to-tile switch table for quantized matmul, with path counters."
     },
     "request_fault_io_analysis": {
       "capsule_id": "analysis.request_fault_io",
@@ -505,6 +622,15 @@
       "target": null,
       "summary": "Ranks experts from routing counts and reports coverage, payload bytes and copy timing."
     },
+    "sequence_kv_cache": {
+      "capsule_id": "memory.build_sequence_kv_cache",
+      "title": "Sequence KV manager builder",
+      "kind": "builder",
+      "atlas_cc_id": "memory.build_sequence_kv_cache",
+      "component": "Sequence KV manager",
+      "target": "llama.cpp",
+      "summary": "KV admission to a byte budget with occupancy, release and placement-failure accounting."
+    },
     "serving_scheduler_lab": {
       "capsule_id": "engine.serving_scheduler_lab",
       "title": "Serving scheduler analysis",
@@ -523,15 +649,6 @@
       "target": null,
       "summary": "Inspects and edits the task-owned source checkout and records local commits."
     },
-    "capped_runner": {
-      "capsule_id": "factory.capped_runner",
-      "title": "Capped run workbench",
-      "kind": "factory",
-      "atlas_cc_id": null,
-      "component": null,
-      "target": null,
-      "summary": "Runs builds, conversions, requantizations, server runs and paired accuracy as capped jobs of the task and records each run."
-    },
     "spark_gap_analysis": {
       "capsule_id": "factory.spark_gap_analysis",
       "title": "Engine gap analysis",
@@ -540,6 +657,15 @@
       "component": null,
       "target": null,
       "summary": "Quantifies the TTFT and decode gap between matched arms and the reference engine."
+    },
+    "speculative_decoder": {
+      "capsule_id": "decode.build_speculative_decoder",
+      "title": "Speculative decoder builder",
+      "kind": "builder",
+      "atlas_cc_id": "decode.build_speculative_decoder",
+      "component": "Speculative decoder",
+      "target": "llama.cpp",
+      "summary": "Adaptive per-slot draft depth from observed acceptance under the configured ceiling."
     },
     "ssd_streaming_lab": {
       "capsule_id": "engine.ssd_streaming_lab",
@@ -613,114 +739,6 @@
       "target": "llama.cpp",
       "summary": "Offline byte-budget placement plan and the loader readback that applies it."
     },
-    "paired_accuracy": {
-      "capsule_id": "eval.paired_accuracy",
-      "title": "Paired accuracy gate",
-      "kind": "tool",
-      "atlas_cc_id": null,
-      "component": null,
-      "target": "llama.cpp",
-      "summary": "Fixes a seeded MMLU question order and checks a paired reference-vs-candidate accuracy run: identical prompts, planned checkpoints, and the paired interval of the loss against a pinned margin."
-    },
-    "prefill_batch_sizing": {
-      "capsule_id": "engine.size_prefill_batch",
-      "title": "Prefill batch sizing",
-      "kind": "tool",
-      "atlas_cc_id": null,
-      "component": null,
-      "target": "llama.cpp",
-      "summary": "Sizes prefill batches to the target device budget using measured allocation and compute costs."
-    },
-    "expert_fill": {
-      "capsule_id": "engine.build_expert_fill",
-      "title": "Decode expert fill builder",
-      "kind": "builder",
-      "atlas_cc_id": null,
-      "component": "Decode expert fill",
-      "target": "llama.cpp",
-      "summary": "Reads the router-selected experts' non-resident mmap ranges with parallel preads before the expert matmuls, decode only; off by default (LLAMA_EXPERT_FILL)."
-    },
-    "checkpoint_reader": {
-      "capsule_id": "weights.build_checkpoint_reader",
-      "title": "Checkpoint reader builder",
-      "kind": "builder",
-      "atlas_cc_id": "weights.build_checkpoint_reader",
-      "component": "Checkpoint reader",
-      "target": "llama.cpp",
-      "summary": "Validated, read-only index of checkpoint tensor byte ranges built from metadata only."
-    },
-    "cpu_weight_repack": {
-      "capsule_id": "backend.build_cpu_weight_repack",
-      "title": "CPU weight repack builder",
-      "kind": "builder",
-      "atlas_cc_id": "backend.build_cpu_weight_repack",
-      "component": "CPU weight repack",
-      "target": "llama.cpp",
-      "summary": "Gated four-row interleaved CPU layout and kernels for IQ2_XXS expert tensors under a byte cap."
-    },
-    "expert_precision_bank": {
-      "capsule_id": "weights.build_expert_precision_bank",
-      "title": "Expert precision bank builder",
-      "kind": "builder",
-      "atlas_cc_id": null,
-      "component": "Expert precision bank",
-      "target": "llama.cpp",
-      "summary": "Loads a hot and a cold expert bank, remaps router ids per layer and adds the two matmul-by-id results, gated off by default."
-    },
-    "expert_precision_pack": {
-      "capsule_id": "tool.expert_precision_pack",
-      "title": "Expert precision pack tool",
-      "kind": "tool",
-      "atlas_cc_id": null,
-      "component": null,
-      "target": null,
-      "summary": "Cuts a per-expert precision pack from a stock GGUF: a hot bank, a cold bank and a per-layer expert map inside an extra-byte budget, with a verified receipt."
-    },
-    "host_expert_store": {
-      "capsule_id": "engine.build_host_expert_store",
-      "title": "Host expert store builder",
-      "kind": "builder",
-      "atlas_cc_id": "engine.build_host_expert_store",
-      "component": "Host expert store",
-      "target": "llama.cpp",
-      "summary": "Budgeted host-RAM tier of whole mapped experts with an admission policy and pinned set."
-    },
-    "prefix_state_cache": {
-      "capsule_id": "memory.build_prefix_state_cache",
-      "title": "Prefix state cache builder",
-      "kind": "builder",
-      "atlas_cc_id": "memory.build_prefix_state_cache",
-      "component": "Prefix state cache",
-      "target": "llama.cpp",
-      "summary": "Ledger-admitted, reuse-aware, identity-guarded prefix state cache for the server."
-    },
-    "quantized_matmul_kernel": {
-      "capsule_id": "backend.build_quantized_matmul_kernel",
-      "title": "Quantized matmul kernel builder",
-      "kind": "builder",
-      "atlas_cc_id": "backend.build_quantized_matmul_kernel",
-      "component": "Quantized matmul kernel",
-      "target": "llama.cpp",
-      "summary": "Measured vector-to-tile switch table for quantized matmul, with path counters."
-    },
-    "sequence_kv_cache": {
-      "capsule_id": "memory.build_sequence_kv_cache",
-      "title": "Sequence KV manager builder",
-      "kind": "builder",
-      "atlas_cc_id": "memory.build_sequence_kv_cache",
-      "component": "Sequence KV manager",
-      "target": "llama.cpp",
-      "summary": "KV admission to a byte budget with occupancy, release and placement-failure accounting."
-    },
-    "speculative_decoder": {
-      "capsule_id": "decode.build_speculative_decoder",
-      "title": "Speculative decoder builder",
-      "kind": "builder",
-      "atlas_cc_id": "decode.build_speculative_decoder",
-      "component": "Speculative decoder",
-      "target": "llama.cpp",
-      "summary": "Adaptive per-slot draft depth from observed acceptance under the configured ceiling."
-    },
     "workspace_allocator": {
       "capsule_id": "memory.build_workspace_allocator",
       "title": "Workspace allocator builder",
@@ -729,15 +747,6 @@
       "component": "Workspace allocator",
       "target": "llama.cpp",
       "summary": "Compute-buffer budget by measure-only reservation and micro-batch admission."
-    },
-    "expert_residency_preloader": {
-      "capsule_id": "engine.build_expert_residency_preloader",
-      "title": "Expert residency preloader builder",
-      "kind": "builder",
-      "atlas_cc_id": null,
-      "component": "Expert residency preloader",
-      "target": "llama.cpp",
-      "summary": "Preloads top offline-ranked MoE experts from N-ranking into bounded expert-cache before generation under residency-policy with an independent default-off switch (LLAMA_EXPERT_PRELOAD) and warming slot arbitration."
     }
   }
 }

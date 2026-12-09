@@ -13,7 +13,7 @@ change:
     - src/llama-expert-fill.h
   kind: observability
 supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  host: {name: dgx-spark-gb10, arch: aarch64, cuda_arch: sm_121}
   models: MoE mapped host weight ranges with a supported selected-expert backend copy path.
   dtype: any
 configuration:

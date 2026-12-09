@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 CAPSULES = Path(__file__).resolve().parents[2] / "jiuwenswarm/factory/ccs"
-EVIDENCE = Path("/data/cc10-viability-20261123/impl")
+EVIDENCE = Path(os.environ.get("FACTORY_CC10_VIABILITY", "/data/cc10-viability-20261123/impl"))
 PIN = "9048bad8d6e3a0f9f1726e238e451181c7e02613"
 
 
@@ -154,7 +154,8 @@ def test_w4_roles_bind_both_halves_and_match_the_declared_target():
         roles = json.loads((bundle / "roles.json").read_text())
         assert roles["format"] == "factory-roles/2"
         assert set(roles["materials"]) == set(decl["materials"])
-        assert roles["capabilities"] == {"verify": {"kind": "tool", "for": "checker"}}
+        assert roles["capabilities"]["verify"] == {"kind": "tool", "for": "checker"}
+        assert set(roles["capabilities"]) <= {"verify", "locate_hooks", "local_patch_check"}
         for name, role in roles["materials"].items():
             assert role["for"] in ("actor", "checker", "both")
             assert (bundle / decl["materials"][name]["path"]).is_file()
