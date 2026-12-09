@@ -293,3 +293,49 @@ def test_native_worker_scopes_sibling_delivery_inputs(tmp_path, monkeypatch, kin
             query=json.dumps(dict(node_id='deliver')), turn=1, session_id='deliver-1',
             grants=effects if granted else ['process.exec', 'workspace.write'])))
         assert error is None
+
+
+def test_bound_tool_payload_enforces_total_budget_across_multipart_list():
+    import json
+    from jiuwenswarm.factory.agent_runtime import MAX_TOOL_RESULT_CHARS, _bound_tool_payload
+
+    # Reproduce 10 x 24,000-char text items (~240 KB total) where each item is under the cap.
+    multipart = [{'type': 'text', 'text': f'chunk-{i}-' + ('x' * 24000)} for i in range(10)]
+    bounded = _bound_tool_payload(multipart)
+    assert len(json.dumps(bounded, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    assert len(json.dumps(bounded, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS
+    assert any('truncated' in str(item.get('text', '')) for item in bounded if isinstance(item, dict))
+
+    # Dict payload preserves receipt identity fields while enforcing total budget.
+    big_dict = {'call': 'call-123', 'key': 'key-456', 'state': 'succeeded', 'outputs': {'blob': 'y' * 80000}}
+    bounded_dict = _bound_tool_payload(big_dict)
+    assert bounded_dict['truncated'] is True
+    assert bounded_dict['call'] == 'call-123'
+    assert bounded_dict['key'] == 'key-456'
+    assert len(json.dumps(bounded_dict, ensure_ascii=True)) <= MAX_TOOL_RESULT_CHARS
+    assert len(json.dumps(bounded_dict, ensure_ascii=False)) <= MAX_TOOL_RESULT_CHARS
+
+
+@pytest.mark.asyncio
+async def test_receipt_reader_preserves_full_pages_under_json_escaping(tmp_path):
+    import asyncio
+
+    sample = {'result': {'structuredContent': {'log': '\u2603' * 18000, 'passed': True}}}
+    path = agent_runtime._persist_tool_receipt(tmp_path, 'retained', sample)
+    reader = agent_runtime._receipt_reader_tool(tmp_path, asyncio.Queue(), agent_id='fixture')
+    assert 'error' in await reader.invoke({'receipt_id': '../retained'})
+    isolated_reader = agent_runtime._receipt_reader_tool(tmp_path / 'other-session', asyncio.Queue(), agent_id='other')
+    assert 'error' in await isolated_reader.invoke({'receipt_id': 'retained'})
+
+    offset = 0
+    pages = []
+    while offset is not None:
+        page = await reader.invoke({'receipt_id': 'retained', 'offset': offset, 'limit': 32000})
+        assert page['offset'] == offset
+        assert page['content']
+        assert len(json.dumps(page, ensure_ascii=True)) <= agent_runtime.MAX_TOOL_RESULT_CHARS
+        pages.append(page['content'])
+        offset = page['next_offset']
+    assert len(pages) > 1
+    assert ''.join(pages) == agent_runtime.read_tool_receipt(path)['content']
+    assert json.loads(''.join(pages)) == sample
