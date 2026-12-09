@@ -250,6 +250,8 @@ def test_model_api_runs_separate_jiuwen_review_agents(run_node, store, monkeypat
     prompts = [entry['messages'][0]['content'] for _, entry in requests]
     assert [prompt.splitlines()[0] for prompt in prompts] == ['checker', 'node_verifier']
     assert all(node_check.REVIEW_EVIDENCE_BOUNDARY in prompt for prompt in prompts)
+    checker_query = requests[0][1]['messages'][-1]['content']
+    assert 'The standalone node verifier judges the combined output.' in checker_query
 
 
 def test_failed_tool_stops_checker_and_goes_to_actor(run_node, store):

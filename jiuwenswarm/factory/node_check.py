@@ -1354,7 +1354,10 @@ def _limited(argv, role):
 def _role_prompt(role, packet):
     schema = ROLE_SCHEMAS[role]
     instruction = ('Check this CC against its checker rules. Use the supplied candidate evidence and checker '
-                   'materials. Judge each applicable rule separately '
+                   'materials. Use the output scope for context and judge this capsule’s own contribution. '
+                   'The standalone node verifier judges the combined output. Do not require other capsule '
+                   'sign-offs or the node verdict unless a sealed checker rule explicitly requires that evidence. '
+                   'Judge each applicable rule separately '
                    'and cite the observed evidence for each status. A tool row with verified_diff is linked by '
                    'the host to the exact patch bytes and base revision that the tool checked. '
                    'A source_ancestry record links that preimage to the pinned engine base through accepted '
