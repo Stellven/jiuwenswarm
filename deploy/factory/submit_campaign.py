@@ -3,25 +3,11 @@ import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 
-from jiuwenswarm.gateway.channel_manager.web.production_studio import settings
+from jiuwenswarm.production_studio_client import request, settings
 from jiuwenswarm.factory.planner_versions import BUILTIN
-
-
-def request(socket, path, payload=None):
-    command = ['curl', '--silent', '--show-error', '--fail-with-body', '--max-time', '180',
-               '--unix-socket', socket, 'http://localhost/api/factory/' + path]
-    if payload is not None:
-        command.extend(['--header', 'Origin: http://localhost',
-                        '--header', 'Content-Type: application/json', '--data-binary', '@-'])
-    result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                            text=True, capture_output=True)
-    if result.returncode:
-        raise RuntimeError((result.stdout or result.stderr).strip()[:500])
-    return json.loads(result.stdout)
 
 
 def main():

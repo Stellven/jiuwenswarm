@@ -523,8 +523,17 @@ def main(argv=None):
             from pathlib import Path
             task_file = Path(args.task_file).expanduser()
             if args.planner_run or (task_file.name == 'task.json' and (task_file.parent / 'plan-record.json').is_file()):
-                from .scheduler_handoff import ingest_graph_for_scheduler
                 graph_file = task_file if args.planner_run else task_file.with_name('graph.json')
+                from jiuwenswarm import production_studio_client
+                policy = production_studio_client.settings()
+                if policy is not None:
+                    handoff = production_studio_client.request(policy['socket'], 'scheduler/init', {
+                        'plan_graph_path': str(graph_file.resolve(strict=True)), 'mode': 'live',
+                    })
+                    print(f"Studio run {handoff['run_id']} in {handoff['factory_home']}", file=sys.stderr)
+                    print(handoff['task_id'])
+                    return
+                from .scheduler_handoff import ingest_graph_for_scheduler
                 print(ingest_graph_for_scheduler(graph_file, home, mode='live')['task_id'])
                 return
         controller = Controller(home, grants=getattr(args, 'grant', []))

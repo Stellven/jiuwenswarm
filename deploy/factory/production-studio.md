@@ -43,6 +43,19 @@ The client prints the plan ID and compiler pin, waits for planning to finish,
 and creates a live scheduler handoff. Pass `--start` to start the controller
 as well. A campaign with a completed intent can pass `--intent-run-id ID`.
 
+`jiuwenswarm-factory init --planner-run /path/to/plan/graph.json` submits
+the saved graph to this same Studio. The equivalent `init /path/to/plan/task.json`
+form follows the same route. Studio looks up the plan in its own planner root,
+checks its active compiler and allocates the scheduler home. The CLI prints
+the task ID on stdout and the Studio run ID and home on stderr. To resume that
+run, use `jiuwenswarm-factory --home STUDIO_RUN_HOME resume TASK_ID` with its
+usual grants. Resume uses the existing handoff and compiler pin.
+
+Roll out the CLI and Studio together. The registry binds an admission to the
+Factory host revision, which includes `jiuwenswarm/factory/cli.py`. Initialize
+the registry for the release being promoted and admit its intended compiler
+there. Keep the previous release and its registry together for rollback.
+
 During migration, direct new submissions to the managed socket. Keep older
 processes that own active runs until those runs finish. Older checkouts that
 predate the startup guard can still serve their own workspaces. Where operators

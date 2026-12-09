@@ -183,6 +183,19 @@ class FactorySchedulerService:
         if prepare_checkout is not None and not isinstance(prepare_checkout, bool):
             raise HTTPException(400, '`prepare_checkout` must be a boolean')
 
+        from . import production_studio
+        policy = production_studio.settings()
+        if 'plan_graph_path' in payload:
+            if policy is None:
+                raise HTTPException(409, 'Managed CLI handoffs require the production Studio')
+            graph_path = payload['plan_graph_path']
+            if 'plan_id' in payload or 'graph_json' in payload or not isinstance(graph_path, str):
+                raise HTTPException(400, 'Supply a single production plan graph path')
+            path = Path(graph_path)
+            if path.name != 'graph.json' or path.parent.parent != self.planner_root:
+                raise HTTPException(409, 'Select a graph.json stored in the production Studio planner root')
+            plan_id = path.parent.name
+
         if not plan_id and not isinstance(graph_json, dict):
             raise HTTPException(400, 'Expected `plan_id` or `graph_json`')
 
@@ -199,8 +212,6 @@ class FactorySchedulerService:
             pid = None
             source = graph_json
 
-        from . import production_studio
-        policy = production_studio.settings()
         if policy is not None:
             if not pid:
                 raise HTTPException(409, 'Submit a campaign through the production planner first')

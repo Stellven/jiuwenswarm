@@ -1,22 +1,8 @@
 """PC deployment policy for the Factory Studio server and its campaign clients."""
-import json
 import os
 from pathlib import Path
 
-
-def settings():
-    for path in (Path('/etc/jiuwenswarm/production-studio.json'),
-                 Path.home() / '.config/jiuwenswarm/production-studio.json'):
-        try:
-            raw = path.read_text(encoding='utf-8')
-        except FileNotFoundError:
-            continue
-        config = json.loads(raw)
-        for field in ('socket', 'registry'):
-            if not isinstance(config.get(field), str) or not Path(config[field]).is_absolute():
-                raise ValueError(f'{path} requires an absolute {field} path')
-        return config
-    return None
+from jiuwenswarm.production_studio_client import settings
 
 
 def active_version(config):

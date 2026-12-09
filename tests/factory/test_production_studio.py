@@ -1,7 +1,11 @@
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
+import tempfile
+import threading
+import time
 
 import pytest
 from fastapi import FastAPI
@@ -129,3 +133,91 @@ def test_handoff_rejects_uploaded_missing_and_stale_plans_before_allocating(tmp_
     with pytest.raises(HTTPException) as template:
         FactoryHttpService().launch('prepared-template')
     assert template.value.status_code == 409
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux managed Studio')
+def test_cli_handoff_over_socket_rejects_stale_plan_and_resumes_original_pin(tmp_path, monkeypatch, capsys):
+    import uvicorn
+    from jiuwenswarm.factory import cli, node_worker, scheduler_handoff, tla_check
+    from jiuwenswarm.factory.store import Store
+    from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import (
+        FactorySchedulerService, attach_scheduler_routes,
+    )
+    from test_rsi_planner_admission import make_plan
+
+    if not shutil.which('bwrap') or not shutil.which('curl'):
+        pytest.skip('requires bubblewrap and curl')
+    try:
+        tla_check.tools()
+    except tla_check.TlaUnavailable as exc:
+        pytest.skip(str(exc))
+
+    registry = tmp_path / 'registry'
+    planner_versions.initialize(registry)
+    monkeypatch.setenv('FACTORY_PLANNER_RELEASES', str(registry))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    monkeypatch.setattr(studio, '_in_service', lambda: True)
+    # Keep this live-mode handoff offline at its external checkout and login boundaries.
+    monkeypatch.setattr(scheduler_handoff, 'prepare_owned_checkout', lambda *a, **kw: {'prepared': False})
+    monkeypatch.setattr(scheduler_handoff, 'prepare_worker_login', lambda home: {'prepared': False})
+    source = planner_versions.COMPILER.read_bytes() + b'\n# CLI handoff test.\n'
+    admitted = planner_versions.activate(registry, (0, 'builtin'), source, 'admit')
+    plans = tmp_path / 'planner'
+    homes = tmp_path / 'scheduler'
+    local_home = tmp_path / 'cli-home'
+    init = ['--home', str(local_home), 'init']
+    with tempfile.TemporaryDirectory(dir='/tmp') as socket_dir:
+        socket = str(Path(socket_dir) / 'studio.sock')
+        config = tmp_path / '.config/jiuwenswarm/production-studio.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({'socket': socket, 'registry': str(registry)}))
+        plan = make_plan(plans, 'cli', conflicting_limits=False)
+        app = FastAPI()
+        attach_scheduler_routes(app, FactorySchedulerService(homes, planner_root=plans))
+        server = uvicorn.Server(uvicorn.Config(app, uds=socket, log_level='error'))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+            cli.main([*init, '--planner-run', str(plan / 'graph.json')])
+            home, = homes.iterdir()
+            meta_file = home / 'planner_handoff/metadata.json'
+            original = meta_file.read_bytes()
+            meta = json.loads(original)
+            task = meta['task_id']
+            output = capsys.readouterr()
+            assert output.out.strip().endswith(task)
+            assert meta['run_id'] in output.err and str(home) in output.err
+            assert meta['compiler_version'] == admitted[1]
+            planner_versions.activate(registry, admitted, None, 'rollback', rollback=True)
+            for args in (['--planner-run', str(plan / 'graph.json')], [str(plan / 'task.json')]):
+                with pytest.raises(SystemExit) as rejected:
+                    cli.main(init + args)
+                assert rejected.value.code == 2
+                assert 'active production planner' in capsys.readouterr().err
+            assert list(homes.iterdir()) == [home]
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            app.state.production_studio_lock.close()
+        with pytest.raises(SystemExit) as unavailable:
+            cli.main([*init, '--planner-run', str(plan / 'graph.json')])
+        assert unavailable.value.code == 2
+        assert not local_home.exists()
+
+    cli.main(['--home', str(home), 'pause', task, 'test pause'])
+    with Store(home) as store:
+        grants = store.get_task(task)['allowed_effects']
+    # Stop at the worker boundary after the real controller resumes the stored run.
+    resumed = []
+    def worker_boundary(run_home, work):
+        resumed.append(run_home)
+        return 'offline worker boundary'
+    monkeypatch.setattr(node_worker, 'worker_start_problem', worker_boundary)
+    cli.main(['--home', str(home), 'resume', task, *(arg for grant in grants for arg in ('--grant', grant))])
+    assert resumed == [home]
+    assert meta_file.read_bytes() == original
