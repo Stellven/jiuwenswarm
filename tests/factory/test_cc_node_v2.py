@@ -107,6 +107,7 @@ class Judge:
         self.verdict = 'pass'
         self.issues = []
         self.output_status = 'pass'
+        self.rules = [dict(rule='good', status='pass', evidence='a.c')]
 
     def __call__(self, prompt, *, role, workspace):
         packet = json.loads(prompt.split('\n')[-1])
@@ -116,7 +117,7 @@ class Judge:
                 source = workspace / 'candidates/change/a.c'
                 assert source.read_text() == 'int good;\n'
                 source.write_text('private helper edit')
-            return json.dumps(dict(verdict=self.verdict, rules=[dict(rule='good', status='pass', evidence='a.c')],
+            return json.dumps(dict(verdict=self.verdict, rules=self.rules,
                                    findings=[] if self.verdict != 'fail' else [
                                        dict(severity='blocker', what='Fix the candidate source', evidence='a.c')]))
         return json.dumps(dict(verdict='pass', outputs=[
@@ -184,13 +185,13 @@ def test_separate_verdict_packets_and_closure(run_node, store):
 def test_model_api_runs_separate_jiuwen_review_agents(run_node, store, monkeypatch):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
-    from openjiuwen.core.single_agent import ReActAgent
+    from openjiuwen.harness.deep_agent import DeepAgent
 
     from jiuwenswarm.factory import node_check
     from test_node_check_binding import update
 
     requests, sessions = [], []
-    invoke = ReActAgent.invoke
+    invoke = DeepAgent.invoke
 
     async def record(agent, inputs, **kwargs):
         sessions.append((agent, inputs['conversation_id']))
@@ -217,7 +218,7 @@ def test_model_api_runs_separate_jiuwen_review_agents(run_node, store, monkeypat
             self.end_headers()
             self.wfile.write(body)
 
-    monkeypatch.setattr(ReActAgent, 'invoke', record)
+    monkeypatch.setattr(DeepAgent, 'invoke', record)
     monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
     monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'review-fixture')
     with ThreadingHTTPServer(('127.0.0.1', 0), ModelEndpoint) as server:
@@ -277,6 +278,27 @@ def test_checker_cant_tell_is_infrastructure(run_node, store):
     assert not part_failures(store, 'parts', node_of(store, 'parts', 'build'))
     with pytest.raises(ValueError, match='passing sign-off'):
         check(run_node, 'node')
+
+
+def test_checker_returns_confirmed_defect_alongside_missing_evidence(run_node, store):
+    from jiuwenswarm.factory.node_check import part_failures
+    from test_node_check_binding import node_of
+
+    judge = run_node[1]
+    judge.verdict = 'cant_tell'
+    judge.rules = [
+        dict(rule='disabled path', status='fail', evidence='a.c performs a lookup before the gate'),
+        dict(rule='runtime evidence', status='cant_tell', evidence='Lab run pending'),
+    ]
+
+    result = check(run_node, 'cc:test.build_thing')
+
+    assert result['outcome'] == 'fail' and not result['passed']
+    assert result['agent_reply']['rules'] == judge.rules
+    failure, = part_failures(store, 'parts', node_of(store, 'parts', 'build'))
+    finding, = failure['findings']
+    assert finding['what'] == 'Failed checker rule: disabled path'
+    assert finding['evidence'] == judge.rules[0]['evidence']
 
 
 @pytest.mark.parametrize('output_field', [{}, {'output': None}])

@@ -1429,10 +1429,12 @@ def _checked_role_reply(raw, role, packet):
     failed_rows = any(row['status'] == 'fail' for row in rows)
     if reply['verdict'] == 'fail' and not (failed_rows or findings):
         raise ValueError(f'{role} reported failure without evidence of what failed')
+    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
+    if failed:
+        return reply, False
     if reply['verdict'] == 'cant_tell' or any(r['status'] == 'cant_tell' for r in rows):
         return reply, None
-    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
-    return reply, not failed
+    return reply, True
 
 
 def _role_decision(reviewer, role, packet, workspace):
