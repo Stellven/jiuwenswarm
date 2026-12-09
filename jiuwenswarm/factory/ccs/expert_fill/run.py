@@ -214,8 +214,8 @@ def runtime(inputs, checkout, head, work, src, require, cap):
     sp = fill_runs.stats(errp)
     ok = rcp == 0 and sp is not None and sp.get("calls", -1) == 0
     acc.append(check("prefill_not_filled", "pass" if ok else "fail",
-                     "prompt-only run (-n 1) with the gate set: stats calls=0 (decode-only by default)" if ok else
-                     f"prompt-only run rc {rcp}, stats {sp}: the default fill touches prefill ubatches", RUNTIME))
+                     "standard multi-token prompt fixture (-n 1) with the gate set: stats calls=0" if ok else
+                     f"prompt-only run rc {rcp}, stats {sp}: the standard multi-token prompt fixture did not stay inactive", RUNTIME))
 
     # several ubatches: a prompt longer than the default ubatch, the fill on every ubatch, a longer generation
     rcl_s, outl_s, errl_s, _ = fill_runs.simple(stock, pack, co.capped, cap, n=96, prompt=fill_runs.LONG_PROMPT)

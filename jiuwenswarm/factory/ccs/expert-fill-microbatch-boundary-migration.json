@@ -1,0 +1,22 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.5",
+      "from_release": "f3426bd312d44f228b59badcae29e465e38b0087f334ea85ec46be162d56f987",
+      "from_commit": "577d42e6f3e87fb1779825dba879c9bdfbc68867",
+      "to_version": "2.0.6",
+      "to_release": "a05537498fb6ce70741bfc9299196d280c73e3cdbedbb6b04d916c29188e486a",
+      "changed_files": [
+        "METHOD.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "components/expert_fill/component.yaml",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Align the checker with the pinned decoder microbatch boundary and retain parity, read budget, fill ordering and opt-out gates."
+    }
+  ]
+}
