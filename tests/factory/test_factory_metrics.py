@@ -137,6 +137,8 @@ def test_telemetry_summary_all_me01_kpis_and_show(tmp_path, capsys):
         dict(event='lab.report', task_id='t', ts=1600.0, request_id='req-1', passed=True,
              verdict='improved', improved=True, spark_s=600.0, custody=True),
         dict(event='lab.custody', task_id='t', ts=1610.0, request_id='req-1', accepted=True),
+        dict(event='lab.custody', task_id='t', ts=2800.0, node_id='publish-source',
+             request_id='req-2', accepted=True),
         dict(event='node.check', task_id='t', ts=2800.0, node_id='deliver', selector='node',
              role='node_verifier', outcome='pass', passed=True, record_id='chk-deliv', is_reviewer=True, duration_ms=200.0),
         dict(event='operator.pause', task_id='t', ts=2000.0, record_id='p1', action='pause', at=2000.0, by='op'),
@@ -235,6 +237,8 @@ def test_run_record_compute_run_metrics_from_snapshot():
             {'obs_id': 'r1', 'action': 'resume', 'pause': 'p1', 'at': 1680.0, 'by': 'op'},
         ],
         'actions': [
+            {'kind': 'lab_custody', 'obs_id': 'req-1:request', 'created': 2800.0,
+             'values': {'node_id': 'publish-source', 'request_id': 'req-1', 'accepted': True}},
             {'kind': 'actor_turn', 'obs_id': 'at-1', 'created': 1030.0, 'values': {'tokens': {'input_tokens': 250, 'output_tokens': 50}}},
             {'kind': 'attempt_excused', 'obs_id': 'ex-1', 'created': 2360.0, 'values': {'attempt_id': 'lab-f1', 'reason': 'host reset'}},
             {'kind': 'reuse_decision', 'obs_id': 'ru-1', 'created': 1040.0, 'values': {'action': 'reuse_receipt', 'kind': 'pack'}},
@@ -268,3 +272,36 @@ def test_run_record_compute_run_metrics_from_snapshot():
     assert m['failed_lab_attempts'] == {'total': 2, 'excused': 1, 'unexcused': 1}
     assert m['operator_rescue'] == {'incidents': 1, 'total_s': pytest.approx(180.0), 'open_pause_since': None}
     assert m['reuse'] == {'receipts_reused': 1, 'inflight_linked': 1, 'stable_failures_skipped': 1}
+
+
+@pytest.mark.parametrize(('gate', 'correctness', 'outcome', 'linked', 'expected'), [
+    ('improved', 'pass', 'ok', True, 1),
+    ('invalid', 'pass', 'ok', True, 0),
+    ('not_measured', 'pass', 'ok', True, 0),
+    ('improved', 'fail', 'ok', True, 0),
+    ('improved', 'pass', 'measurement_failed', True, 0),
+    ('improved', 'pass', 'ok', False, 0),
+])
+def test_ab_improvement_kpis_use_the_linked_evaluation(tmp_path, gate, correctness, outcome, linked, expected):
+    with Store(tmp_path / 'store') as store:
+        task_id = 'ab-kpis'
+        store.create_task(dict(task_id=task_id, objective='Compare candidate and stock',
+                               contract_id='ab-contract', constraints={'contract_sha256': 'a' * 64}))
+        result = store.append_observation(task_id, dict(
+            obs_id='lab-run:observation', kind='ab_result', values=dict(gate=gate, ratio=1.25),
+            host_run={'attempt_id': 'lab-run'},
+        ))
+        store.add_evaluation(task_id, dict(
+            eval_id='lab-run:evaluation', contract_id='ab-contract', contract_version='1', contract={},
+            inputs=dict(observation_id=result['obs_id'] if linked else 'another:observation', ab_result=result['values']),
+            execution_outcome=outcome, correctness=correctness, evidence_completeness='complete',
+        ))
+        events = telemetry.read_events(store.home, task_id)
+        assert telemetry.summary(events)['metrics']['verified_improvements'] == expected
+        assert run_record.run_metrics(store, task_id)['verified_improvements'] == expected
+
+        if linked:
+            # Old events retained the producer's paired record IDs.
+            for event in events:
+                event.pop('observation_id', None)
+            assert telemetry.summary(events)['metrics']['verified_improvements'] == expected

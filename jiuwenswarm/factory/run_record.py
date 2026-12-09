@@ -6,7 +6,7 @@ import math
 import re
 from uuid import uuid4
 
-from . import node_check, parallel, run_pause, scheduler, scheduler_actions, taskgraph
+from . import node_check, parallel, run_pause, scheduler, scheduler_actions, taskgraph, telemetry
 from .contract_v2 import schema_errors
 from .node_contract import from_contract
 from .redact import sanitize
@@ -492,7 +492,7 @@ def compute_run_metrics(snapshot):
     """Pure, deterministic KPI summary computed from a run snapshot.
 
     Accepts a run-record snapshot (or partial dict) with ``nodes``, ``attempts``,
-    ``decisions``, ``pause_history``, and ``actions``.
+    ``decisions``, ``pause_history``, ``actions``, and ``evaluations``.
     """
     snapshot = snapshot if isinstance(snapshot, dict) else {}
     nodes = list(snapshot.get('nodes') or [])
@@ -500,6 +500,12 @@ def compute_run_metrics(snapshot):
     decisions = list(snapshot.get('decisions') or [])
     pause_history = list(snapshot.get('pause_history') or [])
     actions = list(snapshot.get('actions') or [])
+    evaluations = {
+        row['inputs']['observation_id']: row
+        for row in (snapshot.get('evaluations') or [])
+        if isinstance(row, dict) and isinstance(row.get('inputs'), dict)
+        and isinstance(row['inputs'].get('observation_id'), str)
+    }
 
     timestamps = []
 
@@ -552,7 +558,6 @@ def compute_run_metrics(snapshot):
     for node in nodes:
         if not isinstance(node, dict):
             continue
-        node_id = node.get('node_id')
         for t in (node.get('turns') or []):
             scheduler_turns += 1
             if isinstance(t, dict):
@@ -595,10 +600,6 @@ def compute_run_metrics(snapshot):
                 verdict.get('duration_ms'), verdict.get('error_kind'),
             )
             total_tokens += _tokens_of(verdict.get('tokens'))
-            is_deliver = isinstance(node_id, str) and (node_id == 'deliver' or 'deliver' in node_id)
-            if is_deliver and (verdict.get('passed') is True or verdict.get('verdict') == 'pass'):
-                accepted_deliveries.add(('deliver', verdict.get('obs_id') or node_id))
-                _note_custody(created)
 
     excused_attempts = set(str(x) for x in (snapshot.get('excused_attempts') or []))
     failed_lab_ids = set()
@@ -653,7 +654,7 @@ def compute_run_metrics(snapshot):
                 )
             req_key = values.get('request_id') or action.get('obs_id') or idx
             if passed:
-                accepted_deliveries.add(('lab_report', req_key))
+                accepted_deliveries.add(('req', req_key) if values.get('request_id') else ('lab_report', req_key))
                 _note_custody(created)
                 ratio = values.get('ratio')
                 if values.get('improved') is True or verdict == 'improved' or (_num(ratio) and float(ratio) > 1.0):
@@ -667,13 +668,17 @@ def compute_run_metrics(snapshot):
         elif kind in {'lab_custody', 'lab.custody'}:
             if values.get('accepted') is True or values.get('passed') is True or values.get('outcome') in {'ok', 'pass', 'accepted'}:
                 req_key = values.get('request_id') or action.get('obs_id') or idx
-                accepted_deliveries.add(('lab_custody', req_key))
+                accepted_deliveries.add(('req', req_key) if values.get('request_id') else ('lab_custody', req_key))
                 _note_custody(created)
         elif kind in {'lab_result', 'ab_result', 'capped_run'}:
             if values.get('outcome') in {'ok', 'pass', 'passed'} or values.get('passed') is True or kind in {'lab_result', 'ab_result'}:
                 _note_inference(created)
-            ratio = values.get('ratio')
-            if (values.get('improved') is True or (_num(ratio) and float(ratio) > 1.0)) and values.get('gate') != 'fail':
+            if kind == 'ab_result':
+                verified = telemetry.ab_improved(values, evaluations.get(action.get('obs_id'), {}))
+            else:
+                ratio = values.get('ratio')
+                verified = (values.get('improved') is True or (_num(ratio) and float(ratio) > 1.0)) and values.get('gate') != 'fail'
+            if verified:
                 accepted_improvements.add((kind, action.get('obs_id') or idx))
             for field in ('spark_s', 'lease_s', 'eval_s', 'wall_s', 'wall_seconds'):
                 if _num(values.get(field)) and float(values[field]) > 0:
@@ -708,7 +713,6 @@ def compute_run_metrics(snapshot):
         if act.get('type') == 'accept':
             if not accepted_deliveries:
                 accepted_deliveries.add(('decision', dec.get('rev') or dec.get('decision_id') or idx))
-                _note_custody(dec.get('created'))
             ratio = act.get('ratio')
             if act.get('improved') is True or (_num(ratio) and float(ratio) > 1.0):
                 accepted_improvements.add(('decision', dec.get('rev') or dec.get('decision_id') or idx))
@@ -787,13 +791,24 @@ def run_metrics(store, task_id):
     document = run_record(host, task_id)
     attempts = [host._decode('attempts', row) for row in host._db.execute(
         'SELECT * FROM attempts WHERE task_id=? ORDER BY rowid', (task_id,))]
-    extra_kinds = ('attempt_excused', 'reuse_decision', 'lab_report', 'capped_run', 'lab_result', 'ab_result')
+    extra_kinds = ('attempt_excused', 'reuse_decision', 'lab_report', 'capped_run', 'lab_result', 'ab_result', 'lab_request')
     extra_rows = host._db.execute(
         f'SELECT * FROM observations WHERE task_id=? AND kind IN ({",".join("?" for _ in extra_kinds)}) ORDER BY rowid',
         (task_id, *extra_kinds),
     ).fetchall()
-    extra_actions = [
-        dict(kind=obs['kind'], obs_id=obs['obs_id'], created=obs['created'], values=obs['values'])
-        for obs in (host._decode('observations', row) for row in extra_rows)
-    ]
-    return compute_run_metrics(dict(document, attempts=attempts, actions=[*document['actions'], *extra_actions]))
+    task = host.get_task(task_id)
+    nodes = {node['node_id']: node for node in document['graph']['nodes']}
+    extra_actions = []
+    for row in extra_rows:
+        obs = host._decode('observations', row)
+        kind, values = obs['kind'], obs['values']
+        if kind == 'lab_request':
+            values = telemetry.custody_publication(host, task, nodes, obs)
+            if values is None:
+                continue
+            kind = 'lab_custody'
+        extra_actions.append(dict(kind=kind, obs_id=obs['obs_id'], created=obs['created'], values=values))
+    evaluations = [host._decode('evaluations', row) for row in host._db.execute(
+        'SELECT * FROM evaluations WHERE task_id=? ORDER BY rowid', (task_id,))]
+    return compute_run_metrics(dict(document, attempts=attempts, evaluations=evaluations,
+                                    actions=[*document['actions'], *extra_actions]))

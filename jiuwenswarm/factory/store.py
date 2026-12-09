@@ -161,7 +161,7 @@ class Store:
             try:
                 from .telemetry import record
                 for table, value in self._telemetry_pending:
-                    record(self.home, table, value)
+                    record(self.home, table, value, store=self)
             except Exception:
                 # Observability must never turn a committed mutation into a failure.
                 pass

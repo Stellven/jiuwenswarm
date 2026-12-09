@@ -216,7 +216,33 @@ def _lab_kind(kind):
     return low in {'lab', 'lab_run', 'lab_ab', 'ab', 'spark', 'spark_eval', 'capped_run', 'native_result', 'measure'} or low.startswith(('lab', 'spark'))
 
 
-def record(home, table, value):
+def ab_improved(result, evaluation):
+    return (result.get('gate') == 'improved' and evaluation.get('correctness') == 'pass'
+            and evaluation.get('execution_outcome') == 'ok')
+
+
+def custody_publication(store, task, nodes, receipt):
+    """Project a verified Lab Manager publication into a custody KPI event."""
+    from .final_binding import binding_record
+    from .lab_manager import custody_delivery, matches_custody_receipt
+
+    values = receipt['values']
+    delivery = values.get('delivery') if isinstance(values, dict) else None
+    if not isinstance(delivery, dict) or delivery.get('custody') is not True:
+        return None
+    node_id = delivery.get('node_id')
+    node = nodes.get(node_id) if isinstance(node_id, str) else None
+    if not node or not custody_delivery(task, node):
+        return None
+    # Match the recorded dispatch without rechecking live capsule releases.
+    binding = binding_record(store, task['task_id'], node_id, delivery.get('dispatch'))
+    if binding and matches_custody_receipt(receipt, binding):
+        return dict(record_id=receipt['obs_id'], request_id=values['request_id'],
+                    node_id=node_id, accepted=True)
+    return None
+
+
+def record(home, table, value, *, store=None):
     """Called only after the containing evidence transaction commits."""
     try:
         task_id = value['task_id']
@@ -243,10 +269,12 @@ def record(home, table, value):
                  ratio=value['action'].get('ratio'), reason=value['action'].get('reason'))
         elif table == 'evaluations' or (table == 'observations' and value.get('kind') in {'build_result', 'lab_result', 'ab_result'}):
             event = 'evaluation' if table == 'evaluations' else value['kind'].replace('_', '.')
-            values = value.get('values', value.get('inputs', {}).get('run', {}))
+            inputs = value.get('inputs', {})
+            values = value.get('values', inputs.get('run', {}))
             details = values.get('details', {})
             checks = details.get('engagement_checks', {})
             emit(home, event, task_id, record_id=value.get('eval_id', value.get('obs_id')),
+                 **({'observation_id': inputs.get('observation_id')} if table == 'evaluations' else {}),
                  attempt_id=value.get('host_run', {}).get('attempt_id'),
                  wall_s=values.get('wall_s', values.get('wall_seconds', values.get('build_wall_seconds'))),
                  gate=values.get('gate'), ratio=values.get('ratio'), aa_gap=values.get('aa_gap'),
@@ -260,7 +288,15 @@ def record(home, table, value):
         elif table == 'observations':
             obs_kind = value.get('kind')
             values = value.get('values') if isinstance(value.get('values'), dict) else {}
-            if obs_kind == 'node_check':
+            if obs_kind == 'lab_request' and store is not None:
+                if not isinstance(values.get('delivery'), dict) or values['delivery'].get('custody') is not True:
+                    return
+                from .taskgraph import plan_get
+                task = store.get_task(task_id)
+                nodes = {node['node_id']: node for node in plan_get(store, task_id)['nodes']}
+                if event := custody_publication(store, task, nodes, value):
+                    emit(home, 'lab.custody', task_id, **event)
+            elif obs_kind == 'node_check':
                 state = values.get('state')
                 if state in (None, 'finished'):
                     selector = values.get('selector') or values.get('output')
@@ -363,8 +399,9 @@ def _compute_metrics(events):
         if _is_number(ts) and (first_inference_ts is None or float(ts) < first_inference_ts):
             first_inference_ts = float(ts)
 
-    # First pass: reviewer.call records so finished node.check events with matching ids aren't double-counted.
+    # Index evaluations and reviewer calls before reducing their related events.
     seen_reviewer_ids = set()
+    evaluations = {}
     reviewer_by_role = {}
     reviewer_total = 0
     reviewer_passed = 0
@@ -390,7 +427,16 @@ def _compute_metrics(events):
             reviewer_duration_ms += float(e['duration_ms'])
 
     for e in events:
-        if e.get('event') == 'reviewer.call':
+        if e.get('event') == 'evaluation':
+            observation_id = e.get('observation_id')
+            if 'observation_id' not in e and isinstance(e.get('record_id'), str):
+                # Older telemetry omitted the link. The A/B producer used paired record IDs.
+                prefix, _, suffix = e['record_id'].rpartition(':')
+                if prefix and suffix == 'evaluation':
+                    observation_id = prefix + ':observation'
+            if isinstance(observation_id, str) and observation_id:
+                evaluations[e.get('task_id'), observation_id] = e
+        elif e.get('event') == 'reviewer.call':
             if e.get('record_id'):
                 seen_reviewer_ids.add(('record_id', e['record_id']))
             if e.get('session_id'):
@@ -433,15 +479,6 @@ def _compute_metrics(events):
             )
             if is_rev and not already:
                 _tally_reviewer(e)
-            node_id = e.get('node_id')
-            is_deliver = (
-                (node_id == 'deliver' or selector in {'deliver', 'delivery', 'lab_custody'})
-                and not (isinstance(selector, str) and selector.startswith('cc:'))
-            )
-            if is_deliver and (e.get('passed') is True or e.get('outcome') == 'pass'):
-                key = (task_id, 'req', e['request_id']) if e.get('request_id') else (task_id, 'deliver', e.get('record_id') or node_id or idx)
-                accepted_deliveries.add(key)
-                _note_custody(ts)
         elif ev == 'lab.report':
             _note_inference(ts)
             passed = e.get('passed')
@@ -468,13 +505,17 @@ def _compute_metrics(events):
                 _note_custody(ts)
         elif ev in {'lab.result', 'ab.result'}:
             _note_inference(ts)
-            ratio = e.get('ratio')
-            ok = (
-                e.get('gate') in {'pass', 'passed'}
-                or e.get('correctness') in {'pass', 'passed', 'ok'}
-                or e.get('execution_outcome') in {'ok', 'pass', 'passed'}
-            )
-            if ok and (e.get('improved') is True or (_is_number(ratio) and float(ratio) > 1.0)):
+            if ev == 'ab.result':
+                verified = ab_improved(e, evaluations.get((task_id, e.get('record_id')), {}))
+            else:
+                ratio = e.get('ratio')
+                ok = (
+                    e.get('gate') in {'pass', 'passed'}
+                    or e.get('correctness') in {'pass', 'passed', 'ok'}
+                    or e.get('execution_outcome') in {'ok', 'pass', 'passed'}
+                )
+                verified = ok and (e.get('improved') is True or (_is_number(ratio) and float(ratio) > 1.0))
+            if verified:
                 accepted_improvements.add((task_id, e.get('attempt_id') or e.get('record_id') or idx))
             if (e.get('execution_outcome') in {'error', 'failed', 'timeout', 'crash'}
                     or e.get('gate') == 'fail' or e.get('correctness') == 'fail'):
