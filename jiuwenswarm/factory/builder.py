@@ -223,6 +223,8 @@ class Builder:
         work_fp = work_fingerprint(request)
         host = getattr(self.store, '_store', self.store)
 
+        native = request.get('delivery') == 'native'
+
         def _matching_attempts():
             found = {}
             for att in host.find_attempts_by_fingerprint('build', fp, states=('succeeded', 'running', 'queued')):
@@ -244,7 +246,7 @@ class Builder:
                 att = host._decode('attempts', row)
                 if work_fingerprint(att['request']) == work_fp:
                     found[aid] = att
-            return list(found.values())
+            return [attempt for attempt in found.values() if not native or attempt['task_id'] == task_id]
 
         # Reconcile matching jobs across tasks before deciding whether completed or in-flight work can be reused.
         for candidate in _matching_attempts():
@@ -336,7 +338,8 @@ class Builder:
                         node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
                     )
                     return handle
-                cache_key = _build_cache_key(request)
+                # Native artifacts and their receipts are owned by the compiling task.
+                cache_key = None if native else _build_cache_key(request)
                 if cache_key is not None:
                     cached = build_cache.lookup(host, cache_key, by=f'{task_id}:{node_id or idem_key}')
                     if isinstance(cached, dict):
@@ -384,7 +387,8 @@ class Builder:
                             node_id=node_id, source_task_id=task_id, source_record_id=aid,
                         )
                         return result
-        env = dict(request['env'], FACTORY_HOME=str(self.store.home))
+        # Compiler inputs belong to the isolated command, never the host worker's environment.
+        env = dict({} if native else request['env'], FACTORY_HOME=str(self.store.home))
         if binding:
             from .execution_binding import worker_environment
             env.update(worker_environment(binding))

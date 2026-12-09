@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -31,18 +32,24 @@ def build(request, out):
     checkout = request['source']
     started = time.monotonic()
 
-    def run(phase, args, *, capture=False):
+    def run(phase, args, *, capture=False, isolated=False):
         record['failure_stage'] = phase
         begin = time.monotonic()
+        env = {'PATH': os.defpath, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
+        if isolated:
+            args = native_sandbox.command(args, source, directory, request.get('env', {}))
+            env = {}
         with (out / f'{phase}.log').open('w') as log:
             done = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE if capture else log,
-                                  stderr=log, stdin=subprocess.DEVNULL)
+                                  stderr=log, stdin=subprocess.DEVNULL, env=env)
             if capture:
                 log.write(done.stdout)
         record['seconds'][phase] = time.monotonic() - begin
         if done.returncode:
             raise ValueError(f'{phase} failed with status {done.returncode}')
         return done.stdout.strip() if capture else None
+
+    from . import native_sandbox
 
     try:
         if platform.machine() not in {'x86_64', 'amd64'}:
@@ -51,27 +58,27 @@ def build(request, out):
         if not 1 <= jobs <= 64:
             raise ValueError('BUILD_JOBS must be between 1 and 64')
         record['jobs'] = jobs
-        record['toolchain'] = {
-            'cmake': run('cmake-version', ['cmake', '--version'], capture=True).splitlines()[0],
-            'cxx': run('cxx-version', ['c++', '--version'], capture=True).splitlines()[0],
-        }
         run('snapshot', ['git', 'clone', '--quiet', '--shared', '--no-checkout', '--', checkout['path'], str(source)])
         run('checkout', ['git', '-C', str(source), 'checkout', '--quiet', '--detach', checkout['commit']])
         tree = run('source-tree', ['git', '-C', str(source), 'rev-parse', 'HEAD^{tree}'], capture=True)
         if tree != checkout['tree']:
             raise ValueError('The build snapshot differs from the admitted source tree')
-        run('configure', ['cmake', '-S', str(source), '-B', str(directory), *FLAGS])
-        run('compile', ['cmake', '--build', str(directory), '--target', 'llama-server', '--parallel', str(jobs)])
+        record['toolchain'] = {
+            'cmake': run('cmake-version', ['cmake', '--version'], capture=True, isolated=True).splitlines()[0],
+            'cxx': run('cxx-version', ['c++', '--version'], capture=True, isolated=True).splitlines()[0],
+        }
+        run('configure', ['cmake', '-S', str(source), '-B', str(directory), *FLAGS], isolated=True)
+        run('compile', ['cmake', '--build', str(directory), '--target', 'llama-server', '--parallel', str(jobs)],
+            isolated=True)
         executable = directory / 'bin/llama-server'
-        header = run('verify-elf', ['readelf', '-h', str(executable)], capture=True)
+        native_sandbox.output_file(executable, directory)
+        header = run('verify-elf', ['readelf', '-h', str(executable)], capture=True, isolated=True)
         if 'Advanced Micro Devices X86-64' not in header:
             raise ValueError('The compiled binary does not have the x86-64 ABI')
         members = [executable, *sorted(executable.parent.glob('*.so*'))]
         files = {}
         for member in members:
-            if not member.resolve().is_relative_to(executable.parent.resolve()):
-                raise ValueError('Runtime library resolves outside the native build directory')
-            with member.open('rb') as stream:
+            with native_sandbox.output_file(member, directory).open('rb') as stream:
                 files[member.name] = hashlib.file_digest(stream, 'sha256').hexdigest()
         record.update(status='success', failure_stage=None, runtime_files=files,
                       executable={'path': str(executable), 'sha256': files[executable.name]})

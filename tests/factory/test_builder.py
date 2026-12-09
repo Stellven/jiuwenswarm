@@ -317,17 +317,27 @@ def test_spark_worker_publishes_the_image_check_artifact(store, request_build, m
         assert store.read('t', aid + ':build-result')['error']['code'] == 'IMAGE_CHECK_RECORD_INVALID'
 
 
-def test_x86_native_builder_retains_compiled_bundle(store, tmp_path, worker):
+@pytest.mark.parametrize('second_inflight', [False, True])
+def test_x86_native_builder_retains_task_owned_compiled_bundle(store, tmp_path, worker, monkeypatch, second_inflight):
     import platform
     import shutil
     import tarfile
 
     if platform.machine() != 'x86_64' or not all(shutil.which(t) for t in ('cmake', 'c++', 'readelf')):
         pytest.skip('requires an x86-64 native C++ toolchain')
+    from jiuwenswarm.factory.lab_manager import LabManager
+
+    marker = tmp_path / 'worker-only-marker'
+    marker.write_text('fixture')
+    monkeypatch.setenv('FACTORY_TEST_WORKER_ENV', 'fixture')
     source = tmp_path / 'native-source'
     source.mkdir()
     (source / 'CMakeLists.txt').write_text(
         'cmake_minimum_required(VERSION 3.16)\nproject(proof LANGUAGES CXX)\n'
+        f'if(DEFINED ENV{{FACTORY_TEST_WORKER_ENV}} OR EXISTS "{marker}" OR EXISTS "{store.home / "factory.sqlite"}")\n'
+        '  message(FATAL_ERROR "native compilation saw host state")\nendif()\n'
+        'execute_process(COMMAND touch "${CMAKE_SOURCE_DIR}/write-probe" RESULT_VARIABLE source_write)\n'
+        'if(source_write EQUAL 0)\n  message(FATAL_ERROR "native source is writable")\nendif()\n'
         'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n'
         'add_executable(llama-server main.cpp)\n')
     (source / 'main.cpp').write_text('int main() { return 0; }\n')
@@ -342,7 +352,10 @@ def test_x86_native_builder_retains_compiled_bundle(store, tmp_path, worker):
     builder = Builder(store)
     request = dict(target='x86-64-cpu', build_target='llama-server', delivery='native',
                    source=dict(path=str(source), commit=rev), tag='factory/llamacpp:cpu-fixture')
+    store.create_task(dict(task_id='other', objective='Attach its own compiled build'))
     attempt = builder.submit('t', request, 'cpu-test')
+    if second_inflight:
+        other = builder.submit('other', request, 'cpu-test')
     worker()
     aid = attempt['attempt_id']
     assert until(builder.jobs, aid, timeout=30)['state'] == 'succeeded'
@@ -355,3 +368,15 @@ def test_x86_native_builder_retains_compiled_bundle(store, tmp_path, worker):
     assert manifest['source']['commit'] == rev
     assert manifest['platform'] == 'linux/amd64'
     assert receipt['image_id'] is None
+    if not second_inflight:
+        other = builder.submit('other', request, 'cpu-test')
+    second_id = other['attempt_id']
+    assert aid != second_id
+    assert until(builder.jobs, second_id, timeout=30)['state'] == 'succeeded'
+    second = json.loads(store.artifact_bytes('other', second_id + ':receipt'))
+    assert second['compiled_engine']['artifact_id'] == second_id + ':compiled-engine'
+    subject = dict(kind='native_build', transfer='attach', build_attempt_id=second_id,
+                   identity=dict(executable_sha256=second['executable']['sha256'],
+                                 artifact_id=second['compiled_engine']['artifact_id']))
+    assert LabManager(store, mailbox=tmp_path / 'mailbox')._verify_subject('other', 'engine', subject)['verified']
+    assert builder.submit('other', request, 'cpu-reuse')['attempt_id'] == second_id
