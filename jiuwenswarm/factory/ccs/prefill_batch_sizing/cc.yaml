@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.size_prefill_batch
-version: 1.5.1
+version: 1.5.2
 materials:
   method:
     path: METHOD.md

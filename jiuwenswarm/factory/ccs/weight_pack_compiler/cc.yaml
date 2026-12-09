@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_weight_pack_compiler
-version: 2.3.3
+version: 2.3.4
 materials:
   guide:
     path: GUIDE.md

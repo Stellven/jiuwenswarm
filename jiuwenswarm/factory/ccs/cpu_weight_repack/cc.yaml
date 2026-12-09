@@ -1,6 +1,6 @@
 cc: '2'
 id: backend.build_cpu_weight_repack
-version: 1.0.3
+version: 1.0.4
 materials:
   guide:
     path: GUIDE.md

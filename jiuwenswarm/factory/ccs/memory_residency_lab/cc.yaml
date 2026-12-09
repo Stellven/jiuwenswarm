@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.memory_residency_lab
-version: 1.0.4
+version: 1.0.5
 materials:
   checker:
     path: CHECKER.md

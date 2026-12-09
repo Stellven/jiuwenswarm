@@ -1,7 +1,7 @@
 {
   "cc": "2",
   "id": "engine.expert_weight_streaming_builder",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "materials": {
     "checker": {
       "path": "CHECKER.md"

@@ -1,11 +1,13 @@
 """Jiuwen model calls exercise the real scoped Factory MCP and lab mailbox."""
 import ast
+import asyncio
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import subprocess
 import sys
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -80,6 +82,60 @@ def tool_message(call_id, cc, capability, inputs):
         id=call_id, type='function', function=dict(name='cc_call', arguments=arguments))])
 
 
+@pytest.mark.parametrize('structured', [True, False])
+def test_outgoing_model_request_bounds_cc_receipt(model_api, structured):
+    from mcp.types import CallToolResult, TextContent
+
+    scripted, calls = model_api
+    long_value = '多"\\\n' * 4000
+    packet = dict.fromkeys(('summary', 'problems', 'findings', 'actor_kits', 'eligible_ccs',
+                            'missing', 'failures', 'objective', 'node', 'brief', 'criteria',
+                            'outputs', 'inputs'), long_value)
+    packet.update(verdict='fail', receipt_path='receipts/check.json')
+    if structured:
+        receipt = CallToolResult(content=[], structuredContent=packet)
+        full_payload = packet
+    else:
+        block = TextContent(type='text', text=json.dumps(packet, ensure_ascii=False))
+        receipt = CallToolResult(content=[block])
+        full_payload = [block.model_dump(mode='json')]
+
+    async def call_tool(name, arguments):
+        assert name == 'cc_call'
+        return receipt
+
+    async def invoke():
+        events = asyncio.Queue()
+        definition = SimpleNamespace(
+            name='cc_call', description='Read the check receipt',
+            inputSchema={'type': 'object', 'properties': {
+                'cc': {'type': 'string'}, 'capability': {'type': 'string'}, 'inputs': {'type': 'object'},
+            }})
+        answer = await agent_runtime._invoke_agent(
+            agent_runtime.model_api_settings('actor'), 'actor', 'Read the check receipt.', 4,
+            SimpleNamespace(call_tool=call_tool), [definition], 'Check it.', 'test-receipt', events, 10)
+        return answer, events
+
+    scripted.extend([
+        lambda _: tool_message('check', 'fixture.check', 'status', {}),
+        lambda _: dict(role='assistant', content='Checked the receipt.'),
+    ])
+    answer, events = asyncio.run(invoke())
+
+    assert answer['result_type'] == 'answer'
+    assert [tool['function']['name'] for tool in calls[0]['tools']] == ['cc_call']
+    tool_output, = [row['content'] for row in calls[1]['messages'] if row['role'] == 'tool']
+    assert len(tool_output.encode('utf-8')) <= 8192
+    digest = json.loads(tool_output)
+    assert digest['_compacted'] and digest['verdict'] == 'fail'
+    assert digest['receipt_path'] == 'receipts/check.json'
+    assert events.get_nowait()['event_type'] == 'chat.tool_call'
+    recorded = events.get_nowait()
+    assert recorded['tool_call_id'] == digest['_receipt_ref']['tool_call_id']
+    result = recorded['result']['result']
+    assert result['structuredContent' if structured else 'content'] == full_payload
+
+
 def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path, monkeypatch, model_api):
     from jiuwenswarm.factory import node_check, node_contract, run_records, scheduler, scheduler_actions, scheduler_handoff, taskgraph
     from jiuwenswarm.factory.lab_agent import LabAgent
@@ -140,7 +196,9 @@ def test_jiuwen_scheduler_and_actor_send_through_the_lab_manager(store, tmp_path
 
     def last_output(request):
         messages = [row['content'] for row in request['messages'] if row['role'] == 'tool']
-        receipt = json.loads(ast.literal_eval(messages[-1])[0]['text'])
+        content = messages[-1]
+        assert len(content.encode('utf-8')) <= 8192
+        receipt = json.loads(content if content.startswith('{') else ast.literal_eval(content)[0]['text'])
         assert receipt['state'] == 'succeeded', receipt.get('diagnostics')
         return receipt['outputs']['result']
 

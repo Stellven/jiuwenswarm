@@ -20,75 +20,142 @@ from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.rails.base import AgentCallbackContext, DeepAgentRail
 
-DEFAULT_MAX_TOOL_OUTPUT_BYTES = 16384
+DEFAULT_MAX_TOOL_OUTPUT_BYTES = 8192
 SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
 ACTOR_SOFT_BUDGET = 40
 ACTOR_HARD_BUDGET = 48
 
 
-def compact_text_payload(text: str, *, max_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES) -> str:
-    """Bound an oversized string or JSON payload to a crisp, ASCII-safe digest."""
-    if not isinstance(text, str):
-        text = json.dumps(text, ensure_ascii=True, default=str)
-    raw = text.encode('utf-8', errors='replace')
-    if len(raw) <= max_bytes:
-        return text
-    # Try structured JSON compaction first so keys/verdicts/errors stay intact
-    try:
-        obj = json.loads(text)
-    except Exception:
-        obj = None
-    if isinstance(obj, dict):
-        summary: dict[str, Any] = {'_compacted': True, '_original_bytes': len(raw)}
-        priority_keys = (
-            'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'error', 'reason',
-            'summary', 'problems', 'findings', 'node_id', 'task_id', 'request_id',
-            'package_id', 'attempt_id', 'evidence_id', 'evidence_ids', 'receipt_path',
-            'actor_kits', 'eligible_ccs', 'missing', 'failures', 'objective', 'node', 'brief', 'preliminary', 'criteria', 'outputs', 'inputs',
-        )
-        for k in priority_keys:
-            if k in obj:
-                v = obj[k]
-                v_str = json.dumps(v, ensure_ascii=True, default=str)
-                if len(v_str) > 1200:
-                    summary[k] = v_str[:1200] + '...[truncated]'
-                else:
-                    summary[k] = v
-        for k, v in obj.items():
-            if k in summary:
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, default=str, separators=(',', ':'))
+
+
+def _byte_length(text: str) -> int:
+    return len(text.encode('utf-8', errors='replace'))
+
+
+def tool_payload_text(payload: Any) -> str:
+    return payload if isinstance(payload, str) else _json(payload)
+
+
+_PRIORITY_FIELDS = (
+    '_compacted', '_original_bytes', '_receipt_ref',
+    'receipt_path', 'receipt_id', 'artifact_id', 'evidence_id', 'evidence_ids',
+    'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'node_id', 'task_id',
+    'request_id', 'package_id', 'attempt_id', 'call', 'release', 'capability',
+    'error', 'reason', 'objective', 'preliminary', 'draft_final', 'outputs', 'brief',
+    'assessment', 'findings', 'failures', 'problems', 'summary', 'missing', 'inputs',
+    'actor_kits', 'eligible_ccs', 'criteria', 'node',
+)
+
+
+def _preview(text: str, budget: int) -> str:
+    """Fit a string prefix including the cost of JSON escaping."""
+    low, high = 0, min(len(text), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(_json(text[:mid] + '...')) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low] + '...'
+
+
+def _fit_value(value: Any, budget: int, depth: int = 0) -> Any:
+    encoded = _json(value)
+    if len(encoded) <= budget:
+        return value
+    if depth >= 5 or not isinstance(value, (dict, list)):
+        return _preview(value if isinstance(value, str) else encoded, budget)
+
+    # Preserve structured children and reserve space for sibling fields.
+    remaining = budget - 2  # braces or brackets
+    if isinstance(value, dict):
+        result = {}
+        field_limit = budget // 2 if len(value) > 1 else budget
+        for key in dict.fromkeys((*_PRIORITY_FIELDS, *value)):
+            if key not in value:
                 continue
-            v_str = json.dumps(v, ensure_ascii=True, default=str)
-            candidate = json.dumps({**summary, k: v if len(v_str) <= 600 else v_str[:600] + '...[truncated]'},
-                                   ensure_ascii=True, default=str)
-            if len(candidate.encode('utf-8')) <= max_bytes - 128:
-                summary[k] = v if len(v_str) <= 600 else v_str[:600] + '...[truncated]'
-        return json.dumps(summary, ensure_ascii=True, default=str)
-    head = max_bytes // 2 - 64
-    tail = max_bytes // 2 - 64
-    return (
-        raw[:head].decode('utf-8', errors='ignore')
-        + f'\n... [compacted {len(raw)} bytes -> {max_bytes} bytes by FactoryReceiptCompactionRail] ...\n'
-        + raw[-tail:].decode('utf-8', errors='ignore')
-    )
+            overhead = len(_json(key)) + 1 + bool(result)
+            available = min(remaining - overhead, field_limit)
+            if available >= 16:
+                child = _fit_value(value[key], available, depth + 1)
+                result[key] = child
+                remaining -= overhead + len(_json(child))
+        return result
+
+    result = []
+    for item in value:
+        available = remaining - bool(result)
+        if available < 16:
+            break
+        child = _fit_value(item, available, depth + 1)
+        remaining = available - len(_json(child))
+        result.append(child)
+    return result
+
+
+def _parse_json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+
+
+def compact_text_payload(
+    payload: str | dict | list, *, max_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+    receipt_ref: str | None = None,
+) -> str:
+    """Keep decision fields and a receipt reference within a serialized byte budget."""
+    text = tool_payload_text(payload)
+    original_bytes = _byte_length(text)
+    if original_bytes <= max_bytes:
+        return text
+
+    summary: dict[str, Any] = {'_compacted': True, '_original_bytes': original_bytes}
+    if receipt_ref is not None:
+        summary['_receipt_ref'] = {'tool_call_id': receipt_ref}
+    if len(_json(summary)) > max_bytes:
+        return '{}' if max_bytes >= 2 else ''
+
+    obj = _parse_json(payload) if isinstance(payload, str) else payload
+    # MCP can return JSON as a single text content block instead of structuredContent.
+    if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
+        block = obj[0]
+        if block.get('type') == 'text' and isinstance(block.get('text'), str):
+            obj = _parse_json(block['text'])
+
+    fields = obj if isinstance(obj, dict) else {'preview': obj}
+    return _json(_fit_value({**fields, **summary}, max_bytes))
 
 
 class FactoryReceiptCompactionRail(DeepAgentRail):
-    """Compacts oversized tool results automatically so DeepAgent never wastes turns paging raw dumps."""
+    """Bound both the tool result and the ToolMessage already constructed by DeepAgent."""
 
     def __init__(self, *, max_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES):
         super().__init__()
-        self.max_output_bytes = max(int(max_output_bytes), 1024)
+        self.max_output_bytes = min(max(int(max_output_bytes), 1024), DEFAULT_MAX_TOOL_OUTPUT_BYTES)
         self.compacted_count = 0
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
         inputs = getattr(ctx, 'inputs', None)
-        if inputs is None:
+        result = getattr(inputs, 'tool_result', None)
+        message = getattr(inputs, 'tool_msg', None)
+        content = getattr(message, 'content', None)
+        if not isinstance(result, (dict, list, str)):
+            result = content
+        if not isinstance(result, (dict, list, str)):
             return
-        res = getattr(inputs, 'tool_result', None)
-        if isinstance(res, str) and len(res.encode('utf-8', errors='replace')) > self.max_output_bytes:
-            inputs.tool_result = compact_text_payload(res, max_bytes=self.max_output_bytes)
-            self.compacted_count += 1
+        if (_byte_length(tool_payload_text(result)) <= self.max_output_bytes
+                and (content is None or _byte_length(tool_payload_text(content)) <= self.max_output_bytes)):
+            return
+
+        compacted = compact_text_payload(result, max_bytes=self.max_output_bytes)
+        inputs.tool_result = compacted
+        if message is not None:
+            message.content = compacted
+        self.compacted_count += 1
 
 
 class FactoryDecisionWrapUpRail(DeepAgentRail):
@@ -211,6 +278,8 @@ def build_factory_deep_agent(
         enable_security_rail=False,
         enable_model_anomaly_detection_rail=True,
         enable_tool_resilience_rail=True,
+        # Factory roles get their tool authority from the host-issued CC catalog.
+        enable_sys_operation=False,
         progressive_tool_enabled=bool(progressive_tool_enabled and tools and len(tools) > 6),
         auto_create_workspace=False,
     )

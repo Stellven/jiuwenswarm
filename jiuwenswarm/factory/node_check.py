@@ -1842,13 +1842,8 @@ class JiuwenReviewer:
                 ),
                 self.timeout,
             )
-        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
-            raise TransientTransportError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
         except Exception as exc:
-            msg = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))
-            if any(tok in msg.lower() for tok in ('timeout', 'timed out', 'connection', '502', '503', '504', 'temporarily unavailable')):
-                raise TransientTransportError(msg) from None
-            raise ExecutionError(msg) from None
+            raise ExecutionError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
         if reply.get('result_type') != 'answer' or not isinstance(reply.get('output'), str):
             raise ExecutionError(f'Jiuwen {role} did not produce a text verdict')
         return sanitize(reply['output'], extra_secrets=(key,) if key != 'not-required' else ())

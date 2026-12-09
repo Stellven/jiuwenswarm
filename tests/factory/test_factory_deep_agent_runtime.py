@@ -5,6 +5,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
 from openjiuwen.harness.deep_agent import DeepAgent
 
 from jiuwenswarm.factory.deep_agent_runtime import (
@@ -30,8 +31,9 @@ def test_build_factory_deep_agent_mounts_deep_agent_and_rails_for_all_roles():
         assert FactoryDecisionWrapUpRail in rail_types
 
 
-def test_receipt_compaction_rail_bounds_400kb_check_packet_preserving_verdict_and_errors():
-    huge_packet = json.dumps({
+@pytest.mark.parametrize('shape', ['dict', 'list', 'string'])
+def test_receipt_compaction_rail_bounds_400kb_check_packet_preserving_verdict_and_errors(shape):
+    packet = {
         'ok': False,
         'state': 'failed',
         'node_id': 'inspect_engine',
@@ -39,21 +41,33 @@ def test_receipt_compaction_rail_bounds_400kb_check_packet_preserving_verdict_an
         'error': 'Missing checkout evidence',
         'findings': [{'id': 'F1', 'message': 'criterion 1 unmet'}],
         'raw_stdout': 'X' * 400_000,
-    })
-    assert len(huge_packet) > 400_000
+    }
+    text = json.dumps(packet)
+    result = {'dict': packet, 'list': [{'type': 'text', 'text': text}], 'string': text}[shape]
+    message = SimpleNamespace(content=str(result))
 
-    rail = FactoryReceiptCompactionRail(max_output_bytes=8192)
-    ctx = SimpleNamespace(inputs=SimpleNamespace(tool_result=huge_packet))
+    rail = FactoryReceiptCompactionRail()
+    ctx = SimpleNamespace(inputs=SimpleNamespace(tool_result=result, tool_msg=message))
     asyncio.run(rail.after_tool_call(ctx))
 
     assert rail.compacted_count == 1
     compacted = ctx.inputs.tool_result
+    assert message.content == compacted
     assert len(compacted.encode('utf-8')) <= 8192
     parsed = json.loads(compacted)
     assert parsed['_compacted'] is True
     assert parsed['node_id'] == 'inspect_engine'
     assert parsed['verdict'] == 'fail'
     assert parsed['error'] == 'Missing checkout evidence'
+
+
+def test_compact_text_payload_counts_escaped_multibyte_preview():
+    text = '多"\\\n' * 10_000
+    digest = compact_text_payload(text, receipt_ref='fixture')
+    assert len(digest.encode('utf-8')) <= 8192
+    parsed = json.loads(digest)
+    assert parsed['_receipt_ref'] == {'tool_call_id': 'fixture'}
+    assert parsed['preview'].startswith(text[:10])
 
 
 def test_decision_wrap_up_rail_injects_nudge_before_hard_budget():

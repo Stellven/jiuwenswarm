@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwenswarm.factory import agent_runtime as runtime
+from jiuwenswarm.factory.deep_agent_runtime import SCHEDULER_HARD_BUDGET
 
 
 def turn_query(checkout, **overrides):
@@ -122,5 +123,5 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
     else:
         with pytest.raises(RuntimeError, match=status):
             asyncio.run(runtime._run(request, mcp_path, role, events, ('key', 'https://example.invalid', role)))
-        assert calls == [(20 if role == 'actor' else 16, all_tools, 'work')]
+        assert calls == [(20 if role == 'actor' else SCHEDULER_HARD_BUDGET, all_tools, 'work')]
         assert events.empty()

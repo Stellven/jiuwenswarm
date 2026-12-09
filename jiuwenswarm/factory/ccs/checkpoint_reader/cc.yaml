@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_checkpoint_reader
-version: 1.0.3
+version: 1.0.4
 materials:
   guide:
     path: GUIDE.md

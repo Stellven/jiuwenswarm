@@ -70,6 +70,8 @@ def model_api_settings(role, model=None):
 def _tool(client, definition, events, timeout, agent_id, authorize=None):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
+    from .deep_agent_runtime import DEFAULT_MAX_TOOL_OUTPUT_BYTES, compact_text_payload, tool_payload_text
+
     name = definition.name
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name):
         raise ValueError(f'Factory tool name cannot be sent to the model API: {name}')
@@ -78,6 +80,7 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
         call_id = uuid.uuid4().hex
         events.put_nowait(dict(event_type='chat.tool_call', tool_call=dict(
             name=f'cc.{name}', tool_call_id=call_id, arguments=arguments)))
+        structured_content = None
         try:
             if authorize is not None and not authorize(arguments):
                 payload = {'error': 'The handoff permits only checks of the retained candidate for this node.'}
@@ -90,14 +93,18 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
                 payload = {'error': 'Factory tool failed', 'content': [item.text for item in result.content
                                                                        if item.type == 'text']}
             else:
-                payload = result.structuredContent
-                if payload is None:
-                    payload = content
+                structured_content = result.structuredContent
+                payload = structured_content if structured_content is not None else content
             receipt = {'status': 'error' if result.isError else 'success',
                        'result': {'content': content, 'isError': result.isError}}
         except (OSError, TimeoutError) as exc:
             payload = {'error': f'{type(exc).__name__}: {exc}'}
             receipt = payload
+        if len(tool_payload_text(payload).encode('utf-8', errors='replace')) > DEFAULT_MAX_TOOL_OUTPUT_BYTES:
+            # The turn recorder retains the full response under this tool call ID.
+            if structured_content is not None:
+                receipt['result']['structuredContent'] = structured_content
+            payload = compact_text_payload(payload, receipt_ref=call_id)
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
         return payload

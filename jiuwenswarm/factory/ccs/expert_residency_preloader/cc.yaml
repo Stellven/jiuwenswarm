@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_expert_residency_preloader
-version: 1.0.3
+version: 1.0.4
 materials:
   guide:
     path: GUIDE.md
