@@ -425,6 +425,201 @@ def render_report(report, package=None, files=None, receipt=None, native_respons
     return render(report, package or {}, files or {}, receipt, native_response)
 
 
+# ---------------------------------------------------------------------------
+# Pluggable General Benchmark Validator Registry (Slot 3: factory.lab-validator-plugin/1)
+# ---------------------------------------------------------------------------
+
+VALIDATOR_RECEIPT_SCHEMA = 'factory.lab-validator-plugin/1'
+BENCHMARK_VALIDATOR_REGISTRY = {}
+
+
+def register_benchmark_validator(name):
+    """Register a general benchmark report check plugin without altering core smoke checks."""
+    def _wrap(fn):
+        BENCHMARK_VALIDATOR_REGISTRY[str(name)] = fn
+        return fn
+    return _wrap
+
+
+def _validator_extract_numeric(report, metric_names):
+    """Extract a measured numeric candidate metric from report['results'] or report['metrics']."""
+    candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target', ''}
+    wanted = {m.lower() for m in metric_names}
+    fallback = None
+    for row in report.get('results') or []:
+        if not isinstance(row, dict):
+            continue
+        m_status = row.get('measurement_status')
+        if m_status is not None and str(m_status).strip().lower() != 'measured':
+            continue
+        val = row.get('value')
+        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        names = {
+            str(row.get(k) or '').strip().lower()
+            for k in ('metric', 'name', 'id', 'unified_metric')
+            if row.get(k)
+        }
+        if not (names & wanted):
+            continue
+        arm = str(row.get('arm') or '').strip().lower()
+        if arm in candidate_arms:
+            return float(val)
+        if fallback is None:
+            fallback = float(val)
+    raw_metrics = report.get('metrics')
+    if isinstance(raw_metrics, dict):
+        lowered = {str(k).lower(): v for k, v in raw_metrics.items()}
+        for name in metric_names:
+            val = lowered.get(name.lower())
+            if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
+                return float(val)
+    return fallback
+
+
+@register_benchmark_validator('decode_min_tps')
+def _check_decode_min_tps(report, threshold):
+    val = _validator_extract_numeric(
+        report,
+        ('decode_tokens_per_second', 'decode_rate', 'decode', 'c-decode'),
+    )
+    if val is None:
+        return dict(plugin='decode_min_tps', status='unmeasured', observed=None, threshold=threshold,
+                    message='Decode throughput not measured in report')
+    ok = val >= float(threshold)
+    return dict(plugin='decode_min_tps', status='pass' if ok else 'fail', observed=round(val, 3),
+                threshold=float(threshold),
+                message=f'Observed {val:.2f} tok/s {"≥" if ok else "<"} {float(threshold):.2f} tok/s')
+
+
+@register_benchmark_validator('ttft_max_ms')
+def _check_ttft_max_ms(report, threshold):
+    val = _validator_extract_numeric(report, ('client_ttft_ms', 'ttft_ms', 'ttft', 'c-ttft'))
+    if val is None:
+        return dict(plugin='ttft_max_ms', status='unmeasured', observed=None, threshold=threshold,
+                    message='Client TTFT not measured in report')
+    ok = val <= float(threshold)
+    return dict(plugin='ttft_max_ms', status='pass' if ok else 'fail', observed=round(val, 3),
+                threshold=float(threshold),
+                message=f'Observed {val:.1f} ms {"≤" if ok else ">"} {float(threshold):.1f} ms')
+
+
+@register_benchmark_validator('peak_memory_max_gib')
+def _check_peak_memory_max_gib(report, threshold):
+    val = _validator_extract_numeric(
+        report,
+        ('cgroup_peak_memory_bytes', 'sampled_peak_memory_bytes', 'peak_memory_bytes', 'peak_memory',
+         'cgroup_peak_memory_gib', 'sampled_peak_memory_gib', 'peak_memory_gib'),
+    )
+    if val is None:
+        for top_key in ('cgroup_peak_memory_bytes', 'peak_memory_bytes', 'sampled_peak_memory_bytes'):
+            raw = report.get(top_key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                val = float(raw)
+                break
+    if val is None:
+        return dict(plugin='peak_memory_max_gib', status='unmeasured', observed=None, threshold=threshold,
+                    message='Peak memory (cgroup v2) not measured in report')
+    gib = val / float(1024 ** 3) if val > 1024 * 1024 else val
+    ok = gib <= float(threshold)
+    return dict(plugin='peak_memory_max_gib', status='pass' if ok else 'fail', observed=round(gib, 3),
+                threshold=float(threshold),
+                message=f'Observed {gib:.2f} GiB {"≤" if ok else ">"} {float(threshold):.2f} GiB cgroup cap')
+
+
+@register_benchmark_validator('bit_exact_parity')
+def _check_bit_exact_parity(report, threshold):
+    observed = None
+    checks = report.get('checks')
+    if isinstance(checks, list):
+        for item in checks:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get('id') or item.get('check') or item.get('name') or '').strip().lower()
+            if cid in {'bit_exact_parity', 'parity', 'bit_exact'}:
+                if isinstance(item.get('passed'), bool):
+                    observed = item['passed']
+                elif isinstance(item.get('verdict'), str):
+                    observed = item['verdict'].strip().lower() in {'pass', 'passed', 'ok', 'true', 'bit-exact'}
+                break
+    elif isinstance(checks, dict):
+        for k in ('bit_exact_parity', 'parity', 'bit_exact'):
+            if k in checks:
+                raw = checks[k]
+                observed = bool(raw) if isinstance(raw, bool) else str(raw).strip().lower() in {'pass', 'passed', 'ok', 'true', 'bit-exact'}
+                break
+    if observed is None:
+        raw_metrics = report.get('metrics')
+        if isinstance(raw_metrics, dict):
+            for k in ('bit_exact_parity', 'parity'):
+                if k in raw_metrics and raw_metrics[k] is not None:
+                    raw = raw_metrics[k]
+                    observed = bool(raw) if isinstance(raw, bool) else str(raw).strip().lower() in {'pass', 'passed', 'ok', 'true', 'bit-exact', '100', '100.0', '1.0'}
+                    break
+    if observed is None:
+        return dict(plugin='bit_exact_parity', status='unmeasured', observed=None, threshold=bool(threshold),
+                    message='Bit-exact parity check not present in report')
+    ok = bool(observed) is bool(threshold)
+    return dict(plugin='bit_exact_parity', status='pass' if ok else 'fail', observed=bool(observed),
+                threshold=bool(threshold),
+                message='Bit-exact greedy parity passed' if ok else 'Bit-exact parity check failed')
+
+
+@register_benchmark_validator('p99_max_ms')
+def _check_p99_max_ms(report, threshold):
+    val = _validator_extract_numeric(
+        report,
+        ('p99_tail_latency_ms', 'p99_latency_ms', 'p99_ms', 'client_p99_ms', 'p99_tail_latency'),
+    )
+    if val is None:
+        return dict(plugin='p99_max_ms', status='unmeasured', observed=None, threshold=threshold,
+                    message='Cold-start P99 tail latency not measured in report')
+    ok = val <= float(threshold)
+    return dict(plugin='p99_max_ms', status='pass' if ok else 'fail', observed=round(val, 3),
+                threshold=float(threshold),
+                message=f'Observed P99 {val:.2f} ms {"≤" if ok else ">"} {float(threshold):.2f} ms')
+
+
+def validate_benchmark_report(report, rules=None):
+    """Run registered general benchmark validators over a Lab report and return a digest-bound receipt."""
+    from .lab_mailbox import canonical
+
+    if not isinstance(report, dict):
+        raise ValueError('Expected a Lab report dictionary for benchmark validation')
+    active_rules = dict(rules) if isinstance(rules, dict) and rules else {
+        'peak_memory_max_gib': 108.0,
+        'bit_exact_parity': True,
+    }
+    results = []
+    for plugin_name, threshold in active_rules.items():
+        validator = BENCHMARK_VALIDATOR_REGISTRY.get(str(plugin_name))
+        if validator is None:
+            results.append(dict(
+                plugin=str(plugin_name),
+                status='unknown_plugin',
+                observed=None,
+                threshold=threshold,
+                message=f'Unregistered validator plugin {plugin_name!r}',
+            ))
+            continue
+        results.append(validator(report, threshold))
+    failed = [r for r in results if r['status'] in {'fail', 'unknown_plugin'}]
+    measured = [r for r in results if r['status'] in {'pass', 'fail'}]
+    report_sha = hashlib.sha256(canonical(report).encode('utf-8')).hexdigest()
+    receipt = {
+        'schema': VALIDATOR_RECEIPT_SCHEMA,
+        'request_id': report.get('request_id'),
+        'report_sha256': report_sha,
+        'passed': len(failed) == 0,
+        'measured_checks': len(measured),
+        'total_checks': len(results),
+        'available_plugins': sorted(BENCHMARK_VALIDATOR_REGISTRY),
+        'checks': results,
+    }
+    receipt['receipt_sha256'] = hashlib.sha256(canonical(receipt).encode('utf-8')).hexdigest()
+    return receipt
+
+
 def finalize_report(package_path, admission_path, output):
     """Finalize already captured smoke evidence inside an existing command output directory."""
     import os

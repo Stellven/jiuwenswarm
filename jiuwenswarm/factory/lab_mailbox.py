@@ -51,7 +51,8 @@ from .blobstore import BlobError, BlobStore, _fsync_dir
 FORMAT = 'factory.lab-mailbox/1'
 MESSAGE = 'factory.lab-message/1'
 SENDERS = {'factory': {'request', 'question', 'cancel'},
-           'lab': {'accepted', 'rejected', 'progress', 'answer', 'report', 'request_diagnosis', 'failed', 'cancelled'}}
+           'lab': {'accepted', 'rejected', 'progress', 'answer', 'report', 'request_diagnosis', 'failed', 'cancelled'},
+           'rsi': {'diagnosis_advisory'}}
 TERMINAL = {'rejected', 'reported', 'failed', 'cancelled'}
 # lab message type -> (states it may follow, resulting state)
 LAB_TRANSITIONS = {
@@ -62,7 +63,7 @@ LAB_TRANSITIONS = {
     'failed': ({'requested', 'accepted', 'running', 'cancel_requested'}, 'failed'),
     'cancelled': ({'requested', 'accepted', 'running', 'cancel_requested'}, 'cancelled'),
 }
-NAME = re.compile(r'^(factory|lab)-(\d{6})\.json$')
+NAME = re.compile(r'^(factory|lab|rsi)-(\d{6})\.json$')
 REQUEST_ID = re.compile(r'^labreq-[a-f0-9]{16,64}$')
 SHA256 = re.compile(r'^[a-f0-9]{64}$')
 FILE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
@@ -193,6 +194,36 @@ def check_message(sender, kind, body, thread):
             raise MailboxError(f'Request is already {state}')
     elif not request_published(thread):
         raise MailboxError('Wait for the factory request message before acting on the package')
+    elif sender == 'rsi':
+        report = diagnosis_report(thread)
+        allowed_keys = {'diagnosis_key', 'report_sha256', 'advisory', 'proposed_fix', 'confidence', 'run_id'}
+        required_keys = {'diagnosis_key', 'report_sha256', 'advisory'}
+        expected_digests = (
+            {
+                hashlib.sha256((canonical(report) + '\n').encode()).hexdigest(),
+                hashlib.sha256(canonical(report['body']).encode()).hexdigest(),
+            }
+            if report else set()
+        )
+        proposed_fix = body.get('proposed_fix') if isinstance(body, dict) else None
+        confidence = body.get('confidence') if isinstance(body, dict) else None
+        run_id = body.get('run_id') if isinstance(body, dict) else None
+        valid_confidence = (
+            confidence is None
+            or (isinstance(confidence, str) and len(confidence.strip()) <= 64)
+            or (isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and 0.0 <= float(confidence) <= 1.0)
+        )
+        if (not report or not isinstance(body, dict)
+                or not required_keys.issubset(body) or set(body) - allowed_keys
+                or body.get('report_sha256') not in expected_digests
+                or not isinstance(body.get('diagnosis_key'), str)
+                or not 1 <= len(body['diagnosis_key'].strip()) <= 128
+                or not isinstance(body.get('advisory'), str)
+                or not 1 <= len(body['advisory'].strip()) <= 2000
+                or (proposed_fix is not None and (not isinstance(proposed_fix, str) or len(proposed_fix) > 2000))
+                or (run_id is not None and (not isinstance(run_id, str) or len(run_id.strip()) > 128))
+                or not valid_confidence):
+            raise MailboxError('Diagnosis advisory needs a posted report, matching report_sha256, diagnosis_key, and advisory text')
     elif kind == 'request_diagnosis':
         report = diagnosis_report(thread)
         if (not report or not isinstance(body, dict) or set(body) != {'run_id', 'report_sha256', 'question'}
@@ -217,6 +248,11 @@ def diagnosis_report(thread):
         ignored = {entry['id'] for entry in thread['ignored']}
         return next((m for m in thread['messages'] if m['sender'] == 'lab'
                      and m['type'] == 'report' and m['id'] not in ignored), None)
+
+
+def diagnosis_advisories(thread):
+    """Advisory-only replies posted by RSI on a reported thread (never mutate Lab verdict/state)."""
+    return [m for m in thread['messages'] if m['sender'] == 'rsi' and m['type'] == 'diagnosis_advisory']
 
 
 def diagnosis_inbox(thread, after=0):
@@ -685,6 +721,13 @@ class Mailbox:
                 if files:
                     raise MailboxError('A diagnosis request cites the posted report and takes no attachments')
                 existing = next((m for m in self.messages(request_id)[0] if m['sender'] == 'lab'
+                                 and m['type'] == kind and m['body'] == body), None)
+                if existing:
+                    return existing
+            if kind == 'diagnosis_advisory':
+                if files:
+                    raise MailboxError('A diagnosis advisory cites the posted report and takes no attachments')
+                existing = next((m for m in self.messages(request_id)[0] if m['sender'] == 'rsi'
                                  and m['type'] == kind and m['body'] == body), None)
                 if existing:
                     return existing
