@@ -184,6 +184,17 @@ class VerifyTest(unittest.TestCase):
         self.assertFalse(output["done"])
         self.assert_status(output, "env_gate_default_off", "fail")
 
+    def test_default_on_policy_requires_literal_zero_opt_out(self):
+        text = self.candidate().replace(GOOD_GATE, 'gate == nullptr || std::strcmp(gate, "0") != 0')
+        output = verify(self.inputs(self.patch("default-on.diff", text), activation_policy="default_on"))
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
+        for name in ("env_gate_default_on", "gate_read_cached", "allowed_paths", "allocation_fallback"):
+            self.assert_status(output, name, "pass")
+        wrong = text.replace('gate, "0"', 'gate, "1"')
+        output = verify(self.inputs(self.patch("wrong-opt-out.diff", wrong), activation_policy="default_on"))
+        self.assertFalse(output["done"])
+        self.assert_status(output, "env_gate_default_on", "fail")
+
     def test_gate_without_literal_one_is_rejected(self):
         text = self.candidate().replace('"1") == 0', '"true") == 0')
         output = verify(self.inputs(self.patch("true-gate.diff", text)))

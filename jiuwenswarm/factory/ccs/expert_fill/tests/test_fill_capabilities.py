@@ -45,10 +45,10 @@ def failed(out):
     return {c["name"] for c in out["checks"] if c["status"] == "fail"}
 
 
-def static(diff_text):
+def static(diff_text, **policy):
     files = patchlib.parse_patch(diff_text)
     patchlib.post_images(files, lambda p: (STOCK / p).read_text(encoding="utf-8") if (STOCK / p).is_file() else None)
-    return fill_rules.fill_checks(files)
+    return fill_rules.fill_checks(files, **policy)
 
 
 def statuses(checks):
@@ -92,6 +92,22 @@ def test_each_planted_fault_fails_exactly_its_rule(diff, expected):
 ])
 def test_gate_default_forms(code, state):
     assert fill_rules.gate_default(code)[0] == state
+
+
+def test_default_on_requires_explicit_opt_out_and_retains_fill_order():
+    legacy = 'c.enabled       = env_long("LLAMA_EXPERT_FILL", 0, 0, 1) == 1;'
+    gate = ('const char * value = std::getenv("LLAMA_EXPERT_FILL");\n'
+            '+        const bool enabled = value == nullptr || std::strcmp(value, "0") != 0;')
+    # Keep the hunk length fixed by replacing one otherwise empty added line.
+    diff = good_diff().replace('+\n+    static llama_expert_fill_config from_env()',
+                               '+    static llama_expert_fill_config from_env()').replace(legacy, gate)
+    enabled = statuses(static(diff, activation_policy="default_on"))
+    assert all(status == "pass" for status in enabled.values())
+    assert statuses(static(diff))["gate_default_off"] == "fail"
+    assert statuses(static(diff.replace('value, "0"', 'value, "1"'),
+                           activation_policy="default_on"))["gate_default_on"] == "fail"
+    assert statuses(static(diff.replace('"ffn_moe_topk-"', '"ffn_moe_up-"'),
+                           activation_policy="default_on"))["fill_before_matmul"] == "fail"
 
 
 def moe_cache_patch(added, removed=()):

@@ -512,7 +512,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
-            if (c.scheduler is None or (task.get('constraints') or {}).get('auto_finalize')) and sched.auto_finalize_ready(
+            if (task.get('constraints') or {}).get('auto_finalize', c.scheduler is None) and sched.auto_finalize_ready(
                     host, task_id, busy=busy, stuck=stuck):
                 state['idle_turns'] = 0
             work = sched.next_work(host, task_id)

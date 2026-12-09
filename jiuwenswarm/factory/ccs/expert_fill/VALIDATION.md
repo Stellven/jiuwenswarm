@@ -8,10 +8,11 @@
 
 1. Require the candidate's verify receipt to satisfy the applicable gates and stage below. Check the router hook, cache read-only query and budget against the actual delta.
 2. For runtime evidence require marker_only_with_gate and fill_stats: one enabled marker, positive calls and selections, and positive reads and bytes with resident skipping disabled. Check the parity and budget rows for the same build.
+3. The verdict follows the pinned `activation_policy`. With `default_on`, require the `gate_default_on` row and trace literal `LLAMA_EXPERT_FILL=0` to the inactive stock path. Legacy gate-unset silence applies to `default_off`. For source-only custody, judge the required native stage and leave compilation and runtime rows to Lab.
 
 **Planted faults:**
 
-- Turn the feature on by default. The gate_default_off or marker_only_with_gate row catches it.
+- Under `default_off`, turning the feature on by default fails. Under `default_on`, removing the explicit zero opt-out fails.
 - Ignore the per-ubatch byte budget. The budget_knob and budget_bounds_reads rows check its declaration and effect.
 
 **Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.

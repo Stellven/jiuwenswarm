@@ -68,6 +68,7 @@ def _decode_ascii_armor(text: str) -> str:
 
 
 def _tla_escape(text: str) -> str:
+    text = str(text).replace('`', "'").replace('(*', '( *').replace('*)', '* )')
     armored = _encode_ascii_armor(text)
     out: list[str] = []
     for ch in armored:

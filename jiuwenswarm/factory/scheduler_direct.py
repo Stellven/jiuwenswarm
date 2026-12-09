@@ -67,6 +67,30 @@ def _upstream_diff_receipt(host, task_id, node):
     return next(iter(receipts.values())) if len(receipts) == 1 else None
 
 
+def _materialized_delivery_source(host, task, node):
+    """Replay the accepted source ancestry when nodes use separate worktrees."""
+    import hashlib
+
+    from .lab_build import _git
+    from .parallel import merge_records, node_worktree
+
+    source = task['source']
+    base = source['pre_integration_commit']
+    checkout = host.home / 'agent-workspace' / source['subpath']
+    path, failure = node_worktree(host, task['task_id'], node['node_id'], checkout, base)
+    if failure:
+        raise ValueError('The accepted source ancestry could not be materialized cleanly')
+    materialized = next((row for row in reversed(merge_records(host, task['task_id'], node['node_id']))
+                         if row.get('path') == str(path)), None)
+    tree = _git(path, 'rev-parse', 'HEAD^{tree}')
+    if not materialized or materialized.get('unmerged') or tree != materialized.get('tree'):
+        raise ValueError('The delivery tree differs from the recorded source ancestry')
+    diff = _git(path, 'diff', '--binary', '--full-index', '--no-renames', base, tree, binary=True)
+    if not diff:
+        raise ValueError('The materialized delivery has no source change')
+    return dict(checkout=str(path), base_commit=base, head_tree=tree, diff_sha256=hashlib.sha256(diff).hexdigest())
+
+
 def try_direct_reuse_inspect(host, task_id, node):
     """SC-07: Auto-complete a read-only inspect node from a compatible cross-run receipt (0 LLM turns)."""
     if node.get('kind') != 'inspect' or node.get('state') not in {'proposed', 'ready', 'running'}:
@@ -109,15 +133,18 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
     if custody_receipt(host, task, node):
         return None  # Already delivered; complete_verified_node will close it.
-    receipt = _upstream_diff_receipt(host, task_id, node)
-    if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
-            or not receipt.get('head_tree')):
-        return None
-    if not Path(receipt['checkout']).is_dir():
-        return None
-
-    stage = 'load_contract'
+    from .parallel import settings
+    max_nodes, _, worktrees = settings(task)
+    cumulative = max_nodes > 1 and worktrees
+    receipt = None
+    stage = 'verify_source'
     try:
+        receipt = (_materialized_delivery_source(host, task, node) if cumulative
+                   else _upstream_diff_receipt(host, task_id, node))
+        if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
+                or not receipt.get('head_tree') or not Path(receipt['checkout']).is_dir()):
+            return None
+        stage = 'load_contract'
         from . import contract_v2 as _cv2
         lm = manager or LabManager(host)
         loaded_contract = lm._contract(task, task['contract_id'])[0] if task.get('contract_id') else None
@@ -150,7 +177,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
             recipe=recipe,
             receipt=receipt,
             include_base=True,
-            worktree=(Path(receipt['checkout']) / '.git').is_file(),
+            worktree=not cumulative and (Path(receipt['checkout']) / '.git').is_file(),
         )
         subjects = {'candidate': bundle['subject']}
         arm_subjects = {cand_arm: 'candidate'}
@@ -194,7 +221,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         _sched.host_record(host, task_id, 'direct_delivery_failure', dict(
             node_id=node['node_id'], final_contract=node.get('final_contract'),
             generation=node.get('checks_after'), stage=stage, error_type=type(exc).__name__,
-            diagnostic=sanitize(str(exc))[:1000], head_tree=receipt['head_tree']),
+            diagnostic=sanitize(str(exc))[:1000], head_tree=(receipt or {}).get('head_tree')),
             by='controller', module=__name__,
             limitations='Direct delivery failed. Recovery may use the normal dispatch path.')
         return None

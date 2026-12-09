@@ -923,11 +923,19 @@ def working_diff(checkout, *, base=None):
 
 
 def _diff_base(host, task, checkout):
-    """Return (HEAD, diff_base): pre_integration_commit when localcommit advanced HEAD, else HEAD."""
+    """Return HEAD and the candidate's preimage, including any accepted ancestor merges."""
     head = _git(checkout, 'rev-parse', 'HEAD')
     if task is None and host is not None:
         return head, head
     base = ((task or {}).get('source') or {}).get('pre_integration_commit')
+    if host is not None and base and (Path(checkout) / '.git').is_file():
+        from .parallel import merge_records
+
+        records = merge_records(getattr(host, '_store', host), task['task_id'])
+        merged = next((row for row in reversed(records)
+                       if row.get('outcome') == 'merged' and row.get('path') == str(checkout)), None)
+        if merged:
+            base = merged['commit']
     if not base or head == base or not (task.get('constraints') or {}).get('local_commits'):
         return head, head
     check = subprocess.run(
@@ -3429,6 +3437,9 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
+        workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
+        if workbench and 'base_commit' in takes:
+            inputs.setdefault('base_commit', request['head'])
         if 'diff_path' in takes:
             # Capped workers have a separate job directory. The verified store blob is the same
             # captured patch for both ordinary and capped dispatch.
@@ -3451,8 +3462,7 @@ class NodeChecks:
         with ExitStack() as stack:
             if 'checkout' in takes:
                 inputs['checkout'] = request['checkout']
-                if (request['working'] and 'diff_path' in takes
-                        and (verifier['cc'], verifier['capability']) != ('factory.source_workbench', 'verify_change')):
+                if request['working'] and 'diff_path' in takes and not workbench:
                     # Patch consumers apply to a preimage. The workbench attests the original path itself
                     # and reads its preimage from HEAD using a private index.
                     base = Path(work) / (call_key + '-base')

@@ -8,6 +8,22 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwenswarm.factory import agent_runtime as runtime
+from jiuwenswarm.factory.deep_agent_runtime import SCHEDULER_HARD_BUDGET
+
+
+def test_scheduler_brief_keeps_verbatim_draft_with_bounded_tool_output():
+    draft = {'outputs': [{'name': 'patch', 'criteria': ['Keep exact "0" and unset behavior.']}],
+             'verifier': {'review': True}}
+    receipt = {'outputs': {'brief': {
+        'draft_final': draft,
+        'preliminary': {'slots': [{'id': 'bind', 'at': 'ccs'}]},
+        'task': {'contract': 'long context ' * 10_000},
+    }}}
+    summary = runtime._scheduler_model_brief([{'text': json.dumps(receipt)}], 'receipt-fixture')
+    assert summary['brief']['draft_final'] == draft
+    assert summary['brief']['slots'] == [{'id': 'bind', 'at': 'ccs'}]
+    assert summary['receipt_id'] == 'receipt-fixture'
+    assert runtime._serialized_len(summary) <= 8192
 
 
 def turn_query(checkout, **overrides):
@@ -94,7 +110,7 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
     calls = []
 
     async def invoke(settings, agent_role, instructions, iterations, _client, tools,
-                     query, session_id, events, timeout, authorize=None):
+                     query, session_id, events, timeout, authorize=None, *, receipt_dir=None):
         calls.append((iterations, [tool.name for tool in tools], session_id))
         if authorize is None:
             assert ('locate call sites by literal' in instructions) == (role == 'actor')
@@ -116,11 +132,12 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
     events = asyncio.Queue()
     if handoff:
         asyncio.run(runtime._run(request, mcp_path, role, events, ('key', 'https://example.invalid', 'actor')))
-        assert calls == [(20, all_tools, 'work'), (5, ['cc_call'], 'work-handoff')]
+        assert calls == [(runtime.ACTOR_ITERATIONS, all_tools, 'work'), (5, ['cc_call'], 'work-handoff')]
         assert events.get_nowait()['event_type'] == 'factory.actor_handoff'
         assert events.get_nowait() == {'event_type': 'chat.final', 'content': 'Checks submitted'}
     else:
         with pytest.raises(RuntimeError, match=status):
             asyncio.run(runtime._run(request, mcp_path, role, events, ('key', 'https://example.invalid', role)))
-        assert calls == [(20 if role == 'actor' else 16, all_tools, 'work')]
+        budget = runtime.ACTOR_ITERATIONS if role == 'actor' else SCHEDULER_HARD_BUDGET
+        assert calls == [(budget, all_tools, 'work')]
         assert events.empty()

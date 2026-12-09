@@ -200,7 +200,20 @@ def cache_query_problems(patch_files):
     return problems
 
 
-def fill_checks(patch_files, stage=STAGE):
+def default_on_opt_out(code):
+    """Recognize an absent value enabling fill and an exact "0" disabling it."""
+    for read in re.finditer(rf'\b(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*"{GATE}"\s*\)\s*;', code):
+        value = re.escape(read[1])
+        absent = rf"(?:!\s*{value}\b|{value}\s*==\s*nullptr)"
+        compare = rf'(?:std::)?strcmp\s*\(\s*{value}\s*,\s*"0"\s*\)\s*!=\s*0'
+        match = re.match(rf"\s*(?:(?:static\s+)?(?:const\s+)?bool\s+\w+\s*=|return)\s*"
+                         rf"{absent}\s*\|\|\s*{compare}\s*;", code[read.end():])
+        if match:
+            return match[0].strip()
+    return None
+
+
+def fill_checks(patch_files, stage=STAGE, *, activation_policy="default_off"):
     out = []
     paths = sorted({p for fp in patch_files for p in (fp["old"], fp["new"]) if p})
     outside = [p for p in paths if p not in ALLOWED]
@@ -218,12 +231,17 @@ def fill_checks(patch_files, stage=STAGE):
     out.append(check("gate_env", "pass" if f'"{GATE}"' in allcode else "fail",
                      f'reads "{GATE}"' if f'"{GATE}"' in allcode else f'the change never reads "{GATE}": no off switch',
                      stage))
-    state, evidence = gate_default(allcode)
-    out.append(check("gate_default_off", {"off": "pass", "on": "fail", None: "inconclusive"}[state],
-                     {"off": f"unset reads as off: {evidence}",
-                      "on": f"unset (or absent) {GATE} turns the fill on: {evidence}",
-                      None: f"no recognized {GATE} parse; runtime acceptance (no marker without the gate) decides"}[state],
-                     stage))
+    if activation_policy == "default_on":
+        opt_out = default_on_opt_out(allcode)
+        out.append(check("gate_default_on", "pass" if opt_out else "fail",
+                         opt_out or f'expected unset {GATE} to enable fill and literal "0" to disable it', stage))
+    else:
+        state, evidence = gate_default(allcode)
+        out.append(check("gate_default_off", {"off": "pass", "on": "fail", None: "inconclusive"}[state],
+                         {"off": f"unset reads as off: {evidence}",
+                          "on": f"unset (or absent) {GATE} turns the fill on: {evidence}",
+                          None: f"no recognized {GATE} parse; runtime acceptance (no marker without the gate) decides"}[state],
+                         stage))
 
     after = sorted({m.group(0) for m in MATMUL_NAME.finditer(allcode)})
     eval_hook = bool(EVAL_HOOK.search(allcode))

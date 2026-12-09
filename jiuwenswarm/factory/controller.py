@@ -704,7 +704,7 @@ class Controller:
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
                     continue
-                if self.scheduler is None or (task.get("constraints") or {}).get("auto_finalize"):
+                if (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None):
                     _sched.auto_finalize_ready(self.store, task_id)
                 work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
@@ -1124,7 +1124,7 @@ class Controller:
         from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
         task = self.store.get_task(task_id)
-        if self.scheduler is None or (task.get('constraints') or {}).get('auto_finalize'):
+        if (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None):
             sched.auto_finalize_ready(self.store, task_id)
         all_pending = sched.next_work(self.store, task_id)['to_finalize']
         pending = [i for i in all_pending if i['node_id'] not in state.get('parallel_stuck', {})]
