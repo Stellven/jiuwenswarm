@@ -332,6 +332,16 @@
         "realizes": {"type": "object", "additionalProperties": {"type": "string"}},
         "optional": {"type": "boolean"}
       }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "mode": {"type": "string", "enum": ["source_only", "built"]},
+        "distinct": {"type": "boolean"}
+      }
     }
   }
 }
