@@ -165,3 +165,37 @@ export function readFactoryEntry(hash: string): FactoryEntry | undefined {
 
   return readLegacyFactoryEntry(hash);
 }
+
+/**
+ * Resolve Software Factory / Cockpit routes from hash first, then direct URL pathnames
+ * (e.g. ``/software-factory`` or ``/software-factory/cockpit``) so shared direct links
+ * open straight into the live Cockpit tab without requiring a ``#`` fragment.
+ */
+export function readFactoryLocation(
+  hash: string,
+  pathname = '',
+  search = '',
+): FactoryEntry | undefined {
+  const fromHash = readFactoryEntry(hash);
+  if (fromHash) return fromHash;
+
+  const cleanPath = (pathname || '').trim();
+  if (!cleanPath || cleanPath === '/') return undefined;
+
+  const qs = search && search.startsWith('?') ? search.slice(1) : search;
+
+  const cockpitPathMatch = /^\/(?:(?:software-)?factory(?:\/cockpit)?|cockpit)\/?$/i.exec(cleanPath);
+  if (cockpitPathMatch) {
+    return readFactoryEntry(qs ? `#software-factory/cockpit?${qs}` : '#software-factory/cockpit');
+  }
+
+  const stagePathMatch = /^\/(?:software-)?factory\/(intent|planner|scheduler)(?:\/([^/?#]+))?\/?$/i.exec(cleanPath);
+  if (stagePathMatch) {
+    const stage = stagePathMatch[1].toLowerCase();
+    const idSeg = stagePathMatch[2] ? `/${stagePathMatch[2]}` : '';
+    const suffix = qs ? `?${qs}` : '';
+    return readFactoryEntry(`#software-factory/${stage}${idSeg}${suffix}`);
+  }
+
+  return undefined;
+}

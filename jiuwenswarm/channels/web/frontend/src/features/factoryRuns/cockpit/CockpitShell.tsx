@@ -190,12 +190,14 @@ export function CockpitShell({
 
   const handleStepNext = useCallback(() => {
     setReplayActive(false);
-    setManualStep((prev) => {
-      const base = prev !== null ? prev : completedStep;
-      const next = (base + 1) % E2E_STEPS.length;
-      return next;
-    });
-  }, [completedStep]);
+    const base = manualStep !== null ? manualStep : completedStep;
+    const next = (base + 1) % E2E_STEPS.length;
+    setManualStep(next);
+    const nextObj = E2E_STEPS[next];
+    if (nextObj) {
+      navigate(nextObj.tab, nextObj.sub);
+    }
+  }, [completedStep, manualStep, navigate]);
 
   const handleToggleReplay = useCallback(() => {
     if (replayActive) {
