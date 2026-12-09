@@ -160,6 +160,8 @@ function labResult(c,state) {
 export async function pollRepair(c,state,route,lookup) {
   if (!route || digest(route)!==state.route_pin) return;
   const packet=state.next==='lab'?null:await lookup(route,state.proposal_id);
+  // A replacement controller will replay outstanding reads from the journal.
+  if (!c.store.db.isOpen) return;
   if (packet && (packet.route_pin!==state.route_pin || packet.proposal_id!==state.proposal_id || !Array.isArray(packet.rows)))
     throw Error('Repair receipt destination changed');
   c.store.transaction(()=>{
@@ -197,6 +199,7 @@ export function startRepairPoll(c,routes,lookup) {
     const route=routes.find(r=>r.run_id===state.run_id);
     if (!route) continue;
     jobs.set(state.case_id,pollRepair(c,state,route,lookup).catch(error=>{
+      if (!c.store.db.isOpen) return;
       c.store.transaction(()=>{
         const current=latest(c,state.case_id);
         if (current.next===state.next) record(c,current,{message:error.message},['read-error',state.next,state.proposal_id,error.message]);

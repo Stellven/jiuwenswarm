@@ -9,4 +9,4 @@
 
 Run-specific PC results are recorded in the pull request.
 
-Criteria 6–7 are covered by `operations/repair-cases.test.mjs` and `tests/factory/test_rsi_repair_case.py`. The latter uses the shipped precision fixture and native runner from #176 in a separate Linux checkout.
+The repair case criteria are covered by `operations/repair-cases.test.mjs` and `tests/factory/test_rsi_repair_case.py`. The latter uses the shipped precision fixture and native runner from #176 in a separate Linux checkout.
