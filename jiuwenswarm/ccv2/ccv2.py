@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import hashlib
 import importlib.metadata
@@ -473,8 +473,12 @@ class Host:
         return release
 
     def release(self, release):
+        return self.verified_release(self.store, release, legacy=self.legacy)
+
+    @staticmethod
+    def verified_release(store, release, *, legacy=False):
         require(isinstance(release, str) and re.fullmatch('[0-9a-f]{64}', release), 'INVALID_RELEASE', str(release))
-        root = self.store / 'releases' / release
+        root = store / 'releases' / release
         require((root / 'manifest.json').is_file(), 'MISSING_RELEASE', release)
         data = (root / 'manifest.json').read_bytes()
         manifest = json.loads(data, object_pairs_hook=unique_json)
@@ -485,8 +489,8 @@ class Host:
             raise CCError('INVALID_RELEASE', str(error)) from error
         require(sha(canonical) == release, 'DIGEST_MISMATCH', 'Release index changed')
         bundle = root / 'bundle'
-        require(normalize(manifest['declaration'], legacy=self.legacy) == manifest['declaration'], 'INVALID_RELEASE', 'Index declaration is not normalized')
-        require(load(bundle/'cc.yaml', legacy=self.legacy) == manifest['declaration'], 'INVALID_RELEASE', 'cc.yaml and indexed declaration differ')
+        require(normalize(manifest['declaration'], legacy=legacy) == manifest['declaration'], 'INVALID_RELEASE', 'Index declaration is not normalized')
+        require(load(bundle/'cc.yaml', legacy=legacy) == manifest['declaration'], 'INVALID_RELEASE', 'cc.yaml and indexed declaration differ')
         expected = manifest['files']
         require(expected == sorted(expected, key=lambda row: row['path'].encode('utf-8')), 'INVALID_RELEASE', 'Index paths are not sorted')
         seen = set()
@@ -507,6 +511,44 @@ class Host:
             path = contained(root / 'bundle', row['path'])
             require(path.is_file() and file_sha(path) == row['sha256'], 'DIGEST_MISMATCH', row['path'])
         return manifest['declaration'], root / 'bundle'
+
+    @classmethod
+    def archived_call(cls, store, call_id):
+        """Verify the retained request, selected release and exact output without opening a writer."""
+        store = Path(store).resolve(strict=True)
+        if not isinstance(call_id, str) or str(uuid.UUID(call_id)) != call_id:
+            raise ValueError('Invalid capsule call ID')
+        folder = store / 'attempts' / call_id
+
+        def read(name):
+            path = folder / name
+            if path.resolve() != path or path.stat().st_size > 4 << 20:
+                raise ValueError('Invalid or oversized retained capsule call')
+            data = path.read_bytes()
+            return json.loads(data), sha(data)
+
+        request, request_sha = read('request.json')
+        receipt, receipt_sha = read('receipt.json')
+        uri = (store / 'calls.sqlite').as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (receipt['key'],)).fetchone()
+        provenance = receipt['provenance']
+        if (not row or row[0] != request_sha or json.loads(row[1]) != receipt
+                or receipt['call'] != call_id or receipt['state'] != 'succeeded'
+                or request['release'] != receipt['release'] or request['release'] != provenance['source_release']
+                or request['capability'] != receipt['capability'] or request['inputs'] != provenance['inputs']):
+            raise ValueError('Capsule call differs from the persisted host request or receipt')
+        declaration, _ = cls.verified_release(store, receipt['release'])
+        capability = declaration['capabilities'][receipt['capability']]
+        for name, value in receipt['outputs'].items():
+            spec = port(capability['gives'][name], declaration['defs'])
+            if spec['kind'] == 'artifact':
+                digest = value['sha256']
+                if not re.fullmatch('[0-9a-f]{64}', digest) or file_sha(store / 'artifacts' / digest) != digest:
+                    raise ValueError('Retained capsule output differs from the receipt')
+        return dict(call_id=call_id, key=receipt['key'], producer=declaration['id'], version=declaration['version'],
+                    release=receipt['release'], capability=receipt['capability'], request_sha256=request_sha,
+                    receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'])
 
     def bound_executables(self, release, selected):
         declaration, bundle = self.release(release)

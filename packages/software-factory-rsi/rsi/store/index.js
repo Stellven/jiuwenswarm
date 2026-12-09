@@ -5,10 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { canonicalJSON, digest, validateRecord, validateReference, deepFreeze } from '../records/index.js';
 import { ensure, RSIError } from '../core/errors.js';
 export class Store {
-  constructor(directory) {
-    this.directory = directory; this.artifacts = join(directory,'artifacts'); mkdirSync(this.artifacts,{recursive:true});
-    this.db = new DatabaseSync(join(directory,'journal.sqlite'),{timeout:5000});
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+  constructor(directory,{readOnly=false}={}) {
+    this.directory = directory; this.artifacts = join(directory,'artifacts');
+    if (!readOnly) mkdirSync(this.artifacts,{recursive:true});
+    this.db = new DatabaseSync(join(directory,'journal.sqlite'),{timeout:5000,readOnly});
+    if (!readOnly) this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,type TEXT NOT NULL,payload TEXT NOT NULL,previous_hash TEXT,event_hash TEXT NOT NULL);
       CREATE TRIGGER IF NOT EXISTS immutable_events_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append-only'); END;

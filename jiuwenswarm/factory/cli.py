@@ -331,6 +331,10 @@ def main(argv=None):
     revise.add_argument('--contract-revision', help='activate a checked-in contract revision before changing the graph')
     revise.add_argument('--dry-run', action='store_true', help='print the planned changes and write nothing')
     revise.add_argument('--json', action='store_true')
+    boundary = sub.add_parser('scheduler-boundary', help='retain the scheduler view consuming a scoped capsule call')
+    boundary.add_argument('task_id')
+    boundary.add_argument('node_id')
+    boundary.add_argument('call_id')
     plan = sub.add_parser('plan', help='show revisable task graph and decision-linked history')
     plan.add_argument('task_id')
     plan.add_argument('--rev', type=int)
@@ -530,6 +534,10 @@ def main(argv=None):
         controller = Controller(home, grants=getattr(args, 'grant', []))
         if args.command == 'init':
             print(controller.init_task(args.task_file))
+        elif args.command == 'scheduler-boundary':
+            from .run_record import retain_component_boundary
+            print(json.dumps(retain_component_boundary(controller.store, args.task_id, node_id=args.node_id,
+                                                      call_id=args.call_id)))
         elif args.command == 'pause':
             print(json.dumps(scrub(controller.pause(args.task_id, args.reason, cancel_jobs=args.cancel_jobs)), indent=2))
         elif args.command == 'resume' and args.no_run:

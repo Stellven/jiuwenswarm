@@ -82,6 +82,87 @@ def test_scheduler_dependency_correction_uses_committed_graph_history():
         assert extract(db, 'task', request, {}) is None
 
 
+def test_diagnosis_task_projection_preserves_requirements_and_bounds_exposure():
+    project = trial_helper()['task_input_evidence']
+    task = _pure_build_contract(contract_id='accepted', model_name='subject', request_text='Build the engine.')
+    task['workspace_resources'] = {'documents':[{'id':'private-attachment'}]}
+    task['subject']['engine']['private_note'] = 'internal deployment metadata'
+    task['subject']['model']['profile'] = {'checkpoint_format':'gguf', 'api_key':'hidden material'}
+    result = project(task, 'a' * 64)
+    assert result['subject']['engine']['revision'] == task['subject']['engine']['revision']
+    assert [o['statement'] for o in result['obligations']] == [o['statement'] for o in task['obligations']]
+    for field in ('objective', 'scope', 'measurement', 'execution_constraints'):
+        assert result[field] == task[field]
+    assert 'requirements' not in result and 'private_note' not in result['subject']['engine']
+    assert 'workspace_resources' not in result and 'hidden material' not in json.dumps(result)
+    assert result['subject']['model']['profile']['checkpoint_format'] == 'gguf'
+    assert project(dict(objective='build', requirements=['retain the receipt']), 'b' * 64)['requirements'] == [
+        'retain the receipt']
+    task['subject']['engine']['repository'] = 'https://user:password@example.org/engine'
+    with pytest.raises(ValueError, match='credential-bearing locator'):
+        project(task, 'c' * 64)
+    del task['subject']['engine']['repository']
+    task['obligations'][-1]['statement'] = 'x' * 32768
+    with pytest.raises(ValueError, match='32 KiB'):
+        project(task, 'c' * 64)
+
+
+@pytest.mark.skipif(not shutil.which('bwrap'), reason='The accepted planner handoff requires Linux bubblewrap')
+def test_uncorrected_component_evidence_comes_from_the_host(tmp_path):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import run_record
+
+    folder = make_plan(tmp_path/'plans', 'boundary', False)
+    home = tmp_path/'scheduler'
+    handoff = scheduler_handoff.ingest_graph_for_scheduler(folder/'graph.json', home, mode='rehearse')
+    task = handoff['task_id']
+    node = 'build_candidate'
+    packet = dict(defect=dict(home=str(home), planner_root=str(folder.parent), run_id=handoff['run_id']))
+    run = trial_helper()['run']
+    with Store(home) as store:
+        agent = store.scoped(task)
+        agent.append_observation(task, dict(kind='node_dispatch_binding', values=dict(
+            node_id=node, outputs={'success':True}, producer='unverified')))
+        agent.append_observation(task, dict(kind=run_record.BOUNDARY_KIND, values=dict(
+            node_id=node, next_work={'to_finalize':[]})))
+        ambiguous = run(packet, 'diagnosis-evidence')
+        assert ambiguous['gap'] and not any('producer' in row for row in ambiguous['run'])
+        package = tmp_path/'counter'
+        package.mkdir()
+        (package/'cc.yaml').write_text(json.dumps({
+            'cc':'2', 'id':'factory.counter', 'version':'1.0.0',
+            'bindings':{'default':{'kind':'native','command':['{python}','{bundle}/run.py']}},
+            'capabilities':{'count':{'does':'Count input records', 'takes':{'items':'json'},
+                                      'gives':{'count':'json'}, 'changes':['process.exec']}}}))
+        (package/'run.py').write_text("import json,sys\nn=len(json.load(sys.stdin)['inputs']['items'])\n"
+                                     "print(json.dumps({'outcome':'ok','outputs':{'count':n}}))")
+        host = Host(home/'ccstore')
+        release = host.prepare(package)
+        call = host.call(release, 'count', {'items':[2,7,8]}, key=run_record.component_call_key(task,node),
+                         grants=['process.exec'])
+        assert call['state'] == 'succeeded'
+        with pytest.raises(ValueError, match='not issued for this task and node'):
+            run_record.retain_component_boundary(store, task, node_id='deliver', call_id=call['call'])
+        receipt = run_record.retain_component_boundary(store, task, node_id=node, call_id=call['call'])
+    extracted = run(packet, 'diagnosis-evidence')
+    assert not extracted['gap'] and extracted['correction_id'] is None
+    rows = {row['id']:row for row in extracted['run']}
+    accepted = next(row for row in rows.values() if row.get('kind') == 'accepted_task_input')
+    assert accepted['subject']['engine']['revision'] and accepted['obligations'][0]['statement']
+    actual = rows['cc-call/' + call['call']]
+    assert (actual['producer'], actual['release'], actual['inputs'], actual['outputs']) == (
+        'factory.counter', release, {'items':[2,7,8]}, {'count':3})
+    assert rows['observation/' + receipt['obs_id']]['next_work']==receipt['next_work']
+    assert receipt['next_work']['to_finalize'] and node in receipt['graph']['ready_frontier']
+    assert all(row.get('kind')!='node_dispatch_binding' for row in rows.values())
+    file = home/'ccstore'/'attempts'/call['call']/'receipt.json'
+    changed = json.loads(file.read_bytes())
+    changed['outputs']['count'] += 1
+    file.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match='persisted host request or receipt'):
+        run(packet, 'diagnosis-evidence')
+
+
 @pytest.mark.skipif(not shutil.which('bwrap'), reason='PC compiler isolation requires Linux bubblewrap')
 @pytest.mark.parametrize('proposal', ['pinned_commit', 'recorded_model_reply'])
 def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatch, proposal):
@@ -107,18 +188,38 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     old = '                    values[field] = value'
     assert source.count(old) == 1
     candidate = source.replace(old, '                    values[field] = min(values.get(field, value), value)').encode()
+    with pytest.raises(ValueError, match='trusted planner proposal'):
+        trial['run'](dict(cases, expected_identity=parent['identity'], attempt_id='unverified'), 'compare', candidate)
     checkout = tmp_path/'checkout'
     target = checkout/planner_versions.SOURCE_PATH
     target.parent.mkdir(parents=True)
-    target.write_bytes(candidate)
+    target.write_text(source)
     def git(*args):
         return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
+    paths = [planner_versions.SOURCE_PATH, 'jiuwenswarm/factory/scheduler.py', 'jiuwenswarm/ccv2/ccv2.py']
+    repo = Path(__file__).resolve().parents[2]
+    for name in paths[1:]:
+        (checkout/name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo/name, checkout/name)
     git('init', '--quiet')
+    git('config', 'core.autocrlf', 'false')
+    git('add', '--', *paths)
+    commit = ('-c','user.name=Trial','-c','user.email=trial@localhost','commit','--quiet','-m')
+    git(*commit, 'Archived compiler')
+    run_id = cases['defect']['run_id']
+    binding = dict(run_id=run_id, revision=git('rev-parse','HEAD'),
+                   files={name: planner_versions.sha((checkout/name).read_bytes()) for name in paths})
+    target.write_bytes(candidate)
     git('add', '--', planner_versions.SOURCE_PATH)
-    git('-c', 'user.name=Trial', '-c', 'user.email=trial@localhost', 'commit', '--quiet', '-m', 'Test candidate')
-    settings = dict(cases, python=sys.executable,
+    git(*commit, 'Test candidate')
+    settings = dict(cases, python=sys.executable, factory_path=str(checkout), component_sources={run_id: binding},
                     limits=dict(per_case=1, per_day=1, timeout_ms=60000, context_bytes=240000))
     if proposal == 'pinned_commit':
+        install_recorded_proposer(tmp_path, monkeypatch, source, candidate.decode(), owner='scheduler')
+        declined, events = service_tick(settings, tmp_path/'different-owner')
+        assert declined['status'] == 'no_attempt' and declined['unavailable'][0]['owner'] == 'scheduler'
+        assert 'planner_trial_reserved' not in events and 'planner_change_proposed' not in events
+        install_recorded_proposer(tmp_path, monkeypatch, source, candidate.decode())
         settings.update(candidate_checkout=str(checkout), candidate_revision=git('rev-parse','HEAD'))
     else:
         settings['limits'].update(per_case=None, per_day=None)
@@ -132,6 +233,8 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     decision = {'limit': None} if proposal == 'recorded_model_reply' else None
     result, events = service_tick(settings, tmp_path/'journal', decision=decision)
     assert result['status'] == 'admitted', result
+    assert result['diagnosis_ref'] == result['proposal']['diagnosis_ref']
+    assert result['proposal']['parent'] == parent['identity']['head']
     assert events[-4:] == ['planner_trial_reserved','planner_change_proposed','planner_trial_finished','planner_factory_activation']
     assert events.count('planner_trial_reserved') == (2 if proposal == 'recorded_model_reply' else 1)
     repeat, repeated_events = service_tick(settings, tmp_path/'journal')
@@ -153,7 +256,7 @@ def test_local_comparison_admission_studio_pin_and_rollback(tmp_path, monkeypatc
     assert planner_versions.source_for(releases,graph['compiler_version'])==candidate
 
 
-def install_recorded_proposer(directory, monkeypatch, source, candidate):
+def install_recorded_proposer(directory, monkeypatch, source, candidate, owner='planner'):
     path = planner_versions.SOURCE_PATH
     patch = ''.join(difflib.unified_diff(source.splitlines(True), candidate.splitlines(True),
                                          fromfile='a/'+path, tofile='b/'+path))
@@ -167,10 +270,19 @@ def install_recorded_proposer(directory, monkeypatch, source, candidate):
     executable.write_text(
         '#!'+sys.executable+'\nimport json, sys\n'
         "if sys.argv[1:] == ['login', 'status']:\n    print('Logged in using ChatGPT')\n"
-        "else:\n    prompt = json.load(sys.stdin)\n    assert prompt['planning_inputs']['ir']\n"
-        '    print('+repr(json.dumps(reply))+')\n    print('+repr(json.dumps(usage))+')\n')
+        "else:\n    prompt = json.load(sys.stdin)\n"
+        "    if 'role' in prompt:\n"
+        "        ids = [r['id'] for r in prompt['evidence']]\n"
+        "        result = dict(finding='Limit compiled incorrectly', citations=ids[:1], gap='')\n"
+        f"        if prompt['role']=='lead': result.update(owner={owner!r}, alternative='Dispatch used the compiled limit.',"
+        " next_check='Replay limits.', citations=[ids[0],ids[-1]])\n"
+        "        print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text=json.dumps(result)))))\n"
+        "    else:\n        assert prompt['planning_inputs']['ir'] and prompt['diagnosis']['owner']=='planner'\n"
+        '        print('+repr(json.dumps(reply))+')\n    print('+repr(json.dumps(usage))+')\n')
     executable.chmod(0o700)
     monkeypatch.setenv('RSI_CODEX_BIN', str(executable))
+    monkeypatch.setenv('RSI_DIAGNOSIS_MODEL', 'fixture')
+    monkeypatch.setenv('RSI_DIAGNOSIS_MODEL_REVISION', 'recorded-model-v1')
 
 
 def service_tick(settings, workspace, decision=None):
@@ -178,9 +290,17 @@ def service_tick(settings, workspace, decision=None):
     script = """
         import {Store} from './rsi/store/index.js';
         import {tick} from './operations/planner-admission.mjs';
+        import {Controller} from './rsi/core/index.js';
+        import {createRecord} from './rsi/records/index.js';
+        import {loadProfile} from './rsi/profiles/index.js';
+        import {grantAllowance} from './operations/set_allowance.mjs';
         import {setPlannerIterationLimit} from './operations/orchestrator.mjs';
         import {readFileSync} from 'node:fs';
-        const store = new Store(process.argv[1]);
+        process.env.RSI_OPERATIONS_DIR=process.argv[1];
+        // The Python activation process resolves the same operator-owned journal as the timer.
+        const store = new Store(process.argv[1]+'/controller');
+        if (!store.events({type:'workspace_config'}).length)
+          store.appendEvent('workspace_config',{factoryId:'factory'});
         try {
           const {settings,decision} = JSON.parse(readFileSync(0, 'utf8'));
           if (decision) {
@@ -188,7 +308,15 @@ def service_tick(settings, workspace, decision=None):
             setPlannerIterationLimit({store,factoryId:'factory',now:Date.now},
               {key,reason:'Exercise the per-case orchestration decision',...decision});
           }
-          const result = await tick(settings, store, 'factory');
+          const config={profile:loadProfile(),factoryPath:settings.factory_path,skillRelease:'3'};
+          const controller=new Controller({store,factoryId:'factory',profile:config.profile});
+          if (!controller.status().budget) grantAllowance(controller,{tokens:150000,days:1,expected:null},{startDiagnosis:true});
+          if (!store.events({type:'map_published'}).length) {
+            const ref=store.put(createRecord({kind:'factory_map_snapshot',factory_id:'factory',
+              payload:{sources:[],findings:[],readiness:[],mapping:[],gaps:[]}}));
+            store.appendEvent('map_published',{ref});
+          }
+          const result = await tick(settings, store, 'factory',{controller,config});
           console.log(JSON.stringify([result, store.events().map(e=>e.type)]));
         } finally {store.close();}
     """
