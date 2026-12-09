@@ -50,6 +50,7 @@ export function ingestLabQuestions(c,item,inbox) {
         package_id:item.package_id,release_digest:item.release_digest??null,contract_sha256:text(body.contract?.sha256),
         lab:{name:text(body.lab?.name),kind:text(body.lab?.kind),version:text(body.lab?.version)},
         outcome:text(body.outcome),admission:text(body.admission?.decision),checks,
+        patch_digests:(envelope.files??[]).filter(file=>/\.(diff|patch)$/i.test(file.name)).map(file=>file.sha256),
         message_id:message.message_id,question,result_count:body.results?.length??0,results,evidence_refs:refs},refs);
       c.store.appendEvent('lab_diagnosis_requested',{factory_id:c.factoryId,key,trigger:'lab_requested',source_ref:source,
         run_id:item.run_id,request_id:item.request_id,report_sha256:item.report_sha256,question},{id:eventId(key)});

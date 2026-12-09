@@ -149,3 +149,81 @@ The admission unit sends compilation inputs over a private Unix socket to `rsi-p
 New plans select the active compiler at synthesis. Existing plans and their replans use the version recorded at handoff. If a later applied correction reproduces a regression in the active compiler and its parent produces the required graph, the service automatically restores the parent. An explicit rollback uses `node operations/planner-admission.mjs rollback <active-sequence> <active-version>` with the same operations and release directories.
 
 The orchestrator can apply an optional ceiling to one investigation. With the same operations directory, pass a JSON object containing the reservation's `key`, a `limit` and a `reason` to `node operations/orchestrator.mjs planner-limit` on standard input. The limit counts total reservations for that case. Zero pauses future reservations and `null` clears the orchestrator's ceiling. The decision is recorded in the RSI journal.
+
+## Capsule change requests
+
+On a Factory host an RSI controller can submit a proposal directly through its CLI. Use the controller workspace created by `rsi init`, the receiving Factory home, and an existing observation from the receiving task. The Factory Python interpreter must be able to import the deployed M2 runtime. The registered Factory checkout is its working directory.
+
+```sh
+node rsi/cli/index.js cc-request --workspace "$RSI_OPERATIONS_DIR/controller" \
+  --home "$FACTORY_HOME" --task "$TASK_ID" --node "$NODE_ID" \
+  --proposal cc-proposal.json --patch fix.diff --python "$FACTORY_PYTHON"
+```
+
+For an exact repair, the JSON file has this shape:
+
+```json
+{
+  "mode": "direct",
+  "cc": "example_capsule",
+  "why": "The existing operation rejects a successful invocation on the enrolled route.",
+  "finding_ref": {"id": "RSI finding record ID", "sha256": "RSI record digest"},
+  "finding_id": "Factory observation ID in the receiving task",
+  "parent_release": "sealed CC release digest",
+  "check_profile": "example_regression"
+}
+```
+
+Use a current development finding or a recorded RSI diagnosis from the same controller. `--patch` reads the exact file bytes, including the version increase. For `indirect`, omit `--patch` and `check_profile`, describe the expected behavior in `why`, and optionally pin the parent. For `new`, omit the parent as well and add a `capability` describing the missing operation. The CLI journals the immutable proposal and returns the Scheduler proposal ID. Repeat the same command to recover after interruption. Scheduler owns request admission and Factory owns release verification.
+
+### Autonomous PC handoff
+
+For a controller initialized against an older checkout, pass `--factory-checkout /path/to/deployed/M2` to the CLI to use the installed importer with the existing journal.
+
+Factory enrolls the direct check under `constraints.cc_factory.patch_profiles` when it creates the receiving task. For example, a profile named `clamp_negative` can define the following operation and expected results. The parent digest must match the release bound by Scheduler.
+
+```json
+{
+  "cc": "example_capsule",
+  "parent_release": "<sealed parent SHA-256>",
+  "operation": "reserve",
+  "route": "ccv2-image",
+  "regression": {"inputs": {"argument": -1}, "parent_outputs": {"result": -1}, "expected_outputs": {"result": 0}},
+  "happy": {"inputs": {"argument": 10}, "expected_outputs": {"result": 10}}
+}
+```
+
+`ccv2-image` uses the capsule's existing digest-pinned image. `ccv2-fixture` supports the bounded Factory expression runtime. An indirect fix through the built-in generator needs an enrolled intake and prior Factory fixture qualification for the parent on that host. Other generation routes use the configured CC Factory provider.
+
+For an operation that reports a defect as a CCv2 error, use `"parent_error": {"code": "INVALID_FIXTURE"}` in place of `parent_outputs` in the regression case. Factory requires a schema-valid error from the parent process and complete successful outputs from the repaired child on both checks.
+
+For a Lab Markdown handoff, attach the original `.diff` or `.patch` file to the report and include `"patch_evidence": {"path": "/absolute/path/to/repair.diff", "sha256": "<attachment digest>"}` alongside `direct` on the enrolled route. The orchestrator must be able to read this file. Before diagnosis it checks the file against the report attachment and saves the exact bytes. A Markdown action can select that saved patch by returning `{"action":"direct","cc":"...","why":"..."}`. If the attachment or matching file is unavailable, the handoff can still request an indirect repair.
+
+Set `RSI_CC_ROUTES` in the operations `runtime.env` to an absolute path visible to the orchestrator and the host importer. Enroll only diagnosis runs with a receiving Factory node and evidence. The socket receiver independently reads the host-owned enrollment. The model never chooses a filesystem path or executable.
+
+```json
+{
+  "routes": [{
+    "run_id": "enrolled diagnosis run ID",
+    "factoryPath": "/srv/m2-checkout",
+    "python": "/srv/m2-checkout/.venv/bin/python",
+    "home": "/srv/factory/enrolled-run",
+    "task_id": "receiving-task",
+    "node_id": "receiving-node",
+    "finding_id": "Factory observation ID",
+    "direct": {
+      "cc": "example_capsule",
+      "parent_release": "sealed CC release digest",
+      "check_profile": "example_regression"
+    }
+  }]
+}
+```
+
+The optional `direct` entry enables patch proposals for that capsule and parent. It refers to a check profile already enrolled on the receiving Factory task. Omit the entry to allow behavioral proposals only. Install the bundled units, enable `rsi-cc-submit.socket` with `systemctl --user enable --now rsi-cc-submit.socket`, then restart `rsi-orchestrator.service` to pick up the environment. The receiver runs with the Factory account's existing access to the enrolled home. The orchestrator retains its read-only view of Factory data.
+
+In Autonomous mode, an eligible diagnosis of an enrolled run can produce a structured proposal. RSI records the original finding and proposal before handing it to the local receiver. A restarted controller reuses the same submission and receipt. Changing the route requires a new diagnosis before automatic delivery. Manual diagnosis continues to return an advisory. An operator can use the CLI to submit an explicitly reviewed proposal.
+
+When a diagnosis identifies a needed change but lacks the capsule ID, the orchestrator saves the finding and dispatches a read-only QA lookup under the active allowance. QA can inspect operation names, capsule IDs and release evidence from the enrolled Factory node. An existing-capsule repair needs a verified ID and parent release. A new-capsule proposal needs evidence of the missing capability and an available ID. Direct fixes retain the diagnosis patch and its enrolled parent.
+
+The operator cockpit shows lookup progress under **Capsule lookup**. A temporary receiver failure schedules another attempt with backoff. If the evidence is ambiguous, RSI keeps the request pending and checks for updated inventory before spending tokens on another QA call. Other capsule submissions can proceed while QA works. The original request resumes automatically when the checks pass.

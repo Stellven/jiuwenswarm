@@ -12,7 +12,7 @@
 8. **Declare predictions.** (RRSI) Every change states: the condition under which it takes effect; the runs or tasks it expects to change; why the success habits are preserved; why it should hold on tasks it has not seen; and its regression risk. The prediction is registered in RSI memory before the lab runs anything (section 9). (SIM) Predictions are scored after evaluation (section 6).
 9. **The declared part must show in the diff.** (RRSI) A change declared as a skill change that only edits a tool is re-labelled from the diff, so the ledger records what was really tried.
 10. **Do not repeat a rejected mechanism unchanged.** (RRSI) The ledger and RSI memory are read before proposing. A tested direction is revisited only with new justification. (SIM)
-11. **A new version is for the next run.** No change takes effect in a run in progress, and none alters a verdict the Verifier has given.
+11. **Apply standing changes at run boundaries.** A new default takes effect in a later run. A pending Scheduler request can select a qualified CC for a newly finalized dispatch under the existing task policy. A release never rewrites an existing dispatch pin or a prior Verifier verdict.
 
 ## Critic review before the lab (RRSI)
 
@@ -37,9 +37,21 @@ The critic should not be the proposer. RRSI uses one model for both, which this 
 
 ## By target
 
-CCs, verifiers and the Planner are all RSI targets and follow the same path: a session, critic review, qualification by the referee, then admission by RSI. None of them is a proposal handed to an owner. There is one exception: a verifier change that loosens the Verifier also needs a human's approval ("Verifiers" below). Only the two items at the end of this section (a new CC, a change to the input contract) go to someone else to decide. RSI's own skills and code are in section 8.
+CCs, verifiers and the Planner are RSI targets. The RSI improvement lifecycle includes a session, critic review, independent qualification and admission to the RSI sandbox. On M2, RSI can also hand a specific capsule change to the Scheduler and CC Factory as described below. A verifier change that loosens the Verifier needs human approval. RSI's own skills and code are in section 8.
 
 ### Capability capsules
+
+RSI may submit three forms of capsule proposal. Each cites a development finding in the RSI journal and a Factory observation for the receiving task and node.
+
+| Mode | Evidence and requested change |
+|---|---|
+| `new` | Identify the missing operation, its intended consumer, required inputs and outputs, and the observed gap. |
+| `indirect` | Name the existing CC and describe its observed and expected behavior. Factory authors the candidate. |
+| `direct` | Supply the exact diff against a sealed parent, including the version increase. Name the Factory-owned check profile for that parent and operation. Factory checks the patch and qualifies the resulting child independently. |
+
+When diagnosis identifies the operation but lacks its capsule ID, the orchestrator retains the finding and asks a read-only QA agent to resolve the name against the receiving Factory catalog and the releases selected for the node. For an existing CC, QA must cite evidence linking the operation to the capsule. For a new CC, the name is a proposal and the host checks its availability. Ambiguity leaves the lookup pending. A temporary host failure schedules a retry. Other findings continue during lookup and retry. Scheduler checks the resolved request against its own current state at admission.
+
+Submitting a proposal leaves admission to Scheduler. A qualified release is eligible for the requesting task's next eligible dispatch. Existing dispatch pins and historical verdicts retain their meaning. A default for future tasks follows the separate promotion policy. The proposing agent cannot authorize tests, choose test commands or establish qualification by reporting its own success.
 
 | Part | Typical change | Triggered by |
 |---|---|---|
@@ -113,7 +125,7 @@ Kernel-level work has a limit set by what the factory delivers. The architecture
 
 ### New CC
 
-When no library entry's ports fit a step that traces show is done repeatedly by hand, RSI sends a CC author a request: the step, its inputs and outputs, the traces where it appeared, the engine quantity it affects, and the checks an acceptable CC must pass. RSI does not build it.
+When no library entry's ports fit a step that traces show is done repeatedly by hand, RSI sends the CC author a `new` proposal through Scheduler. Include the step, its inputs and outputs, the traces where it appeared, the engine quantity it affects, and the checks an acceptable CC must pass. CC Factory builds and qualifies the candidate.
 
 ### The input contract
 

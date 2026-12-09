@@ -56,6 +56,7 @@ async function fixture(t, operatorToken) {
         evidence: [{ sha256: evidence, payload: privateValue }, { sha256: privateValue }],
       },
       logs: [{ at, type: 'start', message: privateValue }, { type: privateValue, message: privateValue },
+        { at, type: 'cc_lookup', message: 'Awaiting evidence for startup_probe.', run_id:'run-fixture', ref:{sha256:evidence} },
         { at, type: 'fix_decision', message: 'Operator rejected the proposed fix.' }],
       reportHandoff: {
         total: 12, counts: Object.fromEntries(handoffStatuses.map(state => [state, 2])),
@@ -157,6 +158,7 @@ test('public routes expose only published aggregates and cannot invoke controls'
     assert.ok(!raw.includes(item), item);
   }
   const data = JSON.parse(raw);
+  assert.ok(!raw.includes('startup_probe'));
   assert.equal(data.operator, false);
   assert.equal(data.sources.monitoredRuns, 1);
   assert.equal(data.sources.failedRuns, 1);
@@ -191,6 +193,9 @@ test('operator requests require the session key and same origin and preserve sta
   const response = await request('/status.json', { headers });
   const data = await response.json();
   assert.equal(data.operator, true);
+  const lookup = data.operatorEvents.find(row => row.stage === 'Capsule lookup');
+  assert.equal(lookup.message, 'Awaiting evidence for startup_probe.');
+  assert.ok(lookup.refs.some(field => field.value === evidence));
   assert.equal(data.observe.detail,'Watch [redacted]');
   assert.deepEqual(data.operatorSources.map.scope.included,[privateValue]);
   assert.equal(data.operatorSources.map.gaps[0].reason,'Outside scope');
