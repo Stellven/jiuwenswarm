@@ -8,6 +8,8 @@ import {loadSkills} from '../rsi/skills/index.js';
 import {digest} from '../rsi/records/index.js';
 import {evaluateOpportunity, rankOpportunities} from '../rsi/workflow/evidence.js';
 
+import {factoryContext} from '../rsi/skills/factory-context.js';
+
 const source = fileURLToPath(new URL('../',import.meta.url));
 // Retrieve a few source citations from the immutable map produced by init/refresh.
 // These describe the checkout; live process and run facts come from the collector.
@@ -43,7 +45,7 @@ export async function guidance(controller,release) {
   const skills=controller.activeSkills(await loadSkills({version:release}));
   const rules=readFileSync(path.join(source,'02-evidence-and-triggers.md'),'utf8');
   const diagnosis=readFileSync(path.join(source,'03-diagnosis.md'),'utf8');
-  const packet={policies:[
+  const packet={factory:factoryContext,policies:[
     {name:'02-evidence-and-triggers',sha256:digest(rules),text:excerpt(rules,'## Two ways a case opens','## Cases that open from RSI memory')},
     {name:'03-diagnosis',sha256:digest(diagnosis),text:excerpt(diagnosis,'1. **State the symptom','3. **Locate the layer')}],
     skills:skills.filter(s=>['observe','diagnose'].includes(s.name)),

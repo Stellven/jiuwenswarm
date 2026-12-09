@@ -95,10 +95,12 @@ def contract_view(contract):
     """Arms, checks, metrics and requests a lab task may name. None means not declared."""
     if contract.get('schema') == 'factory.contract/2':
         from . import contract_v2
+        checks = contract.get('correctness', {}).get('checks', [])
+        metrics = contract.get('measurement', {}).get('metrics', {})
         return dict(format=2, arms=contract_v2.arm_ids(contract),
-                    roles={arm['id']: arm['role'] for arm in contract['arms']},
-                    checks={check['id']: check for check in contract['correctness']['checks']},
-                    metrics={name: spec['unit'] for name, spec in contract['measurement']['metrics'].items()},
+                    roles={arm['id']: arm['role'] for arm in contract.get('arms', [])},
+                    checks={check['id']: check for check in checks},
+                    metrics={name: spec['unit'] for name, spec in metrics.items()},
                     requests=contract_v2.request_ids(contract), target=contract['target']['profile'])
     checks = {'reference_parity': dict(id='reference_parity', does='Output equals the frozen reference output.',
                                        applies_to=['candidate'])}
@@ -460,9 +462,15 @@ class LabManager:
 
     # helpers
     def _factory_run_id(self, task_id):
-        from .scheduler_handoff import compute_run_id
+        try:
+            from .scheduler_handoff import compute_run_id
 
-        return compute_run_id(self.store.home, task_id)
+            return compute_run_id(self.store.home, task_id)
+        except ModuleNotFoundError as exc:
+            if exc.name != 'fcntl':
+                raise
+            resolved = str(Path(self.store.home).expanduser().resolve())
+            return hashlib.sha256((resolved + '\0' + task_id).encode('utf-8')).hexdigest()[:24]
 
     def _contract(self, task, contract_id):
         from .contract import load_for_task
@@ -565,6 +573,8 @@ class LabManager:
         contract, digest = self._contract(task, contract_id)
         if contract.get('schema') != 'factory.contract/2':
             raise ValueError('draft_task needs a format-2 contract; write the lab task by hand for format 1')
+        if 'measurement' not in contract:
+            raise ValueError('draft_task needs a measured contract with lab arms')
         from .contract_v2 import arms_for, metric_ids, request_ids
         if not isinstance(arm_subjects, dict) or not arm_subjects:
             raise ValueError('arm_subjects maps contract arms to subject names')
@@ -890,12 +900,15 @@ class LabManager:
         # Ordinary deliveries need a Factory run binding to distinguish identical
         # submissions. Explicit Spark plans already bind a target and attempt
         # through the operator grant, and native workers allowlist their extensions.
+        run_id = None
         if 'spark.agent-v1' not in lab_task.get('extensions', {}):
-            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': self._factory_run_id(task_id)}
+            run_id = self._factory_run_id(task_id)
+            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': run_id}
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
                     contract_sha256=digest, tests=[t['id'] for t in lab_task['tests']],
+                    **({'run_id': run_id} if run_id is not None else {}),
                     **({'release_digest': release} if release else {}),
                     subjects={name: s['verification'] for name, s in subjects.items()},
                     payloads={name: {k: s['payload'][k] for k in ('name', 'sha256', 'size', 'format')}
@@ -1055,7 +1068,19 @@ class LabManager:
                 self._record(task_id, intent_id, canonical(intent).encode())
             except ArtifactConflict:
                 previous = json.loads(self.store.artifact_bytes(task_id, intent_id))
-                if dict(previous, mailbox_sha256=mailbox_id) != intent:
+                # Normalize legacy send-intents (which may omit default empty delivery
+                # or mailbox_sha256, or carry a matching run_id) so an upgrade after
+                # committed remote publication reconciles cleanly without duplicating.
+                prev_delivery = previous.get('delivery') if 'delivery' in previous else {}
+                prev_run_id = previous.get('run_id')
+                normalized_prev = dict(
+                    request_id=previous.get('request_id'),
+                    package_id=previous.get('package_id'),
+                    idem_key=previous.get('idem_key'),
+                    delivery=prev_delivery,
+                    mailbox_sha256=mailbox_id,
+                )
+                if normalized_prev != intent or (prev_run_id is not None and prev_run_id != run_id):
                     raise ValueError('Request key already belongs to another delivery dispatch or wait policy') from None
                 may_publish = False
         if may_publish:
@@ -1362,6 +1387,15 @@ def custody_delivery(task, node):
             and not requires_lab_report(node))
 
 
+def matches_custody_receipt(receipt, binding):
+    values = receipt['values']
+    request_id = values.get('request_id')
+    expected = dict(node_id=binding['node_id'], dispatch=binding['digest'],
+                    final_digest=binding['final_digest'], custody=True)
+    return (receipt['kind'] == 'lab_request' and isinstance(request_id, str) and bool(request_id)
+            and receipt['obs_id'] == request_id + ':request' and values.get('delivery') == expected)
+
+
 def custody_receipt(store, task, node, evidence_ids=None):
     """Find a Manager publication receipt for this exact, current delivery dispatch."""
     if not custody_delivery(task, node):
@@ -1372,7 +1406,6 @@ def custody_receipt(store, task, node, evidence_ids=None):
     if not binding:
         return None
     require_binding_current(store, task_id, node_id, binding)
-    expected = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'], custody=True)
     cursor = 0
     while True:
         page = store.query(task_id, kinds=['lab_request'], since=cursor)
@@ -1383,8 +1416,7 @@ def custody_receipt(store, task, node, evidence_ids=None):
             if evidence_ids is not None and item['id'] not in evidence_ids:
                 continue
             receipt = store.read(task_id, item['id'])
-            values = receipt['values']
-            if values.get('delivery') == expected and receipt['obs_id'] == values['request_id'] + ':request':
+            if matches_custody_receipt(receipt, binding):
                 return receipt['obs_id']
 
 

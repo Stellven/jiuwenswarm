@@ -232,3 +232,8 @@ not require using all of them. Read one package's job material before selecting
 its capabilities. Qualification still covers only named units/capabilities,
 never every sibling operation. Run submission is explicit, separately authorized
 by its selected capability and task contract, and followed by ending the turn.
+
+## Runtime & CC Architecture Rule
+- All Factory agents (Scheduler, Actor, Checker, CC Factory) run on `openjiuwen.harness.deep_agent.DeepAgent` with `ContextEngine` compaction, `ToolCallResilienceRail`, `ModelAnomalyDetectionRail`, and `FactoryDecisionWrapUpRail` — never bare `ReActAgent` and never Codex CLI agents.
+- Codex is strictly an OpenAI-compatible completions API stand-in (`FACTORY_*_OPENAI_BASE_URL`), never an agent runtime.
+- All CCs must target proper `DeepAgent` agents (structured bounded digests <= 8 KB inline + artifact refs, progressive tools, and `METHOD.md` skill contracts). Commit your decision promptly when the wrap-up rail signals remaining steps.

@@ -1,0 +1,12 @@
+[Unit]
+Description=Read-only Factory workspace history for RSI (%i)
+
+[Service]
+EnvironmentFile=%h/.config/jiuwenswarm/history-%i.env
+RuntimeDirectory=factory-history-%i
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/env ${STUDIO_PYTHON} -m uvicorn history_endpoint:app --app-dir ${FACTORY_DEPLOY_DIR} --uds %t/factory-history-%i/history.sock --no-access-log
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

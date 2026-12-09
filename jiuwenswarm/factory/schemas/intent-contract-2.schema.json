@@ -8,8 +8,7 @@
     "contract",
     "objective",
     "subject",
-    "obligations",
-    "measurement"
+    "obligations"
   ],
   "properties": {
     "schema": {"const": "intent.contract/2"},
@@ -57,7 +56,7 @@
     "subject": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["engine", "model", "machine"],
+      "required": ["engine"],
       "properties": {
         "engine": {
           "type": "object",
@@ -223,6 +222,17 @@
       }
     },
     "open": {"type": "object", "additionalProperties": true},
+    "delivery": {
+      "type": "object",
+      "additionalProperties": true,
+      "minProperties": 1,
+      "properties": {
+        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "mode": {"enum": ["source_only", "built"]},
+        "distinct": {"type": "boolean"}
+      }
+    },
     "workspace_resources": {
       "oneOf": [
         {

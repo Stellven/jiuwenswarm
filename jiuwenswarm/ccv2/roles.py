@@ -30,7 +30,7 @@ def _read_role_metadata(declaration, bundle, *, legacy=False, require_audience=F
             raise ValueError(f'expected factory-roles/2, found {role_format!r}')
         if role_format not in ('factory-roles/1', 'factory-roles/2'):
             raise ValueError(f'invalid roles format {role_format!r}')
-        if set(roles) != {'format', 'capabilities', 'materials'}:
+        if not {'format', 'capabilities', 'materials'}.issubset(roles) or not set(roles).issubset({'format', 'capabilities', 'materials', 'agent_contract'}):
             raise ValueError('expected format, capabilities and materials')
         for section, kinds in [('capabilities', {'tool'}), ('materials', {'reference', 'component', 'skill', 'method'})]:
             entries = roles[section]

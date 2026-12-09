@@ -3,6 +3,14 @@
     "verify": {
       "kind": "tool",
       "for": "checker"
+    },
+    "locate_hooks": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "local_patch_check": {
+      "for": "actor",
+      "kind": "tool"
     }
   },
   "format": "factory-roles/2",
@@ -95,5 +103,12 @@
       "kind": "reference",
       "for": "both"
     }
+  },
+  "agent_contract": {
+    "runtime": "openjiuwen.deep_agent",
+    "progressive_tools": true,
+    "max_output_bytes": 8192,
+    "subagent_capable": true,
+    "skill_entrypoint": "METHOD.md"
   }
 }

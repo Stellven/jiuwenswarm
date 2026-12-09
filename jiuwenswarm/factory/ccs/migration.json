@@ -468,6 +468,12 @@
       "old_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7",
       "new_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7",
       "initial_canonical_release": "b133a8e9a9231a7930d0dd94c719b5f36c20bd0225ad485ca3b7584c554c46d7"
+    },
+    {
+      "path": "mimo_moe_specialist/cc.yaml",
+      "old_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
+      "new_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
+      "initial_canonical_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c"
     }
   ],
   "new_packages": [

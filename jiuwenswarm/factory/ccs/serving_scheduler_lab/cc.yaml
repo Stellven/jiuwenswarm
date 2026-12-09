@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.serving_scheduler_lab
-version: 1.0.3
+version: 1.0.4
 materials:
   checker:
     path: CHECKER.md

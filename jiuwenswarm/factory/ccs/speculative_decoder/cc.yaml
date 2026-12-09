@@ -1,6 +1,6 @@
 cc: '2'
 id: decode.build_speculative_decoder
-version: 1.0.3
+version: 1.0.4
 materials:
   checker:
     path: CHECKER.md

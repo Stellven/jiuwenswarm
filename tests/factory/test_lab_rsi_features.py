@@ -13,10 +13,209 @@ import threading
 import urllib.error
 import urllib.request
 
+import pytest
+
 from deploy.lab_agent.lab_loop_manager import NSparkLabManager, make_handler
 from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_mailbox import Mailbox
 from test_lab_http import FACTORY, LAB, server  # noqa: F401
+
+
+def _round2_package(tmp_path, requests, selected, extension=None):
+    model = tmp_path / "fixture.gguf"
+    model.write_bytes(b"gguf-placeholder")
+    return {
+        "package_id": "labpkg-round2-fixture",
+        "contract": {"document": {
+            "target": {"profile": "cpu-local"},
+            "workload": {"requests": requests},
+            "extensions": {"factory.lab-loop": {
+                "llama_server": str(_write_mock_llama_server(tmp_path)),
+                "model_path": str(model),
+                **(extension or {}),
+            }},
+        }},
+        "lab_task": {"tests": [{
+            "id": "measure", "arms": ["candidate"], "requests": selected,
+            "measure": ["ttft_ms", "decode_tokens_per_second"],
+        }]},
+    }
+
+
+@pytest.mark.parametrize("extension,expected_prompt", [
+    ({}, "request prompt"),
+    ({"prompt": "extension prompt"}, "extension prompt"),
+    ({"prompts": ["extension prompts"]}, "extension prompts"),
+    ({"prompt": "extension prompt", "prompts_by_request": {"short": ["specific prompt"]}}, "specific prompt"),
+])
+def test_selected_requests_and_prompt_precedence_reach_the_engine(tmp_path, extension, expected_prompt):
+    package = _round2_package(tmp_path, [
+        {"id": "short", "params": {"prompt": "request prompt", "n_predict": 2, "stream": True}},
+        {"id": "long", "params": {"prompt": "unselected-request-fails", "n_predict": 200}},
+    ], ["short"], extension)
+    report, record, out = _run_adapter_subprocess(tmp_path, "labreq-subset", package)
+    assert report["outcome"] == "completed"
+    completions = json.loads((out / "files/summary.json").read_text())["live"]["completions"]
+    assert len(completions) == 1
+    assert completions[0]["request_id"] == "short"
+    assert completions[0]["prompt"] == expected_prompt
+    assert completions[0]["tokens_predicted"] == 2
+    assert {r["request"] for r in report["results"]} == {"short"}
+
+
+def test_mixed_tokenless_stream_summary_never_labels_batch_prompt_time_as_client_ttft(tmp_path):
+    package = _round2_package(tmp_path, [
+        {"id": "empty-stream", "params": {"prompt": "stream", "n_predict": 0, "stream": True}},
+        {"id": "batch", "params": {"prompt": "batch", "n_predict": 1, "stream": False}},
+    ], ["empty-stream", "batch"])
+    report, record, _ = _run_adapter_subprocess(tmp_path, "labreq-tokenless", package)
+    assert not report.get("problems")
+    assert "client_ttft=n/a" in report["summary"]
+    assert not any(m["timing_source"] == "client_stream_first_token" and m["value"] is not None
+                   for m in record["measurements"])
+
+
+@pytest.mark.parametrize("failure", ["invalid_params", "launch", "cleanup"])
+def test_optional_profiler_failures_preserve_completed_baseline_report(tmp_path, monkeypatch, failure):
+    from deploy.lab_agent import spark_command_adapter as sca
+
+    package = _round2_package(tmp_path, [], [], {
+        "diagnostic_tests": [{"id": "nsys_profile", "params": {
+            "n_predict": "invalid" if failure == "invalid_params" else 4,
+        }}],
+    })
+    package_path = tmp_path / "package.json"
+    package_path.write_text(json.dumps(package))
+    output = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", [sca.__file__, str(package_path), str(output)])
+    monkeypatch.delenv("FACTORY_LAB_RELEASE", raising=False)
+    monkeypatch.setattr(sca, "gpu_telemetry", lambda: {})
+    monkeypatch.setattr(sca, "run_local_llama_server", lambda *a, **kw: {
+        "decode_tokens_per_second": [7.5], "ttft_ms": [12.0],
+        "ttft_sources": ["server_timings.prompt_ms"], "completions": [{"content": "baseline survived"}],
+    })
+    monkeypatch.setattr(sca.shutil, "which", lambda _: "/test/nsys")
+
+    def broken_launch(*a, **kw):
+        raise PermissionError("profiler launch denied")
+
+    class BrokenCleanup:
+        returncode = None
+        def poll(self):
+            return None
+        def terminate(self):
+            raise OSError("profiler cleanup failed")
+
+    monkeypatch.setattr(sca.subprocess, "Popen", broken_launch if failure == "launch" else lambda *a, **kw: BrokenCleanup())
+    monkeypatch.setattr(sca, "http_json", lambda *a, **kw: (200, {"status": "ok"}))
+    monkeypatch.setattr(sca, "_run_completion_request", lambda *a, **kw: {})
+    assert sca.main() == 0
+    report = json.loads((output / "report.json").read_text())
+    assert report["outcome"] == "completed"
+    assert next(r["value"] for r in report["results"] if r["metric"] == "decode_tokens_per_second") == 7.5
+    diagnostic = json.loads((output / "files/diagnostics.json").read_text())["diagnostics"]["nsys_profile"]
+    assert diagnostic["status"] == "failed"
+    assert diagnostic["metrics"] == {}
+
+
+@pytest.mark.parametrize("exit_code,capture,expected", [
+    (0, False, "failed"), (2, True, "failed"), (-15, True, "completed"), (143, True, "completed"),
+])
+def test_profiler_requires_current_capture_and_expected_exit(tmp_path, monkeypatch, exit_code, capture, expected):
+    from deploy.lab_agent import spark_command_adapter as sca
+
+    binary, model = tmp_path / "llama-server", tmp_path / "model.gguf"
+    binary.write_text("fixture")
+    model.write_text("fixture")
+    (tmp_path / "nsys-profile.nsys-rep").write_bytes(b"stale capture")
+    monkeypatch.setattr(sca.shutil, "which", lambda _: "/test/nsys")
+    monkeypatch.setattr(sca, "http_json", lambda *a, **kw: (200, {"status": "ok"}))
+    monkeypatch.setattr(sca, "_run_completion_request", lambda *a, **kw: {
+        "total_request_duration_ms": 42.0, "client_ttft_ms": 10.0, "server_prompt_eval_ms": 5.0,
+    })
+
+    class Profiler:
+        def __init__(self, cmd, **kw):
+            self.returncode = None
+            self.prefix = Path(cmd[cmd.index("-o") + 1])
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            if capture:
+                self.prefix.with_suffix(".nsys-rep").write_bytes(b"current capture")
+            self.returncode = exit_code
+        def wait(self, timeout):
+            return self.returncode
+
+    monkeypatch.setattr(sca.subprocess, "Popen", Profiler)
+    result = sca._run_nsys_profile_diagnostic(
+        llama_bin=binary, model_path=model, prompt="hello", n_predict=4, ngl=0, context=128,
+        extra=(), env=None, files_dir=tmp_path, stream=True,
+    )
+    assert result["status"] == expected
+    assert "nsys-profile.nsys-rep" not in result["report_files"]
+    if exit_code == 2:
+        assert "unexpected code 2" in result["reason"]
+
+
+@pytest.mark.parametrize("case", ["stop_keepalive", "error_event", "late_json"])
+def test_stream_terminal_events_and_post_read_deadline(case):
+    from http.server import BaseHTTPRequestHandler
+    import time
+    from deploy.lab_agent import spark_command_adapter as sca
+
+    release_connection = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            if case == "late_json":
+                data = json.dumps({"content": "slow body"}).encode()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    for byte in data:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                except OSError:
+                    pass
+                return
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if case == "error_event":
+                self.wfile.write(b'data: {"error": {"message": "engine failed"}}\n\n')
+            else:
+                self.wfile.write(b'data: {"content": "hello", "stop": false}\n\n')
+                self.wfile.write(b'data: {"content": "", "stop": true, "timings": {"prompt_ms": 5}}\n\n')
+                self.wfile.write(b'data: {"content": "must not be accepted"}\n\n')
+            self.wfile.flush()
+            release_connection.wait(2)
+            self.close_connection = True
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+    worker.start()
+    try:
+        if case == "error_event":
+            with pytest.raises(RuntimeError, match="SSE error event"):
+                sca._run_completion_request(httpd.server_port, "hi", 4, stream=True, timeout=0.3)
+        elif case == "late_json":
+            with pytest.raises(TimeoutError):
+                sca._run_completion_request(httpd.server_port, "hi", 4, timeout=0.2)
+        else:
+            result = sca._run_completion_request(httpd.server_port, "hi", 4, stream=True, timeout=0.3)
+            assert result["content"] == "hello"
+            assert result["server_prompt_eval_ms"] == 5.0
+    finally:
+        release_connection.set()
+        httpd.shutdown()
+        httpd.server_close()
 
 
 MOCK_SSE_LLAMA_SERVER = """#!/usr/bin/env python3
@@ -57,6 +256,9 @@ def main():
                 return
             length = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if req.get("prompt") == "unselected-request-fails":
+                self.send_error(500, "An unselected request executed")
+                return
             n_predict = int(req.get("n_predict", 12))
             stream = bool(req.get("stream", False))
             prompt_words = len(str(req.get("prompt") or "").split())
@@ -136,7 +338,7 @@ def _http_json(url: str, method: str = "GET", body: dict | None = None, token: s
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def _make_gateway(tmp_path: Path, url: str) -> NSparkLabManager:
+def _make_gateway(tmp_path: Path, url: str, *, profile="spark-gb10", target_id="tpc-spark-001") -> NSparkLabManager:
     factory_token, lab_token = tmp_path / "factory.token", tmp_path / "lab.token"
     factory_token.write_text(FACTORY)
     lab_token.write_text(LAB)
@@ -149,9 +351,9 @@ def _make_gateway(tmp_path: Path, url: str) -> NSparkLabManager:
                 rsi_token_file=str(factory_token),
                 targets=[
                     dict(
-                        target_id="tpc-spark-001",
+                        target_id=target_id,
                         team_id="team-b",
-                        profile="spark-gb10",
+                        profile=profile,
                         enabled=True,
                         mailbox_url=url,
                         factory_token_file=str(factory_token),
@@ -299,9 +501,8 @@ def test_streaming_honors_stream_true_and_separates_client_ttft_total_and_server
         },
         "arms": [{"id": "candidate", "role": "candidate", "summary": "Candidate engine"}],
         "measurement": {
-            "primary": "decode_tokens_per_second",
+            "primary": "ttft_ms",
             "metrics": {
-                "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Decode rate"},
                 "ttft_ms": {"unit": "ms", "better": "lower", "how": "Legacy TTFT metric"},
             },
             "protocol": {"repeats": 1, "order": "sequential"},
@@ -511,6 +712,8 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
         st_d, diag_cat = _http_json(f"{base}/v1/diagnostics")
         assert st_d == 200
         assert {d["id"] for d in diag_cat["optional_diagnostics"]} == opt_ids
+        sweep = next(d for d in diag_cat["optional_diagnostics"] if d["id"] == "prefill_sweep")
+        assert "prefill_sweep_max_server_prompt_eval_ms" in sweep["metrics"]
 
         # 2. Unknown optional diagnostic test is rejected with HTTP 400
         st_bad, err_bad = _http_json(
@@ -1052,14 +1255,17 @@ def test_p1_6_and_p2_1_nsys_requires_clean_capture_and_honors_budget(tmp_path, m
     # Case C: nsys finalizes cleanly and produces nonempty .nsys-rep -> completed, log excluded from report_files!
     files_c = tmp_path / "nsys-c"
     files_c.mkdir()
-    rep_file = files_c / "nsys-profile.nsys-rep"
-    monkeypatch.setattr(sca.subprocess, "Popen", lambda *a, **kw: FakeProc(write_rep=True, rep_path=rep_file))
+    def capture_proc(cmd, **kwargs):
+        return FakeProc(write_rep=True, rep_path=Path(cmd[cmd.index("-o") + 1]).with_suffix(".nsys-rep"))
+    monkeypatch.setattr(sca.subprocess, "Popen", capture_proc)
     res_ok = sca._run_nsys_profile_diagnostic(
         llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=24,
         ngl=99, context=2048, extra=(), env=None, files_dir=files_c, stream=True,
     )
     assert res_ok["status"] == "completed"
-    assert res_ok["report_files"] == ["nsys-profile.nsys-rep"]
+    assert len(res_ok["report_files"]) == 1
+    assert res_ok["report_files"][0].startswith("nsys-profile-")
+    assert res_ok["report_files"][0].endswith(".nsys-rep")
     assert res_ok["params"]["n_predict"] == 24
 
 

@@ -1,0 +1,1425 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "batch_layout_mapper/cc.yaml",
+      "from_version": "1.1.8",
+      "from_release": "c02e8c98bc8e3b764679ed20c5906b39b599463e02a67c908bd91df9d6cf251c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.9",
+      "to_release": "25a60d232dd305c5a3491d0eca57e66aa384bdde7ce92db4521122011037e06d",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.8",
+          "release": "f347f4f060ed91b0c93bd7578bb84892d7b844029c6c11202b92446ede83a481"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "branch_workbench/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "524c255e50d3a48084f3d4d72c0e172b40dc9fe1c56393b29b4b9b09b23a934e",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.3",
+      "to_release": "3295aa40018605d8f13f1c489dd9ec8b018609fe4b90bd597d9ddeaa25d9fd6e",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.2",
+          "release": "4fe9c92842a092a9283c9e78d442043e584988934c6330b6c0558d4f8927621a"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "builder/cc.yaml",
+      "from_version": "1.3.3",
+      "from_release": "1c84817584196706f9fda3d3fbf6ba461ae6d10609b738c8ff34b851f560a546",
+      "from_commit": "ae66c07ad265ba5c73f719ffa192937919dc1c9b",
+      "to_version": "1.3.4",
+      "to_release": "da51ffd13eb06919b4cefddff1c14c71355661f3337481ade18a9bd150adad22",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.3",
+          "release": "cc9bfe93231d8ffcc63d85578b8bff02426f871643a5c513346c12798e25fb85"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "cache_size_pareto/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "336aab7406548fd47fd0ba93d88ab0e08ab7f14c363b73e07ab6568bbeda3bf3",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "f1440cf0a07494ad6f101627b08e4b042ac823b8bfa7b173462ca0e0040a4bf8",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "b5a9847c8255c21bea6de1ad8404314b8d7b3b7a6d5f18ba8b69718542e0cb1d"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "capped_runner/cc.yaml",
+      "from_version": "1.7.1",
+      "from_release": "595e487dddcb71afe68998c068cacf309de7f8e8f89339924fcb90a27a0c5bfa",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.7.2",
+      "to_release": "f182b9ef7efdfe211a82e5ec9720934b0846881d7d2c508baf885483f755e874",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.7.1",
+          "release": "a3000685b3c3fb866999d52f2604a72272d8e526cc8a3e1f3db040eff8b7754a"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "cc_qualification/cc.yaml",
+      "from_version": "1.1.3",
+      "from_release": "887cb049b8a0f413b4be2c7691d0660b2efbbfeb611e33fb36bdb1dc81f1f6b5",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.4",
+      "to_release": "f184f00df32dab0e1373c14d8135b829b8907a77fd02e4978937cb28c289dc6c",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.3",
+          "release": "4df16e357769d1ce9f4dfdd3a3c38692461e93e10d472e949b45143953492115"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "cc_workflow_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "179132463cfd433d56707c466c135aca58f1720966a81199005e4cb114bea617",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "a4b1ff7965aca57b62c6725cc05b464b720ca60ea4abc745f22ff330d188794e",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "7c29538954f638fc0b48ad68f4d5e8c127dc734fb974021917fa891adce7500d"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "05268aeff58474d0cfc609908d94098d9c23b5e5c5c4b3cd469f1f08c365e389",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "eacba32146984fc2fc502aa70b980fa23ac004359d0b397083963ab9aecfad68",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "d3ed100d68917ce916837262b395527c83167f5e86647a3b489d409022d133fa"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "b614bbfb8310fba852e68cd1e9cd0bb63913982976b94c35dfc5a0e1b8340cad",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "ddaa75cfcd818f68777d050f2cbdf70c6152d8fe3f4ebfac0a53833d98cbbccc",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "28b1b280d36e5454ff269c9379dbd7c1355fd8d6fe6014a09f652b2b237c3d18"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "deep_profile/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "b9fb11960cf9e0c64e69c1a8d4b0eb7847714806265aa2cfbc64df0d16211036",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "53c042114ded0b8c28380cf5da3fabb99f816526b5c224a0df6311103ee064d2",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "2d257bd56513c00cc6f7af9f662c6b8e9df621b2c05f7dd536684118cf538db3"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "engine_factory_loop/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "77e5c5c174a2baa3158357ed74fb4acb7cc3266ba3b71a3ef675cd4b52cba195",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.3.2",
+      "to_release": "5f9d0891cc98cca16517e899f8b6e0e16c7c5f5c839ec395b1b6f61bbd33f9a0",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.1",
+          "release": "32748ce682b74d8de8f5b9b86915ded36a976d78e7f0b94198fa02dcb1b2c60a"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.3.0",
+      "from_release": "6f3562c6d45a9603578f599ad63b6a701b8fac4f9e835224008d2d26ad62e83e",
+      "from_commit": "d18bdcaebaf54b96fdbda40e8f4cae95b38b06a0",
+      "to_version": "1.3.1",
+      "to_release": "9ed3993f4a460dca6dd7b69f66c7e0f55dc0303da3fd1906e4379a20193065d7",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.0",
+          "release": "551b676d0cee85061ff75a56611d45eeea0bf56824ac52470500e7288d04784f"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "evidence/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "1e989b700f8635001aeb6d647bb046d1c395a32cd2bd57b28e76c26be6ea2b1c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.2",
+      "to_release": "e63ec85f2769d274e40b18af6936e519317123a48f86b9a125018b122cc24764",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.1",
+          "release": "5601e9a7e47239e5a5a49c9d00c7d5f91d232692f260a76e2fc8ff09312c6c7a"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "evidence_digest_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "46fb4a75a0596f9a6ba7ebd6ff7c34a7a6a2386dddac3b211011f9fbd7ee25a7",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "07e94353b530008207039597b90254e8c5430f5951049b8d96ec7c662792c1b5",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "ac323bd717698abd38531f93bb26d1676f8047b00992e0be355855910399282c"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_cache_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "f2a2fb5362ecf49c460c5fe55e9c984738ff2cf609feef9b8332ea9d6b8b1a9f",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "bed125468f825bc5f0a9f7080a246161d57d2297651fde6cf3f3a8975cd8fa1e",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "e143b338bf2bc07b6f321244396b174b1c1a31e2a50209b7b3fc52d6ce3df5b8"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_demand_predictor/cc.yaml",
+      "from_version": "1.2.5",
+      "from_release": "ccaad3191ec1702d9bc77eaefeb9795c7076bfe3345d088a2f187570e49bf440",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.6",
+      "to_release": "7cdd3e8bda480e078218d3e44a5cc68dd5aa4b426160ebca9be9336e2bea6b4b",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.5",
+          "release": "303fc17b3b2c9a271242ccbdb78cf9e2aef7241241f25ce1a3f5b04ccce3f625"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.3",
+      "from_release": "d74b0cfd0938fe3a5c8df169e83a13cfbb70fca193abd1d8ed695bf5b3047d5c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "2.0.4",
+      "to_release": "5c750ad79bd479a559cffa5c69a877e64bf46d53310d074be48d008b1fe7c910",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "2.0.3",
+          "release": "8428ad86402a0cb046300cfb0fc3604a299e76cff33bdacd42df1eb6b556d6af"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_precision_bank/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "63f64c918ec7fb2d159d4f1f39aaa64144c78436054539e0c3392856c27569e4",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "79151a9bb1e46d6750547b5932574ce6f0b6f3a1a76c6a565a649576fe7db04c",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "dc6a1c6901e6144fe733bd107e42b41895a04d427e6177556f17edda96a0a766"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_precision_pack/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "f3bb08fb4cdc59296260cc922ca06117fc6c0cb2ecf7f9f494ffdb65652e8747",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.2",
+      "to_release": "98e6adde6330a3f731ea73e6ebcc882a09b2427f8ea6f970f9980b6cbc072911",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.1",
+          "release": "30efc95d7e92f630565463c3272db2c50ff3ef0eb564f08af3148720821d3191"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_prediction/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "f99d4c747ea2e36153c56d5503d83bd5843ad7181d9cef856eab6c4b9dbdd15c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "e51ec46ee82d2430aa263a2c12513da3fbfcf54042de21560e4001a9e2fb8c77",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "4e1585e09185793324e9e41d1c978c89a9b8121396c179504987df7b74ea0009"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_prefetch_readiness/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "3431542da506437368087a5963888be27b09afddb0a978e323504a4d16371131",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "38f9978f3ecdd7617e481509c5df732724776d3f09b07acd6a8a3e5774ce67cb",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "3348d33bc5c32c1773aee77903f76d88e151b521b543002c44ddd3dba6e2ad33"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "bad6fa7aef774c6cc25f020ab81aa85fdfb306d94310ee457c6dbd5a49b4b186",
+      "from_commit": "5eda2c6dfada7c8a6ae3c9e87ffc39ceff60eb53",
+      "to_version": "1.0.4",
+      "to_release": "5d506f6c13d9e6fb136a8261710e13d6515f8a91dbd4fcaeb59fbb57f108e39a",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "750f978cce1be14d31eca7a6644f1dd280defcdf5ead983b34ab7fa2a35f9b8e"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_scale_wiring/cc.yaml",
+      "from_version": "1.3.2",
+      "from_release": "f059a6baebe2b706333fc6112254a6d2bde570dcb3fc63ff4accf34f5b6098cd",
+      "from_commit": "5eda2c6dfada7c8a6ae3c9e87ffc39ceff60eb53",
+      "to_version": "1.3.3",
+      "to_release": "e3a7a92a03dcf6e1bf48ef406a4f3c52050974159b8c9a992bfa7831c11c98fc",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.2",
+          "release": "1afd90f6d9edb5b254895cfebb010cad857c92f4254506a38425e5daab60dcf8"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_streaming/cc.yaml",
+      "from_version": "2.2.3",
+      "from_release": "73d6363ffa0bbe7e155cd53ee87fd16c0aa1ff2e1039fd85d2e27e8f8e51fbe9",
+      "from_commit": "eb1af16597e4f7f13fd6a220c0f5d0b36c471d9f",
+      "to_version": "2.2.4",
+      "to_release": "b6573c889455a8d5f777fc0e81515d5ba2018da7f64aa170efbcf5bb52b355a3",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "2.2.3",
+          "release": "c56c9dc99e4665278394deebba9af1f6ac74e7d3b3c8270efc12b7cc28587616"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_weight_cache/cc.yaml",
+      "from_version": "1.5.3",
+      "from_release": "de7bf613234d7a1df7514f719d1beebfc1a48649c4be78d51306f9c7295efdb0",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.5.4",
+      "to_release": "94c41bdce66d8286240519690b208f0e4529a050011bae0f0a51935830c5f899",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.5.3",
+          "release": "f5c794142b7c464f77b0d16e72f71843a01b334142abc62cfe5f1688e5495529"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_weight_residency/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "c2dbf13a7dd803a90b516bfcdc5b8c1f507dbbbb59be4dfedfd78065564560e8",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "b3a2ca6e5e761644f52e5c4e8a58423c737d46ea51b0e4f5625f3feb78804da1",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "5fcae673c1cf548dc7fef5d8d3f423dc26278b08760b5099145c173551580f89"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "expert_weight_streaming/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "6140f43526f503c592fe0b8c2ff73405d26286233787f48021a2a6d481f01402",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.5",
+      "to_release": "42abb6a43236a27fa3ca36ce521ab8cd58192366a040f464c9d90b78893af633",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.4",
+          "release": "e6ed094670391f97cbe840250260a8cda1eae6437ea6e6dad525a4a2da90d776"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "gpu_kernel_lab/cc.yaml",
+      "from_version": "1.1.3",
+      "from_release": "665684370b8bc52a3f0f4de38179c104615a91c6952eac39e5b4006abfc83539",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.4",
+      "to_release": "01a2b4a280cbce0e9d699360e975fb08c96df7b61cc4383f81f300f41bc680f2",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.3",
+          "release": "bb649809a75950690c312308949d9ae89d2670ef780369dca5419af906252197"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "heterogeneous_placement_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "80c7469ef905d68270d93233f65d415e6f68830a981ee756a8e0e435e42c0bdf",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "dc72457b206170b0f64650a15e7cc5e5943c1288ed3051242b1523a094b64e0b",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "353bdba10a233d5df02844caa4d49c315b88ef5b11345b23fb6fb9c2f7f2b017"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "host_expert_store/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "32e850d68f847dcce63b969838de14c89136286bd928dd7ad59697e047751bf3",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "109cdca171481f4036a83977f519f2f014a5bb362d51d906d9d5ea2d77253c79",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "37d062ee9c2cff25c665b0b0ef6d9bd8649eccb7e9cf1c5b5b0e2fe717eff008"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "inference_lab/cc.yaml",
+      "from_version": "1.3.3",
+      "from_release": "749031c8f78eb45f3543ede7e6a400d724c183035f096eed679669e9fe4dd162",
+      "from_commit": "eb1af16597e4f7f13fd6a220c0f5d0b36c471d9f",
+      "to_version": "1.3.4",
+      "to_release": "a32242f58cdf64305f0fb5419a260bbd3b515991774580fbec4d2a0e5e39c548",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.3",
+          "release": "16e33b5096c414cbaac01ea128e1b28c563ae3e611f96cc120246d274bc64fdb"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "integration_skill/cc.yaml",
+      "from_version": "1.2.3",
+      "from_release": "32519cbc1df3b5849c05ad2f604c910a9c094f45579962da6ab2391eb78a6fd2",
+      "from_commit": "eb1af16597e4f7f13fd6a220c0f5d0b36c471d9f",
+      "to_version": "1.2.4",
+      "to_release": "27c452464df3586499aa149ed061f48ccb3872ec4f12ec32d9824202dd19d71e",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.3",
+          "release": "c46c7624552c1ccb37da49985d135d38757d276c92dfed4b7abad6d3b673131f"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "kv_reuse_lab/cc.yaml",
+      "from_version": "2.0.2",
+      "from_release": "ef64f0053954a5c9e89ec02eddcd85ec8d3a85cb62e98a13fdb98ac84d21ce87",
+      "from_commit": "269f1ff8a62f6860903df5915c1a2006e83ed9ff",
+      "to_version": "2.0.3",
+      "to_release": "1391e371b14e33255c11fedd2294ccdf64be237dca53c47de9847dcfaa237368",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "2.0.2",
+          "release": "72e434f0fd5981f00b463dda1c09bd2c161997411b275f28c8be9af5b4a70fcf"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "lab_client/cc.yaml",
+      "from_version": "1.2.5",
+      "from_release": "1d3bfc224e263f3e5e02aeea9fada9fb648be07e448d710112aaa02001208f2b",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.6",
+      "to_release": "e6d4a763cc351a1f14d0a82002b2f0f78343186bda6b5f1e6c62cb62895cf957",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.5",
+          "release": "24f2686a0b08a679c2840031d703cf2d74f7b3a6d21a0fc070b3c37068ff4697"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "lab_lifecycle/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "7f95207ae88727f70d26d61b2df0f799eb529940e393dca321d408778f8a4731",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "111f7214db3465816e420c8a0bbfb7e06558a565743d2c47f9769d4e24ce79fa",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "7413a7fa0a89b29516799615f66f18989d202cf40c34461cf6b6f0b95677e483"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.4",
+      "from_release": "6034e555842d05e92cabe1ed60bc2e8f4a11c4834e8640d341684fe8e4d23bbe",
+      "from_commit": "52bcaf7ff4cfa593290ca91a57011010be5337d9",
+      "to_version": "1.1.5",
+      "to_release": "9844f0784686359422ac1a305e82761588a3b1a1a88e4f50307d65dc1fba68d9",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.4",
+          "release": "23176ee71c0c2d6c11e396d44c062c30e01a7c2476c56e0781937c7a9c81d984"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "memory_residency_lab/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "0decd17ca4abbf1ad5efef13ce791b9610ebb32214d257785da772ae81191cfd",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.5",
+      "to_release": "401d8bb979e04087616efec09af45e428e7349384cd4ae9483cced316f2300b3",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.4",
+          "release": "8a68d1dd63819bebb98f486552b9b6cbee27bf6e164c73dfde0e025b789c9181"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_ab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "87955a36fe35b7cc48afff6e3dd0790f24b22f022add2d2e5ef04879eab9372c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "7e990313258b9fe684c2748b34f877f9e52a57de2242001632ededc187518014",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "63a7f237d9e76aef79878f018aac25080f46519871df58e8f0dd0b75460beaff"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_ablation/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "7d0c3b78b54abe5afb05b2d969a653bc3de4f536e1cde0ad8e78188c91dc3c58",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "e21ac678e089a0e0fe451993fde0b59f807c1109e34e0d1d61db547c37fbfc92",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "3f24d9af37bda4831d75a15d4ff8d995f652e24c79ff04adb8d44559418ae4a4"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_diagnosis/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "6337d630ac513e0633d705588a8f7da56ecf1f1e9aa3de122132d44619e92e47",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "8dc14eedfb1ec23997b94a667f5a5dcc7b659ff75311a89b1fc752d8360e681a",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "0cc3354614b8d939f6dcbbaa8154ccba3afda12473201f1097d5dea9440f8f2d"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_followup/cc.yaml",
+      "from_version": "1.1.4",
+      "from_release": "dc05e4a20030cd988664694e3860ccd1b5f884d139dc9a66713a6368f5ac9e7f",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.5",
+      "to_release": "2c2d6bcba8798aa2f962ab861028c98a7618bc5e12144ef43f173dda947457da",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.4",
+          "release": "b3121d083dacadb3378f4c282d838ce96d40c792b940112769de51e47f86b5e5"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_hypothesis/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "8ce283c2a3ca058840d8262873d4395f7898990076ed8217d6131c34098d621f",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "e238932eb96f33aa635699a5a446560a7263056d3ec4543d41cc2a19e79f6532",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "d32ea47de4a42c5c1a4210565a7e754925955acac93b1b30e65c22139cf9b8e6"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_out_of_core/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "6f8efc469d1a7795e3051123f08b56754758c1f1183ac768fe48b0452e65099a",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "62125e5a0b6ec354f80aeab4eb722ba064d57ad5a5fc6bce9d08d86b65f28295",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "6e627a20af34173ade400099c7e722e2e57bdfd45d6ca54c75d8313bccbed8b3"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "methodology_transfer_lab/cc.yaml",
+      "from_version": "0.1.2",
+      "from_release": "e8a0ebe409d9f3d5ffc72f51016947eb4443aa4f8c6f2bbdd601c1c711612577",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "0.1.3",
+      "to_release": "f4fb9fe2af38b89899ad232f0aa0102b7cf8f2a1af1bc491020147c91cfe8ffe",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "0.1.2",
+          "release": "42dc47b5b22a0795bc8eb67a90b96b379e43317bfdcf428668e94f0322dd5364"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "muse_nvfp4_reader/cc.yaml",
+      "from_version": "1.3.3",
+      "from_release": "ad02e5fa4c049815ba4496d0b1eeed0e8f21f0856012114e90b9b46c2675a4ac",
+      "from_commit": "269f1ff8a62f6860903df5915c1a2006e83ed9ff",
+      "to_version": "1.3.4",
+      "to_release": "f74452a0a75299282a9dda014b65a6303d7e9a25af4179490d464b6c55861f1b",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.3",
+          "release": "87d616bd0b1397e7889aab3c7783e07ebce913c7db11cb432e2d65b212b364da"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "node_check/cc.yaml",
+      "from_version": "2.0.0",
+      "from_release": "4f275ec5c6b655c995b45c2d6af011a5efff946118debe1cb1db6c8914557037",
+      "from_commit": "269f1ff8a62f6860903df5915c1a2006e83ed9ff",
+      "to_version": "2.0.1",
+      "to_release": "b07b7049b9f4ba750a84378250910b201d7fbbf4b2081accef8253e26402e865",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "2.0.0",
+          "release": "5b077b32062e6ad3e2a3b87c762b46e58e471d3977a229b56ff57e98330fb583"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "numerical_investigation_lab/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "bed87093769abf63ac8bfc3cfdc4d4f06a9401d21a09557e5964d7b0f70a5fd3",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "a6f601b189d1f810ef6b30b3ecbe08bac30d77f7a63c33e5288ad357f5bbd2b0",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "6a38240be42d00b5c66a7cb6a7c28d1ddf62010a588d143f2f98f1ba1ce8fe4e"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "observability_event_recorder/cc.yaml",
+      "from_version": "1.1.8",
+      "from_release": "148ea68094e8fad026383eaea0486e3dfb292f67143bfec69f8909ac3ea5004c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.9",
+      "to_release": "12b3e8d14fafa97b6714f60b064fd55fbdb39d8ec35dff1ca342af3161cfe4b2",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.8",
+          "release": "8b204c58e29bdb7cb0d9790cb89c7e9edd13e8dad9807111a5d6e842d9282a0f"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "paired_accuracy/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "a914063163311ff1e7f3fe4271e3e9aec23c66d07fe197fadae3b718e3044352",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.2",
+      "to_release": "65c1d0f424b09e5e9a6164b11b4adeb013ba694dad87bcd7aa048cd1dc11d1da",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.1",
+          "release": "abb16a23f84b680e6cf6865846cce85dcd923ebaf2fa278ca7147793499ccb6d"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "performance_baseline/cc.yaml",
+      "from_version": "1.1.2",
+      "from_release": "7906d4c44f755078bd17dd91cfced015143a2199da7abc9c1929c29a2cb7e300",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.3",
+      "to_release": "d75ff79f72851afc39ccce2e0939e13cc130746a5fb0cee0f7dd718d55a87ad6",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.2",
+          "release": "83f7917cc55cc2cc5c6a875946ea86b12278cf5c7e83a43484e6ab297ebd8c17"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "precision_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "f0401d9e506bef3ea7009165308ed4d4699f0e4272081009e94cfd5f7255ffa2",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "f770860c0d604580aebe6f7aad714f95fc63c55311724e680dd3eec7ab16748a",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "fefc1e9dea6823edf9c042a84cacca967d0ac770d2edb281ffdf3d31988f79b6"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "prefill_batch_sizing/cc.yaml",
+      "from_version": "1.5.1",
+      "from_release": "d233094a5ee39cb9f0493f079d51d71b528a6d6cac277c06e26edb82b9127786",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.5.2",
+      "to_release": "9635beac042c28c1037b02963442396e93a495694562d9fa9b4e1cd6f0caa730",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.5.1",
+          "release": "a882998c27baf3e9c4682ee39fdf10bd0a4a8cf636c84589c58d6af8a3f2877e"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "4e0c9719cd3656dc0613ecaebe7bab832faab2d92dc74b388c506db4b8c6c30f",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "c066c13525d6b1499d460ae17cd58cf82816b019f14f732bb0bbb6962520593c",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "45442f32986763e79d8485e8a54c9c44e36d4d8749dbe1cb22515ee21d46bb06"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "quant_kernel_profile/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "d50bd2b5da4788290864d6ac9a45d215dd76da5ffa882a86dbd08d3f883a6b29",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "42f23bef78d54899b19f0a06f25ba3baa0eb8127a47cd0b3cd3a6229aeb99456",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "69db641659fe9e1b6b19978f0c430d4526eb44f0601076834ca1d60a40a719a6"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "4fe1d7dcfbd89756b9a1f226a6c8269067e10163a553578151da716fafcf9efb",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "412cb347eb7f1c46cec8643552371d5614b43d0e65aa4b26a9dd98886f7e64bb",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "7ce7d5f073d5258db8bdab0295e9ee0d3bd13d3219b770443f771f3700a2c4bf"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "request_fault_io_analysis/cc.yaml",
+      "from_version": "1.1.3",
+      "from_release": "b9b952d657be4065fe92f9845444ba200bdefa83ef81de9608f0378b287fef36",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.4",
+      "to_release": "4b6acc43a654c061cd46c772fab5a557a297b491a1b5fe8be72d2c0906d6c019",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.1.3",
+          "release": "593f3dfa7bc3621f304afdfa58398a0ba7ad7b5125c239d62c69eadb9301bc13"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "routing_profile_analysis/cc.yaml",
+      "from_version": "1.5.3",
+      "from_release": "c32da23f18be2b23c90d21113454b563fb709d9712dc6771caf6495e656ebf00",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.5.4",
+      "to_release": "7b01d416c13e639224b1282b13346006836f1788ed2768901da9dc29ab2c25da",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.5.3",
+          "release": "6f88007fada9d6c88b002a40a9473b2d89e2699ffb2bf90ba2742390efbd183b"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "sequence_kv_cache/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "c18186cf3926b06c6fb77c2e179d7c316e7bf7b13631367437bf79870a2a44a8",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "99d55f67fa1ba485102746d7b8b9af1201aa69feae36dadfb38b32bfd53b63b8",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "3e90cae394a4dbcb3d393f33fce4b1884c15c669bcc79f41fc47ca5a90e05a34"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "serving_scheduler_lab/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "616614ddb5aafd6b4ada6e6077d89eeebaa70d2764e3cfdaf479d6b99d9edd30",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "b285ade4b70ac2981e412e32e223239e5c382f5492d22caa2cdf3118f0591647",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "86f5842df5f87dd23990f507326b23802295cbce0590e438879921707ae1bceb"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "source_workbench/cc.yaml",
+      "from_version": "1.2.0",
+      "from_release": "3a3689914d1072df3f96ba091ae47799ea396ec348e4681da35d44566d3310d9",
+      "from_commit": "17d6b2912fbfe15d7ebd3f1cbe9387f56fe06800",
+      "to_version": "1.2.1",
+      "to_release": "37a93afc8b795ee45f140941146db3594f5b192b2747d20fe024f65fb4e9270d",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.0",
+          "release": "12d89781c3681a28f329c340decac9439cb3502dc5411d57d72bdbb9abdf4d75"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "spark_gap_analysis/cc.yaml",
+      "from_version": "1.8.5",
+      "from_release": "34582452d7efa6b517a9ad9ed884fe29e569a72409aa0c5cd5112e8aab72a91d",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.8.6",
+      "to_release": "f3bca3a780d154e3a395e9083498d3bf690d2f51d49d6b6c870644260f126e14",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.8.5",
+          "release": "e7bccb847ea967981d9a1543ca1e05f51c8430bf12f65ee24eaded6761f523ac"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "speculative_decoder/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "60da38e9f372337860d0dee4bbedc20e5783d5375b5a988e939435eb108ad9d7",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "b51d02949b9393273115040e428b18ade4fa0178731896dcfeaa9ec057efb0a8",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "8793d5a82f8d947a81ae2b25107fe165478895a3ace1716e8326e54a65c186f2"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "ssd_streaming_lab/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "d7567f70797540272844154aa8f499f14a24351f944d96a362cbabf850fa497b",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "208028bbb07765ae174d3da8d6c51234974bf440db6f1b6d50f537bf846e89ba",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "5162a2a04e4433a172f4929136848bc5d23e8d5946c69ef2bec81f37461bc499"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "standard_benchmark/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "45fdb65ba391d636ab4c9868dd3bef3612376a3bdfa4bfb27ba94bb32c4c31e2",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "0fa30c19d1d8c16e08f2ae05bc9adff8320056561ae5f000f8a98b16c72daef1",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "412ac7c0247bf655beaf990275971009648c373f30ab0cde0c65462bad740abf"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "strata_prefill_chunk/cc.yaml",
+      "from_version": "1.3.2",
+      "from_release": "ccc0f968a0e32e85d8848b32825eb74cd9e513e0aa9909e09cf703d956420444",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.3.3",
+      "to_release": "c29e26296ba17fdd8a4e0fba24c5dd3290e8b4d1e8c3f0b75b05c1ffed01a9b3",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.3.2",
+          "release": "acffcc5b8a9dcd9c81f5fdfa77cf5ca8f4d106eaddaee853ef9a40ba3b37f36c"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "strata_prefill_workbench/cc.yaml",
+      "from_version": "1.2.3",
+      "from_release": "68dfd837bcee39f0b8cf999182515eabb3b1ccb630cb2724633c4c531147eb59",
+      "from_commit": "eb1af16597e4f7f13fd6a220c0f5d0b36c471d9f",
+      "to_version": "1.2.4",
+      "to_release": "7a085789125b8ac5f5d8b90f329585dc3a68ba1f272c3ac332a2a32bca1d0450",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.3",
+          "release": "76f1ed8cb96d32d9f0c527bfe9be61b5d8b5a51563fb94661c1c78045737377e"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "strata_throughput_workbench/cc.yaml",
+      "from_version": "1.2.3",
+      "from_release": "97321d5e63bcaae318bb1351709bfc1e54ce59c655930d4e6969d161c48f83d7",
+      "from_commit": "eb1af16597e4f7f13fd6a220c0f5d0b36c471d9f",
+      "to_version": "1.2.4",
+      "to_release": "86a489946cdc65d9d55668f060b10e31ea95ad91776c1991c83d7bf8b89c1d86",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.3",
+          "release": "52757ce1cdf0030fc886fe30d2ddf9bb808c41dab2c48903d788745fc7c24199"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "strata_verified_drafting/cc.yaml",
+      "from_version": "1.0.2",
+      "from_release": "1a6555bf5ea0bf9708d6a993f7a4267cf4839e5d983be92c9f8e90d3f09762b7",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.3",
+      "to_release": "6011914022f3df30c06a1580111c648031009868fee36583d77d5a44ca15b80c",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.2",
+          "release": "702b251e889c71208b83fb9e0c0499dba7774b2cd9165e703dac8ec6636a025b"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "from_version": "2.3.3",
+      "from_release": "afd972971048785d0a05641ed25581af7a12aa9db52d541f3b9f6c283443dcfa",
+      "from_commit": "a72c74d1870de4ac3c70a9a798ae76eb59d79369",
+      "to_version": "2.3.4",
+      "to_release": "4515442a6bd2825fe0451123a80a9856f2beda28d9f5cee614fd47e1f910e9d6",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "2.3.3",
+          "release": "653082a857fe3fff6de005e69701a4e32cba0a25cc3d11a09b55f21b2b6158e5"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "weight_placement_planner/cc.yaml",
+      "from_version": "1.2.5",
+      "from_release": "50cc764f832bea5cedda985c47cdb6e17505f1ed265e2043516161b1e5221841",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.6",
+      "to_release": "72b829947622d09e385d866d01243e24bee327536c7bb8ffa19e1677b2d0593c",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.2.5",
+          "release": "a407e04b98ab16500c59d613d9dbcaa0f49877cc6f6aa183546e6163ed21ee3c"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    },
+    {
+      "path": "workspace_allocator/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "5fa2853465a3c6bc325f91e3350de3249e602f9e041125b12526b42df6744019",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "acbc65f3fe6a3bbcda5581ba3eba0cf28625d8c80e2905238c93f842ed63bc2b",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "773144779bd023f49af6764897dc7252bef2f590",
+          "version": "1.0.3",
+          "release": "4a1ce6aa643f72a35778905eb530a8ecaccf24531ee5378cf3f6e963fc4c0559"
+        }
+      ],
+      "reason": "Declare the DeepAgent runtime contract for Factory capsule roles"
+    }
+  ]
+}

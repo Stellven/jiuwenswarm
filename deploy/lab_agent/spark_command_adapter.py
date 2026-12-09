@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
@@ -29,6 +30,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 
 NATIVE_MODEL_ENV_OVERRIDES = frozenset({
@@ -100,6 +102,10 @@ def _resolve_request_prompts(req: dict | None, req_id: str | None, loop_ext: dic
             return [str(p) for p in val]
         if isinstance(val, str) and val.strip():
             return [val]
+    if isinstance(loop_ext.get("prompts"), list) and loop_ext["prompts"]:
+        return [str(p) for p in loop_ext["prompts"]]
+    if isinstance(loop_ext.get("prompt"), str) and loop_ext["prompt"].strip():
+        return [loop_ext["prompt"]]
     if isinstance(req, dict):
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
         if isinstance(params.get("prompts"), list) and params["prompts"]:
@@ -108,10 +114,6 @@ def _resolve_request_prompts(req: dict | None, req_id: str | None, loop_ext: dic
             return [params["prompt"]]
         if isinstance(req.get("prompt"), str) and req["prompt"].strip():
             return [req["prompt"]]
-    if isinstance(loop_ext.get("prompts"), list) and loop_ext["prompts"]:
-        return [str(p) for p in loop_ext["prompts"]]
-    if isinstance(loop_ext.get("prompt"), str) and loop_ext["prompt"].strip():
-        return [loop_ext["prompt"]]
     return list(_DEFAULT_PROMPTS)
 
 
@@ -125,19 +127,22 @@ def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -
     workload = contract_doc.get("workload") if isinstance(contract_doc.get("workload"), dict) else {}
     raw_requests = [r for r in (workload.get("requests") or []) if isinstance(r, dict)]
     req_by_id: dict[str, dict] = {}
-    ordered_ids: list[str] = []
+    workload_ids: list[str] = []
     for idx, req in enumerate(raw_requests):
         rid = str(req.get("id") or f"req-{idx}")
         req_by_id[rid] = req
-        if rid not in ordered_ids:
-            ordered_ids.append(rid)
+        if rid not in workload_ids:
+            workload_ids.append(rid)
 
+    ordered_ids: list[str] = []
     for test in (lab_task.get("tests") or []):
         if not isinstance(test, dict):
             continue
         for rid in (test.get("requests") or []):
             if rid is not None and str(rid) not in ordered_ids:
                 ordered_ids.append(str(rid))
+    if not ordered_ids:
+        ordered_ids = workload_ids
 
     if not ordered_ids:
         return [{
@@ -346,6 +351,8 @@ def _run_completion_request(
             raise RuntimeError(f"Malformed JSON in SSE event: {exc}") from None
         if not isinstance(chunk, dict):
             raise RuntimeError("Malformed SSE event: expected JSON object")
+        if "error" in chunk:
+            raise RuntimeError(f"POST /completion returned an SSE error event: {str(chunk['error'])[:300]}")
         piece = chunk.get("content")
         finish_reason = None
         if isinstance(chunk.get("choices"), list) and chunk["choices"]:
@@ -409,7 +416,7 @@ def _run_completion_request(
                 if line == "":
                     _dispatch_sse_event(event_data_lines)
                     event_data_lines.clear()
-                    if done_received:
+                    if done_received or terminated:
                         break
                     continue
                 if line.startswith(":"):
@@ -436,6 +443,8 @@ def _run_completion_request(
             content = "".join(content_parts)
             timings = res.get("timings") if isinstance(res.get("timings"), dict) else {}
             tokens_predicted = res.get("tokens_predicted")
+        if time.monotonic() > deadline:
+            raise TimeoutError("POST /completion exceeded total request deadline")
     finally:
         conn.close()
 
@@ -790,8 +799,8 @@ def _run_nsys_profile_diagnostic(
             "metrics": {},
         }
     port = free_port()
-    report_base = files_dir / "nsys-profile"
-    nsys_log = files_dir / "nsys-profile.log"
+    report_base = files_dir / f"nsys-profile-{uuid.uuid4().hex}"
+    nsys_log = report_base.with_suffix(".log")
     prefix = [sys.executable, str(llama_bin)] if llama_bin.suffix == ".py" else [str(llama_bin)]
     cmd = [
         nsys_bin,
@@ -817,11 +826,13 @@ def _run_nsys_profile_diagnostic(
     ]
     probe_n_predict = max(1, min(int(n_predict), 256))
     log_fp = nsys_log.open("w", encoding="utf-8")
-    proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT, env=env)
+    proc = None
     killed = False
+    termination_requested = False
     probe_error: str | None = None
     sample: dict | None = None
     try:
+        proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT, env=env)
         deadline = time.monotonic() + 180.0
         ready = False
         while time.monotonic() < deadline:
@@ -840,21 +851,29 @@ def _run_nsys_profile_diagnostic(
     except Exception as exc:
         probe_error = str(exc)
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                killed = True
-                proc.kill()
-                proc.wait(timeout=5)
-        log_fp.close()
+        try:
+            if proc is not None and proc.poll() is None:
+                termination_requested = True
+                proc.terminate()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    killed = True
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            log_fp.close()
 
     capture_exts = {".nsys-rep", ".qdrep", ".sqlite"}
     capture_files = [
-        p for p in sorted(files_dir.glob("nsys-profile*"))
-        if p.is_file() and p.name != nsys_log.name and p.suffix.lower() in capture_exts and p.stat().st_size > 0
+        p for p in sorted(report_base.with_suffix(ext) for ext in capture_exts)
+        if p.is_file() and p.stat().st_size > 0
     ]
+    expected_exit_codes = {0}
+    if termination_requested:
+        expected_exit_codes.update({-signal.SIGTERM, 128 + signal.SIGTERM})
+    if probe_error is None and not killed and proc is not None and proc.returncode not in expected_exit_codes:
+        probe_error = f"nsys profiler exited with unexpected code {proc.returncode}"
     if probe_error is not None:
         return {
             "id": "nsys_profile",
@@ -1748,22 +1767,27 @@ def main() -> int:
 
     diagnostics_results: dict[str, dict] = dict(live_data.get("diagnostics") or {})
     if want_nsys and nsys_spec is not None and not simulate_failure and not failure_reasons:
-        nsys_params = nsys_spec.get("params") if isinstance(nsys_spec.get("params"), dict) else {}
-        nsys_n_predict = max(1, min(int(nsys_params.get("n_predict", 16)), 256))
-        nsys_prompt = str(nsys_params.get("prompt") or prompts[0])
-        nsys_stream = bool(nsys_params["stream"]) if "stream" in nsys_params else stream
-        diagnostics_results["nsys_profile"] = _run_nsys_profile_diagnostic(
-            llama_bin=active_llama_bin,
-            model_path=active_model_path,
-            prompt=nsys_prompt,
-            n_predict=nsys_n_predict,
-            ngl=ngl,
-            context=context,
-            extra=active_extra,
-            env=active_env,
-            files_dir=files_dir,
-            stream=nsys_stream,
-        )
+        try:
+            nsys_params = nsys_spec.get("params") if isinstance(nsys_spec.get("params"), dict) else {}
+            nsys_n_predict = max(1, min(int(nsys_params.get("n_predict", 16)), 256))
+            nsys_prompt = str(nsys_params.get("prompt") or prompts[0])
+            nsys_stream = bool(nsys_params["stream"]) if "stream" in nsys_params else stream
+            diagnostics_results["nsys_profile"] = _run_nsys_profile_diagnostic(
+                llama_bin=active_llama_bin,
+                model_path=active_model_path,
+                prompt=nsys_prompt,
+                n_predict=nsys_n_predict,
+                ngl=ngl,
+                context=context,
+                extra=active_extra,
+                env=active_env,
+                files_dir=files_dir,
+                stream=nsys_stream,
+            )
+        except Exception as exc:
+            diagnostics_results["nsys_profile"] = {
+                "id": "nsys_profile", "status": "failed", "reason": str(exc), "metrics": {},
+            }
     if diagnostics_results:
         live_data["diagnostics"] = diagnostics_results
 
@@ -1780,6 +1804,8 @@ def main() -> int:
         "client_ttft_ms": "ms",
         "total_request_duration_ms": "ms",
         "server_prompt_eval_ms": "ms",
+        "p99_tail_latency_ms": "ms",
+        "bit_exact_parity": "ratio",
         "peak_memory": "bytes",
     }
     peak_boundary = exec_meta.get("peak_memory_boundary") or live_data.get("peak_memory_boundary") or "container_cgroup_memory_peak"
@@ -1875,6 +1901,20 @@ def main() -> int:
             "boundary": "server_prompt_eval_ms",
             "memory_pool": None,
         },
+        "p99_tail_latency_ms": {
+            "unified_term": "p99_tail_latency",
+            "unit": "ms",
+            "timing_source": ttft_sem_global.get("timing_source"),
+            "boundary": "cold_req_1_tail",
+            "memory_pool": None,
+        },
+        "bit_exact_parity": {
+            "unified_term": "bit_exact_parity",
+            "unit": "ratio",
+            "timing_source": "deterministic_greedy_parity",
+            "boundary": "greedy_flags_off",
+            "memory_pool": None,
+        },
         "peak_memory": {
             "unified_term": "peak_memory",
             "unit": "bytes",
@@ -1924,12 +1964,19 @@ def main() -> int:
                     req_bucket, req_stream = _bucket_for_request(req_id)
                     if metric == "peak_memory":
                         samples = live_data.get("peak_memory") or []
+                    elif metric == "p99_tail_latency_ms":
+                        samples = req_bucket.get(metric) or req_bucket.get("ttft_ms") or []
                     else:
                         samples = req_bucket.get(metric) or (
                             req_bucket.get("decode_tokens_per_second") if metric == "decode_rate" else []
                         )
                     if metric == "ttft_ms":
                         sem = _ttft_semantics_for(req_bucket.get("ttft_sources") or [], req_stream)
+                    elif metric == "p99_tail_latency_ms":
+                        sem = dict(measurement_semantics[metric])
+                        sem["timing_source"] = _ttft_semantics_for(
+                            req_bucket.get("ttft_sources") or [], req_stream
+                        ).get("timing_source")
                     else:
                         sem = measurement_semantics.get(metric) or {}
                     unified_metric = sem.get("unified_term") or metric
@@ -1965,6 +2012,11 @@ def main() -> int:
                         continue
                     aggregation = "max" if metric == "peak_memory" else ("single" if len(samples) == 1 else "median")
                     val = int(max(samples)) if metric == "peak_memory" else round(float(statistics.median(samples)), 4)
+                    if metric == "p99_tail_latency_ms":
+                        aggregation = "p99"
+                        ordered_samples = sorted(float(x) for x in samples)
+                        p99_idx = max(0, min(len(ordered_samples) - 1, int(round(0.99 * (len(ordered_samples) - 1)))))
+                        val = round(ordered_samples[p99_idx], 4)
                     rounded_samples = [int(x) if metric == "peak_memory" else round(float(x), 4) for x in samples]
                     row = {
                         "test_id": test_id,
@@ -2116,18 +2168,15 @@ def main() -> int:
     peak_val = exec_meta.get("peak_memory_bytes") or (live_data["peak_memory"][0] if live_data.get("peak_memory") else None)
     peak_str = f", peak_memory={peak_val} B ({peak_boundary})" if peak_val else ""
     med_decode = statistics.median(live_data["decode_tokens_per_second"]) if live_data.get("decode_tokens_per_second") else 0.0
-    med_ttft = (
-        statistics.median(live_data["client_ttft_ms"])
-        if stream and live_data.get("client_ttft_ms")
-        else (statistics.median(live_data["ttft_ms"]) if live_data.get("ttft_ms") else 0.0)
-    )
+    ttft_samples = live_data.get("client_ttft_ms" if stream else "ttft_ms") or []
+    ttft_summary = f"{statistics.median(ttft_samples):.2f} ms" if ttft_samples else "n/a"
     diag_pairs = ",".join(f"{k}:{v.get('status')}" for k, v in diagnostics_results.items())
     diag_suffix = f", diagnostics={diag_pairs}" if diag_pairs else ""
     summary_text = (
         f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
         if failure_reasons
         else f"Live {target_profile} {mode_label} run completed on {socket.gethostname()}: "
-             f"decode={med_decode:.2f} tok/s, {'client_ttft' if stream else 'ttft'}={med_ttft:.2f} ms{peak_str}{diag_suffix}"
+             f"decode={med_decode:.2f} tok/s, {'client_ttft' if stream else 'ttft'}={ttft_summary}{peak_str}{diag_suffix}"
     )
 
     phys_device_id = resolve_physical_device_id(target_profile)

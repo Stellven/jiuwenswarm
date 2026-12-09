@@ -721,9 +721,9 @@ def _registration_scope(host, task_id, pin):
     proof = values['qualification']
     scope = {key: proof[key] for key in ('claim_scope', 'runtime_qualified', 'scientific_benefit',
                                         'verification_ids') if key in proof}
-    from .cc_factory import POLICIES, actor_kit_transfer_evidence
+    from .cc_factory import LEGACY_POLICY, POLICY, actor_kit_transfer_evidence
     from .store import NotFound
-    if proof.get('policy_id') in POLICIES and len(proof.get('verification_ids', [])) == 1:
+    if proof.get('policy_id') in (LEGACY_POLICY, POLICY) and len(proof.get('verification_ids', [])) == 1:
         try:
             scope['actor_kit_transfer'] = actor_kit_transfer_evidence(
                 host, task_id, proof['verification_ids'][0], pin['release'])
@@ -892,6 +892,13 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  **({'planner_binding_advice': True} if planner_advice else {}))
     if performance:
         fixed['performance_context'] = performance
+    from .rsi_cc_requests import pending
+    proposals = pending(host, task_id, node_id)
+    if proposals:
+        fixed['rsi_cc_proposals'] = dict(
+            proposals=proposals,
+            action='Review the cited finding. When a proposal is needed for this node, submit its request '
+                   'with factory.scheduler.cc_request during the authorized Scheduler turn.')
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
     limits = fixed['draft_final'].get('node_limits', {})

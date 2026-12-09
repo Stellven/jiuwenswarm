@@ -1,0 +1,124 @@
+cc: '2'
+id: mimo.moe_specialist
+version: 1.0.1
+materials:
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  mimo_moe_routing:
+    path: components/mimo_moe_routing/component.yaml
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  locate_moe_symbols:
+    does: Deterministically search a target llama.cpp checkout for MiMo MoE routing, residency, KV, and grouped-expert symbols and return bounded file/line anchors.
+    takes:
+      checkout: text
+      symbols:
+        kind: json
+        optional: true
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      max_matches:
+        kind: json
+        optional: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+    gives:
+      anchors:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required: [file, line, symbol]
+            properties:
+              file: {type: string}
+              line: {type: integer}
+              symbol: {type: string}
+              snippet: {type: string}
+      searched_files:
+        kind: json
+        schema: {type: integer}
+      truncated:
+        kind: json
+        schema: {type: boolean}
+    needs: [python]
+    changes: [workspace.read]
+  local_patch_check:
+    does: Run lightweight syntax, diff, and patch-applicability checks on touched files in the actor checkout without invoking a second agent.
+    takes:
+      checkout: text
+      diff_path:
+        kind: text
+        optional: true
+    gives:
+      passed:
+        kind: json
+        schema: {type: boolean}
+      changed_files:
+        kind: json
+        schema:
+          type: array
+          items: {type: string}
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required: [name, status, detail]
+            properties:
+              name: {type: string}
+              status: {enum: [pass, fail, skipped, info]}
+              detail: {}
+    needs: [python]
+    changes: [workspace.read, process.exec]
+  verify:
+    does: Verify that a bounded MiMo MoE patch applies cleanly, stays within the declared source paths, adds or changes lines containing target symbols, and passes post-image syntax checks.
+    takes:
+      checkout: text
+      diff_path:
+        kind: text
+        optional: true
+      expected_symbols:
+        kind: json
+        optional: true
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    gives:
+      done:
+        kind: json
+        schema: {type: boolean}
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required: [name, status, stage, detail]
+            properties:
+              name: {type: string}
+              status: {enum: [pass, fail, skipped, inconclusive, info]}
+              stage: {enum: [native CC execution, compile]}
+              detail: {}
+    needs: [python]
+    changes: [workspace.read, process.exec]
