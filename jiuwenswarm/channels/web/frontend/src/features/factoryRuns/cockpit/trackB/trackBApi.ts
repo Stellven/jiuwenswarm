@@ -163,9 +163,13 @@ export interface TrackBReport {
     via_synthesized_cartridge_manager?: boolean;
     cold_ttft_ms?: number | null;
     warm_ttft_ms?: number | null;
+    cold_total_ms?: number | null;
+    warm_total_ms?: number | null;
     warm_e2e_incl_restore_ms?: number | null;
+    warm_total_incl_restore_ms?: number | null;
     speedup_ttft?: number | null;
     speedup_e2e_incl_restore?: number | null;
+    speedup_total_wall?: number | null;
     cold_output_preview?: string;
     warm_output_preview?: string;
     output_exact_match?: boolean;
@@ -284,6 +288,83 @@ export function formatTrackBNavBadge(runs: TrackBRun[], online: boolean): {
     return { text: `${runs.length} Runs`, alert: false };
   }
   return { text: 'Ready', alert: false };
+}
+
+export interface TrackBExecutiveSummary {
+  ttftReductionPct: number | null;
+  e2eTtftReductionPct: number | null;
+  wallReductionPct: number | null;
+  wallSpeedup: number | null;
+  memoryUsedPct: number | null;
+  memoryHeadroomPct: number | null;
+  decodeMaxTps: number;
+  decodeMinTps: number | null;
+  currentWinsCount: number;
+}
+
+export function buildExecutiveSummary(report: TrackBReport | null | undefined): TrackBExecutiveSummary {
+  const cart = report?.cartridge_benchmark;
+  const guards = report?.guards;
+  const suiteA = report?.suite_a_results ?? [];
+
+  const coldTtft = typeof cart?.cold_ttft_ms === 'number' && cart.cold_ttft_ms > 0 ? cart.cold_ttft_ms : null;
+  const warmTtft = typeof cart?.warm_ttft_ms === 'number' && cart.warm_ttft_ms > 0 ? cart.warm_ttft_ms : null;
+  const warmE2e =
+    typeof cart?.warm_e2e_incl_restore_ms === 'number' && cart.warm_e2e_incl_restore_ms > 0
+      ? cart.warm_e2e_incl_restore_ms
+      : warmTtft !== null
+        ? warmTtft + (cart?.restore_ms ?? 0)
+        : null;
+
+  const ttftReductionPct =
+    coldTtft && warmTtft ? Math.round(((coldTtft - warmTtft) / coldTtft) * 1000) / 10 : null;
+  const e2eTtftReductionPct =
+    coldTtft && warmE2e ? Math.round(((coldTtft - warmE2e) / coldTtft) * 1000) / 10 : null;
+
+  const coldTotal = typeof cart?.cold_total_ms === 'number' && cart.cold_total_ms > 0 ? cart.cold_total_ms : null;
+  const warmTotal =
+    typeof cart?.warm_total_incl_restore_ms === 'number' && cart.warm_total_incl_restore_ms > 0
+      ? cart.warm_total_incl_restore_ms
+      : null;
+  const wallReductionPct =
+    coldTotal && warmTotal ? Math.round(((coldTotal - warmTotal) / coldTotal) * 1000) / 10 : null;
+  const wallSpeedup =
+    typeof cart?.speedup_total_wall === 'number' && cart.speedup_total_wall > 0
+      ? cart.speedup_total_wall
+      : coldTotal && warmTotal
+        ? Math.round((coldTotal / warmTotal) * 100) / 100
+        : null;
+
+  const peakRss = typeof guards?.peak_rss_gib === 'number' ? guards.peak_rss_gib : null;
+  const maxRss = typeof guards?.max_rss_gib === 'number' && guards.max_rss_gib > 0 ? guards.max_rss_gib : null;
+  const memoryUsedPct =
+    peakRss !== null && maxRss !== null ? Math.min(100, Math.round((peakRss / maxRss) * 1000) / 10) : null;
+  const memoryHeadroomPct =
+    memoryUsedPct !== null ? Math.max(0, Math.round((100 - memoryUsedPct) * 10) / 10) : null;
+
+  const tpsValues = suiteA
+    .map((r) => r.decode_tokens_per_second)
+    .filter((v): v is number => typeof v === 'number' && v > 0);
+  const decodeMaxTps = tpsValues.length > 0 ? Math.max(...tpsValues) : 1;
+  const decodeMinTps = tpsValues.length > 0 ? Math.min(...tpsValues) : null;
+
+  let currentWinsCount = 0;
+  if (e2eTtftReductionPct !== null && e2eTtftReductionPct > 0) currentWinsCount += 1;
+  if (guards?.rss_guard_passed) currentWinsCount += 1;
+  if (guards?.deterministic_parity === 'PASS') currentWinsCount += 1;
+  if (cart?.output_exact_match) currentWinsCount += 1;
+
+  return {
+    ttftReductionPct,
+    e2eTtftReductionPct,
+    wallReductionPct,
+    wallSpeedup,
+    memoryUsedPct,
+    memoryHeadroomPct,
+    decodeMaxTps,
+    decodeMinTps,
+    currentWinsCount,
+  };
 }
 
 export function computeCartridgeBarPcts(
