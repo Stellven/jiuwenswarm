@@ -13,6 +13,7 @@ import { sameRef } from '../rsi/adapters/index.js';
 import { digest } from '../rsi/records/index.js';
 import { checkOpportunityBudget } from '../rsi/workflow/evidence.js';
 import { compareSealedArms, resolveScope } from './report-comparison.mjs';
+import {singleArmMeasurements} from './single-arm.mjs';
 
 const observedSchema = 'software-factory-rsi/observed-report/1';
 const reportReviewSchema = 'software-factory-rsi/m2-report-review/1';
@@ -140,7 +141,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const jobs = matchingJobs(controller, report.packet);
   if (jobs.length) return digest(jobs.map(({key, plan_ref}) => ({key, plan_ref})));
   const {signature, review, standing} = await readReview(directory, report, source);
-  if (!review) return digest(['sealed-comparison/2', opportunityMetricPolicyPin, signature]);
+  if (!review) return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature]);
   const locations = locationsFor(source);
   let evidence = null;
   try {
@@ -153,7 +154,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const state = controller.status();
   const budget = checkOpportunityBudget({state, now:controller.now(), diagnosisCost:review.diagnosis_cost,
     sessionCost:review.session_cost});
-  return digest(['sealed-comparison/2', opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
+  return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
     state.budgetRef ?? null, budget.status, budget.reason, evidence]);
 }
 
@@ -207,6 +208,8 @@ export async function decideReport({controller, config, mapRef, directory, sourc
     workload_sha256:request.report.admitted_workload_sha256 ?? null, comparisons:comparison.comparisons,
   })] : [];
   const details = {comparison_refs:comparisonRefs};
+  const single=singleArmMeasurements(request);
+  if (single.length) details.single_arm=single;
   if (!review) {
     if (!comparisonRefs.length) return reply('needs_evidence',comparison.reason,details);
     return reply('observed',`Compared ${comparison.comparisons.length} paired measurements within this report. Cross-run recurrence and independent reproduction still require comparable evidence.`,details);

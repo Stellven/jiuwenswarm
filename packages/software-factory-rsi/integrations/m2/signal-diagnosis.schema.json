@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "finding": {"type": "string"},
+    "next_check": {"type": "string"},
+    "proposed_fix": {"type": "null"}
+  },
+  "required": ["finding", "next_check", "proposed_fix"]
+}
