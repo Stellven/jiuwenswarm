@@ -16,7 +16,9 @@ Supports:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +36,16 @@ NATIVE_MODEL_ENV_OVERRIDES = frozenset({
     "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET",
     "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_MODEL_DRAFT", "LLAMA_ARG_HF_REPO_DRAFT",
 })
+
+MAX_PINNED_PROMPT_BYTES = 1 << 20
+PINNED_REQUEST_PARAMS = frozenset({
+    "n_predict", "max_tokens", "temperature", "seed", "cache_prompt", "stream", "stop", "top_k", "top_p",
+    "min_p", "ignore_eos", "typical_p", "repeat_penalty", "repeat_last_n",
+})
+
+
+class PinnedTestUnavailable(ValueError):
+    """A compiled test cannot run with its exact pins on this worker."""
 
 
 def utc_now() -> str:
@@ -136,20 +148,21 @@ def _read_proc_vmhwm(pid: int) -> tuple[int | None, str]:
     return None, "unavailable"
 
 
-def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive) -> dict:
+def _wait_for_server(port: int, check_alive) -> None:
     deadline = time.monotonic() + 180.0
-    ready = False
     while time.monotonic() < deadline:
         check_alive()
         try:
             status, body = http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
             if status == 200 and body.get("status") == "ok":
-                ready = True
-                break
+                return
         except Exception:
             time.sleep(0.5)
-    if not ready:
-        raise RuntimeError("llama-server did not become healthy within 180s")
+    raise RuntimeError("llama-server did not become healthy within 180s")
+
+
+def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive) -> dict:
+    _wait_for_server(port, check_alive)
 
     decode_tps = []
     prefill_tps = []
@@ -200,6 +213,163 @@ def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive)
         "completions": completions,
         "port": port,
     }
+
+
+def _pinned_prompt(contract_doc: dict, release_doc: dict, pin: dict) -> str:
+    from jiuwenswarm.factory import release
+    from jiuwenswarm.factory.blobstore import safe_relative
+
+    reference, digest = pin["ref"], pin["sha256"]
+    source = (contract_doc.get("inputs") or {}).get(reference) or {}
+    if not isinstance(source, dict) or source.get("sha256", digest) != digest:
+        raise PinnedTestUnavailable(f"workload_digest_mismatch: {reference!r} differs from the sealed contract input")
+
+    candidates = []
+    if inputs := os.environ.get("FACTORY_LAB_INPUTS"):
+        root = Path(inputs) / "workload"
+        for asset in (release_doc.get("workload") or {}).get("assets", []):
+            if asset.get("sha256") == digest:
+                candidates.append((root, safe_relative(asset["name"]), asset["size"]))
+    if source.get("repo_path"):
+        candidates.append((Path(__file__).resolve().parents[2], safe_relative(source["repo_path"]), source.get("size")))
+
+    observed = False
+    for root, relative, expected_size in candidates:
+        try:
+            resolved_root = release.payload_path(root, directory=True)
+            path = release.payload_path(resolved_root / relative, resolved_root)
+            with release.open_payload(path) as stream:
+                size = os.fstat(stream.fileno()).st_size
+                if size > MAX_PINNED_PROMPT_BYTES:
+                    raise PinnedTestUnavailable(f"workload_unsupported: {reference!r} exceeds the Spark text input limit")
+                raw = stream.read(MAX_PINNED_PROMPT_BYTES + 1)
+        except PinnedTestUnavailable:
+            raise
+        except (OSError, ValueError):
+            continue
+        observed = True
+        if (size != len(raw) or size > MAX_PINNED_PROMPT_BYTES
+                or any(expected is not None and expected != size for expected in (expected_size, source.get("size")))
+                or hashlib.sha256(raw).hexdigest() != digest):
+            continue
+        try:
+            prompt = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PinnedTestUnavailable(f"workload_unsupported: {reference!r} is not a UTF-8 text input") from exc
+        if not prompt:
+            raise PinnedTestUnavailable(f"workload_unsupported: {reference!r} is empty")
+        return prompt
+    reason = "workload_digest_mismatch" if observed else "workload_unavailable"
+    raise PinnedTestUnavailable(f"{reason}: no usable bytes for {reference!r} at SHA-256 {digest}")
+
+
+def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, benchmark_sha256: str) -> list[dict]:
+    from jiuwenswarm.factory.lab_packaging import compiled_workload_requests
+
+    if test["profiled"]:
+        raise PinnedTestUnavailable("profiler_unavailable: this Spark runner has no verified profiler for the compiled test")
+    benchmark = test["benchmark"]
+    if benchmark["ref"] != "llama-server":
+        raise PinnedTestUnavailable(
+            f"benchmark_unavailable: {benchmark['ref']!r} at SHA-256 {benchmark['sha256']} has no installed Spark runner")
+    if benchmark["sha256"] != benchmark_sha256:
+        raise PinnedTestUnavailable(
+            f"benchmark_digest_mismatch: installed llama-server benchmark is {benchmark_sha256}, expected {benchmark['sha256']}")
+    workload = test["workload"]
+    requests = compiled_workload_requests(contract_doc, workload["ref"])
+    if not requests:
+        raise PinnedTestUnavailable(f"workload_unavailable: no sealed contract request uses {workload['ref']!r}")
+    prompt = _pinned_prompt(contract_doc, release_doc, workload)
+    prepared = []
+    for request in requests:
+        params = dict(request.get("params") or {})
+        if unsupported := params.keys() - PINNED_REQUEST_PARAMS:
+            raise PinnedTestUnavailable(f"workload_unsupported: unsupported parameters for {request['id']!r}: {', '.join(sorted(unsupported))}")
+        max_tokens = params.pop("max_tokens", None)
+        generation = params.get("n_predict", max_tokens)
+        if (type(generation) is not int or generation < 1
+                or max_tokens is not None and max_tokens != generation):
+            raise PinnedTestUnavailable(f"workload_unsupported: {request['id']!r} requires one bounded generation length")
+        if type(params.get("stream", False)) is not bool:
+            raise PinnedTestUnavailable(f"workload_unsupported: stream must be boolean for {request['id']!r}")
+        expect = request.get("expect") or {}
+        if not isinstance(expect, dict) or expect.keys() - {"rendered_prompt_tokens"}:
+            raise PinnedTestUnavailable(f"workload_unsupported: unsupported expectations for {request['id']!r}")
+        prepared.append({"id": request["id"], "payload": {**params, "prompt": prompt, "n_predict": generation},
+                         "expect": expect, "repeats": test["repeats"]})
+    return prepared
+
+
+def _pinned_completion(port: int, payload: dict) -> tuple[dict, float | None, float]:
+    url = f"http://127.0.0.1:{port}/completion"
+    started = time.monotonic()
+    if not payload.get("stream"):
+        _, body = http_json(url, payload, timeout=120.0)
+        return body, None, (time.monotonic() - started) * 1000.0
+
+    req = urllib.request.Request(url, json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    pieces = []
+    body = {}
+    first_ms = None
+    stopped = False
+    with urllib.request.urlopen(req, timeout=120.0) as response:
+        for raw in response:
+            elapsed = time.monotonic() - started
+            if elapsed > 120.0:
+                raise RuntimeError("Pinned streamed completion exceeded 120 seconds")
+            if not raw.startswith(b"data:"):
+                continue
+            data = raw[5:].strip()
+            if data == b"[DONE]":
+                stopped = True
+                break
+            if not data:
+                continue
+            event = json.loads(data)
+            if event.get("error"):
+                raise RuntimeError("The pinned completion stream returned an error")
+            if piece := event.get("content"):
+                if first_ms is None:
+                    first_ms = elapsed * 1000.0
+                pieces.append(piece)
+            body.update(event)
+            if event.get("stop") is True:
+                stopped = True
+                break
+    if not stopped:
+        raise RuntimeError("The pinned completion stream ended without a completion event")
+    return {**body, "content": "".join(pieces)}, first_ms, (time.monotonic() - started) * 1000.0
+
+
+def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launched: float) -> dict:
+    _wait_for_server(port, check_alive)
+    live = {"requests": {}, "load_seconds": [time.monotonic() - launched]}
+    for request in requests:
+        measured = live["requests"][request["id"]] = {"completions": []}
+        for repeat in range(request["repeats"]):
+            check_alive()
+            body, first_ms, total_ms = _pinned_completion(port, request["payload"])
+            if not (body.get("content") or "").strip():
+                raise RuntimeError(f"Pinned request {request['id']!r} returned empty output on repeat {repeat + 1}")
+            timings = body.get("timings") or {}
+            if "rendered_prompt_tokens" in request["expect"]:
+                expected = request["expect"]["rendered_prompt_tokens"]
+                observed = body.get("tokens_evaluated")
+                if type(expected) is not int or type(observed) is not int or observed != expected:
+                    raise RuntimeError(f"Pinned request {request['id']!r} expected {expected!r} prompt tokens, observed {observed!r}")
+            for metric, value in (
+                ("decode_tokens_per_second", timings.get("predicted_per_second")),
+                ("prefill_tokens_per_second", timings.get("prompt_per_second")),
+                ("server_prompt_eval_ms", timings.get("prompt_ms")),
+                ("client_ttft_ms", first_ms),
+                ("total_request_duration_ms", total_ms),
+            ):
+                if (type(value) in (int, float) and math.isfinite(value) and value >= 0
+                        and (not metric.endswith("_per_second") or value > 0)):
+                    measured.setdefault(metric, []).append(value)
+            measured["completions"].append({"repeat": repeat + 1, "content": body["content"][:200],
+                                            "tokens_predicted": body.get("tokens_predicted"), "timings": timings})
+    return live
 
 
 def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
@@ -383,6 +553,8 @@ def run_docker_oci_engine(
     n_predict: int,
     ngl: int,
     log_path: Path,
+    *,
+    pinned_requests: list[dict] | None = None,
 ) -> tuple[dict, dict]:
     port = free_port()
     mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(release_doc, model_path, ngl, port)
@@ -402,6 +574,7 @@ def run_docker_oci_engine(
         image_ref,
         *server_argv,
     ]
+    launched = time.monotonic()
     started = subprocess.run(run_cmd, capture_output=True, text=True, timeout=60)
     if started.returncode != 0:
         log_path.write_text(f"docker run failed:\n{started.stderr}\n{started.stdout}\n", encoding="utf-8")
@@ -419,7 +592,8 @@ def run_docker_oci_engine(
             if st.returncode != 0 or not st.stdout.strip().startswith("true"):
                 raise RuntimeError(f"Container {cname} exited early: {st.stdout.strip()} {st.stderr.strip()}")
 
-        live = benchmark_server(port, prompts, n_predict, check_alive)
+        live = (_benchmark_pinned_server(port, pinned_requests, check_alive, launched)
+                if pinned_requests is not None else benchmark_server(port, prompts, n_predict, check_alive))
         peak_mem_bytes, peak_mem_boundary = _read_container_cgroup_peak_memory(container_id)
         if peak_mem_bytes is not None:
             live["peak_memory"] = [peak_mem_bytes]
@@ -444,6 +618,86 @@ def run_docker_oci_engine(
         verify = subprocess.run(["docker", "inspect", cname], capture_output=True, timeout=10)
         if verify.returncode == 0:
             raise RuntimeError(f"Container teardown verification failed for {cname}")
+
+
+def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id: str, model_path: Path,
+                             ngl: int, files_dir: Path, min_decode_tps) -> tuple[dict, dict, list[str], dict]:
+    """Resolve and execute each admitted v2 test independently, with no v1 smoke fallback."""
+    task = package["lab_task"]
+    origin = package.get("origin") or {}
+    pin_envelope = (task.get("extensions") or {}).get("factory.lab-package-v2") or {}
+    runs = {}
+    unavailable = {}
+    failures = []
+    meta = {"execution_mode": "docker_oci", "compiled_tests": {}}
+    tasks = task.get("tests", [])
+    pins = pin_envelope.get("tests") if isinstance(pin_envelope, dict) else None
+    if (not origin.get("v2_request_id") or not origin.get("v2_package_id")
+            or not isinstance(pins, list) or not pins or not all(isinstance(test, dict) for test in pins)
+            or not all(isinstance(test.get("id"), str) and test["id"] for test in pins)
+            or [test.get("id") for test in pins] != [test["id"] for test in tasks]
+            or len({test.get("id") for test in pins}) != len(pins)
+            or any(origin.get(field) != pin_envelope.get(field) for field in ("v2_request_id", "v2_package_id"))):
+        reason = "compiled_test_manifest_invalid: the Agent package has no matching sealed v2 tests"
+        return runs, {test["id"]: reason for test in tasks}, [reason], meta
+    if not ((release_doc or {}).get("engine") or {}).get("manifest"):
+        reason = "compiled_image_unavailable: the Agent package has no admitted OCI engine"
+        return runs, {test["id"]: reason for test in tasks}, [reason], meta
+    if not release_doc.get("pack"):
+        reason = "compiled_model_unavailable: the Agent package has no admitted model pack"
+        return runs, {test["id"]: reason for test in tasks}, [reason], meta
+
+    with Path(__file__).open("rb") as stream:
+        benchmark_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    contract_doc = package["contract"]["document"]
+    for index, (task_test, test) in enumerate(zip(tasks, pins), start=1):
+        test_id = task_test["id"]
+        log_path = files_dir / f"llama-server-test-{index}.log"
+        test_meta = meta["compiled_tests"][test_id] = {"pins": test}
+        try:
+            prepared = _compiled_test_requests(contract_doc, release_doc, test, benchmark_sha256)
+            if [request["id"] for request in prepared] != task_test.get("requests", []):
+                raise PinnedTestUnavailable("compiled_test_manifest_invalid: task requests differ from the sealed workload")
+            if task_test.get("repeats") != test["repeats"]:
+                raise PinnedTestUnavailable("compiled_test_manifest_invalid: task repeats differ from the sealed test")
+        except PinnedTestUnavailable as exc:
+            unavailable[test_id] = str(exc)
+            test_meta.update(status="not_run", reason=str(exc))
+            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            reason = f"compiled_test_manifest_invalid: {exc}"
+            unavailable[test_id] = reason
+            test_meta.update(status="not_run", reason=reason)
+            failures.append(f"{test_id}: {reason}")
+            continue
+        try:
+            live, execution = run_docker_oci_engine(release_doc, request_id, model_path, [], 0, ngl, log_path,
+                                                    pinned_requests=prepared)
+            if set(live.get("requests", {})) != {request["id"] for request in prepared}:
+                raise RuntimeError("The benchmark did not return the sealed requests")
+            for spec in prepared:
+                observations = live["requests"][spec["id"]]
+                if len(observations.get("completions", [])) != spec["repeats"]:
+                    raise RuntimeError(f"The benchmark returned the wrong repeat count for {spec['id']!r}")
+                if problem := _decode_threshold_failure(observations, min_decode_tps):
+                    failures.append(f"{test_id}/{spec['id']}: {problem}")
+            runs[test_id] = live
+            test_meta.update(status="observed", execution=execution)
+            for field in ("image_id", "pack_dir_mounted", "peak_memory_boundary"):
+                if value := execution.get(field):
+                    meta[field] = value
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            missing = _missing_runtime_library(str(exc), log_path)
+            code = "missing_runtime_dependency" if missing else "compiled_test_execution_failed"
+            reason = f"{code}: {missing or exc}"
+            unavailable[test_id] = reason
+            test_meta.update(status="failed", reason=reason, failure_stage="runtime_evaluation", failure_reason=code)
+            if "failure_reason" not in meta:
+                meta.update(failure_stage="runtime_evaluation", failure_kind="execution", failure_reason=code)
+                if missing:
+                    meta["missing_library"] = missing
+            failures.append(f"{test_id}: {reason}")
+    return runs, unavailable, failures, meta
 
 
 def run_local_llama_server(model_path: Path, llama_bin: Path, prompts: list[str], n_predict: int, ngl: int,
@@ -506,6 +760,18 @@ def _decode_threshold_failure(live_data: dict, minimum) -> str | None:
     return f"decode_tokens_per_second {median:.2f} < threshold {minimum}" if median < float(minimum) else None
 
 
+def _metric_samples(metric: str, data: dict, *, compiled: bool) -> list:
+    if compiled:
+        alias = {"decode_rate": "decode_tokens_per_second", "prefill_rate": "prefill_tokens_per_second",
+                 "ttft_ms": "client_ttft_ms"}.get(metric, metric)
+        return data.get(alias) or []
+    if metric == "decode_rate":
+        return data.get(metric) or data.get("decode_tokens_per_second") or []
+    if metric in ("client_ttft_ms", "p99_tail_latency_ms"):
+        return data.get(metric) or data.get("ttft_ms") or []
+    return data.get(metric) or []
+
+
 def preflight(package_path: Path) -> int:
     from jiuwenswarm.factory.lab_source_models import SourceModelError, native_source_subject, resolve_source_model
 
@@ -561,9 +827,11 @@ def main() -> int:
     contract_doc = package["contract"]["document"]
     lab_task = package["lab_task"]
     extensions = contract_doc.get("extensions") or {}
+    compiled_delivery = bool((package.get("origin") or {}).get("v2_request_id")
+                             or "factory.lab-package-v2" in (lab_task.get("extensions") or {}))
 
     ifb_ext = extensions.get("factory.ifbench")
-    if isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):
+    if not compiled_delivery and isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):
         from benchmarks.ifbench.lab_adapter import run_command_adapter
         run_command_adapter(
             pkg_path,
@@ -581,11 +849,11 @@ def main() -> int:
     model_name = None
     target_profile = (os.environ.get("FACTORY_LAB_PROFILE") or (lab_task.get("constraints") or {}).get("lab_profile")
                       or (contract_doc.get("target") or {}).get("profile") or "spark-gb10")
-    n_predict = int(loop_ext.get("n_predict", 32))
+    n_predict = 0 if compiled_delivery else int(loop_ext.get("n_predict", 32))
     ngl = int(loop_ext.get("ngl", 99))
     min_decode_tps = loop_ext.get("min_decode_tps")
-    simulate_failure = bool(loop_ext.get("simulate_failure", False))
-    prompts = loop_ext.get("prompts") or [
+    simulate_failure = not compiled_delivery and bool(loop_ext.get("simulate_failure", False))
+    prompts = [] if compiled_delivery else loop_ext.get("prompts") or [
         "Explain in two concise sentences what KV cache does in LLM inference.",
         "What is 17 * 23? Answer with the number and a short verification.",
         "List three primary bottlenecks during autoregressive token decoding on GPU.",
@@ -608,20 +876,29 @@ def main() -> int:
     failure_reasons = []
     live_data = {}
     exec_meta = {"execution_mode": "local_llama_server"}
+    compiled_runs, compiled_skips = {}, {}
 
     builds = {}
     payloads = json.loads(payloads_path.read_text()) if payloads_path else {}
     source = {name: row for name, row in payloads.items() if row.get("format") == "source-bundle"}
     declared_source = any((row.get("payload") or {}).get("format") == "source-bundle"
                           for row in (package.get("subjects") or {}).values())
-    native_source = bool(source or declared_source) and not has_oci_engine
+    native_source = bool(source or declared_source) and not has_oci_engine and not compiled_delivery
     if not native_source:
         model_path = Path(loop_ext.get("model_path") or os.environ.get("FACTORY_LAB_STOCK_MODEL")
                           or "~/ifbench/models/qwen2.5-1.5b-instruct/qwen2.5-1.5b-instruct-q8_0.gguf").expanduser()
         if not (has_oci_engine and release_doc.get("pack") is not None):
             model_name = model_path.name
     smoke_ran = False
-    if native_source:
+    if compiled_delivery:
+        compiled_runs, compiled_skips, failure_reasons, exec_meta = _evaluate_compiled_tests(
+            package, release_doc, request_id, model_path, ngl, files_dir, min_decode_tps
+        )
+        exec_meta["release_digest"] = (release_wrapper or {}).get("digest")
+        model_name = exec_meta.get("pack_dir_mounted")
+        live_data = {"compiled_tests": compiled_runs}
+        not_run.extend({"test_id": test_id, "reason": reason} for test_id, reason in compiled_skips.items())
+    elif native_source:
         from jiuwenswarm.factory.lab_agent import build_summary
         from jiuwenswarm.factory.lab_build import assemble
         from jiuwenswarm.factory.lab_source_models import (
@@ -726,6 +1003,9 @@ def main() -> int:
         "p99_tail_latency_ms": "ms",
         "bit_exact_parity": "ratio",
         "peak_memory": "bytes",
+        "load_seconds": "s",
+        "server_prompt_eval_ms": "ms",
+        "total_request_duration_ms": "ms",
     }
     peak_boundary = exec_meta.get("peak_memory_boundary") or live_data.get("peak_memory_boundary") or "container_cgroup_memory_peak"
     peak_source = {
@@ -810,6 +1090,17 @@ def main() -> int:
             "memory_pool": None,
         },
     }
+    if compiled_delivery:
+        measurement_semantics["ttft_ms"] = measurement_semantics["client_ttft_ms"]
+        measurement_semantics["prefill_rate"] = measurement_semantics["prefill_tokens_per_second"]
+        measurement_semantics.update({
+            "server_prompt_eval_ms": {"unit": "ms", "timing_source": "server_timings.prompt_ms",
+                                      "boundary": "server_prompt_eval_ms"},
+            "total_request_duration_ms": {"unit": "ms", "timing_source": "client_request_wall_clock",
+                                          "boundary": "client_whole_request_elapsed_ms"},
+            "load_seconds": {"unit": "s", "timing_source": "client_request_wall_clock",
+                             "boundary": "container_launch_to_server_ready"},
+        })
 
     workload_tool = ((contract_doc.get("workload") or {}).get("tool")) or ""
     measurement_records = []
@@ -820,7 +1111,9 @@ def main() -> int:
         test_id = test["id"]
         arms = test.get("arms") or ["candidate"]
         requests = test.get("requests") or [None]
-        if "check" in test:
+        if compiled_delivery and "check" in test and test_id not in compiled_skips:
+            not_run.append({"test_id": test_id, "reason": f"unsupported_check: no runner is bound to {test['check']!r}"})
+        if "check" in test and not compiled_delivery:
             for arm in arms:
                 checks.append({
                     "test_id": test_id,
@@ -829,31 +1122,46 @@ def main() -> int:
                     "verdict": check_verdict,
                 })
         for metric in test.get("measure", []):
-            if metric == "decode_rate":
-                samples = live_data.get(metric) or live_data.get("decode_tokens_per_second") or []
-            elif metric in ("client_ttft_ms", "p99_tail_latency_ms"):
-                samples = live_data.get(metric) or live_data.get("ttft_ms") or []
+            test_run = compiled_runs.get(test_id) or {}
+            if compiled_delivery and metric in {"peak_memory", "load_seconds"}:
+                metric_cases = [(None, test_run)]
+            elif compiled_delivery:
+                observed = test_run.get("requests") or {}
+                metric_cases = [(req_id, observed.get(req_id) or {}) for req_id in requests]
             else:
-                samples = live_data.get(metric) or []
+                metric_cases = [(req_id, live_data) for req_id in requests]
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None
             unit = (m_info.get("unit") if isinstance(m_info, dict) else None) or default_units.get(metric, "unit")
             sem = measurement_semantics.get(metric) or {}
+            if compiled_delivery and metric == "peak_memory":
+                execution = exec_meta["compiled_tests"].get(test_id, {}).get("execution") or {}
+                boundary = execution.get("peak_memory_boundary")
+                source = {"container_cgroup_memory_peak": "container_cgroup_v2",
+                          "container_cgroup_memory_current": "container_cgroup_v2",
+                          "container_cgroup_docker_stats": "docker_stats"}.get(boundary)
+                sem = {**sem, "timing_source": source, "boundary": boundary}
             unified_metric = sem.get("unified_term") or metric
-            if not samples:
-                m_status = "simulated" if simulate_failure else "missing"
-                nr_idx = next((i for i, nr in enumerate(not_run) if nr["test_id"] == test_id), None)
-                if nr_idx is None:
-                    if native_checks_skipped and failure_reasons:
-                        reason = failure_reasons[0]
-                    elif simulate_failure:
-                        reason = "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
-                    else:
-                        reason = f"No samples captured for {metric}"
-                    not_run.append({"test_id": test_id, "reason": reason})
-                    nr_idx = len(not_run) - 1
-                for arm in arms:
-                    for req_id in requests:
-                        wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+            for arm in arms:
+                for req_id, case_data in metric_cases:
+                    samples = _metric_samples(metric, case_data, compiled=compiled_delivery)
+                    incomplete = (compiled_delivery and bool(case_data) and req_id is not None
+                                  and len(samples) != test["repeats"])
+                    wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
+                    if not samples or incomplete:
+                        m_status = "simulated" if simulate_failure else "missing"
+                        nr_idx = next((i for i, nr in enumerate(not_run) if nr["test_id"] == test_id), None)
+                        if nr_idx is None:
+                            if native_checks_skipped and failure_reasons:
+                                reason = failure_reasons[0]
+                            elif simulate_failure:
+                                reason = "Simulated failure requested by factory.lab-loop.simulate_failure; no real measurements collected"
+                            elif incomplete:
+                                reason = (f"incomplete_pinned_measurement: {metric} on {req_id!r} returned "
+                                          f"{len(samples)} of {test['repeats']} sealed repeat samples")
+                            else:
+                                reason = f"No samples captured for {metric}"
+                            not_run.append({"test_id": test_id, "reason": reason})
+                            nr_idx = len(not_run) - 1
                         measurement_records.append({
                             "test_id": test_id,
                             "arm": arm,
@@ -870,20 +1178,18 @@ def main() -> int:
                             "measurement_status": m_status,
                             "report_pointer": f"/body/not_run/{nr_idx}",
                         })
-                continue
-            if metric == "peak_memory":
-                aggregation = "max"
-                val = int(max(samples))
-            elif metric == "p99_tail_latency_ms":
-                aggregation = "p99"
-                ordered_samples = sorted(float(x) for x in samples)
-                p99_idx = max(0, min(len(ordered_samples) - 1, int(round(0.99 * (len(ordered_samples) - 1)))))
-                val = round(ordered_samples[p99_idx], 4)
-            else:
-                aggregation = "single" if len(samples) == 1 else "median"
-                val = round(float(statistics.median(samples)), 4)
-            for arm in arms:
-                for req_id in requests:
+                        continue
+                    if metric == "peak_memory":
+                        aggregation = "max"
+                        val = int(max(samples))
+                    elif metric == "p99_tail_latency_ms":
+                        aggregation = "p99"
+                        ordered_samples = sorted(float(x) for x in samples)
+                        p99_idx = max(0, min(len(ordered_samples) - 1, int(round(0.99 * (len(ordered_samples) - 1)))))
+                        val = round(ordered_samples[p99_idx], 4)
+                    else:
+                        aggregation = "single" if len(samples) == 1 else "median"
+                        val = round(float(statistics.median(samples)), 4)
                     row = {
                         "test_id": test_id,
                         "arm": arm,
@@ -897,7 +1203,6 @@ def main() -> int:
                         row["request"] = req_id
                     results.append(row)
                     res_idx = len(results) - 1
-                    wl = f"{workload_tool}:{req_id}" if workload_tool and req_id else (req_id or workload_tool or None)
                     measurement_records.append({
                         "test_id": test_id,
                         "arm": arm,
@@ -927,12 +1232,14 @@ def main() -> int:
     decode_summary = f"{statistics.median(decode_samples):.2f} tok/s" if decode_samples else "unavailable"
     ttft_summary = f"{statistics.median(ttft_samples):.2f} ms" if ttft_samples else "unavailable"
     completion = "partially completed" if outcome == "partial" else "completed"
-    summary_text = (
-        f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
-        if failure_reasons
-        else f"Live {target_profile} {mode_label} run {completion} on {socket.gethostname()}: "
-             f"decode={decode_summary}, ttft={ttft_summary}{peak_str}"
-    )
+    if failure_reasons:
+        summary_text = f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
+    elif compiled_delivery:
+        summary_text = (f"Spark ran {len(compiled_runs)} of {len(lab_task.get('tests', []))} sealed tests on "
+                        f"{socket.gethostname()}. See per-test evidence for the measured or unavailable results.")
+    else:
+        summary_text = (f"Live {target_profile} {mode_label} run {completion} on {socket.gethostname()}: "
+                        f"decode={decode_summary}, ttft={ttft_summary}{peak_str}")
 
     baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
     env_parts = [mode_label, socket.gethostname(), exec_meta.get("image_id", "")[:19] if exec_meta.get("image_id") else None]
@@ -983,9 +1290,11 @@ def main() -> int:
         "limits": limits,
         "sections": {
             "setup": (f"host={socket.gethostname()}, mode={mode_label}, profile={target_profile}, "
-                      f"model={model_name if model_name is not None else 'unobserved'}, ngl={ngl}, n_predict={n_predict}"),
+                      f"model={model_name if model_name is not None else 'unobserved'}, ngl={ngl}"
+                      + ("" if compiled_delivery else f", n_predict={n_predict}")),
             "results": summary_text,
-            "deviations": "Simulated failure requested by contract extension." if simulate_failure else "None.",
+            "deviations": ("See not_run for unavailable pinned tests or measurements." if compiled_delivery and not_run
+                           else "Simulated failure requested by contract extension." if simulate_failure else "None."),
         },
     }
     if builds:

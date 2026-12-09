@@ -26,7 +26,7 @@ from typing import Any
 
 from .blobstore import BlobStore, hash_file
 from .lab_build import BuildError, SPARK_RUNTIME, build_oci_layout, load_recipes
-from .lab_compiled_abi import CompiledRuntimeError, validate_compiled_runtime
+from .lab_compiled_abi import CompiledRuntimeError, compiled_profile_name, validate_compiled_runtime
 from .lab_mailbox import canonical, request_id_for, request_published
 from . import release as release_mod
 from . import targets as targets_mod
@@ -35,7 +35,6 @@ DELIVERY_SCHEMA = "factory.lab-source-delivery/1"
 TARGET_BUNDLE_SCHEMA = "factory.lab-target-bundle/1"
 PACKAGE_V2_SCHEMA = "factory.lab-package/2"
 COMPILED_ENGINE_SCHEMA = "factory.compiled-engine/1"
-PACK_MANIFEST_SCHEMA = "factory.pack-manifest/1"
 ASSEMBLY_RECEIPT_SCHEMA = "factory.lab-assembly-receipt/1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -1289,15 +1288,7 @@ class SourceDeliveryPipeline:
                     "format": verified_pack["format"],
                     "first": verified_pack["first"],
                     "bytes": int(verified_pack["total_bytes"]),
-                    "members": [
-                        {
-                            "name": m["name"],
-                            "sha256": m["sha256"],
-                            "size": int(m["size"]),
-                            "role": m.get("role") if m.get("role") in ("shard", "sidecar", "tokenizer") else "shard",
-                        }
-                        for m in verified_pack["members"]
-                    ],
+                    "members": verified_pack["members"],
                 }
                 if verified_pack.get("pack_manifest_sha256") and verified_pack.get("pack_manifest_size"):
                     pack_sec["manifest"] = {
@@ -1534,7 +1525,12 @@ def build_oci_image_from_archive(
     platform_name = f"{os_name}/{arch}"
     requires = dict(spec.get("requires") or {})
     if target_profile:
-        requires.setdefault("profile", target_profile)
+        recipe_profile = requires.get("profile")
+        if recipe_profile and compiled_profile_name(recipe_profile) != compiled_profile_name(target_profile):
+            raise StageError("image_assembly", "compiled_abi_mismatch", "The assembly recipe requires a different target profile",
+                             details={"field": "recipe.requires.profile", "expected": target_profile, "observed": recipe_profile})
+        # The recipe digest still binds the original profile. The release names the lab that will admit it.
+        requires["profile"] = target_profile
 
     labels = {
         "factory.assembly.recipe": resolved_recipe["ref"],
@@ -1613,6 +1609,15 @@ def build_oci_image_from_archive(
     }
 
 
+def compiled_workload_requests(contract: dict, workload_ref: str) -> list[dict]:
+    """Return the ordered contract requests bound to the compiled test's workload input."""
+    return [
+        request for request in ((contract.get("workload") or {}).get("requests") or [])
+        if isinstance(request, dict) and isinstance(request.get("id"), str)
+        and request.get("input", request["id"]) == workload_ref
+    ]
+
+
 def build_v2_execution_package(
     *,
     rec: dict,
@@ -1637,7 +1642,6 @@ def build_v2_execution_package(
 
     # Map v2 tests into M2 lab-task/1 test entries so LabAgent + return_problems() validate reports seamlessly.
     contract_metrics = sorted((view.get("metrics") or {}).keys())
-    contract_requests = list(view.get("requests") or [])
     m2_tests = []
     for t in rec.get("tests") or []:
         t_entry: dict[str, Any] = {
@@ -1646,8 +1650,8 @@ def build_v2_execution_package(
         }
         if contract_metrics:
             t_entry["measure"] = contract_metrics
-        if contract_requests:
-            t_entry["requests"] = contract_requests
+        if requests := compiled_workload_requests(contract_doc, t["workload"]["ref"]):
+            t_entry["requests"] = [request["id"] for request in requests]
         if t.get("repeats"):
             t_entry["repeats"] = int(t["repeats"])
         m2_tests.append(t_entry)
@@ -1750,13 +1754,32 @@ def assembly_recipe_definition(
     return {"ref": ref, "sha256": actual_sha, "spec": doc}
 
 
+def _matches_registered_contract(document: str, expected_sha256: str) -> bool:
+    """Verify an original byte pin against a locally registered contract snapshot."""
+    from .contract import CONTRACTS
+    from .extensions import contract_dirs
+
+    # Canonical HTTP transport loses original layout and key order. Use the local
+    # snapshot's bytes for the file pin and compare its canonical content to the wire
+    # document. Revision files can share a contract ID, so select by digest.
+    for directory in (CONTRACTS, *contract_dirs()):
+        for path in Path(directory).glob("*.json"):
+            try:
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() == expected_sha256 and canonical(json.loads(raw)) == document:
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 def validate_lab_package_v2(package: dict) -> dict:
     """Validate finalized factory.lab-package/2, verifying full package seal and identity bindings.
 
     Verifies:
       - `package_id` matches the canonical SHA-256 of the package excluding `package_id`
         (`labpkg-<32-hex>`, `labpkg-<64-hex>`, or `<64-hex>`).
-      - `contract.sha256` matches the canonical digest of `contract.document`.
+      - `contract.sha256` binds the document canonically or to verified snapshot bytes.
       - `lab_task.model.pack_manifest_size` is present and a positive integer.
       - `compiled_engine.archive.sha256` is the canonical `engine_id`.
       - `arm.role` is optional (falls back to `contract.document.arms` when omitted).
@@ -1791,9 +1814,10 @@ def validate_lab_package_v2(package: dict) -> dict:
         for text in candidates:
             for variant in (text, text + "\n", text.replace("\n", "\r\n"), (text + "\n").replace("\n", "\r\n")):
                 allowed_contract_digests.add(hashlib.sha256(variant.encode("utf-8")).hexdigest())
-        if contract_sha not in allowed_contract_digests:
+        if contract_sha not in allowed_contract_digests and not _matches_registered_contract(candidates[0], contract_sha):
             raise ValueError(
-                f"contract.sha256 ({contract_sha[:16]}) does not match contract.document"
+                f"contract.sha256 ({contract_sha[:16]}) does not match contract.document; "
+                "use the canonical JSON digest or provide the exact contract snapshot"
             )
     elif isinstance(contract_doc, str):
         c_raw = contract_doc.encode("utf-8")
@@ -1865,9 +1889,13 @@ def validate_lab_package_v2(package: dict) -> dict:
     tests = lt.get("tests")
     if not isinstance(tests, list) or not tests:
         raise ValueError("lab_task.tests must be a non-empty list")
+    test_ids = set()
     for idx, t in enumerate(tests):
         if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t["id"].strip():
             raise ValueError(f"lab_task.tests[{idx}] requires id")
+        if t["id"] in test_ids:
+            raise ValueError(f"lab_task.tests[{idx}].id is already declared")
+        test_ids.add(t["id"])
         if type(t.get("profiled")) is not bool:
             raise ValueError(f"lab_task.tests[{idx}].profiled must be a boolean")
         for ref_key in ("workload", "benchmark"):
@@ -2080,39 +2108,21 @@ def verify_pack_manifest_blob(
                 "actual": {"sha256": actual_sha, "size": actual_size},
             },
         )
-    doc = json.loads(raw.decode("utf-8"))
-    if not isinstance(doc, dict) or (doc.get("format") or doc.get("schema")) != PACK_MANIFEST_SCHEMA:
-        raise StageError(
-            "model_readiness",
-            "invalid_pack_manifest",
-            f"Expected pack manifest with format={PACK_MANIFEST_SCHEMA!r}",
-        )
-    entries = doc.get("files") or doc.get("members") or []
-    if not isinstance(entries, list) or not entries:
-        raise StageError("model_readiness", "invalid_pack_manifest", "Pack manifest lists no model files/shards")
-
-    members: list[dict[str, Any]] = []
-    total_bytes = 0
-    for row in entries:
-        raw_sz = row.get("bytes") if isinstance(row, dict) and row.get("bytes") is not None else (row.get("size") if isinstance(row, dict) else None)
-        if not isinstance(row, dict) or not row.get("name") or not row.get("sha256") or raw_sz is None:
-            raise StageError("model_readiness", "invalid_pack_manifest", "Each pack manifest file requires name, sha256, bytes/size")
-        _check_sha256(row["sha256"], "pack_manifest.file.sha256")
-        sz = int(raw_sz)
-        members.append({
-            "name": str(row["name"]),
-            "sha256": str(row["sha256"]),
-            "size": sz,
-            "role": str(row.get("role") or "shard"),
-        })
-        total_bytes += sz
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        members = release_mod.pack_manifest_members(doc)
+        first = doc.get("first") or members[0]["name"]
+        if first != members[0]["name"] or members[0]["role"] != "shard":
+            raise ValueError("The first pack manifest member must be the model shard to open")
+    except ValueError as exc:
+        raise StageError("model_readiness", "invalid_pack_manifest", str(exc)) from exc
 
     return {
-        "format": "gguf-split" if len(members) > 1 else "files",
+        "format": "gguf-split" if sum(m["role"] == "shard" for m in members) > 1 else "files",
         "pack_manifest_sha256": actual_sha,
         "pack_manifest_size": actual_size,
         "model_id": doc.get("model_id") or doc.get("model") or doc.get("name"),
-        "first": doc.get("first") or members[0]["name"],
+        "first": first,
         "members": members,
-        "total_bytes": total_bytes,
+        "total_bytes": sum(member["size"] for member in members),
     }

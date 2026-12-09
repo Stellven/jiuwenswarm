@@ -1026,6 +1026,11 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
     miss_shard2.write_bytes(b"MISS-PACK-SHARD-2" * 128)
     miss_s1_sha = hashlib.sha256(miss_shard1.read_bytes()).hexdigest()
     miss_s2_sha = hashlib.sha256(miss_shard2.read_bytes()).hexdigest()
+    tokenizer_name = "assets/tokenizer.json"
+    tokenizer_path = tmp_path / "new-pack-tokenizer.json"
+    tokenizer_bytes = b'{"model":"lab-tokenizer"}'
+    tokenizer_path.write_bytes(tokenizer_bytes)
+    tokenizer_sha = hashlib.sha256(tokenizer_bytes).hexdigest()
     miss_manifest_path = tmp_path / "miss-pack-manifest.json"
     miss_manifest_bytes = json.dumps({
         "format": "factory.pack-manifest/1",
@@ -1033,6 +1038,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         "files": [
             {"name": miss_shard1.name, "sha256": miss_s1_sha, "bytes": miss_shard1.stat().st_size, "role": "shard"},
             {"name": miss_shard2.name, "sha256": miss_s2_sha, "bytes": miss_shard2.stat().st_size, "role": "shard"},
+            {"name": tokenizer_name, "sha256": tokenizer_sha, "bytes": len(tokenizer_bytes), "role": "tokenizer"},
         ],
     }).encode("utf-8")
     miss_manifest_path.write_bytes(miss_manifest_bytes)
@@ -1141,8 +1147,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         assert res_hit["model_readiness"]["mode"] == "staged"
         assert res_hit["model_readiness"]["transferred_bytes"] == 0
 
-        # Case 2: Non-pre-staged pack with optional source_ref -> verify factory.pack-manifest/1 FIRST,
-        # pre-seed shard1 on Agent, verify Lab Manager transfers ONLY missing shard2 via /blobs!
+        # Case 2: The Agent already holds the first shard. Transfer the second shard and tokenizer before publication.
         target_mb.blobs.put_file(miss_shard1, miss_s1_sha)
         pkg_miss = make_v2_pkg(
             miss_manifest_sha,
@@ -1156,20 +1161,26 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 "package": pkg_miss,
                 "delivery_key": "v2-miss-key",
                 "auto_prepare": True,
+                "publish": True,
                 "archive_path": str(archive_path),
                 "builder_receipt_path": str(builder_receipt_path),
                 "pack_manifest_path": str(miss_manifest_path),
-                "local_shard_paths": {miss_s1_sha: str(miss_shard1), miss_s2_sha: str(miss_shard2)},
+                "local_shard_paths": {miss_s2_sha: str(miss_shard2), tokenizer_sha: str(tokenizer_path)},
             },
             token=FACTORY_TOKEN,
         )
-        assert st_miss == 200
+        assert st_miss == 200, res_miss
         assert res_miss["model_readiness"]["mode"] == "transferred_blobs"
         assert res_miss["model_readiness"]["reused_shards"] == 1
-        assert res_miss["model_readiness"]["uploaded_shards"] == 1
+        assert res_miss["model_readiness"]["transferred_bytes"] == miss_shard2.stat().st_size + len(tokenizer_bytes)
         assert target_mb.blobs.has(miss_s2_sha)
+        assert target_mb.blobs.has(tokenizer_sha)
         assert res_miss["target_bundle"]["model_pack"]["source_ref"] == "oci://registry.local/packs/mimo-bpw25"
         assert res_miss["target_bundle"]["model_pack"]["mount"] == {"role": "pack", "target": "/pack", "readonly": True}
+        assert res_miss["dispatch"]["published"]
+        admission = LabAgent(target_mb, profile="spark-gb10").admit(res_miss["agent_request_id"])
+        assert admission["decision"] == "admitted", admission["problems"]
+        assert (Path(admission["pack"]["view"]) / tokenizer_name).read_bytes() == tokenizer_bytes
 
         # Case 3: Assembly recipe digest mismatch -> explicit 422 stage failure at image_assembly!
         pkg_bad_recipe = make_v2_pkg(staged_manifest_sha, len(staged_manifest_bytes), recipe_sha="0" * 64)
@@ -1200,7 +1211,9 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
 #    Gateway Restart -> Conflicting Retry (409) -> Agent Admit/Run/Report ->
 #    Manager Report Validation & Separate Correlated Runtime Receipt
 # ---------------------------------------------------------------------------
-def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, offline_oci_export, monkeypatch):
+@pytest.mark.parametrize("contract_encoding", ["canonical_object", "raw_snapshot"])
+def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, offline_oci_export, monkeypatch,
+                                                                    contract_encoding):
     from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition
 
     target_srv, target_url, target_mb = _start_target_mailbox(tmp_path, "spark-e2e-v2")
@@ -1248,6 +1261,9 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
     shard2.write_bytes(b"SHARD-2-WEIGHTS-V2" * 256)
     s1_sha = hashlib.sha256(shard1.read_bytes()).hexdigest()
     s2_sha = hashlib.sha256(shard2.read_bytes()).hexdigest()
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text('{"fixture": true}')
+    tokenizer_sha = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
     pm_path = tmp_path / "pack-manifest.json"
     pm_bytes = json.dumps({
         "format": "factory.pack-manifest/1",
@@ -1255,6 +1271,7 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         "files": [
             {"name": shard1.name, "sha256": s1_sha, "bytes": shard1.stat().st_size, "role": "shard"},
             {"name": shard2.name, "sha256": s2_sha, "bytes": shard2.stat().st_size, "role": "shard"},
+            {"name": tokenizer.name, "sha256": tokenizer_sha, "bytes": tokenizer.stat().st_size, "role": "tokenizer"},
         ],
     }).encode("utf-8")
     pm_path.write_bytes(pm_bytes)
@@ -1265,6 +1282,11 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
     # The sender binds the original contract bytes even after canonical transport.
     contract_sha = cpath_sha
     recipe_def = assembly_recipe_definition("llama-spark-runtime")
+    expected_contract = json.loads(contract_doc)
+    if contract_encoding == "canonical_object":
+        expected_contract["workload"]["requests"].append({"id": "unrelated", "input": "another-prompt"})
+        contract_doc = expected_contract
+        contract_sha = hashlib.sha256(canonical(contract_doc).encode()).hexdigest()
 
     pkg_a_unsigned = {
         "schema": "factory.lab-package/2",
@@ -1303,10 +1325,12 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         },
     }
     # Use PR #171's exact full 64-hex `labpkg-<sha256>` package_id convention!
-    pkg_a = dict(pkg_a_unsigned, package_id="labpkg-" + hashlib.sha256(canonical(pkg_a_unsigned).encode("utf-8")).hexdigest())
+    wire = canonical(pkg_a_unsigned)
+    pkg_a = dict(json.loads(wire), package_id="labpkg-" + hashlib.sha256(wire.encode("utf-8")).hexdigest())
 
     # Pre-seed shard1 on target mailbox to prove missing-only upload negotiates ONLY shard2!
     target_mb.blobs.put_file(shard1, s1_sha)
+    target_mb.blobs.put_file(tokenizer, tokenizer_sha)
 
     gw_mgr, gw_srv, gw_url, cfg_path = _start_gateway(
         tmp_path,
@@ -1353,6 +1377,10 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         del missing_size_pkg["lab_task"]["model"]["pack_manifest_size"]
         missing_size_pkg = seal_lab_package_v2(missing_size_pkg)
         assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": missing_size_pkg}, token=FACTORY_TOKEN)[0] == 400
+        duplicate_tests_pkg = json.loads(json.dumps(pkg_a))
+        duplicate_tests_pkg["lab_task"]["tests"] *= 2
+        duplicate_tests_pkg = seal_lab_package_v2(duplicate_tests_pkg)
+        assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": duplicate_tests_pkg}, token=FACTORY_TOKEN)[0] == 400
         status, rejected = _http_json("POST", f"{gw_url}/v1/packages/v2",
                                       {"package": pkg_a, "target_id": "wrong-profile"}, token=FACTORY_TOKEN)
         assert status == 412 and rejected["code"] == "target_profile_mismatch"
@@ -1549,10 +1577,11 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert admission["executable_sha256"] == bin_sha
         assert Path(admission["pack"]["view"], shard1.name).is_file()
         assert Path(admission["pack"]["view"], shard2.name).is_file()
+        assert Path(admission["pack"]["view"], tokenizer.name).is_file()
 
         # Verify Agent can materialize a real loadable OCI Image Layout view for `docker load`!
         exec_pkg = target_mb.package(agent_req_id)
-        assert exec_pkg["contract"]["document"] == json.loads(contract_doc)
+        assert exec_pkg["contract"]["document"] == expected_contract
         assert exec_pkg["contract"]["sha256"] == contract_sha
         handed_off = exec_pkg["lab_task"]
         assert handed_off["tests"][0]["requests"] == ["pp512_tg32"]

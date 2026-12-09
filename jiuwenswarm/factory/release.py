@@ -32,7 +32,7 @@ import sys
 import tarfile
 import time
 
-from .blobstore import BlobError, BlobStore, hash_file, safe_relative
+from .blobstore import BlobError, BlobStore, check_digest, hash_file, safe_relative
 
 SCHEMA = 'factory.release/1'
 ADMISSION = 'factory.admission/1'
@@ -146,6 +146,36 @@ def source_section(bundle_path, recipes=None):
 def recipe_digest(recipe):
     """Digest of a build recipe definition: the lab compares it with its own copy."""
     return hashlib.sha256(canonical(recipe).encode()).hexdigest()
+
+
+def pack_manifest_members(document):
+    """Read the ordered model files authorized by a sealed pack manifest."""
+    if not isinstance(document, dict) or (document.get('format') or document.get('schema')) != PACK_MANIFEST:
+        raise ValueError(f'Expected a {PACK_MANIFEST} document')
+    rows = document.get('files') or document.get('members')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('The pack manifest must list its model files')
+    members, names, sizes = [], set(), {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('Each pack manifest file must be an object')
+        name = safe_relative(row.get('name'))
+        if not name or name in names:
+            raise ValueError(f'Invalid or duplicate model file {name!r}')
+        digest = check_digest(row.get('sha256'))
+        size = row.get('bytes')
+        if size is None:
+            size = row.get('size')
+        if type(size) is not int or size < 0 or (row.get('size') is not None and row['size'] != size):
+            raise ValueError(f'Invalid byte size for model file {name!r}')
+        role = row.get('role') or 'shard'
+        if role not in ('shard', 'sidecar', 'tokenizer'):
+            raise ValueError(f'Unsupported role for model file {name!r}: {role!r}')
+        if sizes.setdefault(digest, size) != size:
+            raise ValueError(f'Conflicting byte sizes for model file digest {digest}')
+        names.add(name)
+        members.append(dict(name=name, size=size, sha256=digest, role=role))
+    return members
 
 
 def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=(), parts=False, *,
@@ -628,11 +658,17 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
     pack = document.get('pack')
     if pack:
         if pack.get('manifest') and store.has(pack['manifest']['sha256']):
-            listed = json.loads(store.path(pack['manifest']['sha256']).read_bytes())
-            rows = [(r['name'], r['bytes'], r['sha256']) for r in listed.get('files', [])]
-            shards = [(m['name'], m['size'], m['sha256']) for m in pack['members'] if m.get('role', 'shard') == 'shard']
-            if rows != shards:
-                problems.append('pack/manifest: the pack manifest lists other files than the release')
+            try:
+                listed = pack_manifest_members(json.loads(store.path(pack['manifest']['sha256']).read_text(encoding='utf-8')))
+                manifest_names = {row['name'] for row in listed}
+                members = [dict(name=row['name'], size=row['size'], sha256=row['sha256'], role=row.get('role', 'shard'))
+                           for row in pack['members'] if row.get('role', 'shard') == 'shard' or row['name'] in manifest_names]
+                # Historical pack_section called all manifest files shards and appended its sidecars separately.
+                legacy = [dict(row, role='shard') for row in listed]
+                if members not in (listed, legacy):
+                    problems.append('pack/manifest: the pack manifest lists other files than the release')
+            except (OSError, ValueError) as exc:
+                problems.append(f'pack/manifest: {exc}')
         receipt['pack'] = pack_identity(pack)
         if not problems:
             try:

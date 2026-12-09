@@ -26,13 +26,13 @@ def _check_present(document: dict, key: str, expected: object, *, field: str, co
         raise CompiledRuntimeError(code, f"{field}.{key}", expected, document[key])
 
 
-def _profile_name(value):
+def compiled_profile_name(value):
     # The Lab CPU recipe predates the Builder's x86-64-cpu profile name.
     return "x86-64-cpu" if value == "cpu-linux" else value
 
 
 def _check_target(document: dict, key: str, target: str, *, field: str) -> None:
-    if key in document and _profile_name(document[key]) != _profile_name(target):
+    if key in document and compiled_profile_name(document[key]) != compiled_profile_name(target):
         raise CompiledRuntimeError("compiled_abi_mismatch", f"{field}.{key}", target, document[key])
 
 
@@ -82,7 +82,7 @@ def validate_compiled_runtime(
         raise CompiledRuntimeError("compiled_abi_mismatch", "recipe.platform", "linux/arm64 or linux/amd64", platform)
     selected_platform = f"linux/{arch}"
     known = PROFILES.get(target_profile, {})
-    if _profile_name(target_profile) == "x86-64-cpu":
+    if compiled_profile_name(target_profile) == "x86-64-cpu":
         known = {"architecture": "amd64"}
     if known.get("architecture", arch) != arch:
         raise CompiledRuntimeError("compiled_abi_mismatch", "recipe.platform.architecture", known["architecture"], arch)

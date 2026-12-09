@@ -7,7 +7,10 @@ import tarfile
 
 import pytest
 
+from jiuwenswarm.factory import lab_packaging, release
+from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_compiled_abi import CompiledRuntimeError, validate_compiled_runtime
+from jiuwenswarm.factory.lab_mailbox import Mailbox, request_id_for
 from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition, verify_compiled_engine_archive
 
 
@@ -54,6 +57,40 @@ def _delivery(tmp_path, *, manifest_changes=None, executable_machine=183, librar
 @pytest.mark.parametrize("legacy", [False, True])
 def test_accepts_builder_archive_and_legacy_receipt(tmp_path, legacy):
     validate_compiled_runtime(*_delivery(tmp_path, legacy=legacy))
+
+
+@pytest.mark.parametrize("profile", ["x86-64-cpu", "cpu-linux"])
+def test_cpu_recipe_alias_emits_the_admitting_lab_profile(tmp_path, monkeypatch, profile):
+    from test_lab_release import oci_layout
+
+    archive, builder_receipt, _, _, path = _delivery(tmp_path, legacy=True, executable_machine=62, library_machine=62)
+    recipe = assembly_recipe_definition("llama-cpu-runtime")
+    builder_receipt.update(target="x86-64-cpu", target_platform="linux/amd64")
+    validate_compiled_runtime(archive, builder_receipt, recipe, profile, path)
+
+    def export(context, directory, platform_name, *, reproducible):
+        assert platform_name == "linux/amd64"
+        assert f'LABEL campaign.target.profile="{profile}"' in (context / "Dockerfile").read_text()
+        executable = context / "rootfs" / "opt" / "llamacpp" / "llama-server"
+        oci_layout(directory, executable=executable.read_bytes(), arch="amd64", base_layer=True)
+
+    monkeypatch.setattr(lab_packaging, "build_oci_layout", export)
+    built = lab_packaging.build_oci_image_from_archive(
+        archive_path=path, verified_archive=archive, resolved_recipe=recipe, output_dir=tmp_path / "oci", target_profile=profile,
+    )
+    assert recipe["spec"]["requires"]["profile"] == "cpu-linux"
+    assert built["engine_section"]["requires"]["profile"] == profile
+    document, digest = release.make(engine=built["engine_section"])
+    mailbox = Mailbox(tmp_path / "mailbox")
+    for sha, source in built["sources"].items():
+        mailbox.blobs.put_file(source, sha)
+    request_id = request_id_for("task", "package", "cpu-recipe")
+    mailbox.open_request(request_id, dict(package_id="package", contract={"sha256": "c" * 64},
+                                          release={"document": document, "digest": digest}))
+    mailbox.post(request_id, "factory", "request")
+    admitted = LabAgent(mailbox, profile=profile).admit(request_id)
+    assert admitted["decision"] == "admitted", admitted["problems"]
+    assert admitted["executable_sha256"] == archive["executable"]["sha256"]
 
 
 @pytest.mark.parametrize(("changes", "code", "field"), [
