@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_expert_precision_bank
-version: 1.0.3
+version: 1.0.4
 materials:
   checker:
     path: CHECKER.md

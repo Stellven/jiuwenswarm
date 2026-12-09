@@ -120,10 +120,12 @@ def _operator_lines(value):
 
 
 async def auth(command, home):
-    from .controller import configure_legacy_codex_agent, scrub
-    configure_legacy_codex_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
-    from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-    service = get_service()
+    from pathlib import Path
+
+    from .controller import scrub
+    from jiuwenswarm.server.runtime.codex_subscription.service import SubscriptionService
+
+    service = SubscriptionService(Path(home).expanduser() / 'agent-data' / 'subscription')
     try:
         if command == 'login':
             started = await service.login()
@@ -380,8 +382,8 @@ def main(argv=None):
     verify_plan.add_argument('--max-parallel', type=int, help='nodes the scheduler runs at once (default FACTORY_PLANNER_MAX_PARALLEL or 4)')
     verify_plan.add_argument('--attempts', type=int, help='attempts per non-build node (default FACTORY_PLANNER_ATTEMPTS or 2)')
     verify_plan.add_argument('--out', help='directory for the TLC model and output (default: a temporary directory)')
-    sub.add_parser('login', help='sign in under the factory data directory')
-    sub.add_parser('auth-status', help='show factory account status without tokens')
+    login = sub.add_parser('login', help='sign in under the factory data directory')
+    auth_status = sub.add_parser('auth-status', help='show factory account status without tokens')
     telemetry = sub.add_parser('telemetry', help='summarize capsule and controller telemetry')
     telemetry.add_argument('task_id', nargs='?')
     telemetry.add_argument('--json', action='store_true')
@@ -398,7 +400,7 @@ def main(argv=None):
     monitor = sub.add_parser('monitor', help='serve the read-only live factory monitor')
     monitor.add_argument('--port', type=int, default=8787)
     monitor.add_argument('--bind', default='127.0.0.1')
-    for command in (telemetry, monitor):
+    for command in (login, auth_status, telemetry, monitor):
         command.add_argument('--home', default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.command == 'telemetry':

@@ -1,0 +1,187 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "batch_layout_mapper/cc.yaml",
+      "from_version": "1.1.9",
+      "from_release": "dfd4efadf33360814806ed72acce06274e00841ddf3e31eca1d6b48c8e14892a",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.1.10",
+      "to_release": "2bf9b41183726f0d50a03556b5df23c432ec5aa2792c44f2ba5ccd572536b841",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "b28ab83e8707cf0bf30f42aa4133ceb46d2ae06b6f3d0450a589f15d152103d9",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.0.5",
+      "to_release": "ad2946e4d6d65fdb900223e8084e936d3a79f9d95f7aad7b0c0328f317ecac5e",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "069e0d0d2886a6ce716745786b00372daef3c86dd0d98280fd7cb72d91dfffca",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.0.5",
+      "to_release": "a19d24f39ad2c3d670b76b3efe775ce6a22c8b304f49db238c8ce56de7cbc549",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.3.1",
+      "from_release": "614c5e00c3a83655c63862838f782bdbcb3c59506168f52a3539e1e393aa7965",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.3.2",
+      "to_release": "9fe325a476f958f790c0afe2c29bade62c56fe370db845786b4ec2009097c2ae",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "expert_demand_predictor/cc.yaml",
+      "from_version": "1.2.6",
+      "from_release": "28a1aaa5bc56862f5eeb67dd576ba413d6a190954bd61580725ca8d582bbe040",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.2.7",
+      "to_release": "b8be05b23b8c0110d1f5b0c1d5a23a7850f0ef9bb020d51ab68f2f15359e9793",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.4",
+      "from_release": "ef002cbdbfb58d07756a131935be9c6003fc4a201ab1918e3cccd1e4ea6157f9",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "2.0.5",
+      "to_release": "b5cb430fc05ca53ed46f7add125e86075a7169f5ac43a4a1a7d5bcc3e32b555f",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "eb5bc50281ba9fbf67de681276a51ec6de52f39bb4b1260455e791a87d73f4d4",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.0.5",
+      "to_release": "3fa15125f9cf5f840d323e78ad0cc0e65cb5c7e47b79dc99e294da8cd3e6f1b7",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "expert_weight_cache/cc.yaml",
+      "from_version": "1.5.4",
+      "from_release": "007c943f9cfe38f629d8ce44c92f49017ae8814b80918348d1ed2a541896d14f",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.5.5",
+      "to_release": "14f218e838a576203ad8099c66e6fe1449beeb91814fdeacd3821e06439d463c",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "mimo_moe_specialist/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.0.1",
+      "to_release": "ed12f88d576c9de94b20412f3d7391f01dee7d40d4c4d52f971abee4f65bfe81",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "8c80dee81d2c19758b5735f0a6df6eaebe35cebcdf02edffc7ddb2523d8a9397",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.0.5",
+      "to_release": "159fcf9ed9a6702a17b1915f89f96af1aec5998e8aeeb9d0829013bccad83741",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "58531e7e1661a4c09818f9576199fab386bdcf6199a467bc02f474074cdafcfd",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.0.5",
+      "to_release": "3b997522091bd3ee641181d97ece337001e95d0a26021af6ceb5a9e9cf26d45b",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "from_version": "2.3.4",
+      "from_release": "4515442a6bd2825fe0451123a80a9856f2beda28d9f5cee614fd47e1f910e9d6",
+      "from_commit": "b24537dd38366ae154c30d2236698dd38d41da97",
+      "to_version": "2.3.5",
+      "to_release": "5b66bbcd04a401057390124bafc4ee91dbd3a7b07419d5060de4dfde04cbcfab",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    },
+    {
+      "path": "weight_placement_planner/cc.yaml",
+      "from_version": "1.2.6",
+      "from_release": "67c9d83aa26f2db6a80cc87252f2f36e5f71ec9645d6df4787320ea866109476",
+      "from_commit": "30b508b98cb5cbb6377297eea3a40ab29a6bc125",
+      "to_version": "1.2.7",
+      "to_release": "27e607f15d35d2c448e7e94c8f09db1d7989a2e60be4eadbe8695ef731d547a3",
+      "changed_files": [
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate MiMo capsule upgrades with DeepAgent role contracts"
+    }
+  ]
+}
