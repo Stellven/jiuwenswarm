@@ -202,6 +202,7 @@ export async function decideReport({controller, config, mapRef, directory, sourc
   const comparisonRefs = comparison.comparisons.length ? [artifact(controller,'m2_sealed_arm_comparison',{
     receipt_ref:report.ref, run_id:packet.run_id, request_id:packet.request_id, report_sha256:packet.artifact.sha256,
     package_id:packet.package_id, contract_sha256:request.contract_sha256, admitted_release_digest:request.admitted_release_digest,
+    arm_identities:Object.fromEntries(Object.entries(request.arms).map(([arm,subject])=>[arm,subject.identity])),
     lab:request.report.lab, model_pack_sha256:request.report.admitted_pack_sha256 ?? null,
     workload_sha256:request.report.admitted_workload_sha256 ?? null, comparisons:comparison.comparisons,
   })] : [];

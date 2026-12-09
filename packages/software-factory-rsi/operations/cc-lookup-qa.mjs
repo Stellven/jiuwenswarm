@@ -1,5 +1,7 @@
 import {createRecord,digest} from '../rsi/records/index.js';
 
+import {lookupProgress} from './repair-cases.mjs';
+
 const work=new WeakMap();
 const observed=new WeakMap();
 const probeInterval=60000;
@@ -23,6 +25,7 @@ function record(c,kind,content,refs=[]) {
 function progress(c,task,status,message,extra={}) {
   const data={factory_id:c.factoryId,key:task.key,run_id:task.run_id,ref:task.ref,status,message,at:new Date(c.now()).toISOString(),...extra};
   c.store.appendEvent('rsi_cc_lookup_state',data);
+  lookupProgress(c,task,status,message,extra);
   const previous=last(c,'orchestration_cc_lookup',task.key);
   if (previous?.status!==status || previous?.message!==message || previous?.inventory_sha256!==extra.inventory_sha256)
     c.store.appendEvent('orchestration_cc_lookup',data);

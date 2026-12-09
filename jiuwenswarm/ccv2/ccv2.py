@@ -612,6 +612,9 @@ class Host:
             require(not errors, 'INVALID_OUTPUT' if output else 'INVALID_INPUT', errors[0].message if errors else '')
         return value
 
+    def consumer_scope(self, release):
+        return None
+
     def status(self, key):
         with self.db() as db:
             row = db.execute('SELECT receipt FROM calls WHERE key=?', (key,)).fetchone()
@@ -658,6 +661,9 @@ class Host:
         grants = self.grant_list(grants)
         bound_resources = deepcopy(self.resources)
         request = {'release': release, 'capability': capability, 'inputs': inputs, 'grants': sorted(set(grants)), 'resources': bound_resources, 'timeout': timeout}
+        scope = self.consumer_scope(release)
+        if scope:
+            request['consumer_scope'] = scope
         verification = {'checks': checks, 'required': require_checks}
         if checks:
             request['verification'] = verification
@@ -671,6 +677,8 @@ class Host:
                    'effects': {'declared': [], 'granted': sorted(set(grants)), 'observed': [], 'assurance': 'trusted_local',
                                'enforced': ['selected_capability', 'grant_admission', 'artifact_integrity', 'workspace_lease'],
                                'observation_limits': ['No OS-wide effect monitoring in trusted-local mode', 'Dependency directories/caches excluded from file snapshots; host-interpreter package versions recorded; child runtimes need their own evidence', 'Workspace Git HEAD/index and ordinary file modes recorded; no implied publication authorization']}, 'diagnostics': []}
+        if scope:
+            receipt['consumer_scope'] = scope
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             existing = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (key,)).fetchone()

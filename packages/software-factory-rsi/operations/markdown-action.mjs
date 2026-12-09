@@ -1,4 +1,5 @@
 import {createRecord,digest} from '../rsi/records/index.js';
+import {linkAction} from './repair-cases.mjs';
 import {ccAction} from './cc-handoff.mjs';
 import {notifyCCLookup,scopedInventory} from './cc-lookup-qa.mjs';
 const instructions=[
@@ -101,6 +102,7 @@ export async function dispatchMarkdown(c,ref,route,services){
    if(c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(done))return;
    if(proposal.request){
     const actionRef=put('rsi_diagnosis_advisory',{summary:doc.summary,proposed_fix:null,cc_request:proposal.request,markdown_ref:ref},[ref,resultRef]);
+    linkAction(c,route,ref,actionRef);
     if(!proposal.request.cc || proposal.action==='new')notifyCCLookup(c,route.run_id,actionRef,proposal.request);
     else c.store.appendEvent('rsi_cc_diagnosis_ready',{factory_id:c.factoryId,run_id:route.run_id,ref:actionRef},{id:'cc-diagnosis-ready/'+actionRef.sha256});
    }
