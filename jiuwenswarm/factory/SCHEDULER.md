@@ -157,10 +157,16 @@ with the capsule ID and its actor material path or section. Each repair stays wi
 the planner's slot ranges, task criteria, prior output coverage and checker floors.
 
 The cc_request capability takes node_id, kind, target, evidence_ids and why. Supply
-a capability description for a new capsule. FACTORY_CC_FACTORY receives the request
-as JSON on stdin. Its registration pins the capsule release and qualified actor
-capabilities for the requesting node. Without a configured command, the held request
-appears in FACTORY_HOME/CC_REQUESTS.md.
+a capability description for a new capsule. During finalization or revision the
+brief may include rsi_cc_proposals for this node. Read the proposal and its finding.
+When the proposed change is needed, send the supplied request arguments with the
+current node_id. The proposal ID binds the patch or requested behavior to your turn.
+For a direct fix, built-in CC Factory qualifies the submitted patch against the
+pinned parent and host check profile. New capabilities and indirect fixes use the
+configured FACTORY_CC_FACTORY provider or the built-in enrolled intake. When neither
+is configured, the request appears in FACTORY_HOME/CC_REQUESTS.md. An external provider
+uses request_id to deduplicate redelivery after a lost acknowledgement. Registration pins
+the release and qualified actor capabilities for this node.
 
 The replan capability takes node_id, reason, evidence_ids, and optionally plan_patch.
 The patch accepts add, update and cancel lists. An update changes dependencies.

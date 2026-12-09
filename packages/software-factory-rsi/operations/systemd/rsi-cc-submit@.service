@@ -1,0 +1,18 @@
+[Unit]
+Description=Submit one RSI proposal to its enrolled Factory node
+
+[Service]
+Type=exec
+Slice=rsidemo.slice
+WorkingDirectory=%h/.local/share/rsidemo/package
+EnvironmentFile=%h/.config/rsi-operations/runtime.env
+ExecStart=/usr/bin/env node operations/cc-handoff.mjs
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+TasksMax=32
+MemoryMax=256M
+RuntimeMaxSec=40

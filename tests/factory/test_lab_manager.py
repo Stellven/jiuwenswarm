@@ -3,7 +3,9 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import sys
+import threading
 import time
 
 import pytest
@@ -386,6 +388,76 @@ def test_command_lab_agent_delivers_a_checked_report(setup, tmp_path):
     assert manager.report('lt', request)['valid']
 
 
+def test_command_resumes_across_mailbox_outages_without_running_twice(setup, tmp_path, monkeypatch):
+    from jiuwenswarm.factory.lab_http import RemoteMailbox, serve as listen
+
+    manager, _, subjects = setup
+    request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
+    run_count = tmp_path / 'runs'
+    script = tmp_path / 'lab.py'
+    script.write_text('from pathlib import Path\nimport sys\n'
+                      f'with Path({str(run_count)!r}).open("a") as counter: counter.write("run\\n")\n'
+                      'out = Path(sys.argv[1])\n'
+                      '(out / "files" / "samples").write_text("[1, 2]")\n'
+                      f'(out / "report.json").write_text({json.dumps(good_report())!r})\n')
+    command = shlex.join([sys.executable, str(script), '{output}'])
+    work = tmp_path / 'work'
+    state = tmp_path / 'state'
+
+    with listen(manager.mailbox.root, port=0, factory_token='factory', lab_token='lab', log=None) as server:
+        receiver = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        receiver.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}'
+            remote = RemoteMailbox(url, token='lab', cache=tmp_path / 'client-cache', retries=1)
+            agent = LabAgent(remote, 'cmd-lab', 'command', state=state)
+            adapter = CommandAdapter(command, work)
+            serve(agent, adapter, once=True)
+            assert manager.mailbox.thread(request)['state'] == 'accepted'
+
+            with monkeypatch.context() as outage:
+                def unavailable(*args, **kwargs):
+                    raise RemoteError('mailbox restarting', status=503)
+
+                outage.setattr(agent, 'fetch', unavailable)
+                serve(agent, adapter, once=True)
+                assert manager.mailbox.thread(request)['state'] == 'accepted'
+                assert not run_count.exists()
+
+            with monkeypatch.context() as outage:
+                post = remote.post
+
+                def lose_progress_ack(request_id, sender, kind, *args, **kwargs):
+                    result = post(request_id, sender, kind, *args, **kwargs)
+                    if kind == 'progress':
+                        raise RemoteError('lost reply') from ConnectionResetError()
+                    return result
+
+                outage.setattr(remote, 'post', lose_progress_ack)
+                serve(agent, adapter, once=True)
+                assert manager.mailbox.thread(request)['state'] == 'running'
+                assert not run_count.exists()
+
+            with monkeypatch.context() as outage:
+                outage.setattr(remote, 'attach', unavailable)
+                serve(agent, adapter, once=True)
+                assert manager.mailbox.thread(request)['state'] == 'running'
+                assert run_count.read_text() == 'run\n'
+
+            # The command result survives replacing the adapter and the agent.
+            replacement = LabAgent(RemoteMailbox(url, token='lab', cache=tmp_path / 'client-cache', retries=1),
+                                   'cmd-lab', 'command', state=state)
+            serve(replacement, CommandAdapter(command, work), once=True)
+        finally:
+            server.shutdown()
+            receiver.join()
+
+    report = manager.report('lt', request)
+    assert report['valid'], report['problems']
+    assert run_count.read_text() == 'run\n'
+    assert [m['type'] for m in manager.mailbox.thread(request)['messages']] == ['request', 'accepted', 'progress', 'report']
+
+
 def test_command_lab_agent_reports_failure(setup, tmp_path):
     manager, _, subjects = setup
     request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
@@ -396,6 +468,76 @@ def test_command_lab_agent_reports_failure(setup, tmp_path):
     status = manager.status('lt', request)
     assert status['state'] == 'failed' and 'exited 3' in status['messages'][-1]['note']
     assert manager.report('lt', request)['report'] is None
+
+
+@pytest.mark.parametrize('phase, filename, contents', [
+    ('prepared', 'payloads.json', None),
+    ('prepared', 'payloads.json', '{'),
+    ('prepared', 'package.json', '{}'),
+    ('finished', 'payloads.json', '[]'),
+    ('finished', 'out/report.json', '{'),
+])
+def test_corrupt_command_files_fail_the_claim_and_unblock_the_next_delivery(setup, tmp_path, monkeypatch,
+                                                                            phase, filename, contents):
+    manager, _, subjects = setup
+    package_id = manager.compose('lt', lab_task(subjects))['package_id']
+    first = manager.send('lt', package_id, 'first')['request_id']
+    second = manager.send('lt', package_id, 'second')['request_id']
+    worker = LabAgent(manager.mailbox, 'cmd-lab', 'command')
+    worker.accept(first)
+    worker.progress(first, 'lab command started')
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    work = adapter.work_root / first
+    package = manager.mailbox.package(first)
+    adapter._checkpoint(work, package, phase)
+    (work / 'package.json').write_text(canonical(package))
+    (work / 'payloads.json').write_text('{}')
+    output = work / 'out'
+    (output / 'files').mkdir(parents=True)
+    (output / 'report.json').write_text(json.dumps(good_report()))
+    damaged = work / filename
+    if contents is None:
+        damaged.unlink()
+    else:
+        damaged.write_text(contents)
+
+    def cannot_run(*args):
+        pytest.fail('corrupt command files reached execution')
+
+    monkeypatch.setattr(adapter, '_run', cannot_run)
+    serve(worker, adapter, once=True, log=lambda line: None)
+    rejected = manager.mailbox.thread(first)
+    assert rejected['state'] == 'failed'
+    assert damaged.name in str(rejected['messages'][-1]['body'])
+    serve(worker, adapter, once=True, log=lambda line: None)
+    assert manager.mailbox.thread(second)['state'] == 'accepted'
+
+
+def test_cancel_committed_during_progress_ack_prevents_subprocess_launch(setup, tmp_path, monkeypatch):
+    manager, _, subjects = setup
+    request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
+    worker = LabAgent(manager.mailbox, 'cmd-lab', 'command')
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    serve(worker, adapter, once=True, log=lambda line: None)
+    assert manager.mailbox.thread(request)['state'] == 'accepted'
+    progress = worker.progress
+
+    def commit_cancel_before_ack(*args, **kwargs):
+        acknowledgement = progress(*args, **kwargs)
+        manager.cancel('lt', request)
+        return acknowledgement
+
+    launches = []
+
+    def attempted_launch(*args):
+        launches.append(args)
+        raise RuntimeError('test does not run a subprocess')
+
+    monkeypatch.setattr(worker, 'progress', commit_cancel_before_ack)
+    monkeypatch.setattr(adapter, '_run', attempted_launch)
+    serve(worker, adapter, once=True, log=lambda line: None)
+    assert not launches
+    assert manager.mailbox.thread(request)['state'] == 'cancelled'
 
 
 def test_queue_lab_agent_runs_a_format_1_contract(lab, worker, tmp_path, monkeypatch):  # noqa: F811
@@ -434,13 +576,20 @@ def test_stand_ins_act_only_on_requests_they_accepted(setup, tmp_path):
     assert manager.status('lt', request)['state'] == 'accepted'
 
 
-def test_interrupted_command_run_fails_cleanly(setup, tmp_path):
+@pytest.mark.parametrize('has_checkpoint', [False, True])
+def test_interrupted_command_run_fails_cleanly(setup, tmp_path, has_checkpoint):
     manager, _, subjects = setup
     request = manager.send('lt', manager.compose('lt', lab_task(subjects))['package_id'], 'k')['request_id']
     command = LabAgent(manager.mailbox, 'cmd-lab', 'command')
     command.accept(request)
     command.progress(request, 'lab command started')
-    serve(command, CommandAdapter(f'"{sys.executable}" -c "pass"', tmp_path / 'work'), once=True, log=lambda line: None)
+    output = tmp_path / 'work' / request / 'out'
+    output.mkdir(parents=True)
+    (output / 'report.json').write_text(json.dumps(good_report()))
+    adapter = CommandAdapter(f'"{sys.executable}" -c "pass"', tmp_path / 'work')
+    if has_checkpoint:
+        adapter._checkpoint(output.parent, manager.mailbox.package(request), 'executing')
+    serve(command, adapter, once=True, log=lambda line: None)
     status = manager.status('lt', request)
     assert status['state'] == 'failed' and 'interrupted' in status['messages'][-1]['note']
 

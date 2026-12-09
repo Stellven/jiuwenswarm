@@ -16,6 +16,9 @@ Stand-ins, chosen with ``serve --adapter``:
   output directory, and must write ``report.json`` and ``files/``. Shipped subjects
   (``transfer: attach``) are fetched and checked first; ``{payloads}`` names a JSON file
   mapping each subject to its local file (and ``--load-images`` loads image archives).
+  An optional ``--preflight-command 'COMMAND {package}'`` checks prerequisites before
+  claim. Exit 3 may provide a public configuration reason on its first stdout line.
+  Release a held delivery through the operator CLI after correcting its prerequisites.
   A package with a release (``factory.release/1``) is admitted first (``admit``): missing
   blobs are fetched into this lab's verified cache, every digest is checked and the pack is
   exposed read-only under its file names. A refusal fails the request before the command
@@ -42,7 +45,6 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import errno
 import hashlib
-from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -144,8 +146,11 @@ class LabAgent:
                     row['loaded'] = load_image(path, expected)
             elif payload['format'] == 'source-bundle':
                 from .lab_build import assemble, read_bundle
-                if read_bundle(path)['source']['head_tree'] != payload['head_tree']:
+                bundle = read_bundle(path)
+                if bundle['source']['head_tree'] != payload['head_tree']:
                     raise MailboxError(f'subject {name}: the source bundle is not the sealed tree')
+                if bundle['recipe'] != payload['recipe']:
+                    raise MailboxError(f'subject {name}: the source bundle is not the sealed recipe')
                 row.update(head_tree=payload['head_tree'], recipe=payload['recipe'])
                 if build:
                     record = assemble(path, build_cache or os.environ.get('FACTORY_LAB_BUILD_CACHE', '~/.jiuwenswarm-factory/lab-build'))
@@ -343,8 +348,7 @@ class LabAgent:
                 if message:
                     return message
                 # Retry only transport failures. A protocol refusal is authoritative.
-                transient = (isinstance(exc, OSError)
-                             or isinstance(exc, RemoteError) and ': 4' not in str(exc))
+                transient = isinstance(exc, OSError) or isinstance(exc, RemoteError) and exc.retryable
                 if attempt or not transient:
                     raise
         message = recorded()
@@ -618,13 +622,58 @@ class CommandAdapter:
     ``{output}/files/``. Its exit status 0 means a report was written.
     """
     kind = 'command'
+    preflight_timeout_s = 10
 
     def __init__(self, command, work_root, timeout_s=None, load_images=False, build_sources=False, build_cache=None,
-                 verify_blobs=False, recover_command=None):
+                 verify_blobs=False, recover_command=None, preflight_command=None):
         self.command, self.work_root, self.timeout_s = command, Path(work_root), timeout_s
         self.load_images, self.build_sources, self.build_cache = load_images, build_sources, build_cache
         self.verify_blobs = verify_blobs
         self.recover_command = recover_command
+        self.preflight_command = preflight_command
+
+    def _preflight_problem(self, package, profile):
+        if self.preflight_command is None:
+            return None
+        try:
+            with tempfile.TemporaryDirectory(prefix='.preflight-', dir=self.work_root) as directory:
+                package_path = Path(directory) / 'package.json'
+                package_path.write_text(canonical(package), encoding='utf-8')
+                argv = [part.replace('{package}', str(package_path)) for part in shlex.split(self.preflight_command)]
+                if not argv:
+                    return 'Lab preflight command is empty'
+                env = dict(os.environ, FACTORY_LAB_PROFILE=profile) if profile else os.environ
+                process = self._run(argv, self.preflight_timeout_s, env)
+        except subprocess.TimeoutExpired:
+            return 'Lab preflight command timed out'
+        except (OSError, ValueError):
+            return 'Lab preflight command could not run'
+        if process.returncode == 0:
+            return None
+        if process.returncode == 3:
+            # Only the reserved configuration exit may publish an operator-safe reason.
+            first_line = process.stdout[:350].partition('\n')[0]
+            reason = ''.join(character if character.isprintable() else ' ' for character in first_line).strip()
+            return reason or 'Lab preflight reports an unavailable prerequisite'
+        return f'Lab preflight command failed with exit status {process.returncode}'
+
+    @staticmethod
+    def _hold_for_preflight(agent, request_id, problem):
+        from .lab_http import RemoteError
+
+        reason = f'Target configuration: {problem}'
+        hold = getattr(agent.mailbox, 'set_delivery_readiness', None)
+        if hold is not None:
+            try:
+                hold(request_id, False, reason)
+                return None
+            except NotImplementedError:
+                pass
+            except RemoteError as exc:
+                if exc.status not in {404, 405, 501}:
+                    raise
+        # Older mailboxes understand the terminal failure message, even before claim.
+        return agent.fail(request_id, reason)
 
     def _recover(self, request_id):
         if self.recover_command:
@@ -667,81 +716,210 @@ class CommandAdapter:
                 return
             yield True
 
+    @staticmethod
+    def _checkpoint(work, package, phase, **fields):
+        from .blobstore import _fsync_dir
+        from .contract_v2 import _atomic_write
+
+        work.mkdir(parents=True, exist_ok=True)
+        _atomic_write(work / 'command-state.json', dict(package_id=package['package_id'], phase=phase, **fields))
+        _fsync_dir(work)
+
+    def _fail_command(self, agent, request_id, package, work, reason):
+        self._recover(request_id)
+        self._checkpoint(work, package, 'finished', failure=reason)
+        return agent.fail(request_id, reason)
+
+    @staticmethod
+    def _saved_document(path):
+        try:
+            document = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'could not read {path.name}') from exc
+        if not isinstance(document, dict):
+            raise ValueError(f'{path.name} must contain an object')
+        return document
+
+    @classmethod
+    def _saved_payloads(cls, work, package):
+        payloads = cls._saved_document(work / 'payloads.json')
+        expected = {name: subject['payload'] for name, subject in package['subjects'].items() if subject.get('payload')}
+        fields = ('sha256', 'size', 'format')
+        if payloads.keys() != expected.keys() or any(
+            not isinstance(row, dict) or not isinstance(row.get('path'), str)
+            or any(row.get(key) != expected[name][key] for key in fields)
+            or not isinstance(row.get('build', {}), dict) for name, row in payloads.items()
+        ):
+            raise ValueError('payloads.json differs from the sealed package')
+        return payloads
+
+    @classmethod
+    def _saved_admission(cls, work, request_id, package):
+        receipt = cls._saved_document(work / 'admission.json')
+        if (receipt.get('request_id') != request_id or receipt.get('package_id') != package['package_id']
+                or receipt.get('release_digest') != package['release']['digest'] or receipt.get('decision') != 'admitted'
+                or not isinstance(receipt.get('admission_id'), str) or not isinstance(receipt.get('pack', {}), dict)):
+            raise ValueError('admission.json does not identify the admitted release')
+        return receipt
+
+    @classmethod
+    def _return_report(cls, agent, request_id, work, package):
+        from .lab_http import RemoteError
+
+        output = work / 'out'
+        try:
+            if package.get('release'):
+                agent.admissions[request_id] = cls._saved_admission(work, request_id, package)
+            report = cls._saved_document(output / 'report.json')
+            payloads = cls._saved_payloads(work, package)
+            files = {p.name: p for p in sorted((output / 'files').iterdir()) if p.is_file()}
+        except (OSError, ValueError) as exc:
+            return agent.fail(request_id, 'saved lab command output is invalid', [str(exc)[:1000]])
+        try:
+            builds = {name: build_summary(row) for name, row in payloads.items() if row.get('build')}
+            if builds and 'builds' not in report:
+                report['builds'] = builds
+            return agent.report(request_id, report, files)
+        except ValueError as exc:
+            if isinstance(exc, RemoteError) and exc.retryable:
+                raise
+            return agent.fail(request_id, 'lab command wrote an invalid report', [str(exc)[:1000]])
+
     def step(self, agent, request_id, package, thread):
+        from .blobstore import _fsync_dir
+        from .contract_v2 import _atomic_write
+        from .lab_http import RemoteError
+
         status = thread['state']
         if not owned(agent, thread):
             return None
         if status == 'requested':
+            problem = self._preflight_problem(package, agent.profile)
+            if problem is not None:
+                return self._hold_for_preflight(agent, request_id, problem)
             return agent.accept(request_id, 'lab command ' + shlex.split(self.command)[0])
-        if status == 'cancel_requested':
-            if any(message['type'] == 'progress' for message in thread['messages']):
-                self._recover(request_id)
-            return agent.cancelled(request_id)
-        if status == 'running':
-            # The command runs inside one step, so a running request seen later was interrupted.
-            self._recover(request_id)
-            return agent.fail(request_id, 'the lab command was interrupted before it reported; send the request again')
-        if status != 'accepted':
+        if status not in {'accepted', 'running', 'cancel_requested'}:
             return None
         work = self.work_root / request_id
+        checkpoint_path = work / 'command-state.json'
+        checkpoint = {}
+        if checkpoint_path.is_file():
+            try:
+                checkpoint = json.loads(checkpoint_path.read_text())
+                if (checkpoint.get('package_id') != package['package_id']
+                        or checkpoint.get('phase') not in {'fetched', 'prepared', 'executing', 'finished'}):
+                    raise ValueError('Invalid command checkpoint')
+            except (AttributeError, ValueError) as exc:
+                return self._fail_command(agent, request_id, package, work, f'could not read lab command state: {exc}')
+        phase = checkpoint.get('phase')
+        if phase == 'finished':
+            if reason := checkpoint.get('failure'):
+                return agent.fail(request_id, reason)
+            return self._return_report(agent, request_id, work, package)
+        progress = [message['body'].get('note') for message in thread['messages'] if message['type'] == 'progress']
+        if status == 'cancel_requested':
+            if phase == 'executing' or (phase is None and progress):
+                self._recover(request_id)
+            return agent.cancelled(request_id)
+        if phase == 'executing' or (status == 'running' and phase != 'prepared'):
+            return self._fail_command(agent, request_id, package, work,
+                                      'the lab command was interrupted before it reported; send the request again')
+
         output = work / 'out'
         (output / 'files').mkdir(parents=True, exist_ok=True)
         package_path = work / 'package.json'
-        package_path.write_text(canonical(package))
-        try:
-            payloads = agent.fetch(request_id, self.load_images, self.build_sources, self.build_cache)
-        except (MailboxError, ValueError, OSError) as exc:
-            return agent.fail(request_id, f'could not fetch the shipped subjects: {str(exc)[:400]}')
         payloads_path = work / 'payloads.json'
-        payloads_path.write_text(canonical(payloads))
+        if phase is None:
+            _atomic_write(package_path, package)
+            try:
+                fetched = agent.fetch(request_id, self.load_images, self.build_sources, self.build_cache)
+            except (ValueError, OSError) as exc:
+                if isinstance(exc, RemoteError) and exc.retryable:
+                    raise
+                return agent.fail(request_id, f'could not fetch the shipped subjects: {str(exc)[:400]}')
+            _atomic_write(payloads_path, fetched)
+            self._checkpoint(work, package, 'fetched')
+        try:
+            if self._saved_document(package_path) != package:
+                raise ValueError('package.json differs from the sealed package')
+            payloads = self._saved_payloads(work, package)
+        except ValueError as exc:
+            return agent.fail(request_id, 'saved lab command inputs are invalid', [str(exc)[:1000]])
+        if phase != 'prepared':
+            if package.get('release'):
+                try:
+                    receipt = agent.admit(request_id, verify=self.verify_blobs)
+                except (ValueError, OSError) as exc:
+                    if isinstance(exc, RemoteError) and exc.retryable:
+                        raise
+                    return agent.fail(request_id, f'could not stage the release: {str(exc)[:400]}')
+                if receipt['decision'] != 'admitted':
+                    return agent.fail(request_id, 'release refused before launch', receipt['problems'][:50])
+                _atomic_write(work / 'admission.json', receipt)
+                _atomic_write(work / 'release.json', package['release'])
+                from .release import materialize
+                materialize(package['release']['document'], agent.blob_store(), work / 'inputs')
+            # Persist preparation before writing progress. The mailbox may have recorded
+            # progress even if the reply was lost, but no command can be running yet.
+            self._checkpoint(work, package, 'prepared')
         release_path = admission_path = pack_dir = ''
         extra_env = {}
         if package.get('release'):
-            try:
-                receipt = agent.admit(request_id, verify=self.verify_blobs)
-            except (MailboxError, ValueError, OSError) as exc:
-                return agent.fail(request_id, f'could not stage the release: {str(exc)[:400]}')
             admission_path = work / 'admission.json'
-            admission_path.write_text(canonical(receipt))
-            if receipt['decision'] != 'admitted':
-                return agent.fail(request_id, 'release refused before launch', receipt['problems'][:50])
             release_path = work / 'release.json'
-            release_path.write_text(canonical(package['release']))
+            try:
+                receipt = self._saved_admission(work, request_id, package)
+                if self._saved_document(release_path) != package['release']:
+                    raise ValueError('release.json differs from the sealed release')
+            except ValueError as exc:
+                return agent.fail(request_id, 'saved lab command inputs are invalid', [str(exc)[:1000]])
             pack_dir = (receipt.get('pack') or {}).get('view', '')
-            from .release import materialize
-            materialize(package['release']['document'], agent.blob_store(), work / 'inputs')
             extra_env = dict(FACTORY_LAB_RELEASE=str(release_path), FACTORY_LAB_ADMISSION=str(admission_path),
-                             FACTORY_LAB_PACK_DIR=str(pack_dir), FACTORY_LAB_INPUTS=str(work / 'inputs'))
-            agent.progress(request_id, 'release admitted', dict(admission_id=receipt['admission_id'],
-                                                                transfer=receipt.get('transfer')))
+                             FACTORY_LAB_PACK_DIR=str(pack_dir), FACTORY_LAB_INPUTS=str(work / 'inputs'),
+                             FACTORY_LAB_BLOB_CACHE=str(agent.blob_store().root))
+            if 'release admitted' not in progress:
+                agent.progress(request_id, 'release admitted', dict(admission_id=receipt['admission_id'],
+                                                                    transfer=receipt.get('transfer')))
         argv = [part.replace('{package}', str(package_path)).replace('{output}', str(output))
                 .replace('{payloads}', str(payloads_path)).replace('{release}', str(release_path))
                 .replace('{admission}', str(admission_path)).replace('{pack}', str(pack_dir))
                 for part in shlex.split(self.command)]
         limit = self.timeout_s or package['lab_task'].get('constraints', {}).get('wall_clock_s') or 6 * 3600
-        agent.progress(request_id, 'lab command started', dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
+        if 'lab command started' not in progress:
+            agent.progress(request_id, 'lab command started',
+                           dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
+        # A cancellation posted while staging or acknowledging progress can still
+        # stop the launch. Cancellations after this final read follow the running path.
+        latest = agent.mailbox.thread(request_id)
+        if not owned(agent, latest):
+            return None
+        if latest['state'] == 'cancel_requested':
+            return agent.cancelled(request_id)
+        if latest['state'] != 'running':
+            return None
+        self._checkpoint(work, package, 'executing')
+        if agent.profile:
+            extra_env['FACTORY_LAB_PROFILE'] = agent.profile
         try:
             process = self._run(argv, limit, dict(os.environ, FACTORY_LAB_PACKAGE=str(package_path),
                                 FACTORY_LAB_OUTPUT=str(output), FACTORY_LAB_PAYLOADS=str(payloads_path), **extra_env))
         except subprocess.TimeoutExpired:
-            self._recover(request_id)
-            return agent.fail(request_id, f'lab command exceeded {limit} s')
+            return self._fail_command(agent, request_id, package, work, f'lab command exceeded {limit} s')
         (work / 'stdout.txt').write_text(process.stdout)
         (work / 'stderr.txt').write_text(process.stderr)
         report_path = output / 'report.json'
         if process.returncode != 0 or not report_path.is_file():
-            self._recover(request_id)
             tail = ' | '.join(process.stderr.strip().splitlines()[-3:])[-400:]
-            return agent.fail(request_id, f'lab command exited {process.returncode} without a report: {tail}')
-        try:
-            report = json.loads(report_path.read_text())
-            builds = {name: build_summary(row) for name, row in payloads.items() if row.get('build')}
-            if builds and 'builds' not in report:
-                report['builds'] = builds
-            files = {p.name: p for p in sorted((output / 'files').iterdir()) if p.is_file()}
-            return agent.report(request_id, report, files)
-        except (ValueError, MailboxError) as exc:
-            return agent.fail(request_id, 'lab command wrote an invalid report', [str(exc)[:1000]])
+            return self._fail_command(agent, request_id, package, work,
+                                      f'lab command exited {process.returncode} without a report: {tail}')
+        for path in (report_path, *((output / 'files').iterdir())):
+            if path.is_file():
+                with path.open('rb') as stream:
+                    os.fsync(stream.fileno())
+        _fsync_dir(output / 'files')
+        _fsync_dir(output)
+        self._checkpoint(work, package, 'finished')
+        return self._return_report(agent, request_id, work, package)
 
 
 def _serve_once(agent, adapter, log):
@@ -808,10 +986,7 @@ def serve(agent, adapter, once=False, interval_s=10.0, log=print):
                 progressed = available and _serve_once(agent, adapter, log)
         except RemoteError as exc:
             # A remote mailbox can restart while the worker is between jobs.
-            cause = exc.__cause__ or exc.__context__
-            transient = (exc.status in {408, 425, 429, 500, 502, 503, 504}
-                         or exc.status is None and isinstance(cause, (OSError, HTTPException)))
-            if once or not transient:
+            if once or not exc.retryable:
                 raise
             log(f'{now()} mailbox poll failed; retrying')
             progressed = False
@@ -886,6 +1061,7 @@ def main(argv=None):
     run.add_argument('--load-images', action='store_true', help='for --adapter command: docker load shipped images first')
     run.add_argument('--build-sources', action='store_true', help='for --adapter command: assemble shipped source bundles first')
     run.add_argument('--recover-command', help='for --adapter command: clean interrupted resources for {request_id}')
+    run.add_argument('--preflight-command', help='for --adapter command: check prerequisites before claim with {package}')
     run.add_argument('--verify-blobs', action='store_true', help='for --adapter command: rehash cached release blobs before admission')
     run.add_argument('--once', action='store_true')
     run.add_argument('--interval', type=float, default=10.0)
@@ -962,7 +1138,7 @@ def main(argv=None):
                     raise SystemExit('--adapter command needs --command')
                 adapter = CommandAdapter(args.lab_command, state / 'lab-work' / args.lab, load_images=args.load_images,
                                          build_sources=args.build_sources, verify_blobs=args.verify_blobs,
-                                         recover_command=args.recover_command)
+                                         recover_command=args.recover_command, preflight_command=args.preflight_command)
             serve(agent, adapter, args.once, args.interval)
             return 0
     except (MailboxError, ValueError, NotImplementedError) as exc:

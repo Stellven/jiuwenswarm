@@ -916,15 +916,25 @@ def brief_view(graph, node_id):
     return hashlib.sha256(json.dumps(view, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _authenticated_turn(host, task_id, token):
+    import hashlib
+    if not isinstance(token, str) or token.count('.') != 1:
+        return None
+    turn_id, secret = token.split('.')
+    entry = _turns(host, task_id).get(turn_id)
+    if entry and hmac_equal(hashlib.sha256(secret.encode()).hexdigest(), entry[0]['token_sha256']):
+        return entry
+    return None
+
+
 def turn_problems(host, task_id, token, node, prelim_digest, graph):
     """Why a proposal's turn token does not admit it now; empty when the turn is open and current. ``graph`` is the
     current plan view; a bare revision number is still accepted and compared as before."""
-    import hashlib
     if not isinstance(token, str) or token.count('.') != 1:
         return ['the proposal carries no valid scheduler turn token']
-    turn_id, secret = token.split('.')
-    entry = _turns(host, task_id).get(turn_id)
-    if entry is None or not hmac_equal(hashlib.sha256(secret.encode()).hexdigest(), entry[0]['token_sha256']):
+    turn_id = token.split('.')[0]
+    entry = _authenticated_turn(host, task_id, token)
+    if entry is None:
         return [f'no scheduler turn {turn_id} was issued for this task']
     issued, _, ended = entry
     found = []

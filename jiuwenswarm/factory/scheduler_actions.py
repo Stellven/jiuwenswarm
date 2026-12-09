@@ -859,14 +859,14 @@ def _repair_target(host, task, graph, node, contracts, cc_id, known, selected):
 def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=None):
     """Record a capsule fix/revise/new request, hold the node awaiting it and hand it to the CC factory seam."""
     from jiuwenswarm.ccv2.ccv2 import ID
-    from .scheduler import _refuse, catalog
+    from . import cc_factory, cc_proposal_intake, rsi_cc_requests
+    from .scheduler import _authenticated_turn, _refuse, catalog
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
         store._check(task_id, write=True)
     host = _host(store)
     with host._transaction():
         task, graph, node, contracts, prelim = _context(host, task_id, node_id)
-        owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
         found = []
         if not isinstance(request, dict) or set(request) - {'kind', 'target', 'capability', 'evidence_ids', 'why'}:
             found.append('a cc_request has kind, target, capability, evidence_ids and why')
@@ -874,23 +874,69 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
         kind, target = request.get('kind'), request.get('target')
         if kind not in CC_KINDS:
             found.append('kind is one of ' + ', '.join(CC_KINDS))
-        known = catalog()
-        selected = selected_capsules(host, task_id, node_id)
-        available = known.keys() | selected.keys()
         cc = target.get('cc') if isinstance(target, dict) else None
         if not isinstance(cc, str) or not ID.fullmatch(cc):
             found.append('a capsule request names its target capsule id in target.cc')
-        elif kind in ('fix', 'revise') and (cc not in available or set(target) - {'cc', 'version'}):
+        elif kind in ('fix', 'revise') and set(target) - {'cc', 'version'}:
             found.append('a fix or revise names a target {cc, version?} from the capsule catalog')
-        elif kind == 'new' and (cc in available or set(target) != {'cc'}):
+        elif kind == 'new' and set(target) != {'cc'}:
             found.append('a new capsule request names a target {cc} absent from the catalog')
         if kind == 'new' and not _text(request.get('capability')):
             found.append('a new capsule request describes the capability it needs')
         if not _text(request.get('why')):
             found.append('say why the capsule is needed')
         found += _evidence_problems(host, task_id, request.get('evidence_ids'), 'cc_request')
+        proposal = None
+        if not found:
+            try:
+                proposal = rsi_cc_requests.matching_proposal(host, task_id, node_id, request)
+            except ValueError as exc:
+                found.append(str(exc))
+        if proposal:
+            previous = next(((ref, row) for ref, row, _ in _records(host, task_id, CC_REQUEST_KIND)
+                             if row.get('rsi_proposal_id') == proposal['proposal_id']), None)
+            if previous:
+                # Returning the existing receipt requires a real token for the same node.
+                # Its own admitted hold changed the brief, so freshness is only required for a new action.
+                issued = _authenticated_turn(host, task_id, turn) if turn is not None else None
+                if turn is None or (issued and issued[0]['node_id'] == node_id):
+                    ref, admitted = previous
+                    immutable = ('kind', 'target', 'capability', 'evidence_ids', 'why')
+                    if all(request.get(key) == admitted.get(key) for key in immutable):
+                        return dict(admitted=True, outcome='cc_requested', node_id=node_id,
+                                    request_id=ref, reused=True)
+                    found.append('RSI proposal replay conflicts with the admitted request')
+            if node.get('hold'):
+                found.append('The node already has an active hold')
+        known = catalog()
+        selected = selected_capsules(host, task_id, node_id)
+        available = known.keys() | selected.keys()
+        if isinstance(cc, str):
+            if kind in ('fix', 'revise') and cc not in available and not (proposal and proposal['mode'] == 'direct'):
+                found.append('a fix or revise names a target {cc, version?} from the capsule catalog')
+            elif kind == 'new' and cc in available:
+                found.append('a new capsule request names a target {cc} absent from the catalog')
+        owner, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)
         if node['state'] in {'done', 'cancelled', 'superseded'}:
             found.append(f'node {node_id} is {node["state"]}')
+        version, release = None, None
+        if not owner and not stale and not found and kind in ('fix', 'revise'):
+            version, release = _repair_target(host, task, graph, node, contracts, cc, known, selected)
+            if not release and proposal and proposal['mode'] == 'direct':
+                from jiuwenswarm.ccv2.ccv2 import Host
+                from . import cc_exact_patch
+                try:
+                    cc_exact_patch.profile_for(host, task_id, proposal)
+                    parent, _ = Host(host.home / 'ccstore').release(proposal['parent_release'])
+                    if parent['id'] != cc:
+                        raise ValueError('Enrolled parent belongs to a different capsule')
+                    version, release = parent['version'], proposal['parent_release']
+                except (ValueError, OSError) as exc:
+                    found.append(f'Cannot resolve the enrolled direct parent: {exc}')
+            elif not release:
+                raise ValueError(f'Cannot record the current release digest of capsule {cc}')
+            if proposal and proposal.get('parent_release') and proposal['parent_release'] != release:
+                found.append('RSI proposal parent differs from the current capsule release')
         problems = owner + stale + found
         now = time.time()
         if problems:
@@ -898,20 +944,30 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
                                               outcome='owner_decision_needed' if owner else 'stale' if stale else 'malformed',
                                               turn_id=turn.split('.')[0] if isinstance(turn, str) else None), now)
             return dict(admitted=False, node_id=node_id, problems=problems)
-        version, release = None, None
-        if kind in ('fix', 'revise'):
-            version, release = _repair_target(host, task, graph, node, contracts, cc, known, selected)
-            if not release:
-                raise ValueError(f'Cannot record the current release digest of capsule {cc}')
         row = host_record(host, task_id, CC_REQUEST_KIND, dict(
             node_id=node_id, kind=kind, target=target, capability=request.get('capability'),
             evidence_ids=request['evidence_ids'], why=request['why'], by=by, at=now,
             target_version=version, target_release=release, deadline=now + CC_REQUEST_DEADLINE_S,
+            **({'rsi_proposal_id': proposal['proposal_id']} if proposal else {}),
             turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
             limitations='A request for a capsule fix, revision or new capsule; the node waits for it.')
         if not node.get('hold'):
             _apply_patch(host, task_id, {'hold': [dict(node_id=node_id, reason=AWAITING_CC + row['obs_id'])]},
                          graph['rev'], 0, operator=True)
+        if proposal:
+            # Commit the queue item together with the hold, including provider/operator deliveries.
+            direct = proposal['mode'] == 'direct'
+            sent = dict(to='cc_factory', target='cc_factory', request_id=row['obs_id'], node_id=node_id,
+                        capsule=cc, queued=True, deadline=row['deadline'])
+            if direct or (not os.environ.get('FACTORY_CC_FACTORY', '').strip() and
+                          (cc_factory.request_intake(host, task_id, cc) or cc_proposal_intake.enabled(host, task_id, row))):
+                seconds = cc_factory.patch_launch_budget(host, task_id) if direct else cc_factory.launch_budget(host, task_id)
+                sent['deadline'] = min(row['deadline'], now + seconds)
+            else:
+                sent['forward_pending'] = True
+            host_record(host, task_id, 'cc_request_dispatch', sent, by='controller', module=MODULE,
+                        limitations='The admitted RSI proposal awaits Factory dispatch for this request.')
+            return dict(admitted=True, outcome='cc_requested', node_id=node_id, request_id=row['obs_id'], sent=sent)
     sent = _send_to_cc_factory(host, task_id, dict(row, request_id=row['obs_id']))
     return dict(admitted=True, outcome='cc_requested', node_id=node_id, request_id=row['obs_id'], sent=sent)
 
@@ -936,10 +992,12 @@ def _send_to_cc_factory(host, task_id, request):
         else:
             path = Path(host.home, 'CC_REQUESTS.md')
             head = [] if path.exists() else ['# Capsule requests (no CC factory configured: FACTORY_CC_FACTORY)', '']
-            with path.open('a', encoding='utf-8') as out:
-                out.write('\n'.join(head + [
-                    f"- **{task_id}/{request['node_id']}** {request['kind']} {cc}: {request['why']} "
-                    f"(request {request_id}; evidence {', '.join(request['evidence_ids'])})"]) + '\n')
+            marker = f"(request {request_id}; evidence {', '.join(request['evidence_ids'])})"
+            if not (request.get('rsi_proposal_id') and path.exists() and marker in path.read_text(encoding='utf-8')):
+                with path.open('a', encoding='utf-8') as out:
+                    out.write('\n'.join(head + [
+                        f"- **{task_id}/{request['node_id']}** {request['kind']} {cc}: {request['why']} "
+                        f"{marker}"]) + '\n')
             result['file'] = str(path)
             reason = f'awaiting capsule {cc}'
     except Exception as exc:  # preserve dispatch failures, including command parsing and operator file errors
@@ -958,6 +1016,22 @@ def open_cc_requests(store, task_id):
     host = _host(store)
     resolved = {v.get('request_id') for _, v, _ in _records(host, task_id, CC_RESOLVED_KIND)}
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, CC_REQUEST_KIND) if o not in resolved]
+
+
+def _forward_rsi_request(host, task_id, request):
+    """Claim a pending delivery. A dropped acknowledgement retries the same provider request ID."""
+    request_id = request['obs_id']
+    with host._transaction():
+        last = next((v for _, v, _ in reversed(_records(host, task_id, 'cc_request_dispatch'))
+                     if v['request_id'] == request_id), {})
+        now = time.time()
+        if not last.get('forward_pending') or last.get('forward_until', 0) > now:
+            return
+        if not any(row['obs_id'] == request_id for row in open_cc_requests(host, task_id)):
+            return
+        host_record(host, task_id, 'cc_request_dispatch', dict(last, forward_until=now + 65),
+                    by='controller', module=MODULE, limitations='A controller owns this bounded provider handoff.')
+    _send_to_cc_factory(host, task_id, dict(request, request_id=request_id))
 
 
 def pending_cc_wait(store, task_id):
@@ -1059,13 +1133,22 @@ def poll_cc_requests(store, task_id):
                 _pause_request(host, task_id, f'CC Factory {terminal["outcome"]} for request {request_id} '
                                f'(result {terminal["obs_id"]})')
                 continue
+            if dispatch and dispatch.get('forward_pending'):
+                _forward_rsi_request(host, task_id, request)
+                continue
             if dispatch and dispatch.get('queued') and not snapshot['job']:
                 try:
                     # RSI can consume a valid launch window by design. Its expiry
                     # may still leave time inside the enclosing request.
                     if not wait and snapshot['at'] >= dispatch.get('deadline', deadline):
                         raise ValueError('bounded launch window expired')
-                    cc_factory.launch_request(host, task_id, request_id, cc_factory.request_intake(host, task_id, cc))
+                    from .rsi_cc_requests import patch_proposal
+                    if patch_proposal(host, task_id, request):
+                        cc_factory.launch_patch_request(host, task_id, request_id)
+                    elif entry := cc_factory.request_intake(host, task_id, cc):
+                        cc_factory.launch_request(host, task_id, request_id, entry)
+                    else:
+                        cc_factory.launch_proposal_request(host, task_id, request_id)
                 except (ValueError, TypeError, OSError) as exc:
                     reason = f'CC Factory intake error for request {request_id}: {exc}'
                     host_record(host, task_id, 'cc_request_dispatch', dict(dispatch, queued=False,

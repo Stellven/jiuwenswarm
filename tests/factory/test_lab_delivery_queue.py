@@ -9,9 +9,9 @@ import time
 
 import pytest
 
-from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, build_summary, serve
+from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, build_summary, main, serve
 from jiuwenswarm.factory.lab_collect import collect_pending
-from jiuwenswarm.factory.lab_http import MailboxServer
+from jiuwenswarm.factory.lab_http import MailboxServer, RemoteError
 from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import ScopeDenied, Store
@@ -47,6 +47,19 @@ def send_candidate(manager, checkout, base, number, task_id, delivery, *, checks
     package = manager.compose(task_id, task, node_id='deliver-' + delivery)
     sent = manager.send(task_id, package['package_id'], delivery)
     return sent['request_id'], package['package_id'], source['subject']['identity']['head_tree']
+
+
+def test_fetched_source_recipe_matches_the_preflight_descriptor(repo, tmp_path, monkeypatch):
+    checkout, base = repo
+    mailbox = Mailbox(tmp_path / 'mailbox')
+    with Store(tmp_path / 'factory') as store:
+        store.create_task(dict(task_id='task-a', objective='Match the sealed recipe', contract_id='star-deepseek-v2'))
+        request, _, _ = send_candidate(LabManager(store, mailbox), checkout, base, 10, 'task-a', 'candidate')
+        package = mailbox.package(request)
+        package['subjects']['cache']['payload']['recipe'] = 'llama-server-cpu'
+        monkeypatch.setattr(mailbox, 'package', lambda _: package)
+        with pytest.raises(MailboxError, match='not the sealed recipe'):
+            LabAgent(mailbox).fetch(request)
 
 
 def command_fixture(tmp_path):
@@ -167,6 +180,105 @@ def test_busy_lab_queues_source_candidates_and_resumes_in_receipt_order(tmp_path
             report = manager.report(task_id, request_id)
             assert report['valid'], report['problems']
             assert store.artifact_bytes(task_id, report['report']['files'][0]['artifact_id']).decode() == head_tree
+
+
+def test_preflight_holds_until_operator_releases_and_preserves_other_deliveries(tmp_path, repo, monkeypatch):
+    checkout, base = repo
+    adapter = command_fixture(tmp_path)
+    monkeypatch.setenv('FACTORY_LAB_BUILD_CACHE', str(tmp_path / 'build'))
+    monkeypatch.setenv('FACTORY_LAB_CACHE', str(tmp_path / 'cli-cache'))
+    monkeypatch.setenv('FACTORY_LAB_PROFILE', 'stale-environment-profile')
+    preflight = tmp_path / 'preflight.py'
+    preflight.write_text('''import json, os, sys
+from pathlib import Path
+
+root, package = map(Path, sys.argv[1:])
+assert os.environ['FACTORY_LAB_PROFILE'] == 'spark-gb10'
+delivery = json.loads(package.read_text())['lab_task']['lab_task_id']
+with (root / 'preflights').open('a') as log:
+    print(delivery, file=log)
+if delivery == 'native' and not (root / 'model-ready').exists():
+    print('model_not_staged: Stage the configured model')
+    sys.exit(3)
+''')
+    hook = shlex.join([sys.executable, str(preflight), str(tmp_path), '{package}'])
+    with receiver(tmp_path / 'mailbox') as port, Store(tmp_path / 'factory') as store:
+        url = f'http://127.0.0.1:{port}'
+        lab = remote(url, LAB, tmp_path, 'lab')
+        factory = remote(url, FACTORY, tmp_path, 'factory')
+        manager = LabManager(store, factory)
+        store.create_task(dict(task_id='task', objective='Run staged inputs', contract_id='star-deepseek-v2'))
+        native, manual, other = [send_candidate(manager, checkout, base, n, 'task', name)[0]
+                                 for n, name in enumerate(('native', 'manual', 'other'), start=11)]
+        original = factory.delivery_queue()[0]
+        lab.set_delivery_readiness(manual, False, 'Awaiting operator approval')
+
+        def poll():
+            assert main(['--mailbox', url, '--token', LAB, '--state', str(tmp_path / 'worker'),
+                         '--lab', 'spark-worker', '--profile', 'spark-gb10', 'serve', '--adapter', 'command',
+                         '--command', adapter.command, '--build-sources', '--preflight-command', hook, '--once']) == 0
+
+        poll()
+        held = factory.delivery_queue()[0]
+        assert held == dict(original, readiness='waiting_prep',
+                            reason='Target configuration: model_not_staged: Stage the configured model')
+        assert [message['type'] for message in lab.thread(native)['messages']] == ['request']
+        assert not (tmp_path / 'executed').exists()
+        (tmp_path / 'model-ready').touch()
+        poll()
+        assert lab.thread(other)['state'] == 'accepted'
+        assert factory.delivery_queue()[0] == held
+        assert factory.delivery_queue()[1]['reason'] == 'Awaiting operator approval'
+
+        lab.set_delivery_readiness(native, True)
+        poll()  # Finish the accepted request before considering a new claim.
+        poll()
+        assert lab.thread(native)['state'] == 'accepted'
+        assert factory.delivery_queue()[0]['receipt_sequence'] == original['receipt_sequence']
+        poll()
+        assert lab.thread(native)['state'] == lab.thread(other)['state'] == 'reported'
+        assert lab.thread(manual)['state'] == 'requested'
+        assert (tmp_path / 'preflights').read_text().splitlines() == ['native', 'other', 'native']
+        assert (tmp_path / 'executed').read_text().splitlines() == ['other', 'native']
+
+
+@pytest.mark.parametrize(('preflight_code', 'legacy', 'reason'), [
+    ('sys.exit(3)', True, 'Target configuration: Lab preflight reports an unavailable prerequisite'),
+    ('print("private stdout"); sys.exit(2)', False, 'Target configuration: Lab preflight command failed with exit status 2'),
+    ('import time; time.sleep(60)', False, 'Target configuration: Lab preflight command timed out'),
+])
+def test_preflight_failure_is_visible_without_exposing_command_diagnostics(
+        tmp_path, repo, monkeypatch, preflight_code, legacy, reason):
+    checkout, base = repo
+    mailbox = Mailbox(tmp_path / 'mailbox')
+    adapter = CommandAdapter('unused', tmp_path / 'work', preflight_command=shlex.join([
+        sys.executable, '-c', 'import sys; print("private diagnostic", file=sys.stderr); ' + preflight_code, '{package}',
+    ]))
+    adapter.preflight_timeout_s = 0.5
+    with Store(tmp_path / 'factory') as store:
+        manager = LabManager(store, mailbox, route='mailbox')
+        agent = LabAgent(mailbox, 'spark-worker', 'command', 'spark-gb10')
+        store.create_task(dict(task_id='task', objective='Check target configuration', contract_id='star-deepseek-v2'))
+        request = send_candidate(manager, checkout, base, 11, 'task', 'native')[0]
+        if legacy:
+            def no_queue():
+                raise NotImplementedError('Old mailbox has no queue endpoint')
+
+            def unsupported(*args):
+                raise RemoteError('Old mailbox has no readiness endpoint', status=404)
+
+            monkeypatch.setattr(mailbox, 'delivery_queue', no_queue)
+            monkeypatch.setattr(mailbox, 'set_delivery_readiness', unsupported)
+        serve(agent, adapter, once=True)
+        messages = mailbox.thread(request)['messages']
+        if legacy:
+            assert [message['type'] for message in messages] == ['request', 'failed']
+            assert messages[-1]['body']['reason'] == reason
+        else:
+            assert [message['type'] for message in messages] == ['request']
+            row = mailbox.delivery_queue()[0]
+            assert row['readiness'] == 'waiting_prep'
+            assert row['reason'] == reason
 
 
 def test_reports_return_to_original_deliveries_out_of_order(tmp_path, repo, monkeypatch):

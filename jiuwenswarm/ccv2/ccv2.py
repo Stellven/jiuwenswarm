@@ -802,6 +802,7 @@ class Host:
                 except (ValueError, UnicodeDecodeError) as e:
                     raise CCError('INVALID_OUTPUT' if process.returncode == 0 else 'PROCESS_FAILED', 'Expected one JSON result; inspect attempt logs') from e
                 require(isinstance(result, dict), 'INVALID_OUTPUT', 'Result must be one JSON object')
+                reported_error = result.get('outcome') == 'error'
                 if process.returncode != 0 and result.get('outcome') != 'error':
                     result = {'outcome': 'error', 'outputs': result.get('outputs', {}),
                               'error': {'code': 'PROCESS_FAILED', 'message': 'Process exited nonzero; retained valid available outputs'}}
@@ -812,6 +813,8 @@ class Host:
                 raise CCError('INVALID_OUTPUT', error.message) from error
             require(result['outcome'] in {'ok', 'partial', 'error'}, 'INVALID_OUTPUT', 'Unknown process outcome')
             if result['outcome'] == 'error':
+                if binding['kind'] in ('native', 'image') and reported_error:
+                    receipt['provenance']['operation_error'] = result.get('error', {}).get('code', 'TOOL_ERROR')
                 partial = result.get('outputs', {})
                 if isinstance(partial, dict):
                     for pname, value in partial.items():
