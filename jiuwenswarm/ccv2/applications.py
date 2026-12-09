@@ -90,6 +90,8 @@ class Applications:
         psutil = self.process_api()
         c, host = self.core, self.host
         declaration, bundle = host.release(release)
+        c.require(host.native_runner_for(release, name) is None, 'DENIED',
+                  'A container-qualified native operation cannot start a host service')
         c.require(name in c.service_entries(declaration), 'NOT_SERVED_CAPABILITY', name)
         c.require(isinstance(inputs, dict), 'INVALID_INPUT', 'Service setup inputs must be a port map')
         c.require(isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= 3600, 'INVALID_LIMIT', 'Startup timeout must be 0..3600 seconds')
