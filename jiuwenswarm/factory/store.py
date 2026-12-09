@@ -98,6 +98,10 @@ class Store:
             for table, (_, columns) in TABLES.items():
                 self._db.execute(f'CREATE TABLE IF NOT EXISTS {table} ({columns})')
             self._db.execute('CREATE TABLE IF NOT EXISTS builder_reuse_keys (task_id TEXT NOT NULL, idem_key TEXT NOT NULL, fingerprint TEXT NOT NULL, attempt_id TEXT NOT NULL, PRIMARY KEY(task_id, idem_key))')
+            self._db.execute(
+                'CREATE TABLE IF NOT EXISTS builder_reuse_order (task_id TEXT NOT NULL, idem_key TEXT NOT NULL, '
+                'after_attempt INTEGER NOT NULL, PRIMARY KEY(task_id, idem_key))'
+            )
             self._db.execute('CREATE INDEX IF NOT EXISTS idx_attempts_kind_fp_state ON attempts(kind, fingerprint, state)')
             self._db.execute(
                 'CREATE TABLE IF NOT EXISTS reuse_index ('

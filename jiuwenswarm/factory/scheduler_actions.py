@@ -170,13 +170,9 @@ def latest_failure(host, task_id, node):
     from .store import encoded
     generation = attempt_generation(host, task_id, node)
     binding = hashlib.sha256(encoded(generation).encode()).hexdigest()
-    task_build = host._db.execute(
-        '''SELECT * FROM attempts WHERE task_id=? AND kind='build'
-           AND json_extract(request,'$.node_id')=?
-           AND json_extract(request,'$.target')='x86-64-cpu'
-           AND json_extract(request,'$.dispatch_generation')=?
-           ORDER BY rowid DESC LIMIT 1''', (task_id, node['node_id'], binding),
-    ).fetchone()
+    from .builder import latest_native_submission
+
+    task_build = latest_native_submission(host, task_id, node['node_id'], binding)
     if task_build and task_build['state'] == 'failed':
         from .store import NotFound
 

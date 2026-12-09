@@ -68,6 +68,25 @@ def _build_cache_key(request):
     )
 
 
+def latest_native_submission(store, task_id, node_id, generation):
+    """Resolve the latest accepted native submission, including a new key reusing old work."""
+    row = store._db.execute(
+        """SELECT a.* FROM attempts AS a
+           LEFT JOIN (
+               SELECT r.task_id, r.attempt_id, o.after_attempt, o.rowid AS reuse_order
+               FROM builder_reuse_keys AS r JOIN builder_reuse_order AS o USING (task_id, idem_key)
+           ) AS alias ON alias.task_id=a.task_id AND alias.attempt_id=a.attempt_id
+           WHERE a.task_id=? AND a.kind='build'
+             AND json_extract(a.request,'$.node_id')=?
+             AND json_extract(a.request,'$.target')='x86-64-cpu'
+             AND json_extract(a.request,'$.dispatch_generation')=?
+           ORDER BY MAX(a.rowid, COALESCE(alias.after_attempt, 0)) DESC,
+                    alias.reuse_order DESC LIMIT 1""",
+        (task_id, node_id, generation),
+    ).fetchone()
+    return store._decode('attempts', row) if row is not None else None
+
+
 class Builder:
     def __init__(self, store, jobq_bin=JOBQ_BIN, jobq_dir=None):
         self.store = store
@@ -310,6 +329,12 @@ class Builder:
                         'INSERT OR REPLACE INTO builder_reuse_keys VALUES (?,?,?,?)',
                         (task_id, idem_key, fp, handle['attempt_id']),
                     )
+                    if request.get('dispatch_generation'):
+                        # Order aliases and new attempts using the same attempt-row watermark.
+                        host._db.execute(
+                            'INSERT INTO builder_reuse_order SELECT ?, ?, MAX(rowid) FROM attempts WHERE task_id=?',
+                            (task_id, idem_key, task_id),
+                        )
                 return handle
 
             if not keyed:

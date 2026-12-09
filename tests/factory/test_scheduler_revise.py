@@ -377,7 +377,9 @@ def test_only_the_scheduler_with_a_turn_acts_through_the_api(failing, monkeypatc
     assert dispatch(failing.scoped('rv'), 'rv', 'scheduler.revise', packet)['result']['admitted']
 
 
-def test_deepagent_scheduler_revises_from_native_compiler_diagnostic(store, tmp_path, worker, model_api):
+@pytest.mark.parametrize('reuse_successful_build', [False, True])
+def test_deepagent_scheduler_revises_from_native_compiler_diagnostic(
+        store, tmp_path, worker, model_api, reuse_successful_build):
     import platform
     import shutil
     import subprocess
@@ -407,25 +409,43 @@ def test_deepagent_scheduler_revises_from_native_compiler_diagnostic(store, tmp_
     checkout.mkdir()
     (checkout / 'CMakeLists.txt').write_text(
         'cmake_minimum_required(VERSION 3.16)\nproject(proof LANGUAGES CXX)\n'
+        'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")\n'
         'add_executable(llama-server main.cpp)\n')
-    (checkout / 'main.cpp').write_text('int main() { return missing_prefix_counter; }\n')
+    source = checkout / 'main.cpp'
+    source.write_text('int main() { return 0; }\n')
 
     def git(*args):
         return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
 
     git('init', '-q')
     git('add', '.')
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'failure')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'working')
     builder = Builder(failing)
     request = dict(target='x86-64-cpu', build_target='llama-server', delivery='native',
                    source=dict(path=str(checkout), commit=git('rev-parse', 'HEAD')), tag='factory/llamacpp:repair-fixture')
-    attempt = builder.submit('rv', request, 'broken', node_id='integrate')
-    worker()
+    if reuse_successful_build:
+        working = builder.submit('rv', request, 'working', node_id='integrate')
+        worker()
+        assert until(builder.jobs, working['attempt_id'], timeout=30)['state'] == 'succeeded'
+    source.write_text('int main() { return missing_prefix_counter; }\n')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qam', 'failure')
+    broken = dict(request, source=dict(request['source'], commit=git('rev-parse', 'HEAD')))
+    attempt = builder.submit('rv', broken, 'broken', node_id='integrate')
+    if not reuse_successful_build:
+        worker()
     aid = attempt['attempt_id']
     assert until(builder.jobs, aid, timeout=30)['state'] == 'failed'
     evidence = aid + ':build-result'
     assert 'missing_prefix_counter' in failing.read('rv', evidence)['error']['detail']
     assert scheduler_actions.latest_failure(failing, 'rv', node(failing))['obs_id'] == evidence
+
+    if reuse_successful_build:
+        git('checkout', '--detach', request['source']['commit'])
+        restored = builder.submit('rv', request, 'restored', node_id='integrate')
+        assert restored['attempt_id'] == working['attempt_id']
+        assert scheduler_actions.latest_failure(failing, 'rv', node(failing)) is None
+        assert builder.submit('rv', request, 'restored', node_id='integrate')['attempt_id'] == working['attempt_id']
+        return
 
     scripted, calls = model_api
 
