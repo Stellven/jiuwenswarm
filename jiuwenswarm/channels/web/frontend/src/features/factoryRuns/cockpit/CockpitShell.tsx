@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Pause, Play, RefreshCw, Search, Settings, SkipForward } from 'lucide-react';
+import { FileText, Layers, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CockpitKpiBar } from './CockpitKpiBar';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
+import { LineageInspectorModal } from './LineageInspectorModal';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
 import { LiveBenchmarkingPage } from './LiveBenchmarkingPage';
 import { RsiControlDeckPanel } from './RsiControlDeckPanel';
@@ -22,6 +23,7 @@ import {
   buildCockpitArtifact,
   capabilityBadgeMeta,
   deriveCompletedStep,
+  describeStepDetail,
   findMatchingLineage,
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
@@ -78,6 +80,10 @@ export function CockpitShell({
 
   const [traceQuery, setTraceQuery] = useState<string>(initialTrace);
   const [resolvedTraceLineage, setResolvedTraceLineage] = useState<CockpitLineage | null>(null);
+  const [lineageModalOpen, setLineageModalOpen] = useState<boolean>(false);
+  const [seamsPanelOpen, setSeamsPanelOpen] = useState<boolean>(false);
+  const [replayActive, setReplayActive] = useState<boolean>(false);
+  const [replaySpeed, setReplaySpeed] = useState<1 | 2>(1);
   const [selectedCycleIndex, setSelectedCycleIndex] = useState<number | null>(null);
   const [manualStep, setManualStep] = useState<number | null>(null);
   const [modalArtifact, setModalArtifact] = useState<CockpitArtifactPayload | null>(null);
@@ -137,14 +143,34 @@ export function CockpitShell({
     [traceQuery],
   );
 
-  const series = snapshot?.live_benchmark.series ?? [];
+  const series = useMemo(
+    () => snapshot?.live_benchmark.series ?? [],
+    [snapshot?.live_benchmark.series],
+  );
   const activeSeriesIndex = useMemo(() => {
     if (series.length === 0) return -1;
+    const q = traceQuery.trim().toLowerCase();
+    if (q) {
+      const hitIdx = series.findIndex((pt) =>
+        [
+          pt.generation_label,
+          pt.task_id,
+          pt.intent_run_id,
+          pt.plan_id,
+          pt.run_id,
+          pt.release_digest,
+          pt.lab_request_id,
+          pt.report_sha256,
+          pt.rsi_driver?.diagnosis_key,
+        ].some((v) => v && v.toLowerCase().includes(q)),
+      );
+      if (hitIdx >= 0) return hitIdx;
+    }
     if (selectedCycleIndex !== null && selectedCycleIndex >= 0 && selectedCycleIndex < series.length) {
       return selectedCycleIndex;
     }
     return series.length - 1;
-  }, [selectedCycleIndex, series.length]);
+  }, [selectedCycleIndex, series, traceQuery]);
 
   const selectedPoint: LiveBenchmarkPoint | null =
     activeSeriesIndex >= 0 ? series[activeSeriesIndex] : null;
@@ -163,27 +189,73 @@ export function CockpitShell({
   const activeStepObj = E2E_STEPS[activeStep] ?? E2E_STEPS[0];
 
   const handleStepNext = useCallback(() => {
+    setReplayActive(false);
     setManualStep((prev) => {
       const base = prev !== null ? prev : completedStep;
-      return (base + 1) % E2E_STEPS.length;
+      const next = (base + 1) % E2E_STEPS.length;
+      return next;
     });
   }, [completedStep]);
+
+  const handleToggleReplay = useCallback(() => {
+    if (replayActive) {
+      setReplayActive(false);
+      setManualStep(null);
+      setSelectedCycleIndex(null);
+      showToast('Exited REPLAY mode — resumed LIVE telemetry view');
+      return;
+    }
+    if (series.length === 0) {
+      showToast('No recorded benchmark cycles in backend yet to replay — keeping honest LIVE standby');
+      return;
+    }
+    setSelectedCycleIndex(0);
+    setManualStep(0);
+    setReplayActive(true);
+    showToast(`Started REPLAY across ${series.length} recorded cycle(s)`);
+  }, [replayActive, series.length, showToast]);
+
+  useEffect(() => {
+    if (!replayActive || series.length === 0) return undefined;
+    const intervalMs = replaySpeed === 2 ? 900 : 1800;
+    const timer = window.setInterval(() => {
+      setManualStep((prevStep) => {
+        const curStep = prevStep ?? 0;
+        if (curStep < E2E_STEPS.length - 1) {
+          return curStep + 1;
+        }
+        setSelectedCycleIndex((prevCycle) => {
+          const curCycle = prevCycle ?? 0;
+          return (curCycle + 1) % series.length;
+        });
+        return 0;
+      });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [replayActive, replaySpeed, series.length]);
 
   const handleTraceSubmit = useCallback(async () => {
     const ref = traceQuery.trim();
     if (!ref) {
       setResolvedTraceLineage(null);
+      setLineageModalOpen(false);
       return;
     }
     try {
       const chain = await cockpitApi.getLineage(ref);
       setResolvedTraceLineage(chain);
+      setLineageModalOpen(true);
       showToast(`Located cross-loop lineage ${chain.lineage_id}`);
     } catch {
       setResolvedTraceLineage(null);
-      showToast(`No exact lineage match for "${ref}" — highlighting local matches`);
+      if (selectedLineage) {
+        setLineageModalOpen(true);
+        showToast(`Showing closest local lineage match for "${ref}"`);
+      } else {
+        showToast(`No cross-loop lineage found in backend for "${ref}"`);
+      }
     }
-  }, [showToast, traceQuery]);
+  }, [selectedLineage, showToast, traceQuery]);
 
   const handleOpenArtifact = useCallback(
     (kind: CockpitArtifactKind, pointOverride?: LiveBenchmarkPoint) => {
@@ -225,7 +297,12 @@ export function CockpitShell({
       id: 'rsi',
       label: 'RSI',
       activeCls: 'active-rsi',
-      badge: pendingApprovals > 0 ? `${pendingApprovals} Pending` : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
+      badge:
+        pendingApprovals > 0
+          ? `${pendingApprovals} Pending`
+          : snapshot?.kpi.rsi.status === 'live'
+            ? 'Synced'
+            : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
       alert: pendingApprovals > 0,
     },
   ];
@@ -233,6 +310,8 @@ export function CockpitShell({
   const stepLoopColor = activeStepObj.loop === 0 ? '#2563eb' : activeStepObj.loop === 1 ? '#059669' : '#7c3aed';
   const labBadge = capabilityBadgeMeta(snapshot?.kpi.lab.status ?? 'degraded_offline');
   const rsiBadge = capabilityBadgeMeta(snapshot?.kpi.rsi.status ?? 'degraded_offline');
+  const backendSeams = snapshot?.backend_seams ?? [];
+  const wiredSeamCount = backendSeams.filter((s) => s.wired).length;
 
   return (
     <div className="sf-cockpit" data-testid="unified-cockpit-shell" data-appearance="light">
@@ -287,15 +366,23 @@ export function CockpitShell({
             />
           </div>
 
-          <div className="ck-sim-bar" title="Live Polling & E2E Step Inspector">
+          <div className="ck-sim-bar" title="Live Polling, Step Spotlight & Retained History Replay">
             <button
               type="button"
-              className={`ck-sim-btn ${!paused ? 'is-live' : ''}`}
-              onClick={togglePaused}
+              className={`ck-sim-btn ${!paused && !replayActive ? 'is-live' : ''}`}
+              onClick={() => {
+                if (replayActive) {
+                  setReplayActive(false);
+                  setManualStep(null);
+                  setSelectedCycleIndex(null);
+                } else {
+                  togglePaused();
+                }
+              }}
               data-testid="cockpit-poll-toggle"
             >
-              {paused ? <Play size={11} aria-hidden /> : <Pause size={11} aria-hidden />}
-              <span>{paused ? 'Paused' : 'Live'}</span>
+              {paused || replayActive ? <Play size={11} aria-hidden /> : <Pause size={11} aria-hidden />}
+              <span>{replayActive ? 'Exit Replay' : paused ? 'Paused' : 'Live'}</span>
             </button>
             <button
               type="button"
@@ -309,6 +396,39 @@ export function CockpitShell({
             </button>
             <button
               type="button"
+              className={`ck-sim-btn ${replayActive ? 'is-replay' : ''}`}
+              onClick={handleToggleReplay}
+              title="Replay retained real benchmark cycles step-by-step"
+              data-testid="cockpit-replay-btn"
+            >
+              <RotateCcw size={11} aria-hidden />
+              <span>{replayActive ? 'Replaying' : 'Replay'}</span>
+            </button>
+            {replayActive && (
+              <button
+                type="button"
+                className="ck-sim-btn"
+                onClick={() => setReplaySpeed((s) => (s === 1 ? 2 : 1))}
+                title="Toggle replay speed"
+                data-testid="cockpit-replay-speed"
+              >
+                <span>{replaySpeed}×</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="ck-sim-btn"
+              onClick={() => setSeamsPanelOpen((v) => !v)}
+              title="Inspect Backend Seam Wiring & Pending Contracts"
+              data-testid="cockpit-seams-toggle"
+            >
+              <Layers size={11} aria-hidden />
+              <span>
+                Seams {backendSeams.length > 0 ? `${wiredSeamCount}/${backendSeams.length}` : ''}
+              </span>
+            </button>
+            <button
+              type="button"
               className="ck-sim-btn"
               onClick={() => void refresh()}
               title="Refresh snapshot immediately"
@@ -319,12 +439,17 @@ export function CockpitShell({
           </div>
 
           <span
-            className={`ck-live-pill ${allLive ? '' : 'is-degraded'}`}
-            title={`Polling every ${(pollIntervalMs / 1000).toFixed(1)}s`}
+            className={`ck-live-pill ${replayActive ? 'is-replay' : allLive ? '' : 'is-degraded'}`}
+            title={
+              replayActive
+                ? `REPLAYING retained history (${replaySpeed}x) — click Exit Replay for live view`
+                : `Polling every ${(pollIntervalMs / 1000).toFixed(1)}s`
+            }
             data-testid="cockpit-heartbeat"
           >
             <span className="ck-pulse-dot" />
             <span className="ck-mono">
+              {replayActive ? 'REPLAY · ' : ''}
               {selectedPoint?.generation_label ?? 'Standby'} · {activeStep + 1}/8
             </span>
           </span>
@@ -541,6 +666,134 @@ export function CockpitShell({
               </div>
             )}
 
+            {/* Collapsible Backend Seam & Pending Contract Matrix */}
+            {seamsPanelOpen && backendSeams.length > 0 && (
+              <div className="ck-card" data-testid="cockpit-backend-seams-panel">
+                <div className="ck-card-title" style={{ flexWrap: 'wrap' }}>
+                  <span>
+                    3-Loop Backend Seam Wiring &amp; Pending Contract Matrix ({wiredSeamCount}/{backendSeams.length} Connected)
+                  </span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="ck-pill ck-pill-muted">
+                      Zero invasive edits · Unwired seams left empty &amp; explicitly marked
+                    </span>
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      style={{ padding: '3px 9px', fontSize: 11 }}
+                      onClick={() => setSeamsPanelOpen(false)}
+                    >
+                      ✕ Hide
+                    </button>
+                  </div>
+                </div>
+                <div className="ck-seam-grid">
+                  {backendSeams.map((seam) => {
+                    const meta = capabilityBadgeMeta(seam.status);
+                    const loopTag =
+                      seam.loop === 'factory' ? 'LOOP 1 · FACTORY' : seam.loop === 'lab' ? 'LOOP 2 · LAB' : 'LOOP 3 · RSI';
+                    return (
+                      <div
+                        key={seam.id}
+                        className={`ck-seam-item ${seam.wired ? '' : 'is-pending'}`}
+                        data-testid={`backend-seam-${seam.id}`}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 9.5, fontWeight: 800, color: '#64748b' }}>{loopTag}</span>
+                          <span className={`ck-pill ${meta.pillClass}`} style={{ padding: '1px 7px', fontSize: 9.5 }}>
+                            {seam.wired ? meta.label : `PENDING · ${meta.label}`}
+                          </span>
+                        </div>
+                        <strong style={{ color: '#0f172a', fontSize: 12 }}>{seam.title}</strong>
+                        <code className="ck-mono" style={{ fontSize: 10, color: '#334155', wordBreak: 'break-all' }}>
+                          {seam.endpoint}
+                        </code>
+                        <span style={{ color: '#475569', lineHeight: 1.4 }}>{seam.note}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Step Focus Spotlight Banner (when stepping or replaying) */}
+            {(manualStep !== null || replayActive) && (
+              <div
+                className={`ck-step-focus-banner loop-${activeStepObj.loop}`}
+                data-testid="cockpit-step-focus-banner"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0, flexWrap: 'wrap' }}>
+                  {replayActive && (
+                    <span className="ck-pill ck-pill-amber">REPLAY HISTORY</span>
+                  )}
+                  <span
+                    className={`ck-pill ${
+                      activeStepObj.loop === 0 ? 'ck-pill-l1' : activeStepObj.loop === 1 ? 'ck-pill-l2' : 'ck-pill-l3'
+                    }`}
+                  >
+                    ● {selectedPoint?.generation_label ?? 'Standby'} · {activeStepObj.title}
+                  </span>
+                  <span style={{ fontSize: 11.5, color: '#334155' }}>
+                    {describeStepDetail(activeStep, selectedPoint, selectedLineage, snapshot)}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className={`ck-src-btn ${
+                      activeStepObj.loop === 1 ? 'ck-src-btn-l2' : activeStepObj.loop === 2 ? 'ck-src-btn-l3' : ''
+                    }`}
+                    style={{ padding: '4px 9px' }}
+                    onClick={() => handleOpenArtifact(activeStepObj.artifactKind)}
+                  >
+                    <FileText size={10} aria-hidden />
+                    <span>{activeStepObj.artifactLabel}</span>
+                  </button>
+                  {tab !== activeStepObj.tab && (
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      style={{ padding: '4px 9px', fontSize: 11 }}
+                      onClick={() => navigate(activeStepObj.tab, activeStepObj.sub)}
+                    >
+                      Inspect {activeStepObj.short} →
+                    </button>
+                  )}
+                  {tab !== 'overview' && (
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      style={{ padding: '4px 9px', fontSize: 11 }}
+                      onClick={() => navigate('overview')}
+                    >
+                      Overview
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`ck-btn ${
+                      activeStepObj.loop === 0 ? 'ck-btn-l1' : activeStepObj.loop === 1 ? 'ck-btn-l2' : 'ck-btn-l3'
+                    }`}
+                    style={{ padding: '4px 10px', fontSize: 11 }}
+                    onClick={handleStepNext}
+                  >
+                    Next Step ⏭
+                  </button>
+                  <button
+                    type="button"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '4px 8px', fontSize: 11 }}
+                    onClick={() => {
+                      setReplayActive(false);
+                      setManualStep(null);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
+
             {loading && !snapshot ? (
               <div className="ck-card" style={{ textAlign: 'center', padding: 36, color: '#64748b' }}>
                 Loading unified 3-Loop Cockpit telemetry…
@@ -647,6 +900,13 @@ export function CockpitShell({
       )}
 
       <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} onNotify={showToast} />
+      <LineageInspectorModal
+        lineage={resolvedTraceLineage ?? selectedLineage}
+        query={traceQuery}
+        open={lineageModalOpen}
+        onClose={() => setLineageModalOpen(false)}
+        onNavigate={navigate}
+      />
       {toast && <div className="ck-toast">{toast}</div>}
     </div>
   );

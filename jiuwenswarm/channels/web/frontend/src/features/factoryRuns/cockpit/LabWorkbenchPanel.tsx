@@ -85,6 +85,13 @@ export function LabWorkbenchPanel({
   const totalDiags = requests.reduce((sum, r) => sum + (r.diagnosis_count ?? 0), 0);
   const latestDiagReq = requests.find((r) => (r.diagnosis_count ?? 0) > 0) ?? null;
 
+  const gwCaps = labLoop?.gateway_capabilities;
+  const targets = labLoop?.targets ?? [];
+  const primaryTarget = targets[0] ?? null;
+  const displayTargetId = activeRequest?.target_id ?? activeRequest?.accepted_by ?? primaryTarget?.target_id ?? null;
+  const displayHardware = activeRequest?.hardware ?? primaryTarget?.hardware ?? activeRequest?.accepted_profile ?? null;
+  const measIndex = labLoop?.measurement_index;
+
   const openCustodyDrawer = (reqId?: string | null) => {
     const target = reqId ?? activeRequest?.request_id ?? null;
     if (!target) {
@@ -111,6 +118,16 @@ export function LabWorkbenchPanel({
         </div>
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        {displayTargetId ? (
+          <span className="ck-pill ck-pill-l2 ck-mono" data-testid="lab-target-pill">
+            target: {displayTargetId}
+            {displayHardware ? ` · hw: ${displayHardware}` : ''}
+          </span>
+        ) : (
+          <span className="ck-pill ck-pill-amber ck-mono" data-testid="lab-target-pending-pill">
+            target: unadvertised (pending :19220 /v1/targets)
+          </span>
+        )}
         <span className={`ck-pill ${labBadge.pillClass}`}>
           {labLoop?.source ?? 'offline'} · {labBadge.label}
         </span>
@@ -138,9 +155,13 @@ export function LabWorkbenchPanel({
     >
       <div>
         <div className="ck-card-title">
-          <span>Tier 2 · Lab Manager (Sealing, Mailbox &amp; Custody)</span>
+          <span>Tier 2 · Lab Manager (Gateway, Queue, Index &amp; Custody)</span>
           <span className={`ck-pill ${labBadge.pillClass}`}>
-            {labLoop?.source === 'lab_http' ? 'HTTP :8790 LIVE' : labBadge.label}
+            {labLoop?.source === 'lab_loop_gateway'
+              ? 'HTTP :19220 LIVE'
+              : labLoop?.source === 'lab_http'
+                ? 'HTTP :8790 LIVE'
+                : labBadge.label}
           </span>
         </div>
 
@@ -170,9 +191,9 @@ export function LabWorkbenchPanel({
             <thead>
               <tr>
                 <th>Request ID</th>
-                <th>State</th>
-                <th>Package &amp; Verify</th>
-                <th>Custody</th>
+                <th>Outcome</th>
+                <th>Report Integrity</th>
+                <th>Investigations &amp; Custody</th>
               </tr>
             </thead>
             <tbody>
@@ -187,6 +208,10 @@ export function LabWorkbenchPanel({
                   const pt = pointsByReqId.get(item.request_id) ?? null;
                   const blocked = isLabRequestBlocked(item, pt);
                   const isSel = activeRequest?.request_id === item.request_id;
+                  const outcomeLabel =
+                    item.outcome ??
+                    (blocked && item.state === 'reported' ? 'failed' : item.state === 'reported' ? 'completed' : item.state);
+                  const rptValid = item.report_valid ?? item.valid;
                   return (
                     <tr
                       key={item.request_id}
@@ -203,28 +228,39 @@ export function LabWorkbenchPanel({
                         </span>
                       </td>
                       <td>
-                        <span className={`ck-pill ${blocked ? 'ck-pill-danger' : item.state === 'reported' ? 'ck-pill-l2' : 'ck-pill-amber'}`}>
-                          {blocked && item.state === 'reported' ? 'blocked' : item.state}
+                        <span
+                          className={`ck-pill ${
+                            blocked || outcomeLabel === 'failed'
+                              ? 'ck-pill-danger'
+                              : item.state === 'reported'
+                                ? 'ck-pill-l2'
+                                : 'ck-pill-amber'
+                          }`}
+                        >
+                          {outcomeLabel}
                         </span>
                       </td>
                       <td>
                         <span
                           style={{
-                            color: item.manager_verified === false || blocked ? '#dc2626' : '#047857',
+                            color: item.manager_verified === false || rptValid === false ? '#dc2626' : '#047857',
                             fontWeight: 700,
                             fontSize: 11.5,
                           }}
                         >
                           {item.manager_verified === false
-                            ? '✗ Invalid Msg'
-                            : blocked
-                              ? '✗ Guard Failed'
-                              : item.manager_verified
-                                ? '✓ Sealed & Verified'
-                                : 'Staging'}
+                            ? '✗ Invalid Envelope'
+                            : rptValid === true
+                              ? '✓ report_valid: true'
+                              : rptValid === false
+                                ? '✗ report_valid: false'
+                                : item.manager_verified
+                                  ? '✓ Envelope Bound (unverified)'
+                                  : 'Staging'}
                         </span>
                         <br />
                         <span className="ck-mono" style={{ fontSize: 9.5, color: '#64748b' }}>
+                          {item.checks_summary ? `${item.checks_summary} · ` : ''}
                           {shortSha(item.report_sha256 ?? item.release_digest, 14)}
                         </span>
                       </td>
@@ -252,7 +288,19 @@ export function LabWorkbenchPanel({
                           }}
                         >
                           <FileText size={10} aria-hidden />
-                          <span>Mailbox</span>
+                          <span>Queue</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ck-src-btn ck-src-btn-l2"
+                          style={{ marginLeft: 4 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenArtifact('lab_report', pt ?? undefined);
+                          }}
+                        >
+                          <FileText size={10} aria-hidden />
+                          <span>report.json</span>
                         </button>
                       </td>
                     </tr>
@@ -264,19 +312,58 @@ export function LabWorkbenchPanel({
         </div>
       </div>
 
-      <div
-        style={{
-          marginTop: 10,
-          background: '#f8fafc',
-          border: '1px solid #e2e8f0',
-          borderRadius: 8,
-          padding: '9px 11px',
-          fontSize: 11,
-          color: '#475569',
-        }}
-      >
-        <strong>Protocol Integrity:</strong> Append-only mailbox ({totalMessages} messages · {totalOpenQuestions} open
-        questions · {totalInvalid} invalid envelopes); offline custody verified via <code>lab_report_custody</code>.
+      <div className="ck-grid-2" style={{ marginTop: 10, gap: 10 }}>
+        <div
+          style={{
+            background: '#f8fafc',
+            border: '1px solid #e2e8f0',
+            borderRadius: 8,
+            padding: '8px 10px',
+            fontSize: 10.8,
+            color: '#475569',
+          }}
+          data-testid="lab-gateway-seams"
+        >
+          <strong style={{ color: '#0f172a' }}>Gateway APIs (:19220 / :8790 Seam Status)</strong>
+          <div className="ck-mono" style={{ fontSize: 9.8, marginTop: 3, lineHeight: 1.55 }}>
+            {(
+              [
+                ['/v1/requests', gwCaps?.requests],
+                ['/v1/queue', gwCaps?.queue],
+                ['/v1/targets', gwCaps?.targets],
+                ['/v1/measurements', gwCaps?.measurements],
+                ['/v1/runs', gwCaps?.runs],
+                ['/v1/retries', gwCaps?.retries],
+              ] as const
+            ).map(([ep, ok], idx) => (
+              <span key={ep} style={{ color: ok ? '#047857' : '#94a3b8', marginRight: 7 }}>
+                {idx > 0 ? '· ' : ''}
+                {ok ? '✓' : '○'} {ep}
+              </span>
+            ))}
+          </div>
+          <div style={{ fontSize: 10, color: '#64748b', marginTop: 2 }}>
+            Mailbox: {totalMessages} msgs · {totalOpenQuestions} open q · {totalInvalid} invalid
+          </div>
+        </div>
+
+        <div
+          style={{
+            background: '#f5f3ff',
+            border: '1px solid #ddd6fe',
+            borderRadius: 8,
+            padding: '8px 10px',
+            fontSize: 10.8,
+          }}
+        >
+          <strong style={{ color: '#4c1d95' }}>Measurement Index &amp; Investigation Dispatch</strong>
+          <div style={{ color: '#6d28d9', marginTop: 2, lineHeight: 1.45 }}>
+            {measIndex?.available
+              ? `SQLite index LIVE (${measIndex.measured_row_count} measured rows; simulated/null excluded). `
+              : 'SQLite /v1/measurements pending (:19220 unadvertised — reading direct report.json). '}
+            Diagnoses: <span className="ck-mono">{totalDiags}</span>.
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -289,9 +376,9 @@ export function LabWorkbenchPanel({
     >
       <div>
         <div className="ck-card-title">
-          <span>Tier 2 · Lab Agent (Admission, Spark Runs &amp; RSI Diag Trigger)</span>
+          <span>Tier 2 · Lab Agent (--preflight, Execution, Teardown &amp; Sealing)</span>
           <span className="ck-pill ck-pill-l2 ck-mono">
-            {activeRequest?.accepted_by ?? (snapshot?.kpi.lab.online_devices ? 'spark-agent online' : 'standby')}
+            {displayTargetId ?? (snapshot?.kpi.lab.online_devices ? 'spark-agent online' : 'standby')}
           </span>
         </div>
 
@@ -299,11 +386,11 @@ export function LabWorkbenchPanel({
           <table className="ck-table">
             <thead>
               <tr>
-                <th>Run / Agent</th>
-                <th>Admission</th>
-                <th>Roofline Score</th>
-                <th>Peak Mem</th>
-                <th>Verdict / RSI</th>
+                <th>Generation / Target</th>
+                <th>Preflight / Admit</th>
+                <th>Roofline</th>
+                <th>Peak Mem (cgroup)</th>
+                <th>Outcome &amp; Custody</th>
               </tr>
             </thead>
             <tbody>
@@ -321,6 +408,8 @@ export function LabWorkbenchPanel({
                   const composite = pt?.measured ? pt.composite_pct : null;
                   const memDim = pt?.dimensions.mem;
                   const diagCount = item.diagnosis_count ?? 0;
+                  const outcomeLabel =
+                    item.outcome ?? (blocked && item.state === 'reported' ? 'failed' : item.state === 'reported' ? 'completed' : item.state);
 
                   return (
                     <tr
@@ -332,13 +421,13 @@ export function LabWorkbenchPanel({
                       <td>
                         <strong>{pt?.generation_label ?? shortSha(item.request_id, 12)}</strong>
                         <br />
-                        <span className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
-                          {item.accepted_by ?? 'unclaimed'}
+                        <span className="ck-mono" style={{ fontSize: 9.5, color: '#64748b' }}>
+                          {item.hardware ? `hw: ${item.hardware}` : item.accepted_by ?? 'target unadvertised'}
                         </span>
                       </td>
                       <td>
                         {item.admission_ok === true ? (
-                          <span style={{ color: '#047857', fontWeight: 700 }}>✓ admit</span>
+                          <span style={{ color: '#047857', fontWeight: 700 }}>✓ preflight · admit</span>
                         ) : item.admission_ok === false ? (
                           <span style={{ color: '#dc2626', fontWeight: 700 }}>✗ denied</span>
                         ) : (
@@ -375,8 +464,8 @@ export function LabWorkbenchPanel({
                         {memDim?.measured ? memDim.raw_display : 'N/A'}
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
-                        <span className={`ck-pill ${blocked ? 'ck-pill-danger' : item.state === 'reported' ? 'ck-pill-l2' : 'ck-pill-amber'}`}>
-                          {blocked ? 'BLOCKED' : item.state === 'reported' ? 'PASS' : item.state.toUpperCase()}
+                        <span className={`ck-pill ${blocked || outcomeLabel === 'failed' ? 'ck-pill-danger' : item.state === 'reported' ? 'ck-pill-l2' : 'ck-pill-amber'}`}>
+                          {outcomeLabel}
                         </span>
                         {diagCount > 0 && (
                           <button
@@ -404,11 +493,11 @@ export function LabWorkbenchPanel({
 
       <div className="ck-grid-2" style={{ marginTop: 10, gap: 10 }}>
         <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 8, padding: '9px 11px', fontSize: 11 }}>
-          <strong style={{ color: '#065f46' }}>Hard Guard Enforcement</strong>
+          <strong style={{ color: '#065f46' }}>Agent Execution Boundary (cgroup v2 · memory_pool: null · swap=0)</strong>
           <div style={{ color: '#047857', marginTop: 2 }}>
             {blockedCount > 0
-              ? `${blockedCount} candidate build(s) exceeded hard hardware guards and were blocked from promotion.`
-              : 'All reported hardware runs satisfied cgroup memory & swap=0 isolation guards.'}
+              ? `${blockedCount} build(s) failed hard guard: sealed evidence retains report_valid: true with outcome: failed.`
+              : 'Owns --preflight, pack verification, cgroup v2 zero-swap execution, teardown & sealing report.json + measurement-record.json.'}
           </div>
         </div>
         <div
@@ -446,8 +535,29 @@ export function LabWorkbenchPanel({
           {activePoint ? ` · ${activePoint.generation_label}` : ''})
         </span>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span className={`ck-pill ${activeRequest?.valid === false ? 'ck-pill-danger' : 'ck-pill-l2'}`}>
-            valid: {activeRequest?.valid === null || activeRequest?.valid === undefined ? 'unverified' : String(activeRequest.valid)}
+          <span
+            className={`ck-pill ${
+              (activeRequest?.report_valid ?? activeRequest?.valid) === false ? 'ck-pill-danger' : 'ck-pill-l2'
+            }`}
+          >
+            report_valid:{' '}
+            {(activeRequest?.report_valid ?? activeRequest?.valid) === null ||
+            (activeRequest?.report_valid ?? activeRequest?.valid) === undefined
+              ? 'unverified'
+              : String(activeRequest?.report_valid ?? activeRequest?.valid)}
+          </span>
+          <span
+            className={`ck-pill ${
+              activeRequest && isLabRequestBlocked(activeRequest, activePoint) ? 'ck-pill-danger' : 'ck-pill-l2'
+            }`}
+          >
+            outcome:{' '}
+            {activeRequest?.outcome ??
+              (activeRequest && isLabRequestBlocked(activeRequest, activePoint)
+                ? 'failed'
+                : activeRequest?.state === 'reported'
+                  ? 'completed'
+                  : activeRequest?.state ?? 'standby')}
           </span>
           <button
             type="button"
@@ -490,12 +600,12 @@ export function LabWorkbenchPanel({
         <table className="ck-table">
           <thead>
             <tr>
-              <th>Metric (Contract Direction)</th>
-              <th>Condition</th>
-              <th>Reference Arm (Stock)</th>
+              <th>Metric (unified_metric · timing_source)</th>
+              <th>Boundary</th>
+              <th>Reference Arm</th>
               <th>Candidate Arm</th>
               <th>Roofline %</th>
-              <th>Verdict</th>
+              <th>Check Verdict</th>
             </tr>
           </thead>
           <tbody>

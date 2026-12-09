@@ -187,6 +187,27 @@ def _bound_mailbox_thread(request_id, package, messages, invalid):
     return lab_mailbox.fold(request_id, matched, problems)
 
 
+def _summarize_report_checks(report_body: dict[str, Any] | None) -> str | None:
+    if not isinstance(report_body, dict):
+        return None
+    checks = report_body.get('checks')
+    if isinstance(checks, dict) and checks:
+        failed = [str(k) for k, v in checks.items() if v is False or str(v).strip().lower() in {'fail', 'failed'}]
+        return f'checks[{failed[0]}]: fail' if failed else 'checks: all pass'
+    if isinstance(checks, list) and checks:
+        failed_ids: list[str] = []
+        for item in checks:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get('id') or item.get('name') or item.get('check') or 'check')
+            passed = item.get('passed')
+            verdict = str(item.get('verdict') or item.get('outcome') or '').strip().lower()
+            if passed is False or verdict in {'fail', 'failed', 'error', 'blocked'}:
+                failed_ids.append(cid)
+        return f'checks[{failed_ids[0]}]: fail' if failed_ids else 'checks: all pass'
+    return None
+
+
 def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
@@ -198,7 +219,7 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
             if v is not None:
                 metrics[str(k)] = v
 
-    for mem_key in ('cgroup_peak_memory_bytes', 'peak_memory_bytes', 'sampled_peak_memory_bytes'):
+    for mem_key in ('cgroup_peak_memory_bytes', 'peak_memory_bytes', 'sampled_peak_memory_bytes', 'cgroup_peak_memory_gib'):
         if report_body.get(mem_key) is not None and mem_key not in metrics:
             metrics[mem_key] = report_body[mem_key]
 
@@ -213,25 +234,37 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
                 continue
             cname = item.get('name') or item.get('check') or item.get('id')
             if cname and str(cname) not in metrics:
-                if 'passed' in item:
+                if 'passed' in item and item['passed'] is not None:
                     metrics[str(cname)] = bool(item['passed'])
-                elif 'value' in item:
+                elif isinstance(item.get('verdict'), str) and item['verdict'].strip():
+                    metrics[str(cname)] = item['verdict'].strip()
+                elif item.get('value') is not None:
                     metrics[str(cname)] = item['value']
 
-    candidate_arms = {'candidate', 'patched', 'new', 'experiment', 'target'}
+    candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target'}
+    safe_unified_terms = {'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time'}
     for row in report_body.get('results') or []:
         if not isinstance(row, dict):
             continue
-        name = row.get('metric') or row.get('name')
+        m_status = row.get('measurement_status')
+        if m_status is not None and str(m_status).strip().lower() != 'measured':
+            # Honesty boundary: simulated / missing / not_run rows must never emit 0 or fabricated values
+            continue
+        val = row.get('value')
+        if val is None:
+            continue
+        name = row.get('metric') or row.get('name') or row.get('id')
         if not name:
             continue
         arm = row.get('arm')
-        val = row.get('value')
         key = f'{arm}:{name}' if arm else str(name)
         metrics[key] = val
         arm_l = str(arm or '').strip().lower()
         if arm_l in candidate_arms or str(name) not in metrics:
             metrics[str(name)] = val
+        unified = str(row.get('unified_metric') or '').strip()
+        if unified in safe_unified_terms and (arm_l in candidate_arms or not arm_l or unified not in metrics):
+            metrics[unified] = val
     return metrics
 
 
@@ -383,18 +416,31 @@ class FactoryLoopAdapter:
                         candidate_id = _source_candidate(sealed)
                         terminal_state = _bound_terminal_state(rid, req_obs.get(rid), terminal_entry)
                 report_sha256 = rp.get('report_sha256')
-                if not report_sha256 and rp:
+                stored_body: dict[str, Any] = {}
+                if rp:
                     try:
                         env_bytes = store.artifact_bytes(task_id, f'{rid}:report.json')
                         env = json.loads(env_bytes.decode('utf-8'))
                         body = env.get('body') if isinstance(env, dict) else None
                         if isinstance(body, dict):
-                            report_sha256 = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
+                            stored_body = body
+                            if not report_sha256:
+                                report_sha256 = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
                     except Exception:  # noqa: BLE001
-                        report_sha256 = None
+                        if not report_sha256:
+                            report_sha256 = None
                 state = 'reported' if rp else terminal_state or str(rq.get('state') or 'requested')
                 latest = rp_entry or (terminal_entry if terminal_state else None) or req_obs.get(rid) or {}
                 ts = parse_timestamp(latest.get('created')) or parse_timestamp(meta.get('created_at'))
+                merged_rp_doc = {**stored_body, **rp} if stored_body else rp
+                rp_lab = merged_rp_doc.get('lab') if isinstance(merged_rp_doc.get('lab'), dict) else {}
+                rp_hw = merged_rp_doc.get('hardware')
+                rp_profile = rp_hw.get('profile') if isinstance(rp_hw, dict) else ((merged_rp_doc.get('setup') or {}).get('profile') if isinstance(merged_rp_doc.get('setup'), dict) else None)
+                rp_target = merged_rp_doc.get('target_id') or rp_lab.get('name') or merged_rp_doc.get('accepted_by')
+                rp_hw_label = (
+                    rp_hw if isinstance(rp_hw, str) and rp_hw.strip()
+                    else (f'{rp_target}/{rp_profile}' if rp_target and rp_profile else None)
+                )
                 stored_lab.append({
                     'request_id': rid,
                     'task_id': task_id,
@@ -406,25 +452,22 @@ class FactoryLoopAdapter:
                     'candidate_id': candidate_id,
                     'release_digest': rel_digest,
                     'state': state,
-                    'verdict': rp.get('verdict'),
+                    'outcome': stored_body.get('outcome') or rp.get('outcome'),
+                    'verdict': rp.get('verdict') or stored_body.get('verdict'),
                     'valid': rp.get('valid'),
+                    'report_valid': rp.get('valid') if rp.get('valid') is not None else stored_body.get('report_valid'),
                     'report_sha256': report_sha256,
-                    'metrics': _extract_metrics_from_report(rp),
+                    'checks_summary': _summarize_report_checks(merged_rp_doc),
+                    'metrics': _extract_metrics_from_report(merged_rp_doc),
                     'message_count': (1 if rq else 0) + (1 if rp else 0),
                     'open_questions': 0,
                     'invalid_count': 0,
                     'ignored_count': 0,
-                    'accepted_by': (
-                        (rp.get('lab') or {}).get('name')
-                        if isinstance(rp.get('lab'), dict)
-                        else rp.get('accepted_by')
-                    ),
-                    'accepted_profile': (
-                        (rp.get('hardware') or {}).get('profile')
-                        if isinstance(rp.get('hardware'), dict)
-                        else None
-                    ),
-                    'admission_ok': _admission_is_ok(rp.get('admission')),
+                    'accepted_by': str(rp_target) if rp_target else None,
+                    'target_id': str(rp_target) if rp_target else None,
+                    'hardware': rp_hw_label,
+                    'accepted_profile': rp_profile,
+                    'admission_ok': _admission_is_ok(merged_rp_doc.get('admission')),
                     'manager_verified': True if (rp or package_id) else None,
                     'diagnosis_count': 0,
                     'diagnosis_ids': [],
@@ -660,26 +703,43 @@ class LabBridgeAdapter:
             if report_body is not None else None
         )
         verdict = None
+        outcome = None
+        raw_report_valid = None
         if report_body is not None:
-            verdict = report_body.get('verdict') or report_body.get('outcome')
+            outcome = report_body.get('outcome')
+            verdict = report_body.get('verdict') or outcome
+            if isinstance(report_body.get('report_valid'), bool):
+                raw_report_valid = report_body['report_valid']
 
         accepted_msg = next((m for m in messages if m.get('type') == 'accepted'), None)
         accepted_body = accepted_msg.get('body') if isinstance(accepted_msg, dict) and isinstance(accepted_msg.get('body'), dict) else {}
         accepted_lab = accepted_body.get('lab') if isinstance(accepted_body.get('lab'), dict) else {}
         report_lab = report_body.get('lab') if isinstance(report_body, dict) and isinstance(report_body.get('lab'), dict) else {}
-        report_hw = report_body.get('hardware') if isinstance(report_body, dict) and isinstance(report_body.get('hardware'), dict) else {}
+        raw_hw = report_body.get('hardware') if isinstance(report_body, dict) else None
+        report_hw = raw_hw if isinstance(raw_hw, dict) else {}
+        target_id = (
+            (report_body.get('target_id') if isinstance(report_body, dict) else None)
+            or accepted_lab.get('name')
+            or report_lab.get('name')
+        )
         accepted_by = (
-            accepted_lab.get('name')
+            target_id
             or accepted_body.get('agent')
             or accepted_body.get('worker')
-            or report_lab.get('name')
             or report_hw.get('host')
             or (report_body.get('host') if isinstance(report_body, dict) else None)
         )
         accepted_profile = (
             accepted_lab.get('profile')
             or report_hw.get('profile')
+            or ((report_body.get('setup') or {}).get('profile') if isinstance(report_body, dict) and isinstance(report_body.get('setup'), dict) else None)
+            or (((pkg.get('contract') or {}).get('document') or {}).get('target') or {}).get('profile')
             or ((pkg.get('lab_task') or {}).get('constraints') or {}).get('lab_profile')
+        )
+        hardware_label = (
+            raw_hw.strip()
+            if isinstance(raw_hw, str) and raw_hw.strip()
+            else (f'{target_id}/{accepted_profile}' if target_id and accepted_profile else None)
         )
         admission_raw = (
             report_body.get('admission')
@@ -733,14 +793,19 @@ class LabBridgeAdapter:
             'invalid_count': invalid_count,
             'ignored_count': ignored_count,
             'accepted_by': str(accepted_by) if accepted_by else None,
+            'target_id': str(target_id) if target_id else None,
+            'hardware': str(hardware_label) if hardware_label else None,
             'accepted_profile': str(accepted_profile) if accepted_profile else None,
             'admission_ok': admission_ok,
             'manager_verified': manager_verified,
             'diagnosis_count': len(diag_messages),
             'diagnosis_ids': diagnosis_ids,
             'latest_diagnosis_question': latest_diag_question,
+            'outcome': str(outcome) if outcome else None,
             'verdict': verdict,
             'valid': None,
+            'report_valid': raw_report_valid,
+            'checks_summary': _summarize_report_checks(report_body),
             'report_sha256': report_sha256,
             'metrics': _extract_metrics_from_report(report_body),
             'updated_at': latest_ts,
@@ -749,7 +814,57 @@ class LabBridgeAdapter:
             'custody_available': custody_available,
         }
 
-    def _fetch_remote_requests(self, url: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def _normalize_gateway_targets(
+        self,
+        targets_body: dict[str, Any] | None,
+        health: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        raw_targets = (targets_body or {}).get('targets')
+        if isinstance(raw_targets, list):
+            for entry in raw_targets:
+                if not isinstance(entry, dict) or not entry.get('target_id'):
+                    continue
+                tid = str(entry['target_id'])
+                t_meta = entry.get('target') if isinstance(entry.get('target'), dict) else {}
+                h_meta = entry.get('health') if isinstance(entry.get('health'), dict) else {}
+                rd = entry.get('readiness') if isinstance(entry.get('readiness'), dict) else {}
+                profile = t_meta.get('profile') or entry.get('profile')
+                host = t_meta.get('host') or t_meta.get('lab_id') or tid
+                hw = f'{host}/{profile}' if host and profile and host != profile else (host or profile)
+                normalized.append({
+                    'target_id': tid,
+                    'team_id': entry.get('team_id'),
+                    'profile': profile,
+                    'hardware': hw,
+                    'enabled': bool(entry.get('enabled', True)),
+                    'reachable': bool(h_meta.get('reachable')),
+                    'ready': bool(rd.get('ready')),
+                    'advertised': bool(rd.get('advertised')),
+                    'issues': [str(x) for x in (rd.get('issues') or []) if x],
+                })
+            return normalized
+
+        readiness_map = (health or {}).get('targets_readiness')
+        if isinstance(readiness_map, dict):
+            for tid, rd in readiness_map.items():
+                if not isinstance(rd, dict):
+                    continue
+                profile = rd.get('profile')
+                normalized.append({
+                    'target_id': str(tid),
+                    'team_id': None,
+                    'profile': profile,
+                    'hardware': f'{tid}/{profile}' if profile else str(tid),
+                    'enabled': True,
+                    'reachable': bool(rd.get('reachable')),
+                    'ready': bool(rd.get('ready')),
+                    'advertised': bool(rd.get('advertised')),
+                    'issues': [str(x) for x in (rd.get('issues') or []) if x],
+                })
+        return normalized
+
+    def _fetch_remote_requests(self, url: str) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
         headers = self._remote_headers()
         h_status, health = _http_json(url, 'GET', '/v1/health', headers=headers, timeout=self.timeout)
         if h_status != 200:
@@ -757,7 +872,15 @@ class LabBridgeAdapter:
         r_status, req_resp = _http_json(url, 'GET', '/v1/requests', headers=headers, timeout=self.timeout)
         if r_status != 200:
             raise BridgeHttpError(r_status, f'Lab server /v1/requests failed ({r_status})')
-        req_ids = [str(r) for r in (req_resp.get('requests') or []) if isinstance(r, str)]
+
+        req_ids: list[str] = []
+        seen_rids: set[str] = set()
+        for entry in (req_resp.get('requests') or []) if isinstance(req_resp, dict) else []:
+            rid = entry if isinstance(entry, str) else (entry.get('request_id') if isinstance(entry, dict) else None)
+            if isinstance(rid, str) and rid and rid not in seen_rids:
+                seen_rids.add(rid)
+                req_ids.append(rid)
+
         items: list[dict[str, Any]] = []
         for req_id in req_ids:
             pkg = None
@@ -785,7 +908,132 @@ class LabBridgeAdapter:
                 pass
             thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
             items.append(self._summarize_thread(req_id, pkg, thread, diags, source='lab_http'))
-        return health if isinstance(health, dict) else {}, items
+
+        # Non-invasive optional probes for existing N-Spark Lab Loop Manager (:19220) endpoints
+        health_dict = health if isinstance(health, dict) else {}
+        gw_caps = {
+            'health': True,
+            'requests': True,
+            'queue': False,
+            'targets': False,
+            'measurements': False,
+            'runs': False,
+            'retries': False,
+        }
+        queue_info: dict[str, Any] = {'deliveries': [], 'unavailable_targets': []}
+        targets_body: dict[str, Any] | None = None
+        measured_rows: list[dict[str, Any]] = []
+        runs_by_req: dict[str, dict[str, Any]] = {}
+
+        try:
+            qs, qbody = _http_json(url, 'GET', '/v1/queue', headers=headers, timeout=self.timeout)
+            if qs == 200 and isinstance(qbody, dict):
+                gw_caps['queue'] = True
+                raw_q = qbody.get('deliveries') if isinstance(qbody.get('deliveries'), list) else qbody.get('queue')
+                queue_info = {
+                    'deliveries': list(raw_q) if isinstance(raw_q, list) else [],
+                    'unavailable_targets': list(qbody.get('unavailable_targets') or []),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            ts_code, tbody = _http_json(url, 'GET', '/v1/targets', headers=headers, timeout=self.timeout)
+            if ts_code == 200 and isinstance(tbody, dict) and isinstance(tbody.get('targets'), list):
+                gw_caps['targets'] = True
+                targets_body = tbody
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            ms_code, mbody = _http_json(
+                url, 'GET', '/v1/measurements?measurement_status=measured&limit=200',
+                headers=headers, timeout=self.timeout,
+            )
+            if ms_code == 200 and isinstance(mbody, dict) and isinstance(mbody.get('measurements'), list):
+                gw_caps['measurements'] = True
+                for row in mbody['measurements']:
+                    if (isinstance(row, dict)
+                            and str(row.get('measurement_status') or 'measured').lower() == 'measured'
+                            and isinstance(row.get('value'), (int, float))):
+                        measured_rows.append(row)
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            rs_code, rbody = _http_json(url, 'GET', '/v1/runs', headers=headers, timeout=self.timeout)
+            if rs_code == 200 and isinstance(rbody, dict) and isinstance(rbody.get('runs'), list):
+                gw_caps['runs'] = True
+                for run_rec in rbody['runs']:
+                    if isinstance(run_rec, dict) and run_rec.get('request_id'):
+                        runs_by_req[str(run_rec['request_id'])] = run_rec
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            rts_code, rtbody = _http_json(url, 'GET', '/v1/retries', headers=headers, timeout=self.timeout)
+            if rts_code == 200 and isinstance(rtbody, dict) and isinstance(rtbody.get('retries'), list):
+                gw_caps['retries'] = True
+        except Exception:  # noqa: BLE001
+            pass
+
+        # Enrich request summaries with :19220 manager run records & measurement-index rows when available
+        meas_by_req: dict[str, list[dict[str, Any]]] = {}
+        for row in measured_rows:
+            rid = str(row.get('request_id') or '')
+            if rid:
+                meas_by_req.setdefault(rid, []).append(row)
+
+        candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target', ''}
+        safe_unified_terms = {'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time'}
+        for item in items:
+            rid = item['request_id']
+            if mrun := runs_by_req.get(rid):
+                if not item.get('target_id') and mrun.get('target_id'):
+                    item['target_id'] = str(mrun['target_id'])
+                    item['accepted_by'] = item.get('accepted_by') or str(mrun['target_id'])
+                if not item.get('outcome') and mrun.get('outcome'):
+                    item['outcome'] = str(mrun['outcome'])
+                if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
+                    item['report_valid'] = mrun['report_valid']
+            for row in meas_by_req.get(rid, []):
+                if not item.get('target_id') and row.get('target_id'):
+                    item['target_id'] = str(row['target_id'])
+                    item['accepted_by'] = item.get('accepted_by') or str(row['target_id'])
+                if not item.get('hardware') and row.get('hardware'):
+                    item['hardware'] = str(row['hardware'])
+                if not item.get('accepted_profile') and row.get('target_profile'):
+                    item['accepted_profile'] = str(row['target_profile'])
+                if not item.get('outcome') and row.get('outcome'):
+                    item['outcome'] = str(row['outcome'])
+                orig_m = str(row.get('original_metric') or '')
+                unif_m = str(row.get('unified_metric') or '')
+                arm = str(row.get('arm') or '').strip()
+                arm_l = arm.lower()
+                val = float(row['value'])
+                m_dict = item.setdefault('metrics', {})
+                if orig_m:
+                    if arm:
+                        m_dict.setdefault(f'{arm}:{orig_m}', val)
+                    if arm_l in candidate_arms:
+                        m_dict.setdefault(orig_m, val)
+                if unif_m in safe_unified_terms and arm_l in candidate_arms:
+                    m_dict.setdefault(unif_m, val)
+
+        targets = self._normalize_gateway_targets(targets_body, health_dict)
+        if targets and not gw_caps['targets']:
+            gw_caps['targets'] = True
+
+        gateway_meta = {
+            'gateway_capabilities': gw_caps,
+            'targets': targets,
+            'queue': queue_info,
+            'measurement_index': {
+                'available': gw_caps['measurements'],
+                'measured_row_count': len(measured_rows),
+            },
+        }
+        return health_dict, items, gateway_meta
 
     def _scan_local_mailbox(self, mailbox_dir: Path) -> list[dict[str, Any]]:
         mb = lab_mailbox.Mailbox(mailbox_dir)
@@ -809,15 +1057,32 @@ class LabBridgeAdapter:
         url = self._resolved_url()
         health: dict[str, Any] = {}
         requests_list: list[dict[str, Any]] = []
+        gateway_meta: dict[str, Any] = {
+            'gateway_capabilities': {
+                'health': False,
+                'requests': False,
+                'queue': False,
+                'targets': False,
+                'measurements': False,
+                'runs': False,
+                'retries': False,
+            },
+            'targets': [],
+            'queue': {'deliveries': [], 'unavailable_targets': []},
+            'measurement_index': {'available': False, 'measured_row_count': 0},
+        }
         status = CapabilityStatus.DEGRADED_OFFLINE.value
         source = 'none'
         degraded_reason: str | None = None
 
         if url:
             try:
-                health, requests_list = self._fetch_remote_requests(url)
+                health, requests_list, gateway_meta = self._fetch_remote_requests(url)
                 status = CapabilityStatus.LIVE.value
-                source = 'lab_http'
+                source = 'lab_loop_gateway' if (
+                    gateway_meta['gateway_capabilities'].get('targets')
+                    or gateway_meta['gateway_capabilities'].get('measurements')
+                ) else 'lab_http'
             except Exception as exc:  # noqa: BLE001
                 degraded_reason = f'Lab HTTP unavailable: {type(exc).__name__}'
 
@@ -854,8 +1119,15 @@ class LabBridgeAdapter:
                     if item.get(key) is not None:
                         existing[key] = item[key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
-                    for key in ('state', 'verdict', 'valid', 'report_sha256', 'metrics', 'custody_available'):
+                    merged_metrics = {**(existing.get('metrics') or {}), **(item.get('metrics') or {})}
+                    for key in ('state', 'verdict', 'valid', 'report_sha256', 'custody_available'):
                         existing[key] = item.get(key)
+                    existing['metrics'] = merged_metrics
+                    for opt_key in ('outcome', 'report_valid', 'checks_summary', 'target_id', 'hardware', 'accepted_by', 'accepted_profile'):
+                        if item.get(opt_key) is not None:
+                            existing[opt_key] = item[opt_key]
+                    if existing.get('report_valid') is None and item.get('valid') is not None:
+                        existing['report_valid'] = item['valid']
 
         if status == CapabilityStatus.DEGRADED_OFFLINE.value and merged_from_sqlite:
             status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
@@ -872,11 +1144,23 @@ class LabBridgeAdapter:
         failed_count = sum(1 for r in requests_list if r.get('state') in {'failed', 'rejected', 'cancelled'})
         diag_count = sum(int(r.get('diagnosis_count') or 0) for r in requests_list)
 
+        targets_list = gateway_meta.get('targets') or []
+        reachable_targets = sum(1 for t in targets_list if t.get('reachable') or t.get('ready'))
+        online_devices = (
+            reachable_targets
+            if targets_list
+            else (1 if status == CapabilityStatus.LIVE.value else 0)
+        )
+
         return {
             'status': status,
             'source': source,
             'degraded_reason': degraded_reason,
             'health': health,
+            'gateway_capabilities': gateway_meta['gateway_capabilities'],
+            'targets': targets_list,
+            'queue': gateway_meta['queue'],
+            'measurement_index': gateway_meta['measurement_index'],
             'summary': {
                 'total_requests': len(requests_list),
                 'queue_depth': queue_depth,
@@ -884,7 +1168,7 @@ class LabBridgeAdapter:
                 'reported_valid_count': reported_valid,
                 'failed_count': failed_count,
                 'diagnosis_requests': diag_count,
-                'online_devices': 1 if status == CapabilityStatus.LIVE.value else 0,
+                'online_devices': online_devices,
             },
             'requests': requests_list,
         }
@@ -1738,10 +2022,11 @@ class CockpitAggregator:
         _deliveries, lineages = self._build_lineages(factory_data, lab_data, rsi_data)
 
         needle = ref_id.strip()
+        needle_l = needle.lower()
         for chain in lineages:
-            anchors = chain.get('anchors') or []
-            if needle in anchors:
+            anchors = [str(a) for a in (chain.get('anchors') or []) if a]
+            if needle in anchors or any(a.lower() == needle_l for a in anchors):
                 return public_cockpit_value(chain, extra_secrets=self._all_secrets())
-            if len(needle) >= 8 and any(a.startswith(needle) for a in anchors):
+            if len(needle) >= 6 and any(a.lower().startswith(needle_l) or needle_l in a.lower() for a in anchors):
                 return public_cockpit_value(chain, extra_secrets=self._all_secrets())
         return None

@@ -134,6 +134,43 @@ export interface CockpitSlot {
   implemented: boolean;
 }
 
+export interface LabGatewayCapabilities {
+  health: boolean;
+  requests: boolean;
+  queue: boolean;
+  targets: boolean;
+  measurements: boolean;
+  runs: boolean;
+  retries: boolean;
+}
+
+export interface LabTargetSummary {
+  target_id: string;
+  team_id?: string | null;
+  profile?: string | null;
+  hardware?: string | null;
+  enabled: boolean;
+  reachable: boolean;
+  ready: boolean;
+  advertised: boolean;
+  issues: string[];
+}
+
+export interface LabMeasurementIndexSummary {
+  available: boolean;
+  measured_row_count: number;
+}
+
+export interface BackendSeamDescriptor {
+  id: string;
+  loop: 'factory' | 'lab' | 'rsi';
+  title: string;
+  endpoint: string;
+  status: CapabilityStatus;
+  wired: boolean;
+  note: string;
+}
+
 export interface LabRequestSummary {
   request_id: string;
   task_id?: string | null;
@@ -145,11 +182,16 @@ export interface LabRequestSummary {
   package_id?: string | null;
   release_digest?: string | null;
   state: string;
+  outcome?: string | null;
+  report_valid?: boolean | null;
+  checks_summary?: string | null;
   message_count?: number;
   open_questions?: number;
   invalid_count?: number;
   ignored_count?: number;
   accepted_by?: string | null;
+  target_id?: string | null;
+  hardware?: string | null;
   accepted_profile?: string | null;
   admission_ok?: boolean | null;
   manager_verified?: boolean | null;
@@ -315,6 +357,13 @@ export interface CockpitSnapshot {
       degraded_reason: string | null;
       summary: Record<string, unknown>;
       health?: Record<string, unknown>;
+      gateway_capabilities?: LabGatewayCapabilities;
+      targets?: LabTargetSummary[];
+      queue?: {
+        deliveries?: Array<Record<string, unknown>>;
+        unavailable_targets?: string[];
+      };
+      measurement_index?: LabMeasurementIndexSummary;
       requests: LabRequestSummary[];
     };
     rsi: {
@@ -329,6 +378,7 @@ export interface CockpitSnapshot {
     };
   };
   connections: CockpitConnection[];
+  backend_seams?: BackendSeamDescriptor[];
   deliveries: CockpitDelivery[];
   lineages: CockpitLineage[];
   slots: CockpitSlot[];
