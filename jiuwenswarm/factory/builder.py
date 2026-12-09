@@ -99,7 +99,7 @@ class Builder:
             raise ValueError('Build request must be an object')
         target = profile(request.get('target'))
         if set(request) - {'target', 'source', 'patch', 'tag', 'deadline_s', 'env', 'dependency', 'build_target',
-                           'delivery', 'native_cmake_cache', 'verify_image'}:
+                           'delivery', 'native_cmake_cache', 'verify_image', 'incremental'}:
             raise ValueError('Unknown build request fields')
         build_target = request.get('build_target', 'strata-dsv41')
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
@@ -201,6 +201,14 @@ class Builder:
                 raise ValueError('Dependency must match a clean Git revision')
             normalized['dependency'] = dict(path=str(path), commit=dep_head, tree=git('rev-parse', 'HEAD^{tree}'))
             path = original_path
+        if 'incremental' in request:
+            if type(request['incremental']) is not bool or not (target == 'x86-64-cpu' or compiled_cross):
+                raise ValueError('incremental must be boolean and applies to native CPU and cross-compiled Spark builds')
+            if request['incremental']:
+                normalized['incremental'] = True
+        if target == 'x86-64-cpu' or compiled_cross:
+            # The native sandbox owns the cache mount and compiler-cache environment.
+            normalized['env'] = {key: value for key, value in env.items() if not key.startswith('CCACHE_')}
         if request.get('patch'):
             patch = Path(request['patch']).expanduser().resolve()
             normalized.update(patch=str(patch), patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest())

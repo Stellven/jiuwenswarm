@@ -50,11 +50,7 @@ def _upstream_diff_receipt(host, task_id, node):
             continue
         try:
             for output, checks in accepted_groups(host, task_id, parent, kind='diff'):
-                for check in checks:
-                    identity = _archived_source_identity(host, task_id, check)
-                    if identity:
-                        key = tuple(identity[k] for k in ('checkout', 'base_commit', 'head_tree', 'diff_sha256'))
-                        receipts[key] = identity
+                verified = set()
                 for check in accepted_tool_receipts(host, task_id, parent, output):
                     verifier = check.get('verifier') or {}
                     source = verifier.get('source_receipt')
@@ -62,6 +58,14 @@ def _upstream_diff_receipt(host, task_id, node):
                     if verifier.get('passed') and source and checkout:
                         key = (checkout, source['base_commit'], source['head_tree'], source['diff_sha256'])
                         receipts[key] = dict(source, checkout=checkout)
+                        verified.add((checkout, source['base_commit'], source['diff_sha256']))
+                for check in checks:
+                    subject = (check.get('checkout'), check.get('head'), check.get('diff_sha256'))
+                    if subject in verified:
+                        continue
+                    if identity := _archived_source_identity(host, task_id, check):
+                        key = tuple(identity[k] for k in ('checkout', 'base_commit', 'head_tree', 'diff_sha256'))
+                        receipts[key] = identity
         except CheckError:
             return None
     return next(iter(receipts.values())) if len(receipts) == 1 else None

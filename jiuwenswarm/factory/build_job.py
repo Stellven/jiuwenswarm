@@ -183,7 +183,12 @@ def run(store, task_id, attempt_id, request):
                     or native_cpu_engine.recipe_sha256(request.get('cross_toolchain')) != request['recipe_sha256']):
                 raise PreparationError(dict(code='INPUT_CHANGED', path=str(engine)))
             prep.update(status='success', target=request['target'])
-            record = native_cpu_engine.build(request, out)
+            # Candidate CMake code can write its cache. Scope it to the task and source
+            # workspace, and expose only the selected profile's cache leaves to the sandbox.
+            scope = hashlib.sha256(json.dumps([task_id, request['source']['path']]).encode()).hexdigest()
+            cache_root = store.home / 'native-build-cache' / scope
+            record = native_cpu_engine.build(request, out, cache_root=cache_root)
+            prep['cache_hit'] = record.get('cache', {}).get('incremental_hit')
             if record['status'] == 'success':
                 compiled_bundle = native_cpu_engine.bundle(record, out)
             (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
