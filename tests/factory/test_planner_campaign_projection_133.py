@@ -458,6 +458,32 @@ def test_grounding_replay_refuses_muse_and_pro_misbindings_and_mismatches(tmp_pa
     codes = {r['code'] for r in adm['reasons']}
     assert {'unresolved_disposition', 'unresolved_grounding_binding'} <= codes
 
+    # Case E2 (#146 live E2E regression): deferred Spark build/evaluation open.undecided items
+    # MUST NOT trigger unresolved_grounding_binding when model, pack, target, and revision are pinned
+    deferred_eval_doc = _run1_iq2_xs_contract(include_optional_gap=False)
+    deferred_eval_doc['open'] = {
+        'undecided': [
+            {'id': 'U-spark-evaluation', 'in': 'the request', 'about': ['target build', 'Spark evaluation']},
+            {'id': 'U-streaming', 'in': 'the target', 'about': ['interface.streaming']},
+            {'id': 'U-target-measurement', 'in': 'the target', 'about': ['target measurement', 'model benchmark']},
+        ],
+    }
+    adm_deferred = ai_planner.admit_contract(deferred_eval_doc)
+    assert adm_deferred['admitted'] is True, adm_deferred
+
+    # Genuine unresolved target/model/host/revision bindings MUST still be refused
+    for bad_item in (
+        {'id': 'U-target-binding', 'about': ['target binding']},
+        {'id': 'U-spark-host', 'about': ['physical spark host']},
+        {'id': 'U-revision', 'about': ['subject.engine.revision']},
+        {'id': 'U-model-binding'},
+    ):
+        bad_undec = _run1_iq2_xs_contract(include_optional_gap=False)
+        bad_undec['open'] = {'undecided': [bad_item]}
+        adm_bad = ai_planner.admit_contract(bad_undec)
+        assert adm_bad['admitted'] is False, bad_item
+        assert any(r['code'] == 'unresolved_grounding_binding' for r in adm_bad['reasons']), bad_item
+
     # Case F: Missing required field (subject.engine.revision) -> precise refusal
     missing_rev = _run1_iq2_xs_contract(include_optional_gap=False)
     missing_rev['subject']['engine'].pop('revision', None)
