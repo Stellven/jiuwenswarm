@@ -5,8 +5,8 @@ Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent
    harness (`create_deep_agent` + rails + context compaction), NEVER bare `ReActAgent`.
 2. Model calls use OpenAI-compatible completions endpoints ONLY (`FACTORY_*_OPENAI_BASE_URL`);
    Codex is strictly a loopback `/v1/chat/completions` stand-in, NEVER an agent runtime.
-3. Tool/receipt outputs are compacted into bounded structured digests (`<= 8 KB`) so agents
-   never waste turns manually paging 100-400 KB raw receipts.
+3. Tool outputs are bounded to 8192 bytes. Digests retain receipt references, and
+   scoped agents can page the redacted receipt when they need more detail.
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ _PRIORITY_FIELDS = (
     '_compacted', '_original_bytes', '_receipt_ref',
     'receipt_path', 'receipt_id', 'artifact_id', 'evidence_id', 'evidence_ids',
     'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'node_id', 'task_id',
-    'request_id', 'package_id', 'attempt_id', 'call', 'release', 'capability',
+    'request_id', 'package_id', 'attempt_id', 'call', 'key', 'release', 'capability',
     'error', 'reason', 'objective', 'preliminary', 'draft_final', 'outputs', 'brief',
     'assessment', 'findings', 'failures', 'problems', 'summary', 'missing', 'inputs',
     'actor_kits', 'eligible_ccs', 'criteria', 'node',
@@ -105,7 +105,7 @@ def _parse_json(text: str) -> Any:
 
 def compact_text_payload(
     payload: str | dict | list, *, max_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
-    receipt_ref: str | None = None,
+    receipt_ref: str | None = None, receipt_path: str | None = None,
 ) -> str:
     """Keep decision fields and a receipt reference within a serialized byte budget."""
     text = tool_payload_text(payload)
@@ -116,6 +116,8 @@ def compact_text_payload(
     summary: dict[str, Any] = {'_compacted': True, '_original_bytes': original_bytes}
     if receipt_ref is not None:
         summary['_receipt_ref'] = {'tool_call_id': receipt_ref}
+        if receipt_path is not None:
+            summary.update(receipt_id=receipt_ref, receipt_path=receipt_path)
     if len(_json(summary)) > max_bytes:
         return '{}' if max_bytes >= 2 else ''
 

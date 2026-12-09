@@ -5,7 +5,28 @@
   "description": "What is tested, on what, how it is measured and when a result counts. A contract names files by logical name and digest; where they lie on a machine is the lab's business. Unknown data goes under extensions.<namespace>.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "contract_id", "version", "title", "purpose", "scope", "target", "subject", "workload", "arms", "measurement", "correctness", "execution"],
+  "required": ["schema", "contract_id", "version", "title", "purpose", "scope", "target", "subject", "execution"],
+  "if": {
+    "required": ["scope"],
+    "properties": {"scope": {"required": ["source_only"], "properties": {"source_only": {"const": true}}}}
+  },
+  "then": {
+    "properties": {
+      "workload": false,
+      "measurement": false,
+      "arms": {"maxItems": 0}
+    }
+  },
+  "else": {
+    "required": ["workload", "arms", "measurement", "correctness"],
+    "properties": {
+      "subject": {"properties": {"engine": {"required": ["revision"]}}},
+      "arms": {"minItems": 1},
+      "correctness": {
+        "properties": {"checks": {"items": {"properties": {"applies_to": {"minItems": 1}}}}}
+      }
+    }
+  },
   "properties": {
     "schema": {"const": "factory.contract/2"},
     "contract_id": {"$ref": "#/$defs/id"},
@@ -16,7 +37,8 @@
       "type": "object", "additionalProperties": false, "required": ["covers", "excludes"],
       "properties": {
         "covers": {"type": "array", "items": {"$ref": "#/$defs/text"}, "minItems": 1},
-        "excludes": {"type": "array", "items": {"$ref": "#/$defs/text"}}
+        "excludes": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+        "source_only": {"type": "boolean", "description": "Source change or delivery with no measured workload or arms."}
       }
     },
     "target": {
@@ -30,7 +52,7 @@
       "type": "object", "additionalProperties": false, "required": ["engine"],
       "properties": {
         "engine": {
-          "type": "object", "additionalProperties": false, "required": ["name", "revision"],
+          "type": "object", "additionalProperties": false, "required": ["name"],
           "properties": {
             "name": {"$ref": "#/$defs/text"},
             "source": {"$ref": "#/$defs/text"},
@@ -82,7 +104,7 @@
       }
     },
     "arms": {
-      "type": "array", "minItems": 1,
+      "type": "array",
       "items": {
         "type": "object", "additionalProperties": false, "required": ["id", "role", "summary"],
         "properties": {
@@ -162,7 +184,7 @@
             "properties": {
               "id": {"$ref": "#/$defs/id"},
               "does": {"$ref": "#/$defs/text"},
-              "applies_to": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Arm ids or arm roles."},
+              "applies_to": {"type": "array", "items": {"type": "string"}, "description": "Arm ids or arm roles. Empty for a source-only check."},
               "required": {"type": "boolean", "default": true}
             }
           }

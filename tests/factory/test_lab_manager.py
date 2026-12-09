@@ -39,6 +39,23 @@ def test_star_contract_v2_is_valid_and_loads_through_the_contract_loader():
     assert not contract_v2.is_frozen(loaded)
 
 
+@pytest.mark.parametrize('keep_measurement', [True, False])
+def test_contract_v2_rejects_stripped_measured_contract(keep_measurement):
+    document = v2()
+    missing = ['title', 'purpose', 'scope', 'workload', 'arms', 'correctness', 'execution']
+    if not keep_measurement:
+        missing.append('measurement')
+    for field in missing:
+        del document[field]
+    del document['subject']['engine']['revision']
+
+    errors = contract_v2.schema_errors(document, 'contract-2.schema.json')
+    for field in [*missing, 'revision']:
+        assert any(f"'{field}' is a required property" in error for error in errors), errors
+    with pytest.raises(ValueError, match='Invalid factory.contract/2'):
+        contract_v2.validate(document)
+
+
 def test_contract_v2_inputs_match_the_repository_prompt_files():
     document = v2()
     binding = dict(model='/lab/model.gguf', inputs={name: str(REPO / spec['repo_path'])
@@ -52,6 +69,9 @@ def test_contract_v2_inputs_match_the_repository_prompt_files():
 
 
 @pytest.mark.parametrize('change,message', [
+    (lambda d: d.__setitem__('arms', []), 'arms: [] should be non-empty'),
+    (lambda d: d['scope'].__setitem__('source_only', True), 'False schema does not allow'),
+    (lambda d: d['correctness']['checks'][0].__setitem__('applies_to', []), 'should be non-empty'),
     (lambda d: d['workload']['argv'].__setitem__(1, '/home/someone/model.gguf'), 'absolute host path'),
     (lambda d: d['arms'].append(dict(d['arms'][0])), "arm id 'A' is declared twice"),
     (lambda d: d['measurement'].__setitem__('primary', 'tokens'), 'not a declared metric'),

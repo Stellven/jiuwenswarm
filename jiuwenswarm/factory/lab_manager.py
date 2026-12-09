@@ -95,10 +95,12 @@ def contract_view(contract):
     """Arms, checks, metrics and requests a lab task may name. None means not declared."""
     if contract.get('schema') == 'factory.contract/2':
         from . import contract_v2
+        checks = contract.get('correctness', {}).get('checks', [])
+        metrics = contract.get('measurement', {}).get('metrics', {})
         return dict(format=2, arms=contract_v2.arm_ids(contract),
-                    roles={arm['id']: arm['role'] for arm in contract['arms']},
-                    checks={check['id']: check for check in contract['correctness']['checks']},
-                    metrics={name: spec['unit'] for name, spec in contract['measurement']['metrics'].items()},
+                    roles={arm['id']: arm['role'] for arm in contract.get('arms', [])},
+                    checks={check['id']: check for check in checks},
+                    metrics={name: spec['unit'] for name, spec in metrics.items()},
                     requests=contract_v2.request_ids(contract), target=contract['target']['profile'])
     checks = {'reference_parity': dict(id='reference_parity', does='Output equals the frozen reference output.',
                                        applies_to=['candidate'])}
@@ -565,6 +567,8 @@ class LabManager:
         contract, digest = self._contract(task, contract_id)
         if contract.get('schema') != 'factory.contract/2':
             raise ValueError('draft_task needs a format-2 contract; write the lab task by hand for format 1')
+        if 'measurement' not in contract:
+            raise ValueError('draft_task needs a measured contract with lab arms')
         from .contract_v2 import arms_for, metric_ids, request_ids
         if not isinstance(arm_subjects, dict) or not arm_subjects:
             raise ValueError('arm_subjects maps contract arms to subject names')
@@ -1362,6 +1366,15 @@ def custody_delivery(task, node):
             and not requires_lab_report(node))
 
 
+def matches_custody_receipt(receipt, binding):
+    values = receipt['values']
+    request_id = values.get('request_id')
+    expected = dict(node_id=binding['node_id'], dispatch=binding['digest'],
+                    final_digest=binding['final_digest'], custody=True)
+    return (receipt['kind'] == 'lab_request' and isinstance(request_id, str) and bool(request_id)
+            and receipt['obs_id'] == request_id + ':request' and values.get('delivery') == expected)
+
+
 def custody_receipt(store, task, node, evidence_ids=None):
     """Find a Manager publication receipt for this exact, current delivery dispatch."""
     if not custody_delivery(task, node):
@@ -1372,7 +1385,6 @@ def custody_receipt(store, task, node, evidence_ids=None):
     if not binding:
         return None
     require_binding_current(store, task_id, node_id, binding)
-    expected = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'], custody=True)
     cursor = 0
     while True:
         page = store.query(task_id, kinds=['lab_request'], since=cursor)
@@ -1383,8 +1395,7 @@ def custody_receipt(store, task, node, evidence_ids=None):
             if evidence_ids is not None and item['id'] not in evidence_ids:
                 continue
             receipt = store.read(task_id, item['id'])
-            values = receipt['values']
-            if values.get('delivery') == expected and receipt['obs_id'] == values['request_id'] + ':request':
+            if matches_custody_receipt(receipt, binding):
                 return receipt['obs_id']
 
 
