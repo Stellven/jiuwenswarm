@@ -3,6 +3,8 @@ from collections import Counter
 import hashlib
 import json
 import math
+import re
+from uuid import uuid4
 
 from . import node_check, parallel, run_pause, scheduler, scheduler_actions, taskgraph
 from .contract_v2 import schema_errors
@@ -43,6 +45,52 @@ def planner_handoff_receipt(store, task_id):
         if 'planner_handoff' in values:
             return dict(values['planner_handoff'], receipt=obs_id, contract_sha256=values['sha256'])
     return None
+
+
+BOUNDARY_KIND = 'scheduler_component_boundary'
+BOUNDARY_HOST = dict(by='scheduler', module=__name__)
+
+
+def _call_prefix(task_id, node_id):
+    return 'factory.node/' + digest_of([task_id, node_id]) + '/'
+
+
+def component_call_key(task_id, node_id):
+    """Allocate an invocation key for a task/node-scoped scheduler capsule call."""
+    return _call_prefix(task_id, node_id) + uuid4().hex
+
+
+def graph_boundary(graph):
+    return dict(rev=graph['rev'], ready_frontier=graph['ready_frontier'], nodes=[
+        {k: node[k] for k in ('node_id', 'node_contract', 'state', 'depends_on', 'hold') if k in node}
+        for node in graph['nodes']])
+
+
+def boundary_call(home, task_id, node_id, call_id):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    call = Host.archived_call(home / 'ccstore', call_id)
+    if not re.fullmatch(re.escape(_call_prefix(task_id, node_id)) + '[0-9a-f]{32}', call['key']):
+        raise ValueError('Capsule call was not issued for this task and node')
+    return call
+
+
+def retain_component_boundary(store, task_id, *, node_id, call_id):
+    """Record the scheduler view next to the host call consumed for this node."""
+    call = boundary_call(store.home, task_id, node_id, call_id)
+    with store._transaction():
+        handoff = planner_handoff_receipt(store, task_id)
+        graph = taskgraph.plan_get(store, task_id)
+        if not handoff or node_id not in {node['node_id'] for node in graph['nodes']}:
+            raise ValueError('An accepted handoff and scoped graph node are required')
+        work = scheduler.next_work(store, task_id)
+        if work['task_id'] != task_id or work['graph_rev'] != graph['rev']:
+            raise ValueError('Scheduler response differs from the scoped graph')
+        next_work = {k: [item['node_id'] for item in work[k]] for k in ('runnable', 'to_finalize')}
+        next_work.update(waiting=work['waiting'], done=work['done'])
+        return scheduler.host_record(store, task_id, BOUNDARY_KIND,
+            dict(node_id=node_id, handoff=handoff['receipt'], graph=graph_boundary(graph), next_work=next_work,
+                 call_id=call_id, request_sha256=call['request_sha256'], receipt_sha256=call['receipt_sha256']),
+            **BOUNDARY_HOST, limitations='Host call and scheduler view at one graph revision.')
 
 
 def _contract(store, task):

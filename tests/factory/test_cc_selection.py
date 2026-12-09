@@ -140,6 +140,22 @@ def test_selection_rejects_agent_registration_cross_task_and_changed_checker(int
         cc_selection.resolve(store, 'task', request_id)
 
 
+def test_provider_registration_requires_qa_resolved_operation(intake):
+    from jiuwenswarm.factory import rsi_cc_requests
+    store, _, release = intake
+    capability = 'Apply the appropriate behavioral change'
+    proposal = scheduler.host_record(store, 'task', rsi_cc_requests.KIND,
+        dict(mode='new', cc=CC, node_id='inspect', capability=capability, rsi_resolution_operation='coverage'),
+        **rsi_cc_requests.ORIGIN, limitations='QA resolved the required operation')['obs_id']
+    request_id = scheduler.host_record(store, 'task', 'cc_request', dict(
+        kind='new', target={'cc': CC}, node_id='inspect', capability=capability,
+        rsi_proposal_id=proposal, evidence_ids=[proposal]), by='scheduler', module=scheduler_actions.MODULE,
+        limitations='Test admitted RSI request')['obs_id']
+    with pytest.raises(ValueError, match='QA-resolved operation coverage'):
+        cc_selection.register(store, 'task', request_id, POLICY, [verify(store, release)])
+    assert cc_selection.resolve(store, 'task', request_id) is None
+
+
 def test_selection_refuses_tampered_sealed_bundle(intake):
     store, original, release = intake
     request_id = request(store, original)

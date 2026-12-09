@@ -82,8 +82,12 @@ def holds(task, worktrees):
 
     def hold(node):
         if node['node_id'] in named:
-            return named[node['node_id']]
-        return ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+            resources = set(named[node['node_id']])
+        else:
+            resources = ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+        if shared and node.get('kind') in {'integrate', 'merge', 'build', 'tune'}:
+            resources.add('checkout')
+        return resources
     return hold
 
 
