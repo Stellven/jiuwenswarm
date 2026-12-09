@@ -299,6 +299,8 @@ def test_a_join_that_resolved_a_conflict_is_integrated_without_replaying_it(home
 
 
 def test_linear_node_materialization_records_verified_predecessor_diff(home):
+    from jiuwenswarm.factory.node_check import _source_ancestry
+
     controller = Controller(home)
     checkout = home / 'agent-workspace' / 'src'
     base = _repo(checkout)
@@ -318,6 +320,10 @@ def test_linear_node_materialization_records_verified_predecessor_diff(home):
     assert receipt['commit'] == git(second, 'rev-parse', 'HEAD').strip()
     assert receipt['tree'] == git(second, 'rev-parse', 'HEAD^{tree}').strip()
     assert receipt['applied'] == [dict(node_id='a', check=check, output=output, diff_sha256=digest)]
+    assert _source_ancestry(store, 'p', 'b', second, receipt['commit']) == dict(
+        observation=receipt['obs_id'], engine_base=base, preimage_commit=receipt['commit'],
+        preimage_tree=receipt['tree'], accepted_diffs=receipt['applied'])
+    assert _source_ancestry(store, 'p', 'b', second, base) is None
     assert parallel.node_worktree(store, 'p', 'b', checkout, base) == (second, None)
     assert len(parallel.merge_records(store, 'p', 'b')) == 1
 

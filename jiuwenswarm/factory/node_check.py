@@ -1002,6 +1002,20 @@ def _carried_source_trace(host, task_id, node, checkout, versions):
     return None
 
 
+def _source_ancestry(host, task_id, node_id, checkout, preimage):
+    """Expose accepted ancestor diffs only when they produced this candidate's exact preimage."""
+    from .parallel import merge_records
+
+    path = str(Path(checkout).resolve())
+    for row in reversed(merge_records(getattr(host, '_store', host), task_id, node_id)):
+        if row.get('outcome') != 'merged' or row.get('unmerged'):
+            continue
+        if row.get('path') == path and row.get('commit') == preimage:
+            return dict(observation=row['obs_id'], engine_base=row['base'], preimage_commit=row['commit'],
+                        preimage_tree=row['tree'], accepted_diffs=row['applied'])
+    return None
+
+
 def capsule_folder(cc_id, roots=None):
     ccs = Path(__file__).resolve().parent / 'ccs'
     if roots is None:
@@ -1335,6 +1349,8 @@ def _role_prompt(role, packet):
                    'materials. Judge each applicable rule separately '
                    'and cite the observed evidence for each status. A tool row with verified_diff is linked by '
                    'the host to the exact patch bytes and base revision that the tool checked. '
+                   'A source_ancestry record links that preimage to the pinned engine base through accepted '
+                   'ancestor diffs. Use it when judging the base and the scope of a downstream patch. '
                    'Use passing tool results for the mechanical properties they check, such as whether the '
                    'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
                    'For Source Workbench, file_versions contains base and candidate SHA256 and Git-measured '
@@ -2563,6 +2579,9 @@ class NodeChecks:
                                capture_output=True)
                 versions = _source_file_versions(target)
                 outputs[name]['file_versions'] = versions
+                ancestry = _source_ancestry(self.store, task['task_id'], node['node_id'], inputs['checkout'], base)
+                if ancestry:
+                    outputs[name]['source_ancestry'] = ancestry
                 carry = _carried_source_trace(self.store, task['task_id'], node, target, versions)
                 if carry:
                     outputs[name]['carried_source'] = carry
@@ -2706,6 +2725,10 @@ class NodeChecks:
             row = self._measurement(task['task_id'], measure)
             values['measurements'].append(row)
             results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
+            if out['kind'] == 'diff':
+                ancestry = _source_ancestry(self.store, task_id, node['node_id'], inputs['checkout'], row['head'])
+                if ancestry:
+                    results[name]['source_ancestry'] = ancestry
             if out['kind'] == 'image' and row['passed']:
                 self._attach_build_evidence(values, name, row)
             if not row['passed']:
