@@ -139,6 +139,8 @@ These are preparation and deployment instructions. Docker access, image setup, s
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing
 gateway configuration and role-token files. The gateway publishes
 `POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
+This endpoint requires a Factory bearer token (missing/invalid token: 401;
+RSI token: 403), matching v2 package admission.
 `wait: false` returns a persisted run ID immediately. Poll `GET /v1/runs/<run_id>`
 for progress and results. Reuse the same `idem_key` and inputs when retrying.
 With the Factory token, `GET /v1/queue` shows the published entries in each
@@ -241,32 +243,91 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
 `sparks.json`) over the immutable Factory SHA-256 artifact store:
 
 - `GET /v1/dictionary` returns the shared metric vocabulary and timing/accounting
-  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `whole_request_latency`,
-  `peak_memory`, etc.).
+  boundaries (`decode_rate`, `prefill_rate`, `ttft`, `server_prompt_eval_time`,
+  `whole_request_latency`, `peak_memory`, etc.).
+- `GET /v1/experiments` returns active (non-terminal) experiments and the
+  catalog of optional diagnostic tests (all off by default: `repeat_variance`,
+  `long_context_probe`, `prefill_sweep`, `nsys_profile`); when authenticated
+  with a Factory bearer token, it also returns refreshed `active_deliveries`
+  (preserving `/v1/queue` offline `stale: true` fallback and
+  `unavailable_targets`). `GET /v1/diagnostics` returns the optional diagnostic
+  catalog directly. Factory can submit a standalone diagnostic requested by RSI
+  via `POST /v1/experiments` with a Factory bearer token, `diagnostic_tests`
+  (and optional `diagnostic_params`) without modifying Factory's standard
+  contracts. This also satisfies PR #124's authenticated admission requirement.
 - `GET /v1/measurements` queries cross-run measurements by `metric`,
   `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
-  `boundary`, `aggregation`, `target_id`, `model`, `memory_pool`,
-  `release_digest`, `task_id`, `run_id`, and `limit`, returning each row's
-  `report_sha256` and `report_pointer`.
+  `boundary`, `aggregation`, `hardware` (or alias `physical_device_id`),
+  `target_id`, `model`, `memory_pool`, `release_digest`, `task_id`, `run_id`,
+  and `limit`, returning each row's `report_sha256` and `report_pointer`.
+  The indexed `hardware` column uses the stable physical-device ID from the
+  report attachment (e.g., `gn100-730a/spark-gb10`), while the Lab routing name
+  (e.g., `tpc-spark-001`) stays in `target_id`.
 - `POST /v1/measurements/rebuild` deterministically rebuilds the SQLite index from
   the Factory store (`factory_home`).
 
 In `spark_command_adapter.py`:
 - A versioned JSON attachment `measurement-record.json`
   (`factory.lab-measurement-record/1`) is emitted per run with run-level context
-  (`model`, `hardware`, `environment`, `protocol`, `baseline`, `outcome`) and
-  per-measurement `timing_source`, `boundary`, `aggregation`, `sample_count`,
-  `measurement_status`, and `report_pointer`.
+  (`model`, `hardware`, `physical_device_id`, `environment`, `protocol`,
+  `baseline`, `outcome`) and per-measurement `timing_source`, `boundary`,
+  `aggregation`, `sample_count`, `measurement_status`, and `report_pointer`.
 - Simulated failures emit `measurement_status: "simulated"` with `value: null`
   (no `0` / `9999` placeholder numbers) and place the measure test in `not_run`.
 - Native model setup failures record `requested_model`, leave the observed
   model unset, and distinguish skipped checks from executed smoke failures.
-- `ttft_ms` distinguishes server `timings.prompt_ms` (`unified_metric: ttft`)
-  from client whole-request fallback (`unified_metric: whole_request_latency`).
+- When `stream: true` is present in the contract (`factory.lab-loop`,
+  `workload.requests[*].params`, or `workload.params`), the runner sends a true
+  SSE streaming request and timestamps request start, the first nonempty
+  streamed token, and response completion, publishing client TTFT
+  (`timing_source: client_stream_first_token`), total request duration
+  (`timing_source: client_request_wall_clock`), and server prompt-evaluation
+  time (`timing_source: server_timings.prompt_ms`) as distinct measurements in
+  both `measurement-record.json` and the SQLite index.
+- Execution is scoped to the request IDs selected by `lab_task.tests`; all
+  workload requests are used only when the tests do not select request IDs.
+  Prompt precedence is `prompts_by_request`, then the `factory.lab-loop`
+  override, then request parameters, then defaults. Missing streamed content
+  leaves client TTFT unavailable, including in the human-readable summary.
+- Optional standalone diagnostic tests (`repeat_variance`, `long_context_probe`,
+  `prefill_sweep`, `nsys_profile`) emit structured evidence in
+  `diagnostics.json` (`factory.lab-diagnostics/1`) and index their summary
+  metrics under `workload=diagnostic:<id>`.
+- A failed optional profiler setup, launch, or cleanup preserves the completed
+  baseline report. Nsight captures use a unique prefix per invocation and
+  require a nonempty capture plus a successful or expected shutdown exit;
+  an earlier capture cannot make a failed invocation appear successful.
 - `peak_memory` is measured from the container's cgroup v2 (`memory.peak`,
   fallback `memory.current` / `docker stats`) and emitted with accounting boundary
   `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
   `memory_pool=gpu` never conflate container cgroup memory.
+
+Before publishing a change to this path, run the focused regression suites and
+the real-engine acceptance test on Linux with existing engine/model assets:
+
+```bash
+FACTORY_LAB_E2E_LLAMA_SERVER=/path/to/llama-server \
+FACTORY_LAB_E2E_MODEL=/path/to/small-model.gguf \
+python -m pytest -q -s -o addopts= --noconftest \
+  tests/factory/test_lab_rsi_live_e2e.py
+```
+
+The opt-in test runs CPU inference through the HTTP gateway, HTTP mailbox,
+unchanged command Agent, report store, and SQLite index. It checks a one-prompt
+12-token streaming run, bounded standalone diagnostics, physical-device
+queries, and persistence after Manager restart and index rebuild. It records
+asset hashes and `live-e2e-result.json` in the test directory. If Nsight is
+absent, the result explicitly records `unavailable`; this does not qualify GPU
+profiling or Spark/OCI deployment. Without the two asset variables this test
+is skipped, so an ordinary unit-test pass alone is not real-engine acceptance.
+
+When testing an integration tree that also contains PR #124, add
+`FACTORY_LAB_E2E_DISCORD=1`. The same real-engine test then verifies background
+notifications for both reports, their request IDs, stored report hashes,
+metrics and Markdown attachments, plus deduplication after Manager restart,
+recollection and CLI delivery. It uses an ephemeral local webhook fixture and
+sends no messages to Discord. This flag requires PR #124's notification code
+and test fixture; PR #120's normal acceptance has no dependency on that PR.
 
 To provision the M2 mailbox and command agent, run
 `deploy/lab_agent/deploy-spark-node.sh <target_id> <bind_host> [port] [repo_dir] [python_bin]`
@@ -286,3 +347,63 @@ idle to load changed settings.
 - Timestamps on journal/outbox and transfer records include UTC and process-host monotonic clocks. Compare monotonic timestamps within one boot. Measurement windows refer to each adapter's phase. The reported event includes wall time from admission through sealing and any overrun of the requested total. Storage flushes and safety cleanup can outlast a deadline. The Agent preserves the evidence and records the overrun. The unprofiled speed run precedes a separate profiler engine launch when requested. A diagnostic latency or whole-request latency is a different measurement from benchmark TTFT.
 - Keep Linux Agent RSS, same-tick container RSS, cgroup memory, file cache, host MemAvailable, CUDA allocation and device-wide utilization distinct. A sample sum of RSS can include shared pages twice. Missing counters carry null values or reasons. The Linux GB10 host has unified memory. A GPU selector, ordinary container memory limit, or free-memory floor does not establish an exclusive CUDA memory quota.
 - The offline memory test uses a separate actual supervisor PID, matching 10 ms sampling cadence idle/active, a real worker and an 8 MiB synthetic disk producer. It excludes workloads in containers and cache. It is a fixture overhead baseline. To qualify production overhead, repeat matched input/engine/temperature/cadence runs and compare the same phase, raw samples and independent scopes. Qualification of a profiler slowdown needs the same generated work in both runs.
+
+### Discord webhook notifications for Lab reports
+
+`lab_loop_manager.py` and `jiuwenswarm/factory/lab_collect.py` can automatically
+post a Discord Embed card (plus an optional rendered Markdown report attachment)
+whenever a `factory.lab-report/1` report is collected, including the v2 delivery
+`/v1/packages/v2/{request_id}/collect` endpoint. Collection records notification
+intent without making webhook calls. A separate worker sends the validated stored
+report; the collection response includes a `pending` notification receipt, and
+`GET /v1/runs/<run_id>` shows its current delivery status for legacy experiments.
+
+Keep the Discord webhook URL outside Git (mode `0600` file or environment
+variable):
+
+```json
+{
+  "discord": {
+    "enabled": true,
+    "webhook_url_file": "/etc/jiuwenswarm-lab/discord-webhook.url",
+    "notify_on": "all",
+    "attach_markdown": true,
+    "timeout_s": 10.0,
+    "username": "JiuwenSwarm Lab"
+  }
+}
+```
+
+- `notify_on`: `"all"` (default, posts every collected report with color-coded
+  PASS/FAIL/INVALID status) or `"approved"` (posts only when `valid == true` and
+  `verdict == "pass"`).
+- Environment fallback: `FACTORY_LAB_DISCORD_WEBHOOK_URL` or
+  `FACTORY_LAB_DISCORD_WEBHOOK_FILE` (and `FACTORY_LAB_DISCORD_NOTIFY_ON`).
+- Missing/unreadable webhook files or invalid optional settings disable notifications
+  and log a diagnostic without echoing configuration values. Lab startup and report
+  collection continue; `/v1/health` includes the notification configuration status.
+- `<factory_home>/discord-notification-outbox.sqlite` persists notification intent
+  **before** report ingestion. The Manager and continuous collector run independent
+  workers, so slow webhooks do not hold up collection. Workers recover saved reports
+  and unfinished leases after restart. The collector's `--once` mode collects all
+  homes first, then performs one delivery pass; remaining work stays in the outbox.
+- Legacy experiment notifications require a trusted admission marker recorded by
+  the Manager. Existing records without that marker are not automatically promoted
+  to trusted notifications. The standalone collector is a trusted local operator
+  process; it registers the Factory requests it collects, without bulk backfilling
+  arbitrary historical reports.
+- Idempotency & fault isolation: sent receipts are persisted in
+  `<factory_home>/discord-notifications.json` keyed by
+  `(task_id, agent_request_id, report_sha256)`, using the stored **envelope** digest
+  from the artifact metadata in every entrypoint. Manager, collector, and operator CLI
+  share this ledger and serialize concurrent sends. Rendering, ledger, and delivery
+  errors return redacted failure receipts without invalidating the collected report.
+  A crash after Discord accepts a message but before its receipt is saved may still
+  cause a duplicate on retry; successful saved receipts survive restarts.
+- Failed background sends remain pending and retry with backoff from 2 seconds up
+  to 5 minutes, with bounded network attempts. To retry a stored report explicitly,
+  use `python3 -m jiuwenswarm.factory.lab_discord --home FACTORY_HOME
+  --task-id TASK --request-id AGENT_REQUEST --webhook-file PRIVATE_FILE`. Use
+  `--force` only for an intentional resend of a previously successful notification.
+- One-shot connectivity check:
+  `python3 -m jiuwenswarm.factory.lab_discord --webhook-file /etc/jiuwenswarm-lab/discord-webhook.url --test-message "Lab webhook connected"`
