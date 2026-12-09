@@ -222,6 +222,17 @@
       }
     },
     "open": {"type": "object", "additionalProperties": true},
+    "delivery": {
+      "type": "object",
+      "additionalProperties": true,
+      "minProperties": 1,
+      "properties": {
+        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "mode": {"enum": ["source_only", "built"]},
+        "distinct": {"type": "boolean"}
+      }
+    },
     "workspace_resources": {
       "oneOf": [
         {
