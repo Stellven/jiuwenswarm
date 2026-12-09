@@ -204,8 +204,40 @@ def verify(inputs: dict[str, Any]) -> dict[str, Any]:
     return {"done": done, "checks": checks}
 
 
+
+DOMAIN_HOOK_PATTERNS = (
+    'llama_moe_cache',
+    'copy_experts',
+    'moe_cache_size',
+    'llama_context',
+    'sched_copy_experts',
+    'build_moe_ffn',
+    'ggml_mul_mat_id',
+    'n_expert',
+    'LLAMA_EXPERT_PRELOAD',
+    'warming_headroom',
+)
+
+
+def _dispatch_actor_capability(packet):
+    capability = packet.get("capability") if isinstance(packet, dict) else None
+    if capability not in ("locate_hooks", "local_patch_check"):
+        return None
+    from cc_mimo_tools import dispatch_actor_tool
+
+    return dispatch_actor_tool(
+        capability,
+        packet.get("inputs"),
+        domain_patterns=DOMAIN_HOOK_PATTERNS,
+    )
+
+
 def main() -> None:
     packet = json.load(sys.stdin)
+    actor_reply = _dispatch_actor_capability(packet)
+    if actor_reply is not None:
+        print(json.dumps(actor_reply))
+        return
     capability = packet.get("capability")
     inputs = packet.get("inputs") or {}
     if capability == "verify":

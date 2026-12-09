@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_expert_residency_preloader
-version: 1.0.4
+version: 1.0.5
 materials:
   guide:
     path: GUIDE.md
@@ -37,7 +37,9 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   check_ranking:
-    does: Validate an offline expert-frequency N-ranking payload and compute bounded pre-generation cache slot preloading and ahead-of-need warming headroom without loading the model.
+    does: Validate an offline expert-frequency N-ranking payload and compute bounded
+      pre-generation cache slot preloading and ahead-of-need warming headroom without
+      loading the model.
     takes:
       ranking: json
       layers:
@@ -64,7 +66,10 @@ capabilities:
     changes:
     - process.exec
   verify:
-    does: Check a candidate residency-policy expert preloader diff for allowed source scope, independent default-off LLAMA_EXPERT_PRELOAD gate parity, activation/stats INFO markers, offline ranking loader validation, and bounded cache-slot headroom and lease safety.
+    does: Check a candidate residency-policy expert preloader diff for allowed source
+      scope, independent default-off LLAMA_EXPERT_PRELOAD gate parity, activation/stats
+      INFO markers, offline ranking loader validation, and bounded cache-slot headroom
+      and lease safety.
     takes:
       checkout:
         kind: text
@@ -72,7 +77,8 @@ capabilities:
       diff_path:
         kind: text
         optional: true
-        description: Optional patch file against checkout; omit to inspect working tree changes against HEAD.
+        description: Optional patch file against checkout; omit to inspect working
+          tree changes against HEAD.
       env_gate:
         kind: text
         optional: true
@@ -80,7 +86,8 @@ capabilities:
       ranking_path:
         kind: text
         optional: true
-        description: Optional offline N-ranking JSON file to validate alongside the candidate diff.
+        description: Optional offline N-ranking JSON file to validate alongside the
+          candidate diff.
       markers:
         kind: json
         optional: true
@@ -94,7 +101,8 @@ capabilities:
     gives:
       done:
         kind: json
-        description: True iff every mandatory static scope, gate, N-ranking, marker, and slot-arbitration check passed.
+        description: True iff every mandatory static scope, gate, N-ranking, marker,
+          and slot-arbitration check passed.
         schema:
           type: boolean
       checks:
@@ -124,6 +132,135 @@ capabilities:
                 - compile
               detail:
                 type: string
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec
+  locate_hooks:
+    does: Deterministically locate llama.cpp / MiMo MoE cache seeding, context initialization,
+      and startup residency preload hooks in the owned checkout.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      patterns:
+        kind: json
+        optional: true
+        description: Optional regex/literal symbol patterns overriding the specialist
+          defaults.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      globs:
+        kind: json
+        optional: true
+        description: Optional filename globs limiting scanned files.
+        schema:
+          type: array
+          items:
+            type: string
+            minLength: 1
+      max_matches:
+        kind: json
+        optional: true
+        description: Maximum number of symbol matches to return (1..500, default 60).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+    gives:
+      checkout: text
+      pattern_count:
+        kind: json
+        schema:
+          type: integer
+      matches:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required:
+            - file
+            - line
+            - symbol
+            - text
+            properties:
+              file:
+                type: string
+              line:
+                type: integer
+              symbol:
+                type: string
+              text:
+                type: string
+      files_hit:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
+      searched_files:
+        kind: json
+        schema:
+          type: integer
+      truncated:
+        kind: json
+        schema:
+          type: boolean
+    needs:
+    - python
+    changes:
+    - workspace.read
+  local_patch_check:
+    does: Run fast local git diff, UTF-8/size, conflict-marker, and lightweight syntax
+      verification on the owned checkout before custody handoff.
+    takes:
+      checkout:
+        kind: text
+        description: Path to the root of the owned Git checkout.
+      base_commit:
+        kind: text
+        optional: true
+        description: Optional base git commit SHA/ref to diff against (defaults to
+          HEAD).
+      max_files:
+        kind: json
+        optional: true
+        description: Maximum allowed changed files (default 64).
+        schema:
+          type: integer
+          minimum: 1
+    gives:
+      passed:
+        kind: json
+        schema:
+          type: boolean
+      base_commit: text
+      head: text
+      head_tree: text
+      diff_sha256: text
+      paths:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
+      issues:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
+      warnings:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: string
     needs:
     - python
     changes:
