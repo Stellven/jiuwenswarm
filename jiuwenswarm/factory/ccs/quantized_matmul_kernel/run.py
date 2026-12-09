@@ -206,7 +206,7 @@ def missing_include(stderr):
 def syntax_check(scratch, checkout, paths, record):
     units = [name for name in paths if Path(name).suffix in SYNTAX_SUFFIXES]
     if not units:
-        record("new_files_syntax", "skipped", "No new C++ units or headers")
+        record("new_files_syntax", "info", "Not applicable: no new C++ units or headers")
         return
     compiler = shutil.which("g++")
     if compiler is None:

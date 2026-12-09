@@ -1,6 +1,6 @@
 cc: '2'
 id: backend.build_quantized_matmul_kernel
-version: 1.0.5
+version: 1.0.6
 materials:
   guide:
     path: GUIDE.md

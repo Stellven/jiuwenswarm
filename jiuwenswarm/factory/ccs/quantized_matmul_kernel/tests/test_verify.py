@@ -230,6 +230,19 @@ class VerifyTest(unittest.TestCase):
         self.assertIn(f"{EXISTING}: fixture_copy", finding["detail"])
         self.assertEqual(out["done"], shutil.which("g++") is not None, out)
 
+    def test_existing_source_change_has_no_new_file_syntax_obligation(self):
+        added = self.apply_good()
+        implementation = added.read_text().replace(GOOD_GATE, 'gate == nullptr || std::strcmp(gate, "0") != 0')
+        added.unlink()
+        tracked = self.checkout / EXISTING
+        tracked.write_text(tracked.read_text() + implementation)
+
+        output = verify(self.inputs(activation_policy="default_on"))
+
+        self.assertTrue(output["done"], output)
+        self.assert_status(output, "new_files_syntax", "info")
+        self.assertFalse(any(row["stage"] == "compile" for row in output["checks"]), output)
+
     def test_working_tree_with_untracked_addition(self):
         self.apply_good()
         before = self.git("status", "--porcelain")
