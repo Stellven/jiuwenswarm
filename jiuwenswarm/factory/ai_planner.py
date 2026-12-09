@@ -197,14 +197,16 @@ async def codex_invoke(prompt, system):
 
 
 def default_model_invoke():
-    """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
-    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``codex_invoke``."""
+    """Always invoke the configured OpenAI-compatible completions endpoint (never Codex as an agent)."""
     from . import agent_runtime
     base_url = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
     model_name = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
-    if base_url and model_name and agent_runtime.valid_model_endpoint(base_url):
-        return _jiuwen_replan_invoke
-    return codex_invoke
+    if not (base_url and model_name and agent_runtime.valid_model_endpoint(base_url)):
+        raise ValueError(
+            'Planner requires FACTORY_AGENT_OPENAI_BASE_URL and FACTORY_PLANNER_MODEL '
+            '(Codex is permitted only as an OpenAI-compatible completions API stand-in, never as an agent runtime).'
+        )
+    return _jiuwen_replan_invoke
 
 
 def new_plan_id():
@@ -1369,36 +1371,19 @@ def default_root():
 
 
 def main_synthesize(requirements_path, out_root=None, home=None, *, cc_root=None):
-    """CLI: plan through the factory's Codex sign-in (``jiuwenswarm-factory login``)."""
-    from .controller import configure_legacy_codex_agent, factory_home
-    configure_legacy_codex_agent({'task_id': 'planner', 'allowed_effects': []}, home=home or factory_home())
+    """CLI: plan through the configured OpenAI-compatible completions API (never Codex as an agent)."""
+    from .controller import factory_home
     task_input = req.load(requirements_path)
     root = Path(out_root).resolve() if out_root else Path(home or factory_home()).resolve() / 'planner'
     directory = root / new_plan_id()
-
-    async def go():
-        from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-        try:
-            return await synthesize(task_input, directory, cc_root=cc_root)
-        finally:
-            await get_service().transport.close()
-    status = asyncio.run(go())
+    status = asyncio.run(synthesize(task_input, directory, cc_root=cc_root))
     return directory, status
 
 
 def main_resume(directory, home=None, *, cc_root=None):
     """CLI: resume an ``awaiting_cc`` planning run after the missing CC lands."""
-    from .controller import configure_legacy_codex_agent, factory_home
-    configure_legacy_codex_agent({'task_id': 'planner', 'allowed_effects': []}, home=home or factory_home())
     run_dir = Path(directory).resolve()
-
-    async def go():
-        from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-        try:
-            return await resume(run_dir, cc_root=cc_root)
-        finally:
-            await get_service().transport.close()
-    status = asyncio.run(go())
+    status = asyncio.run(resume(run_dir, cc_root=cc_root))
     return run_dir, status
 
 

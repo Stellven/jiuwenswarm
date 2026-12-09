@@ -120,8 +120,7 @@ def _operator_lines(value):
 
 
 async def auth(command, home):
-    from .controller import configure_legacy_codex_agent, scrub
-    configure_legacy_codex_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
+    from .controller import scrub
     from jiuwenswarm.server.runtime.codex_subscription.service import get_service
     service = get_service()
     try:

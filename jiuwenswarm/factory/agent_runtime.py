@@ -172,26 +172,24 @@ async def _has_working_diff(checkout):
 
 async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
                         authorize=None):
-    from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+    from .deep_agent_runtime import build_factory_deep_agent, compact_text_payload
 
     api_key, base_url, model = settings
-    config = ReActAgentConfig().configure_model_client('OpenAI', api_key, base_url, model, verify_ssl=True)
-    config.configure_prompt_template([{'role': 'system', 'content': instructions}])
-    config.configure_parallel_tool_calls(False)
-    config.configure_max_iterations(iterations)
-    agent = ReActAgent(AgentCard(id=f'factory-{role}-{uuid.uuid4().hex}', name=role))
-    agent.configure(config)
-    registered = []
-    try:
-        for definition in definitions:
-            tool = _tool(client, definition, events, timeout, agent.card.id, authorize)
-            if not agent.ability_manager.add_ability(tool.card, tool).added:
-                raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
-            registered.append(definition.name)
-        return await agent.invoke({'query': query, 'conversation_id': session_id})
-    finally:
-        agent.ability_manager.remove_ability(registered)
-        await agent.clear_session(session_id)
+    agent_id = f'factory-{role}-{uuid.uuid4().hex}'
+    tools = [_tool(client, definition, events, timeout, agent_id, authorize)
+             for definition in definitions]
+    agent, _rails = build_factory_deep_agent(
+        role=role,
+        api_key=api_key,
+        base_url=base_url,
+        model_name=model,
+        system_prompt=instructions,
+        tools=tools,
+        max_iterations=iterations,
+        agent_id=agent_id,
+    )
+    bounded_query = compact_text_payload(query, max_bytes=16384) if role == 'scheduler' else query
+    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
 
 
 HANDOFF_INSTRUCTIONS = (
@@ -229,7 +227,8 @@ async def _run(request, mcp_path, role, events, settings):
         instructions += f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
-    iterations = ACTOR_ITERATIONS if role == 'actor' else 16
+    from .deep_agent_runtime import SCHEDULER_HARD_BUDGET
+    iterations = ACTOR_ITERATIONS if role == 'actor' else SCHEDULER_HARD_BUDGET
     timeout = server.get('tool_timeout_sec', 120)
     session_timeout = timedelta(seconds=max(server.get('startup_timeout_sec', 60), timeout))
     async with stdio_client(params) as (reader, writer):

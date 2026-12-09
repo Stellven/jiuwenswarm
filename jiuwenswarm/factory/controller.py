@@ -176,19 +176,6 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
     return mcp
 
 
-def configure_legacy_codex_agent(task, grants=(), home=None):
-    """Set up the operator's private Codex profile for standalone legacy commands."""
-    home = Path(home or factory_home()).resolve()
-    mcp = configure_agent(task, grants, home)
-    data = home / 'agent-data'
-    data.mkdir(parents=True, exist_ok=True)
-    os.environ.update({'JIUWENSWARM_DATA_DIR': str(data),
-        'JIUWENSWARM_AGENT_SDK': 'codex_subscription', 'JIUWENSWARM_CODEX_AGENT': '1',
-        'JIUWENSWARM_CODEX_AGENT_MCP': str(mcp), 'JIUWENSWARM_CODEX_AGENT_CWD': str(home / 'agent-workspace'),
-        'JIUWENSWARM_SKIP_DOTENV': '1'})
-    return mcp
-
-
 STALL_TURNS = 3
 # Agent turn errors after which the session cannot continue: the controller starts a new session at once.
 SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT', 'TURN_FAILED'}
