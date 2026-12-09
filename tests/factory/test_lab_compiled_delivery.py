@@ -9,6 +9,7 @@ import pytest
 from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox
 from jiuwenswarm.factory.lab_mailbox import canonical
 from jiuwenswarm.factory.lab_manager import LabManager, dispatch
+from jiuwenswarm.factory.lab_packaging import SourceDeliveryPipeline
 from jiuwenswarm.factory.native_cpu_engine import bundle
 from jiuwenswarm.factory.store import ArtifactConflict, ScopeDenied
 
@@ -93,6 +94,25 @@ def compose(store, task, attempt_id, **kwargs):
                     dict(lab_task=task, node_id='delivery', compiled_engine=dict(build_attempt_id=attempt_id), **kwargs))
 
 
+def test_scheduler_admits_builder_only_for_pinned_compiled_custody(store, compiled):
+    from jiuwenswarm.factory import node_finalize, scheduler
+
+    task = store.get_task('compiled')
+    contract, _ = LabManager(store)._contract(task, task['contract_id'])
+    cc = 'factory.builder'
+    prelim = dict(node_id='build', kind='build', stage='preliminary', objective='Build the retained engine',
+                  hands_to='next_node',
+                  outputs=[dict(name='engine', kind='evidence', criteria=['Retain the compiled engine.'])],
+                  ccs=[dict(cc=cc, outputs=['engine'], checker={'tools': []})],
+                  verifier={'review': True})
+    final = node_finalize.draft_final(prelim)
+    assert scheduler.proposal_problems(contract, None, prelim, final, {cc}, task) == []
+    for uncompiled in (dict(contract, extensions={}), dict(contract, scope={'source_only': True})):
+        problems = scheduler.proposal_problems(uncompiled, None, prelim, final, {cc}, task)
+        assert len(problems) == 1
+        assert 'Lab Manager owns compilation' in problems[0]
+
+
 def test_compiled_sender_seals_one_engine_and_resumes_missing_only(store, compiled, tmp_path, monkeypatch):
     task, contract, release = compiled
     attempt_id = successful_build(store, tmp_path, 'a' * 40)
@@ -102,23 +122,23 @@ def test_compiled_sender_seals_one_engine_and_resumes_missing_only(store, compil
     assert package['schema'] == 'factory.lab-package/2'
     assert set(package) == {'schema', 'package_id', 'origin', 'contract', 'compiled_engine', 'lab_task'}
     assert package['origin']['candidate_id'] == 'a' * 40
-    assert package['contract']['document'] == json.loads(contract.read_bytes())
+    assert package['contract']['document'].encode('utf-8') == contract.read_bytes()
     assert package['contract']['sha256'] == sha(contract.read_bytes())
     assert package['lab_task'] == dict(task, arm=dict(task['arm'], role='candidate'))
     assert summary['engine_id'] == package['compiled_engine']['archive']['sha256']
     requests, received, batches = [], {}, []
+    receiver = SourceDeliveryPipeline(tmp_path / 'lab-deliveries.json')
 
     def call(self, method, path, value=None, ok=(200, 201)):
         assert method == 'POST'
         if path == '/v1/packages/v2':
             requests.append(value)
             assert value['package'] == package
-            receipt = dict(schema='factory.lab-custody-receipt/1', package_schema=package['schema'],
-                           package_id=package['package_id'], engine_id=summary['engine_id'],
-                           payload_sha256=sha(canonical(package).encode()), arm_id='C1', role='candidate',
-                           request_id=value['request_id'], delivery_key=value['delivery_key'],
-                           **package['origin'])
-            return dict(request_id=value['request_id'], custody_receipt=receipt)
+            wire = json.loads(canonical(value))
+            accepted = receiver.accept_v2_compiled_package(
+                wire['package'], delivery_key=wire['delivery_key'], request_id=wire['request_id'])
+            assert accepted['delivery']['contract']['document'] == json.loads(contract.read_bytes())
+            return accepted
         assert path.endswith('/blobs') and len(requests) == 1
         batches.append([row['sha256'] for row in value['blobs']])
         return dict(missing=[row for row in value['blobs'] if row['sha256'] not in received])

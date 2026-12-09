@@ -1,6 +1,6 @@
 cc: '2'
 id: backend.build_quantized_matmul_kernel
-version: 1.0.6
+version: 1.0.9
 materials:
   guide:
     path: GUIDE.md
@@ -59,6 +59,11 @@ capabilities:
       capsule-specific invariants and syntax of supported new units. Return staged
       findings.
     takes:
+      activation_policy:
+        kind: text
+        optional: true
+        description: default_off (legacy) or default_on, which enables on an unset
+          LLAMA_QMM_SWITCH and disables when it is exactly "0".
       checkout:
         kind: text
         description: Path to the root of the owned Git checkout.

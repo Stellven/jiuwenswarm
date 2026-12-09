@@ -211,7 +211,7 @@ def test_issue_145_request_identity_restart_legacy_intent_and_conflict(tmp_path)
             pkg = json.loads(pkg_bytes.decode("utf-8"))
             assert package_run_id(pkg) == composed["run_id"]
 
-            expected_req_id = request_id_for("task-145", pkg_id, "deliv-key-1")
+            expected_req_id = request_id_for("task-145", pkg_id, "deliv-key-1", run_id=composed["run_id"])
             sent = lm.send("task-145", pkg_id, "deliv-key-1")
             assert sent["request_id"] == expected_req_id
             assert sent["published"] is True
@@ -1182,8 +1182,8 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path):
     pm_sha = hashlib.sha256(pm_bytes).hexdigest()
 
     cpath, cpath_sha = _write_contract(tmp_path / "v2-contract.json", contract_id="mimo-v2-acceptance")
-    contract_doc = json.loads(cpath.read_text(encoding="utf-8"))
-    # Match PR #171 sender: contract.sha256 is file_sha256 of pretty-printed on-disk contract.json!
+    contract_doc = cpath.read_bytes().decode("utf-8")
+    # The sender binds the original contract bytes even after canonical transport.
     contract_sha = cpath_sha
     recipe_def = assembly_recipe_definition("llama-spark-runtime")
 

@@ -13,6 +13,7 @@ from .store import NotFound, ScopeDenied
 
 PACKAGE = 'factory.lab-package/2'
 ARCHIVE_MEDIA = 'application/vnd.factory.compiled-engine+tar'
+TASK_PINS = ('assembly_recipe', 'model', 'tests')
 
 
 def descriptor(artifact):
@@ -137,11 +138,20 @@ def predecessor_attempts(store, task_id, node_id):
     return [row['attempt_id'] for row in rows if row['node_id'] in predecessors]
 
 
+def compiled_task_pins(contract):
+    """Return the explicit, pinned settings that enable a compiled handoff."""
+    if not contract or (contract.get('scope') or {}).get('source_only'):
+        return None
+    pins = (contract.get('extensions') or {}).get('factory.compiled-lab-task')
+    if isinstance(pins, dict) and all(key in pins for key in TASK_PINS):
+        return pins
+    return None
+
+
 def pinned_task(contract, *, arm_id=None, lab_task_id=None, purpose=None, arm_settings=None, extensions=None):
     """Draft one compiled task only from pinned evaluation inputs and the selected arm."""
-    pins = (contract.get('extensions') or {}).get('factory.compiled-lab-task', {})
-    required = ('assembly_recipe', 'model', 'tests')
-    if not isinstance(pins, dict) or not all(key in pins for key in required):
+    pins = compiled_task_pins(contract)
+    if pins is None:
         raise ValueError('Compiled delivery requires pinned assembly_recipe, model and ordered tests; compose one v2 Lab task')
     arm = pins.get('arm', {}) if arm_settings is None else arm_settings
     if arm_id is None:
@@ -160,7 +170,7 @@ def pinned_task(contract, *, arm_id=None, lab_task_id=None, purpose=None, arm_se
                 lab_profile=target['profile'] if isinstance(target, dict) else target,
                 arm=dict(id=arm_id, args=arm.get('args', []), env=arm.get('env', {})),
                 extensions=pins.get('extensions', {}) if extensions is None else extensions,
-                **{key: pins[key] for key in required})
+                **{key: pins[key] for key in TASK_PINS})
 
 
 def from_subjects(manager, task_id, lab_task, subjects, contract):
@@ -231,8 +241,8 @@ def compose(manager, task_id, lab_task, node_id, attempt_id, contract_id, releas
         raise ValueError('compiled_engine.build_attempt_id must name a successful build')
     attempt, archive, receipt = retained_build(manager.store, task_id, attempt_id)
     binding, candidate_id = delivery_binding(manager, task_id, node_id, attempt, actor_node)
-    # Load the exact document whose digest was pinned. Some legacy contract readers
-    # resolve host paths in their in-memory views.
+    # Carry the exact pinned JSON because canonical transport can reorder object keys
+    # and change the bytes that Lab Manager checks against the contract digest.
     contract_bytes = contract.path.read_bytes()
     if hashlib.sha256(contract_bytes).hexdigest() != digest:
         raise ValueError('The pinned contract changed while composing the delivery')
@@ -241,7 +251,7 @@ def compose(manager, task_id, lab_task, node_id, attempt_id, contract_id, releas
     package = dict(schema=PACKAGE,
                    origin=dict(run_id=manager._factory_run_id(task_id), task_id=task_id, node_id=node_id,
                                candidate_id=candidate_id),
-                   contract=dict(id=contract['contract_id'], sha256=digest, document=json.loads(contract_bytes)),
+                   contract=dict(id=contract['contract_id'], sha256=digest, document=contract_bytes.decode('utf-8')),
                    compiled_engine=dict(archive=descriptor(archive), builder_receipt=descriptor(receipt)),
                    lab_task=requested)
     package['package_id'] = _package_id(package)

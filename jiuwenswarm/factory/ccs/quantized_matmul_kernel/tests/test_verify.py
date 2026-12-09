@@ -184,6 +184,17 @@ class VerifyTest(unittest.TestCase):
         self.assertFalse(output["done"])
         self.assert_status(output, "env_gate_default_off", "fail")
 
+    def test_default_on_policy_requires_literal_zero_opt_out(self):
+        text = self.candidate().replace(GOOD_GATE, 'gate == nullptr || std::strcmp(gate, "0") != 0')
+        output = verify(self.inputs(self.patch("default-on.diff", text), activation_policy="default_on"))
+        self.assertEqual(output["done"], shutil.which("g++") is not None, output)
+        for name in ("env_gate_default_on", "gate_read_cached", "allowed_paths", "allocation_fallback"):
+            self.assert_status(output, name, "pass")
+        wrong = text.replace('gate, "0"', 'gate, "1"')
+        output = verify(self.inputs(self.patch("wrong-opt-out.diff", wrong), activation_policy="default_on"))
+        self.assertFalse(output["done"])
+        self.assert_status(output, "env_gate_default_on", "fail")
+
     def test_gate_without_literal_one_is_rejected(self):
         text = self.candidate().replace('"1") == 0', '"true") == 0')
         output = verify(self.inputs(self.patch("true-gate.diff", text)))
@@ -218,6 +229,19 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(finding["status"], "info")
         self.assertIn(f"{EXISTING}: fixture_copy", finding["detail"])
         self.assertEqual(out["done"], shutil.which("g++") is not None, out)
+
+    def test_existing_source_change_has_no_new_file_syntax_obligation(self):
+        added = self.apply_good()
+        implementation = added.read_text().replace(GOOD_GATE, 'gate == nullptr || std::strcmp(gate, "0") != 0')
+        added.unlink()
+        tracked = self.checkout / EXISTING
+        tracked.write_text(tracked.read_text() + implementation)
+
+        output = verify(self.inputs(activation_policy="default_on"))
+
+        self.assertTrue(output["done"], output)
+        self.assert_status(output, "new_files_syntax", "info")
+        self.assertFalse(any(row["stage"] == "compile" for row in output["checks"]), output)
 
     def test_working_tree_with_untracked_addition(self):
         self.apply_good()

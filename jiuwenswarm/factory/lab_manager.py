@@ -1098,14 +1098,19 @@ class LabManager:
         legacy_id = legacy_request_id_for(task_id, package_id, idem_key)
         if not compiled and legacy_id != request_id:
             try:
-                existing_legacy = self.store._get('observations', task_id, f'{legacy_id}:request')
-                sent_legacy = existing_legacy.get('values') or {}
-                if (existing_legacy.get('kind') == 'lab_request'
-                        and sent_legacy.get('package_id') == package_id
-                        and sent_legacy.get('idem_key') == idem_key):
-                    request_id = legacy_id
+                legacy_receipt = self.store._get('observations', task_id, f'{legacy_id}:request')
             except NotFound:
-                pass
+                legacy_receipt = None
+            if legacy_receipt is not None and legacy_receipt['kind'] == 'lab_request':
+                retained = legacy_receipt.get('values') or {}
+            else:
+                try:
+                    retained = json.loads(self.store.artifact_bytes(task_id, legacy_id + ':send-intent'))
+                except NotFound:
+                    retained = {}
+            if (retained.get('request_id') == legacy_id and retained.get('package_id') == package_id
+                    and retained.get('idem_key') == idem_key):
+                request_id = legacy_id
         # The remote message log and Factory store cannot commit in one transaction.
         # Serialize callers sharing this Factory home; the durable intent also survives a crash.
         lock_dir = self.store.home / 'lab-send-locks'
@@ -1190,7 +1195,7 @@ class LabManager:
                 previous_intent.get('package_id') != package_id
                 or (previous_intent.get('package_sha256') is not None
                     and previous_intent.get('package_sha256') != package_sha256)
-                or previous_intent.get('release_digest') != release_digest):
+                or previous_intent.get('release_digest', release_digest) != release_digest):
             raise ValueError('idem_key already bound to a different lab package')
         run_id = package_run_id(package)
         is_legacy = request_id == legacy_request_id_for(task_id, package_id, idem_key)
@@ -1233,7 +1238,7 @@ class LabManager:
                 # committed remote publication reconciles cleanly without duplicating.
                 if (previous.get('package_id') != package_id
                         or previous.get('package_sha256') not in (None, package_sha256)
-                        or previous.get('release_digest') != release_digest):
+                        or previous.get('release_digest', release_digest) != release_digest):
                     raise ValueError('idem_key already bound to a different lab package') from None
                 normalized_prev = dict(
                     request_id=previous.get('request_id'),

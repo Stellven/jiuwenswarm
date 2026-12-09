@@ -146,6 +146,46 @@ def _persist_tool_receipt(receipt_dir, receipt_id, payload, *, extra_secrets=())
         return None
 
 
+def _scheduler_model_brief(payload, receipt_id):
+    """Keep the editable final and current constraints together in the first tool result."""
+    if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
+        try:
+            payload = json.loads(payload[0].get('text', ''))
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(payload, dict):
+        return None
+    outputs = payload.get('outputs')
+    brief = outputs.get('brief') if isinstance(outputs, dict) else None
+    if not isinstance(brief, dict) or not isinstance(brief.get('draft_final'), dict):
+        return None
+    result = {'brief': {'draft_final': brief['draft_final']}}
+    if receipt_id is not None:
+        result['receipt_id'] = receipt_id
+    if _serialized_len(result) > MAX_TOOL_RESULT_CHARS:
+        return None
+    summary = result['brief']
+    preliminary = brief.get('preliminary') or {}
+    failure = brief.get('failure') or {}
+    capsules = {name: {key: entry[key] for key in ('release', 'version', 'checker_tools_by_output')
+                       if key in entry} for name, entry in (brief.get('capsules') or {}).items()}
+    sections = {
+        'latest_operator_note': brief.get('latest_operator_note'),
+        'slots': preliminary.get('slots'),
+        'bounds': preliminary.get('bounds'),
+        'failure': {key: failure[key] for key in ('failed_check', 'reason', 'issues', 'capsule_findings')
+                    if key in failure},
+        'refusals': (brief.get('refusals') or [])[-2:],
+        'inputs': brief.get('inputs'),
+        'capsules': capsules,
+        'rule': brief.get('rule'),
+    }
+    for key, value in sections.items():
+        if value and _serialized_len({**result, 'brief': {**summary, key: value}}) <= MAX_TOOL_RESULT_CHARS:
+            summary[key] = value
+    return result
+
+
 def read_tool_receipt(receipt_path, *, offset=0, limit=MAX_TOOL_RESULT_CHARS, extra_secrets=()):
     """Read a slice of a redacted receipt, including receipts written before redaction."""
     text = Path(receipt_path).read_text(encoding='utf-8')
@@ -199,6 +239,13 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
             receipt = payload
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
+        if (name == 'cc_call' and arguments.get('cc') == 'factory.scheduler'
+                and arguments.get('capability') == 'brief'):
+            brief = _scheduler_model_brief(payload, call_id)
+            if brief is not None:
+                if not _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets):
+                    brief.pop('receipt_id', None)
+                return json.dumps(brief, ensure_ascii=True)
         if len(tool_payload_text(payload).encode('utf-8', errors='replace')) <= DEFAULT_MAX_TOOL_OUTPUT_BYTES:
             return payload
         receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets)
@@ -408,7 +455,9 @@ async def _run(request, mcp_path, role, events, settings):
         'the kit material relevant to that finding. Use the source workbench to '
         'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.')
     if role == 'actor':
-        instructions += f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
+        instructions += (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}. '
+                         'Use the host-captured diff identity from node check receipts for checker claims. '
+                         'Local patch diagnostics can serialize the same source changes differently.')
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     from .deep_agent_runtime import SCHEDULER_HARD_BUDGET

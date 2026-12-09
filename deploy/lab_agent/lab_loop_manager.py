@@ -81,6 +81,13 @@ def _derive_request_id(task_id: str, package_id: str, idem_key: str, run_id: str
     return request_id_for(task_id, package_id, idem_key)
 
 
+def _package_contract_document(package: dict) -> dict:
+    document = (package.get("contract") or {}).get("document")
+    if isinstance(document, str):
+        document = json.loads(document)
+    return document if isinstance(document, dict) else {}
+
+
 def _package_custody_summary(package: dict) -> dict:
     """Extract canonical custody metadata from v1 or forward-compatible v2 lab packages."""
     pkg_sha = hashlib.sha256(canonical(package).encode("utf-8")).hexdigest()
@@ -101,7 +108,7 @@ def _package_custody_summary(package: dict) -> dict:
             recipe = payload.get("recipe")
             break
     contract = package.get("contract") if isinstance(package.get("contract"), dict) else {}
-    contract_doc = contract.get("document") if isinstance(contract.get("document"), dict) else {}
+    contract_doc = _package_contract_document(package)
     loop_ext = ((contract_doc.get("extensions") or {}).get("factory.lab-loop")) or {}
     v2_ext = ((lab_task.get("extensions") or {}).get("factory.lab-package-v2")) or {}
     model_v2 = lab_task.get("model") if isinstance(lab_task.get("model"), dict) else {}
@@ -282,7 +289,7 @@ def _match_model_capability(models_map: dict[str, dict], requested: str) -> tupl
 
 def _extract_package_requirements(package: dict) -> dict:
     """Extract generic target profile, build recipes, and logical model requirements from a v1 or v2 package."""
-    contract_doc = (package.get("contract") or {}).get("document") or {}
+    contract_doc = _package_contract_document(package)
     extensions = contract_doc.get("extensions") or {}
     ctrl_ext = extensions.get("factory.lab-control") if isinstance(extensions.get("factory.lab-control"), dict) else {}
     loop_ext = extensions.get("factory.lab-loop") if isinstance(extensions.get("factory.lab-loop"), dict) else {}
@@ -551,7 +558,7 @@ class MeasurementIndex:
                 pkg = json.loads(store.artifact_bytes(task_id, f"lab-package:{pkg_id}").decode("utf-8"))
             except Exception:
                 pkg = {}
-        contract_doc = ((pkg.get("contract") or {}).get("document")) or {}
+        contract_doc = _package_contract_document(pkg)
         target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
         target_id = ((body.get("lab") or {}).get("name")) or ""
         hardware = f"{target_id}/{target_profile}" if target_id and target_profile else (target_id or target_profile)
@@ -2548,9 +2555,9 @@ class NSparkLabManager:
         # Build a non-mutating routing hint (original_package stays byte-identical).
         routing_pkg = json.loads(json.dumps(original_package))
         if target_id:
-            routing_pkg.setdefault("contract", {}).setdefault("document", {}).setdefault(
-                "extensions", {}
-            ).setdefault("factory.lab-control", {})["target_affinity"] = target_id
+            document = _package_contract_document(routing_pkg)
+            routing_pkg.setdefault("contract", {})["document"] = document
+            document.setdefault("extensions", {}).setdefault("factory.lab-control", {})["target_affinity"] = target_id
         dest_target = self._select_target_for_package(routing_pkg, check_readiness=True)
 
         package_id = str(original_package.get("package_id") or original_request_id)

@@ -5,7 +5,7 @@
 Use the actor's deterministic callable tools in your own session before editing or handing off:
 
 1. **Anchor hooks with `engine.build_expert_fill.locate_hooks`** — pass `checkout` (and optional `patterns` / `globs`) to get exact `{file, line, symbol, text}` locations for tier-aware demand expert fill and residency query hooks (`sched_copy_experts`, `llama_moe_cache`, `is_cached`, `llama_prefetch`) without blind grepping.
-2. **Keep edits surgical & off by default** — stay within the allowed source files, preserve stock behavior when `LLAMA_EXPERT_FILL` is unset/non-`1`, and follow the marker/invariant contract below.
+2. **Keep edits surgical and honor the pinned activation policy** — stay within the allowed source files and preserve stock behavior on the disabled path. These examples use the legacy `default_off` policy. When the node pins `default_on`, unset enables fill on eligible inputs and `LLAMA_EXPERT_FILL=0` takes the quiet stock path.
 3. **Self-verify with `engine.build_expert_fill.local_patch_check`** — validate `base_commit`, `head`, `diff_sha256`, changed paths, UTF-8/size limits, absence of merge-conflict markers, and lightweight syntax directly in your session.
 4. **Source-only delivery boundary** — deliver the verified source diff/commit on your owned checkout for checker and Lab Manager custody; **no Factory Docker image build is required** in this specialist node.
 
@@ -22,7 +22,7 @@ These names are fixed; everything else (structure, file names, defaults of the o
 | --- | --- |
 | Gate | `LLAMA_EXPERT_FILL=1` turns the fill on; unset or `0` is the stock path. |
 | Read-all knob | `LLAMA_EXPERT_FILL_SKIP_RESIDENT=0` reads every selected range even when resident (default 1). The tiny pack is always resident, so this is how verify sees the read pool work. |
-| Phase knob | `LLAMA_EXPERT_FILL_MAX_TOKENS=N` fills ubatches of at most N tokens (default 1 = decode only), `0` every ubatch. |
+| Microbatch knob | `LLAMA_EXPERT_FILL_MAX_TOKENS=N` admits nonempty decoder microbatches of at most N tokens (default 1), `0` admits every nonempty microbatch. |
 | GPU-cache knob | `LLAMA_EXPERT_FILL_SKIP_CACHED=0` also reads experts the GPU MoE cache holds (default 1 skips them; 0 is for diagnosis). |
 | Budget knob | `LLAMA_EXPERT_FILL_MAX_MIB=N` reads at most N MiB per ubatch (default 1024, `0` unlimited); bytes past it are not read (they fault in as in stock) and are counted. |
 | Cache query | one additive const member of `llama_moe_cache`, e.g. `bool is_cached(int32_t il, int32_t e) const` (false when the layer is not cached). No other change in `src/llama-moe-cache.{h,cpp}`. |
@@ -107,7 +107,7 @@ with your own fd (not the mapping's).
 
 ## 5. Gate the phase
 
-Set a per-ubatch flag in `process_ubatch` before compute: fill only when `n_tokens <= MAX_TOKENS` (default 1).
+Set a per-ubatch flag in `process_ubatch` before compute: for a positive limit, fill only when the graph is a decoder graph and `0 < n_tokens <= MAX_TOKENS` (default 1). A one-token prompt or prompt tail can qualify because the pinned engine does not carry server phase metadata. A zero limit explicitly admits every nonempty microbatch.
 Prefill reads experts densely and gains little from per-layer fills; keep it stock unless measured.
 
 ## 6. Build and self-check (capped, niced)

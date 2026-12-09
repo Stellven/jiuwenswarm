@@ -912,22 +912,30 @@ def _git(checkout, *args, env=None, binary=False):
     return done.stdout if binary else done.stdout.decode().strip()
 
 
-def working_diff(checkout, *, base=None):
-    """Staged, unstaged and untracked changes against base (or HEAD), without touching the index."""
-    with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
-        _git(checkout, 'read-tree', 'HEAD', env=env)
-        _git(checkout, 'add', '-A', env=env)
-        tree = _git(checkout, 'write-tree', env=env)
-    return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', base or 'HEAD', tree, binary=True)
+def working_diff(checkout, *, base=None, read_only=False):
+    """Capture staged, unstaged and untracked changes without touching the real index."""
+    from .cc_mimo_tools import snapshot_diff
+
+    try:
+        return snapshot_diff(checkout, base=base, read_only=read_only)
+    except ValueError as exc:
+        raise CheckError(str(exc)) from exc
 
 
 def _diff_base(host, task, checkout):
-    """Return (HEAD, diff_base): pre_integration_commit when localcommit advanced HEAD, else HEAD."""
+    """Return HEAD and the candidate's preimage, including any accepted ancestor merges."""
     head = _git(checkout, 'rev-parse', 'HEAD')
     if task is None and host is not None:
         return head, head
     base = ((task or {}).get('source') or {}).get('pre_integration_commit')
+    if host is not None and base and (Path(checkout) / '.git').is_file():
+        from .parallel import merge_records
+
+        records = merge_records(getattr(host, '_store', host), task['task_id'])
+        merged = next((row for row in reversed(records)
+                       if row.get('outcome') == 'merged' and row.get('path') == str(checkout)), None)
+        if merged:
+            base = merged['commit']
     if not base or head == base or not (task.get('constraints') or {}).get('local_commits'):
         return head, head
     check = subprocess.run(
@@ -991,6 +999,21 @@ def _carried_source_trace(host, task_id, node, checkout, versions):
                                    unchanged_in_candidate=name in versions and
                                    versions[name]['candidate_sha256'] == row['candidate_sha256'])
                         for name, row in original.items()})
+    return None
+
+
+def _source_ancestry(host, task_id, node_id, checkout, preimage):
+    """Expose accepted ancestor diffs only when they produced this candidate's exact preimage."""
+    from .parallel import merge_records
+
+    path = str(Path(checkout).resolve())
+    for row in reversed(merge_records(getattr(host, '_store', host), task_id, node_id)):
+        if row.get('outcome') != 'merged' or row.get('unmerged'):
+            continue
+        if row.get('path') == path and row.get('commit') == preimage:
+            return dict(observation=row['obs_id'], engine_base=row['base'], preimage_commit=row['commit'],
+                        preimage_tree=row.get('tree') or _git(checkout, 'rev-parse', f'{preimage}^{{tree}}'),
+                        accepted_diffs=row['applied'])
     return None
 
 
@@ -1324,14 +1347,21 @@ def _limited(argv, role):
 def _role_prompt(role, packet):
     schema = ROLE_SCHEMAS[role]
     instruction = ('Check this CC against its checker rules. Use the supplied candidate evidence and checker '
-                   'materials. Judge each applicable rule separately '
+                   'materials. Use the output scope for context and judge this capsule’s own contribution. '
+                   'The standalone node verifier judges the combined output. Do not require other capsule '
+                   'sign-offs or the node verdict unless a sealed checker rule explicitly requires that evidence. '
+                   'Judge each applicable rule separately '
                    'and cite the observed evidence for each status. A tool row with verified_diff is linked by '
                    'the host to the exact patch bytes and base revision that the tool checked. '
+                   'A source_ancestry record links that preimage to the pinned engine base through accepted '
+                   'ancestor diffs. Use it when judging the base and the scope of a downstream patch. '
                    'Use passing tool results for the mechanical properties they check, such as whether the '
                    'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
                    'For Source Workbench, file_versions contains base and candidate SHA256 and Git-measured '
                    'line counts after applying the exact patch in a private checkout. Use those counts for '
-                   'mechanical line totals. '
+                   'mechanical line totals. Workbench signs source custody, applicability, and file scope; '
+                   'the specialist decides domain semantics and the separate node verdict combines the sign-offs. '
+                   'A local_patch trace records its own explicit base and patch identity. '
                    'Read and edit receipts describe the file at the time of that call. Account for later writes '
                    'when comparing a receipt with the final candidate. A carried_source observation proves how '
                    'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
@@ -1343,12 +1373,19 @@ def _role_prompt(role, packet):
                    'Judge the combined outputs against every substantive node criterion. Interpret scope from '
                    'the brief and inputs. Use capsule sign-offs, artifacts, and host measurements to verify claims. '
                    'Trace receipts identify calls and jobs; historical findings apply to their original candidate. '
+                   'A local_patch trace describes the tool’s own declared base and diff. It can include carried '
+                   'changes when the tool compares against stock; use the host measurement for the node delta. '
                    'Issue the blocking verdict for this candidate map. This verdict fulfills the review lifecycle '
                    'requirement; the host records it and requires a current pass before closure. '
                    'Accept evidence in any form the contract allows. Fail on missing required evidence. For each '
                    'unmet criterion, cite the evidence, distinguish defects from missing proof, and tell the '
                    'scheduler the smallest observation or repair needed. Use null for node-wide issues.')
     subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if role == 'checker' and packet.get('lab_delivery') == 'custody':
+        instruction += (' Use output_scope to judge the admitted criteria and tool stages. For a source diff '
+                        'admitted for custody, judge each rule that can be checked at the admitted stage. '
+                        'Describe later Lab execution, parity and timing as pending in findings. Use '
+                        'cant_tell only when evidence required at the admitted stage is missing.')
     if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
         instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
                         'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '
@@ -1395,10 +1432,12 @@ def _checked_role_reply(raw, role, packet):
     failed_rows = any(row['status'] == 'fail' for row in rows)
     if reply['verdict'] == 'fail' and not (failed_rows or findings):
         raise ValueError(f'{role} reported failure without evidence of what failed')
+    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
+    if failed:
+        return reply, False
     if reply['verdict'] == 'cant_tell' or any(r['status'] == 'cant_tell' for r in rows):
         return reply, None
-    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
-    return reply, not failed
+    return reply, True
 
 
 def _role_decision(reviewer, role, packet, workspace):
@@ -1649,7 +1688,7 @@ def _trace_fields(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def _tool_trace(call_id, result, *, source_workbench=False):
+def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1675,6 +1714,15 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 inputs = (result.get('provenance') or {}).get('inputs')
                 if isinstance(inputs, dict):
                     receipt['requested_file'] = _trace_fields(inputs, ('path', 'expected_sha256', 'result_sha256'))
+            if source_workbench and result.get('capability') == 'inspect':
+                output = (result.get('outputs') or {}).get('result')
+                if isinstance(output, dict):
+                    receipt['checkout'] = _trace_fields(output, ('root', 'head', 'tree'))
+            if local_patch_check and result.get('capability') == 'local_patch_check':
+                output = result.get('outputs')
+                if isinstance(output, dict):
+                    receipt['local_patch'] = _trace_fields(
+                        output, ('passed', 'base_commit', 'head', 'head_tree', 'paths', 'diff_sha256'))
             break
         if 'isError' in result:
             receipt['tool_error'] = result['isError']
@@ -1692,8 +1740,13 @@ def _tool_trace(call_id, result, *, source_workbench=False):
 def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
+    def local_patch_check(owner, capability):
+        return capability == 'local_patch_check' and owner in {
+            'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'}
+
     def visible(owner, capability):
         return (cc_id is None or owner == cc_id or
+                (cc_id == 'factory.source_workbench' and local_patch_check(owner, capability)) or
                 (share_source_writes and owner == 'factory.source_workbench'
                  and capability in ('write', 'edit', 'localcommit', 'apply_input')))
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
@@ -1736,15 +1789,17 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if turn not in turns and (turn in seen_turns or addressed.get('node_id') != node_id):
                         continue
                     call_id = tool['tool_call_id']
-                    call_ids[call_id] = owner
+                    call_ids[call_id] = owner, capability
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
                                       arguments_sha256=_sha(args), **binding,
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
                 elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
                     call_id = event['tool_call_id']
-                    tool_results.append(_tool_trace(call_id, event.get('result'),
-                                                    source_workbench=call_ids[call_id] == 'factory.source_workbench'))
+                    owner, capability = call_ids[call_id]
+                    tool_results.append(_tool_trace(
+                        call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
+                        local_patch_check=local_patch_check(owner, capability)))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
@@ -2555,6 +2610,9 @@ class NodeChecks:
                                capture_output=True)
                 versions = _source_file_versions(target)
                 outputs[name]['file_versions'] = versions
+                ancestry = _source_ancestry(self.store, task['task_id'], node['node_id'], inputs['checkout'], base)
+                if ancestry:
+                    outputs[name]['source_ancestry'] = ancestry
                 carry = _carried_source_trace(self.store, task['task_id'], node, target, versions)
                 if carry:
                     outputs[name]['carried_source'] = carry
@@ -2578,8 +2636,15 @@ class NodeChecks:
             except UnicodeDecodeError:
                 material['encoding'] = 'binary'
             content[name] = material
+        output_scope = {
+            out['name']: dict(criteria=out.get('criteria', []), tools=[
+                _trace_fields(entry, ('verifier', 'stage')) for entry in entries if entry['name'] == out['name']
+            ])
+            for out in context['check']['outputs'] if out['name'] in outputs
+        }
         return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
+                    output_scope=output_scope, lab_delivery=(task.get('constraints') or {}).get('lab_delivery'),
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
                     traces=traces)
 
@@ -2698,6 +2763,10 @@ class NodeChecks:
             row = self._measurement(task['task_id'], measure)
             values['measurements'].append(row)
             results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
+            if out['kind'] == 'diff':
+                ancestry = _source_ancestry(self.store, task_id, node['node_id'], inputs['checkout'], row['head'])
+                if ancestry:
+                    results[name]['source_ancestry'] = ancestry
             if out['kind'] == 'image' and row['passed']:
                 self._attach_build_evidence(values, name, row)
             if not row['passed']:
@@ -3429,6 +3498,9 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
+        workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
+        if workbench and 'base_commit' in takes:
+            inputs.setdefault('base_commit', request['head'])
         if 'diff_path' in takes:
             # Capped workers have a separate job directory. The verified store blob is the same
             # captured patch for both ordinary and capped dispatch.
@@ -3451,8 +3523,7 @@ class NodeChecks:
         with ExitStack() as stack:
             if 'checkout' in takes:
                 inputs['checkout'] = request['checkout']
-                if (request['working'] and 'diff_path' in takes
-                        and (verifier['cc'], verifier['capability']) != ('factory.source_workbench', 'verify_change')):
+                if request['working'] and 'diff_path' in takes and not workbench:
                     # Patch consumers apply to a preimage. The workbench attests the original path itself
                     # and reads its preimage from HEAD using a private index.
                     base = Path(work) / (call_key + '-base')

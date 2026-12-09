@@ -97,6 +97,78 @@ def test_run_parallel_direct_node_opens_worker_store_without_thread_error(tmp_pa
         assert worker_checks and worker_checks[0][0] == 't-direct-thread' and worker_checks[0][1] == 'inspect_1'
 
 
+def test_run_parallel_rechecks_terminal_after_direct_progress(tmp_path, monkeypatch):
+    home = tmp_path / 'factory'
+    task_id = 'direct-rescan'
+    with Store(home) as store:
+        store.create_task(dict(task_id=task_id, objective='Recheck state after direct progress',
+                               constraints={'parallel': {'max_nodes': 2}},
+                               budget={'max_turns': 4, 'wall_clock_s': 60}))
+        with store._transaction():
+            _apply_patch(store, task_id, {'add': [_node(dict(
+                node_id='inspect', kind='inspect', title='Inspect', depends_on=[]), 0)]},
+                0, 0, seed=True, planner='test')
+
+        def complete_direct(worker, current_task_id, _node):
+            obs = worker.append_observation(current_task_id, dict(kind='evidence', values={'ok': True}))
+            rev = worker.get_task(current_task_id)['current_decision_rev']
+            worker.advance_decision(current_task_id, rev, dict(
+                action={'type': 'accept'}, evidence_ids=[obs['obs_id']], reason_for_change='Direct work complete'))
+            return {'mode': 'fixture_state_change'}
+
+        facade_calls = []
+
+        async def facade(request):
+            facade_calls.append(request)
+            yield {'event_type': 'chat.final', 'content': 'Unexpected model turn'}
+
+        monkeypatch.setattr(scheduler_direct, 'execute_direct_node', complete_direct)
+        controller = Controller(home, store=store, facade=facade)
+        result = asyncio.run(controller.run(task_id))
+
+    assert result['outcome'] == 'accept'
+    assert not facade_calls
+
+
+def test_run_parallel_starts_ready_actor_while_direct_work_waits(tmp_path, monkeypatch):
+    from threading import Event
+
+    home = tmp_path / 'factory'
+    task_id = 'direct-sibling'
+    actor_started = Event()
+    with Store(home) as store:
+        store.create_task(dict(task_id=task_id, objective='Keep ready sibling moving',
+                               constraints={'parallel': {'max_nodes': 2}},
+                               budget={'max_turns': 4, 'wall_clock_s': 60}))
+        with store._transaction():
+            _apply_patch(store, task_id, {'add': [_node(dict(
+                node_id=key, kind='inspect', title=key, depends_on=[]), 0)
+                for key in ('a_slow', 'b_ready')]}, 0, 0, seed=True, planner='test')
+
+        def direct(worker, current_task_id, node):
+            if node['node_id'] != 'a_slow':
+                return None
+            assert actor_started.wait(timeout=5), 'ready actor waited for unrelated direct work'
+            obs = worker.append_observation(current_task_id, dict(kind='evidence', values={'ok': True}))
+            rev = worker.get_task(current_task_id)['current_decision_rev']
+            worker.advance_decision(current_task_id, rev, dict(
+                action={'type': 'accept'}, evidence_ids=[obs['obs_id']], reason_for_change='Direct work complete'))
+            return {'mode': 'fixture_state_change'}
+
+        async def facade(request):
+            query = json.loads(request.params['query'])
+            assert query['node_id'] == 'b_ready'
+            actor_started.set()
+            yield {'event_type': 'chat.final', 'content': 'Finished'}
+
+        monkeypatch.setattr(scheduler_direct, 'execute_direct_node', direct)
+        controller = Controller(home, store=store, facade=facade)
+        result = asyncio.run(controller.run(task_id))
+
+    assert actor_started.is_set()
+    assert result['outcome'] == 'accept'
+
+
 # --- Finding #3: legacy M2 request_id compatibility & non-duplicating retry ---
 def test_lab_manager_preserves_legacy_m2_request_id_and_avoids_duplicate_send(tmp_path, monkeypatch):
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
@@ -267,6 +339,24 @@ def test_direct_source_deliver_requires_head_tree_and_never_binds_candidate_to_b
         monkeypatch.setattr(manager, '_contract', read_contract)
         assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_with_tree, manager=manager) is None
         assert inspected == ['star-deepseek-v2']
+
+        from jiuwenswarm.factory.scheduler import _host_records
+
+        def unavailable(*_):
+            raise OSError('test contract source unavailable')
+
+        assert not _host_records(store, 't-guard', 'direct_delivery_failure')
+        monkeypatch.setattr(manager, '_contract', unavailable)
+        assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_with_tree, manager=manager) is None
+        _, record, _ = _host_records(store, 't-guard', 'direct_delivery_failure')[0]
+        assert record == dict(node_id='deliver_2', final_contract='final', generation=None, stage='load_contract',
+                              error_type='OSError', diagnostic='test contract source unavailable', head_tree=head_tree)
+        task = store.get_task('t-guard')
+        context = scheduler_direct.build_agent_context(store, task, deliver_with_tree)
+        assert context['direct_delivery_failure']['diagnostic'] == record['diagnostic']
+        revised = dict(deliver_with_tree, checks_after='new-generation')
+        assert 'direct_delivery_failure' not in scheduler_direct.build_agent_context(store, task, revised)
+
 
 
 # --- Finding #7: build_agent_context applies task read grants to prior_lessons ---

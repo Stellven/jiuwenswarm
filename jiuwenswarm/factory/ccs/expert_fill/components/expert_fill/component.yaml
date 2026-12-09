@@ -45,7 +45,7 @@ configuration:
     LLAMA_EXPERT_FILL: {default: '0', values: ['0', '1']}
     LLAMA_EXPERT_FILL_THREADS: {default: '8', range: [1, 64]}
     LLAMA_EXPERT_FILL_CHUNK_KIB: {default: '1024', range: [64, 65536]}
-    LLAMA_EXPERT_FILL_MAX_TOKENS: {default: '1', note: 'fill only ubatches with at most this many tokens (decode); 0 = every ubatch'}
+    LLAMA_EXPERT_FILL_MAX_TOKENS: {default: '1', note: 'a positive limit admits nonempty decoder microbatches at or below this size; 0 admits every nonempty microbatch'}
     LLAMA_EXPERT_FILL_SKIP_RESIDENT: {default: '1', note: '0 reads every selected range (calibration)'}
     LLAMA_EXPERT_FILL_SKIP_CACHED: {default: '1', note: '0 also reads experts the GPU MoE cache holds (diagnosis)'}
     LLAMA_EXPERT_FILL_MAX_MIB: {default: '1024', note: 'read budget per ubatch in MiB; past it ranges fault in normally; 0 = unlimited'}
@@ -61,7 +61,7 @@ tier_share: 'GPU tier = gpu_cached / selected; of the probed bytes, page cache =
 correctness_obligations:
   - Greedy output byte-identical to stock with the gate unset and set, on CPU and on the CUDA path with the MoE cache.
   - Several ubatches with the fill on every ubatch and a longer generation byte-identical to stock.
-  - Prefill ubatches are not filled with the default knobs.
+  - With the default token limit of one, only nonempty one-token decoder microbatches are eligible. A one-token prompt or prompt tail can qualify at this engine boundary.
   - No NaN; perplexity with the fill on every ubatch equals stock.
   - No cut of a cached layer's graph by the eval callback (it changes CUDA op fusion).
 rollback:

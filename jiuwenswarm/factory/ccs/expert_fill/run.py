@@ -46,6 +46,7 @@ ACCEPTANCE = ("parity_gate_unset", "parity_gate_set", "marker_only_with_gate", "
               "parity_multi_ubatch", "budget_bounds_reads", "no_nan")
 DEFAULT_PACK = "tiny-q2exps.gguf"
 ON = {"LLAMA_EXPERT_FILL": "1"}
+OFF = {"LLAMA_EXPERT_FILL": "0"}
 COLD = {**ON, "LLAMA_EXPERT_FILL_SKIP_RESIDENT": "0"}  # read every selected range (the tiny pack is resident)
 EVERY = {**COLD, "LLAMA_EXPERT_FILL_MAX_TOKENS": "0"}  # and fill every ubatch, prefill included
 
@@ -195,12 +196,16 @@ def runtime(inputs, checkout, head, work, src, require, cap):
                      f"{'matches' if out2 == out_s else 'differs'}: {out1[-160:]!r} {err1[-300:]} {err2[-300:]}",
                      RUNTIME))
     m1 = fill_runs.markers(err1)
-    stray = [ln for ln in err0.splitlines() if "expert_fill" in ln]
-    ok = not stray and len(m1) == 1
-    acc.append(check("marker_only_with_gate", "pass" if ok else "fail",
-                     f"gate set: {m1[0].strip()!r}; gate unset: no expert_fill line" if ok else
-                     f"gate unset printed {stray[:3]}; gate set printed {len(m1)} active markers {m1[:2]} "
-                     "(want exactly one per context)", RUNTIME))
+    if inputs.get("activation_policy") == "default_on":
+        rc_off, out_off, err_off, _ = fill_runs.simple(cand, pack, co.capped, cap, env=OFF)
+        ok = (rc_off == 0 and out_off == out_s and not fill_runs.markers(err_off)
+              and len(fill_runs.markers(err0)) == len(m1) == 1)
+        marker_detail = "Unset and explicit enable activate once; explicit opt-out is inactive and matches stock."
+    else:
+        stray = [ln for ln in err0.splitlines() if "expert_fill" in ln]
+        ok = not stray and len(m1) == 1
+        marker_detail = f"Gate unset: {stray[:3]}; gate set: {len(m1)} active markers {m1[:2]}."
+    acc.append(check("marker_only_with_gate", "pass" if ok else "fail", marker_detail, RUNTIME))
     s1, s2 = fill_runs.stats(err1), fill_runs.stats(err2)
     problems = stats_problems(s1, s2)
     acc.append(check("fill_stats", "fail" if problems else "pass", problems or
@@ -209,8 +214,8 @@ def runtime(inputs, checkout, head, work, src, require, cap):
     sp = fill_runs.stats(errp)
     ok = rcp == 0 and sp is not None and sp.get("calls", -1) == 0
     acc.append(check("prefill_not_filled", "pass" if ok else "fail",
-                     "prompt-only run (-n 1) with the gate set: stats calls=0 (decode-only by default)" if ok else
-                     f"prompt-only run rc {rcp}, stats {sp}: the default fill touches prefill ubatches", RUNTIME))
+                     "standard multi-token prompt fixture (-n 1) with the gate set: stats calls=0" if ok else
+                     f"prompt-only run rc {rcp}, stats {sp}: the standard multi-token prompt fixture did not stay inactive", RUNTIME))
 
     # several ubatches: a prompt longer than the default ubatch, the fill on every ubatch, a longer generation
     rcl_s, outl_s, errl_s, _ = fill_runs.simple(stock, pack, co.capped, cap, n=96, prompt=fill_runs.LONG_PROMPT)
@@ -348,10 +353,13 @@ def do_verify(inputs):
         row = check("git_checkout", "skipped", "Git is required to inspect the checkout.", STATIC)
         return result([dict(row, missing_tool="git")], require)
     try:
+        policy = inputs.get("activation_policy", "default_off")
+        if policy not in ("default_off", "default_on"):
+            raise ValueError("activation_policy must be default_off or default_on")
         change = co.review_change(inputs["checkout"], inputs.get("diff_path"), inputs.get("base"),
                                   inputs.get("carried_diff"))
         files, post, pre = change["files"], change["post"], change["pre"]
-        static_checks = fill_rules.fill_checks(files)
+        static_checks = fill_rules.fill_checks(files, activation_policy=policy)
     except (KeyError, OSError, ValueError) as exc:
         return result([check("patch_input", "fail", f"{type(exc).__name__}: {exc}", STATIC)], require)
     checkout, head = change["checkout"], change["head"]

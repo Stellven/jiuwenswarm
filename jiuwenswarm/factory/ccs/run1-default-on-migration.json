@@ -1,0 +1,79 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.3",
+      "from_release": "d74b0cfd0938fe3a5c8df169e83a13cfbb70fca193abd1d8ed695bf5b3047d5c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "2.0.5",
+      "to_release": "f3426bd312d44f228b59badcae29e465e38b0087f334ea85ec46be162d56f987",
+      "changed_files": [
+        "METHOD.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "helpers/fill_rules.py",
+        "roles.json",
+        "run.py",
+        "tests/test_fill_capabilities.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ab5618cc71bb9a82d22cf87511f575b56652ed4b",
+          "version": "2.0.4",
+          "release": "67e5058d10442b36cdee2c4128663d8d18453da41271b2534c8381eed8adbb5c"
+        },
+        {
+          "commit": "ab12805d65a1b8ccfafa6dee91c76d74f7fd90dc",
+          "version": "2.0.3",
+          "release": "acee802c636c06467434481f7acea9f6d6fb1439e28b29b1d2f3e7acfe7fe195"
+        },
+        {
+          "commit": "99fd588539ac281cd5e51d10833cfa734c121e35",
+          "version": "2.0.3",
+          "release": "afd8c26baf4bd65df8d369106ec7ebfccd04ef989aab03081fab35058e40e20e"
+        }
+      ],
+      "reason": "Add pinned default-on activation policies with independent opt-outs while retaining legacy defaults."
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "4fe1d7dcfbd89756b9a1f226a6c8269067e10163a553578151da716fafcf9efb",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "28f15aa7e537f95227095ef640d8b8118ef8a2b962f04120d26ebfe1569bbf8d",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ab12805d65a1b8ccfafa6dee91c76d74f7fd90dc",
+          "version": "1.0.3",
+          "release": "709a0b151ce18004915eebd433de43c7fdd62f324c0fce2b03fc84878b2560bd"
+        },
+        {
+          "commit": "aaa541c86bb122a4e26adb26e244316bf21e5fcb",
+          "version": "1.0.3",
+          "release": "cfd4f44023a8e17a7cc1acadc5f4b525fd15e4c483fe39afe255af0705684a65"
+        },
+        {
+          "commit": "dc9992cda6c2bba2f0f5b3a85f8ca08167929214",
+          "version": "1.0.3",
+          "release": "ff685cddafdce41e311a89a41442c9bfc18d86c1e9fa8506160c889bb480866a"
+        },
+        {
+          "commit": "99fd588539ac281cd5e51d10833cfa734c121e35",
+          "version": "1.0.3",
+          "release": "161b71e5918f5f0a4df85351483d419fbc3cfde558c273bd7701fb10bfc3e7ae"
+        }
+      ],
+      "reason": "Add pinned default-on activation policies with independent opt-outs while retaining legacy defaults."
+    }
+  ]
+}

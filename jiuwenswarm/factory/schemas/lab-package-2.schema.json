@@ -25,7 +25,7 @@
       "properties": {
         "id": {"$ref": "#/$defs/text"},
         "sha256": {"$ref": "#/$defs/sha256"},
-        "document": {"type": "object"}
+        "document": {"type": ["object", "string"]}
       }
     },
     "compiled_engine": {

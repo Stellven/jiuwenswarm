@@ -808,7 +808,8 @@ def proposal_problems(contract, document, prelim, final, known, task=None, *, pl
     never-weaker against the preliminary contract, then the whole node-contract document with the final in place."""
     from .node_contract import problems
     from .node_finalize import check_final
-    _c = task.get('constraints') if isinstance(task.get('constraints'), dict) else {}
+    constraints = (task or {}).get('constraints')
+    _c = constraints if isinstance(constraints, dict) else {}
     _no_extra_rev = bool(_c.get('exploratory_source_delivery') or _c.get('enforce_no_extra_review'))
     found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice, enforce_no_extra_review=_no_extra_rev)
     if found:
@@ -817,7 +818,12 @@ def proposal_problems(contract, document, prelim, final, known, task=None, *, pl
         from .node_check import CheckError, _apply_engine_source_check_policy
 
         if any(item['cc'] == 'factory.builder' for item in final['ccs']):
-            return ['Lab Manager owns compilation and image builds for source custody. Bind a source delivery capsule.']
+            from .lab_compiled_delivery import compiled_task_pins
+
+            delivery = _c.get('delivery') or {}
+            if (prelim.get('kind') != 'build' or delivery.get('mode') == 'source_only'
+                    or compiled_task_pins(contract) is None):
+                return ['Lab Manager owns compilation and image builds for source custody. Bind a source delivery capsule.']
         for capsule in final['ccs']:
             for tool in (capsule.get('checker') or {}).get('tools', ()):
                 cc, _, capability = tool['tool'].rpartition('.')

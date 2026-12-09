@@ -597,8 +597,8 @@ def node_worktree(host, task_id, node_id, checkout, base, root=None):
     order, committed so the node's own work is its working diff. Returns (path, None) or (None, failure record).
 
     A join whose final was revised after its merge conflict gets the diffs that apply; the conflicting ones are left
-    in ``<path>.unmerged/`` for its worker to resolve. A join (two or more predecessors) records its merged commit
-    (node_merge, outcome merged; ref refs/factory/<task>/<node> in the owned checkout)."""
+    in ``<path>.unmerged/`` for its worker to resolve. Replaying accepted patches records the resulting input
+    commit, tree and predecessor receipts, including for a linear dependency."""
     from .taskgraph import plan_get
     root = Path(root) if root is not None else worktree_root(host.home)
     nodes = plan_get(host, task_id)['nodes']
@@ -640,13 +640,13 @@ def node_worktree(host, task_id, node_id, checkout, base, root=None):
         _git(path, 'commit', '-q', '--allow-empty', '-m', f'factory merge: {item["node_id"]} {item["output"]} '
              f'{item["diff_sha256"][:12]}')
         applied.append(record)
-    if len(node.get('depends_on') or []) > 1 or unmerged:
+    if applied or unmerged or len(node.get('depends_on') or []) > 1:
         from .scheduler import host_record
         commit = _git(path, 'rev-parse', 'HEAD').stdout.strip()
         _git(checkout, 'update-ref', f'refs/factory/{task_id}/{node_id}', commit, check=False)
         host_record(host, task_id, MERGE_KIND, dict(
-            node_id=node_id, outcome='merged', base=base, stamp=stamp, commit=commit, applied=applied,
-            unmerged=unmerged, resolving=resolve, path=str(path)), by='controller', module='jiuwenswarm.factory.parallel',
+            node_id=node_id, outcome='merged', base=base, stamp=stamp, commit=commit,
+            tree=_git(path, 'rev-parse', 'HEAD^{tree}').stdout.strip(), applied=applied, unmerged=unmerged, resolving=resolve, path=str(path)), by='controller', module='jiuwenswarm.factory.parallel',
             limitations='Host record: the accepted predecessor diffs combined into this commit for the node.')
     if not resolve:
         _carry_rejected_diff(host, task_id, node, root, checkout, path)
