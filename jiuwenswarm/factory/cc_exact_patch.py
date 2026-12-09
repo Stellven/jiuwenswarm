@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from jiuwenswarm.ccv2.ccv2 import Host, IGNORED, load
+from jiuwenswarm.ccv2.ccv2 import Host, IGNORED, is_pinned_image, load, port
 from jiuwenswarm.ccv2.roles import read_audience_roles
 
 from . import cc_factory as factory
@@ -32,11 +32,15 @@ def profile_for(store, task_id, source):
     if not isinstance(profiles, dict) or source['check_profile'] not in profiles:
         raise ValueError('Task has no enrolled check profile for this patch')
     profile = profiles[source['check_profile']]
-    factory._fields(profile, 'cc parent_release operation route regression happy')
+    native_image = isinstance(profile, dict) and profile.get('route') == 'ccv2-native-image'
+    fields = 'cc parent_release operation route regression happy'
+    factory._fields(profile, fields + ' runner_image' if native_image else fields)
+    if native_image and not is_pinned_image(profile['runner_image']):
+        raise ValueError('Native patch qualification requires an immutable runner image digest')
     if (profile['cc'], profile['parent_release']) != (source['cc'], source['parent_release']):
         raise ValueError('Patch profile is enrolled for a different capsule or parent release')
     factory._name(profile['operation'])
-    if profile['route'] not in ('ccv2-fixture', 'ccv2-image'):
+    if profile['route'] not in ('ccv2-fixture', 'ccv2-image', 'ccv2-native-image'):
         raise ValueError('Unsupported exact patch qualification route')
     regression, happy = profile['regression'], profile['happy']
     error_case = isinstance(regression, dict) and 'parent_error' in regression
@@ -103,13 +107,21 @@ def _apply(bundle, data, deadline):
 def _route(declaration, bundle, profile, allowed_effects):
     operation = profile['operation']
     capability = declaration['capabilities'].get(operation)
-    if not capability or 'using' not in capability or 'service' in capability:
+    if not capability or 'using' not in capability or 'serves' in capability:
         raise ValueError('Patch check requires an existing callable operation')
     effects = set(capability['changes'])
     if not effects <= set(allowed_effects) or not effects <= {'process.exec'}:
         raise ValueError('Patch operation exceeds the enrolled execution effects')
     binding = declaration['bindings'][capability['using']]
-    if profile['route'] == 'ccv2-image':
+    if profile['route'] == 'ccv2-native-image':
+        if binding['kind'] != 'native':
+            raise ValueError('The native runner image route requires a native binding')
+        if set(capability['needs']) - {'python'}:
+            raise ValueError('The native runner image route cannot supply host resource prerequisites')
+        if any(port(spec, declaration['defs'])['kind'] == 'handle'
+               for ports in (capability['takes'], capability['gives']) for spec in ports.values()):
+            raise ValueError('The native runner image route does not admit resource handles')
+    elif profile['route'] == 'ccv2-image':
         if binding['kind'] != 'image':
             raise ValueError('Patch image route requires a digest-pinned image binding')
     else:
@@ -132,11 +144,15 @@ def _cases(profile, parent, child):
             ('child_happy', child, happy['inputs'], happy['expected_outputs'], None))
 
 
-def _check_receipt(row, release, operation, inputs, outputs, grants, error=None):
+def _check_receipt(row, release, operation, inputs, outputs, grants, error=None, *, native_runner_image=None):
     if (not row or row['release'] != release or row['capability'] != operation or
             encoded(row['provenance'].get('inputs')) != encoded(inputs) or
-            row['effects']['granted'] != grants):
+            row['effects']['granted'] != grants or
+            row['provenance'].get('native_runner_image') != native_runner_image):
         raise ValueError('Exact patch native operation did not match its enrolled call')
+    if native_runner_image and (row['effects'].get('assurance') != 'container' or
+                                'network_disabled' not in row['effects'].get('enforced', [])):
+        raise ValueError('Native patch receipt lacks network-isolated container execution evidence')
     if error:
         if (row['state'] != 'failed' or row['reason'] != error['code'] or
                 row['provenance'].get('operation_error') != error['code'] or len(row['diagnostics']) != 1):
@@ -173,19 +189,23 @@ def build(store, task_id, job, candidate):
         if read_audience_roles(child, bundle) != read_audience_roles(parent, original):
             raise ValueError('An implementation fix must preserve material and operation audience roles')
         _route(child, bundle, profile, effects)
-        release = host.prepare(bundle)
+        if 'runner_image' in profile:
+            release = host.prepare(bundle, native_runner=(profile['operation'], profile['runner_image']))
+        else:
+            release = host.prepare(bundle)
     candidate['release'] = release
     calls = {}
+    runner = {'native_runner_image': profile['runner_image']} if 'runner_image' in profile else {}
     for name, digest, inputs, outputs, error in _cases(profile, previous, release):
         receipt = host.call(digest, profile['operation'], inputs, grants=grants,
-                            timeout=min(30, factory._remaining(job['deadline'])))
-        _check_receipt(receipt, digest, profile['operation'], inputs, outputs, grants, error)
+                            timeout=min(30, factory._remaining(job['deadline'])), **runner)
+        _check_receipt(receipt, digest, profile['operation'], inputs, outputs, grants, error, **runner)
         calls[name] = receipt['key']
     proof = factory._save(store, task_id, factory.QUALIFICATION, dict(
         task_id=task_id, request_id=job['request_id'], job_id=job['job_id'], cc=source['cc'], target=source['cc'],
         release=release, previous_release=previous, source=source, operation=profile['operation'],
         route=profile['route'], profile_sha256=factory._digest(profile), calls=calls,
-        policy_id=factory.PATCH_POLICY, verdict='passed', scope='exact_patch_operation'))
+        policy_id=factory.PATCH_POLICY, verdict='passed', scope='exact_patch_operation', **runner))
     candidate.update(status='experimental', qualification_id=proof['obs_id'])
     return candidate
 
@@ -199,15 +219,18 @@ def verify(store, task_id, request_id, proof, refs, job, request):
     patch_bytes(store, task_id, source)
     profile = profile_for(store, task_id, source)
     if (factory._digest(profile) != proof['profile_sha256'] or profile['operation'] != proof['operation']
-            or profile['route'] != proof['route']):
+            or profile['route'] != proof['route'] or proof.get('native_runner_image') != profile.get('runner_image')):
         raise ValueError('Patch qualification differs from the enrolled check')
     host = Host(store.home / 'ccstore')
     declaration, bundle = host.release(proof['release'])
     grants = _route(declaration, bundle, profile, store.get_task(task_id)['allowed_effects'])
+    runner = {'native_runner_image': profile['runner_image']} if 'runner_image' in profile else {}
+    if runner and host.native_runner_for(proof['release'], profile['operation']) != profile['runner_image']:
+        raise ValueError('Exact patch child has lost its enrolled runner image')
     for name, digest, inputs, outputs, error in _cases(profile, proof['previous_release'], proof['release']):
-        _check_receipt(host.status(proof['calls'][name]), digest, proof['operation'], inputs, outputs, grants, error)
+        _check_receipt(host.status(proof['calls'][name]), digest, proof['operation'], inputs, outputs, grants, error, **runner)
     return dict(policy_id=factory.PATCH_POLICY, verification_ids=refs, verdict='eligible', reasons=[],
                 identity=dict(package_id=declaration['id'], release=proof['release'], version=declaration['version']),
                 capabilities=[profile['operation']], runtime_qualified=False, scientific_benefit='not_evaluated',
                 execution_authorized=False, promotion_authorized=False, status='experimental',
-                claim_scope='Pinned regression and happy-path checks on ' + profile['route'])
+                claim_scope='Pinned regression and happy-path checks on ' + profile['route'], **runner)
