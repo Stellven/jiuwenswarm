@@ -103,6 +103,16 @@ export interface TrackBGapMatrix {
   subsystems: TrackBGapSubsystem[];
 }
 
+export interface TrackBSuiteAResult {
+  id: string;
+  category?: string;
+  client_ttft_ms: number;
+  total_ms: number;
+  tokens_generated: number;
+  decode_tokens_per_second: number;
+  output_preview?: string;
+}
+
 export interface TrackBReport {
   schema?: string;
   run_id: string;
@@ -142,6 +152,7 @@ export interface TrackBReport {
     cartridge_warm_ttft_ms?: number | null;
     cartridge_speedup?: number | null;
   };
+  suite_a_results?: TrackBSuiteAResult[];
   cartridge_benchmark?: {
     cartridge_filename?: string;
     cartridge_size_mb?: number;
@@ -155,6 +166,8 @@ export interface TrackBReport {
     warm_e2e_incl_restore_ms?: number | null;
     speedup_ttft?: number | null;
     speedup_e2e_incl_restore?: number | null;
+    cold_output_preview?: string;
+    warm_output_preview?: string;
     output_exact_match?: boolean;
   };
   guards?: {
@@ -163,8 +176,11 @@ export interface TrackBReport {
     rss_samples?: number;
     rss_guard_passed?: boolean;
     deterministic_parity?: 'PASS' | 'FAIL' | string;
+    parity_output_sample?: string;
   };
   cleanup?: {
+    llama_port?: number;
+    engine_port?: number;
     port_closed?: boolean;
   };
   error?: string | null;
@@ -268,6 +284,22 @@ export function formatTrackBNavBadge(runs: TrackBRun[], online: boolean): {
     return { text: `${runs.length} Runs`, alert: false };
   }
   return { text: 'Ready', alert: false };
+}
+
+export function computeCartridgeBarPcts(
+  coldMs: number | null | undefined,
+  warmMs: number | null | undefined,
+  restoreMs: number | null | undefined,
+): { coldPct: number; warmPct: number; restorePct: number } {
+  const cold = typeof coldMs === 'number' && coldMs > 0 ? coldMs : 0;
+  const warm = typeof warmMs === 'number' && warmMs > 0 ? warmMs : 0;
+  const restore = typeof restoreMs === 'number' && restoreMs > 0 ? restoreMs : 0;
+  const maxVal = Math.max(cold, warm + restore, 1);
+  return {
+    coldPct: cold > 0 ? Math.max(4, Math.round((cold / maxVal) * 1000) / 10) : 0,
+    warmPct: warm > 0 ? Math.max(2, Math.round((warm / maxVal) * 1000) / 10) : 0,
+    restorePct: restore > 0 ? Math.max(1, Math.round((restore / maxVal) * 1000) / 10) : 0,
+  };
 }
 
 export function buildTrackBArtifactPayload(art: TrackBArtifactContent): CockpitArtifactPayload {

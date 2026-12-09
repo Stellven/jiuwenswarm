@@ -368,3 +368,159 @@
   font-size: 12px;
   color: #64748b;
 }
+
+/* Readable inline report section */
+.ck-tb-readable-report {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ck-tb-report-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 11.5px;
+  color: #334155;
+}
+
+.ck-tb-report-facts {
+  display: flex;
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.ck-tb-subcard {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ck-tb-subcard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #0f172a;
+}
+
+.ck-tb-compare-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ck-tb-bar-row {
+  display: grid;
+  grid-template-columns: 175px minmax(0, 1fr) 170px;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+}
+
+@media (max-width: 900px) {
+  .ck-tb-bar-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
+
+.ck-tb-bar-label {
+  color: #475569;
+  font-weight: 600;
+}
+
+.ck-tb-bar-track {
+  height: 12px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  overflow: hidden;
+  display: flex;
+}
+
+.ck-tb-bar-fill {
+  height: 100%;
+}
+
+.ck-tb-bar-fill.is-cold {
+  background: linear-gradient(90deg, #f59e0b, #dc2626);
+}
+
+.ck-tb-bar-fill.is-restore {
+  background: #3b82f6;
+}
+
+.ck-tb-bar-fill.is-warm {
+  background: #10b981;
+}
+
+.ck-tb-bar-val {
+  text-align: right;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.ck-tb-output-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 960px) {
+  .ck-tb-output-pair {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ck-tb-output-box {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 8px 10px;
+}
+
+.ck-tb-output-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+  margin-bottom: 4px;
+}
+
+.ck-tb-output-box pre {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #1e293b;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ck-tb-compact-table td {
+  padding: 6px 8px;
+}
+
+.ck-tb-output-cell {
+  font-size: 10.5px;
+  color: #334155;
+  max-width: 380px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

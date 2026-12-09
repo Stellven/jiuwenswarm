@@ -7,6 +7,7 @@ import {
 } from '../node_modules/.cache/cockpit-trackb/softwareFactoryNav.mjs';
 import {
   buildTrackBArtifactPayload,
+  computeCartridgeBarPcts,
   formatTrackBNavBadge,
   isTrackBRunActive,
   resolveDefaultTrackBApiBase,
@@ -82,4 +83,14 @@ test('Track B nav badge and artifact payload mapping work cleanly offline and on
   assert.equal(payload.kind, 'track_b_artifact');
   assert.equal(payload.filename, 'report.md');
   assert.equal(payload.sha256, 'sha256:abc123');
+
+  const bars = computeCartridgeBarPcts(2640.77, 33.74, 4.62);
+  assert.equal(bars.coldPct, 100);
+  assert.ok(bars.warmPct >= 2 && bars.warmPct < 10);
+  assert.ok(bars.restorePct >= 1 && bars.restorePct < 5);
+  assert.deepEqual(computeCartridgeBarPcts(null, null, null), {
+    coldPct: 0,
+    warmPct: 0,
+    restorePct: 0,
+  });
 });

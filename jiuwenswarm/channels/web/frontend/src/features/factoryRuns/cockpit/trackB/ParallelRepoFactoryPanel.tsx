@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Download,
   FileText,
   Play,
   RefreshCw,
@@ -13,7 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { CockpitArtifactPayload } from '../cockpitModel';
-import { buildTrackBArtifactPayload, isTrackBRunActive } from './trackBApi';
+import { buildTrackBArtifactPayload, computeCartridgeBarPcts, isTrackBRunActive } from './trackBApi';
 import type { UseTrackBRunsResult } from './useTrackBRuns';
 import './trackB.css';
 
@@ -116,12 +117,28 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
     }
   };
 
+  const handleDownloadJson = () => {
+    if (!run?.report) return;
+    const blob = new Blob([JSON.stringify(run.report, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${run.run_id}-report.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 500);
+    onNotify(`Downloaded ${run.run_id}-report.json`);
+  };
+
   const pf = trackB.preflight;
   const run = trackB.selectedRun;
   const report = run?.report ?? null;
   const metrics = report?.metrics;
   const cart = report?.cartridge_benchmark;
   const guards = report?.guards;
+  const suiteA = report?.suite_a_results ?? [];
+  const cartBars = computeCartridgeBarPcts(cart?.cold_ttft_ms, cart?.warm_ttft_ms, cart?.restore_ms);
 
   return (
     <div className="ck-tb-root" data-testid="track-b-panel">
@@ -471,6 +488,183 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                     </span>
                   </div>
                 </div>
+
+                {/* Auto-rendered Readable Report directly from report.json */}
+                {report && (
+                  <div className="ck-tb-readable-report" data-testid="track-b-readable-report">
+                    <div className="ck-tb-report-bar">
+                      <div className="ck-tb-report-facts">
+                        <span className={`ck-pill ${report.outcome === 'completed' ? 'ck-pill-l2' : 'ck-pill-danger'}`}>
+                          {report.outcome.toUpperCase()}
+                        </span>
+                        <span>
+                          <strong>Host:</strong>{' '}
+                          <code className="ck-mono">
+                            {report.hardware?.hostname ?? 'remote'} ({report.hardware?.arch ?? 'x86_64'})
+                          </code>
+                        </span>
+                        <span>
+                          <strong>CPU:</strong> {report.hardware?.cpu_model ?? 'x86_64'} ({report.config?.threads ?? '?'} /{' '}
+                          {report.hardware?.cpu_count_logical ?? '?'}T)
+                        </span>
+                        {report.model?.filename && (
+                          <span>
+                            <strong>Model:</strong> <code className="ck-mono">{report.model.filename}</code> (
+                            {report.model.size_gib ?? '?'} GiB, GGUF v{report.model.version ?? '?'},{' '}
+                            {report.model.tensor_count ?? '?'} tensors)
+                          </span>
+                        )}
+                        {metrics?.startup_load_ms != null && (
+                          <span>
+                            <strong>Startup:</strong> <code className="ck-mono">{metrics.startup_load_ms} ms</code>
+                          </span>
+                        )}
+                        {metrics?.p99_tail_latency_ms != null && (
+                          <span>
+                            <strong>P99:</strong> <code className="ck-mono">{metrics.p99_tail_latency_ms} ms</code>
+                          </span>
+                        )}
+                        <span>
+                          <strong>Bundle Seal:</strong>{' '}
+                          {report.bundle_sha256_verified ? 'Verified ✓' : 'Unverified'}
+                        </span>
+                        {report.cleanup?.port_closed != null && (
+                          <span>
+                            <strong>Cleanup:</strong> {report.cleanup.port_closed ? 'Ports Closed ✓' : 'Check Ports'}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="ck-btn ck-btn-ghost"
+                        style={{ padding: '4px 10px', fontSize: 11, flexShrink: 0 }}
+                        onClick={handleDownloadJson}
+                      >
+                        <Download size={11} aria-hidden /> Download JSON
+                      </button>
+                    </div>
+
+                    {/* Readable KV Cartridge Cold vs Warm Comparison */}
+                    {cart && cart.cold_ttft_ms != null && cart.warm_ttft_ms != null && (
+                      <div className="ck-tb-subcard">
+                        <div className="ck-tb-subcard-head">
+                          <strong>
+                            Suite B · Disk-Persisted KV Cartridge ({cart.cartridge_filename ?? 'cartridge.bin'} ·{' '}
+                            {cart.cartridge_size_mb ?? '?'} MiB)
+                          </strong>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {cart.slot_erased_between_runs && (
+                              <span className="ck-pill ck-pill-muted">RAM Erased Between Runs</span>
+                            )}
+                            {cart.output_exact_match && (
+                              <span className="ck-pill ck-pill-l2">Cold/Warm Output Exact Match ✓</span>
+                            )}
+                            {cart.speedup_e2e_incl_restore != null && (
+                              <span className="ck-pill ck-pill-l1 ck-mono">
+                                {cart.speedup_ttft}× TTFT · {cart.speedup_e2e_incl_restore}× E2E
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="ck-tb-compare-bars">
+                          <div className="ck-tb-bar-row">
+                            <span className="ck-tb-bar-label">Cold Prefill (Empty Slot)</span>
+                            <div className="ck-tb-bar-track">
+                              <div className="ck-tb-bar-fill is-cold" style={{ width: `${cartBars.coldPct}%` }} />
+                            </div>
+                            <span className="ck-mono ck-tb-bar-val">{cart.cold_ttft_ms} ms</span>
+                          </div>
+                          <div className="ck-tb-bar-row">
+                            <span className="ck-tb-bar-label">Warm (Disk Restore + TTFT)</span>
+                            <div className="ck-tb-bar-track">
+                              <div
+                                className="ck-tb-bar-fill is-restore"
+                                style={{ width: `${cartBars.restorePct}%` }}
+                                title={`Disk restore: ${cart.restore_ms ?? 0} ms`}
+                              />
+                              <div
+                                className="ck-tb-bar-fill is-warm"
+                                style={{ width: `${cartBars.warmPct}%` }}
+                                title={`Warm TTFT: ${cart.warm_ttft_ms} ms`}
+                              />
+                            </div>
+                            <span className="ck-mono ck-tb-bar-val">
+                              {cart.warm_ttft_ms} ms (+{cart.restore_ms ?? 0} ms restore)
+                            </span>
+                          </div>
+                        </div>
+
+                        {(cart.cold_output_preview || cart.warm_output_preview) && (
+                          <div className="ck-tb-output-pair">
+                            <div className="ck-tb-output-box">
+                              <div className="ck-tb-output-title">Cold Run Output Excerpt</div>
+                              <pre className="ck-mono">{cart.cold_output_preview}</pre>
+                            </div>
+                            <div className="ck-tb-output-box">
+                              <div className="ck-tb-output-title">Disk-Restored Warm Output Excerpt</div>
+                              <pre className="ck-mono">{cart.warm_output_preview}</pre>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Readable Suite A Per-Prompt Breakdown */}
+                    {suiteA.length > 0 && (
+                      <div className="ck-tb-subcard">
+                        <div className="ck-tb-subcard-head">
+                          <strong>Suite A · Per-Prompt Measured Results ({suiteA.length} prompts, temp=0, seed=42)</strong>
+                          {guards?.parity_output_sample && (
+                            <span className="ck-mono" style={{ fontSize: 10.5, color: '#059669' }}>
+                              Parity sample: &quot;{guards.parity_output_sample.slice(0, 48)}&quot;
+                            </span>
+                          )}
+                        </div>
+                        <div className="ck-tb-table-wrap">
+                          <table className="ck-tb-table ck-tb-compact-table">
+                            <thead>
+                              <tr>
+                                <th>Prompt</th>
+                                <th>Category</th>
+                                <th>TTFT</th>
+                                <th>Decode</th>
+                                <th>Tokens</th>
+                                <th>Total</th>
+                                <th>Actual Model Output</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {suiteA.map((row) => (
+                                <tr key={row.id}>
+                                  <td className="ck-mono" style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                                    {row.id}
+                                  </td>
+                                  <td>
+                                    <span className="ck-pill ck-pill-muted" style={{ fontSize: 10 }}>
+                                      {row.category ?? 'general'}
+                                    </span>
+                                  </td>
+                                  <td className="ck-mono" style={{ whiteSpace: 'nowrap' }}>
+                                    {row.client_ttft_ms} ms
+                                  </td>
+                                  <td className="ck-mono" style={{ whiteSpace: 'nowrap', fontWeight: 700, color: '#059669' }}>
+                                    {row.decode_tokens_per_second} tok/s
+                                  </td>
+                                  <td className="ck-mono">{row.tokens_generated}</td>
+                                  <td className="ck-mono" style={{ whiteSpace: 'nowrap' }}>
+                                    {row.total_ms} ms
+                                  </td>
+                                  <td className="ck-tb-output-cell ck-mono">{row.output_preview ?? '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </section>
 
               {/* Hardware Compatibility Gap Matrix */}
