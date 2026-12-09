@@ -6,7 +6,22 @@ from threading import Thread
 
 import pytest
 
-from jiuwenswarm.factory.node_check import JiuwenReviewer, _role_decision
+from jiuwenswarm.factory.node_check import ExecutionError, JiuwenReviewer, _role_decision
+
+
+@pytest.mark.parametrize('failure', [ConnectionError, RuntimeError])
+def test_reviewer_reports_transport_failure_as_retryable_execution_error(monkeypatch, failure):
+    from jiuwenswarm.factory import deep_agent_runtime
+
+    async def unavailable(**settings):
+        raise failure(f'Connection failed with {settings["api_key"]}')
+
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-private-key')
+    monkeypatch.setattr(deep_agent_runtime, 'invoke_factory_deep_agent', unavailable)
+    reviewer = JiuwenReviewer('http://localhost/v1', 'fixture')
+
+    with pytest.raises(ExecutionError, match='Connection failed with <redacted>'):
+        reviewer('Check the evidence.')
 
 
 def test_reviewer_retry_uses_http_client_owned_by_its_event_loop(tmp_path, monkeypatch):

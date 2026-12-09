@@ -1,0 +1,281 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "batch_layout_mapper/cc.yaml",
+      "from_version": "1.1.8",
+      "from_release": "c02e8c98bc8e3b764679ed20c5906b39b599463e02a67c908bd91df9d6cf251c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.1.9",
+      "to_release": "dfd4efadf33360814806ed72acce06274e00841ddf3e31eca1d6b48c8e14892a",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "components/batch_layout_mapper/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.1.8",
+          "release": "846964da0ac2d4d1962b6f53a35a0a18b49030c414f7db2966f8b448dee370c2"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "05268aeff58474d0cfc609908d94098d9c23b5e5c5c4b3cd469f1f08c365e389",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "b28ab83e8707cf0bf30f42aa4133ceb46d2ae06b6f3d0450a589f15d152103d9",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.0.3",
+          "release": "8c0c8a3b113b30d73fda1014cfbe222c76e0205e7dbfc3e19962f1f8fbd2a6c7"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "b614bbfb8310fba852e68cd1e9cd0bb63913982976b94c35dfc5a0e1b8340cad",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "069e0d0d2886a6ce716745786b00372daef3c86dd0d98280fd7cb72d91dfffca",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.0.3",
+          "release": "2ada563b1041d3ed72f208629b374ac853ca88559521b0d4bcf8a1e4062d4b80"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.3.0",
+      "from_release": "6f3562c6d45a9603578f599ad63b6a701b8fac4f9e835224008d2d26ad62e83e",
+      "from_commit": "d18bdcaebaf54b96fdbda40e8f4cae95b38b06a0",
+      "to_version": "1.3.1",
+      "to_release": "614c5e00c3a83655c63862838f782bdbcb3c59506168f52a3539e1e393aa7965",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.3.0",
+          "release": "214c092ee5c0bfac31b060591b3aaded850f3cf1997b33cf17b073e765d7cbe6"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "expert_demand_predictor/cc.yaml",
+      "from_version": "1.2.5",
+      "from_release": "ccaad3191ec1702d9bc77eaefeb9795c7076bfe3345d088a2f187570e49bf440",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.6",
+      "to_release": "28a1aaa5bc56862f5eeb67dd576ba413d6a190954bd61580725ca8d582bbe040",
+      "changed_files": [
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "components/expert_demand_prediction/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.2.5",
+          "release": "b1729122bd799f1752b61a80a7c223ce3c7e0db3352c7b109a206fbcbdf8e60b"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.3",
+      "from_release": "d74b0cfd0938fe3a5c8df169e83a13cfbb70fca193abd1d8ed695bf5b3047d5c",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "2.0.4",
+      "to_release": "ef002cbdbfb58d07756a131935be9c6003fc4a201ab1918e3cccd1e4ea6157f9",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "2.0.3",
+          "release": "afd8c26baf4bd65df8d369106ec7ebfccd04ef989aab03081fab35058e40e20e"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "bad6fa7aef774c6cc25f020ab81aa85fdfb306d94310ee457c6dbd5a49b4b186",
+      "from_commit": "5eda2c6dfada7c8a6ae3c9e87ffc39ceff60eb53",
+      "to_version": "1.0.4",
+      "to_release": "eb5bc50281ba9fbf67de681276a51ec6de52f39bb4b1260455e791a87d73f4d4",
+      "changed_files": [
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.0.3",
+          "release": "fe5c2e44dc53ed4247d9834e86c02480a426f8807990cf23786eb9eb9a699bc4"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "expert_weight_cache/cc.yaml",
+      "from_version": "1.5.3",
+      "from_release": "de7bf613234d7a1df7514f719d1beebfc1a48649c4be78d51306f9c7295efdb0",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.5.4",
+      "to_release": "007c943f9cfe38f629d8ce44c92f49017ae8814b80918348d1ed2a541896d14f",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "components/expert_weight_cache/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.5.3",
+          "release": "ed743d80bb906f5c003b155ac742907f1d619efe9f66c6c65defab2453d1197d"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "4e0c9719cd3656dc0613ecaebe7bab832faab2d92dc74b388c506db4b8c6c30f",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "8c80dee81d2c19758b5735f0a6df6eaebe35cebcdf02edffc7ddb2523d8a9397",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.0.3",
+          "release": "88b8dab5c94d11fbbf3487dffe4a5db91e99d914beff80f47735670042240805"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.3",
+      "from_release": "4fe1d7dcfbd89756b9a1f226a6c8269067e10163a553578151da716fafcf9efb",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.0.4",
+      "to_release": "58531e7e1661a4c09818f9576199fab386bdcf6199a467bc02f474074cdafcfd",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.0.3",
+          "release": "ff685cddafdce41e311a89a41442c9bfc18d86c1e9fa8506160c889bb480866a"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "weight_pack_compiler/cc.yaml",
+      "from_version": "2.3.3",
+      "from_release": "afd972971048785d0a05641ed25581af7a12aa9db52d541f3b9f6c283443dcfa",
+      "from_commit": "a72c74d1870de4ac3c70a9a798ae76eb59d79369",
+      "to_version": "2.3.4",
+      "to_release": "ef08e2f1d4bd69800e52b81e0d4827dc06c063b0f72b37da6cf50c353d6e155a",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "2.3.3",
+          "release": "aaac32f0f03e6802182b2132954088f53a6cc8c7d64056875e12c0c34ca20365"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    },
+    {
+      "path": "weight_placement_planner/cc.yaml",
+      "from_version": "1.2.5",
+      "from_release": "50cc764f832bea5cedda985c47cdb6e17505f1ed265e2043516161b1e5221841",
+      "from_commit": "afd504ef777442a3b0838eec7c35e44f34aec028",
+      "to_version": "1.2.6",
+      "to_release": "67c9d83aa26f2db6a80cc87252f2f36e5f71ec9645d6df4787320ea866109476",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "components/weight_placement_planner/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9c44aa38b889f48988fd1262e5122a45b8d8e9ca",
+          "version": "1.2.5",
+          "release": "ab8635b0ca4405902567b44cc7215e082db72c60d5bd32f5d701062e1ab05133"
+        }
+      ],
+      "reason": "MiMo specialist methods and actor capabilities with bundle-local execution support"
+    }
+  ]
+}

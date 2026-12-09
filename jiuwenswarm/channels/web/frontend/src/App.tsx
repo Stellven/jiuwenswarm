@@ -19,7 +19,7 @@ import { SkillPanel } from './components/SkillPanel';
 import { AgentManagementPanel } from './components/AgentManagementPanel';
 import { SoftwareFactoryPage } from './features/factoryRuns/SoftwareFactoryPage';
 import { CapsulesWorkspace } from './features/factoryRuns/CapsulesWorkspace';
-import { capsuleHref, navigationSection, factoryHref, readFactoryEntry } from './features/factoryRuns/softwareFactoryNav';
+import { capsuleHref, cockpitHref, navigationSection, readFactoryEntry, readFactoryLocation } from './features/factoryRuns/softwareFactoryNav';
 import { RsiPage } from './features/rsi/RsiPage';
 import {
   normalizeRSIEnabled,
@@ -401,12 +401,14 @@ function AppContent({
   const [chatWelcomeVariant, setChatWelcomeVariant] = useState<'group-create' | null>(null);
   const [trajectoryUiRequested, setTrajectoryUiRequested] = useState(false);
 
-  const [factoryEntry, setFactoryEntry] = useState(() => readFactoryEntry(window.location.hash));
+  const [factoryEntry, setFactoryEntry] = useState(() =>
+    readFactoryLocation(window.location.hash, window.location.pathname, window.location.search),
+  );
   const [activeNav, setActiveNav] = useState<MainNavKey>(() => (navigationSection(factoryEntry) ?? 'chat'));
 
   useEffect(() => {
     const syncFactoryEntry = () => {
-      const next = readFactoryEntry(window.location.hash);
+      const next = readFactoryLocation(window.location.hash, window.location.pathname, window.location.search);
       setFactoryEntry(next);
       const section = navigationSection(next);
       if (section) setActiveNav(section);
@@ -415,7 +417,11 @@ function AppContent({
       }
     };
     window.addEventListener('hashchange', syncFactoryEntry);
-    return () => window.removeEventListener('hashchange', syncFactoryEntry);
+    window.addEventListener('popstate', syncFactoryEntry);
+    return () => {
+      window.removeEventListener('hashchange', syncFactoryEntry);
+      window.removeEventListener('popstate', syncFactoryEntry);
+    };
   }, []);
   const masterEnabled = usePersonalContextStore(
     (s) => s.config.collection_enabled || s.config.agent_use_enabled,
@@ -638,7 +644,7 @@ function AppContent({
   } = useSingleAgentPanelState();
 
   useEffect(() => {
-    if (readFactoryEntry(window.location.hash)) return;
+    if (readFactoryLocation(window.location.hash, window.location.pathname, window.location.search)) return;
     if (route.kind === 'chat-session') {
       sessionIdRef.current = route.sessionId;
       setSessionId(route.sessionId);
@@ -3462,13 +3468,15 @@ function AppContent({
       }
       if (nav !== 'settings') setRequestedSettingsModuleId(null);
       if (nav === 'softwareFactory' || nav === 'capabilityCapsules') {
-        if (navigationSection(readFactoryEntry(window.location.hash)) !== nav) {
-          const hash = nav === 'capabilityCapsules' ? capsuleHref() : factoryHref();
+        if (navigationSection(readFactoryLocation(window.location.hash, window.location.pathname, window.location.search)) !== nav) {
+          const hash = nav === 'capabilityCapsules' ? capsuleHref() : cockpitHref('overview');
           window.location.hash = hash;
           setFactoryEntry(readFactoryEntry(hash));
         }
-      } else if (readFactoryEntry(window.location.hash)) {
-        window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+      } else if (readFactoryLocation(window.location.hash, window.location.pathname, window.location.search)) {
+        const isFactoryPath = /^\/(?:(?:software-)?factory(?:\/.*)?|cockpit\/?)$/i.test(window.location.pathname);
+        const targetUrl = isFactoryPath ? '/' : window.location.pathname + window.location.search;
+        window.history.replaceState(window.history.state, '', targetUrl);
         setFactoryEntry(undefined);
       }
       setActiveNav(nav);

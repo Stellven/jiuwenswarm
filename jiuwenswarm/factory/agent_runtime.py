@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import hashlib
 import ipaddress
 import json
 import os
@@ -12,11 +13,16 @@ import tomllib
 from urllib.parse import urlsplit
 import uuid
 
+from .redact import sanitize
+
 
 BASE_URL = 'FACTORY_AGENT_OPENAI_BASE_URL'
 MODEL = {'actor': 'FACTORY_ACTOR_MODEL', 'scheduler': 'FACTORY_SCHEDULER_MODEL', 'planner': 'FACTORY_PLANNER_MODEL'}
 REVIEW_PRIVATE_ENV = ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD')
-ACTOR_ITERATIONS = 20
+try:
+    ACTOR_ITERATIONS = int(os.environ.get('FACTORY_ACTOR_ITERATIONS', '40'))
+except ValueError:
+    ACTOR_ITERATIONS = 40
 HANDOFF_ITERATIONS = 5
 ITERATIONS_EXHAUSTED = 'Max iterations reached without completion'
 
@@ -67,8 +73,101 @@ def model_api_settings(role, model=None):
             (model or os.environ[MODEL[role]]).strip())
 
 
-def _tool(client, definition, events, timeout, agent_id, authorize=None):
+MAX_TOOL_RESULT_CHARS = 32000
+
+
+def _serialized_len(obj):
+    """Worst-case JSON wire length (ensure_ascii=True covers both ASCII and UTF-8 serializers)."""
+    return len(json.dumps(obj, ensure_ascii=True, default=str))
+
+
+def _fit_prefix(text, build, limit):
+    """Fit the longest prefix along with its page metadata."""
+    best = build('')
+    if _serialized_len(best) > limit:
+        return None
+    lo, hi = 1, len(text)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = build(text[:mid])
+        if _serialized_len(candidate) <= limit:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _sanitize_receipt(payload, *, extra_secrets=()):
+    result = payload.get('result') if isinstance(payload, dict) else None
+    content = result.get('content') if isinstance(result, dict) else None
+    if isinstance(content, list):
+        # FastMCP may duplicate structured data in text items. Scrub credential fields there too.
+        content = [
+            {**item, 'text': _sanitize_receipt_text(item['text'], extra_secrets)}
+            if isinstance(item, dict) and item.get('type') == 'text' and isinstance(item.get('text'), str)
+            else item
+            for item in content
+        ]
+        payload = {**payload, 'result': {**result, 'content': content}}
+    return sanitize(payload, extra_secrets=extra_secrets)
+
+
+def _sanitize_receipt_text(text, extra_secrets):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    clean = sanitize(value, extra_secrets=extra_secrets)
+    return json.dumps(clean, ensure_ascii=False) if clean != value else text
+
+
+def _persist_tool_receipt(receipt_dir, receipt_id, payload, *, extra_secrets=()):
+    """Persist the untruncated tool payload after scrubbing credentials."""
+    if not receipt_dir or not receipt_id:
+        return None
+    tmp = None
+    try:
+        clean = _sanitize_receipt(payload, extra_secrets=extra_secrets)
+        root = Path(receipt_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r'[^A-Za-z0-9_.-]', '_', str(receipt_id))[:128] or uuid.uuid4().hex
+        target = root / f'{safe_id}.json'
+        tmp = root / f'.{safe_id}.{uuid.uuid4().hex}.tmp'
+        tmp.write_text(json.dumps(clean, ensure_ascii=False, default=str), encoding='utf-8')
+        os.replace(tmp, target)
+        return str(target)
+    except (OSError, UnicodeError):
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+
+
+def read_tool_receipt(receipt_path, *, offset=0, limit=MAX_TOOL_RESULT_CHARS, extra_secrets=()):
+    """Read a slice of a redacted receipt, including receipts written before redaction."""
+    text = Path(receipt_path).read_text(encoding='utf-8')
+    payload = json.loads(text)
+    clean = _sanitize_receipt(payload, extra_secrets=extra_secrets)
+    if clean != payload:
+        text = json.dumps(clean, ensure_ascii=False)
+    start = max(offset, 0)
+    end = start + max(limit, 0)
+    return dict(
+        path=str(receipt_path),
+        offset=start,
+        total_chars=len(text),
+        truncated=end < len(text),
+        content=text[start:end],
+    )
+
+
+def _tool(client, definition, events, timeout, agent_id, authorize=None, *, receipt_dir=None, extra_secrets=()):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+
+    from .deep_agent_runtime import DEFAULT_MAX_TOOL_OUTPUT_BYTES, compact_text_payload, tool_payload_text
 
     name = definition.name
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name):
@@ -90,17 +189,20 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None):
                 payload = {'error': 'Factory tool failed', 'content': [item.text for item in result.content
                                                                        if item.type == 'text']}
             else:
-                payload = result.structuredContent
-                if payload is None:
-                    payload = content
+                structured_content = result.structuredContent
+                payload = structured_content if structured_content is not None else content
             receipt = {'status': 'error' if result.isError else 'success',
-                       'result': {'content': content, 'isError': result.isError}}
+                       'result': {'content': content, 'structuredContent': result.structuredContent,
+                                  'isError': result.isError}}
         except (OSError, TimeoutError) as exc:
             payload = {'error': f'{type(exc).__name__}: {exc}'}
             receipt = payload
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
-        return payload
+        if len(tool_payload_text(payload).encode('utf-8', errors='replace')) <= DEFAULT_MAX_TOOL_OUTPUT_BYTES:
+            return payload
+        receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets)
+        return compact_text_payload(payload, receipt_ref=call_id, receipt_path=receipt_path)
 
     return LocalFunction(ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
                                  input_params=definition.inputSchema), call)
@@ -170,28 +272,104 @@ async def _has_working_diff(checkout):
     return process.returncode == 0 and bool(stdout.strip())
 
 
+def _receipt_reader_tool(receipt_dir, events, agent_id, *, extra_secrets=()):
+    """Read-only tool allowing a live agent to paginate a redacted receipt after truncation."""
+    from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+
+    from .deep_agent_runtime import DEFAULT_MAX_TOOL_OUTPUT_BYTES
+
+    root = Path(receipt_dir).resolve()
+    page_budget = DEFAULT_MAX_TOOL_OUTPUT_BYTES
+    schema = {
+        'type': 'object',
+        'properties': {
+            'receipt_id': {'type': 'string', 'description': 'The receipt_id returned in a truncated tool response.'},
+            'offset': {'type': 'integer', 'default': 0,
+                       'description': 'Use next_offset from the previous page, or 0 to start.'},
+            'limit': {'type': 'integer', 'default': page_budget,
+                      'description': 'Maximum characters to return (capped at tool budget).'},
+        },
+        'required': ['receipt_id'],
+    }
+
+    async def call(receipt_id: str, offset: int = 0, limit: int = page_budget):
+        call_id = uuid.uuid4().hex
+        arguments = {'receipt_id': receipt_id, 'offset': offset, 'limit': limit}
+        events.put_nowait(dict(event_type='chat.tool_call', tool_call=dict(
+            name='cc.cc_read_receipt', tool_call_id=call_id, arguments=arguments)))
+        if not isinstance(receipt_id, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', receipt_id):
+            payload = {'error': 'Invalid receipt_id; must match [A-Za-z0-9_.-]{1,128}'}
+        elif type(offset) is not int or type(limit) is not int:
+            payload = {'error': 'Receipt offset and limit must be integers.'}
+        else:
+            candidate = (root / f'{receipt_id}.json').resolve()
+            if candidate.parent != root or not candidate.is_file():
+                payload = {'error': f'Receipt not found: {receipt_id}'}
+            else:
+                capped = min(max(limit, 1), page_budget)
+                try:
+                    payload = read_tool_receipt(candidate, offset=offset, limit=capped, extra_secrets=extra_secrets)
+                except (OSError, ValueError):
+                    payload = {'error': f'Receipt could not be read: {receipt_id}'}
+
+            if 'content' in payload:
+                # JSON escaping can make a character slice exceed the serialized result budget.
+                content = payload.pop('content')
+                offset = payload['offset']
+                total = payload['total_chars']
+
+                def page(prefix):
+                    next_offset = offset + len(prefix)
+                    return dict(payload, content=prefix, truncated=next_offset < total,
+                                next_offset=next_offset if next_offset < total else None)
+
+                payload = _fit_prefix(content, page, page_budget)
+                if payload is None:
+                    payload = {'error': 'Receipt page metadata exceeds the tool response budget.'}
+        events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
+                               tool_name='cc.cc_read_receipt', result=payload))
+        return json.dumps(payload, ensure_ascii=True)
+
+    return LocalFunction(
+        ToolCard(
+            id=f'{agent_id}-cc_read_receipt',
+            name='cc_read_receipt',
+            description='Read a paginated slice of a redacted tool receipt by receipt_id.',
+            input_params=schema,
+        ),
+        call,
+    )
+
+
 async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
-                        authorize=None):
-    from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+                        authorize=None, *, receipt_dir=None):
+    from .deep_agent_runtime import build_factory_deep_agent, compact_text_payload
 
     api_key, base_url, model = settings
-    config = ReActAgentConfig().configure_model_client('OpenAI', api_key, base_url, model, verify_ssl=True)
-    config.configure_prompt_template([{'role': 'system', 'content': instructions}])
-    config.configure_parallel_tool_calls(False)
-    config.configure_max_iterations(iterations)
-    agent = ReActAgent(AgentCard(id=f'factory-{role}-{uuid.uuid4().hex}', name=role))
-    agent.configure(config)
-    registered = []
-    try:
-        for definition in definitions:
-            tool = _tool(client, definition, events, timeout, agent.card.id, authorize)
-            if not agent.ability_manager.add_ability(tool.card, tool).added:
-                raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
-            registered.append(definition.name)
-        return await agent.invoke({'query': query, 'conversation_id': session_id})
-    finally:
-        agent.ability_manager.remove_ability(registered)
-        await agent.clear_session(session_id)
+    extra_secrets = (api_key,) if api_key != 'not-required' else ()
+    if receipt_dir:
+        scope = hashlib.sha256(json.dumps([role, session_id], ensure_ascii=True).encode()).hexdigest()
+        receipt_dir = Path(receipt_dir) / scope
+
+    agent_id = f'factory-{role}-{uuid.uuid4().hex}'
+    tools = [_tool(client, definition, events, timeout, agent_id, authorize,
+                   receipt_dir=receipt_dir, extra_secrets=extra_secrets)
+             for definition in definitions
+             if authorize is None or definition.name != 'cc_read_receipt']
+    if receipt_dir and authorize is None and all(tool.card.name != 'cc_read_receipt' for tool in tools):
+        tools.append(_receipt_reader_tool(receipt_dir, events, agent_id, extra_secrets=extra_secrets))
+    agent, _rails = build_factory_deep_agent(
+        role=role,
+        api_key=api_key,
+        base_url=base_url,
+        model_name=model,
+        system_prompt=instructions,
+        tools=tools,
+        max_iterations=iterations,
+        agent_id=agent_id,
+    )
+    bounded_query = compact_text_payload(query, max_bytes=16384) if role == 'scheduler' else query
+    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
 
 
 HANDOFF_INSTRUCTIONS = (
@@ -229,7 +407,8 @@ async def _run(request, mcp_path, role, events, settings):
         instructions += f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}.'
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
-    iterations = ACTOR_ITERATIONS if role == 'actor' else 16
+    from .deep_agent_runtime import SCHEDULER_HARD_BUDGET
+    iterations = ACTOR_ITERATIONS if role == 'actor' else SCHEDULER_HARD_BUDGET
     timeout = server.get('tool_timeout_sec', 120)
     session_timeout = timedelta(seconds=max(server.get('startup_timeout_sec', 60), timeout))
     async with stdio_client(params) as (reader, writer):
@@ -246,10 +425,19 @@ async def _run(request, mcp_path, role, events, settings):
                 instructions += (' If a repair supplies a retained Source Workbench input, inspect its origin '
                                  'and destination and use cc_source_apply_input with its artifact ID, SHA256 '
                                  'and path. On a stale preimage, inspect and reconcile the existing edits.')
+            receipt_dir = (
+                env.get('FACTORY_RECEIPT_DIR')
+                or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
+                or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
+            )
+            if receipt_dir and env.get('FACTORY_TASK_ID'):
+                task_scope = hashlib.sha256(env['FACTORY_TASK_ID'].encode()).hexdigest()
+                receipt_dir = Path(receipt_dir) / task_scope
             handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
             result = await _invoke_agent(settings, role, instructions,
                                          iterations,
-                                         client, page.tools, query, request.request_id, events, timeout)
+                                         client, page.tools, query, request.request_id, events, timeout,
+                                         receipt_dir=receipt_dir)
             if (handoff_tools and result.get('result_type') == 'error'
                     and result.get('output') == ITERATIONS_EXHAUSTED
                     and await _has_working_diff(packet['checkout'])):
@@ -257,7 +445,8 @@ async def _run(request, mcp_path, role, events, settings):
                                        reason='iteration budget reached; retained diff awaiting checks'))
                 result = await _invoke_agent(settings, role, HANDOFF_INSTRUCTIONS, HANDOFF_ITERATIONS,
                                              client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
-                                             events, timeout, authorize=lambda args: _handoff_allows(packet, args))
+                                             events, timeout, authorize=lambda args: _handoff_allows(packet, args),
+                                             receipt_dir=receipt_dir)
     if result.get('result_type') != 'answer':
         raise RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
     events.put_nowait(dict(event_type='chat.final', content=result.get('output', '')))
@@ -265,8 +454,6 @@ async def _run(request, mcp_path, role, events, settings):
 
 async def runtime_stream(request, mcp_path, *, role):
     """Adapt native Jiuwen execution events to the Factory's existing turn recorder."""
-    from .redact import sanitize
-
     try:
         settings = model_api_settings(role, request.params.get('model_name'))
     except ValueError as exc:
@@ -288,8 +475,9 @@ async def runtime_stream(request, mcp_path, *, role):
 
     turn = asyncio.create_task(run())
     try:
+        extra_secrets = (settings[0],) if settings[0] != 'not-required' else ()
         while (event := await events.get()) is not None:
-            yield sanitize(dict(event, **identity), extra_secrets=(settings[0],) if settings[0] != 'not-required' else ())
+            yield sanitize(dict(event, **identity), extra_secrets=extra_secrets, encoding_errors='backslashreplace')
     finally:
         if not turn.done():
             turn.cancel()

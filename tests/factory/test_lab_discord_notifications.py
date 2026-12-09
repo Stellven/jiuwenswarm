@@ -1,14 +1,16 @@
 """Unit and local HTTP integration tests for Lab report Discord webhook notifications."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import types
 
 import pytest
+
+from lab_discord_fixture import _parse_multipart, _start_mock_discord
 
 from deploy.lab_agent.lab_loop_manager import NSparkLabManager
 from jiuwenswarm.factory import blobstore, lab_mailbox
@@ -69,87 +71,6 @@ def _windows_posix_compat(monkeypatch):
         return dest
 
     monkeypatch.setattr(blobstore.BlobStore, '_promote', _win_promote)
-
-
-def _start_mock_discord(behavior: dict | None = None):
-    """Start a local HTTP server mimicking Discord's Incoming Webhook endpoint."""
-    state = behavior if behavior is not None else {}
-    state.setdefault('received', [])
-    state.setdefault('statuses', [])
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
-            pass
-
-        def do_POST(self):
-            length = int(self.headers.get('Content-Length') or 0)
-            body = self.rfile.read(length)
-            entry = {
-                'path': self.path,
-                'content_type': self.headers.get('Content-Type', ''),
-                'user_agent': self.headers.get('User-Agent', ''),
-                'body': body,
-            }
-            state['received'].append(entry)
-            code = state['statuses'].pop(0) if state['statuses'] else 200
-            if code == 429:
-                payload = json.dumps({'message': 'rate limited', 'retry_after': 0.05}).encode('utf-8')
-                self.send_response(429)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Retry-After', '0.05')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            if code >= 400:
-                payload = json.dumps({'message': f'simulated error on {self.path}'}).encode('utf-8')
-                self.send_response(code)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            msg_id = f'9000000000000000{len(state["received"]):02d}'
-            payload = json.dumps({'id': msg_id, 'channel_id': '1234567890'}).encode('utf-8')
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    url = f'http://127.0.0.1:{srv.server_port}/api/webhooks/111222333444/SUPER_SECRET_TOKEN_XYZ'
-    return url, srv, state
-
-
-def _parse_multipart(content_type: str, body: bytes) -> tuple[dict, tuple[str, bytes] | None]:
-    assert 'boundary=' in content_type
-    boundary = content_type.split('boundary=', 1)[1].strip().strip('"').encode('ascii')
-    chunks = body.split(b'--' + boundary)
-    payload_json = None
-    attachment = None
-    for chunk in chunks:
-        if b'\r\n\r\n' not in chunk:
-            continue
-        head, data = chunk.split(b'\r\n\r\n', 1)
-        if data.endswith(b'\r\n'):
-            data = data[:-2]
-        head_str = head.decode('utf-8', errors='replace')
-        if 'name="payload_json"' in head_str:
-            payload_json = json.loads(data.decode('utf-8'))
-        elif 'name="files[0]"' in head_str:
-            fname = 'attachment.md'
-            for line in head_str.splitlines():
-                if 'filename=' in line:
-                    for part in line.split(';'):
-                        part = part.strip()
-                        if part.startswith('filename='):
-                            fname = part.split('=', 1)[1].strip().strip('"')
-            attachment = (fname, data)
-    assert payload_json is not None
-    return payload_json, attachment
 
 
 def _sample_collected(*, valid: bool = True, verdict: str = 'pass', request_id: str = 'labreq-abcdef1234567890') -> dict:
@@ -254,6 +175,11 @@ def test_webhook_url_validation_and_redaction(tmp_path):
     assert read_webhook_url(env={'FACTORY_LAB_DISCORD_WEBHOOK_URL': valid}) == valid
     assert read_webhook_url(env={'FACTORY_LAB_DISCORD_WEBHOOK_FILE': str(hook_file)}) == valid
     assert read_webhook_url(env={}) is None
+    # The checked-in Manager config accepts only file references, never inline secrets.
+    assert not DiscordWebhookConfig.from_sources(config_block={'webhook_url': valid}, env={}).enabled
+    for timeout in (0, -1, float('inf'), float('nan')):
+        with pytest.raises(ValueError, match='finite and positive'):
+            DiscordWebhookConfig.from_sources(timeout_s=timeout, env={})
 
 
 def test_should_notify_modes_and_embed_formatting():
@@ -468,11 +394,26 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
             '_instructions': {'auto_request_diagnosis': False},
         }
         manager.runs['labrun-fail01'] = dict(rec_fail)
+        # Even a renderer failure must leave the report and measurement index usable.
+        from jiuwenswarm.factory import lab_discord
+        with monkeypatch.context() as patch:
+            def broken_renderer(*args, **kwargs):
+                raise RuntimeError(f'cannot render {discord_url}')
+            patch.setattr(lab_discord, 'render_markdown_attachment', broken_renderer)
+            manager._collect_experiment(rec_fail)
+        render_failed = manager.run('labrun-fail01')
+        assert render_failed['state'] == 'reported'
+        assert render_failed['report_valid'] is True
+        assert render_failed['indexed_measurements'] > 0
+        assert render_failed['discord_notification']['status'] == 'failed'
+        assert 'SUPER_SECRET_TOKEN_XYZ' not in render_failed['discord_notification']['error']
+        assert len(discord_state['received']) == 1
         manager._collect_experiment(rec_fail)
 
         stored_fail = manager.run('labrun-fail01')
         assert stored_fail['state'] == 'reported'
         assert stored_fail['report_valid'] is True
+        assert stored_fail['indexed_measurements'] > 0
         assert stored_fail['discord_notification']['status'] == 'failed'
         assert 'SUPER_SECRET_TOKEN_XYZ' not in stored_fail['discord_notification']['error']
         assert len(discord_state['received']) == 2
@@ -495,7 +436,7 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
             '--request-id', req_pass,
         ])
         assert rc_store_1 == 0
-        assert len(discord_state['received']) == 4
+        assert len(discord_state['received']) == 3  # Manager already sent this report.
 
         rc_store_2 = discord_cli_main([
             '--webhook-file', str(hook_file),
@@ -505,7 +446,7 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
             '--request-id', req_pass,
         ])
         assert rc_store_2 == 0
-        assert len(discord_state['received']) == 4  # Idempotent skip
+        assert len(discord_state['received']) == 3  # Idempotent skip
 
         rc_store_force = discord_cli_main([
             '--webhook-file', str(hook_file),
@@ -516,7 +457,7 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
             '--force',
         ])
         assert rc_store_force == 0
-        assert len(discord_state['received']) == 5
+        assert len(discord_state['received']) == 4
     finally:
         mb_srv.shutdown()
         mb_srv.server_close()
@@ -572,6 +513,91 @@ def test_default_disabled_and_approved_only_mode(tmp_path, monkeypatch):
         assert sent['status'] == 'sent'
         assert len(state['received']) == 1
         assert state['received'][0]['content_type'].startswith('application/json')
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_parallel_processes_share_notification_receipts(tmp_path):
+    url, srv, state = _start_mock_discord()
+    workers = []
+    try:
+        ledger = tmp_path / 'receipts.json'
+        script = (
+            'import json, sys; from pathlib import Path; '
+            'from jiuwenswarm.factory.lab_discord import DiscordWebhookConfig, DiscordReportNotifier; '
+            'cfg = DiscordWebhookConfig.from_sources(webhook_url=sys.argv[1], allow_local=True, env={}); '
+            'notifier = DiscordReportNotifier(cfg, state_file=Path(sys.argv[2])); '
+            'print(json.dumps(notifier.notify_report(json.loads(sys.argv[3]), task_id="same-task")))'
+        )
+        for _ in range(2):
+            workers.append(subprocess.Popen(
+                [sys.executable, '-c', script, url, str(ledger), json.dumps(_sample_collected())],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        receipts = []
+        for worker in workers:
+            out, err = worker.communicate(timeout=30)
+            assert worker.returncode == 0, err
+            receipts.append(json.loads(out))
+        assert sorted(r['status'] for r in receipts) == ['already_sent', 'sent']
+        assert len(state['received']) == 1
+
+        # A different request is retained alongside the first after another process wrote it.
+        cfg = DiscordWebhookConfig.from_sources(webhook_url=url, allow_local=True, env={})
+        notifier = DiscordReportNotifier(cfg, state_file=ledger)
+        assert notifier.notify_report(_sample_collected(request_id='labreq-other'), task_id='same-task')['status'] == 'sent'
+        assert len(json.loads(ledger.read_text())['notifications']) == 2
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.communicate()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_corrupt_receipt_ledger_and_unreachable_webhook_fail_soft(tmp_path):
+    url, srv, state = _start_mock_discord()
+    ledger = tmp_path / 'receipts.json'
+    ledger.write_text('{broken', encoding='utf-8')
+    cfg = DiscordWebhookConfig.from_sources(webhook_url=url, allow_local=True, timeout_s=0.2, env={})
+    try:
+        result = DiscordReportNotifier(cfg, state_file=ledger).notify_report(_sample_collected(), task_id='t')
+        assert result['status'] == 'failed'
+        assert state['received'] == []
+        assert ledger.read_text() == '{broken'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    # The closed loopback port exercises a real connection failure, without third-party traffic.
+    failed = DiscordReportNotifier(cfg).notify_report(_sample_collected(), task_id='t')
+    assert failed['status'] == 'failed'
+    assert 'SUPER_SECRET_TOKEN_XYZ' not in failed['error']
+
+
+def test_long_and_malformed_reports_still_produce_valid_notifications(tmp_path):
+    url, srv, state = _start_mock_discord()
+    cfg = DiscordWebhookConfig.from_sources(webhook_url=url, allow_local=True, env={})
+    notifier = DiscordReportNotifier(cfg, state_file=tmp_path / 'receipts.json')
+    try:
+        collected = _sample_collected(valid=False)
+        collected['evidence_id'] = 'e' * 2000
+        collected['problems'] = ['problem ' * 50] * 6
+        collected['report'].update({
+            'summary': 'summary ' * 200, 'lab_task_id': 'l' * 300,
+            'contract': {'id': 'c' * 300}, 'outcome': 'o' * 300,
+            'results': [{'metric': 'm' * 800, 'value': 1}],
+            'checks': [{'check': 'k' * 1000, 'verdict': 'fail'}],
+        })
+        assert notifier.notify_report(collected, task_id='t' * 1000)['status'] == 'sent'
+        payload, attachment = _parse_multipart(state['received'][0]['content_type'], state['received'][0]['body'])
+        assert 'INVALID' in payload['embeds'][0]['title']
+        assert attachment and 'summary ' * 200 in attachment[1].decode('utf-8')
+        malformed = _sample_collected(valid=False, request_id='labreq-malformed')
+        malformed['report'].update(results=42, checks=42)
+        assert notifier.notify_report(malformed, task_id='task-malformed')['status'] == 'sent'
+        assert len(state['received']) == 2
     finally:
         srv.shutdown()
         srv.server_close()

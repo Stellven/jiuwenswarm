@@ -75,3 +75,10 @@ These apply to work under `jiuwenswarm/factory/`, `jiuwenswarm/ccv2/` and the Fa
 
 ## Factory feature (amended)
 The iterative inference factory has a feature-scoped exception for its evidence-driven controller; follow [AMENDMENT.md](docs/architecture/factory/AMENDMENT.md). The host enforces authority and lifecycle; the agent chooses actions. [MIGRATION.md](docs/architecture/factory/MIGRATION.md) maps M1 concerns to the factory and explains the legacy-config guard and rollback. In-run revision retains host contract, authority and lifecycle checks. All existing rules remain in force outside that amendment.
+
+## Factory Scheduler and CC runtime
+
+- Run the Factory Scheduler and the migrated CC roles (Actor, Checker, and CC Factory) on `openjiuwen.harness.deep_agent.DeepAgent` through `jiuwenswarm.factory.deep_agent_runtime`.
+- These roles use OpenAI-compatible completions endpoints configured through `FACTORY_*_OPENAI_BASE_URL`. Codex may serve as a completions stand-in for these roles.
+- Factory CC role declarations use the `openjiuwen.deep_agent` contract in `roles.json`. Keep model-facing tool outputs at or below 8192 bytes and retain references to full receipts. Use `METHOD.md` for capsule skill guidance.
+- Persist oversized Factory tool receipts with credentials redacted and retain their receipt IDs in compacted output. Expose `cc_read_receipt` only for unrestricted turns (`authorize is None`). Scope reads to the task, role, and session, and fit each page and its pagination metadata within the same 8192-byte limit.

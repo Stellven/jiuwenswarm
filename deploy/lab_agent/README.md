@@ -264,11 +264,21 @@ defaults to `docker`. Set `FACTORY_LAB_WORKER_GROUP` to another group or leave
 it empty to use the service user's existing groups. Restart active units while
 idle to load changed settings.
 
+- `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
+- `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.
+- On incomplete ownership, ambiguous create/start or readiness failure, inspect the attempt, exact Docker IDs and labels, scratch identity, SSD, independent GPU/port health, receipts, and cache pins. With the service stopped, `reconcile --generation N --reason RECORD` verifies live absence and records the operator's resolution of outstanding rows for the sealed owner. A remaining object, an unsealed owner, or a mismatched generation blocks release. The historical report keeps its original readiness verdict. [Manager handoff after recovery](factory.md#persistence-and-operator-recovery)
+- Timestamps on journal/outbox and transfer records include UTC and process-host monotonic clocks. Compare monotonic timestamps within one boot. Measurement windows refer to each adapter's phase. The reported event includes wall time from admission through sealing and any overrun of the requested total. Storage flushes and safety cleanup can outlast a deadline. The Agent preserves the evidence and records the overrun. The unprofiled speed run precedes a separate profiler engine launch when requested. A diagnostic latency or whole-request latency is a different measurement from benchmark TTFT.
+- Keep Linux Agent RSS, same-tick container RSS, cgroup memory, file cache, host MemAvailable, CUDA allocation and device-wide utilization distinct. A sample sum of RSS can include shared pages twice. Missing counters carry null values or reasons. The Linux GB10 host has unified memory. A GPU selector, ordinary container memory limit, or free-memory floor does not establish an exclusive CUDA memory quota.
+- The offline memory test uses a separate actual supervisor PID, matching 10 ms sampling cadence idle/active, a real worker and an 8 MiB synthetic disk producer. It excludes workloads in containers and cache. It is a fixture overhead baseline. To qualify production overhead, repeat matched input/engine/temperature/cadence runs and compare the same phase, raw samples and independent scopes. Qualification of a profiler slowdown needs the same generated work in both runs.
+
 ### Discord webhook notifications for Lab reports
 
 `lab_loop_manager.py` and `jiuwenswarm/factory/lab_collect.py` can automatically
 post a Discord Embed card (plus an optional rendered Markdown report attachment)
-whenever a `factory.lab-report/1` report is collected.
+whenever a `factory.lab-report/1` report is collected, including the v2 delivery
+`/v1/packages/v2/{request_id}/collect` endpoint. Notifications follow report
+storage and measurement indexing; the collection response includes a
+`discord_notification` receipt.
 
 Keep the Discord webhook URL outside Git (mode `0600` file or environment
 variable):
@@ -292,15 +302,15 @@ variable):
 - Environment fallback: `FACTORY_LAB_DISCORD_WEBHOOK_URL` or
   `FACTORY_LAB_DISCORD_WEBHOOK_FILE` (and `FACTORY_LAB_DISCORD_NOTIFY_ON`).
 - Idempotency & fault isolation: sent receipts are persisted in
-  `discord-notifications.json` keyed by `(task_id, request_id, report_sha256)`,
-  and delivery errors are redacted and logged without blocking report storage or
-  measurement indexing.
+  `<factory_home>/discord-notifications.json` keyed by
+  `(task_id, agent_request_id, report_sha256)`. Manager, collector, and operator CLI
+  share this ledger and serialize concurrent sends. Rendering, ledger, and delivery
+  errors return redacted failure receipts without invalidating the collected report.
+  A crash after Discord accepts a message but before its receipt is saved may still
+  cause a duplicate on retry; successful saved receipts survive restarts.
+- Failed sends do not retry indefinitely. Recollect a v2 delivery or resend its stored
+  report with `python3 -m jiuwenswarm.factory.lab_discord --home FACTORY_HOME
+  --task-id TASK --request-id AGENT_REQUEST --webhook-file PRIVATE_FILE`. Use
+  `--force` only for an intentional resend of a previously successful notification.
 - One-shot connectivity check:
   `python3 -m jiuwenswarm.factory.lab_discord --webhook-file /etc/jiuwenswarm-lab/discord-webhook.url --test-message "Lab webhook connected"`
-
-- `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
-- `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.
-- On incomplete ownership, ambiguous create/start or readiness failure, inspect the attempt, exact Docker IDs and labels, scratch identity, SSD, independent GPU/port health, receipts, and cache pins. With the service stopped, `reconcile --generation N --reason RECORD` verifies live absence and records the operator's resolution of outstanding rows for the sealed owner. A remaining object, an unsealed owner, or a mismatched generation blocks release. The historical report keeps its original readiness verdict. [Manager handoff after recovery](factory.md#persistence-and-operator-recovery)
-- Timestamps on journal/outbox and transfer records include UTC and process-host monotonic clocks. Compare monotonic timestamps within one boot. Measurement windows refer to each adapter's phase. The reported event includes wall time from admission through sealing and any overrun of the requested total. Storage flushes and safety cleanup can outlast a deadline. The Agent preserves the evidence and records the overrun. The unprofiled speed run precedes a separate profiler engine launch when requested. A diagnostic latency or whole-request latency is a different measurement from benchmark TTFT.
-- Keep Linux Agent RSS, same-tick container RSS, cgroup memory, file cache, host MemAvailable, CUDA allocation and device-wide utilization distinct. A sample sum of RSS can include shared pages twice. Missing counters carry null values or reasons. The Linux GB10 host has unified memory. A GPU selector, ordinary container memory limit, or free-memory floor does not establish an exclusive CUDA memory quota.
-- The offline memory test uses a separate actual supervisor PID, matching 10 ms sampling cadence idle/active, a real worker and an 8 MiB synthetic disk producer. It excludes workloads in containers and cache. It is a fixture overhead baseline. To qualify production overhead, repeat matched input/engine/temperature/cadence runs and compare the same phase, raw samples and independent scopes. Qualification of a profiler slowdown needs the same generated work in both runs.

@@ -5,6 +5,7 @@ file or FACTORY_PLANNER), the scheduler says what can run, every output is check
 and only the deliver node hands the engine to the lab manager.
 """
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -303,11 +304,13 @@ def mark_done(store, node_id, evidence):
 def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(store, tmp_path, monkeypatch):
     import asyncio
 
+    from jiuwenswarm.factory import run_record, telemetry
     from jiuwenswarm.factory.controller import Controller
     from jiuwenswarm.factory.lab_collect import collect_pending
 
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
-    monkeypatch.setenv('FACTORY_NODE_ID', 'deliver')
+    node_id = 'publish_source'
+    monkeypatch.setenv('FACTORY_NODE_ID', node_id)
     monkeypatch.setattr(lab_build, 'RECIPES', RECIPES)
     root = tmp_path / 'engine'
     git(tmp_path, 'init', '-q', str(root))
@@ -317,18 +320,23 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
     base = git(root, 'rev-parse', 'HEAD')
     (root / 'code').write_text('candidate')
     declaration = tiny_nodes()['nodes'][-1]
+    declaration['node_id'] = node_id
     declaration.pop('predecessors')
     declaration.pop('inputs')
     path = write_contract(tmp_path, dict(format=node_contract.FORMAT, nodes=[declaration]))
+    contract_bytes = Path(path).read_bytes()
     task_id = 'source-custody'
     store.create_task(dict(task_id=task_id, objective='Send exact source', contract_id=path,
-                           constraints=dict(lab_delivery='custody'), budget=dict(max_turns=4, wall_clock_s=60)))
+                           constraints=dict(lab_delivery='custody', contract_sha256=hashlib.sha256(contract_bytes).hexdigest()),
+                           budget=dict(max_turns=4, wall_clock_s=60)))
+    store.put_artifact(task_id, 'fixture-contract', contract_bytes, 'application/json', None)
     seed_plan(store, store.get_task(task_id))
-    finalize_planned_node(store, task_id, 'deliver')
+    finalize_planned_node(store, task_id, node_id)
     manager = LabManager(store, route='mailbox')
     shipped = manager.source_bundle(task_id, root, base, 'hello', include_base=True)
     package = manager.compose(task_id, lab_task(dict(stock=shipped['subject'], cache=shipped['subject'])),
-                              contract_id=path, node_id='deliver')['package_id']
+                              contract_id=path, node_id=node_id)['package_id']
+    assert run_record.run_metrics(store, task_id)['candidates_accepted'] == 0
     calls = []
 
     async def actor(_):
@@ -344,6 +352,8 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
             with pytest.raises(OSError, match='lost local commit'):
                 manager.send(task_id, package, 'candidate')
         assert manager.mailbox.thread(request_id)['state'] == 'requested'
+        assert run_record.run_metrics(store, task_id)['candidates_accepted'] == 0
+        assert telemetry.summary(telemetry.read_events(store.home, task_id))['metrics']['candidates_accepted'] == 0
         assert manager._observation == original
         calls.append(manager.send(task_id, package, 'candidate')['request_id'])
         yield {'event': 'chat.final'}
@@ -351,6 +361,17 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
     result = asyncio.run(Controller(store=store, facade=actor).run(task_id))
     request_id, = calls
     assert result['outcome'] == 'delivered' and plan_get(store, task_id)['nodes'][0]['state'] == 'done'
+    events = telemetry.read_events(store.home, task_id)
+    custody, = (event for event in events if event['event'] == 'lab.custody')
+    assert custody['node_id'] == node_id and custody['record_id'] == request_id + ':request'
+    assert telemetry.summary(events)['metrics']['candidates_accepted'] == 1
+    assert run_record.run_metrics(store, task_id)['candidates_accepted'] == 1
+    receipt = store.read(task_id, custody['record_id'])
+    task = store.get_task(task_id)
+    node, = plan_get(store, task_id)['nodes']
+    assert telemetry.custody_publication(store, dict(task, constraints={}), {node_id: node}, receipt) is None
+    assert telemetry.custody_publication(store, task, {node_id: dict(node, kind='build')}, receipt) is None
+    assert telemetry.custody_publication(store, task, {node_id: node}, dict(receipt, obs_id='wrong:request')) is None
     assert [m['type'] for m in manager.mailbox.thread(request_id)['messages']] == ['request']
     agent = LabAgent(manager.mailbox, 'test-spark', 'command')
     agent.accept(request_id)

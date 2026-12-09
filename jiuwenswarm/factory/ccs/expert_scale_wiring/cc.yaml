@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_expert_scale_wiring
-version: 1.3.2
+version: 1.3.3
 materials:
   guide:
     path: GUIDE.md

@@ -96,7 +96,7 @@ def infer(data, context):
         device = os.environ.get("RSI_LOCAL_OBSERVER_LLAMA_DEVICE")
         extra = arguments(os.environ.get("RSI_LOCAL_OBSERVER_LLAMA_ARGS", "[]"))
         policy = "\n\n".join(p["text"] for p in [*guide["policies"], *guide["skills"]])
-        user = json.dumps(dict(telemetry=data, choices=choices, thresholds=guide["thresholds"]),
+        user = json.dumps(dict(factory=guide.get("factory"), telemetry=data, choices=choices, thresholds=guide["thresholds"]),
                           ensure_ascii=True).replace("<", "\\u003c")
         prompt = (instruction + "\n\n" + policy + "\n\nTelemetry and choices\n" + user
                   + '\n\nSelected choice as JSON, for example {"choice":"check_1"}.\n')

@@ -1,0 +1,46 @@
+{
+  "format": "factory-roles/2",
+  "capabilities": {
+    "locate_moe_symbols": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "local_patch_check": {
+      "for": "actor",
+      "kind": "tool"
+    },
+    "verify": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "materials": {
+    "method": {
+      "for": "actor",
+      "kind": "method"
+    },
+    "mimo_moe_routing": {
+      "for": "both",
+      "kind": "component"
+    },
+    "runner": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "checker": {
+      "for": "checker",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
+  },
+  "agent_contract": {
+    "runtime": "openjiuwen.deep_agent",
+    "progressive_tools": true,
+    "max_output_bytes": 8192,
+    "subagent_capable": true,
+    "skill_entrypoint": "METHOD.md"
+  }
+}

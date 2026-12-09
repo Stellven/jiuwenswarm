@@ -61,14 +61,17 @@ def committed_release(commit, directory):
 
 
 def history(directory, pinned):
-    """Walk back from HEAD to the commit whose content is the pinned release."""
+    """Find the pinned release in the history of HEAD or a pending merge parent."""
     path = (CCS / directory).relative_to(REPO).as_posix()
-    versions = []
-    for commit in git('log', '--format=%H', 'HEAD', '--', path).split():
-        release, version, files = committed_release(commit, directory)
-        if release == pinned:
-            return dict(commit=commit, version=version, files=files), versions
-        versions.append(dict(commit=commit, version=version, release=release))
+    merge_head = REPO / git('rev-parse', '--git-path', 'MERGE_HEAD').strip()
+    parents = merge_head.read_text(encoding='utf-8').split() if merge_head.is_file() else []
+    for ref in ['HEAD', *parents]:
+        versions = []
+        for commit in git('log', '--format=%H', ref, '--', path).split():
+            release, version, files = committed_release(commit, directory)
+            if release == pinned:
+                return dict(commit=commit, version=version, files=files), versions
+            versions.append(dict(commit=commit, version=version, release=release))
     raise SystemExit(f'{directory}: pinned release {pinned} is not reachable in Git history')
 
 

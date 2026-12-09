@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwenswarm.factory import agent_runtime as runtime
+from jiuwenswarm.factory.deep_agent_runtime import SCHEDULER_HARD_BUDGET
 
 
 def turn_query(checkout, **overrides):
@@ -94,7 +95,7 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
     calls = []
 
     async def invoke(settings, agent_role, instructions, iterations, _client, tools,
-                     query, session_id, events, timeout, authorize=None):
+                     query, session_id, events, timeout, authorize=None, *, receipt_dir=None):
         calls.append((iterations, [tool.name for tool in tools], session_id))
         if authorize is None:
             assert ('locate call sites by literal' in instructions) == (role == 'actor')
@@ -116,11 +117,12 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
     events = asyncio.Queue()
     if handoff:
         asyncio.run(runtime._run(request, mcp_path, role, events, ('key', 'https://example.invalid', 'actor')))
-        assert calls == [(20, all_tools, 'work'), (5, ['cc_call'], 'work-handoff')]
+        assert calls == [(runtime.ACTOR_ITERATIONS, all_tools, 'work'), (5, ['cc_call'], 'work-handoff')]
         assert events.get_nowait()['event_type'] == 'factory.actor_handoff'
         assert events.get_nowait() == {'event_type': 'chat.final', 'content': 'Checks submitted'}
     else:
         with pytest.raises(RuntimeError, match=status):
             asyncio.run(runtime._run(request, mcp_path, role, events, ('key', 'https://example.invalid', role)))
-        assert calls == [(20 if role == 'actor' else 16, all_tools, 'work')]
+        iterations = runtime.ACTOR_ITERATIONS if role == 'actor' else SCHEDULER_HARD_BUDGET
+        assert calls == [(iterations, all_tools, 'work')]
         assert events.empty()

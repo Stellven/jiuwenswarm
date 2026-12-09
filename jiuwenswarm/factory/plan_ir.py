@@ -37,6 +37,10 @@ FORMAT = 'factory.plan-ir/1'
 FIELDS = {
     'format', 'steps', 'selected_capsules', 'unrealizable', 'missing_capabilities',
     'units', 'preflight', 'merge', 'priority', 'criteria', 'limits',
+    # Optional admitted handoff / provenance projection fields (#133/#146/#160/#161)
+    'contract', 'graph_id', 'delivery', 'delivery_mode', 'arms', 'comparison_policy',
+    'stock_report_ref', 'shared_stock_policy', 'provenance', 'delivery_routes',
+    'cc_bindings', 'producer', 'consumer',
 }
 LAB_OWNED_STEP_KINDS = frozenset({'measure', 'accept', 'report', 'decide'})
 STEP_KINDS = {
@@ -44,9 +48,10 @@ STEP_KINDS = {
 }
 STEP_FIELDS = {
     'id', 'kind', 'objective', 'depends_on', 'capsules',
-    'parts', 'needs', 'feature', 'branch',
+    'parts', 'needs', 'feature', 'branch', 'arm', 'pack', 'candidate_id',
     'limits', 'criteria', 'outputs', 'workspace',
 }
+ROUTE_TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}$')
 OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
 PURE_BUILD_ALLOWED_CCS = frozenset({
     'factory.builder',
@@ -418,6 +423,9 @@ def resolve_ir(ir, selection, catalog=None):
                 'step_id': sid,
                 'kind': skind,
                 **({'branch': step['branch']} if isinstance(step.get('branch'), str) and step['branch'] else {}),
+                **({'arm': step['arm']} if isinstance(step.get('arm'), str) and step['arm'] else {}),
+                **({'pack': step['pack']} if isinstance(step.get('pack'), str) and step['pack'] else {}),
+                **({'candidate_id': step['candidate_id']} if isinstance(step.get('candidate_id'), str) and step['candidate_id'] else {}),
                 'requested_parts': list(step['parts']) if isinstance(step.get('parts'), list) else [],
                 'requested_needs': list(step['needs']) if isinstance(step.get('needs'), list) else [],
                 'requested_feature': step.get('feature'),
@@ -662,6 +670,11 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
             bval = step['branch']
             if not isinstance(bval, str) or not ID.fullmatch(bval):
                 found.append(f'steps/{sid}/branch: must match {ID.pattern}')
+        for rfield in ('arm', 'pack', 'candidate_id'):
+            if rfield in step:
+                rval = step[rfield]
+                if not isinstance(rval, str) or not ROUTE_TOKEN.fullmatch(rval):
+                    found.append(f'steps/{sid}/{rfield}: must match {ROUTE_TOKEN.pattern}')
         valid_steps.append(step)
 
     if len(valid_steps) != len(steps_raw):
@@ -930,6 +943,68 @@ def problems(ir, selection, catalog=None):
                 _validate_step_limits(key, limits, found)
 
     _validate_steps(steps_raw, catalog_capsules, selected, found, require_capsules=not decoupled)
+    delivery = selection.get('delivery') if isinstance(selection.get('delivery'), dict) else {}
+    model_pack = selection.get('model_pack') if isinstance(selection.get('model_pack'), dict) else {}
+    staged_packs = [p for p in (model_pack.get('staged_packs') or []) if isinstance(p, dict)]
+    ref_pack = model_pack.get('reference_pack') if isinstance(model_pack.get('reference_pack'), dict) else None
+    declared_arms = set(selection.get('arms') or [])
+    if isinstance(steps_raw, list):
+        deliver_steps = [s for s in steps_raw if isinstance(s, dict) and s.get('kind') == 'deliver']
+        if delivery.get('declared'):
+            min_d = int(delivery.get('min_deliveries') or 1)
+            max_d = int(delivery.get('max_deliveries') or min_d)
+            if not (min_d <= len(deliver_steps) <= max_d):
+                found.append(
+                    f'steps: contract delivery requires {min_d}..{max_d} terminal deliver step(s), got {len(deliver_steps)}'
+                )
+            if delivery.get('mode') == 'source_only':
+                for step in steps_raw:
+                    if not isinstance(step, dict) or step.get('kind') != 'build':
+                        continue
+                    scaps = step.get('capsules') or []
+                    is_tool_compiler = any(
+                        cid in catalog_capsules
+                        and not catalog_capsules[cid].get('builder')
+                        and catalog_capsules[cid].get('realizable')
+                        for cid in scaps
+                        if isinstance(cid, str)
+                    )
+                    if not is_tool_compiler:
+                        found.append(
+                            f'steps/{step.get("id", "?")}: build step is disallowed when delivery.mode is source_only '
+                            f'(deliver source diff directly; Lab owns image compilation)'
+                        )
+
+        seen_deliver_arms: set[str] = set()
+        seen_deliver_packs: set[str] = set()
+        valid_staged_pack_ids = {p['pack_id'] for p in staged_packs if p.get('pack_id')}
+        ref_pack_id = (ref_pack or {}).get('pack_id') or ''
+        for dstep in deliver_steps:
+            did = dstep.get('id', '?')
+            d_arm = dstep.get('arm')
+            if isinstance(d_arm, str) and d_arm:
+                if declared_arms and d_arm not in declared_arms:
+                    found.append(f'steps/{did}/arm: {d_arm!r} is not declared in contract arms {sorted(declared_arms)}')
+                if delivery.get('distinct') and d_arm in seen_deliver_arms:
+                    found.append(f'steps/{did}/arm: duplicate delivery arm {d_arm!r} when delivery.distinct is true')
+                seen_deliver_arms.add(d_arm)
+            d_pack = dstep.get('pack')
+            if isinstance(d_pack, str) and d_pack:
+                if ref_pack_id and d_pack == ref_pack_id:
+                    found.append(
+                        f'steps/{did}/pack: {d_pack!r} is the separate reference pack; treatment delivery must target a treatment pack'
+                    )
+                elif valid_staged_pack_ids and d_pack not in valid_staged_pack_ids:
+                    found.append(
+                        f'steps/{did}/pack: {d_pack!r} is not among staged treatment packs {sorted(valid_staged_pack_ids)}'
+                    )
+                if delivery.get('distinct') and d_pack in seen_deliver_packs:
+                    found.append(f'steps/{did}/pack: duplicate delivery pack {d_pack!r} when delivery.distinct is true')
+                seen_deliver_packs.add(d_pack)
+        if valid_staged_pack_ids and seen_deliver_packs:
+            missing_packs = sorted(valid_staged_pack_ids - seen_deliver_packs)
+            if missing_packs:
+                found.append(f'steps: missing delivery route(s) for staged pack(s) {missing_packs}')
     if no_code_change and isinstance(steps_raw, list):
         for step in steps_raw:
             if not isinstance(step, dict):

@@ -7,9 +7,11 @@ Discord outages never block report ingestion or measurement indexing.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,7 +32,7 @@ ENV_NOTIFY_ON = 'FACTORY_LAB_DISCORD_NOTIFY_ON'
 NOTIFY_MODES = ('all', 'approved')
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_USERNAME = 'JiuwenSwarm Lab'
-MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024  # Well below Discord's 8 MiB webhook limit.
+MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
 USER_AGENT = 'JiuwenSwarm-Lab-Notifier/1.0 (+https://github.com/Stellven/jiuwenswarm)'
 
 DISCORD_HOSTS = frozenset({
@@ -58,6 +60,10 @@ def _truncate(text: str, limit: int) -> str:
     if limit <= 3:
         return value[:limit]
     return value[: limit - 3] + '...'
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else []
 
 
 def redact_webhook_url(text: str) -> str:
@@ -196,11 +202,12 @@ def build_embed(
     verdict = str(report.get('verdict') or ('invalid' if not valid else 'unknown')).lower()
     outcome = str(report.get('outcome') or ('invalid' if not valid else 'unknown'))
     request_id = str(collected.get('request_id') or report.get('request_id') or 'unknown')
-    lab_task_id = str(report.get('lab_task_id') or report.get('contract') or request_id)
-    contract = str(report.get('contract') or 'unknown')
+    contract_ref = report.get('contract')
+    contract = str((contract_ref.get('id') if isinstance(contract_ref, dict) else contract_ref) or 'unknown')
+    lab_task_id = str(report.get('lab_task_id') or contract or request_id)
     sha = str(report_sha256 or collected.get('report_sha256') or '')
     evidence_id = str(collected.get('evidence_id') or '')
-    problems = [str(p) for p in (collected.get('problems') or report.get('problems') or []) if p]
+    problems = [str(p) for p in _as_list(collected.get('problems') or report.get('problems')) if p]
 
     if not valid:
         color = COLOR_FAIL
@@ -249,14 +256,15 @@ def build_embed(
     fields.append({'name': 'Lineage', 'value': _truncate(' | '.join(lineage_bits), 1000), 'inline': False})
 
     metric_lines = []
-    for item in (report.get('results') or []):
+    results = _as_list(report.get('results'))
+    for item in results:
         line = _format_metric_line(item)
         if line:
             metric_lines.append(line)
         if len(metric_lines) >= 8:
             break
     if metric_lines:
-        extra = len(report.get('results') or []) - len(metric_lines)
+        extra = len(results) - len(metric_lines)
         if extra > 0:
             metric_lines.append(f'- *... +{extra} more metrics in attached report*')
         fields.append({'name': 'Key Metrics', 'value': _truncate('\n'.join(metric_lines), 1000), 'inline': False})
@@ -278,7 +286,7 @@ def build_embed(
         footer_bits.append(f'evidence: {evidence_id}')
     footer_text = ' | '.join(footer_bits) or 'JiuwenSwarm Factory Lab'
 
-    return {
+    embed = {
         'title': _truncate(f'Lab Report {status_label} — {lab_task_id}', 256),
         'description': _truncate(summary_text, 1024),
         'color': color,
@@ -286,6 +294,18 @@ def build_embed(
         'footer': {'text': _truncate(footer_text, 2048)},
         'timestamp': utc_now(),
     }
+    # Discord also limits the sum of all embed text to 6000 characters.
+    # https://docs.discord.com/developers/resources/message#embed-limits
+    texts = [(embed, 'title'), (embed, 'description'), (embed['footer'], 'text')]
+    texts += [(field, 'value') for field in embed['fields']]
+    excess = sum(len(obj[key]) for obj, key in texts) + sum(len(f['name']) for f in embed['fields']) - 6000
+    for obj, key in sorted(texts, key=lambda item: len(item[0][item[1]]), reverse=True):
+        if excess <= 0:
+            break
+        reduction = min(excess, max(0, len(obj[key]) - 64))
+        obj[key] = _truncate(obj[key], len(obj[key]) - reduction)
+        excess -= reduction
+    return embed
 
 
 def _fallback_markdown(
@@ -321,14 +341,14 @@ def _fallback_markdown(
         lines.append(f'- **Report SHA-256**: `{report_sha256}`')
     if report.get('summary'):
         lines += ['', '## Summary', '', str(report['summary'])]
-    results = report.get('results') or []
+    results = _as_list(report.get('results'))
     if results:
         lines += ['', '## Results', '']
         for item in results:
             line = _format_metric_line(item)
             if line:
                 lines.append(line)
-    checks = report.get('checks') or []
+    checks = _as_list(report.get('checks'))
     if checks:
         lines += ['', '## Checks', '']
         for chk in checks:
@@ -337,7 +357,7 @@ def _fallback_markdown(
                 cv = chk.get('verdict', 'unknown')
                 note = f" — {chk['note']}" if chk.get('note') else ''
                 lines.append(f'- `{cid}`: **{cv}**{note}')
-    problems = collected.get('problems') or report.get('problems') or []
+    problems = _as_list(collected.get('problems') or report.get('problems'))
     if problems:
         lines += ['', '## Problems', '']
         for prob in problems:
@@ -378,6 +398,8 @@ def render_markdown_attachment(
                         continue
                     name = ref.get('name')
                     aid = ref.get('artifact_id')
+                    if not aid and name and ref.get('sha256'):
+                        aid = f"{request_id}:file:{ref['sha256'][:16]}:{name}"
                     size = ref.get('size', 0)
                     if name and aid and isinstance(size, int) and size <= 512 * 1024:
                         try:
@@ -401,7 +423,7 @@ def render_markdown_attachment(
     raw = markdown_text.encode('utf-8')
     if len(raw) > MAX_ATTACHMENT_BYTES:
         note = b'\n\n<!-- Truncated for Discord attachment size limit -->\n'
-        raw = raw[: MAX_ATTACHMENT_BYTES - len(note)] + note
+        raw = raw[: MAX_ATTACHMENT_BYTES - len(note)].decode('utf-8', errors='ignore').encode('utf-8') + note
     return filename, raw
 
 
@@ -552,13 +574,13 @@ class DiscordWebhookConfig:
             else bool(block.get('attach_markdown', True))
         )
         eff_timeout = float(timeout_s if timeout_s is not None else block.get('timeout_s', DEFAULT_TIMEOUT_S))
-        if eff_timeout <= 0:
-            raise ValueError('Discord webhook timeout_s must be positive')
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            raise ValueError('Discord webhook timeout_s must be finite and positive')
         eff_username = str(username or block.get('username') or DEFAULT_USERNAME)
         eff_url: str | None = None
         if enabled:
             eff_url = read_webhook_url(
-                webhook_url=webhook_url or block.get('webhook_url'),
+                webhook_url=webhook_url,
                 webhook_file=webhook_file or block.get('webhook_url_file') or block.get('webhook_file'),
                 env=env_map,
                 allow_local=allow_local,
@@ -581,7 +603,6 @@ class DiscordReportNotifier:
         self.state_file = state_file
         self._lock = threading.RLock()
         self._sent: dict[str, dict] = {}
-        self._load_state()
 
     @property
     def enabled(self) -> bool:
@@ -601,12 +622,42 @@ class DiscordReportNotifier:
     def _load_state(self) -> None:
         if self.state_file is None or not self.state_file.is_file():
             return
+        data = json.loads(self.state_file.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or not isinstance(data.get('notifications'), dict):
+            raise ValueError('Invalid Discord notification receipt ledger')
+        self._sent.update(data['notifications'])
+
+    @contextmanager
+    def _ledger_lock(self):
+        """Serialize check/send/save across Manager threads and collector processes."""
+        if not self._lock.acquire(timeout=self.config.timeout_s):
+            raise TimeoutError('Discord notification ledger is busy')
         try:
-            data = json.loads(self.state_file.read_text(encoding='utf-8'))
-            if isinstance(data, dict) and isinstance(data.get('notifications'), dict):
-                self._sent = dict(data['notifications'])
-        except (OSError, ValueError):
-            self._sent = {}
+            if self.state_file is None:
+                yield
+                return
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.state_file.with_suffix(self.state_file.suffix + '.lock')
+            with lock_path.open('a+b') as lock:
+                deadline = time.monotonic() + self.config.timeout_s
+                while True:
+                    try:
+                        if os.name == 'nt':
+                            import msvcrt
+                            lock.seek(0)
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except (BlockingIOError, PermissionError):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Discord notification ledger is busy') from None
+                        time.sleep(0.05)
+                self._load_state()
+                yield
+        finally:
+            self._lock.release()
 
     def _save_state(self) -> None:
         if self.state_file is None:
@@ -618,6 +669,12 @@ class DiscordReportNotifier:
             out.flush()
             os.fsync(out.fileno())
         tmp.replace(self.state_file)
+        if hasattr(os, 'O_DIRECTORY'):
+            fd = os.open(self.state_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     @staticmethod
     def _receipt_key(task_id: str, request_id: str, report_sha256: str) -> str:
@@ -639,72 +696,70 @@ class DiscordReportNotifier:
         if not self.enabled:
             return {'status': 'disabled'}
 
-        send_it, reason = should_notify(collected, self.config.notify_on)
-        if not send_it:
-            return {'status': 'skipped', 'reason': reason, 'notify_on': self.config.notify_on}
-
-        request_id = str(collected.get('request_id') or (collected.get('report') or {}).get('request_id') or 'unknown')
+        report = collected.get('report') if isinstance(collected.get('report'), dict) else {}
+        request_id = str(collected.get('request_id') or report.get('request_id') or 'unknown')
         sha = str(report_sha256 or collected.get('report_sha256') or 'no-sha')
         key = self._receipt_key(task_id, request_id, sha)
-
-        with self._lock:
-            existing = self._sent.get(key)
-            if not force and existing and existing.get('status') == 'sent':
-                return dict(existing, status='already_sent')
-
-        embed = build_embed(
-            collected,
-            task_id=task_id,
-            target_id=target_id,
-            factory_run_id=factory_run_id,
-            run_id=run_id,
-            report_sha256=sha,
-        )
-        payload = {
-            'username': self.config.username,
-            'embeds': [embed],
-            'allowed_mentions': {'parse': []},
-        }
-        attachment = None
-        if self.config.attach_markdown:
-            attachment = render_markdown_attachment(
-                store,
-                task_id=task_id,
-                request_id=request_id,
-                collected=collected,
-                target_id=target_id,
-                factory_run_id=factory_run_id,
-                run_id=run_id,
-                report_sha256=sha,
-            )
-
-        assert self.config.webhook_url is not None
         try:
-            resp = post_webhook(
-                self.config.webhook_url,
-                payload,
-                attachment=attachment,
-                timeout_s=self.config.timeout_s,
-            )
-            receipt = {
-                'status': 'sent',
-                'sent_at': utc_now(),
-                'notify_on': self.config.notify_on,
-                'reason': reason,
-                'request_id': request_id,
-                'task_id': task_id,
-                'report_sha256': sha,
-                'http_status': resp.get('http_status'),
-                'message_id': resp.get('message_id'),
-                'channel_id': resp.get('channel_id'),
-                'attachment_name': attachment[0] if attachment else None,
-            }
-            with self._lock:
+            send_it, reason = should_notify(collected, self.config.notify_on)
+            if not send_it:
+                return {'status': 'skipped', 'reason': reason, 'notify_on': self.config.notify_on}
+
+            with self._ledger_lock():
+                existing = self._sent.get(key)
+                if not force and existing and existing.get('status') == 'sent':
+                    return dict(existing, status='already_sent')
+
+                embed = build_embed(
+                    collected,
+                    task_id=task_id,
+                    target_id=target_id,
+                    factory_run_id=factory_run_id,
+                    run_id=run_id,
+                    report_sha256=sha,
+                )
+                payload = {
+                    'username': self.config.username,
+                    'embeds': [embed],
+                    'allowed_mentions': {'parse': []},
+                }
+                attachment = None
+                if self.config.attach_markdown:
+                    attachment = render_markdown_attachment(
+                        store,
+                        task_id=task_id,
+                        request_id=request_id,
+                        collected=collected,
+                        target_id=target_id,
+                        factory_run_id=factory_run_id,
+                        run_id=run_id,
+                        report_sha256=sha,
+                    )
+
+                resp = post_webhook(
+                    self.config.webhook_url,
+                    payload,
+                    attachment=attachment,
+                    timeout_s=self.config.timeout_s,
+                )
+                receipt = {
+                    'status': 'sent',
+                    'sent_at': utc_now(),
+                    'notify_on': self.config.notify_on,
+                    'reason': reason,
+                    'request_id': request_id,
+                    'task_id': task_id,
+                    'report_sha256': sha,
+                    'http_status': resp.get('http_status'),
+                    'message_id': resp.get('message_id'),
+                    'channel_id': resp.get('channel_id'),
+                    'attachment_name': attachment[0] if attachment else None,
+                }
                 self._sent[key] = receipt
                 try:
                     self._save_state()
                 except OSError as exc:
-                    receipt['state_warning'] = f'Failed to persist receipt: {exc}'
+                    receipt['state_warning'] = redact_webhook_url(f'Failed to persist receipt: {exc}')
             return dict(receipt)
         except Exception as exc:  # noqa: BLE001
             return {
@@ -761,6 +816,9 @@ def main(argv: list[str] | None = None) -> int:
         report_aid = f'{args.request_id}:report.json'
         report_sha = store.read_artifact(args.task_id, report_aid)['sha256']
         vals = obs['values']
+        envelope = json.loads(store.artifact_bytes(args.task_id, report_aid))
+        body = envelope.get('body') if isinstance(envelope, dict) else None
+        report = dict(body if isinstance(body, dict) else {}, **vals)
         collected = {
             'request_id': args.request_id,
             'state': 'reported',
@@ -768,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
             'valid': bool(vals.get('valid')),
             'problems': list(vals.get('problems') or []),
             'evidence_id': obs['obs_id'],
-            'report': vals,
+            'report': report,
             'report_artifact_id': report_aid,
             'report_sha256': report_sha,
         }

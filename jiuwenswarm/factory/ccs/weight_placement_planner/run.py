@@ -318,8 +318,40 @@ def verify(inputs):
     return output()
 
 
+
+DOMAIN_HOOK_PATTERNS = (
+    'tensor_buft_overrides',
+    'parse_tensor_buffer_overrides',
+    'llama_max_tensor_buft_overrides',
+    'load_tensors',
+    'create_tensor',
+    'ggml_backend_buft_name',
+    'ggml_backend_buffer_get_type',
+    'gguf_get_tensor_size',
+    'common_fit_apply',
+    'LLAMA_PLACEMENT_PLAN',
+)
+
+
+def _dispatch_actor_capability(packet):
+    capability = packet.get("capability") if isinstance(packet, dict) else None
+    if capability not in ("locate_hooks", "local_patch_check"):
+        return None
+    from cc_mimo_tools import dispatch_actor_tool
+
+    return dispatch_actor_tool(
+        capability,
+        packet.get("inputs"),
+        domain_patterns=DOMAIN_HOOK_PATTERNS,
+    )
+
+
 def main():
     packet = json.load(sys.stdin)
+    actor_reply = _dispatch_actor_capability(packet)
+    if actor_reply is not None:
+        print(json.dumps(actor_reply))
+        return
     if packet.get("capability") != "verify":
         result = {"outcome": "error", "error": {"code": "INVALID_INPUT", "message": "Expected verify"}}
     else:

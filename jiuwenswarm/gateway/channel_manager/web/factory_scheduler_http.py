@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 from pathlib import Path
 import time
 from typing import Any
@@ -182,6 +183,19 @@ class FactorySchedulerService:
         if prepare_checkout is not None and not isinstance(prepare_checkout, bool):
             raise HTTPException(400, '`prepare_checkout` must be a boolean')
 
+        from . import production_studio
+        policy = production_studio.settings()
+        if 'plan_graph_path' in payload:
+            if policy is None:
+                raise HTTPException(409, 'Managed CLI handoffs require the production Studio')
+            graph_path = payload['plan_graph_path']
+            if 'plan_id' in payload or 'graph_json' in payload or not isinstance(graph_path, str):
+                raise HTTPException(400, 'Supply a single production plan graph path')
+            path = Path(graph_path)
+            if path.name != 'graph.json' or path.parent.parent != self.planner_root:
+                raise HTTPException(409, 'Select a graph.json stored in the production Studio planner root')
+            plan_id = path.parent.name
+
         if not plan_id and not isinstance(graph_json, dict):
             raise HTTPException(400, 'Expected `plan_id` or `graph_json`')
 
@@ -198,6 +212,20 @@ class FactorySchedulerService:
             pid = None
             source = graph_json
 
+        if policy is not None:
+            if not pid:
+                raise HTTPException(409, 'Submit a campaign through the production planner first')
+            try:
+                active = production_studio.active_version(policy)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise HTTPException(503, 'Production planner registry is unavailable') from exc
+            try:
+                record = json.loads((plan_dir / 'plan-record.json').read_text(encoding='utf-8'))
+                graph = json.loads(gpath.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, 'A completed production plan is required') from exc
+            if not all(isinstance(doc, dict) and doc.get('compiler_version') == active for doc in (record, graph)):
+                raise HTTPException(409, 'Create a new plan with the active production planner')
         home_dir = self.root / _new_home_name()
         try:
             result = scheduler_handoff.ingest_graph_for_scheduler(
@@ -744,6 +772,8 @@ def attach_scheduler_routes(
     *,
     factory_service=None,
 ) -> FactorySchedulerService:
+    from . import production_studio
+    production_studio.attach(app)
     resolved_factory = factory_service or getattr(app.state, 'factory_service', None)
     service = service or FactorySchedulerService(factory_service=resolved_factory)
     if resolved_factory is not None:

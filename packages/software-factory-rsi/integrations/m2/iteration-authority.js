@@ -1,3 +1,4 @@
+import {pinFactoryContext} from '../../rsi/skills/factory-context.js';
 import { sameRef } from '../../rsi/adapters/index.js';
 import { ensure } from '../../rsi/core/errors.js';
 import { canonicalJSON, createRecord, deepFreeze, digest } from '../../rsi/records/index.js';
@@ -279,7 +280,7 @@ export function openIterationSession({controller,planRef}) {
   ensure(!Object.values(state.sessions).some(session => !closed.has(session.status) &&
     (session.objectId === objectId || session.judges?.includes(objectId) || judges.includes(session.objectId))),
   'OVERLAPPING_TARGET_JUDGE','A current session already owns this object or its judge');
-  const session = {id,scope:'factory',status:'iterating',standing:null,paused:false,eligibleForAutonomy:false,
+  const session = {id,factoryContextRef:pinFactoryContext(controller),scope:'factory',status:'iterating',standing:null,paused:false,eligibleForAutonomy:false,
     targetRef:plan.parent_ref,profileRef:plan.profile_ref,mapRef:plan.map_ref,policyRef:plan.policy_ref,
     adapterRef:plan.adapter_ref,budgetRef:plan.budget_ref,opportunityRef:plan.opportunity_ref,planRef,
     improverRefs,target:parent,profile,objectId,judges,symptom:candidate.symptom,

@@ -16,14 +16,14 @@ Rules:
 - **RSI never blocks the factory.** No factory step waits for RSI. An RSI outage, a spent budget or a backlog of opportunities changes nothing in a run.
 - **The Verifier judges, RSI improves.** Finding what is wrong with an engine is the Verifier's job. RSI's question is how the factory can be improved to produce better engines (section 3).
 - **The Verifier decides.** The Verifier inside the factory has the only pass or fail say on whether an inference engine is usable. RSI never gates, overrides, delays or re-scores that verdict, and never changes one already given.
-- **A new version is for the next run.** An admitted version takes effect at a run boundary. It never changes a run in progress.
+- **Promote at a run boundary.** A new default takes effect on a later run. Scheduler can resolve a pending capsule request for newly finalized work on the requesting task. Each dispatched node keeps its original release pin.
 - **Three touchpoints, and no others.**
 
 | Touchpoint | Direction | What crosses |
 |---|---|---|
 | Shared telemetry | Factory to RSI | Run data written by the Lab and the factory. RSI reads it and cannot write it (section 2) |
 | Diagnostic request | Verifier to RSI | A request for diagnostics and an improvement. RSI answers with a diagnosis (section 2) |
-| Admitted version | RSI to factory | A new version of a CC, a verifier or the Planner, used from the next run (section 6) |
+| Change handoff | RSI to factory | For an M2 capsule, a proposal for a new capability, a behavioral repair or an exact patch (section 5). Scheduler admits the request and CC Factory qualifies a release for its consumer. Standing and promotion of reusable versions are tracked separately (section 6). |
 
 An approved change to the input contract reaches the factory through the human who approves it, as a new contract version (section 5). It is not a fourth touchpoint.
 

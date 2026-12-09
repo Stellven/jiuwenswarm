@@ -1,5 +1,14 @@
 # Method: build tier-aware demand-driven parallel expert fill (2.0.0)
 
+## Actor Workflow & Callable Tools
+
+Use the actor's deterministic callable tools in your own session before editing or handing off:
+
+1. **Anchor hooks with `engine.build_expert_fill.locate_hooks`** — pass `checkout` (and optional `patterns` / `globs`) to get exact `{file, line, symbol, text}` locations for tier-aware demand expert fill and residency query hooks (`sched_copy_experts`, `llama_moe_cache`, `is_cached`, `llama_prefetch`) without blind grepping.
+2. **Keep edits surgical & off by default** — stay within the allowed source files, preserve stock behavior when `LLAMA_EXPERT_FILL` is unset/non-`1`, and follow the marker/invariant contract below.
+3. **Self-verify with `engine.build_expert_fill.local_patch_check`** — validate `base_commit`, `head`, `diff_sha256`, changed paths, UTF-8/size limits, absence of merge-conflict markers, and lightweight syntax directly in your session.
+4. **Source-only delivery boundary** — deliver the verified source diff/commit on your owned checkout for checker and Lab Manager custody; **no Factory Docker image build is required** in this specialist node.
+
 The node owes one diff, `change`, checked by `verify` at stage `runtime acceptance`. Keep every command, log and
 JSON result with the task. Pass absolute paths. On the shared Spark never run uncapped
 (`systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0`), nice every build and run, build with at

@@ -167,5 +167,11 @@
       "for": "both",
       "kind": "component"
     }
+  },
+  "agent_contract": {
+    "runtime": "openjiuwen.deep_agent",
+    "progressive_tools": true,
+    "max_output_bytes": 8192,
+    "subagent_capable": true
   }
 }

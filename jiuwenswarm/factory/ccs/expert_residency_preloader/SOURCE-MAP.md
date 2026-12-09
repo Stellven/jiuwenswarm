@@ -9,3 +9,9 @@ Allowed candidate touch paths verified by `engine.build_expert_residency_preload
 - `tools/server/server-context.cpp` — optional startup readiness hook before serving cold-start requests.
 
 Router, sampling, tokenizer, and quantization kernels must remain untouched.
+
+## Mandatory implementation & activation rules (DGX Spark GB10 / sm_121)
+
+- **Header/implementation parity (no unresolved link symbols):** Every new method or overload declared in src/llama-moe-cache.h (for example any llama_moe_cache::copy(...) overload) MUST be defined in src/llama-moe-cache.cpp in the same diff, and any new .cpp file MUST be added to src/CMakeLists.txt.
+- **Logging macro signature (common/log.h:131):** LOG_INFV(verbosity, fmt, ...) requires a leading integer verbosity argument; inside src/ prefer LLAMA_LOG_INFO(...) (src/llama-impl.h:28) so activation lines are always visible at default -lv 3.
+- **Observable opt-in activation:** When LLAMA_EXPERT_PRELOAD=1 is set, emit one startup LLAMA_LOG_INFO("expert_residency_preloader: active ...") marker confirming the preloader path engaged.

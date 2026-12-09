@@ -114,7 +114,7 @@ test('MiMo Lab request is approved in Manual mode and produces one linked findin
     calls++;
     assert.match(input,/11\.349435878936418/);assert.ok(input.includes(question));
     return {usage:{input_tokens:35,output_tokens:8,cached_input_tokens:0},
-      text:JSON.stringify({finding:'Candidate decode was higher in three measurements.',next_check:'Reproduce the placement.'})};
+      text:'## Finding\nCandidate decode was higher in three measurements. Reproduce the placement.'};
   }};
   const step=async()=>{
     // Each step recreates the mailbox poller, as a restarted daemon does.
@@ -142,6 +142,9 @@ test('MiMo Lab request is approved in Manual mode and produces one linked findin
     assert.equal(c.store.events({type}).length,1,type);
   assert.equal(c.store.events({type:'observer_diagnosis_requested'}).length,0);
   const result=c.store.events({type:'orchestration_result'})[0].payload;
+  const saved=c.store.resolve(result.ref).payload.content;
+  assert.equal(saved.format,'text/markdown');
+  assert.equal(saved.markdown,'## Finding\nCandidate decode was higher in three measurements. Reproduce the placement.');
   assert.equal(result.report_sha256,digest);assert.equal(result.request_id,request);
   assert.deepEqual(c.store.resolve(result.ref).refs,[c.store.events({type:'lab_diagnosis_requested'})[0].payload.source_ref]);
   assert.equal(c.status().budget.spent.tokens,43);
@@ -166,3 +169,50 @@ test('Manual rejection survives redelivery of a valid Lab question',async t=>{
   assert.equal(restarted.store.events({type:'lab_diagnosis_handled'}).length,0);
   assert.equal(restarted.status().budget.spent.tokens,0);
 });
+
+for (const available of [true,false]) {
+  test('Markdown selects only a saved original diff, matching attachment '+available,async t=>{
+    const {controller:c,open}=await fixture(t);
+    const directory=mkdtempSync(path.join(tmpdir(),'markdown-diff-'));
+    t.after(()=>rmSync(directory,{recursive:true,force:true}));
+    const bytes=Buffer.from('--- a/metric.txt\r\n+++ b/metric.txt\r\n@@ -1 +1 @@\r\n-before\r\n+après\r\n');
+    const file=path.join(directory,'fix.diff');
+    writeFileSync(file,bytes);
+    const raw=JSON.stringify({sender:'lab',type:'report',request_id:request,
+      body:{request_id:request,package_id:'test',results:[]},
+      files:[{name:'fix.diff',sha256:available?sha(bytes):sha('different report attachment')}]});
+    const item={source_id:'source',run_id:run,request_id:request,report_sha256:sha(raw),receipt_id:'test-receipt',
+      receipt_sha256:sha('receipt'),package_id:'test',status:'observed'};
+    c.store.appendEvent('factory_report_decision',{...item,factory_id:c.factoryId,decision:{status:'observed'}});
+    ingestLabQuestions(c,item,{report:raw,requests:[{message_id:'lab-000002',run_id:run,report_sha256:sha(raw),question}]});
+    control(c,{action:'start',mode:'Autonomous',expected:c.status().budget.id,days:7,tokens:180000,modeVersion:'initial'});
+    const route={run_id:run,home:directory,task_id:'task',node_id:'node',finding_id:'obs',
+      direct:{cc:'factory.metric',parent_release:sha('parent'),check_profile:'check_metric'},
+      patch_evidence:{path:file,sha256:sha(bytes)}};
+    const usage={input_tokens:40,cached_input_tokens:0,output_tokens:10};
+    const deliveries=[];
+    const services={ccRoutes:[route],refresh:async()=>({stores:1}),ccDeliver:async(run_id,p,route_pin)=>{
+      deliveries.push(p);
+      return {proposal_id:'factory-proposal',mode:p.mode,task_id:route.task_id,node_id:route.node_id,route_pin};
+    },model:async({input})=>{
+      const prompt=JSON.parse(input);
+      if(!prompt.markdown){
+        writeFileSync(file,'modified after diagnosis dispatch');
+        return {usage,text:'The Lab recommends using its attached patch.'};
+      }
+      const reply={action:'direct',cc:'factory.metric',why:'Use the exact Lab attachment'};
+      // A transcription must be refused even when a valid original exists.
+      if(!prompt.validation_error)reply.patch='model-transcribed diff';
+      return {usage,text:JSON.stringify(reply)};
+    }};
+    assert.equal((await tick(c,'3',services)).state,'Diagnosis recorded.');
+    const resumed=open();
+    await tick(resumed,'3',services);
+    assert.equal(resumed.store.events({type:'markdown_action_receipt'})[0].payload.status,available?'queued':'rejected');
+    assert.equal(deliveries.length,available?1:0);
+    if(available){
+      assert.equal(deliveries[0].patch_sha256,sha(bytes));
+      assert.deepEqual(Buffer.from(deliveries[0].patch_base64,'base64'),bytes);
+    }
+  });
+}

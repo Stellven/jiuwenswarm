@@ -1,5 +1,14 @@
 # Verification method
 
+## Actor Workflow & Callable Tools
+
+Use the actor's deterministic callable tools in your own session before editing or handing off:
+
+1. **Anchor hooks with `backend.build_quantized_matmul_kernel.locate_hooks`** — pass `checkout` (and optional `patterns` / `globs`) to get exact `{file, line, symbol, text}` locations for CUDA quantized matmul and grouped-expert dispatch hooks (`ggml_cuda_op_mul_mat_vec_q`, `ggml_cuda_mul_mat_id`, `mmvq`, `mmq`) without blind grepping.
+2. **Keep edits surgical & off by default** — stay within the allowed source files, preserve stock behavior when `LLAMA_QMM_SWITCH` is unset/non-`1`, and follow the marker/invariant contract below.
+3. **Self-verify with `backend.build_quantized_matmul_kernel.local_patch_check`** — validate `base_commit`, `head`, `diff_sha256`, changed paths, UTF-8/size limits, absence of merge-conflict markers, and lightweight syntax directly in your session.
+4. **Source-only delivery boundary** — deliver the verified source diff/commit on your owned checkout for checker and Lab Manager custody; **no Factory Docker image build is required** in this specialist node.
+
 Run these checks in order and retain the diff, source pin, workload identity,
 commands and outputs with the task.
 
