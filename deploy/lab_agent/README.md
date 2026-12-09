@@ -205,6 +205,12 @@ files. `root` may name a separate weights directory. If omitted, files are
 resolved relative to the pack manifest. An explicit model request with missing
 or mismatched assets is held until the requested pack is available.
 
+Use `POST /v1/retries` on the Lab Manager with the Factory bearer token to replay
+a terminal archived delivery. Supply its `original_request_id` and reuse the same
+`retry_key` when resuming the retry. The original target is the default. The
+retry receipt records the destination, original sealed report digest when
+available, and the preserved source digests.
+
 For a sealed OCI release with weights, the adapter uses the admitted pack and
 its declared entrypoint unless the launch supplies a model argument. Launch
 arguments can refer to the container's pack mount as `{pack}`. For older

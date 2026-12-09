@@ -856,17 +856,23 @@ def main() -> int:
                         "report_pointer": f"/body/results/{res_idx}",
                     })
 
-    outcome = "failed" if failure_reasons else "completed"
+    if failure_reasons:
+        outcome = "failed"
+    else:
+        outcome = "partial" if not_run else "completed"
     mode_label = exec_meta.get("execution_mode", "local_llama_server")
     peak_val = exec_meta.get("peak_memory_bytes") or (live_data["peak_memory"][0] if live_data.get("peak_memory") else None)
     peak_str = f", peak_memory={peak_val} B ({peak_boundary})" if peak_val else ""
-    med_decode = statistics.median(live_data["decode_tokens_per_second"]) if live_data.get("decode_tokens_per_second") else 0.0
-    med_ttft = statistics.median(live_data["ttft_ms"]) if live_data.get("ttft_ms") else 0.0
+    decode_samples = live_data.get("decode_tokens_per_second")
+    ttft_samples = live_data.get("ttft_ms")
+    decode_summary = f"{statistics.median(decode_samples):.2f} tok/s" if decode_samples else "unavailable"
+    ttft_summary = f"{statistics.median(ttft_samples):.2f} ms" if ttft_samples else "unavailable"
+    completion = "partially completed" if outcome == "partial" else "completed"
     summary_text = (
         f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
         if failure_reasons
-        else f"Live {target_profile} {mode_label} run completed on {socket.gethostname()}: "
-             f"decode={med_decode:.2f} tok/s, ttft={med_ttft:.2f} ms{peak_str}"
+        else f"Live {target_profile} {mode_label} run {completion} on {socket.gethostname()}: "
+             f"decode={decode_summary}, ttft={ttft_summary}{peak_str}"
     )
 
     baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]

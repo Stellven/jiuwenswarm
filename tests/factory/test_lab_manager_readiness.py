@@ -1,4 +1,5 @@
 """Tests for generic Lab Manager target capability probing, pre-dispatch gating, and linked retries."""
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -11,7 +12,7 @@ import pytest
 from deploy.lab_agent.lab_loop_manager import NSparkLabManager, TargetConfigError, make_handler
 from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox
-from jiuwenswarm.factory.lab_mailbox import Mailbox, request_id_for
+from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for
 from test_lab_http import FACTORY, LAB, server  # noqa: F401
 
 
@@ -233,6 +234,20 @@ def test_pre_dispatch_rejects_missing_model_recipe_and_profile_mismatch(tmp_path
         assert st == 201 and ok["created"] is True
         assert len(target_box["puts"]) == 1
 
+        # The sealed model name takes precedence over source labels and routing hints.
+        pinned = _source_bundle_package(model_id="mimo-mxfp4")
+        pinned["contract"]["document"]["subject"] = {"model": {"name": "mimo-iq2-xs"}}
+        pinned_url = gw_url + "/v1/requests/labreq-7777777777777777/package"
+        st, err = _http_json(pinned_url, method="PUT", body=pinned, token=FACTORY)
+        assert (st, err["code"]) == (412, "model_not_staged")
+        assert err["details"]["requirements"]["models"] == ["mimo-iq2-xs"]
+        assert len(target_box["puts"]) == 1
+        health_state["body"]["capabilities"]["models"] = {
+            "mimo-iq2-xs": {"ready": True, "readable": True},
+        }
+        assert _http_json(pinned_url, method="PUT", body=pinned, token=FACTORY)[0] == 201
+        assert len(target_box["puts"]) == 2
+
         # 6. RemoteMailbox gets immediate 412 RemoteError when target advertises ready=False
         health_state["body"]["readiness"] = {"ready": False, "issues": ["disk_low"]}
         rm = RemoteMailbox(gw_url, token=FACTORY, cache=tmp_path / "rm-cache", retries=3)
@@ -330,18 +345,20 @@ def test_multi_target_routes_to_capable_node_and_avoids_spark_hardcoding(tmp_pat
         srv_b.shutdown()
 
 
-def test_linked_retry_preserves_original_and_reuses_exact_source_digest(tmp_path, server):
+def test_linked_retry_preserves_original_and_reuses_exact_source_digest(tmp_path, server, monkeypatch):
     url, mailbox_dir = server
     factory_token, lab_token = tmp_path / "factory.token", tmp_path / "lab.token"
     factory_token.write_text(FACTORY)
     lab_token.write_text(LAB)
+    rsi_token = tmp_path / "rsi.token"
+    rsi_token.write_text("rsi-read-only")
 
     # First configure target with static capabilities showing mimo NOT staged yet
     config = tmp_path / "targets.json"
     cfg_doc = {
         "factory_home": str(tmp_path / "factory"),
         "factory_token_file": str(factory_token),
-        "rsi_token_file": str(factory_token),
+        "rsi_token_file": str(rsi_token),
         "targets": [
             {
                 "target_id": "tpc-spark-001",
@@ -392,6 +409,9 @@ def test_linked_retry_preserves_original_and_reuses_exact_source_digest(tmp_path
             "sections": {"setup": "tpc-spark-001", "results": "FAILED", "deviations": "None"},
         },
     )
+    mb = Mailbox(mailbox_dir)
+    original_report = mb.latest(orig_req_id, "report")
+    original_report_sha = hashlib.sha256((canonical(original_report) + "\n").encode()).hexdigest()
 
     mgr = NSparkLabManager(config)
     # While model is missing, retry is blocked cleanly BEFORE creating a new request
@@ -405,30 +425,42 @@ def test_linked_retry_preserves_original_and_reuses_exact_source_digest(tmp_path
     }
     gw_url, gw_srv = _start_gateway(mgr)
     try:
-        st, retried = _http_json(
-            gw_url + "/v1/retries",
-            method="POST",
-            body={"original_request_id": orig_req_id, "retry_key": "restore-1", "reason": "Issue #102 restored"},
-        )
+        retry_url = gw_url + "/v1/retries"
+        payload = {"original_request_id": orig_req_id, "retry_key": "restore-1", "reason": "Issue #102 restored"}
+        assert _http_json(retry_url, "POST", payload)[0] == 401
+        assert _http_json(retry_url, "POST", payload, "rsi-read-only")[0] == 403
+        st, refused = _http_json(retry_url, "POST", dict(payload, target_id="unknown-spark"), FACTORY)
+        assert (st, refused["code"], refused["target_id"]) == (412, "unknown_target", "unknown-spark")
+        assert mb.requests() == [orig_req_id]
+
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            attempts = [clients.submit(_http_json, retry_url, "POST", payload, FACTORY) for _ in range(2)]
+            st, retried = attempts[0].result()
+            assert attempts[1].result() == (st, retried)
         assert st == 200
         retry_id = retried["retry_request_id"]
         assert retry_id != orig_req_id
         assert retried["original_request_id"] == orig_req_id
         assert retried["original_outcome"] == "failed"
-        assert retried["original_report_sha256"]
+        assert retried["original_report_sha256"] == original_report_sha
         assert retried["source_digests"] == {"mimo": src_sha}
 
-        # Idempotent retry returns the exact same linkage record
-        st2, retried2 = _http_json(
-            gw_url + "/v1/retries",
-            method="POST",
-            body={"original_request_id": orig_req_id, "retry_key": "restore-1", "reason": "Issue #102 restored"},
-        )
-        assert st2 == 200 and retried2["retry_request_id"] == retry_id
+        # A saved retry receipt can be returned after restart without a live mailbox.
+        restarted = NSparkLabManager(config)
+        gw_srv.RequestHandlerClass = make_handler(restarted)
+
+        def offline_mailbox(*args):
+            raise OSError("Spark mailbox is offline")
+
+        with monkeypatch.context() as outage:
+            outage.setattr(restarted, "_mailbox", offline_mailbox)
+            assert _http_json(retry_url, "POST", payload, FACTORY) == (200, retried)
+            assert _http_json(retry_url, "POST", dict(payload, target_id="unknown-spark"), FACTORY)[0] == 400
 
         # Original request & failed report remain untouched; new request has identical package & digest + linkage
-        mb = Mailbox(mailbox_dir)
         assert mb.thread(orig_req_id)["state"] == "reported"
+        assert mb.latest(orig_req_id, "report") == original_report
+        assert mb.file_path(orig_req_id, ref).read_bytes() == src_bytes
         assert mb.package(retry_id) == mb.package(orig_req_id)
         retry_thread = mb.thread(retry_id)
         req_msgs = [m for m in retry_thread["messages"] if m["sender"] == "factory" and m["type"] == "request"]
