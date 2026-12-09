@@ -13,9 +13,9 @@ change:
     - ggml/src/ggml-cuda/qmm-switch.cuh
 configuration:
   env:
-    LLAMA_QMM_SWITCH: '1'
+    LLAMA_QMM_SWITCH: {default_off_enable: '1', default_on_disable: '0'}
   source: >-
-    Build the candidate in the owned checkout using GUIDE.md. The gate is off unless its value is the literal 1.
+    Build the candidate in the owned checkout using GUIDE.md and the pinned activation_policy. With default_off, only literal 1 enables the switch. With default_on, unset enables the eligible dispatch and literal 0 disables it.
     Set LLAMA_QMM_SWITCH_TABLE to the override rows from a sweep, for example iq2_xxs:121:4. Target DGX Spark, Grace aarch64 and GB10 sm_121. Quantized MoE and dense checkpoints on an NVIDIA GPU, first IQ2_XXS on compute capability 12.1.
 engagement_checks:
   - 'INFO on first eligible use: quantized_matmul_kernel: active arch=<n> formats=<n>'
@@ -23,8 +23,7 @@ engagement_checks:
   - 'INFO at final retirement of the counter owner: quantized_matmul_kernel: stats calls=<n> vector_path=<n> tile_path=<n> fallback_path=<n> switch_changed=<n>'
 correctness_obligations:
   - >-
-    With LLAMA_QMM_SWITCH unset, take the stock path and do no component work beyond one cached getenv check. Emit zero
-    log lines with the quantized_matmul_kernel: prefix. Active, inactive (<reason>) and stats markers require a set gate.
+    On the disabled path (unset under default_off, literal 0 under default_on), take the stock path and do no component work beyond one cached getenv check. Emit zero log lines with the quantized_matmul_kernel: prefix. Active, inactive (<reason>) and stats markers require an enabled gate.
   - >-
     Change only which kernel path runs, never the arithmetic of a kernel or the dequantize fallback.
   - >-
@@ -32,9 +31,9 @@ correctness_obligations:
   - >-
     Match the dequantize reference within the format's NMSE limit at block, tile, switch and expert-group boundaries.
   - >-
-    Touch no counter, lock or table with the gate unset.
+    Touch no counter, lock or table on the disabled path.
 rollback:
-  source: Unset LLAMA_QMM_SWITCH. If removing the code, revert only this component's change in the owned checkout.
+  source: Disable the switch using the pinned activation policy. If removing the code, revert only this component's change in the owned checkout.
   image: Restore the previously admitted baseline binary or image and its environment.
 acceptance:
   type: performance
