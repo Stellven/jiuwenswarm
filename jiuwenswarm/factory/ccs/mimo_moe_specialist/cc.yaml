@@ -90,7 +90,7 @@ capabilities:
     needs: [python]
     changes: [workspace.read, process.exec]
   verify:
-    does: Verify that a proposed MiMo MoE source patch applies cleanly, edits bounded UTF-8 source files, targets valid MiMo MoE symbols or paths, and passes lightweight syntax checks.
+    does: Verify that a bounded MiMo MoE patch applies cleanly, stays within the declared source paths, adds or changes lines containing target symbols, and passes post-image syntax checks.
     takes:
       checkout: text
       diff_path:

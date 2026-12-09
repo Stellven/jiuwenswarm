@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+import yaml
+
 DEFAULT_MIMO_SYMBOLS = (
     'build_moe_ffn',
     'llm_build_mimo',
@@ -37,9 +39,11 @@ SOURCE_EXTENSIONS = frozenset({
 SOURCE_FILENAMES = frozenset({'CMakeLists.txt'})
 SKIP_DIRS = frozenset({'.git', 'build', 'build-cuda', 'third_party', '__pycache__', '.venv', 'node_modules'})
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_PATCH_BYTES = 2 * 1024 * 1024
 MAX_SEARCHED_FILES = 4000
 CONFLICT_MARKERS = ('<<<<<<<', '=======', '>>>>>>>')
 STAGE_NATIVE = 'native CC execution'
+COMPONENT = Path(__file__).resolve().parent / 'components/mimo_moe_routing/component.yaml'
 
 
 def _git(checkout: str | Path, *args: str, patch: bytes | None = None, env: dict | None = None) -> bytes:
@@ -53,6 +57,11 @@ def _git(checkout: str | Path, *args: str, patch: bytes | None = None, env: dict
 
 def _is_source_file(path: Path) -> bool:
     return path.name in SOURCE_FILENAMES or path.suffix.lower() in SOURCE_EXTENSIONS
+
+
+def _symbol_pattern(symbol: str) -> re.Pattern:
+    escaped = re.escape(symbol)
+    return re.compile(r'\b' + escaped + r'\b' if re.fullmatch(r'[A-Za-z0-9_]+', symbol) else escaped)
 
 
 def locate_moe_symbols(
@@ -69,8 +78,7 @@ def locate_moe_symbols(
         target_symbols = list(DEFAULT_MIMO_SYMBOLS)
     limit = max(1, min(int(max_matches or 64), 500))
 
-    compiled = [(sym, re.compile(r'\b' + re.escape(sym) + r'\b' if re.fullmatch(r'[A-Za-z0-9_]+', sym) else re.escape(sym)))
-                for sym in target_symbols]
+    compiled = [(sym, _symbol_pattern(sym)) for sym in target_symbols]
 
     anchors: list[dict] = []
     searched_files = 0
@@ -120,32 +128,17 @@ def locate_moe_symbols(
     }
 
 
-def _working_diff(checkout: Path) -> bytes:
-    return _git(
-        checkout,
-        'diff',
-        '--binary',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--no-renames',
-        'HEAD',
-    )
-
-
-def _changed_files_from_patch(patch_text: str) -> list[str]:
-    files: list[str] = []
-    seen: set[str] = set()
-    for line in patch_text.splitlines():
-        if line.startswith('diff --git '):
-            parts = line.split()
-            if len(parts) >= 4:
-                path = parts[3]
-                if path.startswith('b/'):
-                    path = path[2:]
-                if path and path not in seen:
-                    seen.add(path)
-                    files.append(path)
-    return files
+def _added_lines(diff: bytes) -> list[str]:
+    lines = []
+    in_hunk = False
+    for line in diff.split(b'\n'):
+        if line.startswith(b'diff --git '):
+            in_hunk = False
+        elif line.startswith(b'@@ '):
+            in_hunk = True
+        elif in_hunk and line.startswith(b'+'):
+            lines.append(line[1:].decode('utf-8', errors='replace'))
+    return lines
 
 
 def _check_balanced_delimiters(text: str) -> str | None:
@@ -216,149 +209,166 @@ def _check_balanced_delimiters(text: str) -> str | None:
     return None
 
 
-def local_patch_check(checkout: str | Path, diff_path: str | None = None) -> dict:
-    """Run lightweight syntax, diff, and patch-applicability checks in the actor's own session."""
+def _check_postimage(rel: str, raw: bytes, conflict_hits: list[str], syntax_errors: list[str]) -> None:
+    if b'\x00' in raw:
+        syntax_errors.append(f'{rel}: binary null byte detected')
+        return
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        syntax_errors.append(f'{rel}: unreadable UTF-8 ({exc})')
+        return
+    for marker in CONFLICT_MARKERS:
+        if any(line.startswith(marker) for line in text.splitlines()):
+            conflict_hits.append(f'{rel}: contains merge marker {marker}')
+    suffix = Path(rel).suffix.lower()
+    if suffix == '.py':
+        try:
+            ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            syntax_errors.append(f'{rel}:{exc.lineno}: {exc.msg}')
+    elif suffix in {'.c', '.cc', '.cpp', '.h', '.hh', '.hpp', '.cu', '.cuh'}:
+        error = _check_balanced_delimiters(text)
+        if error:
+            syntax_errors.append(f'{rel}: {error}')
+
+
+def _inspect_patch(checkout: str | Path, diff_path: str | None) -> tuple[dict, list[str]]:
     root = Path(checkout)
     checks: list[dict] = []
+    changed_files: list[str] = []
+    added_lines: list[str] = []
 
     def record(name: str, status: str, detail):
         checks.append({'name': name, 'status': status, 'detail': detail})
 
+    def result():
+        return {
+            'passed': all(check['status'] != 'fail' for check in checks),
+            'changed_files': changed_files,
+            'checks': checks,
+        }, added_lines
+
     if not root.is_dir():
         record('checkout_exists', 'fail', f'Checkout does not exist: {root}')
-        return {'passed': False, 'changed_files': [], 'checks': checks}
+        return result()
 
-    patch_bytes: bytes = b''
-    try:
-        if diff_path:
-            p = Path(diff_path)
-            if not p.is_file():
-                raise ValueError(f'Diff file not found: {p}')
-            patch_bytes = p.read_bytes()
-        else:
-            patch_bytes = _working_diff(root)
-    except (OSError, ValueError) as exc:
-        record('read_diff', 'fail', str(exc))
-        return {'passed': False, 'changed_files': [], 'checks': checks}
+    patch = None
+    if diff_path is not None:
+        try:
+            path = Path(diff_path)
+            if not path.is_file():
+                raise ValueError(f'Diff file not found: {path}')
+            with path.open('rb') as stream:
+                patch = stream.read(MAX_PATCH_BYTES + 1)
+        except (OSError, ValueError) as exc:
+            record('read_diff', 'fail', str(exc))
+            return result()
+        if len(patch) > MAX_PATCH_BYTES:
+            record('patch_size', 'fail', f'Patch exceeds {MAX_PATCH_BYTES} bytes')
+            return result()
+        if not patch.strip():
+            record('non_empty_diff', 'fail', 'No diff changes found relative to HEAD')
+            return result()
 
-    if not patch_bytes.strip():
-        record('non_empty_diff', 'fail', 'No diff changes found relative to HEAD')
-        return {'passed': False, 'changed_files': [], 'checks': checks}
-    record('non_empty_diff', 'pass', f'{len(patch_bytes)} bytes')
-
-    patch_text = patch_bytes.decode('utf-8', errors='replace')
-    changed_files = _changed_files_from_patch(patch_text)
-    if not changed_files:
-        record('changed_files', 'fail', 'Diff contains no file headers')
-        return {'passed': False, 'changed_files': [], 'checks': checks}
-    record('changed_files', 'pass', changed_files)
-
-    # Patch applicability check against a temporary index seeded from HEAD.
     try:
         with tempfile.TemporaryDirectory(prefix='mimo-patch-check-') as tmp:
-            idx = Path(tmp) / 'index'
-            env = {**os.environ, 'GIT_INDEX_FILE': str(idx)}
-            _git(root, '-c', 'core.splitIndex=false', 'read-tree', 'HEAD', env=env)
-            _git(root, 'apply', '--cached', '--check', '-', patch=patch_bytes, env=env)
-        record('git_apply_check', 'pass', 'Applies cleanly to HEAD')
-    except (OSError, ValueError) as exc:
-        record('git_apply_check', 'fail', str(exc))
+            scratch = Path(tmp)
+            objects = scratch / 'objects'
+            (objects / 'info').mkdir(parents=True)
+            original_objects = _git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+            (objects / 'info/alternates').write_bytes(original_objects)
+            env = {**os.environ, 'GIT_INDEX_FILE': str(scratch / 'index'), 'GIT_OBJECT_DIRECTORY': str(objects)}
 
-    # Inspect touched files for UTF-8, merge markers, and lightweight syntax validity.
-    conflict_hits: list[str] = []
-    syntax_errors: list[str] = []
-    for rel in changed_files:
-        fpath = root / rel
-        if not fpath.exists():
-            continue  # deleted file
-        try:
-            raw = fpath.read_bytes()
-            if b'\x00' in raw:
-                syntax_errors.append(f'{rel}: binary null byte detected')
-                continue
-            text = raw.decode('utf-8')
-        except (OSError, UnicodeDecodeError) as exc:
-            syntax_errors.append(f'{rel}: unreadable UTF-8 ({exc})')
-            continue
-        for marker in CONFLICT_MARKERS:
-            if any(line.startswith(marker) for line in text.splitlines()):
-                conflict_hits.append(f'{rel}: contains merge marker {marker}')
-        if fpath.suffix.lower() == '.py':
-            try:
-                ast.parse(text, filename=rel)
-            except SyntaxError as exc:
-                syntax_errors.append(f'{rel}:{exc.lineno}: {exc.msg}')
-        elif fpath.suffix.lower() in {'.c', '.cc', '.cpp', '.h', '.hh', '.hpp', '.cu', '.cuh'}:
-            err = _check_balanced_delimiters(text)
-            if err:
-                syntax_errors.append(f'{rel}: {err}')
+            def git(*args: str, data: bytes | None = None) -> bytes:
+                return _git(root, '-c', 'core.splitIndex=false', *args, patch=data, env=env)
 
-    record('conflict_markers', 'fail' if conflict_hits else 'pass', conflict_hits or 'None')
-    record('syntax_check', 'fail' if syntax_errors else 'pass', syntax_errors or f'Checked {len(changed_files)} file(s)')
+            head = git('rev-parse', 'HEAD').decode('ascii').strip()
+            git('read-tree', head)
+            if patch is None:
+                git('add', '-A')
+                record('git_apply_check', 'pass', 'Captured working tree changes against HEAD')
+            else:
+                git('apply', '--cached', '--whitespace=nowarn', '-', data=patch)
+                record('git_apply_check', 'pass', 'Applies cleanly to HEAD')
 
-    passed = all(c['status'] != 'fail' for c in checks)
-    return {
-        'passed': passed,
-        'changed_files': changed_files,
-        'checks': checks,
-    }
+            diff_args = ('diff', '--cached', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color')
+            raw_diff = git(*diff_args, '--raw', '--no-abbrev', '-z', head).split(b'\0')[:-1]
+            if not raw_diff:
+                record('non_empty_diff', 'fail', 'No diff changes found relative to HEAD')
+                return result()
+            conflict_hits: list[str] = []
+            syntax_errors: list[str] = []
+            file_errors: list[str] = []
+            checked_files = 0
+            for header, filename in zip(raw_diff[::2], raw_diff[1::2], strict=True):
+                rel = os.fsdecode(filename)
+                changed_files.append(rel)
+                old_mode, new_mode, old_blob, new_blob, _ = header[1:].decode('ascii').split()
+                modes = {'000000', '100644', '100755'}
+                if old_mode not in modes or new_mode not in modes:
+                    file_errors.append(f'{rel}: expected a regular file')
+                    continue
+                blobs = (blob for blob in (old_blob, new_blob) if blob.strip('0'))
+                if any(int(git('cat-file', '-s', blob)) > MAX_FILE_BYTES for blob in blobs):
+                    file_errors.append(f'{rel}: file exceeds {MAX_FILE_BYTES} bytes')
+                    continue
+                if new_mode != '000000':
+                    _check_postimage(rel, git('cat-file', 'blob', new_blob), conflict_hits, syntax_errors)
+                    checked_files += 1
+
+            record('non_empty_diff', 'pass', f'{len(changed_files)} changed file(s)')
+            record('changed_files', 'pass', changed_files)
+            record('file_bounds', 'fail' if file_errors else 'pass', file_errors or 'Bounded regular files')
+            record('conflict_markers', 'fail' if conflict_hits else 'pass', conflict_hits or 'None')
+            record('syntax_check', 'fail' if syntax_errors else 'pass',
+                   syntax_errors or f'Checked {checked_files} post-image file(s)')
+            if not file_errors:
+                # Reconstruct the diff from Git's candidate blobs. Only addition records within
+                # hunks count, even if the input patch includes context or function names in headers.
+                diff = git(*diff_args, '--unified=0', '--text', '--output-indicator-new=+', head)
+                size = len(patch) if patch is not None else len(diff)
+                if size > MAX_PATCH_BYTES:
+                    record('patch_size', 'fail', f'Patch exceeds {MAX_PATCH_BYTES} bytes')
+                else:
+                    record('patch_size', 'pass', f'{size} bytes')
+                    added_lines = _added_lines(diff)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        name = 'read_candidate' if checks else 'git_apply_check'
+        record(name, 'fail', str(exc))
+    return result()
+
+
+def local_patch_check(checkout: str | Path, diff_path: str | None = None) -> dict:
+    """Run lightweight syntax, diff, and patch-applicability checks in the actor's own session."""
+    local, _ = _inspect_patch(checkout, diff_path)
+    return local
 
 
 def verify(inputs: dict) -> dict:
-    """Checker verification: patch applicability, syntax checks, and MiMo MoE symbol targeting."""
-    checkout = inputs['checkout']
-    diff_path = inputs.get('diff_path')
-    expected_symbols = inputs.get('expected_symbols') or list(DEFAULT_MIMO_SYMBOLS)
+    """Check the candidate blobs, declared paths, and MiMo symbols on added lines."""
+    local, added_lines = _inspect_patch(inputs['checkout'], inputs.get('diff_path'))
+    checks = [dict(row, stage=STAGE_NATIVE) for row in local['checks']]
 
-    local = local_patch_check(checkout, diff_path=diff_path)
-    checks = [
-        {
-            'name': row['name'],
-            'status': row['status'],
-            'stage': STAGE_NATIVE,
-            'detail': row['detail'],
-        }
-        for row in local['checks']
-    ]
+    allowed_paths = set(yaml.safe_load(COMPONENT.read_text(encoding='utf-8'))['change']['touches'])
+    disallowed = sorted(set(local['changed_files']) - allowed_paths)
+    checks.append({
+        'name': 'mimo_allowed_paths',
+        'status': 'fail' if disallowed else 'pass',
+        'stage': STAGE_NATIVE,
+        'detail': disallowed or 'All changed paths are declared in component.yaml',
+    })
 
-    root = Path(checkout)
-    matched_symbols: list[str] = []
-    if local['changed_files']:
-        try:
-            patch_bytes = Path(diff_path).read_bytes() if diff_path else _working_diff(root)
-            patch_text = patch_bytes.decode('utf-8', errors='replace')
-            for sym in expected_symbols:
-                if sym in patch_text:
-                    matched_symbols.append(sym)
-            if not matched_symbols:
-                # Also check if any changed file itself declares/contains a MiMo MoE symbol.
-                for rel in local['changed_files']:
-                    fpath = root / rel
-                    if fpath.is_file():
-                        body = fpath.read_text(encoding='utf-8', errors='ignore')
-                        for sym in expected_symbols:
-                            if sym in body and sym not in matched_symbols:
-                                matched_symbols.append(sym)
-        except (OSError, ValueError):
-            pass
-
-    if matched_symbols:
-        checks.append({
-            'name': 'mimo_symbol_target',
-            'status': 'pass',
-            'stage': STAGE_NATIVE,
-            'detail': sorted(set(matched_symbols)),
-        })
-    else:
-        checks.append({
-            'name': 'mimo_symbol_target',
-            'status': 'fail',
-            'stage': STAGE_NATIVE,
-            'detail': 'No MiMo MoE routing/residency/KV/grouped-expert symbols matched in changed files or diff',
-        })
-
-    done = all(c['status'] != 'fail' for c in checks)
-    return {'done': done, 'checks': checks}
+    expected_symbols = inputs.get('expected_symbols') or DEFAULT_MIMO_SYMBOLS
+    patterns = [(symbol, _symbol_pattern(symbol)) for symbol in expected_symbols]
+    matched = sorted({symbol for symbol, pattern in patterns if any(pattern.search(line) for line in added_lines)})
+    checks.append({
+        'name': 'mimo_symbol_target',
+        'status': 'pass' if matched else 'fail',
+        'stage': STAGE_NATIVE,
+        'detail': matched or 'No expected MiMo MoE symbols matched on added lines',
+    })
+    return {'done': all(check['status'] != 'fail' for check in checks), 'checks': checks}
 
 
 def main():

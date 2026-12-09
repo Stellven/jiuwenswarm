@@ -1,6 +1,6 @@
 cc: '2'
 id: memory.build_prefix_state_cache
-version: 1.0.3
+version: 1.0.4
 materials:
   guide:
     path: GUIDE.md

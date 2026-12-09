@@ -8,11 +8,11 @@ Use this specialist capsule when optimizing MiMo-V2.6-Flash MOPD decode performa
    Run `mimo.moe_specialist.locate_moe_symbols` on your checkout before editing so every change targets verified `{file, line, symbol}` anchors (`build_moe_ffn`, `ggml_mul_mat_id`, `GGML_TYPE_IQ2_XS`, `get_mmvq_mmid_max_batch`, `ggml_cuda_mul_mat_id`, `llm_build_mimo`, `llama_kv_cache`) without wasting turns grepping broadly.
 2. **Multi-Hypothesis Decode Optimization (Same Goal, Distinct Implementations)**:
    When executing as one branch of a multi-delivery campaign, implement **only your branch's assigned `branch.hypothesis`** so sibling branches explore genuinely different decode-acceleration theories under the same goal:
-   - **Quantized Matvec / MMVQ Dispatch (`iq2xs_mmvq_*`)**: Tune `GGML_TYPE_IQ2_XS` MMVQ vs. MMQ dispatch thresholds, Blackwell `sm_121` tile/warp selection, or `MUL_MAT_ID` batch cutoffs in `ggml/src/ggml-cuda/ggml-cuda.cu`, `mmvq.cu`, `mmvq.cuh`, `mmq.cu`, `mmq-config-blackwell.cuh`.
-   - **MoE Routing & Graph Scheduling (`moe_dispatch_*`)**: Improve MoE expert dispatch ordering, `build_moe_ffn` / `ggml_mul_mat_id` scheduling, host-device sync elimination, or CUDA graph capture friendliness in `src/llama-graph.cpp`, `src/models/mimo2.cpp`, and `ggml/src/ggml-cuda/ggml-cuda.cu`.
-   - **Fused Gate/Up & Memory-Bandwidth Path (`moe_fused_*`)**: Reduce global memory traffic across the 8 active `IQ2_XS` experts per token via fused/batched gate+up dispatch, SwiGLU scheduling, or workspace/shared-memory reuse in `src/llama-graph.cpp`, `ggml/src/ggml-cuda/mmq.cu`, and `ggml/src/ggml-cuda/mmvq.cu`.
+   - **Quantized Matvec / MMVQ Dispatch (`iq2xs_mmvq_*`)**: Investigate `GGML_TYPE_IQ2_XS` MMVQ vs. MMQ dispatch thresholds, Blackwell `sm_121` tile/warp selection, or `MUL_MAT_ID` batch cutoffs. Use the hook locations to identify what can be changed within the declared paths.
+   - **MoE Routing & Graph Scheduling (`moe_dispatch_*`)**: Improve MoE expert dispatch ordering, `build_moe_ffn` / `ggml_mul_mat_id` scheduling, host-device sync elimination, or CUDA graph capture friendliness.
+   - **Fused Gate/Up & Memory-Bandwidth Path (`moe_fused_*`)**: Reduce global memory traffic across the 8 active `IQ2_XS` experts per token via fused/batched gate+up dispatch, SwiGLU scheduling, or workspace/shared-memory reuse.
 3. **Keep edits surgical, CUDA-safe, and verifiable**:
-   - Bound changes to `src/` and `ggml/` source files; do **not** break numerical parity or touch core dequantization references (`vecdotq.cuh`, `convert.cu`).
+   - Edit only paths listed in `change.touches` in the bundled `components/mimo_moe_routing/component.yaml`. Include a target symbol on an added or changed line and preserve numerical parity.
    - Respect the 16 GB DGX Spark runtime reserve (avoid large persistent extra allocations).
    - Ensure every touched C++/CUDA file compiles cleanly for both CPU and CUDA `sm_121` without undefined identifiers or missing headers.
 4. **Self-check before handoff**:

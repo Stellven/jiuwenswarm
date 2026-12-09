@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import struct
 import subprocess
@@ -11,7 +10,7 @@ import sys
 import jsonschema
 import pytest
 
-from jiuwenswarm.ccv2.ccv2 import load
+from jiuwenswarm.ccv2.ccv2 import Host, load
 from jiuwenswarm.ccv2.roles import read_audience_roles
 from jiuwenswarm.factory import cc_declaration, cc_mimo_tools, cc_roles
 
@@ -102,15 +101,16 @@ def _make_mock_llama_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, base_commit
 
 
-def _run_cc_subprocess(cc_name: str, packet: dict) -> dict:
-    run_py = CCS / cc_name / "run.py"
-    env = dict(os.environ, PYTHONPATH=str(ROOT))
+def _run_cc_subprocess(cc_name: str, packet: dict, *, bundle: Path | None = None) -> dict:
+    run_py = (bundle or CCS / cc_name) / "run.py"
+    # Sealed actor runners need only the standard library and their own bundle.
+    options = ["-E", "-B", "-S"] if bundle else ["-E", "-B"]
     proc = subprocess.run(
-        [sys.executable, str(run_py)],
+        [sys.executable, *options, str(run_py)],
         input=json.dumps(packet),
         capture_output=True,
         text=True,
-        env=env,
+        cwd=run_py.parent,
         timeout=30,
     )
     assert proc.returncode == 0, f"{cc_name} failed rc={proc.returncode}\nstderr={proc.stderr}\nstdout={proc.stdout}"
@@ -169,6 +169,146 @@ def test_mimo_moe_specialist_loads_cleanly_with_actor_and_checker_roles():
     checker = cc_roles.release_kit(parsed, folder, "checker")
     assert set(actor["capabilities"]) == {"locate_moe_symbols", "local_patch_check"}
     assert set(checker["capabilities"]) == {"verify"}
+
+
+def _capture_patch(repo: Path, diff_path: Path) -> None:
+    _git(repo, "add", "-A")
+    diff_path.write_bytes(subprocess.check_output(
+        ["git", "-C", str(repo), "diff", "--cached", "--binary", "HEAD"],
+    ))
+    _git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+def _mimo_check(repo: Path, capability: str, diff_path: Path | None = None) -> tuple[dict, dict]:
+    inputs = {"checkout": str(repo)}
+    if diff_path is not None:
+        inputs["diff_path"] = str(diff_path)
+    reply = _run_cc_subprocess("mimo_moe_specialist", {"capability": capability, "inputs": inputs})
+    assert reply["outcome"] == "ok", reply
+    outputs = reply["outputs"]
+    return outputs, {check["name"]: check for check in outputs["checks"]}
+
+
+@pytest.mark.parametrize("rel", ["src/llama-graph.cpp", "src/llama-model.cpp"], ids=["modified", "added"])
+@pytest.mark.parametrize("broken", [True, False], ids=["broken", "valid"])
+def test_mimo_verify_reads_patched_blobs_from_clean_checkout(tmp_path, rel, broken):
+    repo, _ = _make_mock_llama_repo(tmp_path)
+    target = repo / rel
+    preimage = target.read_bytes() if target.exists() else None
+    target.write_text("void build_moe_ffn() {\n" + ("" if broken else "}\n"), encoding="utf-8")
+    diff_path = tmp_path / "candidate.diff"
+    _capture_patch(repo, diff_path)
+
+    result, checks = _mimo_check(repo, "verify", diff_path)
+
+    assert checks["git_apply_check"]["status"] == "pass"
+    assert checks["mimo_allowed_paths"]["status"] == "pass"
+    assert checks["mimo_symbol_target"]["status"] == "pass"
+    assert result["done"] is not broken
+    assert checks["syntax_check"]["status"] == ("fail" if broken else "pass")
+    if broken:
+        assert any(rel in error and "unclosed" in error for error in checks["syntax_check"]["detail"])
+    assert (target.read_bytes() if target.exists() else None) == preimage
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+def test_mimo_local_patch_check_reads_untracked_files(tmp_path):
+    repo, _ = _make_mock_llama_repo(tmp_path)
+    rel = "src/llama-model.cpp"
+    (repo / rel).write_text("void build_moe_ffn() {\n", encoding="utf-8")
+    index = (repo / ".git" / "index").read_bytes()
+
+    result, checks = _mimo_check(repo, "local_patch_check")
+
+    assert result["passed"] is False
+    assert result["changed_files"] == [rel]
+    assert checks["syntax_check"]["status"] == "fail"
+    assert _git(repo, "status", "--porcelain") == f"?? {rel}"
+    assert (repo / ".git" / "index").read_bytes() == index
+
+
+@pytest.mark.parametrize("symbol_location", ["context", "deleted", "outside_hunk", "longer_identifier"])
+def test_mimo_verify_requires_symbol_on_added_line(tmp_path, symbol_location):
+    repo, _ = _make_mock_llama_repo(tmp_path)
+    target = repo / "src/llama-graph.cpp"
+    original = target.read_text(encoding="utf-8")
+    diff_path = tmp_path / "candidate.diff"
+    if symbol_location == "context":
+        changed = original.replace("// Mock llama-graph.cpp", "// Edited graph")
+    elif symbol_location == "deleted":
+        changed = "void generic_graph() {}\n"
+    elif symbol_location == "outside_hunk":
+        target.write_text(original + "\n" * 10 + "// Tail\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "add unrelated tail")
+        changed = target.read_text(encoding="utf-8").replace("// Tail", "// Edited tail")
+    else:
+        changed = "void build_moe_ffn_unrelated() {}\n"
+    target.write_text(changed, encoding="utf-8")
+    _capture_patch(repo, diff_path)
+
+    result, checks = _mimo_check(repo, "verify", diff_path)
+    assert result["done"] is False
+    assert checks["syntax_check"]["status"] == "pass"
+    assert checks["mimo_allowed_paths"]["status"] == "pass"
+    assert checks["mimo_symbol_target"]["status"] == "fail"
+
+
+def test_mimo_verify_rejects_any_path_outside_declared_touches(tmp_path):
+    repo, _ = _make_mock_llama_repo(tmp_path)
+    allowed = "src/llama-graph.cpp"
+    disallowed = "src/unapproved moe.cpp"
+    for rel in (allowed, disallowed):
+        (repo / rel).write_text("void build_moe_ffn() {}\n", encoding="utf-8")
+    diff_path = tmp_path / "candidate.diff"
+    _capture_patch(repo, diff_path)
+
+    result, checks = _mimo_check(repo, "verify", diff_path)
+    assert result["done"] is False
+    assert checks["mimo_symbol_target"]["status"] == "pass"
+    assert checks["mimo_allowed_paths"]["status"] == "fail"
+    assert checks["mimo_allowed_paths"]["detail"] == [disallowed]
+
+
+@pytest.mark.parametrize("oversized", ["blob", "patch"])
+def test_mimo_verify_enforces_size_bounds(tmp_path, oversized):
+    repo, _ = _make_mock_llama_repo(tmp_path)
+    diff_path = tmp_path / "candidate.diff"
+    if oversized == "blob":
+        target = repo / "src/llama-graph.cpp"
+        target.write_text("// " + "a" * (2 * 1024 * 1024) + "\n" * 5, encoding="utf-8")
+        _git(repo, "commit", "-qam", "oversized source")
+        with target.open("a", encoding="utf-8") as stream:
+            stream.write("\n" * 5 + "void build_moe_ffn() {}\n")
+        _capture_patch(repo, diff_path)
+        assert diff_path.stat().st_size < 1024
+        check_name = "file_bounds"
+    else:
+        diff_path.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+        check_name = "patch_size"
+
+    result, checks = _mimo_check(repo, "verify", diff_path)
+    assert result["done"] is False
+    assert checks[check_name]["status"] == "fail"
+
+
+@pytest.mark.parametrize("cc_name", [name for name, _, _ in UPGRADED_SPECIALISTS])
+def test_upgraded_specialist_executes_from_sealed_bundle_without_external_imports(tmp_path, cc_name):
+    repo, _ = _make_mock_llama_repo(tmp_path)
+    host = Host(tmp_path / "ccstore", session_grants=[])
+    release = host.seal(CCS / cc_name)
+    _, bundle = host.release(release)
+    manifest = json.loads((bundle.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert "cc_mimo_tools.py" in {row["path"] for row in manifest["files"]}
+    assert (bundle / "cc_mimo_tools.py").read_bytes() == (CCS.parent / "cc_mimo_tools.py").read_bytes()
+
+    result = _run_cc_subprocess(cc_name, {
+        "capability": "locate_hooks",
+        "inputs": {"checkout": str(repo), "patterns": ["build_moe_ffn"]},
+    }, bundle=bundle)
+
+    assert result["outcome"] == "ok", result
+    assert result["outputs"]["files_hit"] == ["src/llama-graph.cpp"]
 
 
 def test_weight_pack_compiler_and_engine_inspector_method_docs():
